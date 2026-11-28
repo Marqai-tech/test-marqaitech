@@ -1,0 +1,343 @@
+   463→   463→          </div>
+   464→   464→        </div>
+   465→   465→      )}
+   466→   466→
+   467→   467→      {/* filter bar */}
+   468→   468→      <div className={`${CARD_CLS} p-2.5 flex flex-wrap items-center gap-2`}>
+   469→   469→        <span className="hidden text-[9px] font-extrabold uppercase tracking-[0.8px] text-slate-400 sm:inline">Filter</span>
+   470→   470→        <select value={whenFilter} onChange={e => setWhenFilter(e.target.value)} className={FILTER_CLS}>
+   471→   471→          <option value="">Any Time</option>
+   472→   472→          <option value="today">Today</option>
+   473→   473→          <option value="week">This week</option>
+   474→   474→          <option value="past">Past</option>
+   475→   475→        </select>
+   476→   476→        <div className="flex-1 min-w-[180px] relative">
+   477→   477→          <FiSearch className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+   478→   478→          <input
+   479→   479→            value={q} onChange={e => setQ(e.target.value)}
+   480→   480→            placeholder="Search candidate or role…"
+   481→   481→            className="w-full h-[30px] rounded-[7px] border border-slate-300 bg-white pl-7 pr-2 text-[11.5px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-green-500 focus:ring-2 focus:ring-green-500/15"
+   482→   482→          />
+   483→   483→        </div>
+   484→   484→        <select value={sort} onChange={e => setSort(e.target.value)} className={FILTER_CLS}>
+   485→   485→          <option value="soonest">Newest first</option>
+   486→   486→          <option value="feedback_due">Feedback due first</option>
+   487→   487→        </select>
+   488→   488→        <button onClick={clearFilters} disabled={!hasActiveFilters} className="inline-flex items-center gap-1 h-[30px] px-2.5 rounded-[7px] border border-slate-300 bg-white text-slate-600 text-[11px] font-bold hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed">
+   489→   489→          <FiX className="w-3 h-3" /> Clear
+   490→   490→        </button>
+   491→   491→      </div>
+   492→   492→
+   493→   493→      {/* table — grows with the page; only horizontal scroll for the wide table */}
+   494→   494→      <div className={`${CARD_CLS} overflow-hidden`}>
+   495→   495→        <div className="overflow-x-auto">
+   496→   496→          <table className="w-full border-collapse min-w-[900px]">
+   497→   497→            <thead>
+   498→   498→              <tr>
+   499→   499→                <th style={{ width: 26 }}></th>
+   500→   500→                {['Candidate', 'Role', 'Interview', 'When', 'My Reply', 'My Feedback', 'Status'].map(h => (
+   501→   501→                  <th key={h} className="sticky top-0 z-[2] bg-slate-50 text-left text-[9.5px] font-extrabold uppercase tracking-[0.6px] text-slate-500 px-2.5 py-2 border-b border-slate-200">{h}</th>
+   502→   502→                ))}
+   503→   503→                <th className="sticky top-0 z-[2] bg-slate-50 text-right text-[9.5px] font-extrabold uppercase tracking-[0.6px] text-slate-500 px-2.5 py-2 border-b border-slate-200">Action</th>
+   504→   504→              </tr>
+   505→   505→            </thead>
+   506→   506→            <tbody>
+   507→   507→              {loading ? (
+   508→   508→                <tr><td colSpan={9} className="py-14 text-center text-[12px] text-slate-400">Loading…</td></tr>
+   509→   509→              ) : sorted.length === 0 ? (
+   510→   510→                <tr><td colSpan={9} className="py-14 text-center">
+   511→   511→                  <FiAlertCircle className="w-9 h-9 text-slate-300 mx-auto mb-2" />
+   512→   512→                  <p className="text-[12.5px] font-bold text-slate-600">Nothing here yet</p>
+   513→   513→                  <p className="text-[11px] text-slate-400 mt-1">
+   514→   514→                    {interviews.length === 0 ? 'No interviews assigned to you as a panel member.' : 'Try adjusting your filters.'}
+   515→   515→                  </p>
+   516→   516→                </td></tr>
+   517→   517→              ) : sorted.map(interview => {
+   518→   518→                const st = STATUS_META[interview.status] || { label: interview.status, badge: 'bg-slate-100 text-slate-600 border-slate-200' };
+   519→   519→                const myst = myStatus(interview);
+   520→   520→                const mine = myPanel(interview);
+   521→   521→                const isOpen = expandedId === interview.id;
+   522→   522→                const canRespond = interview.status === 'scheduled' && myst === 'pending';
+   523→   523→                // LOCKED-1: the feedback form must always be reachable once the
+   524→   524→                // interview has actually happened — accepted members, completed
+   525→   525→                // interviews AND interviews whose scheduled time has passed.
+   526→   526→                const interviewPassed = interview.date ? new Date(interview.date).getTime() < Date.now() : false;
+   527→   527→                const canFeedback = (myst === 'accepted' || interview.status === 'completed' || (interviewPassed && interview.status !== 'cancelled')) && !mine?.hasFeedback && myst !== 'declined';
+   528→   528→                const overdue = myFeedbackMissing(interview) && interview.feedbackDeadline && new Date(interview.feedbackDeadline).getTime() < Date.now();
+   529→   529→                return (
+   530→   530→                  <Fragment key={interview.id}>
+   531→   531→                    <tr
+   532→   532→                      onClick={() => canFeedback ? openFeedbackForm(interview) : setExpandedId(isOpen ? null : interview.id)}
+   533→   533→                      className={`cursor-pointer transition-colors ${isOpen ? 'bg-green-50' : 'hover:bg-green-50/60'} ${interview.status === 'cancelled' ? 'opacity-60' : ''}`}
+   534→   534→                    >
+   535→   535→                      <td className="px-1 py-2">
+   536→   536→                        <FiChevronDown className={`w-3 h-3 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : '-rotate-90'}`} />
+   537→   537→                      </td>
+   538→   538→                      <td className="px-2.5 py-2">
+   539→   539→                        <div className="flex items-center gap-2">
+   540→   540→                          <span className={`w-7 h-7 rounded-full bg-gradient-to-br ${avatarColor(interview.candidateName || interview.id)} text-white text-[10px] font-extrabold flex items-center justify-center shrink-0`}>
+   541→   541→                            {initials(interview.candidateName)}
+   542→   542→                          </span>
+   543→   543→                          <div className="min-w-0">
+   544→   544→                            <p className="text-[11.5px] font-bold text-slate-800 truncate">{interview.candidateName || 'N/A'}</p>
+   545→   545→                            <p className="text-[10px] text-slate-400 truncate">{interview.candidateEmail || ''}</p>
+   546→   546→                          </div>
+   547→   547→                        </div>
+   548→   548→                      </td>
+   549→   549→                      <td className="px-2.5 py-2"><p className="text-[11.5px] font-semibold text-slate-700 truncate">{interview.jobTitle || '—'}</p></td>
+   550→   550→                      <td className="px-2.5 py-2">
+   551→   551→                        <span className="inline-flex items-center rounded-md border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-bold text-violet-700">
+   552→   552→                          {typeLabel(interview.type)}{interview.round ? ` · R${interview.round}` : ''}
+   553→   553→                        </span>
+   554→   554→                      </td>
+   555→   555→                      <td className="px-2.5 py-2">
+   556→   556→                        <p className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">{fmtWeekday(interview.date)}{interview.time ? ` · ${interview.time}` : ''}</p>
+   557→   557→                        <p className="text-[10px] text-slate-400">{interview.duration || 60} min · {interview.mode === 'onsite' ? 'Onsite' : interview.mode === 'phone' ? 'Phone' : 'Video'}</p>
+   558→   558→                        {isToday(interview) && interview.status === 'scheduled' && (
+   559→   559→                          <span className="inline-flex rounded border border-amber-200 bg-amber-50 px-1 py-px text-[9.5px] font-extrabold text-amber-700 mt-0.5">
+   560→   560→                            {countdownLabel(interview.date, interview.time) || 'today'}
+   561→   561→                          </span>
+   562→   562→                        )}
+   563→   563→                      </td>
+   564→   564→                      <td className="px-2.5 py-2">
+   565→   565→                        <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold ${CONFIRM_META[myst]?.cls || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+   566→   566→                          {CONFIRM_META[myst]?.label || myst}
+   567→   567→                        </span>
+   568→   568→                      </td>
+   569→   569→                      <td className="px-2.5 py-2">
+   570→   570→                        {mine?.hasFeedback && mine.feedbackRating != null ? (
+   571→   571→                          <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold ${REC_META[mine.feedbackRecommendation || '']?.cls || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+   572→   572→                            <FiStar className="w-2.5 h-2.5" />{mine.feedbackRating}/5 · {REC_META[mine.feedbackRecommendation || '']?.label || 'Submitted'}
+   573→   573→                          </span>
+   574→   574→                        ) : canFeedback && interview.status === 'completed' ? (
+   575→   575→                          <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold ${overdue ? 'bg-red-50 text-red-600 border-red-200' : 'bg-slate-100 text-slate-500 border-slate-200'}`}>
+   576→   576→                            {overdue ? 'Overdue' : 'Due'}
+   577→   577→                            {interview.feedbackDeadline ? ` · ${fmtDate(interview.feedbackDeadline)}` : ''}
+   578→   578→                          </span>
+   579→   579→                        ) : (
+   580→   580→                          <span className="text-[10.5px] text-slate-300">{myst === 'pending' && interview.status === 'scheduled' ? '— after reply' : '—'}</span>
+   581→   581→                        )}
+   582→   582→                      </td>
+   583→   583→                      <td className="px-2.5 py-2">
+   584→   584→                        <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${st.badge}`}>{st.label}</span>
+   585→   585→                      </td>
+   586→   586→                      <td className="px-2.5 py-2">
+   587→   587→                        <div className="flex gap-1.5 justify-end flex-wrap" onClick={e => e.stopPropagation()}>
+   588→   588→                          {canRespond && (
+   589→   589→                            <>
+   590→   590→                              <button onClick={() => handleRespond(interview.id, 'accept')} disabled={responding === interview.id} className={BTN_SOFT_GREEN}>
+   591→   591→                                <FiCheck className="w-3 h-3" /> Accept
+   592→   592→                              </button>
+   593→   593→                              <button onClick={() => setReasonDraft({ interviewId: interview.id, action: 'request_reschedule', reason: '' })} disabled={responding === interview.id} className={BTN_SOFT_BLUE}>
+   594→   594→                                <FiRefreshCw className="w-3 h-3" /> Different time
+   595→   595→                              </button>
+   596→   596→                              <button onClick={() => setReasonDraft({ interviewId: interview.id, action: 'decline', reason: '' })} disabled={responding === interview.id} className={BTN_SOFT_RED}>
+   597→   597→                                <FiX className="w-3 h-3" /> Decline
+   598→   598→                              </button>
+   599→   599→                            </>
+   600→   600→                          )}
+   601→   601→                          {interview.status === 'scheduled' && myst === 'accepted' && interview.meetingUrl && isToday(interview) && (
+   602→   602→                            <a href={interview.meetingUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 h-[26px] px-2.5 rounded-[7px] bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 transition">
+   603→   603→                              <FiVideo className="w-3 h-3" /> Join
+   604→   604→                            </a>
+   605→   605→                          )}
+   606→   606→                          {canFeedback && (
+   607→   607→                            <button onClick={() => openFeedbackForm(interview)} className="inline-flex items-center gap-1 h-[26px] px-2.5 rounded-[7px] bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 transition">
+   608→   608→                              <FiStar className="w-3 h-3" /> Submit Feedback
+   609→   609→                            </button>
+   610→   610→                          )}
+   611→   611→                          {mine?.hasFeedback && (
+   612→   612→                            <button onClick={() => setExpandedId(isOpen ? null : interview.id)} className={BTN_SOFT_BLUE}>View my feedback</button>
+   613→   613→                          )}
+   614→   614→                        </div>
+   615→   615→                      </td>
+   616→   616→                    </tr>
+   617→   617→
+   618→   618→                    {/* inline reason picker (decline / reschedule) */}
+   619→   619→                    {reasonDraft?.interviewId === interview.id && (
+   620→   620→                      <tr>
+   621→   621→                        <td colSpan={9} className="p-0 border-b border-slate-200">
+   622→   622→                          <div className="p-3" style={{ background: 'linear-gradient(180deg,#f0fdf4,#fff)' }} onClick={e => e.stopPropagation()}>
+   623→   623→                            <p className="text-[11px] font-bold text-slate-700 mb-2">
+   624→   624→                              Reason for {reasonDraft.action === 'decline' ? 'declining' : 'requesting a different time'} (required — sent to HR):
+   625→   625→                            </p>
+   626→   626→                            <div className="flex flex-wrap gap-1.5">
+   627→   627→                              {(reasonDraft.action === 'decline' ? DECLINE_REASONS : RESCHEDULE_REASONS).map(r => (
+   628→   628→                                <button
+   629→   629→                                  key={r}
+   630→   630→                                  onClick={() => setReasonDraft({ ...reasonDraft, reason: r })}
+   631→   631→                                  className={`rounded-[7px] border px-2.5 py-1.5 text-[10.5px] font-bold transition ${reasonDraft.reason === r ? 'bg-green-600 border-green-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:border-green-400'}`}
+   632→   632→                                >
+   633→   633→                                  {r}
+   634→   634→                                </button>
+   635→   635→                              ))}
+   636→   636→                            </div>
+   637→   637→                            <input
+   638→   638→                              value={reasonDraft.reason === 'Other' ? '' : reasonDraft.reason}
+   639→   639→                              onChange={e => setReasonDraft({ ...reasonDraft, reason: e.target.value })}
+   640→   640→                              placeholder="Or type a custom reason…"
+   641→   641→                              className={INPUT_CLS + ' mt-2'}
+   642→   642→                            />
+   643→   643→                            <div className="flex gap-2 justify-end mt-2">
+   644→   644→                              <button onClick={() => setReasonDraft(null)} className={BTN_GHOST}>Cancel</button>
+   645→   645→                              <button
+   646→   646→                                onClick={() => handleRespond(reasonDraft.interviewId, reasonDraft.action, reasonDraft.reason)}
+   647→   647→                                disabled={responding === interview.id || !reasonDraft.reason.trim()}
+   648→   648→                                className={BTN_PRI}
+   649→   649→                              >
+   650→   650→                                {responding === interview.id ? 'Sending…' : reasonDraft.action === 'decline' ? 'Decline Interview' : 'Request New Time'}
+   651→   651→                              </button>
+   652→   652→                            </div>
+   653→   653→                          </div>
+   654→   654→                        </td>
+   655→   655→                      </tr>
+   656→   656→                    )}
+   657→   657→
+   658→   658→                    {/* inline feedback form / my submitted feedback */}
+   659→   659→                    {isOpen && feedbackForm?.interviewId === interview.id && (() => (
+   660→   660→                      <tr>
+   661→   661→                        <td colSpan={9} className="p-0 border-b border-slate-200">
+   662→   662→                          <div className="p-3.5" style={{ background: 'linear-gradient(180deg,#f0fdf4,#fff)' }}>
+   663→   663→                            <h4 className="text-[11px] font-extrabold uppercase tracking-[0.5px] text-slate-500 mb-3 flex items-center gap-1.5">
+   664→   664→                              <FiStar className="w-3.5 h-3.5 text-violet-500" /> My feedback — {interview.candidateName} · {typeLabel(interview.type)} R{interview.round || 1}
+   665→   665→                            </h4>
+   666→   666→                            <div className="grid gap-2.5 md:grid-cols-3">
+   667→   667→                              {/* rating */}
+   668→   668→                              <div>
+   669→   669→                                <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Overall rating *</label>
+   670→   670→                                <div className="flex items-center gap-1">
+   671→   671→                                  {[1, 2, 3, 4, 5].map(n => (
+   672→   672→                                    <button key={n} onClick={() => setFeedbackForm({ ...feedbackForm, rating: String(n) })} className={`w-[22px] h-[22px] flex items-center justify-center transition ${Number(feedbackForm.rating) >= n ? 'text-amber-500' : 'text-slate-300 hover:text-amber-300'}`}>
+   673→   673→                                      <FiStar className={`w-[17px] h-[17px] ${Number(feedbackForm.rating) >= n ? 'fill-current' : ''}`} />
+   674→   674→                                    </button>
+   675→   675→                                  ))}
+   676→   676→                                  <span className="text-[11px] font-extrabold text-amber-600 ml-1.5">{feedbackForm.rating ? `${feedbackForm.rating}/5` : ''}</span>
+   677→   677→                                </div>
+   678→   678→                              </div>
+   679→   679→                              {/* recommendation */}
+   680→   680→                              <div className="md:col-span-2">
+   681→   681→                                <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Recommendation *</label>
+   682→   682→                                <div className="flex gap-1.5 flex-wrap">
+   683→   683→                                  {Object.entries(REC_META).map(([v, m]) => (
+   684→   684→                                    <button
+   685→   685→                                      key={v}
+   686→   686→                                      onClick={() => setFeedbackForm({ ...feedbackForm, recommendation: v })}
+   687→   687→                                      className={`rounded-[7px] border px-2.5 py-1.5 text-[10.5px] font-bold transition ${feedbackForm.recommendation === v ? 'bg-green-600 border-green-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:border-green-400'}`}
+   688→   688→                                    >
+   689→   689→                                      {m.label}
+   690→   690→                                    </button>
+   691→   691→                                  ))}
+   692→   692→                                </div>
+   693→   693→                              </div>
+   694→   694→                              {/* six skill selects */}
+   695→   695→                              {([
+   696→   696→                                ['technicalSkills', 'Technical skills', SKILL_OPTIONS],
+   697→   697→                                ['communication', 'Communication', SKILL_OPTIONS],
+   698→   698→                                ['problemSolving', 'Problem solving', SKILL_OPTIONS],
+   699→   699→                                ['experience', 'Experience depth', SKILL_OPTIONS],
+   700→   700→                                ['roleSuitability', 'Role suitability', FIT_OPTIONS],
+   701→   701→                                ['culturalFit', 'Cultural fit', SKILL_OPTIONS],
+   702→   702→                              ] as const).map(([field, label, options]) => (
+   703→   703→                                <div key={field}>
+   704→   704→                                  <label className="block text-[10px] font-extrabold text-slate-500 mb-1">{label}</label>
+   705→   705→                                  <select
+   706→   706→                                    value={feedbackForm[field]}
+   707→   707→                                    onChange={e => setFeedbackForm({ ...feedbackForm, [field]: e.target.value })}
+   708→   708→                                    className={INPUT_CLS}
+   709→   709→                                  >
+   710→   710→                                    {options.map(o => <option key={o} value={o === '—' ? '' : o}>{o}</option>)}
+   711→   711→                                  </select>
+   712→   712→                                </div>
+   713→   713→                              ))}
+   714→   714→                              {/* strengths + concerns */}
+   715→   715→                              <div className="md:col-span-3 grid gap-2.5 md:grid-cols-2">
+   716→   716→                                <div>
+   717→   717→                                  <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Strengths</label>
+   718→   718→                                  <textarea rows={2} value={feedbackForm.strengths} onChange={e => setFeedbackForm({ ...feedbackForm, strengths: e.target.value })} placeholder="What went well…" className="w-full rounded-[7px] border border-slate-300 bg-white px-2.5 py-2 text-[11px] text-slate-800 outline-none resize-none focus:border-green-500 focus:ring-2 focus:ring-green-500/15" />
+   719→   719→                                </div>
+   720→   720→                                <div>
+   721→   721→                                  <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Concerns</label>
+   722→   722→                                  <textarea rows={2} value={feedbackForm.concerns} onChange={e => setFeedbackForm({ ...feedbackForm, concerns: e.target.value })} placeholder="Risks or gaps…" className="w-full rounded-[7px] border border-slate-300 bg-white px-2.5 py-2 text-[11px] text-slate-800 outline-none resize-none focus:border-green-500 focus:ring-2 focus:ring-green-500/15" />
+   723→   723→                                </div>
+   724→   724→                              </div>
+   725→   725→                              {/* custom fields */}
+   726→   726→                              <div className="md:col-span-3">
+   727→   727→                                <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Custom fields</label>
+   728→   728→                                {feedbackForm.customFields.map((cf, idx) => (
+   729→   729→                                  <div key={idx} className="flex gap-1.5 mb-1.5">
+   730→   730→                                    <input
+   731→   731→                                      value={cf.name}
+   732→   732→                                      onChange={e => setFeedbackForm({ ...feedbackForm, customFields: feedbackForm.customFields.map((x, i) => i === idx ? { ...x, name: e.target.value } : x) })}
+   733→   733→                                      placeholder="Field name"
+   734→   734→                                      className={INPUT_CLS}
+   735→   735→                                      style={{ maxWidth: 180 }}
+   736→   736→                                    />
+   737→   737→                                    <input
+   738→   738→                                      value={cf.value}
+   739→   739→                                      onChange={e => setFeedbackForm({ ...feedbackForm, customFields: feedbackForm.customFields.map((x, i) => i === idx ? { ...x, value: e.target.value } : x) })}
+   740→   740→                                      placeholder="Value"
+   741→   741→                                      className={INPUT_CLS}
+   742→   742→                                    />
+   743→   743→                                    <button onClick={() => setFeedbackForm({ ...feedbackForm, customFields: feedbackForm.customFields.filter((_, i) => i !== idx) })} className="w-8 h-[32px] rounded-[7px] border border-slate-300 bg-white text-slate-400 hover:text-red-500 hover:border-red-300 flex items-center justify-center shrink-0">
+   744→   744→                                      <FiX className="w-3 h-3" />
+   745→   745→                                    </button>
+   746→   746→                                  </div>
+   747→   747→                                ))}
+   748→   748→                                <button onClick={() => setFeedbackForm({ ...feedbackForm, customFields: [...feedbackForm.customFields, { name: '', value: '' }] })} className="inline-flex items-center gap-1 text-[10.5px] font-bold text-green-700 hover:underline">
+   749→   749→                                  <FiPlus className="w-3 h-3" /> Add custom field
+   750→   750→                                </button>
+   751→   751→                              </div>
+   752→   752→                              {/* comments */}
+   753→   753→                              <div className="md:col-span-3">
+   754→   754→                                <label className="block text-[10px] font-extrabold text-slate-500 mb-1">Additional notes</label>
+   755→   755→                                <textarea rows={2} value={feedbackForm.comments} onChange={e => setFeedbackForm({ ...feedbackForm, comments: e.target.value })} placeholder="Anything else HR or the panel lead should know…" className="w-full rounded-[7px] border border-slate-300 bg-white px-2.5 py-2 text-[11px] text-slate-800 outline-none resize-none focus:border-green-500 focus:ring-2 focus:ring-green-500/15" />
+   756→   756→                              </div>
+   757→   757→                            </div>
+   758→   758→                            <div className="flex items-center gap-2 justify-end mt-3">
+   759→   759→                              <span className="text-[10px] text-slate-400 mr-auto">
+   760→   760→                                Visible to HR and the panel lead — never to the candidate
+   761→   761→                                {interview.feedbackDeadline ? ` · due ${fmtDate(interview.feedbackDeadline)}` : ''}
+   762→   762→                              </span>
+   763→   763→                              <button onClick={() => { setFeedbackForm(null); setExpandedId(null); }} className={BTN_GHOST}>Cancel</button>
+   764→   764→                              <button onClick={handleSubmitFeedback} disabled={submittingFeedback} className={BTN_PRI}>
+   765→   765→                                <FiCheck className="w-3 h-3" /> {submittingFeedback ? 'Submitting…' : 'Submit Feedback'}
+   766→   766→                              </button>
+   767→   767→                            </div>
+   768→   768→                          </div>
+   769→   769→                        </td>
+   770→   770→                      </tr>
+   771→   771→                    ))()}
+   772→   772→
+   773→   773→                    {/* view my submitted feedback */}
+   774→   774→                    {isOpen && feedbackForm?.interviewId !== interview.id && mine?.hasFeedback && (() => (
+   775→   775→                      <tr>
+   776→   776→                        <td colSpan={9} className="p-0 border-b border-slate-200">
+   777→   777→                          <div className="p-3.5" style={{ background: 'linear-gradient(180deg,#f0fdf4,#fff)' }}>
+   778→   778→                            <div className="flex items-center gap-2 mb-2">
+   779→   779→                              <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-extrabold ${REC_META[mine.feedbackRecommendation || '']?.cls || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+   780→   780→                                <FiStar className="w-3 h-3" />{mine.feedbackRating || '—'}/5 · {REC_META[mine.feedbackRecommendation || '']?.label || 'Feedback'}
+   781→   781→                              </span>
+   782→   782→                              <span className="text-[10.5px] text-slate-400">submitted</span>
+   783→   783→                            </div>
+   784→   784→                            <p className="text-[11px] text-slate-500 leading-relaxed">
+   785→   785→                              Your feedback is recorded and visible to HR and the panel lead. Contact HR if something needs correcting.
+   786→   786→                            </p>
+   787→   787→                          </div>
+   788→   788→                        </td>
+   789→   789→                      </tr>
+   790→   790→                    ))()}
+   791→   791→                  </Fragment>
+   792→   792→                );
+   793→   793→              })}
+   794→   794→            </tbody>
+   795→   795→          </table>
+   796→   796→        </div>
+   797→   797→        <div className="flex items-center justify-between px-3.5 py-1.5 border-t border-slate-200 bg-white text-[10.5px] text-slate-400 shrink-0">
+   798→   798→          <span>Showing <b className="text-slate-600">{sorted.length}</b> of <b className="text-slate-600">{interviews.length}</b> assignments</span>
+   799→   799→          <span>Feedback is visible to HR and the panel lead — never to the candidate</span>
+   800→   800→        </div>
+   801→   801→      </div>
+   802→   802→    </div>
+   803→   803→  );
+   804→   804→}
+   805→   805→

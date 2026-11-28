@@ -1,0 +1,601 @@
+     1→"use client";
+     2→
+     3→import { Fragment, useState } from "react";
+     4→import {
+     5→  CalendarDays,
+     6→  Check,
+     7→  CheckCircle2,
+     8→  Clock,
+     9→  Hourglass,
+    10→  MapPin,
+    11→  Phone,
+    12→  RefreshCcw,
+    13→  Star,
+    14→  Video,
+    15→  X,
+    16→  type LucideIcon,
+    17→} from "lucide-react";
+    18→
+    19→import { Badge } from "@/components/ui/badge";
+    20→import { Button } from "@/components/ui/button";
+    21→import { Card, CardContent } from "@/components/ui/card";
+    22→import {
+    23→  Dialog,
+    24→  DialogContent,
+    25→  DialogDescription,
+    26→  DialogFooter,
+    27→  DialogHeader,
+    28→  DialogTitle,
+    29→} from "@/components/ui/dialog";
+    30→import { Label } from "@/components/ui/label";
+    31→import {
+    32→  Select,
+    33→  SelectContent,
+    34→  SelectItem,
+    35→  SelectTrigger,
+    36→  SelectValue,
+    37→} from "@/components/ui/select";
+    38→import { Textarea } from "@/components/ui/textarea";
+    39→import { useToast } from "@/hooks/use-toast";
+    40→import {
+    41→  CONFIRMATION_META,
+    42→  avatarClassFor,
+    43→  initialsOf,
+    44→} from "@/components/hrms/status-config";
+    45→import {
+    46→  CONFIRMATION_LABELS,
+    47→  CURRENT_USER,
+    48→  MODE_LABELS,
+    49→  TYPE_LABELS,
+    50→  fmtDate,
+    51→  fmtTimeRange,
+    52→  isUpcoming,
+    53→  ivDateTime,
+    54→  whenLabel,
+    55→  type Interview,
+    56→  type InterviewMode,
+    57→} from "@/lib/interviews";
+    58→import { cn } from "@/lib/utils";
+    59→
+    60→const MODE_ICON: Record<InterviewMode, LucideIcon> = {
+    61→  online: Video,
+    62→  onsite: MapPin,
+    63→  phone: Phone,
+    64→};
+    65→
+    66→/* ── "Next up" hero — the one interview that needs attention now ── */
+    67→
+    68→function NextUpHero({ interview }: { interview: Interview }) {
+    69→  const start = ivDateTime(interview);
+    70→  const minsUntil = Math.round((start.getTime() - Date.now()) / 60000);
+    71→  const countdown =
+    72→    minsUntil <= 0
+    73→      ? "Starting now"
+    74→      : minsUntil < 60
+    75→        ? `Starts in ${minsUntil} minutes`
+    76→        : minsUntil < 24 * 60
+    77→          ? `Starts in ${Math.floor(minsUntil / 60)} hours ${minsUntil % 60} minutes`
+    78→          : whenLabel(interview);
+    79→
+    80→  return (
+    81→    <Card className="overflow-hidden border-primary/30 bg-gradient-to-r from-primary/10 via-card to-card">
+    82→      <CardContent className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between">
+    83→        <div className="flex items-center gap-4">
+    84→          <span
+    85→            className={cn(
+    86→              "flex size-12 shrink-0 items-center justify-center rounded-full text-sm font-bold",
+    87→              avatarClassFor(interview.candidateName)
+    88→            )}
+    89→            aria-hidden
+    90→          >
+    91→            {initialsOf(interview.candidateName)}
+    92→          </span>
+    93→          <div>
+    94→            <p className="text-xs font-semibold tracking-wide text-primary uppercase">Next Up — My Interview</p>
+    95→            <p className="mt-0.5 text-base font-bold whitespace-nowrap">{interview.candidateName}</p>
+    96→            <p className="text-sm whitespace-nowrap text-muted-foreground">
+    97→              {interview.jobTitle} · Round {interview.round} ({TYPE_LABELS[interview.type]})
+    98→            </p>
+    99→            <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+   100→              <span className="whitespace-nowrap">{fmtDate(interview)}</span>
+   101→              <span className="whitespace-nowrap">{fmtTimeRange(interview)}</span>
+   102→              <Badge variant="outline" className="w-fit whitespace-nowrap border-primary/30 bg-primary/10 text-primary">
+   103→                <Clock className="size-3" aria-hidden />
+   104→                {countdown}
+   105→              </Badge>
+   106→            </p>
+   107→          </div>
+   108→        </div>
+   109→        <div className="flex shrink-0 flex-wrap gap-2">
+   110→          {interview.meetingUrl && (
+   111→            <Button asChild className="whitespace-nowrap">
+   112→              <a href={interview.meetingUrl} target="_blank" rel="noreferrer">
+   113→                <Video className="size-4" aria-hidden />
+   114→                Join Call
+   115→              </a>
+   116→            </Button>
+   117→          )}
+   118→          <Button variant="outline" className="whitespace-nowrap">
+   119→            <CalendarDays className="size-4" aria-hidden />
+   120→            View Candidate Profile
+   121→          </Button>
+   122→        </div>
+   123→      </CardContent>
+   124→    </Card>
+   125→  );
+   126→}
+   127→
+   128→/* ── Star rating — mock feedback ── */
+   129→
+   130→function StarRating({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+   131→  return (
+   132→    <div className="flex items-center gap-1" role="radiogroup" aria-label="Candidate rating">
+   133→      {[1, 2, 3, 4, 5].map((star) => (
+   134→        <button
+   135→          key={star}
+   136→          type="button"
+   137→          role="radio"
+   138→          aria-checked={value === star}
+   139→          aria-label={`${star} star${star > 1 ? "s" : ""}`}
+   140→          onClick={() => onChange(star)}
+   141→          className="rounded p-0.5 transition hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+   142→        >
+   143→          <Star
+   144→            className={cn("size-6", star <= value ? "fill-amber-400 text-amber-400" : "text-muted-foreground/40")}
+   145→            aria-hidden
+   146→          />
+   147→        </button>
+   148→      ))}
+   149→    </div>
+   150→  );
+   151→}
+   152→
+   153→/* ── Feedback badge cell ── */
+   154→
+   155→function FeedbackCell({ interview, given }: { interview: Interview; given: { rating: number } | null }) {
+   156→  if (interview.status === "completed") {
+   157→    return given ? (
+   158→      <Badge
+   159→        variant="outline"
+   160→        className="whitespace-nowrap border-emerald-200 bg-emerald-50 font-semibold text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300"
+   161→      >
+   162→        <Star className="size-3" aria-hidden />
+   163→        Given ({given.rating}★)
+   164→      </Badge>
+   165→    ) : (
+   166→      <Badge
+   167→        variant="outline"
+   168→        className="whitespace-nowrap border-amber-200 bg-amber-50 font-semibold text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300"
+   169→      >
+   170→        <Clock className="size-3" aria-hidden />
+   171→        Due
+   172→      </Badge>
+   173→    );
+   174→  }
+   175→  if (interview.status === "scheduled" || interview.status === "rescheduled") {
+   176→    return (
+   177→      <Badge variant="outline" className="whitespace-nowrap border-border bg-muted font-medium text-muted-foreground">
+   178→        After Interview
+   179→      </Badge>
+   180→    );
+   181→  }
+   182→  return <span className="text-sm text-muted-foreground">—</span>;
+   183→}
+   184→
+   185→/* ── Main panel ── */
+   186→
+   187→export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
+   188→  const { toast } = useToast();
+   189→  const [feedbackTarget, setFeedbackTarget] = useState<Interview | null>(null);
+   190→  const [rating, setRating] = useState(0);
+   191→  const [recommendation, setRecommendation] = useState("");
+   192→  const [comments, setComments] = useState("");
+   193→  /** Interview ids whose feedback was submitted in this session — keeps the UI in sync after submit. */
+   194→  const [given, setGiven] = useState<Record<string, { rating: number }>>({});
+   195→
+   196→  const myMember = (iv: Interview) =>
+   197→    iv.panelMembers.find((p) => p.name === CURRENT_USER) || iv.panelMembers[0];
+   198→
+   199→  /** Effective feedback state — pre-existing mock data or submitted this session. */
+   200→  const feedbackFor = (iv: Interview): { rating: number } | null => {
+   201→    if (given[iv.id]) return given[iv.id];
+   202→    const me = myMember(iv);
+   203→    return me?.hasFeedback ? { rating: me.feedbackRating ?? 0 } : null;
+   204→  };
+   205→
+   206→  const sorted = [...interviews].sort((a, b) => ivDateTime(a).getTime() - ivDateTime(b).getTime());
+   207→
+   208→  const upcoming = interviews
+   209→    .filter((iv) => isUpcoming(iv) && myMember(iv)?.confirmationStatus === "accepted")
+   210→    .sort((a, b) => ivDateTime(a).getTime() - ivDateTime(b).getTime());
+   211→  const nextUp = upcoming[0] ?? null;
+   212→
+   213→  const needsResponse = interviews.filter(
+   214→    (iv) => (iv.status === "scheduled" || iv.status === "rescheduled") && myMember(iv)?.confirmationStatus === "pending"
+   215→  ).length;
+   216→  const feedbackDue = interviews.filter(
+   217→    (iv) => iv.status === "completed" && !feedbackFor(iv)
+   218→  ).length;
+   219→
+   220→  const openFeedback = (iv: Interview) => {
+   221→    setFeedbackTarget(iv);
+   222→    setRating(0);
+   223→    setRecommendation("");
+   224→    setComments("");
+   225→  };
+   226→
+   227→  const submitFeedback = () => {
+   228→    if (!rating) {
+   229→      toast({ title: "Rating required", description: "Please select a star rating before submitting.", variant: "destructive" });
+   230→      return;
+   231→    }
+   232→    if (!recommendation) {
+   233→      toast({ title: "Recommendation required", description: "Please select a recommendation before submitting.", variant: "destructive" });
+   234→      return;
+   235→    }
+   236→    if (feedbackTarget) {
+   237→      setGiven((prev) => ({ ...prev, [feedbackTarget.id]: { rating } }));
+   238→    }
+   239→    setFeedbackTarget(null);
+   240→    toast({
+   241→      title: "Feedback submitted",
+   242→      description: `Your feedback for ${feedbackTarget?.candidateName} has been recorded.`,
+   243→    });
+   244→  };
+   245→
+   246→  const respond = (iv: Interview, action: "accepted" | "declined" | "requested_reschedule") => {
+   247→    toast({
+   248→      title:
+   249→        action === "accepted"
+   250→          ? "Interview accepted"
+   251→          : action === "declined"
+   252→            ? "Interview declined"
+   253→            : "Reschedule requested",
+   254→      description:
+   255→        action === "accepted"
+   256→          ? `You will be reminded before ${iv.candidateName}'s interview.`
+   257→          : "The HR team has been notified.",
+   258→    });
+   259→  };
+   260→
+   261→  return (
+   262→    <div className="flex flex-col gap-5">
+   263→      {/* Quick summary */}
+   264→      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+   265→        <div className="flex items-center gap-3 rounded-xl border border-border bg-card p-4">
+   266→          <span className="flex size-9 items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800">
+   267→            <CalendarDays className="size-4 text-slate-600" aria-hidden />
+   268→          </span>
+   269→          <div>
+   270→            <p className="text-xs text-muted-foreground">Total Assignments</p>
+   271→            <p className="text-xl font-bold tabular-nums">{interviews.length}</p>
+   272→          </div>
+   273→        </div>
+   274→        <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900 dark:bg-amber-950/50">
+   275→          <span className="flex size-9 items-center justify-center rounded-lg bg-amber-100 dark:bg-amber-900">
+   276→            <Hourglass className="size-4 text-amber-600" aria-hidden />
+   277→          </span>
+   278→          <div>
+   279→            <p className="text-xs text-amber-800 dark:text-amber-300">Needs My Response</p>
+   280→            <p className="text-xl font-bold tabular-nums text-amber-900 dark:text-amber-200">{needsResponse}</p>
+   281→          </div>
+   282→        </div>
+   283→        <div className="flex items-center gap-3 rounded-xl border border-purple-200 bg-purple-50 p-4 dark:border-purple-900 dark:bg-purple-950/50">
+   284→          <span className="flex size-9 items-center justify-center rounded-lg bg-purple-100 dark:bg-purple-900">
+   285→            <Star className="size-4 text-purple-600" aria-hidden />
+   286→          </span>
+   287→          <div>
+   288→            <p className="text-xs text-purple-800 dark:text-purple-300">Feedback Due</p>
+   289→            <p className="text-xl font-bold tabular-nums text-purple-900 dark:text-purple-200">{feedbackDue}</p>
+   290→          </div>
+   291→        </div>
+   292→      </div>
+   293→
+   294→      {/* Next up hero */}
+   295→      {nextUp ? (
+   296→        <NextUpHero interview={nextUp} />
+   297→      ) : (
+   298→        <Card>
+   299→          <CardContent className="flex items-center gap-3 p-5 text-sm text-muted-foreground">
+   300→            <CheckCircle2 className="size-5 text-emerald-500" aria-hidden />
+   301→            No upcoming interviews assigned to you right now.
+   302→          </CardContent>
+   303→        </Card>
+   304→      )}
+   305→
+   306→      {/* Assignments table */}
+   307→      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+   308→        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-3">
+   309→          <h3 className="text-sm font-semibold">My Interview Assignments</h3>
+   310→          <p className="text-xs text-muted-foreground">{interviews.length} interviews</p>
+   311→        </div>
+   312→
+   313→        {/* Desktop table */}
+   314→        <div className="hidden xl:block">
+   315→          <div className="overflow-x-auto">
+   316→            <table className="w-full border-collapse">
+   317→              <thead>
+   318→                <tr className="border-b border-border bg-muted/50">
+   319→                  {["Candidate", "Round", "Date & Time", "Mode", "My Response", "Feedback"].map((header) => (
+   320→                    <th
+   321→                      key={header}
+   322→                      scope="col"
+   323→                      className="whitespace-nowrap px-3 py-3 text-left text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+   324→                    >
+   325→                      {header}
+   326→                    </th>
+   327→                  ))}
+   328→                  <th scope="col" className="px-3 py-3 text-right text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+   329→                    <span className="sr-only">Actions</span>
+   330→                  </th>
+   331→                </tr>
+   332→              </thead>
+   333→              <tbody>
+   334→                {sorted.map((iv) => {
+   335→                  const me = myMember(iv);
+   336→                  const confirmMeta = CONFIRMATION_META[me?.confirmationStatus ?? "pending"];
+   337→                  const ConfirmIcon = confirmMeta.icon;
+   338→                  const ModeIcon = MODE_ICON[iv.mode];
+   339→                  const canJoin =
+   340→                    iv.status === "scheduled" &&
+   341→                    !!iv.meetingUrl &&
+   342→                    me?.confirmationStatus === "accepted" &&
+   343→                    whenLabel(iv) === "Today";
+   344→
+   345→                  return (
+   346→                    <tr key={iv.id} className="border-b border-border last:border-b-0">
+   347→                      {/* Candidate */}
+   348→                      <td className="px-3 py-3.5 align-middle">
+   349→                        <div className="flex items-center gap-3">
+   350→                          <span
+   351→                            className={cn(
+   352→                              "flex size-9 shrink-0 items-center justify-center rounded-full text-xs font-bold",
+   353→                              avatarClassFor(iv.candidateName)
+   354→                            )}
+   355→                            aria-hidden
+   356→                          >
+   357→                            {initialsOf(iv.candidateName)}
+   358→                          </span>
+   359→                          <div className="min-w-0">
+   360→                            <p className="max-w-[170px] truncate text-sm font-semibold whitespace-nowrap" title={iv.candidateName}>
+   361→                              {iv.candidateName}
+   362→                            </p>
+   363→                            <p className="max-w-[170px] truncate text-xs whitespace-nowrap text-muted-foreground" title={iv.jobTitle}>
+   364→                              {iv.jobTitle}
+   365→                            </p>
+   366→                          </div>
+   367→                        </div>
+   368→                      </td>
+   369→                      {/* Round */}
+   370→                      <td className="px-3 py-3.5 align-middle">
+   371→                        <span className="whitespace-nowrap text-sm font-medium">
+   372→                          Round {iv.round}
+   373→                          <span className="ml-1.5 text-xs text-muted-foreground">{TYPE_LABELS[iv.type]}</span>
+   374→                        </span>
+   375→                      </td>
+   376→                      {/* Date & time */}
+   377→                      <td className="px-3 py-3.5 align-middle">
+   378→                        <div className="flex flex-col gap-0.5">
+   379→                          <span className="text-sm font-medium whitespace-nowrap">{fmtDate(iv)}</span>
+   380→                          <span className="text-xs whitespace-nowrap text-muted-foreground">
+   381→                            {fmtTimeRange(iv)}
+   382→                            <span className="ml-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium">{whenLabel(iv)}</span>
+   383→                          </span>
+   384→                        </div>
+   385→                      </td>
+   386→                      {/* Mode */}
+   387→                      <td className="px-3 py-3.5 align-middle">
+   388→                        <span className="flex items-center gap-1.5 whitespace-nowrap text-sm font-medium">
+   389→                          <ModeIcon className="size-3.5 text-muted-foreground" aria-hidden />
+   390→                          {MODE_LABELS[iv.mode]}
+   391→                        </span>
+   392→                      </td>
+   393→                      {/* My response */}
+   394→                      <td className="px-3 py-3.5 align-middle">
+   395→                        <Badge variant="outline" className={cn("gap-1 whitespace-nowrap font-semibold", confirmMeta.badgeClass)}>
+   396→                          <ConfirmIcon className="size-3" aria-hidden />
+   397→                          {CONFIRMATION_LABELS[me?.confirmationStatus ?? "pending"]}
+   398→                        </Badge>
+   399→                      </td>
+   400→                      {/* Feedback */}
+   401→                      <td className="px-3 py-3.5 align-middle">
+   402→                        <FeedbackCell interview={iv} given={feedbackFor(iv)} />
+   403→                      </td>
+   404→                      {/* Actions */}
+   405→                      <td className="px-3 py-3.5 text-right align-middle">
+   406→                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+   407→                          {me?.confirmationStatus === "pending" && (iv.status === "scheduled" || iv.status === "rescheduled") && (
+   408→                            <>
+   409→                              <Button size="sm" onClick={() => respond(iv, "accepted")} className="whitespace-nowrap">
+   410→                                <Check className="size-4" aria-hidden />
+   411→                                Accept
+   412→                              </Button>
+   413→                              <Button size="sm" variant="outline" onClick={() => respond(iv, "declined")} className="whitespace-nowrap">
+   414→                                <X className="size-4" aria-hidden />
+   415→                                Decline
+   416→                              </Button>
+   417→                              <Button size="sm" variant="outline" onClick={() => respond(iv, "requested_reschedule")} className="whitespace-nowrap">
+   418→                                <RefreshCcw className="size-4" aria-hidden />
+   419→                                Reschedule
+   420→                              </Button>
+   421→                            </>
+   422→                          )}
+   423→                          {canJoin && (
+   424→                            <Button asChild size="sm" className="whitespace-nowrap">
+   425→                              <a href={iv.meetingUrl!} target="_blank" rel="noreferrer">
+   426→                                <Video className="size-4" aria-hidden />
+   427→                                Join Call
+   428→                              </a>
+   429→                            </Button>
+   430→                          )}
+   431→                          {iv.status === "completed" && !feedbackFor(iv) && (
+   432→                            <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
+   433→                              <Star className="size-4" aria-hidden />
+   434→                              Submit Feedback
+   435→                            </Button>
+   436→                          )}
+   437→                        </div>
+   438→                      </td>
+   439→                    </tr>
+   440→                  );
+   441→                })}
+   442→              </tbody>
+   443→            </table>
+   444→          </div>
+   445→        </div>
+   446→
+   447→        {/* Mobile / tablet cards */}
+   448→        <div className="divide-y divide-border xl:hidden">
+   449→          {sorted.map((iv) => {
+   450→            const me = myMember(iv);
+   451→            const confirmMeta = CONFIRMATION_META[me?.confirmationStatus ?? "pending"];
+   452→            const ConfirmIcon = confirmMeta.icon;
+   453→            const ModeIcon = MODE_ICON[iv.mode];
+   454→            const canJoin =
+   455→              iv.status === "scheduled" &&
+   456→              !!iv.meetingUrl &&
+   457→              me?.confirmationStatus === "accepted" &&
+   458→              whenLabel(iv) === "Today";
+   459→
+   460→            return (
+   461→              <div key={iv.id} className="p-4">
+   462→                <div className="flex items-start justify-between gap-3">
+   463→                  <div className="flex min-w-0 items-center gap-3">
+   464→                    <span
+   465→                      className={cn(
+   466→                        "flex size-10 shrink-0 items-center justify-center rounded-full text-xs font-bold",
+   467→                        avatarClassFor(iv.candidateName)
+   468→                      )}
+   469→                      aria-hidden
+   470→                    >
+   471→                      {initialsOf(iv.candidateName)}
+   472→                    </span>
+   473→                    <div className="min-w-0">
+   474→                      <p className="truncate text-sm font-semibold">{iv.candidateName}</p>
+   475→                      <p className="truncate text-xs text-muted-foreground">{iv.jobTitle}</p>
+   476→                    </div>
+   477→                  </div>
+   478→                  <Badge variant="outline" className={cn("shrink-0 whitespace-nowrap font-semibold", confirmMeta.badgeClass)}>
+   479→                    <ConfirmIcon className="size-3" aria-hidden />
+   480→                    {CONFIRMATION_LABELS[me?.confirmationStatus ?? "pending"]}
+   481→                  </Badge>
+   482→                </div>
+   483→
+   484→                <dl className="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
+   485→                  <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
+   486→                    <dt className="text-xs text-muted-foreground">Round</dt>
+   487→                    <dd className="whitespace-nowrap font-medium">
+   488→                      Round {iv.round} · {TYPE_LABELS[iv.type]}
+   489→                    </dd>
+   490→                  </div>
+   491→                  <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
+   492→                    <dt className="text-xs text-muted-foreground">Date</dt>
+   493→                    <dd className="whitespace-nowrap font-medium">{fmtDate(iv)}</dd>
+   494→                  </div>
+   495→                  <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
+   496→                    <dt className="text-xs text-muted-foreground">Time</dt>
+   497→                    <dd className="whitespace-nowrap font-medium">{fmtTimeRange(iv)}</dd>
+   498→                  </div>
+   499→                  <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
+   500→                    <dt className="text-xs text-muted-foreground">Mode</dt>
+   501→                    <dd className="flex items-center gap-1 whitespace-nowrap font-medium">
+   502→                      <ModeIcon className="size-3.5 text-muted-foreground" aria-hidden />
+   503→                      {MODE_LABELS[iv.mode]}
+   504→                    </dd>
+   505→                  </div>
+   506→                </dl>
+   507→
+   508→                <div className="mt-3 flex flex-wrap items-center gap-2">
+   509→                  {me?.confirmationStatus === "pending" && (iv.status === "scheduled" || iv.status === "rescheduled") && (
+   510→                    <>
+   511→                      <Button size="sm" onClick={() => respond(iv, "accepted")} className="whitespace-nowrap">
+   512→                        <Check className="size-4" aria-hidden />
+   513→                        Accept
+   514→                      </Button>
+   515→                      <Button size="sm" variant="outline" onClick={() => respond(iv, "declined")} className="whitespace-nowrap">
+   516→                        <X className="size-4" aria-hidden />
+   517→                        Decline
+   518→                      </Button>
+   519→                      <Button size="sm" variant="outline" onClick={() => respond(iv, "requested_reschedule")} className="whitespace-nowrap">
+   520→                        <RefreshCcw className="size-4" aria-hidden />
+   521→                        Reschedule
+   522→                      </Button>
+   523→                    </>
+   524→                  )}
+   525→                  {canJoin && (
+   526→                    <Button asChild size="sm" className="whitespace-nowrap">
+   527→                      <a href={iv.meetingUrl!} target="_blank" rel="noreferrer">
+   528→                        <Video className="size-4" aria-hidden />
+   529→                        Join Call
+   530→                      </a>
+   531→                    </Button>
+   532→                  )}
+   533→                  {iv.status === "completed" && !feedbackFor(iv) && (
+   534→                    <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
+   535→                      <Star className="size-4" aria-hidden />
+   536→                      Submit Feedback
+   537→                    </Button>
+   538→                  )}
+   539→                </div>
+   540→              </div>
+   541→            );
+   542→          })}
+   543→        </div>
+   544→      </div>
+   545→
+   546→      {/* Feedback dialog (mock) */}
+   547→      <Dialog open={!!feedbackTarget} onOpenChange={(open) => !open && setFeedbackTarget(null)}>
+   548→        <DialogContent className="sm:max-w-lg">
+   549→          <DialogHeader>
+   550→            <DialogTitle>Submit Interview Feedback</DialogTitle>
+   551→            <DialogDescription className="whitespace-nowrap">
+   552→              {feedbackTarget
+   553→                ? `${feedbackTarget.candidateName} — ${feedbackTarget.jobTitle}, Round ${feedbackTarget.round}`
+   554→                : ""}
+   555→            </DialogDescription>
+   556→          </DialogHeader>
+   557→
+   558→          <div className="flex flex-col gap-5">
+   559→            <div>
+   560→              <Label className="mb-1.5 block">Overall Rating</Label>
+   561→              <StarRating value={rating} onChange={setRating} />
+   562→            </div>
+   563→            <div>
+   564→              <Label htmlFor="recommendation">Recommendation</Label>
+   565→              <Select value={recommendation} onValueChange={setRecommendation}>
+   566→                <SelectTrigger id="recommendation" className="mt-1.5 w-full">
+   567→                  <SelectValue placeholder="Select a recommendation" />
+   568→                </SelectTrigger>
+   569→                <SelectContent>
+   570→                  {["Strong Hire", "Hire", "Hold", "Next Round", "Reject"].map((opt) => (
+   571→                    <SelectItem key={opt} value={opt} className="whitespace-nowrap">
+   572→                      {opt}
+   573→                    </SelectItem>
+   574→                  ))}
+   575→                </SelectContent>
+   576→              </Select>
+   577→            </div>
+   578→            <div>
+   579→              <Label htmlFor="comments">Comments</Label>
+   580→              <Textarea
+   581→                id="comments"
+   582→                value={comments}
+   583→                onChange={(e) => setComments(e.target.value)}
+   584→                placeholder="Share your observations about the candidate..."
+   585→                className="mt-1.5 min-h-24 resize-y"
+   586→              />
+   587→            </div>
+   588→          </div>
+   589→
+   590→          <DialogFooter className="gap-2 sm:gap-0">
+   591→            <Button variant="outline" onClick={() => setFeedbackTarget(null)}>
+   592→              Cancel
+   593→            </Button>
+   594→            <Button onClick={submitFeedback}>Submit Feedback</Button>
+   595→          </DialogFooter>
+   596→        </DialogContent>
+   597→      </Dialog>
+   598→    </div>
+   599→  );
+   600→}
+   601→
