@@ -152,15 +152,15 @@ function StarRating({ value, onChange }: { value: number; onChange: (v: number) 
 
 /* ── Feedback badge cell ── */
 
-function FeedbackCell({ interview, mine }: { interview: Interview; mine: Interview["panelMembers"][number] | undefined }) {
+function FeedbackCell({ interview, given }: { interview: Interview; given: { rating: number } | null }) {
   if (interview.status === "completed") {
-    return mine?.hasFeedback ? (
+    return given ? (
       <Badge
         variant="outline"
         className="whitespace-nowrap border-emerald-200 bg-emerald-50 font-semibold text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300"
       >
         <Star className="size-3" aria-hidden />
-        Given ({mine.feedbackRating ?? "–"}★)
+        Given ({given.rating}★)
       </Badge>
     ) : (
       <Badge
@@ -190,9 +190,18 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
   const [rating, setRating] = useState(0);
   const [recommendation, setRecommendation] = useState("");
   const [comments, setComments] = useState("");
+  /** Interview ids whose feedback was submitted in this session — keeps the UI in sync after submit. */
+  const [given, setGiven] = useState<Record<string, { rating: number }>>({});
 
   const myMember = (iv: Interview) =>
     iv.panelMembers.find((p) => p.name === CURRENT_USER) || iv.panelMembers[0];
+
+  /** Effective feedback state — pre-existing mock data or submitted this session. */
+  const feedbackFor = (iv: Interview): { rating: number } | null => {
+    if (given[iv.id]) return given[iv.id];
+    const me = myMember(iv);
+    return me?.hasFeedback ? { rating: me.feedbackRating ?? 0 } : null;
+  };
 
   const sorted = [...interviews].sort((a, b) => ivDateTime(a).getTime() - ivDateTime(b).getTime());
 
@@ -205,7 +214,7 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
     (iv) => (iv.status === "scheduled" || iv.status === "rescheduled") && myMember(iv)?.confirmationStatus === "pending"
   ).length;
   const feedbackDue = interviews.filter(
-    (iv) => iv.status === "completed" && !myMember(iv)?.hasFeedback
+    (iv) => iv.status === "completed" && !feedbackFor(iv)
   ).length;
 
   const openFeedback = (iv: Interview) => {
@@ -223,6 +232,9 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
     if (!recommendation) {
       toast({ title: "Recommendation required", description: "Please select a recommendation before submitting.", variant: "destructive" });
       return;
+    }
+    if (feedbackTarget) {
+      setGiven((prev) => ({ ...prev, [feedbackTarget.id]: { rating } }));
     }
     setFeedbackTarget(null);
     toast({
@@ -387,7 +399,7 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
                       </td>
                       {/* Feedback */}
                       <td className="px-3 py-3.5 align-middle">
-                        <FeedbackCell interview={iv} mine={me} />
+                        <FeedbackCell interview={iv} given={feedbackFor(iv)} />
                       </td>
                       {/* Actions */}
                       <td className="px-3 py-3.5 text-right align-middle">
@@ -416,7 +428,7 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
                               </a>
                             </Button>
                           )}
-                          {iv.status === "completed" && !me?.hasFeedback && (
+                          {iv.status === "completed" && !feedbackFor(iv) && (
                             <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
                               <Star className="size-4" aria-hidden />
                               Submit Feedback
@@ -518,7 +530,7 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
                       </a>
                     </Button>
                   )}
-                  {iv.status === "completed" && !me?.hasFeedback && (
+                  {iv.status === "completed" && !feedbackFor(iv) && (
                     <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
                       <Star className="size-4" aria-hidden />
                       Submit Feedback

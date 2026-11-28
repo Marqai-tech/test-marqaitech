@@ -350,15 +350,25 @@ export const ALL_INTERVIEWS: Interview[] = [
     panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "pending")],
     hrDecision: null,
   },
-  /* ── Ritika Agarwal — HR Executive — decision pending ── */
+  /* ── Ritika Agarwal — HR Executive — decision pending, MY feedback due ── */
   {
     id: "INT-1009", jobApplicationId: "APP-206", candidateName: "Ritika Agarwal",
     candidateEmail: "ritika.a@mail.com", jobTitle: "HR Executive",
     type: "hr", round: 1, planTotal: 2, ...slot(-1, 16, 30), duration: 30, mode: "online",
     location: null, meetingUrl: "https://meet.example.com/ritika-hr",
     status: "completed",
-    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "accepted", true, 4, "hire")],
+    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "accepted", false)],
     hrDecision: null, // decision pending
+  },
+  /* ── Deepesh Gupta — Business Analyst — my feedback already given ── */
+  {
+    id: "INT-1013", jobApplicationId: "APP-209", candidateName: "Deepesh Gupta",
+    candidateEmail: "deepesh.g@mail.com", jobTitle: "Business Analyst",
+    type: "hr", round: 1, planTotal: 2, ...slot(-5, 15, 0), duration: 30, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/deepesh-hr",
+    status: "completed",
+    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "accepted", true, 5, "strong_hire")],
+    hrDecision: "offer",
   },
   /* ── Manoj Tiwari — Sales Development Representative ── */
   {
