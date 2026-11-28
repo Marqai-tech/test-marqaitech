@@ -1,0 +1,1153 @@
+     1→'use client';
+     2→
+     3→/**
+     4→ * Find Candidates — recruitment screening screen (redesigned).
+     5→ *
+     6→ * Scope of this screen ONLY: candidate discovery, resume review, screening,
+     7→ * shortlisting and rejection. Interview scheduling, offers, preboarding and
+     8→ * BGV live in their own modules and are never started from here.
+     9→ *
+    10→ * Layout (viewport-fit, no horizontal scrolling):
+    11→ *   - Header: breadcrumb, title, subtitle, Refresh + Export
+    12→ *   - Summary cards: Total Candidates / New Applications / In Screening /
+    13→ *     Shortlisted / In Interview / Offered
+    14→ *   - Filter card: Job Posting, search, Source, Experience, Status, Sort,
+    15→ *     Clear Filters
+    16→ *   - Candidate list: responsive card grid (1 / 2 / 3 columns). Each card:
+    17→ *     avatar + name + role, colored status badge, one experience · source
+    18→ *     detail line, up to 4 skill chips (+N more), ONE full-width advance
+    19→ *     button (STATUS_META.nextLabel), email and View Profile. Cards carry no
+    20→ *     note / tag / reject actions — rejection lives in the profile only.
+    21→ *   - "View Profile" → FULL-PAGE profile (never a modal): header card with
+    22→ *     status badge + one-click advance / Reject actions and an Applied →
+    23→ *     Screening → Shortlisted → Interview → Offer → Hired pipeline stepper,
+    24→ *     then full-width Resume (preview toggle + download) and Applied To
+    25→ *     cards, followed by Contact, Skills, Experience, Education,
+    26→ *     Certifications, Screening Answers and the Activity timeline.
+    27→ *
+    28→ * Status flow (forward-only): applied → screening → shortlisted → interview →
+    29→ * offered. The interview-stage and offer-stage moves happen HERE (Move to
+    30→ * Interview / Move to Offer buttons); the follow-up actions live in their own
+    31→ * tabs and every transition surfaces a guidance toast + banner saying where to
+    32→ * go next:
+    33→ *   shortlisted → interview : schedule the slot in Scheduled Interviews →
+    34→ *                             Schedule Interview tab.
+    35→ *   interview    → offered  : create + release the offer in the Offer
+    36→ *                             Management tab (offer must pass the job's
+    37→ *                             interview-plan completion gate server-side).
+    38→ * Rejected is terminal and always asks for confirmation. Backward moves are
+    39→ * not offered.
+    40→ *
+    41→ * Data: everything dynamic from the existing APIs.
+    42→ *   - GET  /api/recruitment/candidate-search  (aggregated candidates; returns
+    43→ *     source / notes / resume / coverLetter per application)
+    44→ *   - GET  /api/recruitment?limit=200         (job postings for the filter)
+    45→ *   - PATCH /api/recruitment/:applicationId   ({ status } for stage moves)
+    46→ *   No candidate data is hardcoded; every value on screen comes from the DB.
+    47→ */
+    48→import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+    49→import {
+    50→  Search, RefreshCw, Download, X, FileText, StickyNote, Clock,
+    51→  Mail, Briefcase, Award, Star, ArrowLeft, CheckCircle2,
+    52→  Loader2, AlertTriangle, Calendar, Users, UserPlus, UserCheck,
+    53→  ChevronRight, UserRound,
+    54→} from 'lucide-react';
+    55→import toast from 'react-hot-toast';
+    56→import { BackButton } from '@/components/hrms/BackButton';
+    57→
+    58→function getAuthHeaders() {
+    59→  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+    60→  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+    61→}
+    62→
+    63→/* ─────────────────────────────── data types ─────────────────────────────── */
+    64→
+    65→interface ParsedResume {
+    66→  name?: string;
+    67→  email?: string;
+    68→  phone?: string;
+    69→  location?: string;
+    70→  summary?: string;
+    71→  skills?: string[];
+    72→  experience?: Array<{ company?: string; role?: string; duration?: string }>;
+    73→  education?: Array<{ degree?: string; institution?: string; year?: string }>;
+    74→  certifications?: string[];
+    75→  languages?: string[];
+    76→}
+    77→
+    78→interface AppRow {
+    79→  id: string;
+    80→  jobPostingId?: string;
+    81→  jobTitle?: string;
+    82→  position?: string;
+    83→  department?: string;
+    84→  company?: string;
+    85→  status?: string;
+    86→  appliedDate?: string;
+    87→  source?: string;
+    88→  notes?: string | null;
+    89→  resume?: string | null;
+    90→  coverLetter?: string | null;
+    91→  rating?: number | null;
+    92→  updatedAt?: string;
+    93→}
+    94→
+    95→interface CandidateEntry {
+    96→  candidateEmail: string;
+    97→  candidateName: string;
+    98→  candidatePhone?: string;
+    99→  skills: string[];
+   100→  totalExperienceYears?: number;
+   101→  expectedSalaryLpa?: number | null;
+   102→  latestStatus?: string;
+   103→  latestAppliedDate?: string;
+   104→  parsedResume?: ParsedResume;
+   105→  matchScore?: number | null;
+   106→  applications: AppRow[];
+   107→}
+   108→
+   109→interface JobPosting { id: string; title: string; }
+   110→
+   111→interface RecruiterNote { text: string; at: string; }
+   112→
+   113→/* ─────────────────────────── design-system tokens ────────────────────────── */
+   114→
+   115→/* Filter-bar controls: fixed height, NO w-full — explicit widths below must
+   116→   win, otherwise every dropdown stretches to 100% and stacks vertically. */
+   117→const FILTER_CLS = 'h-[30px] rounded-[7px] border border-slate-300 bg-white px-2 text-[11.5px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-green-500 focus:ring-2 focus:ring-green-500/15';
+   118→const CARD_CLS = 'rounded-xl border border-slate-200 bg-white shadow-sm';
+   119→const SECTION_TITLE = 'text-[12.5px] font-bold text-slate-800';
+   120→
+   121→const STATUS_META: Record<string, { label: string; badge: string; next?: string; nextLabel?: string }> = {
+   122→  applied: { label: 'Applied', badge: 'bg-blue-50 text-blue-700 border-blue-200', next: 'screening', nextLabel: 'Move to Screening' },
+   123→  screening: { label: 'Screening', badge: 'bg-amber-50 text-amber-700 border-amber-200', next: 'shortlisted', nextLabel: 'Shortlist' },
+   124→  shortlisted: { label: 'Shortlisted', badge: 'bg-green-50 text-green-700 border-green-200', next: 'interview', nextLabel: 'Move to Interview' },
+   125→  rejected: { label: 'Rejected', badge: 'bg-red-50 text-red-700 border-red-200' },
+   126→  interview: { label: 'In Interviews', badge: 'bg-purple-50 text-purple-700 border-purple-200', next: 'offered', nextLabel: 'Move to Offer' },
+   127→  interview_completed: { label: 'Interview Done', badge: 'bg-purple-50 text-purple-700 border-purple-200', next: 'offered', nextLabel: 'Move to Offer' },
+   128→  offered: { label: 'Offered', badge: 'bg-teal-50 text-teal-700 border-teal-200' },
+   129→  hired: { label: 'Hired', badge: 'bg-green-100 text-green-800 border-green-300' },
+   130→};
+   131→
+   132→/* Pipeline order for the profile stepper (Applied → … → Hired). */
+   133→const PIPELINE_STAGES: Array<{ key: string; label: string }> = [
+   134→  { key: 'applied', label: 'Applied' },
+   135→  { key: 'screening', label: 'Screening' },
+   136→  { key: 'shortlisted', label: 'Shortlisted' },
+   137→  { key: 'interview', label: 'Interview' },
+   138→  { key: 'offered', label: 'Offer' },
+   139→  { key: 'hired', label: 'Hired' },
+   140→];
+   141→
+   142→/* Stage guidance — where the FOLLOW-UP action for the current stage lives.
+   143→   Shown in the profile banner (and referenced by transition toasts) so HR
+   144→   always knows which tab handles the next step. */
+   145→const STAGE_GUIDANCE: Record<string, { headline: string; hint: string }> = {
+   146→  shortlisted: {
+   147→    headline: 'Candidate shortlisted — next step: Interview stage.',
+   148→    hint: 'Click “Move to Interview” to advance the stage, then book the slot from Scheduled Interviews → Schedule Interview tab.',
+   149→  },
+   150→  interview: {
+   151→    headline: 'Candidate is in the Interview stage.',
+   152→    hint: 'Schedule interview rounds from Scheduled Interviews → Schedule Interview tab. Once the rounds are done, click “Move to Offer” here.',
+   153→  },
+   154→  offered: {
+   155→    headline: 'Candidate is at the Offer stage.',
+   156→    hint: 'Create and release the offer from the Offer Management tab (create offer → approval → send).',
+   157→  },
+   158→};
+   159→
+   160→const SOURCE_LABELS: Record<string, string> = {
+   161→  website: 'Website', referral: 'Referral', linkedin: 'LinkedIn', indeed: 'Indeed', other: 'Other',
+   162→};
+   163→
+   164→function statusLabel(status?: string): string {
+   165→  if (!status) return '—';
+   166→  if (STATUS_META[status]) return STATUS_META[status].label;
+   167→  return status.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+   168→}
+   169→
+   170→function statusBadgeCls(status?: string): string {
+   171→  return STATUS_META[status || '']?.badge || 'bg-slate-100 text-slate-700 border-slate-200';
+   172→}
+   173→
+   174→function sourceLabel(source?: string): string {
+   175→  if (!source) return '—';
+   176→  return SOURCE_LABELS[source] || source.charAt(0).toUpperCase() + source.slice(1);
+   177→}
+   178→
+   179→function initials(name?: string): string {
+   180→  return (name || '?').split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+   181→}
+   182→
+   183→function fmtDate(iso?: string | null): string {
+   184→  if (!iso) return '—';
+   185→  const d = new Date(iso);
+   186→  if (isNaN(d.getTime())) return '—';
+   187→  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+   188→}
+   189→
+   190→function isPdfResume(resume?: string | null): boolean {
+   191→  if (!resume) return false;
+   192→  const r = resume.toLowerCase();
+   193→  return r.startsWith('data:application/pdf') || r.endsWith('.pdf') || r.includes('.pdf?') || r.includes('.pdf#');
+   194→}
+   195→
+   196→/** notes field doubles as AI-feedback JSON; legacy recruiter notes still show in the timeline. */
+   197→function parseApplicationNotes(raw?: string | null): { legacy: string; recruiterNotes: RecruiterNote[]; tags: string[] } {
+   198→  if (!raw) return { legacy: '', recruiterNotes: [], tags: [] };
+   199→  const s = String(raw).trim();
+   200→  try {
+   201→    const obj = JSON.parse(s);
+   202→    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+   203→      const legacy = typeof obj.raw === 'string' ? obj.raw : '';
+   204→      const recruiterNotes = Array.isArray(obj.recruiterNotes)
+   205→        ? (obj.recruiterNotes as RecruiterNote[]).filter(n => n && typeof n.text === 'string' && n.text.trim())
+   206→        : [];
+   207→      const tags = Array.isArray(obj.tags) ? (obj.tags as unknown[]).filter(t => typeof t === 'string' && t.trim()) as string[] : [];
+   208→      return { legacy, recruiterNotes, tags };
+   209→    }
+   210→  } catch { /* plain-text legacy note */ }
+   211→  return { legacy: s, recruiterNotes: [], tags: [] };
+   212→}
+   213→
+   214→function csvEscape(v: unknown): string {
+   215→  const s = String(v ?? '');
+   216→  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+   217→}
+   218→
+   219→/* ───────────────────── small shared presentational pieces ─────────────────── */
+   220→
+   221→function CardHead({ icon, title, right }: { icon: React.ReactNode; title: string; right?: React.ReactNode }) {
+   222→  return (
+   223→    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+   224→      <div className="flex min-w-0 items-center gap-2">
+   225→        {icon}
+   226→        <h3 className={SECTION_TITLE}>{title}</h3>
+   227→      </div>
+   228→      {right}
+   229→    </div>
+   230→  );
+   231→}
+   232→
+   233→function InfoCell({ label, value }: { label: string; value: React.ReactNode }) {
+   234→  return (
+   235→    <div className="min-w-0">
+   236→      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">{label}</div>
+   237→      <p className="mt-0.5 break-words text-[11.5px] font-semibold text-slate-700">{value}</p>
+   238→    </div>
+   239→  );
+   240→}
+   241→
+   242→/* ══════════════════════════════ main component ═══════════════════════════ */
+   243→
+   244→export function FindCandidates() {
+   245→  const [entries, setEntries] = useState<CandidateEntry[]>([]);
+   246→  const [jobs, setJobs] = useState<JobPosting[]>([]);
+   247→  const [loading, setLoading] = useState(true);
+   248→  const [error, setError] = useState<string | null>(null);
+   249→  const [filters, setFilters] = useState({
+   250→    jobId: 'all', q: '', source: 'all', minExp: '', maxExp: '', status: 'all', sort: 'newest',
+   251→  });
+   252→
+   253→  // profile (full page — never a modal)
+   254→  const [viewEmail, setViewEmail] = useState<string | null>(null);
+   255→  const [bannerDismissedFor, setBannerDismissedFor] = useState<string | null>(null);
+   256→  const [resumeOpen, setResumeOpen] = useState(false);
+   257→  const [resumeLoading, setResumeLoading] = useState(false);
+   258→  const profileScrollRef = useRef<HTMLDivElement | null>(null);
+   259→
+   260→  // actions
+   261→  const [transitioningApp, setTransitioningApp] = useState<string | null>(null);
+   262→  const [confirmRejectApp, setConfirmRejectApp] = useState<string | null>(null);
+   263→  const [exporting, setExporting] = useState(false);
+   264→
+   265→  /* ───────────────────────────── data loading ───────────────────────────── */
+   266→
+   267→  const fetchJobs = useCallback(async () => {
+   268→    try {
+   269→      const res = await fetch('/api/recruitment?limit=200', { headers: getAuthHeaders() });
+   270→      if (!res.ok) return;
+   271→      const data = await res.json();
+   272→      setJobs((data?.jobPostings || []).map((j: { id: string; title: string }) => ({ id: j.id, title: j.title })));
+   273→    } catch { /* non-fatal — job filter still usable with 'All jobs' */ }
+   274→  }, []);
+   275→
+   276→  const fetchData = useCallback(async () => {
+   277→    setLoading(true);
+   278→    setError(null);
+   279→    try {
+   280→      const params = new URLSearchParams();
+   281→      params.set('limit', '200');
+   282→      if (filters.q.trim()) params.set('q', filters.q.trim());
+   283→      if (filters.minExp) params.set('minExperienceYears', filters.minExp);
+   284→      if (filters.maxExp) params.set('maxExperienceYears', filters.maxExp);
+   285→      if (filters.jobId !== 'all') params.set('jobPostingId', filters.jobId);
+   286→      const res = await fetch(`/api/recruitment/candidate-search?${params.toString()}`, { headers: getAuthHeaders() });
+   287→      if (!res.ok) throw new Error(`Failed to load candidates (${res.status})`);
+   288→      const data = await res.json();
+   289→      const list: CandidateEntry[] = data?.candidates || data?.results || data?.data || (Array.isArray(data) ? data : []);
+   290→      setEntries(list);
+   291→    } catch (e) {
+   292→      setError(e instanceof Error ? e.message : 'Failed to load candidates');
+   293→    } finally {
+   294→      setLoading(false);
+   295→    }
+   296→  }, [filters.q, filters.minExp, filters.maxExp, filters.jobId]);
+   297→
+   298→  useEffect(() => { fetchData(); }, [fetchData]);
+   299→  useEffect(() => { fetchJobs(); }, [fetchJobs]);
+   300→
+   301→  /* ──────────────────────────── derived values ──────────────────────────── */
+   302→
+   303→  const visibleEntries = useMemo(() => {
+   304→    const ql = filters.q.trim().toLowerCase();
+   305→    let list = entries.filter(e => {
+   306→      if (ql) {
+   307→        const hitName = (e.candidateName || '').toLowerCase().includes(ql);
+   308→        const hitEmail = (e.candidateEmail || '').toLowerCase().includes(ql);
+   309→        const hitSkill = (e.skills || []).some(s => s.includes(ql));
+   310→        const hitJob = (e.applications || []).some(a => (a.jobTitle || a.position || '').toLowerCase().includes(ql));
+   311→        if (!hitName && !hitEmail && !hitSkill && !hitJob) return false;
+   312→      }
+   313→      if (filters.source !== 'all') {
+   314→        const src = e.applications?.[0]?.source || '';
+   315→        if (src !== filters.source) return false;
+   316→      }
+   317→      if (filters.status !== 'all' && (e.applications?.[0]?.status || e.latestStatus) !== filters.status) return false;
+   318→      return true;
+   319→    });
+   320→    const t = (s?: string) => { const d = new Date(s || 0); return isNaN(d.getTime()) ? 0 : d.getTime(); };
+   321→    list = [...list].sort((a, b) => {
+   322→      if (filters.sort === 'match') return (b.matchScore ?? -1) - (a.matchScore ?? -1);
+   323→      if (filters.sort === 'experience') return (b.totalExperienceYears ?? 0) - (a.totalExperienceYears ?? 0);
+   324→      return t(b.latestAppliedDate) - t(a.latestAppliedDate);
+   325→    });
+   326→    return list;
+   327→  }, [entries, filters.q, filters.source, filters.status, filters.sort]);
+   328→
+   329→  const kpis = useMemo(() => {
+   330→    let applied = 0, screening = 0, shortlisted = 0, interview = 0, offered = 0;
+   331→    for (const e of entries) {
+   332→      for (const a of e.applications || []) {
+   333→        if (a.status === 'applied') applied += 1;
+   334→        else if (a.status === 'screening') screening += 1;
+   335→        else if (a.status === 'shortlisted') shortlisted += 1;
+   336→        else if (a.status === 'interview' || a.status === 'interview_completed') interview += 1;
+   337→        else if (a.status === 'offered') offered += 1;
+   338→      }
+   339→    }
+   340→    return { total: entries.length, applied, screening, shortlisted, interview, offered };
+   341→  }, [entries]);
+   342→
+   343→  const profileEntry = useMemo(
+   344→    () => (viewEmail ? entries.find(e => e.candidateEmail === viewEmail) || null : null),
+   345→    [entries, viewEmail],
+   346→  );
+   347→
+   348→  const hasActiveFilters = filters.jobId !== 'all' || filters.q.trim() !== '' || filters.source !== 'all'
+   349→    || filters.minExp !== '' || filters.maxExp !== '' || filters.status !== 'all';
+   350→
+   351→  /* ─────────────────────────────── actions ──────────────────────────────── */
+   352→
+   353→  const openProfile = (email: string) => {
+   354→    setViewEmail(email);
+   355→    setResumeOpen(false);
+   356→    setResumeLoading(false);
+   357→    setConfirmRejectApp(null);
+   358→    requestAnimationFrame(() => profileScrollRef.current?.scrollTo({ top: 0 }));
+   359→  };
+   360→
+   361→  const transitionStatus = async (app: AppRow, next: string, candidateName: string) => {
+   362→    setTransitioningApp(app.id);
+   363→    try {
+   364→      const res = await fetch(`/api/recruitment/${app.id}`, {
+   365→        method: 'PATCH',
+   366→        headers: getAuthHeaders(),
+   367→        body: JSON.stringify({ status: next }),
+   368→      });
+   369→      const data = await res.json().catch(() => ({}));
+   370→      if (!res.ok) throw new Error(data?.error || `Failed (${res.status})`);
+   371→      // Guidance toast — every stage move tells HR exactly which tab owns the
+   372→      // follow-up action (schedule the interview / release the offer).
+   373→      if (next === 'interview') {
+   374→        toast.success(`${candidateName} moved to the Interview stage. Now schedule the interview from Scheduled Interviews → Schedule Interview tab.`, { duration: 7000 });
+   375→      } else if (next === 'offered') {
+   376→        toast.success(`${candidateName} moved to Offered. Now create and release the offer from the Offer Management tab.`, { duration: 7000 });
+   377→      } else if (next === 'shortlisted') {
+   378→        toast.success(`Candidate shortlisted. Click “Move to Interview” to advance the stage, then schedule from Scheduled Interviews.`, { duration: 7000 });
+   379→      } else {
+   380→        toast.success(`${candidateName} moved to ${statusLabel(next)}`);
+   381→      }
+   382→      await fetchData();
+   383→    } catch (e) {
+   384→      toast.error(e instanceof Error ? e.message : 'Failed to update status');
+   385→    } finally {
+   386→      setTransitioningApp(null);
+   387→    }
+   388→  };
+   389→
+   390→  const rejectCandidate = async (app: AppRow, candidateName: string) => {
+   391→    setTransitioningApp(app.id);
+   392→    try {
+   393→      const res = await fetch(`/api/recruitment/${app.id}`, {
+   394→        method: 'PATCH',
+   395→        headers: getAuthHeaders(),
+   396→        body: JSON.stringify({ status: 'rejected' }),
+   397→      });
+   398→      const data = await res.json().catch(() => ({}));
+   399→      if (!res.ok) throw new Error(data?.error || `Failed (${res.status})`);
+   400→      toast.success(`${candidateName} rejected`);
+   401→      setConfirmRejectApp(null);
+   402→      await fetchData();
+   403→    } catch (e) {
+   404→      toast.error(e instanceof Error ? e.message : 'Failed to reject candidate');
+   405→    } finally {
+   406→      setTransitioningApp(null);
+   407→    }
+   408→  };
+   409→
+   410→  const clearFilters = () => {
+   411→    setFilters({ jobId: 'all', q: '', source: 'all', minExp: '', maxExp: '', status: 'all', sort: 'newest' });
+   412→  };
+   413→
+   414→  const handleExport = async () => {
+   415→    setExporting(true);
+   416→    try {
+   417→      const header = ['Name', 'Email', 'Phone', 'Applied To', 'Department', 'Experience (years)', 'Skills', 'Source', 'Applied Date', 'Status', 'Resume'];
+   418→      const lines = [header.join(',')];
+   419→      for (const e of visibleEntries) {
+   420→        const app = e.applications?.[0];
+   421→        lines.push([
+   422→          e.candidateName, e.candidateEmail, e.candidatePhone || '', app?.jobTitle || app?.position || '',
+   423→          app?.department || '', String(e.totalExperienceYears ?? ''),
+   424→          (e.skills || []).slice(0, 8).join('; '), sourceLabel(app?.source), fmtDate(app?.appliedDate || e.latestAppliedDate),
+   425→          statusLabel(app?.status || e.latestStatus), app?.resume ? 'Yes' : 'No',
+   426→        ].map(csvEscape).join(','));
+   427→      }
+   428→      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+   429→      const url = URL.createObjectURL(blob);
+   430→      const a = document.createElement('a');
+   431→      a.href = url;
+   432→      a.download = `find-candidates-${new Date().toISOString().slice(0, 10)}.csv`;
+   433→      a.click();
+   434→      URL.revokeObjectURL(url);
+   435→      toast.success(`Exported ${visibleEntries.length} candidate${visibleEntries.length === 1 ? '' : 's'} to CSV`);
+   436→    } catch {
+   437→      toast.error('Export failed');
+   438→    } finally {
+   439→      setExporting(false);
+   440→    }
+   441→  };
+   442→
+   443→  /* ═════════════════════════ shared small pieces ══════════════════════════ */
+   444→
+   445→  const statusBadge = (status?: string, extra?: string) => (
+   446→    <span className={`inline-flex h-[22px] items-center gap-1 rounded-full border px-2 text-[10.5px] font-bold ${statusBadgeCls(status)} ${extra || ''}`}>
+   447→      {status === 'shortlisted' && <CheckCircle2 className="h-3 w-3" />}
+   448→      {statusLabel(status)}
+   449→    </span>
+   450→  );
+   451→
+   452→  const skillChips = (skills: string[], max = 4) => {
+   453→    if (!skills.length) return <span className="text-[11px] text-slate-400">No skills parsed</span>;
+   454→    const shown = skills.slice(0, max);
+   455→    const extra = skills.length - shown.length;
+   456→    return (
+   457→      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+   458→        {shown.map(s => (
+   459→          <span
+   460→            key={s}
+   461→            title={s}
+   462→            className="inline-flex h-[22px] max-w-[130px] items-center truncate rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-700"
+   463→          >
+   464→            {s.charAt(0).toUpperCase() + s.slice(1)}
+   465→          </span>
+   466→        ))}
+   467→        {extra > 0 && (
+   468→          <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
+   469→            +{extra} more
+   470→          </span>
+   471→        )}
+   472→      </div>
+   473→    );
+   474→  };
+   475→
+   476→  /** One-click forward-stage button. `block` renders the full-width card footer variant. */
+   477→  const forwardBtn = (app: AppRow, name: string, block?: boolean) => {
+   478→    const next = STATUS_META[app.status || '']?.next;
+   479→    const nextLabel = STATUS_META[app.status || '']?.nextLabel;
+   480→    if (!next || !nextLabel) return null;
+   481→    const busy = transitioningApp === app.id;
+   482→    const hint = next === 'interview'
+   483→      ? 'Advance to the Interview stage — then schedule the slot from Scheduled Interviews → Schedule Interview tab'
+   484→      : next === 'offered'
+   485→        ? 'Advance to the Offer stage — then create and release the offer from the Offer Management tab'
+   486→        : nextLabel;
+   487→    if (block) {
+   488→      return (
+   489→        <button
+   490→          onClick={() => transitionStatus(app, next, name)}
+   491→          disabled={busy}
+   492→          className="inline-flex h-[34px] w-full items-center justify-center gap-1 rounded-md bg-green-600 px-3 text-[11.5px] font-bold text-white shadow-sm shadow-green-600/20 transition hover:bg-green-700 disabled:opacity-60"
+   493→          title={hint}
+   494→        >
+   495→          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+   496→          {nextLabel}
+   497→          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+   498→        </button>
+   499→      );
+   500→    }
+   501→    return (
+   502→      <button
+   503→        onClick={() => transitionStatus(app, next, name)}
+   504→        disabled={busy}
+   505→        className="inline-flex h-[28px] items-center gap-1 rounded-md bg-green-600 px-2.5 text-[10.5px] font-bold text-white shadow-sm shadow-green-600/20 transition hover:bg-green-700 disabled:opacity-60"
+   506→        title={hint}
+   507→      >
+   508→        {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+   509→        {nextLabel}
+   510→        <ChevronRight className="h-3 w-3" aria-hidden />
+   511→      </button>
+   512→    );
+   513→  };
+   514→
+   515→  /** Reject button (always confirms first).
+   516→   *  Application rows: screening scope only (Applied / Screening).
+   517→   *  Profile header (`anyStage`): any non-terminal stage — never hired/rejected. */
+   518→  const rejectBtn = (app: AppRow, name: string, anyStage?: boolean) => {
+   519→    if (app.status === 'hired' || app.status === 'rejected') return null;
+   520→    if (!anyStage && app.status !== 'applied' && app.status !== 'screening') return null;
+   521→    const busy = transitioningApp === app.id;
+   522→    if (confirmRejectApp === app.id) {
+   523→      return (
+   524→        <span className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-1.5 py-1">
+   525→          <span className="text-[10.5px] font-bold text-red-700">Reject?</span>
+   526→          <button
+   527→            onClick={() => rejectCandidate(app, name)}
+   528→            disabled={busy}
+   529→            className="inline-flex h-[26px] items-center rounded bg-red-600 px-2 text-[10.5px] font-bold text-white transition hover:bg-red-700 disabled:opacity-60"
+   530→          >{busy ? '…' : 'Yes'}</button>
+   531→          <button
+   532→            onClick={() => setConfirmRejectApp(null)}
+   533→            className="inline-flex h-[26px] items-center rounded border border-slate-200 bg-white px-2 text-[10.5px] font-bold text-slate-600 transition hover:bg-slate-50"
+   534→          >No</button>
+   535→        </span>
+   536→      );
+   537→    }
+   538→    return (
+   539→      <button
+   540→        onClick={() => setConfirmRejectApp(app.id)}
+   541→        disabled={busy}
+   542→        className="inline-flex h-[28px] items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 text-[10.5px] font-bold text-red-600 transition hover:bg-red-50 disabled:opacity-60"
+   543→        title="Reject candidate"
+   544→      >
+   545→        <X className="h-3 w-3" /> Reject
+   546→      </button>
+   547→    );
+   548→  };
+   549→
+   550→  /* ═══════════════════════════ candidate card ═════════════════════════════ */
+   551→
+   552→  const renderCard = (e: CandidateEntry) => {
+   553→    const app = e.applications?.[0];
+   554→    const status = app?.status || e.latestStatus;
+   555→    const meta = STATUS_META[status || ''];
+   556→    const exp0 = e.parsedResume?.experience?.[0];
+   557→    const appliedTitle = app?.jobTitle || app?.position || '';
+   558→    const roleLine = exp0?.role
+   559→      ? [exp0.role, exp0.company].filter(Boolean).join(' · ')
+   560→      : appliedTitle ? `Applied for ${appliedTitle}` : '';
+   561→    const src = sourceLabel(app?.source);
+   562→    const detail = [
+   563→      e.totalExperienceYears ? `${Number(e.totalExperienceYears).toFixed(1)} yrs experience` : '',
+   564→      src !== '—' ? src : '',
+   565→      e.matchScore != null ? `${Math.round(e.matchScore)}% match` : '',
+   566→    ].filter(Boolean).join(' · ');
+   567→
+   568→    return (
+   569→      <div key={e.candidateEmail} className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-green-200 hover:shadow">
+   570→        {/* identity row — avatar + name/role left, status badge right */}
+   571→        <div className="flex items-start gap-2.5">
+   572→          <span className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-green-50 text-[12px] font-extrabold text-green-700">
+   573→            {initials(e.candidateName)}
+   574→          </span>
+   575→          <div className="min-w-0 flex-1">
+   576→            <p className="truncate text-[12px] font-extrabold text-slate-900" title={e.candidateName}>{e.candidateName || 'Unknown'}</p>
+   577→            <p className="line-clamp-2 break-words text-[11px] leading-4 text-slate-500" title={roleLine}>{roleLine || '—'}</p>
+   578→          </div>
+   579→          <span
+   580→            className={`inline-flex h-[22px] flex-none items-center rounded-full border px-2 text-[10.5px] font-bold capitalize ${statusBadgeCls(status)}`}
+   581→            title={statusLabel(status)}
+   582→          >
+   583→            {statusLabel(status)}
+   584→          </span>
+   585→        </div>
+   586→
+   587→        {/* one detail line — experience · source · match */}
+   588→        <p className="mt-2.5 truncate text-[10px] text-slate-400" title={detail}>{detail || '—'}</p>
+   589→
+   590→        {/* skills — max 4 chips, then "+N more" so cards stay even */}
+   591→        <div className="mt-2">{skillChips(e.skills || [], 4)}</div>
+   592→
+   593→        {/* footer — one-click advance button, email, View Profile; always bottom-aligned */}
+   594→        <div className="mt-auto pt-3">
+   595→          {app && meta?.next ? forwardBtn(app, e.candidateName, true) : null}
+   596→          <p className={`truncate text-[10px] text-slate-400 ${app && meta?.next ? 'mt-2' : ''}`} title={e.candidateEmail}>
+   597→            {e.candidateEmail || '—'}
+   598→          </p>
+   599→          <div className="mt-2 flex items-center gap-2 border-t border-slate-100 pt-2.5">
+   600→            <button
+   601→              onClick={() => openProfile(e.candidateEmail)}
+   602→              className="inline-flex h-[28px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-green-700 transition hover:border-green-300 hover:bg-green-50"
+   603→            >
+   604→              <UserRound className="h-3.5 w-3.5" /> View Profile
+   605→            </button>
+   606→          </div>
+   607→        </div>
+   608→      </div>
+   609→    );
+   610→  };
+   611→
+   612→  /* ═══════════════════════════ profile screen ═════════════════════════════ */
+   613→
+   614→  const renderProfile = (e: CandidateEntry) => {
+   615→    const primary = e.applications?.[0] || null;
+   616→    const parsedNotes = parseApplicationNotes(primary?.notes);
+   617→    const parsed = e.parsedResume;
+   618→    // Stage guidance — the profile header banner routes HR to the tab that
+   619→    // owns the follow-up action for the CURRENT stage (shortlisted / interview
+   620→    // / offered). Dismissal is per candidate + per stage, so advancing the
+   621→    // stage brings up the next guidance.
+   622→    const guidance = primary ? STAGE_GUIDANCE[primary.status || ''] : undefined;
+   623→    const bannerKey = `${e.candidateEmail}|${primary?.status || ''}`;
+   624→    const showBanner = !!guidance && bannerDismissedFor !== bannerKey;
+   625→
+   626→    // Pipeline stepper — the current stage comes from the primary (first)
+   627→    // application; interview_completed maps onto the Interview pill.
+   628→    const stageKey = primary?.status === 'interview_completed' ? 'interview' : (primary?.status || '');
+   629→    const curIdx = PIPELINE_STAGES.findIndex(s => s.key === stageKey);
+   630→
+   631→    const exp0 = parsed?.experience?.[0];
+   632→    const appliedTitle = primary?.jobTitle || primary?.position || '';
+   633→    const roleLine = exp0?.role
+   634→      ? [exp0.role, exp0.company].filter(Boolean).join(' · ')
+   635→      : appliedTitle ? `Applied for ${appliedTitle}` : '';
+   636→    const expLine = e.totalExperienceYears ? `${Number(e.totalExperienceYears).toFixed(1)} yrs experience` : '';
+   637→
+   638→    const timeline = [
+   639→      ...(e.applications || []).map(a => ({ title: `Applied to ${a.jobTitle || a.position || 'a position'}`, at: a.appliedDate, sub: `Source: ${sourceLabel(a.source)}` })),
+   640→      ...parsedNotes.recruiterNotes.map(n => ({ title: 'Recruiter note added', at: n.at, sub: n.text })),
+   641→      ...(primary?.updatedAt ? [{ title: 'Application last updated', at: primary.updatedAt, sub: '' }] : []),
+   642→    ]
+   643→      .filter(ev => ev.at)
+   644→      .sort((a, b) => new Date(b.at as string).getTime() - new Date(a.at as string).getTime())
+   645→      .slice(0, 12);
+   646→
+   647→    return (
+   648→      <div className="flex min-h-0 flex-1 flex-col gap-3">
+   649→        {/* profile header — identity left; status badge + advance / reject right; pipeline stepper below */}
+   650→        <div className={CARD_CLS + ' p-4'}>
+   651→          <div className="flex flex-wrap items-start justify-between gap-3">
+   652→            <div className="flex min-w-0 items-start gap-3">
+   653→              <button
+   654→                onClick={() => { setViewEmail(null); setBannerDismissedFor(null); }}
+   655→                className="inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50"
+   656→              >
+   657→                <ArrowLeft className="h-3.5 w-3.5" /> Back
+   658→              </button>
+   659→              <span className="flex h-11 w-11 flex-none items-center justify-center rounded-full bg-green-50 text-[14px] font-extrabold text-green-700">
+   660→                {initials(e.candidateName)}
+   661→              </span>
+   662→              <div className="min-w-0">
+   663→                <h1 className="truncate text-[17px] font-bold text-slate-900">{e.candidateName || 'Unknown'}</h1>
+   664→                <p className="mt-0.5 break-words text-[11.5px] text-slate-500">
+   665→                  {[roleLine, expLine].filter(Boolean).join(' · ') || '—'}
+   666→                </p>
+   667→              </div>
+   668→            </div>
+   669→            {primary && (
+   670→              <div className="flex flex-none flex-wrap items-center gap-2">
+   671→                {statusBadge(primary.status || e.latestStatus)}
+   672→                {e.matchScore != null && (
+   673→                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10.5px] font-bold text-amber-700">
+   674→                    <Star className="h-3 w-3" /> {Math.round(e.matchScore)}% AI match
+   675→                  </span>
+   676→                )}
+   677→                {forwardBtn(primary, e.candidateName)}
+   678→                {rejectBtn(primary, e.candidateName, true)}
+   679→              </div>
+   680→            )}
+   681→          </div>
+   682→
+   683→          {/* pipeline stepper — Applied → Screening → Shortlisted → Interview → Offer → Hired */}
+   684→          <div className="mt-3 flex w-full flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3">
+   685→            <span className="mr-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Pipeline</span>
+   686→            {PIPELINE_STAGES.map((s, i) => (
+   687→              <React.Fragment key={s.key}>
+   688→                {i > 0 && <ChevronRight className="h-3 w-3 flex-none text-slate-300" aria-hidden />}
+   689→                <span
+   690→                  className={`inline-flex h-[22px] items-center rounded-full px-2.5 text-[10px] font-bold ${
+   691→                    s.key === stageKey
+   692→                      ? `border ${statusBadgeCls(stageKey)}`
+   693→                      : curIdx >= 0 && i < curIdx
+   694→                        ? 'bg-green-50 text-green-600'
+   695→                        : 'bg-slate-100 text-slate-400'
+   696→                  }`}
+   697→                >
+   698→                  {s.label}
+   699→                </span>
+   700→              </React.Fragment>
+   701→            ))}
+   702→            {primary?.status === 'rejected' && (
+   703→              <>
+   704→                <ChevronRight className="h-3 w-3 flex-none text-slate-300" aria-hidden />
+   705→                <span className="inline-flex h-[22px] items-center rounded-full bg-red-100 px-2.5 text-[10px] font-bold text-red-700">Rejected</span>
+   706→              </>
+   707→            )}
+   708→          </div>
+   709→
+   710→          {showBanner && guidance && (
+   711→            <div className="mt-3 flex items-start justify-between gap-2 rounded-lg border border-green-200 bg-green-50 px-3 py-2.5">
+   712→              <div className="flex items-start gap-2">
+   713→                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-green-600" />
+   714→                <p className="text-[12px] font-semibold text-green-800">
+   715→                  {guidance.headline} <span className="font-normal text-green-700">{guidance.hint}</span>
+   716→                </p>
+   717→              </div>
+   718→              <button onClick={() => setBannerDismissedFor(bannerKey)} title="Dismiss" className="text-green-500 transition hover:text-green-700">
+   719→                <X className="h-4 w-4" />
+   720→              </button>
+   721→            </div>
+   722→          )}
+   723→        </div>
+   724→
+   725→        {/* profile body — full-width Resume + Applied To, then 2-col details, single scroll */}
+   726→        <div ref={profileScrollRef} className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+   727→          <div className="flex flex-col gap-3">
+   728→            {/* resume — preview toggle + download */}
+   729→            <div className={CARD_CLS + ' p-4'}>
+   730→              <CardHead
+   731→                icon={<FileText className="h-4 w-4 text-green-600" />}
+   732→                title="Resume"
+   733→                right={primary?.resume ? (
+   734→                  <div className="flex flex-wrap items-center gap-1.5">
+   735→                    <button
+   736→                      onClick={() => {
+   737→                        if (resumeOpen) setResumeOpen(false);
+   738→                        else { setResumeOpen(true); setResumeLoading(true); }
+   739→                      }}
+   740→                      className="inline-flex h-[28px] items-center rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 transition hover:bg-slate-50"
+   741→                    >
+   742→                      {resumeOpen ? 'Hide Resume' : 'View Resume'}
+   743→                    </button>
+   744→                    <a
+   745→                      href={primary.resume}
+   746→                      download
+   747→                      target="_blank"
+   748→                      rel="noreferrer"
+   749→                      className="inline-flex h-[28px] items-center gap-1 rounded-md bg-green-600 px-2.5 text-[11px] font-bold text-white shadow-sm shadow-green-600/20 transition hover:bg-green-700"
+   750→                    >
+   751→                      <Download className="h-3.5 w-3.5" /> Download
+   752→                    </a>
+   753→                  </div>
+   754→                ) : undefined}
+   755→              />
+   756→              {primary?.resume ? (
+   757→                isPdfResume(primary.resume) ? (
+   758→                  resumeOpen ? (
+   759→                    <div className="relative">
+   760→                      {resumeLoading && (
+   761→                        <div className="absolute inset-0 z-10 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50">
+   762→                          <div className="flex items-center gap-2 text-[11.5px] text-slate-500">
+   763→                            <Loader2 className="h-4 w-4 animate-spin" /> Loading resume preview…
+   764→                          </div>
+   765→                        </div>
+   766→                      )}
+   767→                      <iframe
+   768→                        src={primary.resume}
+   769→                        title={`${e.candidateName} resume preview`}
+   770→                        className="h-[440px] w-full rounded-lg border border-slate-200 bg-white"
+   771→                        onLoad={() => setResumeLoading(false)}
+   772→                      />
+   773→                    </div>
+   774→                  ) : (
+   775→                    <p className="text-[11.5px] text-slate-500">Resume on file — click “View Resume” to preview it here, or download a copy.</p>
+   776→                  )
+   777→                ) : (
+   778→                  <div className="flex h-40 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center">
+   779→                    <FileText className="h-8 w-8 text-slate-400" />
+   780→                    <p className="text-[12px] font-semibold text-slate-600">Resume on file (non-PDF)</p>
+   781→                    <p className="text-[11px] text-slate-400">Use the Download button above to open it.</p>
+   782→                  </div>
+   783→                )
+   784→              ) : (
+   785→                <div className="flex h-40 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center">
+   786→                  <FileText className="h-8 w-8 text-slate-300" />
+   787→                  <p className="text-[12px] font-semibold text-slate-500">No resume uploaded</p>
+   788→                  <p className="text-[11px] text-slate-400">The candidate did not attach a resume to this application.</p>
+   789→                </div>
+   790→              )}
+   791→            </div>
+   792→
+   793→            {/* applied to — per-application stage actions */}
+   794→            <div className={CARD_CLS + ' p-4'}>
+   795→              <CardHead
+   796→                icon={<Briefcase className="h-4 w-4 text-green-600" />}
+   797→                title={`Applied To (${(e.applications || []).length})`}
+   798→              />
+   799→              <div className="space-y-2">
+   800→                {(e.applications || []).map(a => (
+   801→                  <div key={a.id} className="rounded-lg border border-slate-200 p-2.5">
+   802→                    <div className="flex flex-wrap items-center justify-between gap-2">
+   803→                      <div className="min-w-0">
+   804→                        <div className="truncate text-[12.5px] font-bold text-slate-800" title={a.jobTitle || a.position || 'Position not specified'}>
+   805→                          {a.jobTitle || a.position || 'Position not specified'}
+   806→                        </div>
+   807→                        <div className="truncate text-[10.5px] text-slate-500">
+   808→                          {a.department || '—'}{a.company ? ` · ${a.company}` : ''} · Applied {fmtDate(a.appliedDate)} · Source: {sourceLabel(a.source)}
+   809→                        </div>
+   810→                      </div>
+   811→                      <div className="flex flex-wrap items-center gap-1.5">
+   812→                        {statusBadge(a.status)}
+   813→                        {forwardBtn(a, e.candidateName)}
+   814→                        {rejectBtn(a, e.candidateName)}
+   815→                      </div>
+   816→                    </div>
+   817→                  </div>
+   818→                ))}
+   819→                {(!e.applications || e.applications.length === 0) && (
+   820→                  <p className="text-[11.5px] text-slate-400">No linked applications.</p>
+   821→                )}
+   822→              </div>
+   823→            </div>
+   824→
+   825→            {/* details — two columns */}
+   826→            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+   827→              {/* contact */}
+   828→              <div className={CARD_CLS + ' p-4'}>
+   829→                <CardHead icon={<Mail className="h-4 w-4 text-green-600" />} title="Contact" />
+   830→                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+   831→                  <InfoCell label="Email" value={e.candidateEmail || '—'} />
+   832→                  <InfoCell label="Phone" value={e.candidatePhone || parsed?.phone || 'Not added'} />
+   833→                  <InfoCell label="Source" value={sourceLabel(primary?.source)} />
+   834→                  <InfoCell label="Location" value={parsed?.location || 'Not added'} />
+   835→                </div>
+   836→              </div>
+   837→
+   838→              {/* skills */}
+   839→              <div className={CARD_CLS + ' p-4'}>
+   840→                <CardHead icon={<Award className="h-4 w-4 text-green-600" />} title={`Skills (${(e.skills || []).length})`} />
+   841→                {(e.skills || []).length ? (
+   842→                  <div className="flex flex-wrap gap-1.5">
+   843→                    {(e.skills || []).map(s => (
+   844→                      <span key={s} title={s} className="inline-flex h-[22px] items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-700">
+   845→                        {s.charAt(0).toUpperCase() + s.slice(1)}
+   846→                      </span>
+   847→                    ))}
+   848→                  </div>
+   849→                ) : <p className="text-[11.5px] text-slate-400">No skills parsed from the resume yet.</p>}
+   850→              </div>
+   851→
+   852→              {/* experience */}
+   853→              <div className={CARD_CLS + ' p-4'}>
+   854→                <CardHead
+   855→                  icon={<Briefcase className="h-4 w-4 text-green-600" />}
+   856→                  title="Experience"
+   857→                  right={<span className="text-[10.5px] font-semibold text-slate-400">Total {e.totalExperienceYears ? `${Number(e.totalExperienceYears).toFixed(1)} yrs` : '—'}</span>}
+   858→                />
+   859→                {(parsed?.experience || []).length ? (
+   860→                  <div className="space-y-2">
+   861→                    {(parsed?.experience || []).map((x, i) => (
+   862→                      <div key={i} className="rounded-lg border border-slate-200 px-2.5 py-2">
+   863→                        <div className="text-[12px] font-bold text-slate-800">{x.role || 'Role'}</div>
+   864→                        <div className="text-[10.5px] text-slate-500">{x.company || 'Company'} · {x.duration || 'Duration N/A'}</div>
+   865→                      </div>
+   866→                    ))}
+   867→                  </div>
+   868→                ) : <p className="text-[11.5px] text-slate-400">No experience entries parsed from the resume.</p>}
+   869→              </div>
+   870→
+   871→              {/* education */}
+   872→              <div className={CARD_CLS + ' p-4'}>
+   873→                <CardHead icon={<Award className="h-4 w-4 text-green-600" />} title="Education" />
+   874→                {(parsed?.education || []).length ? (
+   875→                  <div className="space-y-2">
+   876→                    {(parsed?.education || []).map((x, i) => (
+   877→                      <div key={i} className="rounded-lg border border-slate-200 px-2.5 py-2">
+   878→                        <div className="text-[12px] font-bold text-slate-800">{x.degree || 'Degree'}</div>
+   879→                        <div className="text-[10.5px] text-slate-500">{x.institution || 'Institution'}{x.year ? ` · ${x.year}` : ''}</div>
+   880→                      </div>
+   881→                    ))}
+   882→                  </div>
+   883→                ) : <p className="text-[11.5px] text-slate-400">No education entries parsed from the resume.</p>}
+   884→              </div>
+   885→
+   886→              {/* certifications */}
+   887→              {(parsed?.certifications || []).length > 0 && (
+   888→                <div className={CARD_CLS + ' p-4'}>
+   889→                  <CardHead icon={<Award className="h-4 w-4 text-green-600" />} title={`Certifications (${(parsed?.certifications || []).length})`} />
+   890→                  <div className="flex flex-wrap gap-1.5">
+   891→                    {(parsed?.certifications || []).map((c, i) => (
+   892→                      <span key={i} title={c} className="inline-flex h-[22px] max-w-[240px] items-center truncate rounded-md border border-blue-200 bg-blue-50 px-2 text-[11px] font-semibold text-blue-700">{c}</span>
+   893→                    ))}
+   894→                  </div>
+   895→                </div>
+   896→              )}
+   897→
+   898→              {/* screening answers */}
+   899→              <div className={CARD_CLS + ' p-4'}>
+   900→                <CardHead icon={<StickyNote className="h-4 w-4 text-green-600" />} title="Screening Answers" />
+   901→                {primary?.coverLetter ? (
+   902→                  <div className="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] leading-relaxed text-slate-700">
+   903→                    {primary.coverLetter}
+   904→                  </div>
+   905→                ) : (
+   906→                  <p className="text-[11.5px] text-slate-400">No screening answers on file for this application.</p>
+   907→                )}
+   908→              </div>
+   909→
+   910→              {/* activity timeline */}
+   911→              <div className={CARD_CLS + ' p-4'}>
+   912→                <CardHead icon={<Clock className="h-4 w-4 text-green-600" />} title="Activity Timeline" />
+   913→                {timeline.length ? (
+   914→                  <div className="relative ml-1.5 space-y-3 border-l border-slate-200 pl-4">
+   915→                    {timeline.map((ev, i) => (
+   916→                      <div key={i} className="relative">
+   917→                        <span className="absolute -left-[21px] top-1 flex h-3 w-3 items-center justify-center rounded-full border-2 border-white bg-green-500" />
+   918→                        <div className="text-[11.5px] font-semibold text-slate-700">{ev.title}</div>
+   919→                        <div className="text-[10.5px] text-slate-400">{fmtDate(ev.at as string)}{ev.sub ? ` · ${ev.sub}` : ''}</div>
+   920→                      </div>
+   921→                    ))}
+   922→                  </div>
+   923→                ) : <p className="text-[11.5px] text-slate-400">No activity recorded yet.</p>}
+   924→              </div>
+   925→            </div>
+   926→          </div>
+   927→        </div>
+   928→      </div>
+   929→    );
+   930→  };
+   931→
+   932→  /* ═════════════════════════════ list screen ══════════════════════════════ */
+   933→
+   934→  const kpiCards = [
+   935→    { key: 'all', label: 'Total Candidates', value: kpis.total, icon: Users, tone: 'text-slate-700', ring: 'bg-slate-100 text-slate-600' },
+   936→    { key: 'applied', label: 'New Applications', value: kpis.applied, icon: UserPlus, tone: 'text-blue-600', ring: 'bg-blue-50 text-blue-600' },
+   937→    { key: 'screening', label: 'In Screening', value: kpis.screening, icon: UserCheck, tone: 'text-amber-600', ring: 'bg-amber-50 text-amber-600' },
+   938→    { key: 'shortlisted', label: 'Shortlisted', value: kpis.shortlisted, icon: CheckCircle2, tone: 'text-green-600', ring: 'bg-green-50 text-green-600' },
+   939→    { key: 'interview', label: 'In Interview', value: kpis.interview, icon: Calendar, tone: 'text-purple-600', ring: 'bg-purple-50 text-purple-600' },
+   940→    { key: 'offered', label: 'Offered', value: kpis.offered, icon: Star, tone: 'text-teal-600', ring: 'bg-teal-50 text-teal-600' },
+   941→  ];
+   942→
+   943→  return (
+   944→    <div className="flex flex-col gap-3" style={{ height: 'calc(100vh - 8rem)', minHeight: 560 }}>
+   945→      {viewEmail && profileEntry ? (
+   946→        renderProfile(profileEntry)
+   947→      ) : (
+   948→        <>
+   949→          {/* header */}
+   950→          <div className="flex flex-wrap items-center justify-between gap-3">
+   951→            <div className="min-w-0">
+   952→              <div className="mb-2">
+   953→                <BackButton fallbackHref="/recruitment" />
+   954→              </div>
+   955→              <div className="flex items-center gap-1.5 text-sm text-slate-500">
+   956→                <span>Recruitment</span><span className="text-slate-400">/</span>
+   957→                <span className="font-medium text-slate-700">Find Candidates</span>
+   958→              </div>
+   959→              <h1 className="mt-0.5 text-xl font-bold text-slate-900">Find Candidates</h1>
+   960→              <p className="mt-1 text-sm text-slate-500">Search, review, screen, and shortlist candidates.</p>
+   961→            </div>
+   962→            <div className="flex items-center gap-2">
+   963→              <button
+   964→                onClick={() => fetchData()}
+   965→                disabled={loading}
+   966→                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11.5px] font-bold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-60"
+   967→              >
+   968→                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+   969→              </button>
+   970→              <button
+   971→                onClick={handleExport}
+   972→                disabled={exporting || visibleEntries.length === 0}
+   973→                className="inline-flex items-center gap-1.5 rounded-md bg-green-600 px-3 py-1.5 text-[11.5px] font-bold text-white shadow-sm shadow-green-600/25 transition hover:bg-green-700 disabled:opacity-60"
+   974→              >
+   975→                {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} Export
+   976→              </button>
+   977→            </div>
+   978→          </div>
+   979→
+   980→          {/* summary cards */}
+   981→          <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
+   982→            {kpiCards.map(k => (
+   983→              <button
+   984→                key={k.key}
+   985→                onClick={() => setFilters(f => ({ ...f, status: k.key === 'all' ? 'all' : k.key }))}
+   986→                className={`${CARD_CLS} flex items-center gap-3 p-3 text-left transition hover:border-green-300 hover:shadow`}
+   987→                title={k.key === 'all' ? 'Show all candidates' : `Filter by ${statusLabel(k.key)}`}
+   988→              >
+   989→                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${k.ring}`}>
+   990→                  <k.icon className="h-5 w-5" />
+   991→                </span>
+   992→                <span className="min-w-0">
+   993→                  <span className="block text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">{k.label}</span>
+   994→                  <span className={`block text-[18px] font-bold leading-tight ${k.tone}`}>{loading ? '…' : k.value}</span>
+   995→                </span>
+   996→              </button>
+   997→            ))}
+   998→          </div>
+   999→
+  1000→          {/* compact filter bar — every field on one row; wraps gracefully below ~1200px */}
+  1001→          <div className={CARD_CLS + ' flex flex-wrap items-center gap-1.5 px-2.5 py-2'}>
+  1002→            <span className="hidden text-[9px] font-extrabold uppercase tracking-wider text-slate-400 sm:inline">Filter</span>
+  1003→            <select
+  1004→              value={filters.jobId}
+  1005→              onChange={ev => setFilters(f => ({ ...f, jobId: ev.target.value }))}
+  1006→              className={FILTER_CLS + ' w-[150px] flex-none'}
+  1007→              title="Job Posting"
+  1008→            >
+  1009→              <option value="all">All job postings</option>
+  1010→              {jobs.map(j => <option key={j.id} value={j.id}>{j.title}</option>)}
+  1011→            </select>
+  1012→            <div className="relative min-w-[200px] flex-1">
+  1013→              <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+  1014→              <input
+  1015→                value={filters.q}
+  1016→                onChange={ev => setFilters(f => ({ ...f, q: ev.target.value }))}
+  1017→                placeholder="Search by candidate name, email, skill, or job title…"
+  1018→                className={FILTER_CLS + ' w-full pl-7'}
+  1019→              />
+  1020→            </div>
+  1021→            <select
+  1022→              value={filters.source}
+  1023→              onChange={ev => setFilters(f => ({ ...f, source: ev.target.value }))}
+  1024→              className={FILTER_CLS + ' w-[104px] flex-none'}
+  1025→              title="Source"
+  1026→            >
+  1027→              <option value="all">All sources</option>
+  1028→              {Object.entries(SOURCE_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+  1029→            </select>
+  1030→            <span className="hidden text-[9px] font-extrabold uppercase tracking-wider text-slate-400 md:inline">Exp</span>
+  1031→            <input
+  1032→              type="number" min="0" placeholder="Min"
+  1033→              value={filters.minExp}
+  1034→              onChange={ev => setFilters(f => ({ ...f, minExp: ev.target.value }))}
+  1035→              className={FILTER_CLS + ' w-[56px] flex-none'}
+  1036→              title="Min experience (years)"
+  1037→            />
+  1038→            <span className="text-[11px] text-slate-400">–</span>
+  1039→            <input
+  1040→              type="number" min="0" placeholder="Max"
+  1041→              value={filters.maxExp}
+  1042→              onChange={ev => setFilters(f => ({ ...f, maxExp: ev.target.value }))}
+  1043→              className={FILTER_CLS + ' w-[56px] flex-none'}
+  1044→              title="Max experience (years)"
+  1045→            />
+  1046→            <select
+  1047→              value={filters.status}
+  1048→              onChange={ev => setFilters(f => ({ ...f, status: ev.target.value }))}
+  1049→              className={FILTER_CLS + ' w-[118px] flex-none'}
+  1050→              title="Status"
+  1051→            >
+  1052→              <option value="all">All statuses</option>
+  1053→              <option value="applied">Applied</option>
+  1054→              <option value="screening">Screening</option>
+  1055→              <option value="shortlisted">Shortlisted</option>
+  1056→              <option value="interview">In Interviews</option>
+  1057→              <option value="offered">Offered</option>
+  1058→              <option value="rejected">Rejected</option>
+  1059→            </select>
+  1060→            <select
+  1061→              value={filters.sort}
+  1062→              onChange={ev => setFilters(f => ({ ...f, sort: ev.target.value }))}
+  1063→              className={FILTER_CLS + ' w-[142px] flex-none'}
+  1064→              title="Sort by"
+  1065→            >
+  1066→              <option value="newest">Sort: Newest first</option>
+  1067→              <option value="match">Sort: Match score</option>
+  1068→              <option value="experience">Sort: Experience</option>
+  1069→            </select>
+  1070→            <button
+  1071→              onClick={clearFilters}
+  1072→              disabled={!hasActiveFilters}
+  1073→              className="inline-flex h-[30px] flex-none items-center gap-1 rounded-[7px] border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-white"
+  1074→            >
+  1075→              <X className="h-3 w-3" /> Clear Filters
+  1076→            </button>
+  1077→            <span className="ml-auto whitespace-nowrap text-[11px] font-semibold text-slate-400">
+  1078→              {loading ? 'Loading…' : `${visibleEntries.length} of ${entries.length} candidate${entries.length === 1 ? '' : 's'}`}
+  1079→            </span>
+  1080→          </div>
+  1081→
+  1082→          {/* error */}
+  1083→          {error && (
+  1084→            <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-[12px] text-red-800">
+  1085→              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+  1086→              <div className="min-w-0">
+  1087→                <p className="font-semibold">{error}</p>
+  1088→                <button onClick={() => fetchData()} className="mt-1 font-bold text-red-700 underline">Try again</button>
+  1089→              </div>
+  1090→            </div>
+  1091→          )}
+  1092→
+  1093→          {/* candidate cards — responsive grid, internal vertical scroll only */}
+  1094→          <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+  1095→            {loading && (
+  1096→              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+  1097→                {[0, 1, 2, 3, 4, 5].map(i => (
+  1098→                  <div key={i} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+  1099→                    <div className="flex items-start gap-2.5">
+  1100→                      <div className="h-10 w-10 flex-none animate-pulse rounded-full bg-slate-100" />
+  1101→                      <div className="min-w-0 flex-1 space-y-1.5 pt-1">
+  1102→                        <div className="h-3 w-1/2 animate-pulse rounded bg-slate-100" />
+  1103→                        <div className="h-2.5 w-3/4 animate-pulse rounded bg-slate-100" />
+  1104→                      </div>
+  1105→                    </div>
+  1106→                    <div className="mt-3 h-2.5 w-2/3 animate-pulse rounded bg-slate-100" />
+  1107→                    <div className="mt-3 flex gap-1.5">
+  1108→                      <div className="h-[22px] w-16 animate-pulse rounded-md bg-slate-100" />
+  1109→                      <div className="h-[22px] w-16 animate-pulse rounded-md bg-slate-100" />
+  1110→                      <div className="h-[22px] w-16 animate-pulse rounded-md bg-slate-100" />
+  1111→                    </div>
+  1112→                    <div className="mt-4 h-[34px] animate-pulse rounded-md bg-slate-100" />
+  1113→                  </div>
+  1114→                ))}
+  1115→              </div>
+  1116→            )}
+  1117→
+  1118→            {!loading && !error && entries.length === 0 && (
+  1119→              <div className="flex flex-col items-center justify-center gap-2 py-14 text-center">
+  1120→                <Users className="h-9 w-9 text-slate-300" />
+  1121→                <p className="text-[13px] font-bold text-slate-700">No candidates yet</p>
+  1122→                <p className="max-w-sm text-[11.5px] text-slate-400">
+  1123→                  Candidates appear here as soon as they apply to your job postings. Share your postings or connect the careers page to start receiving applications.
+  1124→                </p>
+  1125→              </div>
+  1126→            )}
+  1127→
+  1128→            {!loading && !error && entries.length > 0 && visibleEntries.length === 0 && (
+  1129→              <div className="flex flex-col items-center justify-center gap-2 py-14 text-center">
+  1130→                <Search className="h-9 w-9 text-slate-300" />
+  1131→                <p className="text-[13px] font-bold text-slate-700">No candidates match these filters</p>
+  1132→                <p className="text-[11.5px] text-slate-400">Try widening the search or clearing a filter or two.</p>
+  1133→                <button
+  1134→                  onClick={clearFilters}
+  1135→                  className="mt-1 inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-bold text-green-700 transition hover:bg-green-50"
+  1136→                >
+  1137→                  <X className="h-3 w-3" /> Clear Filters
+  1138→                </button>
+  1139→              </div>
+  1140→            )}
+  1141→
+  1142→            {!loading && !error && visibleEntries.length > 0 && (
+  1143→              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+  1144→                {visibleEntries.map(e => renderCard(e))}
+  1145→              </div>
+  1146→            )}
+  1147→          </div>
+  1148→        </>
+  1149→      )}
+  1150→    </div>
+  1151→  );
+  1152→}
+  1153→
