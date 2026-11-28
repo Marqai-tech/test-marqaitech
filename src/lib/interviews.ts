@@ -1,109 +1,244 @@
-import { addDays, addMinutes, format, isAfter, isBefore, isSameDay, isSameMonth, startOfToday } from "date-fns";
+import { addDays, format, isAfter, isBefore, isSameDay, startOfToday } from "date-fns";
 
 /* ------------------------------------------------------------------ */
-/* Types                                                               */
+/* Types — mirrors the real 3boxes-hrms data model                     */
+/* (src/app/(dashboard)/interviews/page.tsx)                           */
 /* ------------------------------------------------------------------ */
 
-export type InterviewStatus =
-  | "Scheduled"
-  | "Pending"
-  | "Rescheduled"
-  | "Completed"
-  | "Cancelled";
+export type InterviewStatus = "scheduled" | "completed" | "cancelled" | "rescheduled";
 
-export type InterviewMode = "Video Call" | "On-site" | "Phone Call";
+export type InterviewType =
+  | "technical"
+  | "hr"
+  | "managerial"
+  | "cultural"
+  | "final"
+  | "panel"
+  | "portfolio";
 
-export type DateFilterValue =
-  | "all"
-  | "today"
-  | "tomorrow"
-  | "week"
-  | "month"
-  | "past";
+export type InterviewMode = "online" | "onsite" | "phone";
+
+export type ConfirmationStatus = "pending" | "accepted" | "declined" | "requested_reschedule";
+
+export type HRDecision =
+  | "next_round"
+  | "schedule_another"
+  | "shortlist"
+  | "hold"
+  | "reject"
+  | "offer";
+
+export interface PanelMember {
+  id: string;
+  name: string;
+  designation: string;
+  confirmationStatus: ConfirmationStatus;
+  hasFeedback: boolean;
+  feedbackRating?: number | null;
+  feedbackRecommendation?: string | null;
+}
 
 export interface Interview {
   id: string;
-  candidate: { name: string; email: string };
-  position: string;
-  department: string;
-  round: string;
-  interviewer: string;
-  date: Date;
-  durationMinutes: number;
+  jobApplicationId: string;
+  candidateName: string;
+  candidateEmail: string;
+  jobTitle: string;
+  type: InterviewType;
+  round: number;
+  planTotal: number;
+  date: string; // ISO yyyy-MM-dd
+  time: string; // "HH:mm"
+  duration: number; // minutes
   mode: InterviewMode;
+  location: string | null;
+  meetingUrl: string | null;
   status: InterviewStatus;
-  location: string;
-  notes?: string;
+  panelMembers: PanelMember[];
+  hrDecision?: HRDecision | null;
 }
 
 export const CURRENT_USER = "Priya Sharma";
 
-export const STATUS_ORDER: InterviewStatus[] = [
-  "Scheduled",
-  "Pending",
-  "Rescheduled",
-  "Completed",
-  "Cancelled",
-];
+/* ------------------------------------------------------------------ */
+/* Labels                                                              */
+/* ------------------------------------------------------------------ */
 
-export const DATE_FILTERS: { value: DateFilterValue; label: string }[] = [
-  { value: "all", label: "All Dates" },
-  { value: "today", label: "Today" },
-  { value: "tomorrow", label: "Tomorrow" },
-  { value: "week", label: "Next 7 Days" },
-  { value: "month", label: "This Month" },
-  { value: "past", label: "Past Interviews" },
-];
+export const TYPE_LABELS: Record<InterviewType, string> = {
+  technical: "Technical",
+  hr: "HR",
+  managerial: "Managerial",
+  cultural: "Cultural Fit",
+  final: "Final",
+  panel: "Panel",
+  portfolio: "Portfolio Review",
+};
+
+export const MODE_LABELS: Record<InterviewMode, string> = {
+  online: "Video Call",
+  onsite: "On-site",
+  phone: "Phone Call",
+};
+
+export const STATUS_LABELS: Record<InterviewStatus, string> = {
+  scheduled: "Scheduled",
+  completed: "Completed",
+  cancelled: "Cancelled",
+  rescheduled: "Rescheduled",
+};
+
+export const CONFIRMATION_LABELS: Record<ConfirmationStatus, string> = {
+  pending: "Pending",
+  accepted: "Accepted",
+  declined: "Declined",
+  requested_reschedule: "Reschedule Requested",
+};
+
+export const DECISION_LABELS: Record<HRDecision, string> = {
+  next_round: "Next Round",
+  schedule_another: "Schedule Another",
+  shortlist: "Shortlist",
+  hold: "Hold",
+  reject: "Reject",
+  offer: "Offer",
+};
 
 /* ------------------------------------------------------------------ */
 /* Date helpers                                                        */
 /* ------------------------------------------------------------------ */
 
-function at(dayOffset: number, hour: number, minute: number): Date {
+function slot(dayOffset: number, hour: number, minute: number): { date: string; time: string } {
   const d = addDays(startOfToday(), dayOffset);
-  d.setHours(hour, minute, 0, 0);
-  return d;
+  return { date: format(d, "yyyy-MM-dd"), time: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}` };
 }
 
-export function formatInterviewDate(date: Date): string {
-  return format(date, "EEE, dd MMM yyyy");
+/** Date + "HH:mm" merged into one Date object. */
+export function ivDateTime(iv: Pick<Interview, "date" | "time">): Date {
+  const d = new Date(`${iv.date}T${iv.time || "00:00"}:00`);
+  return isNaN(d.getTime()) ? new Date(iv.date) : d;
 }
 
-export function formatInterviewTime(date: Date, durationMinutes: number): string {
-  return `${format(date, "hh:mm a")} – ${format(addMinutes(date, durationMinutes), "hh:mm a")}`;
+export function fmtDate(iv: Pick<Interview, "date">): string {
+  const d = new Date(iv.date);
+  if (isNaN(d.getTime())) return "To Be Decided";
+  return format(d, "EEE, dd MMM yyyy");
 }
 
-/** Short human label such as "Today", "Tomorrow", "In 3 days", "2 days ago". */
-export function relativeDayLabel(date: Date): string {
+export function fmtTimeRange(iv: Pick<Interview, "time" | "duration">): string {
+  if (!iv.time) return "Time To Be Decided";
+  const [h, m] = iv.time.split(":").map(Number);
+  const start = new Date();
+  start.setHours(h, m || 0, 0, 0);
+  const end = new Date(start.getTime() + iv.duration * 60000);
+  return `${format(start, "hh:mm a")} – ${format(end, "hh:mm a")}`;
+}
+
+/** Human "when" label: Today / Tomorrow / In 3 days / 2 days ago. */
+export function whenLabel(iv: Pick<Interview, "date">): string {
+  const d = new Date(iv.date);
+  if (isNaN(d.getTime())) return "";
   const today = startOfToday();
-  if (isSameDay(date, today)) return "Today";
-  if (isSameDay(date, addDays(today, 1))) return "Tomorrow";
-  if (isSameDay(date, addDays(today, -1))) return "Yesterday";
-  if (isAfter(date, today)) {
-    const diff = Math.round((date.getTime() - today.getTime()) / 86_400_000);
+  if (isSameDay(d, today)) return "Today";
+  if (isSameDay(d, addDays(today, 1))) return "Tomorrow";
+  if (isSameDay(d, addDays(today, -1))) return "Yesterday";
+  if (isAfter(d, today)) {
+    const diff = Math.round((d.getTime() - today.getTime()) / 86_400_000);
     return `In ${diff} days`;
   }
-  const diff = Math.round((today.getTime() - date.getTime()) / 86_400_000);
+  const diff = Math.round((today.getTime() - d.getTime()) / 86_400_000);
   return `${diff} days ago`;
 }
 
-export function matchesDateFilter(interview: Interview, filter: DateFilterValue): boolean {
+export function isUpcoming(iv: Interview): boolean {
+  const d = ivDateTime(iv);
+  const now = new Date();
+  return iv.status === "scheduled" && d.getTime() > now.getTime() - iv.duration * 60000;
+}
+
+/* ------------------------------------------------------------------ */
+/* Derived helpers (same semantics as the real page)                   */
+/* ------------------------------------------------------------------ */
+
+export interface CandidateGroup {
+  key: string;
+  candidateName: string;
+  candidateEmail: string;
+  jobTitle: string;
+  rounds: Interview[]; // sorted round asc
+  totalRounds: number;
+  doneCount: number;
+  next: Interview | null; // earliest upcoming scheduled
+  pendingDecisions: number;
+  hasPendingPanel: boolean;
+  hasMissingFeedback: boolean;
+}
+
+export function buildGroups(list: Interview[]): CandidateGroup[] {
+  const map = new Map<string, CandidateGroup>();
+  for (const iv of list) {
+    const key = iv.jobApplicationId || iv.id;
+    let g = map.get(key);
+    if (!g) {
+      g = {
+        key,
+        candidateName: iv.candidateName || "Unknown Candidate",
+        candidateEmail: iv.candidateEmail || "",
+        jobTitle: iv.jobTitle || "—",
+        rounds: [],
+        totalRounds: 1,
+        doneCount: 0,
+        next: null,
+        pendingDecisions: 0,
+        hasPendingPanel: false,
+        hasMissingFeedback: false,
+      };
+      map.set(key, g);
+    }
+    g.rounds.push(iv);
+  }
+  for (const g of map.values()) {
+    g.rounds.sort((a, b) => a.round - b.round || ivDateTime(a).getTime() - ivDateTime(b).getTime());
+    g.totalRounds = Math.max(
+      ...g.rounds.map((iv) => Math.max(iv.planTotal || 0, iv.round || 0)),
+      1
+    );
+    g.doneCount = g.rounds.filter((iv) => iv.status === "completed").length;
+    g.pendingDecisions = g.rounds.filter((iv) => iv.status === "completed" && !iv.hrDecision).length;
+    g.hasPendingPanel = g.rounds.some(
+      (iv) => iv.status === "scheduled" && iv.panelMembers.some((p) => p.confirmationStatus === "pending")
+    );
+    g.hasMissingFeedback = g.rounds.some(
+      (iv) => iv.status === "completed" && iv.panelMembers.some((p) => !p.hasFeedback)
+    );
+    const upcoming = g.rounds
+      .filter((iv) => iv.status === "scheduled")
+      .sort((a, b) => ivDateTime(a).getTime() - ivDateTime(b).getTime());
+    g.next = upcoming[0] || null;
+  }
+  return Array.from(map.values());
+}
+
+export type WhenFilter = "all" | "today" | "tomorrow" | "week" | "past";
+
+export const WHEN_FILTERS: { value: WhenFilter; label: string }[] = [
+  { value: "all", label: "All Dates" },
+  { value: "today", label: "Today" },
+  { value: "tomorrow", label: "Tomorrow" },
+  { value: "week", label: "Next 7 Days" },
+  { value: "past", label: "Past Interviews" },
+];
+
+export function matchesWhen(iv: Interview, when: WhenFilter): boolean {
+  const d = new Date(iv.date);
+  if (isNaN(d.getTime())) return when === "all";
   const today = startOfToday();
-  const d = interview.date;
-  switch (filter) {
-    case "all":
-      return true;
+  switch (when) {
     case "today":
       return isSameDay(d, today);
     case "tomorrow":
       return isSameDay(d, addDays(today, 1));
     case "week":
-      return (
-        (isSameDay(d, today) || isAfter(d, today)) &&
-        isBefore(d, addDays(today, 7))
-      );
-    case "month":
-      return isSameMonth(d, today);
+      return (isSameDay(d, today) || isAfter(d, today)) && isBefore(d, addDays(today, 7));
     case "past":
       return isBefore(d, today) && !isSameDay(d, today);
     default:
@@ -111,239 +246,152 @@ export function matchesDateFilter(interview: Interview, filter: DateFilterValue)
   }
 }
 
-/** Upcoming interviews first (ascending), then past interviews (most recent first). */
-export function sortForDisplay(list: Interview[]): Interview[] {
-  const today = startOfToday();
-  const upcoming = list
-    .filter((i) => isSameDay(i.date, today) || isAfter(i.date, today))
-    .sort((a, b) => a.date.getTime() - b.date.getTime());
-  const past = list
-    .filter((i) => isBefore(i.date, today) && !isSameDay(i.date, today))
-    .sort((a, b) => b.date.getTime() - a.date.getTime());
-  return [...upcoming, ...past];
-}
+/* ------------------------------------------------------------------ */
+/* Mock data — TechCorp Global HRMS (3boxes demo tenant)               */
+/* ------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ */
-/* Mock data — TechCorp Global HRMS demo                               */
-/* ------------------------------------------------------------------ */
+const pm = (
+  id: string,
+  name: string,
+  designation: string,
+  confirmationStatus: ConfirmationStatus,
+  hasFeedback = false,
+  feedbackRating: number | null = null,
+  feedbackRecommendation: string | null = null
+): PanelMember => ({ id, name, designation, confirmationStatus, hasFeedback, feedbackRating, feedbackRecommendation });
 
 export const ALL_INTERVIEWS: Interview[] = [
+  /* ── Ananya Reddy — Senior Frontend Engineer — 3-round plan ── */
   {
-    id: "INT-1041",
-    candidate: { name: "Ananya Reddy", email: "ananya.reddy@mail.com" },
-    position: "Senior Frontend Engineer",
-    department: "Engineering",
-    round: "Technical Round 2",
-    interviewer: "Rahul Verma",
-    date: at(0, 10, 30),
-    durationMinutes: 60,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Zoom Meeting – Link shared with candidate",
-    notes: "Focus on React performance and system design basics.",
+    id: "INT-1001", jobApplicationId: "APP-201", candidateName: "Ananya Reddy",
+    candidateEmail: "ananya.reddy@mail.com", jobTitle: "Senior Frontend Engineer",
+    type: "technical", round: 1, planTotal: 3, ...slot(-4, 11, 0), duration: 60, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/ananya-r1",
+    status: "completed",
+    panelMembers: [
+      pm("U1", "Rahul Verma", "Engineering Lead", "accepted", true, 4, "hire"),
+      pm("U2", "Sneha Iyer", "Senior Engineer", "accepted", true, 4, "strong_hire"),
+    ],
+    hrDecision: "next_round",
   },
   {
-    id: "INT-1042",
-    candidate: { name: "Arjun Nair", email: "arjun.nair@mail.com" },
-    position: "Data Analyst",
-    department: "Analytics",
-    round: "HR Round",
-    interviewer: CURRENT_USER,
-    date: at(0, 12, 0),
-    durationMinutes: 30,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Google Meet – Link shared with candidate",
-    notes: "Discuss compensation expectations and notice period.",
+    id: "INT-1002", jobApplicationId: "APP-201", candidateName: "Ananya Reddy",
+    candidateEmail: "ananya.reddy@mail.com", jobTitle: "Senior Frontend Engineer",
+    type: "technical", round: 2, planTotal: 3, ...slot(0, 10, 30), duration: 60, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/ananya-r2",
+    status: "scheduled",
+    panelMembers: [
+      pm("U3", "Vikram Singh", "Principal Engineer", "accepted"),
+      pm("U4", "Amit Patel", "Design Lead", "pending"),
+    ],
+    hrDecision: null,
+  },
+  /* ── Arjun Nair — Data Analyst ── */
+  {
+    id: "INT-1003", jobApplicationId: "APP-202", candidateName: "Arjun Nair",
+    candidateEmail: "arjun.nair@mail.com", jobTitle: "Data Analyst",
+    type: "technical", round: 1, planTotal: 3, ...slot(-2, 14, 0), duration: 45, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/arjun-r1",
+    status: "completed",
+    panelMembers: [pm("U5", "Kavitha Menon", "Analytics Head", "accepted", true, 3, "next_round")],
+    hrDecision: null, // decision pending
   },
   {
-    id: "INT-1043",
-    candidate: { name: "Meera Krishnan", email: "meera.k@mail.com" },
-    position: "Product Designer",
-    department: "Design",
-    round: "Portfolio Review",
-    interviewer: "Amit Patel",
-    date: at(0, 15, 0),
-    durationMinutes: 45,
-    mode: "On-site",
-    status: "Pending",
-    location: "TechCorp Global HQ – 4th Floor, Cabin B",
-    notes: "Awaiting confirmation from the candidate.",
+    id: "INT-1004", jobApplicationId: "APP-202", candidateName: "Arjun Nair",
+    candidateEmail: "arjun.nair@mail.com", jobTitle: "Data Analyst",
+    type: "hr", round: 2, planTotal: 3, ...slot(1, 12, 0), duration: 30, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/arjun-hr",
+    status: "scheduled",
+    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "accepted")],
+    hrDecision: null,
+  },
+  /* ── Meera Krishnan — Product Designer — awaiting panel confirmation ── */
+  {
+    id: "INT-1005", jobApplicationId: "APP-203", candidateName: "Meera Krishnan",
+    candidateEmail: "meera.krishnan@mail.com", jobTitle: "Product Designer",
+    type: "portfolio", round: 1, planTotal: 2, ...slot(0, 15, 0), duration: 45, mode: "onsite",
+    location: "TechCorp Global HQ — 4th Floor, Design Studio", meetingUrl: null,
+    status: "scheduled",
+    panelMembers: [
+      pm("U4", "Amit Patel", "Design Lead", "pending"),
+      pm("U6", "Rahul Verma", "Engineering Lead", "accepted"),
+    ],
+    hrDecision: null,
+  },
+  /* ── Karthik Subramanian — Backend Engineer — feedback due on R1 ── */
+  {
+    id: "INT-1006", jobApplicationId: "APP-204", candidateName: "Karthik Subramanian",
+    candidateEmail: "karthik.s@mail.com", jobTitle: "Backend Engineer",
+    type: "technical", round: 1, planTotal: 3, ...slot(-1, 10, 0), duration: 60, mode: "phone",
+    location: null, meetingUrl: null,
+    status: "completed",
+    panelMembers: [
+      pm("U3", "Vikram Singh", "Principal Engineer", "accepted", false),
+      pm("U5", "Kavitha Menon", "Analytics Head", "accepted", true, 4, "hire"),
+    ],
+    hrDecision: "next_round",
   },
   {
-    id: "INT-1044",
-    candidate: { name: "Karthik Subramanian", email: "karthik.s@mail.com" },
-    position: "Backend Engineer",
-    department: "Engineering",
-    round: "System Design",
-    interviewer: "Sneha Iyer",
-    date: at(1, 9, 30),
-    durationMinutes: 60,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Zoom Meeting – Link shared with candidate",
+    id: "INT-1007", jobApplicationId: "APP-204", candidateName: "Karthik Subramanian",
+    candidateEmail: "karthik.s@mail.com", jobTitle: "Backend Engineer",
+    type: "technical", round: 2, planTotal: 3, ...slot(2, 9, 30), duration: 60, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/karthik-r2",
+    status: "scheduled",
+    panelMembers: [pm("U2", "Sneha Iyer", "Senior Engineer", "accepted")],
+    hrDecision: null,
+  },
+  /* ── Sana Begum — Marketing Executive — rescheduled ── */
+  {
+    id: "INT-1008", jobApplicationId: "APP-205", candidateName: "Sana Begum",
+    candidateEmail: "sana.begum@mail.com", jobTitle: "Marketing Executive",
+    type: "hr", round: 1, planTotal: 2, ...slot(3, 11, 0), duration: 30, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/sana-hr",
+    status: "rescheduled",
+    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "pending")],
+    hrDecision: null,
+  },
+  /* ── Ritika Agarwal — HR Executive — decision pending ── */
+  {
+    id: "INT-1009", jobApplicationId: "APP-206", candidateName: "Ritika Agarwal",
+    candidateEmail: "ritika.a@mail.com", jobTitle: "HR Executive",
+    type: "hr", round: 1, planTotal: 2, ...slot(-1, 16, 30), duration: 30, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/ritika-hr",
+    status: "completed",
+    panelMembers: [pm("U9", CURRENT_USER, "HR Manager", "accepted", true, 4, "hire")],
+    hrDecision: null, // decision pending
+  },
+  /* ── Manoj Tiwari — Sales Development Representative ── */
+  {
+    id: "INT-1010", jobApplicationId: "APP-207", candidateName: "Manoj Tiwari",
+    candidateEmail: "manoj.t@mail.com", jobTitle: "Sales Development Representative",
+    type: "managerial", round: 1, planTotal: 2, ...slot(-3, 15, 30), duration: 45, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/manoj-r1",
+    status: "completed",
+    panelMembers: [pm("U7", "Farhan Sheikh", "Sales Director", "accepted", true, 5, "strong_hire")],
+    hrDecision: "schedule_another",
   },
   {
-    id: "INT-1045",
-    candidate: { name: "Divya Sharma", email: "divya.sharma@mail.com" },
-    position: "QA Engineer",
-    department: "Quality Assurance",
-    round: "Technical Round 1",
-    interviewer: "Vikram Singh",
-    date: at(1, 11, 30),
-    durationMinutes: 45,
-    mode: "Phone Call",
-    status: "Pending",
-    location: "Phone call to candidate's registered number",
+    id: "INT-1011", jobApplicationId: "APP-207", candidateName: "Manoj Tiwari",
+    candidateEmail: "manoj.t@mail.com", jobTitle: "Sales Development Representative",
+    type: "final", round: 2, planTotal: 2, ...slot(4, 13, 0), duration: 45, mode: "online",
+    location: null, meetingUrl: "https://meet.example.com/manoj-final",
+    status: "scheduled",
+    panelMembers: [pm("U8", "Deepika Rao", "VP Sales", "accepted")],
+    hrDecision: null,
   },
+  /* ── Deepika Rao (candidate) — Scrum Master — cancelled ── */
   {
-    id: "INT-1046",
-    candidate: { name: "Rohan Gupta", email: "rohan.gupta@mail.com" },
-    position: "DevOps Engineer",
-    department: "Infrastructure",
-    round: "Managerial Round",
-    interviewer: CURRENT_USER,
-    date: at(1, 14, 0),
-    durationMinutes: 30,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Google Meet – Link shared with candidate",
-  },
-  {
-    id: "INT-1047",
-    candidate: { name: "Sana Begum", email: "sana.begum@mail.com" },
-    position: "Marketing Executive",
-    department: "Marketing",
-    round: "HR Round",
-    interviewer: CURRENT_USER,
-    date: at(2, 10, 0),
-    durationMinutes: 30,
-    mode: "On-site",
-    status: "Rescheduled",
-    location: "TechCorp Global HQ – 2nd Floor, Meeting Room 3",
-    notes: "Rescheduled at candidate's request (original slot: Monday).",
-  },
-  {
-    id: "INT-1048",
-    candidate: { name: "Aditya Kulkarni", email: "aditya.k@mail.com" },
-    position: "Mobile Developer",
-    department: "Engineering",
-    round: "Coding Challenge Review",
-    interviewer: "Rahul Verma",
-    date: at(2, 16, 30),
-    durationMinutes: 60,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Zoom Meeting – Link shared with candidate",
-  },
-  {
-    id: "INT-1049",
-    candidate: { name: "Pooja Hegde", email: "pooja.h@mail.com" },
-    position: "Finance Analyst",
-    department: "Finance",
-    round: "Technical Round 1",
-    interviewer: "Kavitha Menon",
-    date: at(3, 9, 0),
-    durationMinutes: 45,
-    mode: "Video Call",
-    status: "Pending",
-    location: "Google Meet – Awaiting candidate confirmation",
-  },
-  {
-    id: "INT-1050",
-    candidate: { name: "Farhan Sheikh", email: "farhan.s@mail.com" },
-    position: "Customer Success Associate", 
-    department: "Customer Success",
-    round: "HR Round",
-    interviewer: CURRENT_USER,
-    date: at(4, 11, 0),
-    durationMinutes: 30,
-    mode: "Phone Call",
-    status: "Scheduled",
-    location: "Phone call to candidate's registered number",
-  },
-  {
-    id: "INT-1051",
-    candidate: { name: "Lakshmi Narayan", email: "lakshmi.n@mail.com" },
-    position: "Senior Backend Engineer",
-    department: "Engineering",
-    round: "Technical Round 2",
-    interviewer: "Sneha Iyer",
-    date: at(5, 10, 30),
-    durationMinutes: 60,
-    mode: "Video Call",
-    status: "Scheduled",
-    location: "Zoom Meeting – Link shared with candidate",
-  },
-  {
-    id: "INT-1052",
-    candidate: { name: "Nikhil Joshi", email: "nikhil.j@mail.com" },
-    position: "UX Researcher",
-    department: "Design",
-    round: "Portfolio Review",
-    interviewer: "Amit Patel",
-    date: at(6, 13, 0),
-    durationMinutes: 45,
-    mode: "On-site",
-    status: "Scheduled",
-    location: "TechCorp Global HQ – 4th Floor, Cabin B",
-  },
-  {
-    id: "INT-1053",
-    candidate: { name: "Ritika Agarwal", email: "ritika.a@mail.com" },
-    position: "HR Executive",
-    department: "Human Resources",
-    round: "HR Round",
-    interviewer: CURRENT_USER,
-    date: at(-1, 11, 0),
-    durationMinutes: 30,
-    mode: "Video Call",
-    status: "Completed",
-    location: "Google Meet – Completed",
-    notes: "Positive discussion. Awaiting panel summary.",
-  },
-  {
-    id: "INT-1054",
-    candidate: { name: "Manoj Tiwari", email: "manoj.t@mail.com" },
-    position: "Sales Development Representative",
-    department: "Sales",
-    round: "Managerial Round",
-    interviewer: "Kavitha Menon",
-    date: at(-2, 15, 30),
-    durationMinutes: 45,
-    mode: "Video Call",
-    status: "Completed",
-    location: "Google Meet – Completed",
-  },
-  {
-    id: "INT-1055",
-    candidate: { name: "Deepika Rao", email: "deepika.r@mail.com" },
-    position: "Scrum Master",
-    department: "Delivery",
-    round: "Technical Round 1",
-    interviewer: "Vikram Singh",
-    date: at(-3, 10, 0),
-    durationMinutes: 45,
-    mode: "Phone Call",
-    status: "Cancelled",
-    location: "Cancelled by candidate",
-    notes: "Candidate accepted another offer.",
-  },
-  {
-    id: "INT-1056",
-    candidate: { name: "Sanjay Kumar", email: "sanjay.k@mail.com" },
-    position: "Security Engineer",
-    department: "Infrastructure",
-    round: "System Design",
-    interviewer: "Rahul Verma",
-    date: at(-4, 12, 30),
-    durationMinutes: 60,
-    mode: "Video Call",
-    status: "Cancelled",
-    location: "Position put on hold",
+    id: "INT-1012", jobApplicationId: "APP-208", candidateName: "Lakshmi Narayan",
+    candidateEmail: "lakshmi.n@mail.com", jobTitle: "Scrum Master",
+    type: "managerial", round: 1, planTotal: 2, ...slot(-2, 11, 0), duration: 45, mode: "online",
+    location: null, meetingUrl: null,
+    status: "cancelled",
+    panelMembers: [pm("U6", "Rahul Verma", "Engineering Lead", "accepted")],
+    hrDecision: null,
   },
 ];
 
-export const MY_INTERVIEWS: Interview[] = ALL_INTERVIEWS.filter(
-  (i) => i.interviewer === CURRENT_USER
+/** My Interviews — panel assignments for the logged-in user (Priya Sharma). */
+export const MY_INTERVIEWS: Interview[] = ALL_INTERVIEWS.filter((iv) =>
+  iv.panelMembers.some((p) => p.name === CURRENT_USER)
 );
