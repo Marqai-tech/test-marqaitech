@@ -25,7 +25,6 @@ import { FilterBar } from "@/components/hrms/filter-bar";
 import { InterviewTable } from "@/components/hrms/interview-table";
 import { KpiCards, type KpiItem, type KpiKey } from "@/components/hrms/kpi-cards";
 import { MyInterviewsPanel } from "@/components/hrms/my-interviews-panel";
-import { CandidatePortalPanel } from "@/components/hrms/candidate-portal-panel";
 import {
   ALL_INTERVIEWS,
   MY_INTERVIEWS,
@@ -218,12 +217,6 @@ export default function Home() {
               >
                 My Interviews
               </TabsTrigger>
-              <TabsTrigger
-                value="portal"
-                className="whitespace-nowrap px-4 py-2 text-sm font-semibold data-[state=active]:shadow-sm"
-              >
-                Candidate Portal
-              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="scheduled" className="mt-5 focus-visible:outline-none">
@@ -232,10 +225,6 @@ export default function Home() {
 
             <TabsContent value="mine" className="mt-5 focus-visible:outline-none">
               <MyInterviewsPanel interviews={MY_INTERVIEWS} />
-            </TabsContent>
-
-            <TabsContent value="portal" className="mt-5 focus-visible:outline-none">
-              <CandidatePortalPanel />
             </TabsContent>
           </Tabs>
         </div>
