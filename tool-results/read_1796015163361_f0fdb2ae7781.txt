@@ -1,0 +1,1593 @@
+     1→'use client';
+     2→
+     3→/* ═══════════════════════════════════════════════════════════════════════════
+     4→   Interview Management — redesigned in the Find-Candidates design language
+     5→   (one-screen dense table + KPI filter cards + inline expand, no modals
+     6→   except the Schedule Interview slide-over drawer, see ScheduleDrawer.tsx).
+     7→
+     8→   Rows are GROUPED by candidate (job application): one row per candidate with
+     9→   a rounds progress pill (R1 ✓ R2 ✓ R3 ●); expanding stacks every round with
+    10→   its full detail — schedule, panel, feedback, and HR decision per round.
+    11→
+    12→   Data flow is unchanged — same endpoints as before:
+    13→     GET  /api/interviews?limit=100          list (with panel members)
+    14→     GET  /api/interviews/[id]/feedback      full feedback detail
+    15→     PATCH /api/interviews                   mark_completed / hr_decision
+    16→     POST  /api/interviews/[id]/replace-panel
+    17→   ═══════════════════════════════════════════════════════════════════════════ */
+    18→
+    19→import { useEffect, useState, useCallback, Fragment } from 'react';
+    20→import {
+    21→  FiCalendar, FiClock, FiVideo, FiMapPin, FiUser, FiStar, FiCheck, FiX,
+    22→  FiAlertCircle, FiSearch, FiChevronDown,
+    23→  FiCheckCircle, FiExternalLink, FiRefreshCw, FiUserPlus,
+    24→} from 'react-icons/fi';
+    25→import toast from 'react-hot-toast';
+    26→import { useAuthStore } from '@/store/authStore';
+    27→import { BackButton } from '@/components/hrms/BackButton';
+    28→import ScheduleScreen from './ScheduleScreen';
+    29→/* The panel-member view — rendered as the "My Interviews" tab inside this
+    30→   Interview Management screen (same component the /my-interviews route uses). */
+    31→import MyInterviewsPage from '../my-interviews/page';
+    32→
+    33→function getAuthHeaders() {
+    34→  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+    35→  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+    36→}
+    37→
+    38→/* ── Types ── */
+    39→interface PanelMember {
+    40→  id: string;
+    41→  userId: string;
+    42→  name: string;
+    43→  email: string;
+    44→  designation: string;
+    45→  confirmationStatus: 'pending' | 'accepted' | 'declined' | 'requested_reschedule';
+    46→  reason?: string | null;
+    47→  respondedAt?: string | null;
+    48→  hasFeedback?: boolean;
+    49→  feedbackRating?: number | null;
+    50→  feedbackRecommendation?: string | null;
+    51→}
+    52→
+    53→interface FeedbackDetail {
+    54→  id: string;
+    55→  userId: string;
+    56→  memberName?: string;
+    57→  memberEmail?: string;
+    58→  technicalSkills?: string | null;
+    59→  communication?: string | null;
+    60→  experience?: string | null;
+    61→  problemSolving?: string | null;
+    62→  roleSuitability?: string | null;
+    63→  culturalFit?: string | null;
+    64→  strengths?: string | null;
+    65→  concerns?: string | null;
+    66→  rating: number;
+    67→  recommendation: string;
+    68→  comments?: string | null;
+    69→  customFields?: Array<{ name: string; value: string }> | null;
+    70→  submittedAt: string;
+    71→}
+    72→
+    73→interface Interview {
+    74→  id: string;
+    75→  jobApplicationId: string;
+    76→  type: string;
+    77→  date: string;
+    78→  time: string | null;
+    79→  duration: number | null;
+    80→  location: string | null;
+    81→  meetingUrl: string | null;
+    82→  status: string;
+    83→  candidateName: string | null;
+    84→  candidateEmail: string | null;
+    85→  jobTitle: string | null;
+    86→  panelMembers?: PanelMember[];
+    87→  hrDecision?: string | null;
+    88→  hrDecisionReason?: string | null;
+    89→  round?: number | null;
+    90→  planTotal?: number | null;
+    91→  mode?: string | null;
+    92→  instructions?: string | null;
+    93→  evaluationAreas?: string | null; // JSON-encoded string array
+    94→  panelLeadId?: string | null;
+    95→  confirmationDeadline?: string | null;
+    96→  feedbackDeadline?: string | null;
+    97→  cancelReason?: string | null;
+    98→  createdAt?: string | null;
+    99→}
+   100→
+   101→/* ── Access ── */
+   102→const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'recruiter', 'recruiter_admin'];
+   103→
+   104→/* ── Design tokens (Find-Candidates style) ── */
+   105→const FILTER_CLS = 'h-[30px] rounded-[7px] border border-slate-300 bg-white px-2 text-[11.5px] text-slate-800 outline-none transition focus:border-green-500 focus:ring-2 focus:ring-green-500/15';
+   106→const INPUT_CLS = 'h-[32px] w-full rounded-[7px] border border-slate-300 bg-white px-2.5 text-[11.5px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-green-500 focus:ring-2 focus:ring-green-500/15 disabled:bg-slate-50 disabled:text-slate-400';
+   107→const CARD_CLS = 'rounded-xl border border-slate-200 bg-white shadow-sm';
+   108→const BTN_PRI = 'inline-flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[8px] bg-green-600 text-white text-[11px] font-bold hover:bg-green-700 transition disabled:opacity-50 disabled:cursor-not-allowed shrink-0';
+   109→const BTN_GHOST = 'inline-flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[8px] bg-white border border-slate-300 text-slate-600 text-[11px] font-bold hover:bg-slate-50 transition disabled:opacity-50 disabled:cursor-not-allowed shrink-0';
+   110→const BTN_SOFT_RED = 'inline-flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[8px] bg-red-50 border border-red-200 text-red-600 text-[11px] font-bold hover:bg-red-100 transition disabled:opacity-50 shrink-0';
+   111→const SECTION_TITLE = 'text-[9.5px] font-extrabold uppercase tracking-[0.6px] text-slate-400 mb-2 flex items-center gap-1.5';
+   112→
+   113→/* ── Display metadata ── */
+   114→const STATUS_META: Record<string, { label: string; badge: string; border: string }> = {
+   115→  scheduled: { label: 'Scheduled', badge: 'bg-amber-50 text-amber-700 border-amber-200', border: 'border-l-amber-400' },
+   116→  completed: { label: 'Completed', badge: 'bg-green-50 text-green-700 border-green-200', border: 'border-l-green-500' },
+   117→  cancelled: { label: 'Cancelled', badge: 'bg-red-50 text-red-700 border-red-200', border: 'border-l-red-400' },
+   118→  rescheduled: { label: 'Rescheduled', badge: 'bg-blue-50 text-blue-700 border-blue-200', border: 'border-l-blue-400' },
+   119→};
+   120→
+   121→const TYPE_LABELS: Record<string, string> = {
+   122→  technical: 'Technical', hr: 'HR', managerial: 'Managerial', cultural: 'Cultural',
+   123→  final: 'Final', offline_panel: 'Panel', ai: 'AI', portfolio: 'Portfolio Review',
+   124→};
+   125→
+   126→const MODE_LABELS: Record<string, string> = { online: 'Video', onsite: 'Onsite', phone: 'Phone' };
+   127→
+   128→const CONFIRM_META: Record<string, { label: string; cls: string }> = {
+   129→  pending: { label: 'Pending', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+   130→  accepted: { label: 'Accepted', cls: 'bg-green-50 text-green-700 border-green-200' },
+   131→  declined: { label: 'Declined', cls: 'bg-red-50 text-red-700 border-red-200' },
+   132→  requested_reschedule: { label: 'Reschedule Req.', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+   133→};
+   134→
+   135→const REC_META: Record<string, { label: string; cls: string }> = {
+   136→  strong_hire: { label: 'Strong Hire', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+   137→  hire: { label: 'Hire', cls: 'bg-green-50 text-green-700 border-green-200' },
+   138→  hold: { label: 'Hold', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+   139→  next_round: { label: 'Next Round', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+   140→  reject: { label: 'Reject', cls: 'bg-red-50 text-red-700 border-red-200' },
+   141→};
+   142→
+   143→const DECISION_LABELS: Record<string, string> = {
+   144→  next_round: 'Next Round', schedule_another: 'Schedule Another', shortlist: 'Shortlist',
+   145→  hold: 'Hold', reject: 'Reject', offer: 'Offer',
+   146→};
+   147→
+   148→/* ── Helpers ── */
+   149→const AVATAR_COLORS = [
+   150→  'from-violet-500 to-indigo-600', 'from-cyan-500 to-teal-600', 'from-amber-500 to-orange-600',
+   151→  'from-green-500 to-emerald-600', 'from-rose-500 to-red-600', 'from-sky-500 to-blue-600',
+   152→  'from-teal-500 to-emerald-600', 'from-indigo-500 to-purple-600',
+   153→];
+   154→function initials(name?: string | null): string {
+   155→  return (name || '?').split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+   156→}
+   157→function avatarColor(seed?: string | null): string {
+   158→  // Null-safe by design: panel-member names can be null/undefined when the
+   159→  // backing User row has no name AND no email (orphaned account) — a null seed
+   160→  // here used to crash the whole page with "Cannot read properties of null".
+   161→  const s = seed || '';
+   162→  let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+   163→  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+   164→}
+   165→function fmtDate(iso?: string | null): string {
+   166→  if (!iso) return 'TBD';
+   167→  const d = new Date(iso);
+   168→  if (isNaN(d.getTime())) return 'TBD';
+   169→  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+   170→}
+   171→function fmtWeekday(iso?: string | null): string {
+   172→  if (!iso) return '';
+   173→  const d = new Date(iso);
+   174→  if (isNaN(d.getTime())) return '';
+   175→  return d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+   176→}
+   177→/** Human "when" chip: Today / Tomorrow / in Nd / Nd ago. */
+   178→function whenChip(iso?: string | null, time?: string | null): { label: string; cls: string } | null {
+   179→  if (!iso) return null;
+   180→  const d = new Date(iso);
+   181→  if (isNaN(d.getTime())) return null;
+   182→  if (time) { const [h, m] = time.split(':').map(Number); if (!isNaN(h)) d.setHours(h, m || 0, 0, 0); }
+   183→  const now = new Date();
+   184→  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+   185→  const diffDays = Math.round((startOfDay(d) - startOfDay(now)) / 86400000);
+   186→  if (diffDays === 0) return { label: 'today', cls: 'bg-amber-50 text-amber-700 border-amber-200' };
+   187→  if (diffDays === 1) return { label: 'in 1 day', cls: 'bg-amber-50 text-amber-700 border-amber-200' };
+   188→  if (diffDays > 1 && diffDays <= 7) return { label: `in ${diffDays}d`, cls: 'bg-slate-50 text-slate-600 border-slate-200' };
+   189→  if (diffDays === -1) return { label: 'yesterday', cls: 'bg-slate-50 text-slate-500 border-slate-200' };
+   190→  if (diffDays < -1) return { label: `${-diffDays}d ago`, cls: 'bg-slate-50 text-slate-500 border-slate-200' };
+   191→  return null;
+   192→}
+   193→function parseEvalAreas(raw?: string | null): string[] {
+   194→  if (!raw) return [];
+   195→  try {
+   196→    const v = JSON.parse(raw);
+   197→    return Array.isArray(v) ? v.filter(x => typeof x === 'string' && x.trim()) : [];
+   198→  } catch { return []; }
+   199→}
+   200→function typeLabel(t: string): string { return TYPE_LABELS[t] || (t ? t.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : 'Interview'); }
+   201→
+   202→/* ── Candidate grouping: one row per candidate-application, every round inside ──
+   203→   The table groups interviews by jobApplicationId (a candidate's pipeline for one
+   204→   job), so "where is this candidate?" is answered by one row + one click. */
+   205→interface CandidateGroup {
+   206→  key: string;                     // jobApplicationId (falls back to interview id)
+   207→  candidateName: string;
+   208→  candidateEmail: string;
+   209→  jobTitle: string;
+   210→  ivs: Interview[];                // rounds — round asc, then date asc
+   211→  totalRounds: number;             // max(planTotal, highest round seen)
+   212→  doneCount: number;               // completed rounds
+   213→  scheduledCount: number;
+   214→  next: Interview | null;          // earliest upcoming scheduled interview
+   215→  lastActivity: number;            // max createdAt/date — drives 'newest' sort
+   216→  pendingDecisions: number;        // completed rounds without an HR decision
+   217→  latestDecision: string | null;   // most recent round that has a decision
+   218→}
+   219→
+   220→/** Interview date+time as a sortable timestamp (0 when undatable). */
+   221→function ivTime(iv: Interview): number {
+   222→  const d = new Date(iv.date || 0);
+   223→  if (isNaN(d.getTime())) return 0;
+   224→  if (iv.time) { const [h, m] = iv.time.split(':').map(Number); if (!isNaN(h)) d.setHours(h, m || 0, 0, 0); }
+   225→  return d.getTime();
+   226→}
+   227→
+   228→function buildGroups(list: Interview[]): CandidateGroup[] {
+   229→  const map = new Map<string, CandidateGroup>();
+   230→  for (const iv of list) {
+   231→    const key = iv.jobApplicationId || iv.id;
+   232→    let g = map.get(key);
+   233→    if (!g) {
+   234→      g = {
+   235→        key, candidateName: iv.candidateName || 'Unknown candidate', candidateEmail: iv.candidateEmail || '',
+   236→        jobTitle: iv.jobTitle || '—', ivs: [], totalRounds: 1, doneCount: 0, scheduledCount: 0,
+   237→        next: null, lastActivity: 0, pendingDecisions: 0, latestDecision: null,
+   238→      };
+   239→      map.set(key, g);
+   240→    }
+   241→    g.ivs.push(iv);
+   242→  }
+   243→  for (const g of map.values()) {
+   244→    // null/absent rounds sort last; within a round, earliest date first
+   245→    g.ivs.sort((a, b) => (Number(a.round || 999) - Number(b.round || 999)) || (ivTime(a) - ivTime(b)));
+   246→    g.totalRounds = Math.max(g.ivs.reduce((m, iv) => Math.max(m, Number(iv.planTotal || 0), Number(iv.round || 0)), 0), 1);
+   247→    g.doneCount = g.ivs.filter(iv => iv.status === 'completed').length;
+   248→    g.scheduledCount = g.ivs.filter(iv => iv.status === 'scheduled').length;
+   249→    g.lastActivity = g.ivs.reduce((m, iv) => Math.max(m, new Date(iv.createdAt || iv.date || 0).getTime() || 0), 0);
+   250→    const upcoming = g.ivs
+   251→      .filter(iv => iv.status === 'scheduled' && iv.date && !isNaN(new Date(iv.date).getTime()))
+   252→      .sort((a, b) => ivTime(a) - ivTime(b));
+   253→    g.next = upcoming[0] || null;
+   254→    g.pendingDecisions = g.ivs.filter(iv => iv.status === 'completed' && !iv.hrDecision).length;
+   255→    const withDecision = g.ivs.filter(iv => iv.hrDecision);
+   256→    g.latestDecision = withDecision.length ? withDecision[withDecision.length - 1].hrDecision! : null;
+   257→  }
+   258→  return Array.from(map.values());
+   259→}
+   260→
+   261→/** Round-cell state for the progress pill: done > active > cancelled > todo. */
+   262→function roundState(g: CandidateGroup, r: number): 'done' | 'active' | 'cancelled' | 'todo' {
+   263→  const at = g.ivs.filter(iv => Number(iv.round || 0) === r);
+   264→  if (at.length === 0) return 'todo';
+   265→  if (at.some(iv => iv.status === 'completed')) return 'done';
+   266→  if (at.some(iv => iv.status === 'scheduled')) return 'active';
+   267→  if (at.every(iv => iv.status === 'cancelled')) return 'cancelled';
+   268→  return 'todo'; // rescheduled / unknown → treated as not-yet
+   269→}
+   270→
+   271→/* ═══════════════════════════════════════════════════════════════════════════
+   272→   Component
+   273→   ═══════════════════════════════════════════════════════════════════════════ */
+   274→export default function InterviewsPage() {
+   275→  const { user } = useAuthStore();
+   276→  const isAdmin = HR_ROLES.includes(user?.role || '');
+   277→
+   278→  /* ── data ── */
+   279→  const [interviews, setInterviews] = useState<Interview[]>([]);
+   280→  const [loading, setLoading] = useState(true);
+   281→
+   282→  /* ── filters ── */
+   283→  const [kpiFilter, setKpiFilter] = useState('all');
+   284→  const [q, setQ] = useState('');
+   285→  const [jobFilter, setJobFilter] = useState('');
+   286→  const [typeFilter, setTypeFilter] = useState('');
+   287→  const [roundFilter, setRoundFilter] = useState('');
+   288→  const [panelFilter, setPanelFilter] = useState('');
+   289→  const [dateFilter, setDateFilter] = useState('');
+   290→  const [sort, setSort] = useState('soonest');
+   291→
+   292→  /* ── inline expand (replaces the feedback modal) — one candidate group at a time ── */
+   293→  const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null);
+   294→  const [feedbackByInterview, setFeedbackByInterview] = useState<Record<string, FeedbackDetail[]>>({});
+   295→  const [loadingFeedbackId, setLoadingFeedbackId] = useState<string | null>(null);
+   296→
+   297→  /* ── inline decision composer (replaces the decision modal) ── */
+   298→  const [decisionDraft, setDecisionDraft] = useState<{
+   299→    interviewId: string; decision: string; reason: string;
+   300→    nextDate: string; nextTime: string; nextDuration: number; nextType: string;
+   301→    nextLocation: string; nextMeetingUrl: string; nextPanelMemberIds: string[];
+   302→    sendHoldEmail: boolean;
+   303→  } | null>(null);
+   304→
+   305→  /* ── inline attendance (replaces the attendance modal) ── */
+   306→  const [attendanceDraft, setAttendanceDraft] = useState<{
+   307→    interviewId: string; candidateAttendance: string; panelAttendance: Record<string, string>;
+   308→  } | null>(null);
+   309→
+   310→  /* ── inline replace-panel (uses the existing replace-panel endpoint) ── */
+   311→  const [replaceDraft, setReplaceDraft] = useState<{ interviewId: string; oldUserId: string; oldName: string; newUserId: string; reason: string } | null>(null);
+   312→  const [panelCandidates, setPanelCandidates] = useState<Array<{ id: string; name: string; email: string; designation: string }>>([]);
+   313→
+   314→  /* ── NEW LOCKED-3: HR final feedback composer (goes to the candidate) ── */
+   315→  const [finalFeedbackDraft, setFinalFeedbackDraft] = useState<{ interviewId: string; decision: string; feedback: string } | null>(null);
+   316→
+   317→  /* ── schedule sub-tab: the Schedule Interview screen is a SUB-TAB of this
+   318→     page (a full-width page with room for panel conflict details), not a
+   319→     right-side drawer/modal.
+   320→
+   321→     Tab model (mirrors the approved mock): one "Interview Management" screen
+   322→     with three tabs — Scheduled Interviews (HR-wide list) | My Interviews
+   323→     (panel-member view, everyone) | Schedule Interview (HR only). ── */
+   324→  const [chosenTab, setChosenTab] = useState<'list' | 'mine' | 'schedule' | null>(null);
+   325→  /* Landing tab is DERIVED at render (no setState-in-effect): once the user
+   326→     role hydrates from the auth store, non-admins land on "My Interviews";
+   327→     until then the HR list is shown (same as the previous behaviour). */
+   328→  const pageTab = chosenTab ?? (user?.role ? (isAdmin ? 'list' : 'mine') : 'list');
+   329→  const setPageTab = setChosenTab;
+   330→
+   331→  const [actionLoading, setActionLoading] = useState<string | null>(null);
+   332→
+   333→  /* ═══════════ data loading ═══════════ */
+   334→
+   335→  const fetchInterviews = useCallback(async () => {
+   336→    try {
+   337→      setLoading(true);
+   338→      const res = await fetch('/api/interviews?limit=100', { headers: getAuthHeaders() });
+   339→      if (res.ok) {
+   340→        const data = await res.json();
+   341→        setInterviews(data.data || []);
+   342→      } else {
+   343→        toast.error('Failed to load interviews');
+   344→      }
+   345→    } catch {
+   346→      toast.error('Failed to load interviews');
+   347→    } finally {
+   348→      setLoading(false);
+   349→    }
+   350→  }, []);
+   351→
+   352→  useEffect(() => {
+   353→    if (isAdmin) queueMicrotask(() => fetchInterviews());
+   354→  }, [isAdmin, fetchInterviews]);
+   355→
+   356→  /* Panel-replacement candidate list (all tenant employees with a User account). */
+   357→  const fetchPanelCandidates = useCallback(async () => {
+   358→    if (panelCandidates.length > 0) return;
+   359→    try {
+   360→      const res = await fetch('/api/employees?limit=200', { headers: getAuthHeaders() });
+   361→      if (res.ok) {
+   362→        const data = await res.json();
+   363→        const rawList: Array<Record<string, unknown>> = (data.employees || data.data || []) as Array<Record<string, unknown>>;
+   364→        const list = rawList
+   365→          .map((e) => {
+   366→            const userId = (e.userId as string) || '';
+   367→            const name = `${(e.firstName as string) || ''} ${(e.lastName as string) || ''}`.trim() || (e.name as string) || (e.email as string) || '';
+   368→            const desigObj = e.designation as { id?: string; title?: string } | string | null | undefined;
+   369→            let designation = '—';
+   370→            if (typeof desigObj === 'string') designation = desigObj;
+   371→            else if (desigObj && typeof desigObj === 'object' && desigObj.title) designation = desigObj.title;
+   372→            return { id: userId, name, email: (e.email as string) || '', designation };
+   373→          })
+   374→          .filter((u) => u.id && u.email);
+   375→        if (list.length > 0) setPanelCandidates(list);
+   376→      }
+   377→    } catch { /* non-fatal */ }
+   378→  }, [panelCandidates.length]);
+   379→
+   380→  /* Fetch the full feedback detail when a row is expanded. */
+   381→  const fetchFeedback = useCallback(async (interviewId: string) => {
+   382→    if (feedbackByInterview[interviewId]) return;
+   383→    setLoadingFeedbackId(interviewId);
+   384→    try {
+   385→      const res = await fetch(`/api/interviews/${interviewId}/feedback`, { headers: getAuthHeaders() });
+   386→      if (res.ok) {
+   387→        const data = await res.json();
+   388→        setFeedbackByInterview(prev => ({ ...prev, [interviewId]: data.feedback || [] }));
+   389→      }
+   390→    } catch { /* non-fatal — chips still render from panel member summary */ }
+   391→    finally { setLoadingFeedbackId(null); }
+   392→  }, [feedbackByInterview]);
+   393→
+   394→  const toggleGroup = (g: CandidateGroup) => {
+   395→    if (expandedGroupId === g.key) {
+   396→      setExpandedGroupId(null);
+   397→    } else {
+   398→      setExpandedGroupId(g.key);
+   399→      setDecisionDraft(null);
+   400→      setAttendanceDraft(null);
+   401→      setReplaceDraft(null);
+   402→      // pull full feedback detail for every round of this candidate
+   403→      g.ivs.forEach(iv => queueMicrotask(() => fetchFeedback(iv.id)));
+   404→    }
+   405→  };
+   406→
+   407→  /* ═══════════ actions ═══════════ */
+   408→
+   409→  /* Quick complete (no attendance). */
+   410→  const handleMarkCompleted = async (interviewId: string, withAttendance = false) => {
+   411→    if (!withAttendance) {
+   412→      if (!confirm('Mark this interview as completed? Panel members will be notified to submit feedback.')) return;
+   413→      setActionLoading(interviewId + '-complete');
+   414→      try {
+   415→        const res = await fetch('/api/interviews', {
+   416→          method: 'PATCH',
+   417→          headers: getAuthHeaders(),
+   418→          body: JSON.stringify({ id: interviewId, action: 'mark_completed' }),
+   419→        });
+   420→        const data = await res.json();
+   421→        if (!res.ok) throw new Error(data.error || 'Failed');
+   422→        toast.success('Interview marked as completed. Panel members notified.');
+   423→        fetchInterviews();
+   424→      } catch (err) {
+   425→        toast.error(err instanceof Error ? err.message : 'Failed');
+   426→      } finally { setActionLoading(null); }
+   427→      return;
+   428→    }
+   429→    // With attendance — open the inline attendance panel instead of a modal.
+   430→    const interview = interviews.find((i) => i.id === interviewId);
+   431→    const initialPanelAttendance: Record<string, string> = {};
+   432→    (interview?.panelMembers || []).forEach((pm) => {
+   433→      if (pm.confirmationStatus === 'accepted') initialPanelAttendance[pm.userId] = 'present';
+   434→    });
+   435→    setAttendanceDraft({ interviewId, candidateAttendance: 'attended', panelAttendance: initialPanelAttendance });
+   436→  };
+   437→
+   438→  /* NEW LOCKED-2: nudge panel member(s) who haven't submitted feedback yet. */
+   439→  const handleSendFeedbackReminder = async (interviewId: string, userId?: string) => {
+   440→    setActionLoading(interviewId + '-remind');
+   441→    try {
+   442→      const res = await fetch('/api/interviews', {
+   443→        method: 'PATCH',
+   444→        headers: getAuthHeaders(),
+   445→        body: JSON.stringify({ id: interviewId, action: 'send_feedback_reminder', ...(userId ? { userId } : {}) }),
+   446→      });
+   447→      const data = await res.json();
+   448→      if (!res.ok) throw new Error(data.error || 'Failed');
+   449→      toast.success(data.message || 'Reminder sent');
+   450→    } catch (err) {
+   451→      toast.error(err instanceof Error ? err.message : 'Failed');
+   452→    } finally { setActionLoading(null); }
+   453→  };
+   454→
+   455→  /* NEW LOCKED-3: HR writes the consolidated final feedback + decision.
+   456→     It is stored on the interview and delivered to the candidate (portal + email). */
+   457→  const handleSendFinalFeedback = async () => {
+   458→    if (!finalFeedbackDraft) return;
+   459→    if (!finalFeedbackDraft.feedback.trim()) { toast.error('Write the final feedback first'); return; }
+   460→    setActionLoading(finalFeedbackDraft.interviewId + '-final');
+   461→    try {
+   462→      const res = await fetch('/api/interviews', {
+   463→        method: 'PATCH',
+   464→        headers: getAuthHeaders(),
+   465→        body: JSON.stringify({ id: finalFeedbackDraft.interviewId, action: 'final_feedback', finalFeedback: finalFeedbackDraft.feedback, finalDecision: finalFeedbackDraft.decision }),
+   466→      });
+   467→      const data = await res.json();
+   468→      if (!res.ok) throw new Error(data.error || 'Failed');
+   469→      toast.success('Final feedback sent to the candidate (portal + email)');
+   470→      setFinalFeedbackDraft(null);
+   471→      fetchInterviews();
+   472→    } catch (err) {
+   473→      toast.error(err instanceof Error ? err.message : 'Failed');
+   474→    } finally { setActionLoading(null); }
+   475→  };
+   476→
+   477→  /* NEW LOCKED-4: reschedule is two explicit steps — CANCEL first, then
+   478→     schedule the fresh slot (drawer opens right after the cancel). */
+   479→  const handleCancelForReschedule = async (interviewId: string) => {
+   480→    const reason = prompt('Reschedule: first CANCEL the current interview, then schedule the new slot.\nCancellation reason (visible to panel + candidate):', 'Rescheduled by HR');
+   481→    if (reason === null) return;
+   482→    if (!reason.trim()) { toast.error('A cancellation reason is required'); return; }
+   483→    if (!confirm('Cancel this interview now? The candidate and panel will be informed. The schedule drawer opens next so you can book the new slot.')) return;
+   484→    setActionLoading(interviewId + '-cancel');
+   485→    try {
+   486→      const res = await fetch('/api/interviews', {
+   487→        method: 'PATCH',
+   488→        headers: getAuthHeaders(),
+   489→        body: JSON.stringify({ id: interviewId, action: 'cancel', cancelReason: reason }),
+   490→      });
+   491→      const data = await res.json();
+   492→      if (!res.ok) throw new Error(data.error || 'Failed');
+   493→      toast.success('Interview cancelled. Now schedule the new slot.');
+   494→      fetchInterviews();
+   495→      setPageTab('schedule');
+   496→    } catch (err) {
+   497→      toast.error(err instanceof Error ? err.message : 'Failed');
+   498→    } finally { setActionLoading(null); }
+   499→  };
+   500→
+   501→  const handleSubmitAttendance = async () => {
+   502→    if (!attendanceDraft) return;
+   503→    setActionLoading(attendanceDraft.interviewId + '-complete');
+   504→    try {
+   505→      const panelArray = Object.entries(attendanceDraft.panelAttendance).map(([userId, attendance]) => ({ userId, attendance }));
+   506→      const res = await fetch('/api/interviews', {
+   507→        method: 'PATCH',
+   508→        headers: getAuthHeaders(),
+   509→        body: JSON.stringify({
+   510→          id: attendanceDraft.interviewId,
+   511→          action: 'mark_completed',
+   512→          candidateAttendance: attendanceDraft.candidateAttendance,
+   513→          panelAttendance: panelArray,
+   514→        }),
+   515→      });
+   516→      const data = await res.json();
+   517→      if (!res.ok) throw new Error(data.error || 'Failed');
+   518→      toast.success('Interview marked as completed with attendance recorded.');
+   519→      setAttendanceDraft(null);
+   520→      fetchInterviews();
+   521→    } catch (err) {
+   522→      toast.error(err instanceof Error ? err.message : 'Failed');
+   523→    } finally { setActionLoading(null); }
+   524→  };
+   525→
+   526→  /* HR final decision — inline composer. */
+   527→  const openDecisionDraft = (interview: Interview, decision: string) => {
+   528→    setDecisionDraft({
+   529→      interviewId: interview.id, decision, reason: '',
+   530→      nextDate: '', nextTime: '10:00', nextDuration: 60, nextType: 'technical',
+   531→      nextLocation: '', nextMeetingUrl: '', nextPanelMemberIds: [], sendHoldEmail: true,
+   532→    });
+   533→  };
+   534→
+   535→  const handleHrDecision = async () => {
+   536→    if (!decisionDraft) return;
+   537→    if ((decisionDraft.decision === 'next_round' || decisionDraft.decision === 'schedule_another') && !decisionDraft.nextDate) {
+   538→      toast.error('Please pick a date for the next interview round');
+   539→      return;
+   540→    }
+   541→    setActionLoading(decisionDraft.interviewId + '-decision');
+   542→    try {
+   543→      const payload: Record<string, unknown> = {
+   544→        id: decisionDraft.interviewId,
+   545→        action: 'hr_decision',
+   546→        decision: decisionDraft.decision,
+   547→        reason: decisionDraft.reason || undefined,
+   548→      };
+   549→      if (decisionDraft.decision === 'next_round' || decisionDraft.decision === 'schedule_another') {
+   550→        payload.nextRound = {
+   551→          date: decisionDraft.nextDate,
+   552→          time: decisionDraft.nextTime || undefined,
+   553→          duration: decisionDraft.nextDuration || 60,
+   554→          type: decisionDraft.nextType,
+   555→          location: decisionDraft.nextLocation || undefined,
+   556→          meetingUrl: decisionDraft.nextMeetingUrl || undefined,
+   557→          panelMemberIds: decisionDraft.nextPanelMemberIds,
+   558→        };
+   559→      }
+   560→      if (decisionDraft.decision === 'hold') payload.sendHoldEmail = decisionDraft.sendHoldEmail;
+   561→
+   562→      const res = await fetch('/api/interviews', { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(payload) });
+   563→      const data = await res.json();
+   564→      if (!res.ok) throw new Error(data.error || 'Failed');
+   565→
+   566→      // Surface the full result so HR knows if the email actually went out.
+   567→      const label = DECISION_LABELS[decisionDraft.decision] || decisionDraft.decision;
+   568→      let msg = `Decision recorded: ${label}. Candidate stage: ${data.newAppStatus || '-'}.`;
+   569→      if (data.newInterviewId) msg += ' New interview created.';
+   570→      if (data.newOfferId) msg += ' Draft offer created.';
+   571→      if (data.emailSent === false) {
+   572→        msg += ` Candidate email NOT sent${data.emailError ? ` — ${data.emailError}` : ''}.`;
+   573→        toast.error(msg);
+   574→      } else {
+   575→        msg += ' Candidate email sent.';
+   576→        toast.success(msg);
+   577→      }
+   578→      setDecisionDraft(null);
+   579→      fetchInterviews();
+   580→    } catch (err) {
+   581→      toast.error(err instanceof Error ? err.message : 'Failed');
+   582→    } finally { setActionLoading(null); }
+   583→  };
+   584→
+   585→  /* Replace a declined panel member — existing endpoint. */
+   586→  const handleReplacePanel = async () => {
+   587→    if (!replaceDraft) return;
+   588→    if (!replaceDraft.newUserId) { toast.error('Pick a replacement panel member'); return; }
+   589→    if (!replaceDraft.reason.trim()) { toast.error('A reason is required'); return; }
+   590→    setActionLoading(replaceDraft.interviewId + '-replace');
+   591→    try {
+   592→      const res = await fetch(`/api/interviews/${replaceDraft.interviewId}/replace-panel`, {
+   593→        method: 'POST',
+   594→        headers: getAuthHeaders(),
+   595→        body: JSON.stringify({
+   596→          action: 'replace',
+   597→          oldUserId: replaceDraft.oldUserId,
+   598→          newUserId: replaceDraft.newUserId,
+   599→          reason: replaceDraft.reason,
+   600→        }),
+   601→      });
+   602→      const data = await res.json();
+   603→      if (!res.ok) throw new Error(data.error || 'Failed');
+   604→      toast.success(`${replaceDraft.oldName} replaced. The new panel member has been notified.`);
+   605→      setReplaceDraft(null);
+   606→      fetchInterviews();
+   607→      setFeedbackByInterview({});
+   608→    } catch (err) {
+   609→      toast.error(err instanceof Error ? err.message : 'Failed');
+   610→    } finally { setActionLoading(null); }
+   611→  };
+   612→
+   613→  /* ═══════════ RENDER ═══════════ */
+   614→
+   615→  /* ── My Interviews sub-tab — available to EVERYONE (panel-member view).
+   616→     Non-admin users (plain employees / interviewers) land here directly —
+   617→     they have no business seeing the HR-wide list. ── */
+   618→  if (pageTab === 'mine') {
+   619→    return (
+   620→      <div className="space-y-4">
+   621→        <div>
+   622→          <BackButton fallbackHref="/recruitment" />
+   623→        </div>
+   624→        {/* breadcrumb + header — Interview Management umbrella */}
+   625→        <div className="-mt-2 flex flex-wrap items-start justify-between gap-3">
+   626→          <div className="min-w-0">
+   627→            <h2 className="text-xl font-bold text-slate-900">Interview Management</h2>
+   628→            <nav aria-label="Breadcrumb" className="mt-1 flex items-center gap-1.5 text-sm text-slate-500">
+   629→              <span>Recruitment</span><span className="text-slate-400">/</span>
+   630→              <span className="font-medium text-slate-700">Interview Management</span><span className="text-slate-400">/</span>
+   631→              <span className="font-medium text-slate-700">My Interviews</span>
+   632→            </nav>
+   633→            <p className="mt-1 text-sm text-slate-500">Your panel assignments — confirm, prepare, review the candidate profile, and submit feedback.</p>
+   634→          </div>
+   635→          {/* sub-tab switch: list | mine | schedule (admins see all three) */}
+   636→          <div className="inline-flex rounded-[9px] border border-slate-300 bg-white p-0.5 shrink-0">
+   637→            {isAdmin && (
+   638→              <button
+   639→                onClick={() => setPageTab('list')}
+   640→                className={`h-10 px-4 rounded-[7px] text-sm font-semibold transition ${pageTab === 'list' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   641→              >
+   642→                Scheduled Interviews
+   643→              </button>
+   644→            )}
+   645→            <button
+   646→              onClick={() => setPageTab('mine')}
+   647→              className={`h-10 px-4 rounded-[7px] text-sm font-semibold transition ${pageTab === 'mine' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   648→            >
+   649→              My Interviews
+   650→            </button>
+   651→            {isAdmin && (
+   652→              <button
+   653→                onClick={() => setPageTab('schedule')}
+   654→                className={`h-10 px-4 rounded-[7px] text-sm font-semibold inline-flex items-center gap-1.5 transition ${pageTab === 'schedule' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   655→              >
+   656→                <FiCalendar className="w-4 h-4" /> Schedule Interview
+   657→              </button>
+   658→            )}
+   659→          </div>
+   660→        </div>
+   661→        <MyInterviewsPage embedded />
+   662→      </div>
+   663→    );
+   664→  }
+   665→
+   666→  /* ── Schedule Interview sub-tab ── */
+   667→  if (pageTab === 'schedule') {
+   668→    return (
+   669→      <div className="space-y-4">
+   670→        <div>
+   671→          <BackButton onClick={() => setPageTab('list')} fallbackHref="/interviews" label="Back to Interviews" />
+   672→        </div>
+   673→        <div className="flex items-center gap-1.5 text-sm text-slate-500">
+   674→          <span>Recruitment</span><span className="text-slate-400">/</span>
+   675→          <button onClick={() => setPageTab('list')} className="transition hover:text-green-600">Scheduled Interviews</button>
+   676→          <span className="text-slate-400">/</span>
+   677→          <span className="font-medium text-slate-700">Schedule Interview</span>
+   678→        </div>
+   679→        <ScheduleScreen
+   680→          interviews={interviews}
+   681→          onScheduled={() => { fetchInterviews(); setPageTab('list'); }}
+   682→          onBack={() => setPageTab('list')}
+   683→        />
+   684→      </div>
+   685→    );
+   686→  }
+   687→
+   688→  /* ── Access gate ── */
+   689→  if (!isAdmin) {
+   690→    return (
+   691→      <div className="max-w-2xl mx-auto py-16 px-4 text-center">
+   692→        <FiAlertCircle className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+   693→        <h2 className="text-lg font-semibold text-slate-800 mb-2">Access restricted</h2>
+   694→        <p className="text-sm text-slate-500">
+   695→          The Interview Management page is only available to HR / Admin roles.
+   696→          If you are a panel member, please use{' '}
+   697→          <a href="/my-interviews" className="text-green-700 font-semibold hover:underline">My Interviews</a>.
+   698→        </p>
+   699→      </div>
+   700→    );
+   701→  }
+   702→
+   703→  /* ── Derived: KPIs ── */
+   704→  const panel = (i: Interview) => i.panelMembers || [];
+   705→  const hasPendingPanel = (i: Interview) => panel(i).some(p => p.confirmationStatus === 'pending');
+   706→  const hasMissingFeedback = (i: Interview) => i.status === 'completed' && panel(i).some(p => p.confirmationStatus === 'accepted' && !p.hasFeedback);
+   707→
+   708→  const kpis = {
+   709→    total: interviews.length,
+   710→    scheduled: interviews.filter(i => i.status === 'scheduled').length,
+   711→    awaitingPanel: interviews.filter(i => i.status === 'scheduled' && hasPendingPanel(i)).length,
+   712→    feedbacksDue: interviews.filter(hasMissingFeedback).length,
+   713→    decisionsPending: interviews.filter(i => i.status === 'completed' && !i.hrDecision).length,
+   714→  };
+   715→
+   716→  const kpiCards = [
+   717→    { key: 'all', label: 'Total', value: kpis.total, icon: FiCalendar, tone: 'text-slate-600', ring: 'bg-slate-100' },
+   718→    { key: 'scheduled', label: 'Scheduled', value: kpis.scheduled, icon: FiClock, tone: 'text-amber-600', ring: 'bg-amber-50' },
+   719→    { key: 'awaiting_panel', label: 'Awaiting Panel', value: kpis.awaitingPanel, icon: FiUserPlus, tone: 'text-blue-600', ring: 'bg-blue-50' },
+   720→    { key: 'feedbacks_due', label: 'Feedbacks Due', value: kpis.feedbacksDue, icon: FiStar, tone: 'text-violet-600', ring: 'bg-violet-50' },
+   721→    { key: 'decisions_pending', label: 'Decisions Pending', value: kpis.decisionsPending, icon: FiCheckCircle, tone: 'text-teal-600', ring: 'bg-teal-50' },
+   722→  ];
+   723→
+   724→  /* ── Derived: filter list ── */
+   725→  const jobOptions = Array.from(new Set(interviews.map(i => i.jobTitle).filter(Boolean))) as string[];
+   726→  const typeOptions = Array.from(new Set(interviews.map(i => i.type).filter(Boolean)));
+   727→  const roundOptions = Array.from(new Set(interviews.map(i => String(i.round || 1)))).sort((a, b) => Number(a) - Number(b));
+   728→
+   729→  /* ── Derived: filtered rows ── */
+   730→  const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+   731→  const endOfWeek = new Date(startOfToday); endOfWeek.setDate(endOfWeek.getDate() + 7);
+   732→  const endOfNextWeek = new Date(startOfToday); endOfNextWeek.setDate(endOfNextWeek.getDate() + 14);
+   733→
+   734→  /* Interview-level predicate shared by KPI cards, filters, and search. */
+   735→  const matches = (i: Interview): boolean => {
+   736→    if (kpiFilter === 'scheduled' && i.status !== 'scheduled') return false;
+   737→    if (kpiFilter === 'awaiting_panel' && !(i.status === 'scheduled' && hasPendingPanel(i))) return false;
+   738→    if (kpiFilter === 'feedbacks_due' && !hasMissingFeedback(i)) return false;
+   739→    if (kpiFilter === 'decisions_pending' && !(i.status === 'completed' && !i.hrDecision)) return false;
+   740→
+   741→    if (jobFilter && i.jobTitle !== jobFilter) return false;
+   742→    if (typeFilter && i.type !== typeFilter) return false;
+   743→    if (roundFilter && String(i.round || 1) !== roundFilter) return false;
+   744→    if (panelFilter === 'awaiting' && !hasPendingPanel(i)) return false;
+   745→    if (panelFilter === 'all_accepted' && (panel(i).length === 0 || !panel(i).every(p => p.confirmationStatus === 'accepted'))) return false;
+   746→    if (panelFilter === 'declined' && !panel(i).some(p => p.confirmationStatus === 'declined')) return false;
+   747→
+   748→    if (dateFilter) {
+   749→      const d = new Date(i.date);
+   750→      if (dateFilter === 'today' && d < startOfToday) return false;
+   751→      if (dateFilter === 'this_week' && (d < startOfToday || d > endOfWeek)) return false;
+   752→      if (dateFilter === 'next_week' && (d < endOfWeek || d > endOfNextWeek)) return false;
+   753→      if (dateFilter === 'past' && d >= startOfToday) return false;
+   754→    }
+   755→
+   756→    if (q) {
+   757→      const s = q.toLowerCase();
+   758→      const inPanel = panel(i).some(p => (p.name || '').toLowerCase().includes(s));
+   759→      if (
+   760→        !(i.candidateName || '').toLowerCase().includes(s) &&
+   761→        !(i.candidateEmail || '').toLowerCase().includes(s) &&
+   762→        !(i.jobTitle || '').toLowerCase().includes(s) &&
+   763→        !inPanel
+   764→      ) return false;
+   765→    }
+   766→    return true;
+   767→  };
+   768→
+   769→  /* ── Candidate groups: a group is shown when ANY of its rounds matches the
+   770→     filters, and expanding it always shows ALL of its rounds (full context —
+   771→     the user asked for "everything about this candidate in one place"). ── */
+   772→  const allGroups = buildGroups(interviews);
+   773→  const visibleGroups = allGroups.filter(g => g.ivs.some(matches));
+   774→  const filteredInterviews = interviews.filter(matches);
+   775→
+   776→  const nextTs = (g: CandidateGroup) => (g.next ? ivTime(g.next) : Infinity);
+   777→  const feedbackRank = (g: CandidateGroup) => (g.ivs.some(hasMissingFeedback) ? 0 : 1);
+   778→  const sortedGroups = [...visibleGroups].sort((a, b) => {
+   779→    if (sort === 'newest') return b.lastActivity - a.lastActivity;
+   780→    if (sort === 'feedback_due') {
+   781→      const ra = feedbackRank(a), rb = feedbackRank(b);
+   782→      if (ra !== rb) return ra - rb;
+   783→      return nextTs(a) - nextTs(b);
+   784→    }
+   785→    // soonest — next upcoming interview first, ties by most recent activity
+   786→    if (nextTs(a) !== nextTs(b)) return nextTs(a) - nextTs(b);
+   787→    return b.lastActivity - a.lastActivity;
+   788→  });
+   789→
+   790→  const hasActiveFilters = q || jobFilter || typeFilter || roundFilter || panelFilter || dateFilter || kpiFilter !== 'all';
+   791→  const clearFilters = () => {
+   792→    setQ(''); setJobFilter(''); setTypeFilter(''); setRoundFilter('');
+   793→    setPanelFilter(''); setDateFilter(''); setKpiFilter('all'); setSort('soonest');
+   794→  };
+   795→
+   796→  return (
+   797→    /* Main-page scrolling: no fixed viewport height, no inner scroll —
+   798→       the whole screen grows naturally and the page scrolls (user requirement).
+   799→       Horizontal scroll is kept only for the wide table itself. */
+   800→    <div className="space-y-4">
+   801→      {/* back button — required on every screen */}
+   802→      <div>
+   803→        <BackButton fallbackHref="/recruitment" />
+   804→      </div>
+   805→
+   806→      {/* breadcrumb + header — Employee-module typography */}
+   807→      <div className="-mt-2 flex flex-wrap items-start justify-between gap-3">
+   808→        <div className="min-w-0">
+   809→          <h2 className="text-xl font-bold text-slate-900">Interview Management</h2>
+   810→          <nav aria-label="Breadcrumb" className="mt-1 flex items-center gap-1.5 text-sm text-slate-500">
+   811→            <span>Recruitment</span><span className="text-slate-400">/</span>
+   812→            <span className="font-medium text-slate-700">Interview Management</span>
+   813→          </nav>
+   814→          <p className="mt-1 text-sm text-slate-500">Schedule, track and act on every candidate interview — in one clean view.</p>
+   815→        </div>
+   816→        {/* sub-tab switch: list | mine | schedule — mirrors the approved mock */}
+   817→        <div className="inline-flex rounded-[9px] border border-slate-300 bg-white p-0.5 shrink-0">
+   818→          <button
+   819→            onClick={() => setPageTab('list')}
+   820→            className={`h-10 px-4 rounded-[7px] text-sm font-semibold transition ${pageTab === 'list' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   821→          >
+   822→            Scheduled Interviews
+   823→          </button>
+   824→          <button
+   825→            onClick={() => setPageTab('mine')}
+   826→            className={`h-10 px-4 rounded-[7px] text-sm font-semibold inline-flex items-center gap-1.5 transition ${pageTab === 'mine' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   827→          >
+   828→            <FiVideo className="w-4 h-4" /> My Interviews
+   829→          </button>
+   830→          <button
+   831→            onClick={() => setPageTab('schedule')}
+   832→            className={`h-10 px-4 rounded-[7px] text-sm font-semibold inline-flex items-center gap-1.5 transition ${pageTab === 'schedule' ? 'bg-green-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}
+   833→          >
+   834→            <FiCalendar className="w-4 h-4" /> Schedule Interview
+   835→          </button>
+   836→        </div>
+   837→      </div>
+   838→
+   839→      {/* KPI cards double as filters */}
+   840→      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+   841→        {kpiCards.map(k => (
+   842→          <button
+   843→            key={k.key}
+   844→            onClick={() => setKpiFilter(k.key)}
+   845→            title={`Filter by ${k.label.toLowerCase()}`}
+   846→            className={`rounded-xl border bg-white shadow-sm p-3 flex items-center justify-between gap-2 text-left transition
+   847→              ${kpiFilter === k.key ? 'border-green-600 bg-green-50 ring-1 ring-green-600' : 'border-slate-200 hover:border-green-300'}`}
+   848→          >
+   849→            <div className="min-w-0">
+   850→              <p className={`text-[9.5px] font-extrabold uppercase tracking-[0.5px] ${kpiFilter === k.key ? 'text-green-700' : 'text-slate-400'}`}>{k.label}</p>
+   851→              <p className="text-[20px] font-extrabold leading-none mt-1.5 text-slate-800">{k.value}</p>
+   852→            </div>
+   853→            <span className={`w-[30px] h-[30px] rounded-[9px] flex items-center justify-center shrink-0 ${k.ring}`}>
+   854→              <k.icon className={`w-[15px] h-[15px] ${k.tone}`} />
+   855→            </span>
+   856→          </button>
+   857→        ))}
+   858→      </div>
+   859→
+   860→      {/* compact filter bar */}
+   861→      <div className={`${CARD_CLS} p-2.5 flex flex-wrap items-center gap-2`}>
+   862→        <span className="hidden text-[9px] font-extrabold uppercase tracking-[0.8px] text-slate-400 sm:inline">Filter</span>
+   863→        <select value={jobFilter} onChange={e => setJobFilter(e.target.value)} className={FILTER_CLS} style={{ maxWidth: 170 }}>
+   864→          <option value="">All Jobs</option>
+   865→          {jobOptions.map(j => <option key={j} value={j}>{j}</option>)}
+   866→        </select>
+   867→        <select value={typeFilter} onChange={e => setTypeFilter(e.target.value)} className={FILTER_CLS}>
+   868→          <option value="">All Types</option>
+   869→          {typeOptions.map(t => <option key={t} value={t}>{typeLabel(t)}</option>)}
+   870→        </select>
+   871→        <select value={roundFilter} onChange={e => setRoundFilter(e.target.value)} className={FILTER_CLS}>
+   872→          <option value="">All Rounds</option>
+   873→          {roundOptions.map(r => <option key={r} value={r}>Round {r}</option>)}
+   874→        </select>
+   875→        <select value={panelFilter} onChange={e => setPanelFilter(e.target.value)} className={FILTER_CLS}>
+   876→          <option value="">Any Panel Reply</option>
+   877→          <option value="awaiting">Awaiting someone</option>
+   878→          <option value="all_accepted">All accepted</option>
+   879→          <option value="declined">Someone declined</option>
+   880→        </select>
+   881→        <select value={dateFilter} onChange={e => setDateFilter(e.target.value)} className={FILTER_CLS}>
+   882→          <option value="">All Dates</option>
+   883→          <option value="today">Today onwards</option>
+   884→          <option value="this_week">This week</option>
+   885→          <option value="next_week">Next week</option>
+   886→          <option value="past">Past</option>
+   887→        </select>
+   888→        <div className="flex-1 min-w-[180px] relative">
+   889→          <FiSearch className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+   890→          <input
+   891→            value={q} onChange={e => setQ(e.target.value)}
+   892→            placeholder="Search candidate, email, panel member, or job…"
+   893→            className="w-full h-[30px] rounded-[7px] border border-slate-300 bg-white pl-7 pr-2 text-[11.5px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-green-500 focus:ring-2 focus:ring-green-500/15"
+   894→          />
+   895→        </div>
+   896→        <select value={sort} onChange={e => setSort(e.target.value)} className={FILTER_CLS}>
+   897→          <option value="soonest">Soonest first</option>
+   898→          <option value="newest">Newest first</option>
+   899→          <option value="feedback_due">Feedback due</option>
+   900→        </select>
+   901→        <button onClick={clearFilters} disabled={!hasActiveFilters} className="inline-flex items-center gap-1 h-[30px] px-2.5 rounded-[7px] border border-slate-300 bg-white text-slate-600 text-[11px] font-bold hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed">
+   902→          <FiX className="w-3 h-3" /> Clear
+   903→        </button>
+   904→      </div>
+   905→
+   906→      {/* table — grows with the page; only horizontal scroll for the wide table */}
+   907→      <div className={`${CARD_CLS} overflow-hidden`}>
+   908→        <div className="overflow-x-auto">
+   909→          <table className="w-full border-collapse min-w-[980px]">
+   910→            <thead>
+   911→              <tr>
+   912→                <th style={{ width: 26 }}></th>
+   913→                {['Candidate', 'Position', 'Rounds', 'Next Interview', 'Feedback', 'Status'].map(h => (
+   914→                  <th key={h} className="sticky top-0 z-[2] bg-slate-50 text-left text-[9.5px] font-extrabold uppercase tracking-[0.6px] text-slate-500 px-2.5 py-2 border-b border-slate-200">{h}</th>
+   915→                ))}
+   916→                <th className="sticky top-0 z-[2] bg-slate-50 text-right text-[9.5px] font-extrabold uppercase tracking-[0.6px] text-slate-500 px-2.5 py-2 border-b border-slate-200">Actions</th>
+   917→              </tr>
+   918→            </thead>
+   919→            <tbody>
+   920→              {loading ? (
+   921→                <tr><td colSpan={8} className="py-14 text-center text-[12px] text-slate-400">Loading interviews…</td></tr>
+   922→              ) : sortedGroups.length === 0 ? (
+   923→                <tr><td colSpan={8} className="py-14 text-center">
+   924→                  <FiCalendar className="w-9 h-9 text-slate-300 mx-auto mb-2" />
+   925→                  <p className="text-[12.5px] font-bold text-slate-600">No candidates match these filters</p>
+   926→                  <p className="text-[11px] text-slate-400 mt-1">
+   927→                    {interviews.length === 0 ? 'No interviews scheduled yet — use Schedule Interview to create the first one.' : 'Try widening the search or clearing a filter or two.'}
+   928→                  </p>
+   929→                </td></tr>
+   930→              ) : sortedGroups.map(g => {
+   931→                const pmAll = g.ivs.flatMap(iv => panel(iv));
+   932→                const fbAll = pmAll.filter(p => p.hasFeedback).length;
+   933→                const nextChip = g.next ? whenChip(g.next.date, g.next.time) : null;
+   934→                const isOpen = expandedGroupId === g.key;
+   935→                // pipeline state for the whole group: upcoming > completed > cancelled
+   936→                const stateChip = g.next
+   937→                  ? STATUS_META.scheduled
+   938→                  : g.doneCount > 0 ? STATUS_META.completed : STATUS_META.cancelled;
+   939→                return (
+   940→                  <Fragment key={g.key}>
+   941→                    <tr
+   942→                      onClick={() => toggleGroup(g)}
+   943→                      className={`cursor-pointer transition-colors border-l-4 ${g.next ? 'border-l-amber-400' : g.pendingDecisions > 0 ? 'border-l-green-500' : 'border-l-slate-300'} ${isOpen ? 'bg-green-50' : 'hover:bg-green-50/60'}`}
+   944→                    >
+   945→                      <td className="px-1 py-2 align-middle">
+   946→                        <FiChevronDown className={`w-3 h-3 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : '-rotate-90'}`} />
+   947→                      </td>
+   948→                      {/* candidate */}
+   949→                      <td className="px-2.5 py-2">
+   950→                        <div className="flex items-center gap-2">
+   951→                          <span className={`w-7 h-7 rounded-full bg-gradient-to-br ${avatarColor(g.candidateName || g.key)} text-white text-[10px] font-extrabold flex items-center justify-center shrink-0`}>
+   952→                            {initials(g.candidateName)}
+   953→                          </span>
+   954→                          <div className="min-w-0">
+   955→                            <p className="text-[11.5px] font-bold text-slate-800 truncate">{g.candidateName}</p>
+   956→                            <p className="text-[10px] text-slate-400 truncate">{g.candidateEmail || ''}</p>
+   957→                          </div>
+   958→                        </div>
+   959→                      </td>
+   960→                      {/* position */}
+   961→                      <td className="px-2.5 py-2">
+   962→                        <p className="text-[11.5px] font-semibold text-slate-700 truncate">{g.jobTitle}</p>
+   963→                        <p className="text-[10px] text-slate-400">{g.ivs.length} interview{g.ivs.length !== 1 ? 's' : ''}</p>
+   964→                      </td>
+   965→                      {/* rounds progress — the candidate's whole pipeline at a glance */}
+   966→                      <td className="px-2.5 py-2">
+   967→                        <div className="flex items-center gap-1 flex-wrap">
+   968→                          {Array.from({ length: g.totalRounds }, (_, idx) => {
+   969→                            const r = idx + 1;
+   970→                            const state = roundState(g, r);
+   971→                            return (
+   972→                              <span
+   973→                                key={r}
+   974→                                title={`Round ${r} — ${state === 'done' ? 'cleared' : state === 'active' ? 'scheduled' : state === 'cancelled' ? 'cancelled' : 'not scheduled yet'}`}
+   975→                                className={`w-[24px] h-[22px] rounded-[6px] border flex items-center justify-center text-[9.5px] font-extrabold transition
+   976→                                  ${state === 'done' ? 'bg-green-600 border-green-600 text-white'
+   977→                                    : state === 'active' ? 'bg-amber-50 border-amber-400 text-amber-700 ring-1 ring-amber-300/60'
+   978→                                    : state === 'cancelled' ? 'bg-red-50 border-red-200 text-red-400'
+   979→                                    : 'bg-white border-slate-200 text-slate-400'}`}
+   980→                              >
+   981→                                {state === 'done' ? <FiCheck className="w-3 h-3" /> : state === 'cancelled' ? <FiX className="w-2.5 h-2.5" /> : r}
+   982→                              </span>
+   983→                            );
+   984→                          })}
+   985→                        </div>
+   986→                        <p className="text-[10px] text-slate-400 mt-1 whitespace-nowrap">
+   987→                          {g.doneCount}/{g.totalRounds} cleared{g.scheduledCount > 0 ? ` · ${g.scheduledCount} scheduled` : ''}
+   988→                        </p>
+   989→                      </td>
+   990→                      {/* next interview */}
+   991→                      <td className="px-2.5 py-2">
+   992→                        {g.next ? (
+   993→                          <>
+   994→                            <p className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">{fmtWeekday(g.next.date)}{g.next.time ? ` · ${g.next.time}` : ''}</p>
+   995→                            <p className="text-[10px] text-slate-400 whitespace-nowrap">R{g.next.round || 1} · {typeLabel(g.next.type)} · {g.next.duration || 60} min</p>
+   996→                            {nextChip && (
+   997→                              <span className={`inline-flex items-center rounded border px-1 py-px text-[9.5px] font-extrabold mt-0.5 ${nextChip.cls}`}>{nextChip.label}</span>
+   998→                            )}
+   999→                          </>
+  1000→                        ) : g.doneCount > 0 ? (
+  1001→                          <>
+  1002→                            <p className="text-[11px] font-semibold text-slate-500">No upcoming</p>
+  1003→                            <p className="text-[10px] text-slate-400">{g.pendingDecisions > 0 ? 'awaiting decision' : 'all rounds completed'}</p>
+  1004→                          </>
+  1005→                        ) : (
+  1006→                          <span className="text-[10.5px] text-slate-300">—</span>
+  1007→                        )}
+  1008→                      </td>
+  1009→                      {/* feedback across all rounds */}
+  1010→                      <td className="px-2.5 py-2">
+  1011→                        {pmAll.length > 0 ? (
+  1012→                          <>
+  1013→                            <p className={`text-[10.5px] font-bold ${fbAll === pmAll.length ? 'text-green-700' : 'text-slate-600'}`}>{fbAll}/{pmAll.length}</p>
+  1014→                            <div className="w-[52px] h-[5px] rounded-full bg-slate-200 overflow-hidden mt-1">
+  1015→                              <span className="block h-full bg-green-500 rounded-full" style={{ width: `${(fbAll / pmAll.length) * 100}%` }} />
+  1016→                            </div>
+  1017→                          </>
+  1018→                        ) : <span className="text-[10.5px] text-slate-300">—</span>}
+  1019→                      </td>
+  1020→                      {/* status */}
+  1021→                      <td className="px-2.5 py-2">
+  1022→                        <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${stateChip.badge}`}>{stateChip.label}</span>
+  1023→                        {/* dynamic panel-acceptance for the next upcoming round */}
+  1024→                        {g.next && panel(g.next).length > 0 && (() => {
+  1025→                          const acc = panel(g.next).filter(p => p.confirmationStatus === 'accepted').length;
+  1026→                          const tot = panel(g.next).length;
+  1027→                          const all = acc === tot;
+  1028→                          return (
+  1029→                            <span
+  1030→                              title={`Panel acceptance for Round ${g.next.round || 1}: ${acc} of ${tot} interviewers accepted. The candidate is emailed only once all accept.`}
+  1031→                              className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold mt-1 ${all ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}
+  1032→                            >
+  1033→                              {all ? `Acceptance ${acc}/${tot}` : `Pending ${acc}/${tot} accepted`}
+  1034→                            </span>
+  1035→                          );
+  1036→                        })()}
+  1037→                        {g.pendingDecisions > 0 && (
+  1038→                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold text-slate-500 mt-1">Decision pending</span>
+  1039→                        )}
+  1040→                        {g.latestDecision && (
+  1041→                          <span className="inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-700 mt-1">
+  1042→                            {DECISION_LABELS[g.latestDecision] || g.latestDecision}
+  1043→                          </span>
+  1044→                        )}
+  1045→                      </td>
+  1046→                      {/* actions */}
+  1047→                      <td className="px-2.5 py-2">
+  1048→                        <div className="flex gap-1.5 justify-end" onClick={e => e.stopPropagation()}>
+  1049→                          <a
+  1050→                            href="/recruitment?tab=candidates"
+  1051→                            title="Open Find Candidates"
+  1052→                            className="w-[26px] h-[26px] rounded-[7px] border border-slate-300 bg-white flex items-center justify-center text-slate-500 hover:border-green-500 hover:text-green-700 hover:bg-green-50 transition"
+  1053→                          >
+  1054→                            <FiExternalLink className="w-3 h-3" />
+  1055→                          </a>
+  1056→                        </div>
+  1057→                      </td>
+  1058→                    </tr>
+  1059→                    {isOpen && (
+  1060→                    <tr>
+  1061→                      <td colSpan={8} className="p-0 border-b border-slate-200">
+  1062→                        <div className="p-3 space-y-2.5" style={{ background: 'linear-gradient(180deg,#f0fdf4,#ffffff)' }}>
+  1063→                        {/* candidate summary strip */}
+  1064→                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-[10px] border border-green-200 bg-green-50/60 px-3 py-2">
+  1065→                          <b className="text-[12.5px] text-slate-800">{g.candidateName}</b>
+  1066→                          <span className="text-[11px] text-slate-500 truncate">{g.jobTitle} · {g.candidateEmail || 'no email'}</span>
+  1067→                          <span className="text-[10.5px] font-bold text-green-700 whitespace-nowrap">{g.doneCount} of {g.totalRounds} rounds cleared</span>
+  1068→                          {g.scheduledCount > 0 && <span className="text-[10.5px] font-bold text-amber-700 whitespace-nowrap">{g.scheduledCount} scheduled</span>}
+  1069→                          {g.pendingDecisions > 0 && <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-500 whitespace-nowrap">{g.pendingDecisions} decision{g.pendingDecisions > 1 ? 's' : ''} pending</span>}
+  1070→                          {g.latestDecision && (
+  1071→                            <span className="inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-700 whitespace-nowrap">
+  1072→                              {DECISION_LABELS[g.latestDecision] || g.latestDecision}
+  1073→                            </span>
+  1074→                          )}
+  1075→                        </div>
+  1076→                        {/* one block per round — everything about this candidate, stacked */}
+  1077→                        {g.ivs.map(interview => {
+  1078→                          const pm = panel(interview);
+  1079→                          const feedbackList = feedbackByInterview[interview.id] || [];
+  1080→                          const planTotal = Number(interview.planTotal || 0);
+  1081→                          const curRound = Number(interview.round || 1);
+  1082→                          const lead = pm.find(p => p.userId === interview.panelLeadId);
+  1083→                          const evalAreas = parseEvalAreas(interview.evaluationAreas);
+  1084→                          const myDraft = decisionDraft?.interviewId === interview.id ? decisionDraft : null;
+  1085→                          const myAttendance = attendanceDraft?.interviewId === interview.id ? attendanceDraft : null;
+  1086→                          const st = STATUS_META[interview.status] || { label: interview.status, badge: 'bg-slate-100 text-slate-600 border-slate-200', border: 'border-l-slate-300' };
+  1087→                          const wchip = whenChip(interview.date, interview.time);
+  1088→                          const canComplete = interview.status === 'scheduled';
+  1089→                          // Dynamic panel-acceptance state (pending X of Y ↔ completed)
+  1090→                          const accCount = pm.filter(p => p.confirmationStatus === 'accepted').length;
+  1091→                          const decCount = pm.filter(p => p.confirmationStatus === 'declined').length;
+  1092→                          const pendCount = pm.length - accCount - decCount;
+  1093→                          const acceptanceDone = pm.length > 0 && accCount === pm.length;
+  1094→                          // Feedback gate: HR can send the consolidated feedback to the
+  1095→                          // candidate only after EVERY panel member has submitted.
+  1096→                          const fbReceived = pm.filter(p => p.hasFeedback).length;
+  1097→                          const feedbackAllIn = pm.length === 0 || fbReceived === pm.length;
+  1098→                          const roundsLeft = planTotal > 0 ? Math.max(planTotal - curRound, 0) : null;
+  1099→                          return (
+  1100→                          <div key={interview.id} className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+  1101→                          {/* round header — instant scannability */}
+  1102→                          <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-slate-50/80 border-b border-slate-200">
+  1103→                            <span className="w-[24px] h-[24px] rounded-[7px] bg-green-600 text-white text-[10px] font-extrabold flex items-center justify-center shrink-0">R{curRound}</span>
+  1104→                            <b className="text-[12px] text-slate-800">{typeLabel(interview.type)}</b>
+  1105→                            <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${st.badge}`}>{st.label}</span>
+  1106→                            {/* dynamic panel acceptance — pending x/y or completed */}
+  1107→                            {pm.length > 0 && (interview.status === 'scheduled' || interview.status === 'rescheduled') && (
+  1108→                              <span
+  1109→                                title={`Panel acceptance: ${accCount} of ${pm.length} interviewers accepted${decCount ? `, ${decCount} declined` : ''}${pendCount ? `, ${pendCount} pending` : ''}. The candidate is emailed only once every interviewer accepts.`}
+  1110→                                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${acceptanceDone ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}
+  1111→                              >
+  1112→                                <FiUser className="w-2.5 h-2.5" />
+  1113→                                {acceptanceDone ? `Acceptance completed ${accCount}/${pm.length}` : `Acceptance pending ${accCount}/${pm.length}`}
+  1114→                              </span>
+  1115→                            )}
+  1116→                            <span className="text-[10.5px] text-slate-500 whitespace-nowrap">{fmtWeekday(interview.date)}{interview.time ? ` · ${interview.time}` : ''}</span>
+  1117→                            {wchip && (
+  1118→                              <span className={`inline-flex items-center rounded border px-1 py-px text-[9.5px] font-extrabold ${wchip.cls}`}>{wchip.label}</span>
+  1119→                            )}
+  1120→                            {interview.hrDecision && (
+  1121→                              <span className="inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-700">{DECISION_LABELS[interview.hrDecision] || interview.hrDecision}</span>
+  1122→                            )}
+  1123→                            <div className="ml-auto flex items-center gap-1.5">
+  1124→                              {canComplete && (
+  1125→                                <button
+  1126→                                  onClick={() => handleMarkCompleted(interview.id)}
+  1127→                                  disabled={actionLoading === interview.id + '-complete'}
+  1128→                                  title="Mark this round completed"
+  1129→                                  className="h-[26px] px-2.5 rounded-[7px] border border-slate-300 bg-white inline-flex items-center gap-1 text-[10.5px] font-bold text-slate-600 hover:border-green-500 hover:text-green-700 hover:bg-green-50 transition disabled:opacity-40"
+  1130→                                >
+  1131→                                  <FiCheckCircle className="w-3 h-3" /> {actionLoading === interview.id + '-complete' ? 'Marking…' : 'Complete'}
+  1132→                                </button>
+  1133→                              )}
+  1134→                            </div>
+  1135→                          </div>
+  1136→                          <div className="grid gap-3 p-3 lg:grid-cols-3">
+  1137→                              {/* ── card 1: interview & plan ── */}
+  1138→                              <div className={`${CARD_CLS} p-3`}>
+  1139→                                <h4 className={SECTION_TITLE}><FiCalendar className="w-3 h-3 text-green-600" /> Interview &amp; Plan</h4>
+  1140→                                {planTotal > 0 && (
+  1141→                                  <div className="flex items-center gap-2 mb-2.5">
+  1142→                                    <span className="text-[10px] font-extrabold text-green-700">R{curRound} of {planTotal}</span>
+  1143→                                    <div className="flex-1 h-[6px] rounded-full bg-slate-200 overflow-hidden">
+  1144→                                      <span className="block h-full bg-green-500 rounded-full" style={{ width: `${(curRound / planTotal) * 100}%` }} />
+  1145→                                    </div>
+  1146→                                    <span className="text-[10px] font-bold text-slate-400">{Math.max(planTotal - curRound, 0)} left</span>
+  1147→                                  </div>
+  1148→                                )}
+  1149→                                <div className="space-y-1.5 text-[11px]">
+  1150→                                  <p className="text-slate-600"><b className="text-slate-800 inline-block min-w-[68px]">Round</b> {typeLabel(interview.type)} — Round {curRound}</p>
+  1151→                                  <p className="text-slate-600"><b className="text-slate-800 inline-block min-w-[68px]">Schedule</b> {fmtDate(interview.date)}{interview.time ? ` · ${interview.time}` : ''} ({interview.duration || 60} min)</p>
+  1152→                                  <p className="text-slate-600 flex items-start gap-1">
+  1153→                                    <b className="text-slate-800 inline-block min-w-[68px] shrink-0">Mode</b>
+  1154→                                    <span className="min-w-0 break-words">
+  1155→                                      {MODE_LABELS[interview.mode || 'online'] || interview.mode}
+  1156→                                      {interview.location ? ` · ${interview.location}` : ''}
+  1157→                                      {interview.meetingUrl && (
+  1158→                                        <>
+  1159→                                          {' · '}
+  1160→                                          <a href={interview.meetingUrl} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()} className="text-blue-600 font-semibold hover:underline break-all">{interview.meetingUrl}</a>
+  1161→                                        </>
+  1162→                                      )}
+  1163→                                    </span>
+  1164→                                  </p>
+  1165→                                  {lead && <p className="text-slate-600"><b className="text-slate-800 inline-block min-w-[68px]">Panel lead</b> {lead.name}</p>}
+  1166→                                  {(interview.confirmationDeadline || interview.feedbackDeadline) && (
+  1167→                                    <p className="text-slate-600"><b className="text-slate-800 inline-block min-w-[68px]">Deadlines</b>
+  1168→                                      {interview.confirmationDeadline && <>confirm by {fmtDate(interview.confirmationDeadline)} </>}
+  1169→                                      {interview.feedbackDeadline && <>· feedback by {fmtDate(interview.feedbackDeadline)}</>}
+  1170→                                    </p>
+  1171→                                  )}
+  1172→                                  {evalAreas.length > 0 && (
+  1173→                                    <div>
+  1174→                                      <p className="text-slate-800 font-bold text-[10px] uppercase tracking-wide mt-1 mb-1">Evaluate</p>
+  1175→                                      <div className="flex flex-wrap gap-1">
+  1176→                                        {evalAreas.map(a => <span key={a} className="rounded-md border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-bold text-violet-700">{a}</span>)}
+  1177→                                      </div>
+  1178→                                    </div>
+  1179→                                  )}
+  1180→                                  {interview.instructions && (
+  1181→                                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[10.5px] text-amber-800 leading-relaxed mt-1.5">
+  1182→                                      <b>HR note:</b> {interview.instructions}
+  1183→                                    </div>
+  1184→                                  )}
+  1185→                                  {interview.cancelReason && (
+  1186→                                    <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[10.5px] text-red-700 leading-relaxed mt-1.5">
+  1187→                                      <b>Cancelled:</b> {interview.cancelReason}
+  1188→                                    </div>
+  1189→                                  )}
+  1190→                                </div>
+  1191→                                <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center gap-3">
+  1192→                                  <a href="/recruitment?tab=candidates" onClick={e => e.stopPropagation()} className="inline-flex items-center gap-1 text-[10.5px] font-bold text-green-700 hover:underline">
+  1193→                                    <FiExternalLink className="w-3 h-3" /> Candidate profile
+  1194→                                  </a>
+  1195→                                </div>
+  1196→                              </div>
+  1197→
+  1198→                              {/* ── card 2: panel & feedback ── */}
+  1199→                              <div className={`${CARD_CLS} p-3`}>
+  1200→                                <h4 className={SECTION_TITLE}>
+  1201→                                  <FiUser className="w-3 h-3 text-green-600" />
+  1202→                                  Panel &amp; Feedback — {pm.filter(p => p.hasFeedback).length} of {pm.length} submitted
+  1203→                                  {loadingFeedbackId === interview.id && <span className="text-slate-400 font-bold normal-case tracking-normal">loading…</span>}
+  1204→                                  <span className="ml-auto inline-flex items-center gap-1.5 normal-case tracking-normal">
+  1205→                                    <span className="inline-flex items-center gap-1 rounded-md border border-green-200 bg-green-50 px-1.5 py-0.5 text-[9.5px] font-extrabold text-green-700"><FiCheck className="w-2.5 h-2.5" />{pm.filter(p => p.hasFeedback).length} Received</span>
+  1206→                                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-extrabold text-amber-700"><FiClock className="w-2.5 h-2.5" />{pm.filter(p => !p.hasFeedback).length} Pending</span>
+  1207→                                    <button
+  1208→                                      onClick={e => { e.stopPropagation(); handleSendFeedbackReminder(interview.id); }}
+  1209→                                      disabled={actionLoading === interview.id + '-remind' || pm.every(p => p.hasFeedback)}
+  1210→                                      className="rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[9.5px] font-extrabold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+  1211→                                      title="Nudge every panel member who has not submitted feedback"
+  1212→                                    >
+  1213→                                      {actionLoading === interview.id + '-remind' ? 'Sending…' : 'Send Reminder'}
+  1214→                                    </button>
+  1215→                                  </span>
+  1216→                                </h4>
+  1217→                                {pm.length === 0 && <p className="text-[11.5px] text-slate-400">No panel members assigned.</p>}
+  1218→                                {pm.map(p => {
+  1219→                                  const fb = feedbackList.find(f => f.userId === p.userId);
+  1220→                                  const replaceUi = replaceDraft?.interviewId === interview.id && replaceDraft.oldUserId === p.userId;
+  1221→                                  return (
+  1222→                                    <div key={p.id}>
+  1223→                                      <div className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 mb-1.5 ${p.confirmationStatus === 'declined' ? 'border-red-200 bg-red-50' : 'border-slate-200 bg-white'}`}>
+  1224→                                        <span className={`w-[22px] h-[22px] rounded-full bg-gradient-to-br ${avatarColor(p.name)} text-white text-[8.5px] font-extrabold flex items-center justify-center shrink-0`}>{initials(p.name)}</span>
+  1225→                                        <div className="flex-1 min-w-0">
+  1226→                                          <p className="text-[11px] font-bold text-slate-800 truncate">
+  1227→                                            {p.name}
+  1228→                                            {interview.panelLeadId === p.userId && <span className="ml-1.5 text-[9px] font-extrabold text-teal-700 bg-teal-50 border border-teal-200 rounded px-1 py-px">LEAD</span>}
+  1229→                                          </p>
+  1230→                                          <p className="text-[10px] text-slate-400 truncate">{p.designation} · {p.email}</p>
+  1231→                                        </div>
+  1232→                                        <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold shrink-0 ${CONFIRM_META[p.confirmationStatus]?.cls || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+  1233→                                          {CONFIRM_META[p.confirmationStatus]?.label || p.confirmationStatus}
+  1234→                                        </span>
+  1235→                                        {p.hasFeedback && p.feedbackRating != null && (
+  1236→                                          <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold shrink-0 ${REC_META[p.feedbackRecommendation || '']?.cls || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+  1237→                                            <FiStar className="w-2.5 h-2.5" />{p.feedbackRating}/5 · {REC_META[p.feedbackRecommendation || '']?.label || 'Feedback'}
+  1238→                                          </span>
+  1239→                                        )}
+  1240→                                        {!p.hasFeedback && (
+  1241→                                          <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-extrabold text-amber-700 shrink-0">
+  1242→                                            <FiClock className="w-2.5 h-2.5" />Feedback Pending
+  1243→                                          </span>
+  1244→                                        )}
+  1245→                                        {!p.hasFeedback && (
+  1246→                                          <button
+  1247→                                            onClick={e => { e.stopPropagation(); handleSendFeedbackReminder(interview.id, p.userId); }}
+  1248→                                            disabled={actionLoading === interview.id + '-remind'}
+  1249→                                            className="text-[10px] font-bold text-amber-600 hover:underline shrink-0"
+  1250→                                            title={`Send a feedback reminder to ${p.name}`}
+  1251→                                          >
+  1252→                                            Remind
+  1253→                                          </button>
+  1254→                                        )}
+  1255→                                        {p.confirmationStatus === 'declined' && !replaceUi && (
+  1256→                                          <button
+  1257→                                            onClick={e => { e.stopPropagation(); queueMicrotask(() => fetchPanelCandidates()); setReplaceDraft({ interviewId: interview.id, oldUserId: p.userId, oldName: p.name, newUserId: '', reason: p.reason || '' }); }}
+  1258→                                            className="text-[10px] font-bold text-blue-600 hover:underline shrink-0"
+  1259→                                          >
+  1260→                                            Replace panel →
+  1261→                                          </button>
+  1262→                                        )}
+  1263→                                      </div>
+  1264→
+  1265→                                      {/* replace-panel inline composer */}
+  1266→                                      {replaceUi && (
+  1267→                                        <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-2.5 mb-1.5" onClick={e => e.stopPropagation()}>
+  1268→                                          <p className="text-[10.5px] font-bold text-slate-700 mb-1.5">Replace {replaceDraft.oldName} with:</p>
+  1269→                                          <select
+  1270→                                            value={replaceDraft.newUserId}
+  1271→                                            onChange={e => setReplaceDraft({ ...replaceDraft, newUserId: e.target.value })}
+  1272→                                            className={INPUT_CLS}
+  1273→                                          >
+  1274→                                            <option value="">Select a replacement…</option>
+  1275→                                            {panelCandidates.filter(c => c.id !== replaceDraft.oldUserId && !pm.some(m => m.userId === c.id)).map(c => (
+  1276→                                              <option key={c.id} value={c.id}>{c.name} — {c.designation}</option>
+  1277→                                            ))}
+  1278→                                          </select>
+  1279→                                          <input
+  1280→                                            value={replaceDraft.reason}
+  1281→                                            onChange={e => setReplaceDraft({ ...replaceDraft, reason: e.target.value })}
+  1282→                                            placeholder="Reason (required, sent with the notification)…"
+  1283→                                            className={INPUT_CLS + ' mt-1.5'}
+  1284→                                          />
+  1285→                                          <div className="flex gap-2 mt-2 justify-end">
+  1286→                                            <button onClick={() => setReplaceDraft(null)} className={BTN_GHOST}>Cancel</button>
+  1287→                                            <button
+  1288→                                              onClick={handleReplacePanel}
+  1289→                                              disabled={actionLoading === interview.id + '-replace' || !replaceDraft.newUserId || !replaceDraft.reason.trim()}
+  1290→                                              className={BTN_PRI}
+  1291→                                            >
+  1292→                                              <FiRefreshCw className="w-3 h-3" /> Replace &amp; Notify
+  1293→                                            </button>
+  1294→                                          </div>
+  1295→                                        </div>
+  1296→                                      )}
+  1297→
+  1298→                                      {/* full feedback detail (fetched on expand) */}
+  1299→                                      {p.hasFeedback && fb && (
+  1300→                                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 mb-1.5 text-[10.5px] leading-relaxed" onClick={e => e.stopPropagation()}>
+  1301→                                          <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+  1302→                                            {[['Technical', fb.technicalSkills], ['Communication', fb.communication], ['Experience', fb.experience], ['Problem solving', fb.problemSolving], ['Role suitability', fb.roleSuitability], ['Cultural fit', fb.culturalFit]].map(([lab, v]) => v ? (
+  1303→                                              <p key={lab as string} className="text-slate-500"><b className="text-slate-700">{lab}:</b> {String(v)}</p>
+  1304→                                            ) : null)}
+  1305→                                          </div>
+  1306→                                          {fb.strengths && <p className="text-slate-500 mt-1"><b className="text-green-700">Strengths:</b> {fb.strengths}</p>}
+  1307→                                          {fb.concerns && <p className="text-slate-500"><b className="text-red-600">Concerns:</b> {fb.concerns}</p>}
+  1308→                                          {fb.comments && <p className="text-slate-500"><b className="text-slate-700">Notes:</b> {fb.comments}</p>}
+  1309→                                          {(fb.customFields || []).map((cf, i) => (
+  1310→                                            <p key={i} className="text-slate-500"><b className="text-slate-700">{cf.name}:</b> {cf.value}</p>
+  1311→                                          ))}
+  1312→                                          <p className="text-[9.5px] text-slate-400 mt-1">Submitted {fmtDate(fb.submittedAt)}</p>
+  1313→                                        </div>
+  1314→                                      )}
+  1315→                                      {p.confirmationStatus === 'requested_reschedule' && p.reason && (
+  1316→                                        <p className="text-[10px] text-blue-700 -mt-1 mb-1.5 px-2"><b>Wants a different time:</b> {p.reason}</p>
+  1317→                                      )}
+  1318→                                      {p.confirmationStatus === 'declined' && p.reason && (
+  1319→                                        <p className="text-[10px] text-red-600 -mt-1 mb-1.5 px-2"><b>Declined:</b> {p.reason}</p>
+  1320→                                      )}
+  1321→                                    </div>
+  1322→                                  );
+  1323→                                })}
+  1324→                              </div>
+  1325→
+  1326→                              {/* ── card 3: actions & decision ── */}
+  1327→                              <div className={`${CARD_CLS} p-3`} onClick={e => e.stopPropagation()}>
+  1328→                                <h4 className={SECTION_TITLE}><FiCheckCircle className="w-3 h-3 text-green-600" /> Actions &amp; Decision</h4>
+  1329→
+  1330→                                {interview.status === 'scheduled' && (
+  1331→                                  <>
+  1332→                                    <button
+  1333→                                      onClick={() => handleMarkCompleted(interview.id)}
+  1334→                                      disabled={actionLoading === interview.id + '-complete'}
+  1335→                                      className={BTN_PRI + ' w-full mb-1.5'}
+  1336→                                    >
+  1337→                                      <FiCheckCircle className="w-3 h-3" /> {actionLoading === interview.id + '-complete' ? 'Marking…' : 'Mark Completed'}
+  1338→                                    </button>
+  1339→                                    <button
+  1340→                                      onClick={() => handleMarkCompleted(interview.id, true)}
+  1341→                                      className={BTN_GHOST + ' w-full mb-1.5'}
+  1342→                                    >
+  1343→                                      <FiCalendar className="w-3 h-3" /> Complete + Attendance
+  1344→                                    </button>
+  1345→                                  </>
+  1346→                                )}
+  1347→
+  1348→                                {/* NEW LOCKED-4: Reschedule = CANCEL first, then schedule fresh.
+  1349→                                    Nothing changes silently: cancel informs panel + candidate,
+  1350→                                    then the schedule drawer opens for the new slot. */}
+  1351→                                {(interview.status === 'scheduled' || interview.status === 'rescheduled') && (
+  1352→                                  <button
+  1353→                                    onClick={() => handleCancelForReschedule(interview.id)}
+  1354→                                    disabled={actionLoading === interview.id + '-cancel'}
+  1355→                                    className={BTN_GHOST + ' w-full mb-2 border-amber-300 text-amber-700 hover:bg-amber-50'}
+  1356→                                    title="Two steps: cancel this interview, then schedule the new slot"
+  1357→                                  >
+  1358→                                    <FiRefreshCw className="w-3 h-3" /> {actionLoading === interview.id + '-cancel' ? 'Cancelling…' : 'Reschedule (Cancel → New Slot)'}
+  1359→                                  </button>
+  1360→                                )}
+  1361→
+  1362→                                {/* NEW LOCKED-3: HR final feedback — written by HR, delivered to the
+  1363→                                    candidate in the portal and by email. Individual interviewer
+  1364→                                    feedbacks stay internal. GATED: unlocks only when every panel
+  1365→                                    member has submitted their feedback. */}
+  1366→                                {(interview.status === 'completed' || interview.status === 'scheduled' || interview.status === 'rescheduled') && (
+  1367→                                  <div className="rounded-lg border border-teal-200 bg-teal-50/50 px-2.5 py-2 mb-2">
+  1368→                                    <p className="text-[10.5px] font-extrabold uppercase tracking-wide text-teal-800 mb-1">Final Feedback to Candidate</p>
+  1369→                                    <p className="text-[10px] text-teal-700 mb-1.5">
+  1370→                                      Round {curRound}{planTotal > 0 ? ` of ${planTotal}` : ''}{roundsLeft !== null ? ` — ${roundsLeft === 0 ? 'final round' : `${roundsLeft} round${roundsLeft === 1 ? '' : 's'} left after this`}` : ''}
+  1371→                                      {' · '}Panel feedback {fbReceived}/{pm.length || 0} received
+  1372→                                    </p>
+  1373→                                    {(interview as any).finalFeedback ? (
+  1374→                                      <div className="text-[10.5px] leading-relaxed text-slate-600">
+  1375→                                        <p><b className="text-teal-700">Decision:</b> {{ cleared: 'Cleared', rejected: 'Rejected', next_round: 'Cleared for Next Round', on_hold: 'On Hold' }[(interview as any).finalDecision] || (interview as any).finalDecision}</p>
+  1376→                                        <p className="whitespace-pre-wrap mt-0.5">{(interview as any).finalFeedback}</p>
+  1377→                                        <p className="text-[9.5px] text-slate-400 mt-1">Sent to the candidate (portal + email)</p>
+  1378→                                      </div>
+  1379→                                    ) : !feedbackAllIn ? (
+  1380→                                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[10.5px] text-amber-800 leading-relaxed">
+  1381→                                        <b>Locked — panel feedback pending:</b> {fbReceived} of {pm.length} interviewers have submitted. The candidate hears nothing until all feedbacks are in. Use <b>Send Reminder</b> to nudge the pending interviewer{pm.length - fbReceived > 1 ? 's' : ''}, then send the consolidated feedback.
+  1382→                                      </div>
+  1383→                                    ) : finalFeedbackDraft?.interviewId === interview.id ? (
+  1384→                                      <div onClick={e => e.stopPropagation()}>
+  1385→                                        <select value={finalFeedbackDraft.decision} onChange={e => setFinalFeedbackDraft({ ...finalFeedbackDraft, decision: e.target.value })} className={INPUT_CLS + ' mb-1.5'}>
+  1386→                                          <option value="cleared">Cleared</option>
+  1387→                                          <option value="next_round">Cleared for Next Round</option>
+  1388→                                          <option value="rejected">Rejected</option>
+  1389→                                          <option value="on_hold">On Hold</option>
+  1390→                                        </select>
+  1391→                                        <textarea
+  1392→                                          value={finalFeedbackDraft.feedback}
+  1393→                                          onChange={e => setFinalFeedbackDraft({ ...finalFeedbackDraft, feedback: e.target.value })}
+  1394→                                          placeholder="Write the final feedback for the candidate (based on the panel feedbacks above)…"
+  1395→                                          rows={4}
+  1396→                                          className={INPUT_CLS + ' mb-1.5'}
+  1397→                                        />
+  1398→                                        <div className="flex gap-2 justify-end">
+  1399→                                          <button onClick={() => setFinalFeedbackDraft(null)} className={BTN_GHOST}>Cancel</button>
+  1400→                                          <button onClick={handleSendFinalFeedback} disabled={actionLoading === interview.id + '-final' || !finalFeedbackDraft.feedback.trim()} className={BTN_PRI}>
+  1401→                                            <FiCheck className="w-3 h-3" /> {actionLoading === interview.id + '-final' ? 'Sending…' : 'Send to Candidate'}
+  1402→                                          </button>
+  1403→                                        </div>
+  1404→                                      </div>
+  1405→                                    ) : (
+  1406→                                      <button
+  1407→                                        onClick={e => { e.stopPropagation(); setFinalFeedbackDraft({ interviewId: interview.id, decision: 'cleared', feedback: '' }); }}
+  1408→                                        className={BTN_GHOST + ' w-full'}
+  1409→                                      >
+  1410→                                        <FiUser className="w-3 h-3" /> Write &amp; Send Final Feedback
+  1411→                                      </button>
+  1412→                                    )}
+  1413→                                  </div>
+  1414→                                )}
+  1415→
+  1416→                                {/* inline attendance panel */}
+  1417→                                {myAttendance && (
+  1418→                                  <div className="rounded-lg border border-green-200 bg-green-50/60 p-2.5 mb-2">
+  1419→                                    <p className="text-[10.5px] font-extrabold uppercase tracking-wide text-slate-600 mb-1.5">Attendance</p>
+  1420→                                    <label className="block text-[10.5px] font-bold text-slate-600 mb-1">Candidate</label>
+  1421→                                    <div className="flex gap-1.5 mb-2">
+  1422→                                      {[['attended', 'Attended'], ['late', 'Late'], ['no_show', 'No-show'], ['reschedule_required', 'Needs reschedule']].map(([v, lab]) => (
+  1423→                                        <button
+  1424→                                          key={v}
+  1425→                                          onClick={() => setAttendanceDraft({ ...myAttendance, candidateAttendance: v })}
+  1426→                                          className={`flex-1 rounded-[7px] border px-1 py-1 text-[10px] font-bold transition ${myAttendance.candidateAttendance === v ? 'bg-green-600 border-green-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:border-green-400'}`}
+  1427→                                        >
+  1428→                                          {lab}
+  1429→                                        </button>
+  1430→                                      ))}
+  1431→                                    </div>
+  1432→                                    <label className="block text-[10.5px] font-bold text-slate-600 mb-1">Panel</label>
+  1433→                                    {pm.filter(p => p.confirmationStatus === 'accepted').map(p => (
+  1434→                                      <div key={p.id} className="flex items-center gap-2 mb-1.5">
+  1435→                                        <span className="text-[10.5px] text-slate-600 flex-1 truncate">{p.name}</span>
+  1436→                                        <select
+  1437→                                          value={myAttendance.panelAttendance[p.userId] || 'present'}
+  1438→                                          onChange={e => setAttendanceDraft({ ...myAttendance, panelAttendance: { ...myAttendance.panelAttendance, [p.userId]: e.target.value } })}
+  1439→                                          className={FILTER_CLS}
+  1440→                                        >
+  1441→                                          <option value="present">Present</option>
+  1442→                                          <option value="late">Late</option>
+  1443→                                          <option value="absent">Absent</option>
+  1444→                                          <option value="replacement_joined">Replacement</option>
+  1445→                                        </select>
+  1446→                                      </div>
+  1447→                                    ))}
+  1448→                                    <div className="flex gap-2 justify-end mt-2">
+  1449→                                      <button onClick={() => setAttendanceDraft(null)} className={BTN_GHOST}>Cancel</button>
+  1450→                                      <button onClick={handleSubmitAttendance} disabled={actionLoading === interview.id + '-complete'} className={BTN_PRI}>
+  1451→                                        <FiCheck className="w-3 h-3" /> Save + Complete
+  1452→                                      </button>
+  1453→                                    </div>
+  1454→                                  </div>
+  1455→                                )}
+  1456→
+  1457→                                {/* existing decision */}
+  1458→                                {interview.hrDecision ? (
+  1459→                                  <div className="rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-2">
+  1460→                                    <p className="text-[11px] text-teal-800">
+  1461→                                      <b>HR decision: {DECISION_LABELS[interview.hrDecision] || interview.hrDecision}</b>
+  1462→                                      {interview.hrDecisionReason && <span className="block text-[10.5px] mt-0.5 text-teal-700">{interview.hrDecisionReason}</span>}
+  1463→                                    </p>
+  1464→                                  </div>
+  1465→                                ) : interview.status === 'completed' ? (
+  1466→                                  <>
+  1467→                                    <p className="text-[10px] font-extrabold uppercase tracking-[0.5px] text-slate-400 mb-1.5">Final decision</p>
+  1468→                                    <div className="grid grid-cols-2 gap-1.5 mb-2">
+  1469→                                      {[['offer', 'Offer'], ['next_round', 'Next Round'], ['hold', 'Hold'], ['reject', 'Reject']].map(([v, lab]) => (
+  1470→                                        <button
+  1471→                                          key={v}
+  1472→                                          onClick={() => { if (v === 'next_round') queueMicrotask(() => fetchPanelCandidates()); openDecisionDraft(interview, v); }}
+  1473→                                          className={`rounded-[7px] border px-2 py-1.5 text-[10.5px] font-bold transition ${myDraft?.decision === v ? 'bg-green-600 border-green-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:border-green-400'}`}
+  1474→                                        >
+  1475→                                          {lab}
+  1476→                                        </button>
+  1477→                                      ))}
+  1478→                                    </div>
+  1479→
+  1480→                                    {/* inline decision composer */}
+  1481→                                    {myDraft && (
+  1482→                                      <div className="rounded-lg border border-green-200 bg-green-50/50 p-2.5">
+  1483→                                        {(myDraft.decision === 'next_round' || myDraft.decision === 'schedule_another') && (
+  1484→                                          <div className="space-y-1.5 mb-2">
+  1485→                                            <div className="grid grid-cols-2 gap-1.5">
+  1486→                                              <div>
+  1487→                                                <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Next date *</label>
+  1488→                                                <input type="date" value={myDraft.nextDate} onChange={e => setDecisionDraft({ ...myDraft, nextDate: e.target.value })} className={INPUT_CLS} />
+  1489→                                              </div>
+  1490→                                              <div>
+  1491→                                                <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Time</label>
+  1492→                                                <input type="time" value={myDraft.nextTime} onChange={e => setDecisionDraft({ ...myDraft, nextTime: e.target.value })} className={INPUT_CLS} />
+  1493→                                              </div>
+  1494→                                              <div>
+  1495→                                                <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Duration</label>
+  1496→                                                <select value={myDraft.nextDuration} onChange={e => setDecisionDraft({ ...myDraft, nextDuration: Number(e.target.value) })} className={INPUT_CLS}>
+  1497→                                                  {[30, 45, 60, 90].map(d => <option key={d} value={d}>{d} min</option>)}
+  1498→                                                </select>
+  1499→                                              </div>
+  1500→                                              <div>
+  1501→                                                <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Type</label>
+  1502→                                                <select value={myDraft.nextType} onChange={e => setDecisionDraft({ ...myDraft, nextType: e.target.value })} className={INPUT_CLS}>
+  1503→                                                  {Object.entries(TYPE_LABELS).map(([v, lab]) => <option key={v} value={v}>{lab}</option>)}
+  1504→                                                </select>
+  1505→                                              </div>
+  1506→                                            </div>
+  1507→                                            <div>
+  1508→                                              <label className="block text-[10px] font-bold text-slate-500 mb-1">Panel for the next round</label>
+  1509→                                              <div className="max-h-28 overflow-auto rounded-lg border border-slate-200 bg-white p-1.5 space-y-1">
+  1510→                                                {(panelCandidates.length > 0 ? panelCandidates : pm.map(p => ({ id: p.userId, name: p.name, email: p.email, designation: p.designation }))).map(c => (
+  1511→                                                  <label key={c.id} className="flex items-center gap-2 text-[10.5px] text-slate-600 cursor-pointer">
+  1512→                                                    <input
+  1513→                                                      type="checkbox"
+  1514→                                                      className="accent-green-600"
+  1515→                                                      checked={myDraft.nextPanelMemberIds.includes(c.id)}
+  1516→                                                      onChange={e => setDecisionDraft({
+  1517→                                                        ...myDraft,
+  1518→                                                        nextPanelMemberIds: e.target.checked
+  1519→                                                          ? [...myDraft.nextPanelMemberIds, c.id]
+  1520→                                                          : myDraft.nextPanelMemberIds.filter(id => id !== c.id),
+  1521→                                                      })}
+  1522→                                                    />
+  1523→                                                    <span className="truncate">{c.name} <span className="text-slate-400">· {c.designation}</span></span>
+  1524→                                                  </label>
+  1525→                                                ))}
+  1526→                                              </div>
+  1527→                                            </div>
+  1528→                                          </div>
+  1529→                                        )}
+  1530→                                        {myDraft.decision === 'hold' && (
+  1531→                                          <label className="flex items-center gap-2 text-[10.5px] font-semibold text-slate-600 mb-2 cursor-pointer">
+  1532→                                            <input
+  1533→                                              type="checkbox"
+  1534→                                              className="accent-green-600"
+  1535→                                              checked={myDraft.sendHoldEmail}
+  1536→                                              onChange={e => setDecisionDraft({ ...myDraft, sendHoldEmail: e.target.checked })}
+  1537→                                            />
+  1538→                                            Email the candidate that their decision is pending
+  1539→                                          </label>
+  1540→                                        )}
+  1541→                                        <textarea
+  1542→                                          rows={2}
+  1543→                                          value={myDraft.reason}
+  1544→                                          onChange={e => setDecisionDraft({ ...myDraft, reason: e.target.value })}
+  1545→                                          placeholder="Decision reason (kept on the candidate's activity timeline)…"
+  1546→                                          className="w-full rounded-[7px] border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-800 outline-none resize-none focus:border-green-500 focus:ring-2 focus:ring-green-500/15"
+  1547→                                        />
+  1548→                                        <div className="flex gap-2 justify-end mt-2">
+  1549→                                          <button onClick={() => setDecisionDraft(null)} className={BTN_GHOST}>Cancel</button>
+  1550→                                          <button onClick={handleHrDecision} disabled={actionLoading === interview.id + '-decision'} className={BTN_PRI}>
+  1551→                                            <FiCheckCircle className="w-3 h-3" /> Record Decision
+  1552→                                          </button>
+  1553→                                        </div>
+  1554→                                      </div>
+  1555→                                    )}
+  1556→
+  1557→                                    {!myDraft && (
+  1558→                                      <p className="text-[10px] text-slate-400 leading-relaxed">
+  1559→                                        Recording a decision also advances the candidate&apos;s stage on the Recruitment board and emails them the outcome.
+  1560→                                      </p>
+  1561→                                    )}
+  1562→                                  </>
+  1563→                                ) : (
+  1564→                                  <p className="text-[10.5px] text-slate-400 leading-relaxed">
+  1565→                                    The final decision unlocks once the interview is completed.
+  1566→                                  </p>
+  1567→                                )}
+  1568→                              </div>
+  1569→                            </div>
+  1570→                          </div>
+  1571→                        );
+  1572→                        })}
+  1573→                        </div>
+  1574→                      </td>
+  1575→                    </tr>
+  1576→                    )}
+  1577→
+  1578→                  </Fragment>
+  1579→                );
+  1580→              })}
+  1581→            </tbody>
+  1582→          </table>
+  1583→        </div>
+  1584→        <div className="flex items-center justify-between px-3.5 py-1.5 border-t border-slate-200 bg-white text-[10.5px] text-slate-400 shrink-0">
+  1585→          <span>Showing <b className="text-slate-600">{sortedGroups.length}</b> of <b className="text-slate-600">{allGroups.length}</b> candidates · <b className="text-slate-600">{filteredInterviews.length}</b> interviews{hasActiveFilters ? ' · filtered' : ''}</span>
+  1586→          <span>One row per candidate — click to open every round: panel, feedback, and decisions</span>
+  1587→        </div>
+  1588→      </div>
+  1589→
+  1590→    </div>
+  1591→  );
+  1592→}
+  1593→
