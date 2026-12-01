@@ -1,0 +1,527 @@
+     1→import { NextResponse } from 'next/server';
+     2→import { getDb, getPlatformDb } from '@/lib/tenant-db';
+     3→import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+     4→import { createNotification, sendNotificationEmail } from '@/lib/notifications';
+     5→import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
+     6→import { resolveRequisitionConfig } from '@/lib/recruitment-workflow';
+     7→import type { PrismaClient } from '@/generated/prisma/client';
+     8→
+     9→function corsHeaders() {
+    10→  return {
+    11→    'Access-Control-Allow-Origin': '*',
+    12→    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    13→    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    14→  };
+    15→}
+    16→
+    17→export async function OPTIONS() {
+    18→  return NextResponse.json({}, { headers: corsHeaders() });
+    19→}
+    20→
+    21→// Task 164 fix: pass db as parameter (was referencing out-of-scope db variable)
+    22→async function generateRequisitionId(db: PrismaClient): Promise<string> {
+    23→  try {
+    24→    const lastReq = await db.requisition.findFirst({
+    25→      orderBy: { createdAt: 'desc' },
+    26→      select: { requisitionId: true },
+    27→    });
+    28→    let nextNum = 1;
+    29→    if (lastReq && lastReq.requisitionId) {
+    30→      const match = lastReq.requisitionId.match(/REQ-(\d+)/);
+    31→      if (match) nextNum = parseInt(match[1]) + 1;
+    32→    }
+    33→    return `REQ-${nextNum.toString().padStart(4, '0')}`;
+    34→  } catch {
+    35→    return `REQ-${Date.now().toString().slice(-6)}`;
+    36→  }
+    37→}
+    38→
+    39→// Task 164: roles that can approve at each tier
+    40→const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    41→const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin'];
+    42→
+    43→export async function GET(request: Request) {
+    44→  const db = await getDb(request);
+    45→  try {
+    46→    const token = getTokenFromHeaders(request);
+    47→    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+    48→    const decoded = await verifyToken(token);
+    49→    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
+    50→
+    51→    const { searchParams } = new URL(request.url);
+    52→    const page = parseInt(searchParams.get('page') || '1');
+    53→    const limit = parseInt(searchParams.get('limit') || '50');
+    54→    const companyId = searchParams.get('companyId');
+    55→    const tenantId = searchParams.get('tenantId');
+    56→    const departmentId = searchParams.get('departmentId');
+    57→    const approvalStatus = searchParams.get('approvalStatus');
+    58→    const status = searchParams.get('status');
+    59→    const priority = searchParams.get('priority');
+    60→    const scope = searchParams.get('scope'); // 'mine' = my requests only
+    61→
+    62→    if (isSuperAdminWithoutScope(decoded, companyId, tenantId, request)) {
+    63→      return NextResponse.json({ requisitions: [], pagination: { page, limit, total: 0, totalPages: 0 } }, { headers: corsHeaders() });
+    64→    }
+    65→
+    66→    const where: Record<string, unknown> = {};
+    67→    if (companyId) where.companyId = companyId;
+    68→    if (departmentId) where.departmentId = departmentId;
+    69→    if (approvalStatus) where.approvalStatus = approvalStatus;
+    70→    if (status) where.status = status;
+    71→    if (priority) where.priority = priority;
+    72→    // Task 164: 'mine' filter — Manager can track their own requests
+    73→    if (scope === 'mine' && decoded.userId) {
+    74→      where.hiringManagerId = decoded.userId;
+    75→    }
+    76→
+    77→    const [requisitions, total] = await Promise.all([
+    78→      db.requisition.findMany({
+    79→        where,
+    80→        include: {
+    81→          department: { select: { id: true, name: true, code: true } },
+    82→          designation: { select: { id: true, title: true, level: true } },
+    83→          company: { select: { id: true, name: true } },
+    84→        },
+    85→        orderBy: { createdAt: 'desc' },
+    86→        skip: (page - 1) * limit,
+    87→        take: limit,
+    88→      }),
+    89→      db.requisition.count({ where }),
+    90→    ]);
+    91→
+    92→    // NEW-8/NEW-9: annotate each requisition with its next pending approval
+    93→    // tier + whether the current user can act on it — the UI renders
+    94→    // approve/return buttons from this (works for any tier count, not just
+    95→    // the legacy 2-tier statuses). Exact enforcement stays in the PATCH
+    96→    // handler of [id]/route.ts; this annotation is display-only.
+    97→    // ─── Task 167 follow-up: annotate positionTitle ───
+    98→    // positionTitle is a runtime-added column (ALTER TABLE … ADD COLUMN IF NOT
+    99→    // EXISTS) that is NOT part of the Prisma schema, so findMany() never
+   100→    // returns it. The Requisitions page and the Create Jobs "From Requisition"
+   101→    // conversion both need the typed position name — annotate it back onto
+   102→    // each row with one raw query.
+   103→    try {
+   104→      // Runtime columns (positionTitle / grade / shiftTimings / reason / shiftId)
+   105→      // are NOT part of the Prisma schema — ensure they exist, then annotate them
+   106→      // back onto each row with one raw query so the UI can display them, and
+   107→      // resolve the Branch/Shift master objects behind branchId / shiftId so the
+   108→      // list and detail views show Location + Shift Timings (and the edit form
+   109→      // prefills them).
+   110→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "positionTitle" TEXT`);
+   111→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "grade" TEXT`);
+   112→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
+   113→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
+   114→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
+   115→      const reqIds = (requisitions as any[]).map((r) => r.id).filter(Boolean);
+   116→      if (reqIds.length > 0) {
+   117→        const ptRows = await db.$queryRawUnsafe(
+   118→          `SELECT "id", "positionTitle", "grade", "shiftTimings", "reason", "shiftId" FROM "Requisition" WHERE "id" IN (${reqIds.map((_, i) => `$${i + 1}`).join(',')})`,
+   119→          ...reqIds,
+   120→        ) as any[];
+   121→        const ptMap = new Map<string, { positionTitle: string | null; grade: string | null; shiftTimings: string | null; reason: string | null; shiftId: string | null }>(ptRows.map((row: any) => [row.id, { positionTitle: row.positionTitle ?? null, grade: row.grade ?? null, shiftTimings: row.shiftTimings ?? null, reason: row.reason ?? null, shiftId: row.shiftId ?? null }]));
+   122→        for (const r of requisitions as any[]) {
+   123→          const extra = ptMap.get(r.id);
+   124→          if (extra) {
+   125→            r.positionTitle = extra.positionTitle;
+   126→            r.grade = extra.grade;
+   127→            r.shiftTimings = extra.shiftTimings;
+   128→            r.reason = extra.reason;
+   129→            r.shiftId = extra.shiftId;
+   130→          }
+   131→        }
+   132→        // Location → Branch master object (id / name / city) for the rows that have one.
+   133→        const brIds = Array.from(new Set((requisitions as any[]).map((r) => r.branchId).filter(Boolean)));
+   134→        if (brIds.length > 0) {
+   135→          const brRows = await db.$queryRawUnsafe(
+   136→            `SELECT "id", "name", "city" FROM "Branch" WHERE "id" IN (${brIds.map((_, i) => `$${i + 1}`).join(',')})`,
+   137→            ...brIds,
+   138→          ) as any[];
+   139→          const brMap = new Map<string, { id: string; name: string; city: string | null }>(brRows.map((row: any) => [row.id, { id: row.id, name: row.name ?? null, city: row.city ?? null }]));
+   140→          for (const r of requisitions as any[]) {
+   141→            if (r.branchId && brMap.has(r.branchId)) r.branch = brMap.get(r.branchId);
+   142→          }
+   143→        }
+   144→        // Shift Timings → Shift master object (id / name / start / end) for the rows that have one.
+   145→        const shIds = Array.from(new Set((requisitions as any[]).map((r) => r.shiftId).filter(Boolean)));
+   146→        if (shIds.length > 0) {
+   147→          const shRows = await db.$queryRawUnsafe(
+   148→            `SELECT "id", "name", "startTime", "endTime" FROM "Shift" WHERE "id" IN (${shIds.map((_, i) => `$${i + 1}`).join(',')})`,
+   149→            ...shIds,
+   150→          ) as any[];
+   151→          const shMap = new Map<string, { id: string; name: string; startTime: string; endTime: string }>(shRows.map((row: any) => [row.id, { id: row.id, name: row.name ?? null, startTime: row.startTime ?? null, endTime: row.endTime ?? null }]));
+   152→          for (const r of requisitions as any[]) {
+   153→            if (r.shiftId && shMap.has(r.shiftId)) r.shift = shMap.get(r.shiftId);
+   154→          }
+   155→        }
+   156→        // Requested By: resolve the hiring manager's display name for the list rows.
+   157→        const mgrIds = Array.from(new Set((requisitions as any[]).map((r) => r.hiringManagerId).filter(Boolean)));
+   158→        if (mgrIds.length > 0) {
+   159→          const mgrRows = await db.$queryRawUnsafe(
+   160→            `SELECT "id", "name" FROM "User" WHERE "id" IN (${mgrIds.map((_, i) => `$${i + 1}`).join(',')})`,
+   161→            ...mgrIds,
+   162→          ) as any[];
+   163→          const mgrMap = new Map<string, string>(mgrRows.map((row: any) => [row.id, row.name ?? null]));
+   164→          for (const r of requisitions as any[]) {
+   165→            if (r.hiringManagerId && mgrMap.has(r.hiringManagerId)) r.managerName = mgrMap.get(r.hiringManagerId) ?? null;
+   166→          }
+   167→        }
+   168→      }
+   169→    } catch { /* very old tenant without the column — leave undefined */ }
+   170→    const STATUS_TO_TIER: Record<string, number> = { pending: 0, hr_approved: 1, tier_2_approved: 2, tier_3_approved: 3, tier_4_approved: 4, tier_5_approved: 5, tier_6_approved: 6, tier_7_approved: 7, tier_8_approved: 8, tier_9_approved: 9 };
+   171→    const LEGACY_TIERS = [
+   172→      { tier: 1, approverType: 'hr_admin', label: 'HR Approval' },
+   173→      { tier: 2, approverType: 'finance', label: 'Finance Approval' },
+   174→    ];
+   175→    let wfTiers: Array<{ tier: number; approverType: string; label?: string; approverUserId?: string | null }> | null = null;
+   176→    const hasActiveRows = (requisitions as any[]).some((r) => {
+   177→      const s = r.approvalStatus || 'pending';
+   178→      return !['draft', 'rejected', 'returned', 'budget_approved'].includes(s);
+   179→    });
+   180→    if (hasActiveRows) {
+   181→      try {
+   182→        const wfConfig: any = await resolveRequisitionConfig(db, decoded.tenantId as string | undefined, undefined).catch(() => null);
+   183→        wfTiers = wfConfig?.tiers || LEGACY_TIERS;
+   184→      } catch { wfTiers = LEGACY_TIERS; }
+   185→    }
+   186→    if (wfTiers) {
+   187→      // Resolve department heads once for department_head tiers
+   188→      const deptIds = Array.from(new Set((requisitions as any[]).filter((r) => r.departmentId).map((r) => r.departmentId)));
+   189→      const headUserByDept = new Map<string, string | null>();
+   190→      if (deptIds.length > 0) {
+   191→        try {
+   192→          const headRows = await db.$queryRawUnsafe(
+   193→            `SELECT d."id" AS "deptId", u."id" AS "userId" FROM "Department" d
+   194→               JOIN "Employee" e ON e."id" = d."headId"
+   195→               LEFT JOIN "User" u ON u."id" = e."userId"
+   196→              WHERE d."id" IN (${deptIds.map((_, i) => `$${i + 1}`).join(',')})`,
+   197→            ...deptIds,
+   198→          ) as any[];
+   199→          headRows.forEach((row: any) => headUserByDept.set(row.deptId, row.userId || null));
+   200→        } catch {}
+   201→      }
+   202→      const userRoleL = (decoded.role as string) || '';
+   203→      for (const r of requisitions as any[]) {
+   204→        const s = r.approvalStatus || 'pending';
+   205→        if (['draft', 'rejected', 'returned', 'budget_approved'].includes(s)) { r.nextTier = null; continue; }
+   206→        const idx = STATUS_TO_TIER[s] ?? 0;
+   207→        if (idx >= (wfTiers?.length || 0)) { r.nextTier = null; continue; }
+   208→        const tier = wfTiers![idx];
+   209→        let eligible = false;
+   210→        if (tier.approverType === 'reporting_manager') eligible = !!r.hiringManagerId && r.hiringManagerId === decoded.userId;
+   211→        else if (tier.approverType === 'department_head') {
+   212→          const headUserId = headUserByDept.get(r.departmentId) || null;
+   213→          // Real head approves; if the department has no head, HR roles may
+   214→          // (matches the PATCH fallback so buttons never deadlock).
+   215→          eligible = headUserId ? headUserId === decoded.userId : HR_ROLES.includes(userRoleL);
+   216→        }
+   217→        else if (tier.approverType === 'specific_user') eligible = !!tier.approverUserId && tier.approverUserId === decoded.userId;
+   218→        else if (tier.approverType === 'finance') eligible = FINANCE_ROLES.includes(userRoleL);
+   219→        else if (tier.approverType === 'hr_admin') eligible = HR_ROLES.includes(userRoleL);
+   220→        else if (tier.approverType === 'tenant_admin') eligible = ['super_admin', 'tenant_admin'].includes(userRoleL);
+   221→        else if (tier.approverType === 'ceo') eligible = ['super_admin', 'ceo'].includes(userRoleL);
+   222→        r.nextTier = { approverType: tier.approverType, label: tier.label || tier.approverType, eligible };
+   223→      }
+   224→    }
+   225→
+   226→    return NextResponse.json({ requisitions, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } }, { headers: corsHeaders() });
+   227→  } catch (error) {
+   228→    console.error('Get requisitions error:', error);
+   229→    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
+   230→  }
+   231→}
+   232→
+   233→export async function POST(request: Request) {
+   234→  const db = await getDb(request);
+   235→  try {
+   236→    const token = getTokenFromHeaders(request);
+   237→    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+   238→    const decoded = await verifyToken(token);
+   239→    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
+   240→
+   241→    const body = await request.json();
+   242→    const {
+   243→      companyId, branchId, departmentId, designationId,
+   244→      positionType, replacementEmployeeId, numberOfOpenings, employmentType,
+   245→      skillsRequired, experienceRequired, qualification, salaryBudget: salaryBudgetRaw,
+   246→      projectId, clientId, priority, expectedJoiningDate,
+   247→      interviewPlan,
+   248→      reason, // Task 164: reason/justification for hiring
+   249→      action, // Task 164: 'draft' | 'submit' (default: 'submit')
+   250→      positionTitle, // Task 167: raw position name (e.g. "Data Engineer 2")
+   251→      grade, // company-module linked: designation level grade (e.g. "Grade 2")
+   252→      shiftTimings, // company-module linked: shift name + timings from Company → Shifts
+   253→      shiftId, // 2026-11 redesign: Shift master id from Company → Shifts
+   254→    } = body;
+   255→    // E2E fix: salaryBudget column is TEXT — clients sending a JS number caused
+   256→    // a Prisma "Invalid value" 500. Coerce numbers to string; empty → null.
+   257→    const salaryBudget = salaryBudgetRaw === undefined || salaryBudgetRaw === null || salaryBudgetRaw === ''
+   258→      ? null
+   259→      : String(salaryBudgetRaw);
+   260→
+   261→    if (!departmentId) {
+   262→      return NextResponse.json({ error: 'Missing required field: departmentId' }, { status: 400, headers: corsHeaders() });
+   263→    }
+   264→
+   265→    // Task 167 fix: resolve companyId + departmentId from names to IDs if needed.
+   266→    // The frontend sends user.tenantId as companyId (which is the tenant ID, not
+   267→    // a company ID) and the user types department/designation names (not IDs).
+   268→    // We need to resolve these to valid FK IDs before creating the Requisition.
+   269→    let resolvedCompanyId = companyId;
+   270→    let resolvedDepartmentId = departmentId;
+   271→    let resolvedDesignationId = designationId;
+   272→
+   273→    // Resolve companyId: if it looks like a tenant ID (not a company ID),
+   274→    // find the first company for this tenant.
+   275→    if (resolvedCompanyId) {
+   276→      const isCompanyId = await db.$queryRawUnsafe(
+   277→        `SELECT "id" FROM "Company" WHERE "id" = $1 LIMIT 1`, resolvedCompanyId,
+   278→      ).catch(() => []) as any[];
+   279→      if (isCompanyId.length === 0) {
+   280→        // It's not a valid company ID — find the employee's company
+   281→        const empRows = await db.$queryRawUnsafe(
+   282→          `SELECT "companyId" FROM "Employee" WHERE "userId" = $1 LIMIT 1`, decoded.userId,
+   283→        ).catch(() => []) as any[];
+   284→        if (empRows[0]?.companyId) {
+   285→          resolvedCompanyId = empRows[0].companyId;
+   286→        } else {
+   287→          // Fall back to first company in the tenant DB
+   288→          const firstCompany = await db.$queryRawUnsafe(
+   289→            `SELECT "id" FROM "Company" LIMIT 1`,
+   290→          ).catch(() => []) as any[];
+   291→          if (firstCompany[0]?.id) resolvedCompanyId = firstCompany[0].id;
+   292→        }
+   293→      }
+   294→    } else {
+   295→      // No companyId provided — find from employee record
+   296→      const empRows = await db.$queryRawUnsafe(
+   297→        `SELECT "companyId" FROM "Employee" WHERE "userId" = $1 LIMIT 1`, decoded.userId,
+   298→      ).catch(() => []) as any[];
+   299→      if (empRows[0]?.companyId) {
+   300→        resolvedCompanyId = empRows[0].companyId;
+   301→      } else {
+   302→        const firstCompany = await db.$queryRawUnsafe(
+   303→          `SELECT "id" FROM "Company" LIMIT 1`,
+   304→        ).catch(() => []) as any[];
+   305→        if (firstCompany[0]?.id) resolvedCompanyId = firstCompany[0].id;
+   306→      }
+   307→    }
+   308→
+   309→    if (!resolvedCompanyId) {
+   310→      return NextResponse.json({ error: 'Could not resolve company. Please contact admin.' }, { status: 400, headers: corsHeaders() });
+   311→    }
+   312→
+   313→    // ─── NEW-8: Department Manager enforcement (server-side, cannot be bypassed) ───
+   314→    // If the requester is the HEAD of a department (Department.headId → Employee),
+   315→    // the requisition department is FORCED to their own department and the
+   316→    // client-sent value cannot override it. The hiring manager stays the
+   317→    // requester (hiringManagerId = decoded.userId below).
+   318→    const managedDeptRows = await db.$queryRawUnsafe(
+   319→      `SELECT d."id", d."name" FROM "Department" d
+   320→         JOIN "Employee" e ON e."id" = d."headId"
+   321→        WHERE e."userId" = $1
+   322→        LIMIT 1`,
+   323→      decoded.userId,
+   324→    ).catch(() => []) as any[];
+   325→    const managedDepartment: { id: string; name: string } | null = managedDeptRows[0] || null;
+   326→    if (managedDepartment) {
+   327→      resolvedDepartmentId = managedDepartment.id;
+   328→    }
+   329→
+   330→    // ─── NEW-8 (strict): ONLY Department Heads and HR/Admin can raise requisitions ───
+   331→    // A regular employee (or any other role) is rejected even with a direct
+   332→    // API call. Department heads are locked to their own department (above);
+   333→    // HR/Admin keep the ability to raise on behalf of any department.
+   334→    if (!managedDepartment && !HR_ROLES.includes((decoded.role as string) || '')) {
+   335→      return NextResponse.json(
+   336→        { error: 'Only Department Heads (managers) or HR/Admin can raise requisitions.' },
+   337→        { status: 403, headers: corsHeaders() },
+   338→      );
+   339→    }
+   340→
+   341→    let normalizedInterviewPlan: string | null = null;
+   342→    if (interviewPlan !== undefined && interviewPlan !== null && String(interviewPlan).trim()) {
+   343→      try {
+   344→        const parsed = typeof interviewPlan === 'string' ? JSON.parse(interviewPlan) : interviewPlan;
+   345→        if (!Array.isArray(parsed) || parsed.length === 0 || parsed.some((r: any) => !String(r?.name || '').trim() || !['technical', 'hr', 'ai', 'client'].includes(r?.type))) {
+   346→          return NextResponse.json({ error: 'Interview plan must contain at least one round with a name and valid type.' }, { status: 400, headers: corsHeaders() });
+   347→        }
+   348→        normalizedInterviewPlan = JSON.stringify(parsed.map((r: any, i: number) => ({ sequence: i + 1, name: String(r.name).trim(), type: r.type })));
+   349→      } catch {
+   350→        return NextResponse.json({ error: 'Interview plan must be valid JSON.' }, { status: 400, headers: corsHeaders() });
+   351→      }
+   352→    }
+   353→
+   354→    // Resolve departmentId: if it's a name (not a CUID), look it up.
+   355→    // Departments come ONLY from company master data (Company → Departments) —
+   356→    // never auto-create one from typed text or fall back to a random
+   357→    // department; reject instead so requisitions always link to real
+   358→    // master-data departments.
+   359→    if (resolvedDepartmentId && !resolvedDepartmentId.startsWith('cm')) {
+   360→      const deptRows = await db.$queryRawUnsafe(
+   361→        `SELECT "id" FROM "Department" WHERE LOWER("name") = LOWER($1) LIMIT 1`,
+   362→        resolvedDepartmentId,
+   363→      ).catch(() => []) as any[];
+   364→      if (deptRows[0]?.id) {
+   365→        resolvedDepartmentId = deptRows[0].id;
+   366→      } else {
+   367→        return NextResponse.json(
+   368→          { error: 'Department not found in company master data. Create it under Company → Departments first, then retry.' },
+   369→          { status: 400, headers: corsHeaders() },
+   370→        );
+   371→      }
+   372→    }
+   373→
+   374→    // Resolve designationId: if it's a name (not a CUID), look it up or create it
+   375→    if (resolvedDesignationId && !resolvedDesignationId.startsWith('cm')) {
+   376→      const desigRows = await db.$queryRawUnsafe(
+   377→        `SELECT "id" FROM "Designation" WHERE LOWER("title") = LOWER($1) LIMIT 1`,
+   378→        resolvedDesignationId,
+   379→      ).catch(() => []) as any[];
+   380→      if (desigRows[0]?.id) {
+   381→        resolvedDesignationId = desigRows[0].id;
+   382→      } else {
+   383→        // No matching designation — create a new one with the typed title
+   384→        const newDesigId = `cm${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+   385→        try {
+   386→          await db.$executeRawUnsafe(
+   387→            `INSERT INTO "Designation" ("id", "title") VALUES ($1, $2)`,
+   388→            newDesigId, resolvedDesignationId,
+   389→          );
+   390→          resolvedDesignationId = newDesigId;
+   391→        } catch (createErr) {
+   392→          // If create fails, leave it null (designation is optional)
+   393→          resolvedDesignationId = null;
+   394→        }
+   395→      }
+   396→    }
+   397→
+   398→    // ─── NEW-8: managed-department position guard ───
+   399→    // A department manager may only request positions (designations) that
+   400→    // belong to their own department.
+   401→    if (managedDepartment && resolvedDesignationId) {
+   402→      const desigDeptRows = await db.$queryRawUnsafe(
+   403→        `SELECT "departmentId" FROM "Designation" WHERE "id" = $1 LIMIT 1`,
+   404→        resolvedDesignationId,
+   405→      ).catch(() => []) as any[];
+   406→      if (desigDeptRows[0]?.departmentId && desigDeptRows[0].departmentId !== managedDepartment.id) {
+   407→        return NextResponse.json({ error: 'Position/Designation must belong to your own department.' }, { status: 403, headers: corsHeaders() });
+   408→      }
+   409→    }
+   410→
+   411→    const requisitionId = await generateRequisitionId(db);
+   412→
+   413→    // Task 167: ensure positionTitle column exists at runtime
+   414→    try {
+   415→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "positionTitle" TEXT`);
+   416→      // Company-module linked fields (grade / shift timings) — same additive pattern
+   417→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "grade" TEXT`);
+   418→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
+   419→      // 2026-11 redesign: hiring reason + Shift master link
+   420→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
+   421→      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
+   422→    } catch { /* already exists */ }
+   423→
+   424→    // Task 164: draft vs submit
+   425→    const isDraft = action === 'draft';
+   426→    const approvalStatus = isDraft ? 'draft' : 'pending';
+   427→
+   428→    const requisition = await db.requisition.create({
+   429→      data: {
+   430→        requisitionId,
+   431→        companyId: resolvedCompanyId,
+   432→        branchId,
+   433→        departmentId: resolvedDepartmentId,
+   434→        designationId: resolvedDesignationId,
+   435→        hiringManagerId: decoded.userId as string,
+   436→        positionType: positionType || 'new',
+   437→        replacementEmployeeId,
+   438→        numberOfOpenings: numberOfOpenings ?? 1,
+   439→        employmentType: employmentType || 'full-time',
+   440→        skillsRequired,
+   441→        experienceRequired,
+   442→        qualification,
+   443→        salaryBudget,
+   444→        projectId,
+   445→        clientId,
+   446→        priority: priority || 'medium',
+   447→        expectedJoiningDate: expectedJoiningDate ? new Date(expectedJoiningDate) : null,
+   448→        approvalStatus,
+   449→        status: isDraft ? 'draft' : 'open',
+   450→        // Phase 3 fix: persist positionTitle and reason (were only in SQL fallback)
+   451→        positionTitle: positionTitle || null,
+   452→        grade: grade || null,
+   453→        shiftTimings: shiftTimings || null,
+   454→        reason: reason || null,
+   455→        shiftId: shiftId || null,
+   456→        interviewPlan: normalizedInterviewPlan,
+   457→      } as any, // cast to any to allow optional fields not in the Prisma schema yet
+   458→      include: {
+   459→        department: { select: { id: true, name: true } },
+   460→        designation: { select: { id: true, title: true } },
+   461→      },
+   462→    }).catch(async (err) => {
+   463→      // Fallback to RAW SQL if Prisma fails (schema drift)
+   464→      console.warn('[Requisitions POST] Prisma create failed, trying RAW SQL:', err instanceof Error ? err.message : err);
+   465→      const id = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+   466→      await db.$executeRawUnsafe(
+   467→        `INSERT INTO "Requisition" ("id", "requisitionId", "companyId", "branchId", "departmentId", "designationId",
+   468→          "hiringManagerId", "positionType", "replacementEmployeeId", "numberOfOpenings", "employmentType",
+   469→          "skillsRequired", "experienceRequired", "qualification", "salaryBudget", "projectId", "clientId",
+   470→          "priority", "expectedJoiningDate", "approvalStatus", "status", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "interviewPlan", "createdAt", "updatedAt")
+   471→         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, NOW(), NOW())`,
+   472→        id, requisitionId, resolvedCompanyId, branchId || null, resolvedDepartmentId, resolvedDesignationId || null,
+   473→        decoded.userId, positionType || 'new', replacementEmployeeId || null, numberOfOpenings ?? 1, employmentType || 'full-time',
+   474→        skillsRequired || null, experienceRequired || null, qualification || null, salaryBudget || null,
+   475→        projectId || null, clientId || null, priority || 'medium',
+   476→        expectedJoiningDate ? new Date(expectedJoiningDate) : null,
+   477→        approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, normalizedInterviewPlan
+   478→      );
+   479→      return { id, requisitionId, ...body, positionTitle, department: { name: departmentId }, designation: { title: positionTitle || designationId || '' } };
+   480→    });
+   481→
+   482→    await db.auditLog.create({
+   483→      data: {
+   484→        userId: decoded.userId as string,
+   485→        action: isDraft ? 'CREATE_REQUISITION_DRAFT' : 'CREATE_REQUISITION',
+   486→        module: 'requisitions',
+   487→        details: `${isDraft ? 'Drafted' : 'Submitted'} requisition ${requisitionId}${reason ? ` — ${reason}` : ''}`,
+   488→      },
+   489→    }).catch(() => null);
+   490→
+   491→    // Task 164: notify HR on submit (NOT on draft)
+   492→    if (!isDraft && decoded.tenantId) {
+   493→      try {
+   494→        const { dispatchNotification } = await import('@/lib/notification-center');
+   495→        // Find HR users to notify
+   496→        const hrUsers = await db.user.findMany({
+   497→          where: { role: { in: HR_ROLES }, status: 'active' },
+   498→          select: { id: true, email: true },
+   499→        }).catch(() => []);
+   500→        if (hrUsers.length > 0) {
+   501→          await dispatchNotification({
+   502→            tenantId: decoded.tenantId as string,
+   503→            module: 'recruitment',
+   504→            eventKey: 'recruitment.requisition.submitted',
+   505→            recipients: hrUsers.map((u: { id: string }) => ({ userId: u.id })),
+   506→            vars: {
+   507→              Requisition_Title: `${requisition.designation?.title || 'Position'} (${requisitionId})`,
+   508→              Department: requisition.department?.name || '—',
+   509→              Requested_By: decoded.name || decoded.email || 'Manager',
+   510→              Openings: String(numberOfOpenings ?? 1),
+   511→            },
+   512→            entity: { type: 'requisition', id: requisition.id, link: `/requisitions` },
+   513→            origin: request.headers.get('origin') || undefined,
+   514→          }).catch(() => null);
+   515→        }
+   516→      } catch (e) {
+   517→        console.warn('[requisitions] HR notification failed (non-fatal):', (e as Error).message);
+   518→      }
+   519→    }
+   520→
+   521→    return NextResponse.json({ requisition }, { status: 201, headers: corsHeaders() });
+   522→  } catch (error) {
+   523→    console.error('Create requisition error:', error);
+   524→    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
+   525→  }
+   526→}
+   527→
