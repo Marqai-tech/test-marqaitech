@@ -1,0 +1,648 @@
+     1→'use client';
+     2→
+     3→/**
+     4→ * CREATE OFFER — mock-approved Offer Management screen 2 (2026-11).
+     5→ *
+     6→ * Five short steps — nothing is sent until you review everything in step 5:
+     7→ *   1 Select Candidate  (only pipeline candidates marked "Offered" + manual option)
+     8→ *   2 Pick Template     (active templates + blank)
+     9→ *   3 Compensation      (CTC, fixed / variable / bonus)
+    10→ *   4 Terms             (joining date, probation, reporting manager)
+    11→ *   5 Review & Send     (summary + approval chain → Save Draft / Send for Approval)
+    12→ *
+    13→ * Forward-only: you can go Back within the wizard, but once submitted the
+    14→ * offer follows the approval chain — there is no return to draft.
+    15→ *
+    16→ * URL entry points:
+    17→ *   /offers/create                          fresh wizard
+    18→ *   /offers/create?candidateName=…&email=…  pre-filled from recruitment pipeline
+    19→ *   /offers/create?edit=<offerId>           continue a draft (PATCH on save)
+    20→ */
+    21→import { useEffect, useState, useCallback, useMemo } from 'react';
+    22→import Link from 'next/link';
+    23→import { useRouter } from 'next/navigation';
+    24→import {
+    25→  FiPlus, FiCheck, FiInfo, FiArrowRight, FiArrowLeft, FiAlertTriangle,
+    26→  FiUser, FiFileText, FiSearch, FiClock, FiSend, FiSave, FiCheckCircle,
+    27→} from 'react-icons/fi';
+    28→import toast from 'react-hot-toast';
+    29→import { BackButton } from '@/components/hrms/BackButton';
+    30→
+    31→function getAuthHeaders() {
+    32→  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+    33→  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+    34→}
+    35→
+    36→interface PipelineCandidate {
+    37→  id: string; name: string; email: string; position: string; department: string;
+    38→}
+    39→interface TemplateRow {
+    40→  id: string; name: string; country: string; language: string; isActive: boolean;
+    41→}
+    42→interface WfLevel { tier: number; approverType: string; label: string; }
+    43→interface WfRules { salaryThreshold?: number; approvalReminderDays?: number; offerExpiryDays?: number; }
+    44→interface OfferRow {
+    45→  id: string; candidateName: string; candidateEmail: string; position: string; department?: string | null;
+    46→  offeredSalary: number; offeredCurrency?: string; offeredCTC?: number | null; salaryBreakdown?: string | null;
+    47→  joiningDate: string; probationPeriod?: number; reportingTo?: string | null; jobApplicationId?: string | null;
+    48→  templateId?: string | null;
+    49→}
+    50→
+    51→interface Picked {
+    52→  name: string; email: string; position: string; department: string;
+    53→  jobApplicationId: string | null; manual: boolean;
+    54→}
+    55→
+    56→const STEPS = [
+    57→  { n: 1, t: 'Select Candidate', s: 'From your pipeline' },
+    58→  { n: 2, t: 'Pick Template', s: 'Or start blank' },
+    59→  { n: 3, t: 'Compensation', s: 'CTC & breakdown' },
+    60→  { n: 4, t: 'Terms', s: 'Joining & probation' },
+    61→  { n: 5, t: 'Review & Send', s: 'Approvals & dispatch' },
+    62→];
+    63→
+    64→const APPRover_ROLE_LABEL: Record<string, string> = {
+    65→  hr_admin: 'HR Admin', hr_manager: 'HR Manager', company_hr_admin: 'HR Manager',
+    66→  finance: 'Finance / Budget', ceo: 'CEO', director: 'Director', admin: 'Admin', tenant_admin: 'Tenant Admin',
+    67→};
+    68→
+    69→function initials(name: string) {
+    70→  return (name || '?').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+    71→}
+    72→
+    73→const inputCls = 'w-full h-[34px] px-2.5 rounded-lg border border-slate-300 text-[12.5px] bg-white focus:outline-none focus:border-green-500 focus:ring-2 focus:ring-green-500/15';
+    74→const labelCls = 'block text-[10.5px] font-bold text-slate-600 mb-1 tracking-wide';
+    75→
+    76→export default function CreateOfferPage() {
+    77→  const router = useRouter();
+    78→  const [step, setStep] = useState(1);
+    79→  const [editId, setEditId] = useState<string | null>(null);
+    80→  const [saving, setSaving] = useState(false);
+    81→
+    82→  // step 1
+    83→  const [candidates, setCandidates] = useState<PipelineCandidate[]>([]);
+    84→  const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
+    85→  const [loadingCandidates, setLoadingCandidates] = useState(true);
+    86→  const [candSearch, setCandSearch] = useState('');
+    87→  const [picked, setPicked] = useState<Picked | null>(null);
+    88→  const [manualOpen, setManualOpen] = useState(false);
+    89→  const [manual, setManual] = useState({ name: '', email: '', position: '', department: '' });
+    90→
+    91→  // step 2
+    92→  const [templates, setTemplates] = useState<TemplateRow[]>([]);
+    93→  const [templateId, setTemplateId] = useState<string>('blank');
+    94→
+    95→  // step 3
+    96→  const [ctc, setCtc] = useState('');
+    97→  const [fixedPay, setFixedPay] = useState('');
+    98→  const [variablePay, setVariablePay] = useState('');
+    99→  const [bonus, setBonus] = useState('');
+   100→  const [currency, setCurrency] = useState('INR');
+   101→
+   102→  // step 4
+   103→  const [joiningDate, setJoiningDate] = useState('');
+   104→  const [probation, setProbation] = useState('90');
+   105→  const [reportingTo, setReportingTo] = useState('');
+   106→
+   107→  // step 5
+   108→  const [wfLevels, setWfLevels] = useState<WfLevel[]>([]);
+   109→  const [wfRules, setWfRules] = useState<WfRules>({});
+   110→
+   111→  const loadAll = useCallback(async () => {
+   112→    // Candidates: applications already marked 'offered' in the pipeline.
+   113→    try {
+   114→      setLoadingCandidates(true);
+   115→      const [appsRes, offersRes] = await Promise.all([
+   116→        fetch('/api/recruitment?limit=100', { headers: getAuthHeaders() }),
+   117→        fetch('/api/offers?limit=200', { headers: getAuthHeaders() }),
+   118→      ]);
+   119→      const jobs = appsRes.ok ? await appsRes.json() : {};
+   120→      const postings: Array<{ title?: string; department?: { name?: string }; applications?: Array<{ id: string; candidateName: string; candidateEmail: string; status: string }> }> =
+   121→        Array.isArray(jobs) ? jobs : (jobs.jobPostings || jobs.jobs || []);
+   122→      const list: PipelineCandidate[] = [];
+   123→      for (const job of postings) {
+   124→        for (const app of (job.applications || [])) {
+   125→          if (app.status === 'offered') {
+   126→            list.push({
+   127→              id: app.id,
+   128→              name: app.candidateName || '',
+   129→              email: app.candidateEmail || '',
+   130→              position: job.title || '',
+   131→              department: job.department?.name || '—',
+   132→            });
+   133→          }
+   134→        }
+   135→      }
+   136→      setCandidates(list);
+   137→      // Hide candidates that already have an offer (no accidental duplicates).
+   138→      const offers = offersRes.ok ? await offersRes.json() : {};
+   139→      const rows: OfferRow[] = offers?.offers || [];
+   140→      setExcludedIds(new Set(rows.map(r => r.jobApplicationId).filter(Boolean) as string[]));
+   141→    } catch {
+   142→      toast.error('Could not load pipeline candidates — use manual entry below');
+   143→    } finally {
+   144→      setLoadingCandidates(false);
+   145→    }
+   146→    // Templates
+   147→    try {
+   148→      const res = await fetch('/api/offers/templates', { headers: getAuthHeaders() });
+   149→      const data = res.ok ? await res.json() : { templates: [] };
+   150→      setTemplates((data.templates || []).filter((t: TemplateRow) => t.isActive));
+   151→    } catch { /* templates optional — blank is always available */ }
+   152→    // Approval chain for step 5
+   153→    try {
+   154→      const res = await fetch('/api/offers/workflow-config', { headers: getAuthHeaders() });
+   155→      const data = res.ok ? await res.json() : null;
+   156→      if (data?.config) {
+   157→        setWfLevels(data.config.levels || []);
+   158→        setWfRules(data.config.rules || {});
+   159→      }
+   160→    } catch { /* defaults shown instead */ }
+   161→  }, []);
+   162→
+   163→  useEffect(() => { loadAll(); }, [loadAll]);
+   164→
+   165→  // Entry points: ?edit=<offerId> (continue draft) or ?candidateName=… (from pipeline)
+   166→  useEffect(() => {
+   167→    if (typeof window === 'undefined') return;
+   168→    queueMicrotask(() => {
+   169→      const p = new URLSearchParams(window.location.search);
+   170→      const edit = p.get('edit');
+   171→      if (edit) {
+   172→        setEditId(edit);
+   173→        (async () => {
+   174→          try {
+   175→            const res = await fetch(`/api/offers/${edit}`, { headers: getAuthHeaders() });
+   176→            if (!res.ok) throw new Error('Offer not found');
+   177→            const data = await res.json();
+   178→            const o: OfferRow = data.offer || data;
+   179→            setPicked({
+   180→              name: o.candidateName || '', email: o.candidateEmail || '',
+   181→              position: o.position || '', department: o.department || '',
+   182→              jobApplicationId: o.jobApplicationId || null, manual: !o.jobApplicationId,
+   183→            });
+   184→            if (o.offeredCTC) setCtc(String(o.offeredCTC)); else if (o.offeredSalary) setCtc(String(o.offeredSalary));
+   185→            if (o.offeredCurrency) setCurrency(o.offeredCurrency);
+   186→            try {
+   187→              const bd = o.salaryBreakdown ? JSON.parse(o.salaryBreakdown) : {};
+   188→              if (bd.fixedPay) setFixedPay(String(bd.fixedPay));
+   189→              if (bd.variablePay) setVariablePay(String(bd.variablePay));
+   190→              if (bd.bonus) setBonus(String(bd.bonus));
+   191→            } catch { /* free-text breakdown — ignore */ }
+   192→            if (o.joiningDate) setJoiningDate(new Date(o.joiningDate).toISOString().slice(0, 10));
+   193→            if (o.probationPeriod != null) setProbation(String(o.probationPeriod));
+   194→            if (o.reportingTo) setReportingTo(o.reportingTo);
+   195→            if (o.templateId) setTemplateId(o.templateId);
+   196→          } catch (e) {
+   197→            toast.error(e instanceof Error ? e.message : 'Could not load the draft');
+   198→            router.replace('/offers');
+   199→          }
+   200→        })();
+   201→        return;
+   202→      }
+   203→      const name = p.get('candidateName');
+   204→      const email = p.get('candidateEmail');
+   205→      const pos = p.get('position');
+   206→      const appId = p.get('jobApplicationId');
+   207→      if (name || email || appId) {
+   208→        setPicked({ name: name || '', email: email || '', position: pos || '', department: '', jobApplicationId: appId, manual: !appId });
+   209→      }
+   210→    });
+   211→  }, [router]);
+   212→
+   213→  const filteredCandidates = useMemo(() => {
+   214→    const q = candSearch.trim().toLowerCase();
+   215→    return candidates
+   216→      .filter(c => !excludedIds.has(c.id))
+   217→      .filter(c => !q || c.name.toLowerCase().includes(q) || c.position.toLowerCase().includes(q));
+   218→  }, [candidates, candSearch, excludedIds]);
+   219→
+   220→  const numeric = (s: string) => (s === '' ? 0 : Number(s));
+   221→  const ctcNum = numeric(ctc);
+   222→  const aboveThreshold = wfRules.salaryThreshold ? ctcNum > wfRules.salaryThreshold : false;
+   223→
+   224→  /* step gating — every Continue validates its own step */
+   225→  const canContinue = (s: number): boolean => {
+   226→    if (s === 1) return !!picked && picked.name.trim() !== '' && picked.position.trim() !== '' && picked.email.trim() !== '';
+   227→    if (s === 2) return templateId !== '';
+   228→    if (s === 3) return ctcNum > 0;
+   229→    if (s === 4) return joiningDate !== '';
+   230→    return true;
+   231→  };
+   232→  const go = (n: number) => {
+   233→    if (n > step && !canContinue(step)) { toast.error('Complete this step first'); return; }
+   234→    setStep(n);
+   235→    document.querySelector('.wbody')?.scrollTo({ top: 0 });
+   236→  };
+   237→
+   238→  const buildPayload = (freshId: string) => {
+   239→    const breakdown: Record<string, unknown> = {};
+   240→    if (numeric(fixedPay) > 0) breakdown.fixedPay = numeric(fixedPay);
+   241→    if (numeric(variablePay) > 0) breakdown.variablePay = numeric(variablePay);
+   242→    if (numeric(bonus) > 0) breakdown.joiningBonus = numeric(bonus);
+   243→    return {
+   244→      candidateId: picked?.jobApplicationId || freshId,
+   245→      jobApplicationId: picked?.jobApplicationId || undefined,
+   246→      candidateName: picked?.name || '',
+   247→      candidateEmail: picked?.email || '',
+   248→      position: picked?.position || '',
+   249→      department: picked?.department || '',
+   250→      offeredSalary: ctcNum,
+   251→      offeredCurrency: currency,
+   252→      offeredCTC: ctcNum,
+   253→      salaryBreakdown: Object.keys(breakdown).length ? JSON.stringify(breakdown) : '',
+   254→      joiningDate: joiningDate ? new Date(joiningDate).toISOString() : '',
+   255→      probationPeriod: numeric(probation),
+   256→      reportingTo: reportingTo || '',
+   257→      templateId: templateId !== 'blank' ? templateId : undefined,
+   258→    };
+   259→  };
+   260→
+   261→  const saveDraft = async () => {
+   262→    setSaving(true);
+   263→    try {
+   264→      const payload = buildPayload(`candidate-${Date.now()}`);
+   265→      if (editId) {
+   266→        const res = await fetch(`/api/offers/${editId}`, { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(payload) });
+   267→        if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'Save failed'); }
+   268→        toast.success('Draft saved');
+   269→      } else {
+   270→        const res = await fetch('/api/offers', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload) });
+   271→        if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'Save failed'); }
+   272→        toast.success('Offer saved as draft — find it under All Offers');
+   273→      }
+   274→      router.push('/offers');
+   275→    } catch (e) {
+   276→      toast.error(e instanceof Error ? e.message : 'Save failed');
+   277→    } finally {
+   278→      setSaving(false);
+   279→    }
+   280→  };
+   281→
+   282→  const sendForApproval = async () => {
+   283→    setSaving(true);
+   284→    try {
+   285→      let offerId = editId;
+   286→      const payload = buildPayload(`candidate-${Date.now()}`);
+   287→      if (editId) {
+   288→        const res = await fetch(`/api/offers/${editId}`, { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(payload) });
+   289→        if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'Save failed'); }
+   290→      } else {
+   291→        const res = await fetch('/api/offers', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload) });
+   292→        if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'Create failed'); }
+   293→        const d = await res.json();
+   294→        offerId = d.offer?.id || d.id || null;
+   295→      }
+   296→      if (!offerId) throw new Error('Could not determine the created offer');
+   297→      const res = await fetch(`/api/offers/${offerId}/submit-approval`, { method: 'POST', headers: getAuthHeaders() });
+   298→      if (!res.ok) {
+   299→        const d = await res.json().catch(() => ({}));
+   300→        throw new Error(d.error || 'Submit for approval failed — the offer was saved, submit it from All Offers');
+   301→      }
+   302→      toast.success('Offer submitted for approval');
+   303→      router.push('/offers');
+   304→    } catch (e) {
+   305→      toast.error(e instanceof Error ? e.message : 'Submit failed');
+   306→    } finally {
+   307→      setSaving(false);
+   308→    }
+   309→  };
+   310→
+   311→  const confirmManual = () => {
+   312→    if (!manual.name.trim() || !manual.position.trim() || !manual.email.trim()) {
+   313→      toast.error('Name, email and position are required'); return;
+   314→    }
+   315→    setPicked({ ...manual, jobApplicationId: null, manual: true });
+   316→    setManualOpen(false);
+   317→    toast.success('Candidate added');
+   318→  };
+   319→
+   320→  const selectedTemplate = templates.find(t => t.id === templateId);
+   321→  const approverLabel = (t: string) => APPRover_ROLE_LABEL[t] || t.replace(/_/g, ' ');
+   322→
+   323→  return (
+   324→    <div className="flex flex-col gap-3 min-h-0">
+   325→      <div className="shrink-0">
+   326→        <BackButton fallbackHref="/offers" />
+   327→      </div>
+   328→      {/* Header */}
+   329→      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+   330→        <div>
+   331→          <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">{editId ? 'Continue Draft' : 'Create Offer'}</h1>
+   332→          <p className="text-xs text-slate-500 mt-1">Five short steps — nothing is sent until you review everything in step 5</p>
+   333→        </div>
+   334→        <Link href="/offers/dashboard" className="h-8 px-3 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1.5">✕ Cancel</Link>
+   335→      </div>
+   336→
+   337→      <div className="grid grid-cols-1 lg:grid-cols-[230px_1fr] gap-3 items-start">
+   338→        {/* Rail */}
+   339→        <div className="bg-white border border-slate-200 rounded-xl p-3 flex lg:flex-col flex-row lg:overflow-x-visible overflow-x-auto gap-1.5">
+   340→          <p className="hidden lg:block text-[9.5px] font-extrabold tracking-wider text-slate-400 px-2 pb-2">CREATE OFFER</p>
+   341→          {STEPS.map((s, i) => (
+   342→            <div key={s.n} className="contents">
+   343→              <button
+   344→                onClick={() => go(s.n)}
+   345→                className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left flex-shrink-0 lg:w-full transition-colors ${step === s.n ? 'bg-green-50' : 'hover:bg-slate-50'}`}
+   346→              >
+   347→                <span className={`w-[26px] h-[26px] rounded-full border-2 grid place-items-center text-[11px] font-extrabold flex-shrink-0 ${step === s.n ? 'border-green-600 bg-green-600 text-white' : step > s.n ? 'border-green-600 bg-green-50 text-green-700' : 'border-slate-200 text-slate-400'}`}>
+   348→                  {step > s.n ? <FiCheck className="w-3.5 h-3.5" /> : s.n}
+   349→                </span>
+   350→                <span className="min-w-0">
+   351→                  <b className={`block text-[12px] leading-tight ${step === s.n ? 'text-green-800' : 'text-slate-700'}`}>{s.t}</b>
+   352→                  <small className="block text-[9.5px] text-slate-400 font-semibold leading-tight">{s.s}</small>
+   353→                </span>
+   354→              </button>
+   355→              {i < STEPS.length - 1 && <div className="hidden lg:block w-0.5 h-3 bg-slate-200 ml-[23px]" />}
+   356→            </div>
+   357→          ))}
+   358→        </div>
+   359→
+   360→        {/* Panes */}
+   361→        <div className="flex flex-col gap-3 min-w-0">
+   362→          {/* STEP 1 — candidate */}
+   363→          {step === 1 && (
+   364→            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+   365→              <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
+   366→                <b className="text-[13.5px] text-slate-900">Who are you offering to?</b>
+   367→                <small className="text-[11px] text-slate-400">candidates marked “Offered” in your pipeline</small>
+   368→                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 1 / 5</span>
+   369→              </div>
+   370→              <div className="p-4 flex flex-col gap-3 overflow-y-auto">
+   371→                {/* URL-prefilled or manual pick summary */}
+   372→                {picked && picked.manual && (
+   373→                  <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 flex items-center gap-2.5">
+   374→                    <div className="w-[34px] h-[34px] rounded-full bg-green-600 text-white grid place-items-center text-[11px] font-extrabold flex-shrink-0">{initials(picked.name)}</div>
+   375→                    <div className="min-w-0 flex-1">
+   376→                      <b className="block text-[12.5px] text-slate-900">{picked.name}</b>
+   377→                      <small className="block text-[10.5px] text-slate-500">{picked.position} · {picked.email}</small>
+   378→                    </div>
+   379→                    <button onClick={() => setPicked(null)} className="text-[11px] font-bold text-slate-500 hover:text-slate-800">Change</button>
+   380→                  </div>
+   381→                )}
+   382→                <div className="relative">
+   383→                  <FiSearch className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+   384→                  <input value={candSearch} onChange={e => setCandSearch(e.target.value)} placeholder="Search pipeline candidates by name or position…" className={`${inputCls} pl-8`} />
+   385→                </div>
+   386→                {loadingCandidates ? (
+   387→                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+   388→                    {Array.from({ length: 4 }).map((_, i) => <div key={i} className="h-[64px] rounded-xl border border-slate-200 animate-pulse bg-slate-50" />)}
+   389→                  </div>
+   390→                ) : filteredCandidates.length === 0 ? (
+   391→                  <div className="rounded-xl border border-dashed border-slate-300 px-4 py-8 text-center">
+   392→                    <FiUser className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+   393→                    <p className="text-sm font-semibold text-slate-600">No Offer-ready candidates</p>
+   394→                    <p className="text-[11.5px] text-slate-400 mt-1">Only candidates your team marked “Offered” in interviews appear here — no accidental offers. Or add someone manually.</p>
+   395→                  </div>
+   396→                ) : (
+   397→                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+   398→                    {filteredCandidates.map(c => {
+   399→                      const sel = picked && !picked.manual && picked.jobApplicationId === c.id;
+   400→                      return (
+   401→                        <button
+   402→                          key={c.id}
+   403→                          onClick={() => setPicked({ name: c.name, email: c.email, position: c.position, department: c.department, jobApplicationId: c.id, manual: false })}
+   404→                          className={`relative border-[1.5px] rounded-xl px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors ${sel ? 'border-green-600 bg-green-50 shadow-[0_0_0_2px_rgba(22,163,74,.12)]' : 'border-slate-200 hover:border-green-300'}`}
+   405→                        >
+   406→                          <div className="w-[34px] h-[34px] rounded-full bg-green-50 text-green-700 grid place-items-center text-[11px] font-extrabold flex-shrink-0">{initials(c.name)}</div>
+   407→                          <div className="min-w-0 flex-1">
+   408→                            <b className="block text-[12.5px] text-slate-900 truncate">{c.name}</b>
+   409→                            <small className="block text-[10.5px] text-slate-500 truncate">{c.position} · {c.department}</small>
+   410→                          </div>
+   411→                          <span className={`w-[18px] h-[18px] rounded-full border-[1.5px] grid place-items-center text-white text-[10px] font-extrabold flex-shrink-0 ${sel ? 'bg-green-600 border-green-600' : 'border-slate-300'}`}>{sel && <FiCheck className="w-3 h-3" />}</span>
+   412→                        </button>
+   413→                      );
+   414→                    })}
+   415→                  </div>
+   416→                )}
+   417→                {/* Manual entry */}
+   418→                {!picked && (
+   419→                  manualOpen ? (
+   420→                    <div className="rounded-xl border border-slate-200 p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+   421→                      <div><label className={labelCls}>Full name <i className="text-red-500 not-italic">*</i></label><input value={manual.name} onChange={e => setManual({ ...manual, name: e.target.value })} className={inputCls} placeholder="Candidate full name" /></div>
+   422→                      <div><label className={labelCls}>Email <i className="text-red-500 not-italic">*</i></label><input type="email" value={manual.email} onChange={e => setManual({ ...manual, email: e.target.value })} className={inputCls} placeholder="candidate@mail.com" /></div>
+   423→                      <div><label className={labelCls}>Position <i className="text-red-500 not-italic">*</i></label><input value={manual.position} onChange={e => setManual({ ...manual, position: e.target.value })} className={inputCls} placeholder="Role title" /></div>
+   424→                      <div><label className={labelCls}>Department</label><input value={manual.department} onChange={e => setManual({ ...manual, department: e.target.value })} className={inputCls} placeholder="Department" /></div>
+   425→                      <div className="sm:col-span-2 flex items-center justify-end gap-2">
+   426→                        <button onClick={() => setManualOpen(false)} className="h-8 px-3 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">Cancel</button>
+   427→                        <button onClick={confirmManual} className="h-8 px-3 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700">Use this candidate</button>
+   428→                      </div>
+   429→                    </div>
+   430→                  ) : (
+   431→                    <button onClick={() => setManualOpen(true)} className="self-start text-[11.5px] font-bold text-green-700 hover:underline inline-flex items-center gap-1"><FiPlus className="w-3.5 h-3.5" /> Candidate not in the list? Add manually</button>
+   432→                  )
+   433→                )}
+   434→              </div>
+   435→              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+   436→                <p className="text-[11px] text-slate-500 flex items-center gap-1.5"><FiInfo className="w-3.5 h-3.5 flex-shrink-0" /> Only candidates who cleared your interview pipeline appear here — no accidental offers.</p>
+   437→                <button onClick={() => go(2)} disabled={!canContinue(1)} className="h-8 px-3.5 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 disabled:opacity-40 inline-flex items-center gap-1.5">Continue <FiArrowRight className="w-3.5 h-3.5" /></button>
+   438→              </div>
+   439→            </div>
+   440→          )}
+   441→
+   442→          {/* STEP 2 — template */}
+   443→          {step === 2 && (
+   444→            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+   445→              <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
+   446→                <b className="text-[13.5px] text-slate-900">Choose the offer letter template</b>
+   447→                <small className="text-[11px] text-slate-400">you can still edit content later in Offer Templates</small>
+   448→                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 2 / 5</span>
+   449→              </div>
+   450→              <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-2.5 overflow-y-auto">
+   451→                {templates.length === 0 && (
+   452→                  <div className="md:col-span-2 rounded-xl border border-dashed border-slate-300 px-4 py-6 text-center text-[12px] text-slate-500">
+   453→                    No active templates yet — pick <b>Blank</b>, or create one in <Link href="/offers/templates" className="text-green-700 font-bold hover:underline">Offer Templates</Link> first.
+   454→                  </div>
+   455→                )}
+   456→                {templates.map(t => {
+   457→                  const sel = templateId === t.id;
+   458→                  return (
+   459→                    <button
+   460→                      key={t.id}
+   461→                      onClick={() => setTemplateId(t.id)}
+   462→                      className={`relative border-[1.5px] rounded-xl px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors ${sel ? 'border-green-600 bg-green-50 shadow-[0_0_0_2px_rgba(22,163,74,.12)]' : 'border-slate-200 hover:border-green-300'}`}
+   463→                    >
+   464→                      <div className="w-[34px] h-[34px] rounded-lg bg-blue-50 text-blue-600 grid place-items-center flex-shrink-0"><FiFileText className="w-4 h-4" /></div>
+   465→                      <div className="min-w-0 flex-1">
+   466→                        <b className="block text-[12.5px] text-slate-900 truncate">{t.name}</b>
+   467→                        <small className="block text-[10.5px] text-slate-500">{t.language?.toUpperCase()} · {t.country === '*' ? 'All countries' : t.country}</small>
+   468→                      </div>
+   469→                      <span className={`w-[18px] h-[18px] rounded-full border-[1.5px] grid place-items-center text-white text-[10px] font-extrabold flex-shrink-0 ${sel ? 'bg-green-600 border-green-600' : 'border-slate-300'}`}>{sel && <FiCheck className="w-3 h-3" />}</span>
+   470→                    </button>
+   471→                  );
+   472→                })}
+   473→                <button
+   474→                  onClick={() => setTemplateId('blank')}
+   475→                  className={`relative border-[1.5px] rounded-xl px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors ${templateId === 'blank' ? 'border-green-600 bg-green-50 shadow-[0_0_0_2px_rgba(22,163,74,.12)]' : 'border-slate-200 hover:border-green-300'}`}
+   476→                >
+   477→                  <div className="w-[34px] h-[34px] rounded-lg bg-slate-100 text-slate-500 grid place-items-center flex-shrink-0"><FiFileText className="w-4 h-4" /></div>
+   478→                  <div className="min-w-0 flex-1">
+   479→                    <b className="block text-[12.5px] text-slate-900">Blank template</b>
+   480→                    <small className="block text-[10.5px] text-slate-500">Start from scratch — recommended only for special cases</small>
+   481→                  </div>
+   482→                  <span className={`w-[18px] h-[18px] rounded-full border-[1.5px] grid place-items-center text-white text-[10px] font-extrabold flex-shrink-0 ${templateId === 'blank' ? 'bg-green-600 border-green-600' : 'border-slate-300'}`}>{templateId === 'blank' && <FiCheck className="w-3 h-3" />}</span>
+   483→                </button>
+   484→                <div className="md:col-span-2 rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-[11.5px] text-green-900 flex items-start gap-2">
+   485→                  <FiCheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+   486→                  <span>The candidate’s name, position, CTC and joining date are filled <b>automatically</b> into the letter from steps 1, 3 and 4 — you never retype candidate details.</span>
+   487→                </div>
+   488→              </div>
+   489→              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between gap-2">
+   490→                <button onClick={() => go(1)} className="h-8 px-3.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1.5"><FiArrowLeft className="w-3.5 h-3.5" /> Back</button>
+   491→                <button onClick={() => go(3)} className="h-8 px-3.5 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 inline-flex items-center gap-1.5">Continue <FiArrowRight className="w-3.5 h-3.5" /></button>
+   492→              </div>
+   493→            </div>
+   494→          )}
+   495→
+   496→          {/* STEP 3 — compensation */}
+   497→          {step === 3 && (
+   498→            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+   499→              <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
+   500→                <b className="text-[13.5px] text-slate-900">Compensation for {picked?.name || 'the candidate'}</b>
+   501→                <small className="text-[11px] text-slate-400">{picked?.position}{picked?.department ? ` · ${picked.department}` : ''}</small>
+   502→                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 3 / 5</span>
+   503→              </div>
+   504→              <div className="p-4 flex flex-col gap-3 overflow-y-auto">
+   505→                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+   506→                  <div><label className={labelCls}>Offered CTC (per year) <i className="text-red-500 not-italic">*</i></label>
+   507→                    <div className="flex">
+   508→                      <select value={currency} onChange={e => setCurrency(e.target.value)} className="h-[34px] rounded-l-lg border border-r-0 border-slate-300 bg-slate-50 px-2 text-[12.5px] font-bold text-slate-600 focus:outline-none">
+   509→                        <option value="INR">INR</option><option value="USD">USD</option><option value="EUR">EUR</option><option value="AED">AED</option>
+   510→                      </select>
+   511→                      <input type="number" min="0" value={ctc} onChange={e => setCtc(e.target.value)} className={`${inputCls} rounded-l-none`} placeholder="e.g. 1800000" />
+   512→                    </div>
+   513→                  </div>
+   514→                  <div><label className={labelCls}>Fixed pay (per year)</label><input type="number" min="0" value={fixedPay} onChange={e => setFixedPay(e.target.value)} className={inputCls} placeholder="optional" /></div>
+   515→                  <div><label className={labelCls}>Variable pay (per year)</label><input type="number" min="0" value={variablePay} onChange={e => setVariablePay(e.target.value)} className={inputCls} placeholder="optional" /></div>
+   516→                </div>
+   517→                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+   518→                  <div><label className={labelCls}>Joining bonus</label><input type="number" min="0" value={bonus} onChange={e => setBonus(e.target.value)} className={inputCls} placeholder="0" /></div>
+   519→                  <div>
+   520→                    <label className={labelCls}>Monthly (calculated)</label>
+   521→                    <div className="h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-[12.5px] font-bold text-slate-700 flex items-center">
+   522→                      {ctcNum > 0 ? `${currency} ${Math.round(ctcNum / 12).toLocaleString('en-IN')} /mo` : '—'}
+   523→                    </div>
+   524→                  </div>
+   525→                  <div>
+   526→                    <label className={labelCls}>Fixed + Variable check</label>
+   527→                    <div className="h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-[12px] font-semibold flex items-center">
+   528→                      {numeric(fixedPay) + numeric(variablePay) > 0
+   529→                        ? (numeric(fixedPay) + numeric(variablePay) === ctcNum
+   530→                          ? <span className="text-green-700 font-bold">✓ adds up to CTC</span>
+   531→                          : <span className="text-amber-700">{currency} {(numeric(fixedPay) + numeric(variablePay)).toLocaleString('en-IN')} — differs from CTC</span>)
+   532→                        : '—'}
+   533→                    </div>
+   534→                  </div>
+   535→                </div>
+   536→                {aboveThreshold && (
+   537→                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11.5px] text-amber-900 flex items-start gap-2">
+   538→                    <FiAlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+   539→                    <span><b>{currency} {ctcNum.toLocaleString('en-IN')} is above your {currency} {(wfRules.salaryThreshold || 0).toLocaleString('en-IN')} limit</b> — this offer will automatically route to {wfLevels.length > 1 ? approverLabel(wfLevels[1]?.approverType || '') : 'the next approver'} for approval in step 5.</span>
+   540→                  </div>
+   541→                )}
+   542→              </div>
+   543→              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between gap-2">
+   544→                <button onClick={() => go(2)} className="h-8 px-3.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1.5"><FiArrowLeft className="w-3.5 h-3.5" /> Back</button>
+   545→                <button onClick={() => go(4)} disabled={!canContinue(3)} className="h-8 px-3.5 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 disabled:opacity-40 inline-flex items-center gap-1.5">Continue <FiArrowRight className="w-3.5 h-3.5" /></button>
+   546→              </div>
+   547→            </div>
+   548→          )}
+   549→
+   550→          {/* STEP 4 — terms */}
+   551→          {step === 4 && (
+   552→            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+   553→              <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
+   554→                <b className="text-[13.5px] text-slate-900">Terms &amp; conditions</b>
+   555→                <small className="text-[11px] text-slate-400">these go straight into the letter</small>
+   556→                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 4 / 5</span>
+   557→              </div>
+   558→              <div className="p-4 flex flex-col gap-3 overflow-y-auto">
+   559→                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+   560→                  <div><label className={labelCls}>Proposed joining date <i className="text-red-500 not-italic">*</i></label><input type="date" value={joiningDate} onChange={e => setJoiningDate(e.target.value)} className={inputCls} /></div>
+   561→                  <div>
+   562→                    <label className={labelCls}>Probation period</label>
+   563→                    <select value={probation} onChange={e => setProbation(e.target.value)} className={inputCls}>
+   564→                      <option value="90">3 months (90 days)</option>
+   565→                      <option value="180">6 months (180 days)</option>
+   566→                      <option value="30">1 month (30 days)</option>
+   567→                      <option value="0">No probation</option>
+   568→                    </select>
+   569→                  </div>
+   570→                  <div><label className={labelCls}>Reporting to</label><input value={reportingTo} onChange={e => setReportingTo(e.target.value)} className={inputCls} placeholder="Manager name" /></div>
+   571→                </div>
+   572→                <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-[11.5px] text-green-900 flex items-start gap-2">
+   573→                  <FiCheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+   574→                  <span>Probation confirmation criteria and notice rules come from your company policy — HR verifies them automatically, nothing for you to configure here.</span>
+   575→                </div>
+   576→              </div>
+   577→              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between gap-2">
+   578→                <button onClick={() => go(3)} className="h-8 px-3.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1.5"><FiArrowLeft className="w-3.5 h-3.5" /> Back</button>
+   579→                <button onClick={() => go(5)} disabled={!canContinue(4)} className="h-8 px-3.5 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 disabled:opacity-40 inline-flex items-center gap-1.5">Continue <FiArrowRight className="w-3.5 h-3.5" /></button>
+   580→              </div>
+   581→            </div>
+   582→          )}
+   583→
+   584→          {/* STEP 5 — review & send */}
+   585→          {step === 5 && (
+   586→            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+   587→              <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
+   588→                <b className="text-[13.5px] text-slate-900">Review everything, then send</b>
+   589→                <small className="text-[11px] text-slate-400">nothing reaches the candidate until approvals finish</small>
+   590→                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 5 / 5</span>
+   591→              </div>
+   592→              <div className="p-4 flex flex-col gap-3 overflow-y-auto">
+   593→                <div className="border border-slate-200 rounded-xl overflow-hidden grid grid-cols-[150px_1fr]">
+   594→                  {[
+   595→                    ['CANDIDATE', `${picked?.name || '—'} · ${picked?.email || '—'}`],
+   596→                    ['POSITION', `${picked?.position || '—'}${picked?.department ? ` · ${picked.department}` : ''}`],
+   597→                    ['TEMPLATE', templateId === 'blank' ? 'Blank (write letter before sending)' : selectedTemplate?.name || '—'],
+   598→                    ['CTC', `${currency} ${ctcNum.toLocaleString('en-IN')} /yr${numeric(fixedPay) > 0 ? ` · Fixed ${currency} ${numeric(fixedPay).toLocaleString('en-IN')}` : ''}${numeric(variablePay) > 0 ? ` · Variable ${currency} ${numeric(variablePay).toLocaleString('en-IN')}` : ''}`],
+   599→                    ['JOINING', `${joiningDate || '—'} · Probation ${numeric(probation) === 0 ? 'none' : `${probation} days`}`],
+   600→                    ['REPORTS TO', reportingTo || '—'],
+   601→                  ].map(([k, v]) => (
+   602→                    <div key={k} className="contents">
+   603→                      <div className="bg-slate-50 px-3 py-2 border-b border-slate-100 text-[10px] font-extrabold tracking-wider text-slate-500">{k}</div>
+   604→                      <div className="px-3 py-2 border-b border-slate-100 text-[12px] font-semibold text-slate-800 truncate">{v}</div>
+   605→                    </div>
+   606→                  ))}
+   607→                </div>
+   608→                <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-[11.5px] text-green-900 flex items-start gap-2">
+   609→                  <FiCheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+   610→                  <span>Auto-checks: <b>candidate selected ✓</b> · <b>{selectedTemplate ? 'template ✓' : 'blank template — add letter content before sending'}</b> · <b>joining date ✓</b></span>
+   611→                </div>
+   612→                <p className="text-[10px] font-extrabold tracking-wider text-slate-400 mt-1">WHAT HAPPENS AFTER YOU SEND FOR APPROVAL</p>
+   613→                <div className="flex items-center flex-wrap gap-1.5">
+   614→                  <span className="flex items-center gap-2 bg-green-50 border border-green-200 rounded-xl px-3 py-2">
+   615→                    <span className="w-7 h-7 rounded-full bg-green-600 text-white grid place-items-center text-[10px] font-extrabold">YOU</span>
+   616→                    <span><b className="block text-[11.5px] text-slate-900">You</b><small className="block text-[9.5px] text-slate-500">create &amp; submit</small></span>
+   617→                  </span>
+   618→                  {wfLevels.map(l => (
+   619→                    <span key={l.tier} className="contents">
+   620→                      <span className="text-slate-300 font-extrabold">→</span>
+   621→                      <span className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+   622→                        <span className="w-7 h-7 rounded-full bg-amber-400 text-white grid place-items-center text-[10px] font-extrabold">{l.tier}</span>
+   623→                        <span><b className="block text-[11.5px] text-slate-900">{approverLabel(l.approverType)}</b><small className="block text-[9.5px] text-slate-500">{l.label}{wfRules.approvalReminderDays ? ` · SLA ${wfRules.approvalReminderDays} days` : ''}</small></span>
+   624→                      </span>
+   625→                    </span>
+   626→                  ))}
+   627→                  <span className="text-slate-300 font-extrabold">→</span>
+   628→                  <span className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+   629→                    <span className="w-7 h-7 rounded-full bg-violet-500 text-white grid place-items-center"><FiClock className="w-3.5 h-3.5" /></span>
+   630→                    <span><b className="block text-[11.5px] text-slate-900">System</b><small className="block text-[9.5px] text-slate-500">send letter &amp; track response</small></span>
+   631→                  </span>
+   632→                </div>
+   633→                {wfLevels.length === 0 && (
+   634→                  <p className="text-[11px] text-slate-400">No approval levels configured — the offer can be approved directly from All Offers. Configure in <Link href="/offers/rules" className="text-green-700 font-bold hover:underline">Offer Rules</Link>.</p>
+   635→                )}
+   636→              </div>
+   637→              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+   638→                <button onClick={saveDraft} disabled={saving} className="h-8 px-3.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1.5"><FiSave className="w-3.5 h-3.5" /> Save as Draft</button>
+   639→                <button onClick={sendForApproval} disabled={saving} className="h-8 px-3.5 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 disabled:opacity-40 inline-flex items-center gap-1.5"><FiSend className="w-3.5 h-3.5" /> {saving ? 'Working…' : 'Send for Approval'}</button>
+   640→              </div>
+   641→            </div>
+   642→          )}
+   643→        </div>
+   644→      </div>
+   645→    </div>
+   646→  );
+   647→}
+   648→
