@@ -19,7 +19,7 @@ export interface MockCandidate {
   id: string;
   name: string;
   initials: string;
-  hue: string; // tailwind gradient classes for avatar
+  grad: [string, string]; // avatar gradient colors
   role: string;
   department: string;
   email: string;
@@ -49,7 +49,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-01',
     name: 'Aarav Sharma',
     initials: 'AS',
-    hue: 'from-indigo-500 to-violet-500',
+    grad: ['#6366f1', '#8b5cf6'],
     role: 'Senior Frontend Engineer',
     department: 'Engineering',
     email: 'aarav.sharma@gmail.com',
@@ -66,7 +66,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-02',
     name: 'Priya Nair',
     initials: 'PN',
-    hue: 'from-fuchsia-500 to-pink-500',
+    grad: ['#d946ef', '#ec4899'],
     role: 'Product Designer',
     department: 'Design',
     email: 'priya.nair@yahoo.com',
@@ -83,7 +83,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-03',
     name: 'Arjun Reddy',
     initials: 'AR',
-    hue: 'from-emerald-500 to-teal-500',
+    grad: ['#10b981', '#14b8a6'],
     role: 'Finance Associate',
     department: 'Finance',
     email: 'arjun.reddy@gmail.com',
@@ -100,7 +100,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-04',
     name: 'Rohan Mehta',
     initials: 'RM',
-    hue: 'from-sky-500 to-cyan-500',
+    grad: ['#0ea5e9', '#06b6d4'],
     role: 'Backend Engineer',
     department: 'Engineering',
     email: 'rohan.mehta@gmail.com',
@@ -117,7 +117,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-05',
     name: 'Divya Menon',
     initials: 'DM',
-    hue: 'from-amber-500 to-orange-500',
+    grad: ['#f59e0b', '#f97316'],
     role: 'Marketing Lead',
     department: 'Marketing',
     email: 'divya.menon@outlook.com',
@@ -134,7 +134,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-06',
     name: 'Sneha Kulkarni',
     initials: 'SK',
-    hue: 'from-rose-500 to-red-500',
+    grad: ['#f43f5e', '#ef4444'],
     role: 'Data Analyst',
     department: 'Analytics',
     email: 'sneha.kulkarni@gmail.com',
@@ -151,7 +151,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-07',
     name: 'Ananya Iyer',
     initials: 'AI',
-    hue: 'from-violet-500 to-purple-500',
+    grad: ['#8b5cf6', '#a855f7'],
     role: 'QA Engineer',
     department: 'Engineering',
     email: 'ananya.iyer@gmail.com',
@@ -168,7 +168,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-08',
     name: 'Karan Patel',
     initials: 'KP',
-    hue: 'from-slate-500 to-slate-600',
+    grad: ['#64748b', '#475569'],
     role: 'Sales Manager',
     department: 'Sales',
     email: 'karan.patel@gmail.com',
@@ -190,7 +190,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-09',
     name: 'Vikram Singh',
     initials: 'VS',
-    hue: 'from-teal-500 to-emerald-600',
+    grad: ['#14b8a6', '#059669'],
     role: 'DevOps Engineer',
     department: 'Engineering',
     email: 'vikram.singh@gmail.com',
@@ -207,7 +207,7 @@ export const CANDIDATES: MockCandidate[] = [
     id: 'c-10',
     name: 'Meera Krishnan',
     initials: 'MK',
-    hue: 'from-cyan-500 to-blue-500',
+    grad: ['#06b6d4', '#3b82f6'],
     role: 'HR Executive',
     department: 'Human Resources',
     email: 'meera.krishnan@gmail.com',

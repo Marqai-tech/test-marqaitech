@@ -1,28 +1,27 @@
 'use client';
 
 // ─────────────────────────────────────────────────────────────
-// SCREEN 2 — SEND INVITATION (mock)
+// SCREEN 2 — SEND INVITATION (mock, rq design system)
 // ─────────────────────────────────────────────────────────────
 
 import { useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
-import { FiSend, FiMail, FiCheckCircle, FiClock, FiRefreshCw, FiCalendar, FiPaperclip, FiEye } from 'react-icons/fi';
 import { CANDIDATES, type MockCandidate } from './data';
-import { Card, TableShell, Th, Td, Tr, CandidateCell, Badge, FilterChips, Btn, SidePanel, DaysChip, ScreenScaffold, cx } from './ui';
+import { Card, CardHead, StatusChip, Who, Th, Row, Btn, FilterChips, cx, Empty } from './ui';
 
-const INV_TONE: Record<string, 'slate' | 'sky' | 'emerald' | 'amber' | 'rose'> = {
-  not_sent: 'slate',
-  sent: 'sky',
-  accepted: 'emerald',
-  expired: 'amber',
-  declined: 'rose',
-};
 const INV_LABEL: Record<string, string> = {
   not_sent: 'Not invited',
   sent: 'Invitation sent',
   accepted: 'Accepted',
   expired: 'Expired',
   declined: 'Declined',
+};
+const INV_TONE: Record<string, 'mut' | 'info' | 'ok' | 'warn' | 'bad'> = {
+  not_sent: 'mut',
+  sent: 'info',
+  accepted: 'ok',
+  expired: 'warn',
+  declined: 'bad',
 };
 
 export function InvitationScreen({ selectedId }: { selectedId: string | null }) {
@@ -36,191 +35,152 @@ export function InvitationScreen({ selectedId }: { selectedId: string | null }) 
     CANDIDATES.forEach((x) => c[x.invitation.status]++);
     return c;
   }, []);
-
   const rows = filter === 'all' ? CANDIDATES : CANDIDATES.filter((c) => c.invitation.status === filter);
 
-  const chips = [
-    { key: 'all', label: 'All', count: counts.all },
-    { key: 'not_sent', label: 'Not invited', count: counts.not_sent },
-    { key: 'sent', label: 'Sent', count: counts.sent },
-    { key: 'accepted', label: 'Accepted', count: counts.accepted },
-    { key: 'expired', label: 'Expired', count: counts.expired },
-    { key: 'declined', label: 'Declined', count: counts.declined },
-  ];
-
   return (
-    <ScreenScaffold
-      chips={<FilterChips chips={chips} value={filter} onChange={setFilter} />}
-      tableCard={
-        <Card className="flex h-full min-h-0 flex-col overflow-hidden">
-          <div className="flex shrink-0 items-center justify-between px-5 py-4">
-            <div>
-              <h3 className="text-sm font-bold tracking-tight text-slate-900">Candidates — invitation status</h3>
-              <p className="mt-0.5 text-xs text-slate-500">Step 1 · every hired candidate, sent or not</p>
-            </div>
-            <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-500">{rows.length} shown</span>
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto preboarding-scroll border-t border-slate-100">
-            <TableShell minWidth={880}>
-              <thead className="sticky top-0 z-10">
+    <div>
+      <div className="pb-onb">
+        <span className="ic">✉️</span>
+        <div>
+          <b>Step 1 — Send Invitation</b>
+          <p>A simple email with a personal link — candidate completes My Profile and uploads documents. No template needed.</p>
+        </div>
+      </div>
+
+      <FilterChips
+        chips={[
+          { key: 'all', label: 'All', count: counts.all },
+          { key: 'not_sent', label: 'Not invited', count: counts.not_sent },
+          { key: 'sent', label: 'Sent', count: counts.sent },
+          { key: 'accepted', label: 'Accepted', count: counts.accepted },
+          { key: 'expired', label: 'Expired', count: counts.expired },
+          { key: 'declined', label: 'Declined', count: counts.declined },
+        ]}
+        value={filter}
+        onChange={setFilter}
+      />
+
+      <div className="pb-split">
+        <Card>
+          <CardHead title="Candidates — invitation status" sub={`${rows.length} shown · click a row to preview the email`} />
+          <div className="pb-twrap">
+            <table className="pb-tbl">
+              <thead>
                 <tr>
                   <Th>Candidate</Th>
                   <Th>Department</Th>
                   <Th>Offer Accepted</Th>
                   <Th>Joining Date</Th>
                   <Th>Invitation</Th>
-                  <Th className="text-right">Action</Th>
+                  <Th right>Action</Th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((c) => {
                   const st = c.invitation.status;
                   return (
-                    <Tr key={c.id} active={selected?.id === c.id} onClick={() => setSelected(c)}>
-                      <Td>
-                        <CandidateCell candidate={c} />
-                      </Td>
-                      <Td>{c.department}</Td>
-                      <Td>{c.offerAcceptedOn}</Td>
-                      <Td>
-                        <div className="flex items-center gap-2">
-                          <span>{c.joiningDate}</span>
-                          <DaysChip days={c.joiningInDays} />
-                        </div>
-                      </Td>
-                      <Td>
-                        <Badge tone={INV_TONE[st]}>{INV_LABEL[st]}</Badge>
-                      </Td>
-                      <Td className="text-right">
+                    <Row key={c.id} sel={selected?.id === c.id} onClick={() => setSelected(c)}>
+                      <td><Who c={c} /></td>
+                      <td>{c.department}</td>
+                      <td>{c.offerAcceptedOn}</td>
+                      <td>
+                        {c.joiningDate}
+                        <span className="pb-sub">{c.joiningInDays !== null ? `in ${c.joiningInDays}d` : ''}</span>
+                      </td>
+                      <td><StatusChip tone={INV_TONE[st]}>{INV_LABEL[st]}</StatusChip></td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         {st === 'not_sent' || st === 'expired' || st === 'declined' ? (
-                          <Btn size="sm" variant={st === 'expired' ? 'secondary' : 'primary'} onClick={() => toast.success(`Invitation sent to ${c.name} (mock)`)}>
-                            {st === 'expired' ? <><FiRefreshCw className="h-3 w-3" /> Resend</> : <><FiSend className="h-3 w-3" /> Send</>}
+                          <Btn variant={st === 'not_sent' ? 'pri' : ''} size="row" onClick={() => toast.success(`Invitation sent to ${c.name} (mock)`)}>
+                            {st === 'expired' ? '↻ Resend' : 'Send →'}
                           </Btn>
                         ) : st === 'sent' ? (
-                          <Btn size="sm" variant="secondary" onClick={() => toast.success(`Reminder sent to ${c.name} (mock)`)}>
-                            <FiClock className="h-3 w-3" /> Remind
-                          </Btn>
+                          <Btn size="row" onClick={() => toast.success(`Reminder sent to ${c.name} (mock)`)}>⏰ Remind</Btn>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600">
-                            <FiCheckCircle className="h-3.5 w-3.5" /> Done
-                          </span>
+                          <span style={{ fontSize: 11, color: 'var(--pbok)', fontWeight: 600 }}>✔ Done</span>
                         )}
-                      </Td>
-                    </Tr>
+                      </td>
+                    </Row>
                   );
                 })}
               </tbody>
-            </TableShell>
+            </table>
           </div>
         </Card>
-      }
-      panel={
-        selected ? (
-          <InvitationPanel key={selected.id} candidate={selected} onClose={() => setSelected(null)} />
-        ) : (
-          <Card className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-500">
-              <FiMail className="h-5 w-5" />
-            </span>
-            <div className="text-sm font-semibold text-slate-700">Select a candidate</div>
-            <p className="max-w-[240px] text-xs leading-relaxed text-slate-500">Pick any row to preview the invitation email and send or resend it.</p>
-          </Card>
-        )
-      }
-    />
+
+        <div className="pb-panel">
+          {selected ? <InvitePanel key={selected.id} c={selected} onClose={() => setSelected(null)} /> : (
+            <Card>
+              <Empty icon="✉️" title="Select a candidate" text="Pick any row to preview the invitation email and send or resend it." />
+            </Card>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
-function InvitationPanel({ candidate: c, onClose }: { candidate: MockCandidate; onClose: () => void }) {
-  const [joiningDate, setJoiningDate] = useState(c.joiningDate);
-  const [attachChecklist, setAttachChecklist] = useState(true);
+function InvitePanel({ c, onClose }: { c: MockCandidate; onClose: () => void }) {
+  const [joining, setJoining] = useState(c.joiningDate);
+  const [attach, setAttach] = useState(true);
   const st = c.invitation.status;
   const canSend = st === 'not_sent' || st === 'expired' || st === 'declined';
 
   return (
-    <SidePanel
-      title={`Invite ${c.name}`}
-      subtitle={`${c.role} · joining ${c.joiningDate}`}
-      onClose={onClose}
-      footer={
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-400">Simple email · no template needed</span>
-          {canSend ? (
-            <Btn onClick={() => toast.success(`Invitation sent to ${c.email} (mock)`)}>
-              <FiSend className="h-3.5 w-3.5" /> {st === 'expired' ? 'Resend invitation' : 'Send invitation'}
-            </Btn>
-          ) : (
-            <Btn variant="secondary" onClick={() => toast.success(`Reminder sent (mock)`)}>
-              <FiClock className="h-3.5 w-3.5" /> Send reminder
-            </Btn>
-          )}
+    <Card>
+      <CardHead title={`Invite ${c.name}`} sub={`${c.role} · joining ${c.joiningDate}`} ml={<button onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--pbmut)', fontSize: 15 }}>✕</button>} />
+      <div className="pb-cbody">
+        {/* To */}
+        <div style={{ background: '#faf9fe', border: '1px solid var(--pbline)', borderRadius: 10, padding: '9px 12px', marginBottom: 14 }}>
+          <div style={{ fontSize: 9, fontWeight: 800, letterSpacing: '.5px', textTransform: 'uppercase', color: 'var(--pbmut)' }}>To</div>
+          <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 2 }}>{c.email}</div>
         </div>
-      }
-    >
-      {/* Recipient */}
-      <div className="mb-4 rounded-xl border border-slate-100 bg-slate-50/60 p-3.5">
-        <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">To</div>
-        <div className="mt-1 flex items-center gap-2">
-          <FiMail className="h-3.5 w-3.5 text-slate-400" />
-          <span className="text-[13px] font-medium text-slate-700">{c.email}</span>
-        </div>
-      </div>
 
-      {/* Form bits */}
-      <div className="mb-4 space-y-3">
-        <label className="block">
-          <span className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
-            <FiCalendar className="h-3.5 w-3.5 text-indigo-500" /> Joining date
-          </span>
-          <input
-            value={joiningDate}
-            onChange={(e) => setJoiningDate(e.target.value)}
-            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-[13px] text-slate-700 outline-none transition focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15"
-          />
-        </label>
+        {/* Joining date */}
+        <div className="pb-f" style={{ marginBottom: 12 }}>
+          <label>Joining date</label>
+          <input className="pb-inp" value={joining} onChange={(e) => setJoining(e.target.value)} />
+        </div>
+
+        {/* Attach checklist */}
         <button
-          onClick={() => setAttachChecklist(!attachChecklist)}
-          className={cx(
-            'flex w-full items-center justify-between rounded-xl border px-3.5 py-3 text-left transition-all',
-            attachChecklist ? 'border-indigo-200 bg-indigo-50/50' : 'border-slate-200 bg-white hover:border-indigo-200'
-          )}
+          type="button"
+          onClick={() => setAttach(!attach)}
+          className={cx('pb-doc', attach && 'appr')}
+          style={{ width: '100%', cursor: 'pointer', textAlign: 'left', marginBottom: 14 }}
         >
           <div>
-            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
-              <FiPaperclip className="h-3.5 w-3.5 text-indigo-500" /> Attach document checklist
-            </div>
-            <div className="mt-0.5 text-xs text-slate-500">Aadhaar · PAN · Photo · Certificates · Experience letter</div>
+            <span className="nm">📎 Attach document checklist</span>
+            <span className="st">Aadhaar · PAN · Photo · Certificates · Experience letter</span>
           </div>
-          <span className={cx('flex h-5 w-5 items-center justify-center rounded-md border', attachChecklist ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-slate-300')}>
-            {attachChecklist && <FiCheckCircle className="h-3 w-3" />}
-          </span>
+          <span className="ac">{attach ? <StatusChip tone="ok">attached</StatusChip> : <StatusChip tone="mut">off</StatusChip>}</span>
         </button>
-      </div>
 
-      {/* Email preview */}
-      <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-        <FiEye className="h-3.5 w-3.5" /> Email preview
-      </div>
-      <div className="overflow-hidden rounded-xl border border-slate-200">
-        <div className="border-b border-slate-100 bg-slate-50/80 px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Subject</div>
-          <div className="mt-0.5 text-[13px] font-semibold text-slate-800">Welcome to Marq AI Tech — complete your pre-joining formalities</div>
-        </div>
-        <div className="space-y-3 bg-white px-4 py-4 text-[13px] leading-relaxed text-slate-600">
-          <p>Hi {c.name.split(' ')[0]},</p>
-          <p>
-            We&apos;re excited to have you join us as <span className="font-semibold text-slate-800">{c.role}</span> on{' '}
-            <span className="font-semibold text-slate-800">{joiningDate}</span>.
-          </p>
-          <p>Please click below to complete your profile and upload your pre-joining documents{attachChecklist ? ' (checklist attached)' : ''}.</p>
-          <div className="py-1">
-            <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-indigo-600/25">
-              Complete My Profile
-            </span>
+        {/* Email preview */}
+        <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--pbmut)', marginBottom: 6 }}>Email preview</div>
+        <div className="pb-mail">
+          <div className="mh">
+            <div className="s">Subject</div>
+            <div className="t">Welcome to Marq AI Tech — complete your pre-joining formalities</div>
           </div>
-          <p className="text-xs text-slate-400">This link is personal to you. Team Marq AI Tech · HR</p>
+          <div className="mb">
+            <p style={{ margin: '0 0 10px' }}>Hi {c.name.split(' ')[0]},</p>
+            <p style={{ margin: '0 0 10px' }}>
+              We&apos;re excited to have you join us as <b>{c.role}</b> on <b>{joining}</b>.
+            </p>
+            <p style={{ margin: '0 0 12px' }}>Please click below to complete your profile and upload your pre-joining documents{attach ? ' (checklist attached)' : ''}.</p>
+            <p style={{ margin: '0 0 12px' }}><span className="pb-cta">Complete My Profile</span></p>
+            <p style={{ margin: 0, fontSize: 11, color: 'var(--pbmut)' }}>This link is personal to you. — Team Marq AI Tech · HR</p>
+          </div>
         </div>
       </div>
-    </SidePanel>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 18px', borderTop: '1px solid var(--pbline)', background: '#faf9fe' }}>
+        <span style={{ fontSize: 11, color: 'var(--pbmut)' }}>Simple email · no template</span>
+        {canSend ? (
+          <Btn variant="pri" onClick={() => toast.success(`Invitation sent to ${c.email} (mock)`)}>{st === 'expired' ? '↻ Resend invitation' : 'Send invitation →'}</Btn>
+        ) : (
+          <Btn onClick={() => toast.success('Reminder sent (mock)')}>⏰ Send reminder</Btn>
+        )}
+      </div>
+    </Card>
   );
 }
