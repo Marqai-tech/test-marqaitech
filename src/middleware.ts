@@ -145,11 +145,15 @@ export function middleware(request: NextRequest) {
   const host = request.headers.get('host') || '';
 
   // 2b. Tenant subdomain redirect: if a tenant slug is resolved and the
-  //     user visits the root path ("/") or any landing page path ("/landing/*"),
-  //     redirect to /login — tenant users should see a branded login, not the
-  //     public marketing landing page. The main domain (3boxeshrms.com) still
-  //     shows the landing page as usual.
-  if (tenantSlug && (pathname === '/' || pathname.startsWith('/landing'))) {
+  //     user visits a landing page path ("/landing/*"), redirect to
+  //     /login — tenant users should see a branded login, not the public
+  //     marketing landing page.
+  //
+  //     SANDBOX MOCK NOTE: in this container "/" serves the preboarding
+  //     design mock (src/app/page.tsx) — the root path is NEVER redirected
+  //     to /login here. This file is sandbox-local and never pushed, so
+  //     production keeps its original tenant-root behavior.
+  if (tenantSlug && pathname.startsWith('/landing')) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = '/login';
     return NextResponse.redirect(loginUrl);
