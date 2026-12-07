@@ -86,19 +86,37 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         ).catch(() => []) as any[];
 
         if (existingEmpRows.length > 0) {
-          // Employee exists (created via Create Employee while BGV was in
-          // process) → approval unlocks full employee access. No password
-          // reset, no new employee ID, no activation email.
+          // Employee exists (created via Employee Setup & Access while BGV
+          // was in process) → BGV pass + HR disposition recorded. Full
+          // access is granted ONLY when the joining gate is also met — the
+          // canonical promotion helper decides (PB-36/37: pass alone never
+          // grants full access). No password reset, no new employee ID, no
+          // activation email here.
           const emp = existingEmpRows[0];
+          const { maybePromoteToActiveEmployee } = await import('@/lib/employee-promotion');
+          const promotion = await maybePromoteToActiveEmployee(db, bgvReq.preboardingCandidateId, { actorId }).catch(() => null);
           if (emp.userId && auth.tenantId) {
             try {
-              await db.notification.create({ data: { userId: emp.userId, tenantId: auth.tenantId, title: 'BGV approved — full access enabled', message: 'Your background verification is approved. You now have full employee access to the HRMS portal.', type: 'success', category: 'onboarding', isRead: false, isEmailSent: false } }).catch(() => null);
+              await db.notification.create({
+                data: {
+                  userId: emp.userId, tenantId: auth.tenantId,
+                  title: promotion?.promoted ? 'BGV approved — full access enabled' : 'BGV approved',
+                  message: promotion?.promoted
+                    ? 'Your background verification is approved and your joining is finalized. You now have full employee access to the HRMS portal.'
+                    : 'Your background verification is approved. Full access is enabled once your joining date arrives.',
+                  type: 'success', category: 'onboarding', isRead: false, isEmailSent: false,
+                },
+              }).catch(() => null);
             } catch {}
           }
-          await db.auditLog.create({ data: { userId: actorId, action: 'BGV_APPROVED_FULL_ACCESS_ENABLED', module: 'bgv', details: `Approved BGV request ${requestId} — employee ${emp.employeeId} (${pb.candidateName}) now has full employee access` } }).catch(() => null);
+          await db.auditLog.create({ data: { userId: actorId, action: 'BGV_APPROVED_HR_DISPOSITION', module: 'bgv', details: `Approved BGV request ${requestId} — employee ${emp.employeeId} (${pb.candidateName}); HR disposition recorded${promotion?.promoted ? '; joining gate met — full access promoted' : '; joining gate pending — access stays restricted until joining date'}` } }).catch(() => null);
           return NextResponse.json({
-            message: `BGV approved — ${emp.employeeId} now has full employee access (Leave & Attendance are no longer view-only).`,
-            employeeCode: emp.employeeId, status: 'approved_by_hr', nextStep: 'none',
+            message: promotion?.promoted
+              ? `BGV approved — ${emp.employeeId} promoted to ACTIVE with full access (BGV pass + HR disposition + joining gate).`
+              : `BGV approved for ${emp.employeeId} — HR disposition recorded. Access stays restricted until the joining gate passes.`,
+            employeeCode: emp.employeeId, status: 'approved_by_hr',
+            nextStep: promotion?.promoted ? 'none' : 'awaiting_joining_gate',
+            promotion: promotion || null,
           }, { headers: CORS });
         }
 

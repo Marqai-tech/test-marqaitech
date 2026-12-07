@@ -1,17 +1,19 @@
 'use client';
 
 /**
- * PREBOARDING STEP 1 — SEND INVITATION (Tab 2) — indigo theme.
+ * PB-06 — START PREBOARDING (Step 1).
  *
  * Shows ALL candidates (offer-accepted not yet invited + everyone already in
- * preboarding) with their invitation status. HR sends ONE simple mail with a
- * portal link — the candidate then uploads documents and fills My Profile.
- * The mail itself is fixed (Notification Center template) — no template
- * editing here, per HR's instruction.
+ * preboarding) with their invitation status. HR starts preboarding with ONE
+ * standard mail containing the portal link. An "Email preview" side panel in
+ * the dialog shows exactly what the candidate receives (requested profile
+ * fields + document checklist + portal path). Idempotent: the server dedupes
+ * a second send with 409 "Invitation already sent" — surfaced as
+ * "Already started".
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
-import { FiSearch, FiSend, FiX, FiMail, FiCheckCircle, FiClock } from 'react-icons/fi';
+import { FiSearch, FiSend, FiX, FiMail, FiCheckCircle, FiClock, FiLock } from 'react-icons/fi';
 import {
   PbRow, UnifiedResponse, PbShell, Pill, Avatar, getAuthHeaders, fmtDate, DocOverallPill,
 } from '@/components/preboarding/pb-ui';
@@ -51,7 +53,10 @@ export default function SendInvitationPage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = setTimeout(load, 0); // deferred — avoids sync setState in effect
+    return () => clearTimeout(t);
+  }, [load]);
 
   const rows = data?.rows || [];
   const filtered = useMemo(() => {
@@ -102,12 +107,21 @@ export default function SendInvitationPage() {
         }),
       });
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || 'Failed to send invitation');
-      toast.success(`Invitation sent to ${inviteFor.candidateEmail}${json.emailSent === false ? ' (email delivery pending — link available in portal)' : ''}`);
+      if (!res.ok) {
+        // Idempotency: the server dedupes repeat sends with 409.
+        if (res.status === 409) {
+          toast.error(`Already started — ${json.error || 'an invitation already exists for this offer'}`);
+          setInviteFor(null);
+          await load();
+          return;
+        }
+        throw new Error(json.error || 'Failed to start preboarding');
+      }
+      toast.success(`Preboarding started for ${inviteFor.candidateEmail}${json.emailSent === false ? ' (email delivery pending — link available in portal)' : ''}`);
       setInviteFor(null);
       await load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to send invitation');
+      toast.error(e instanceof Error ? e.message : 'Failed to start preboarding');
     } finally {
       setSending(false);
     }
@@ -125,10 +139,13 @@ export default function SendInvitationPage() {
     </button>
   );
 
+  const deptName = (data?.meta.departments || []).find(d => d.id === deptId)?.name || '—';
+  const selectedChecklist = (data?.meta.documentChecklist || []).filter(d => docSel[d.label]);
+
   return (
     <div className="space-y-4">
       <PbShell
-        title="Send Invitation"
+        title="Start Preboarding"
         subtitle="Step 1 — invite the candidate to upload documents & fill My Profile (all candidates shown)"
         current="invitation"
         onRefresh={load}
@@ -138,8 +155,8 @@ export default function SendInvitationPage() {
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">
         {chip('all', 'All', rows.length)}
-        {chip('not_sent', 'Not Sent', notSentCount)}
-        {chip('sent', 'Sent', sentCount)}
+        {chip('not_sent', 'Not Started', notSentCount)}
+        {chip('sent', 'Started', sentCount)}
         <div className="relative ml-auto">
           <FiSearch className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
           <input
@@ -188,7 +205,7 @@ export default function SendInvitationPage() {
                 <td className="px-4 py-3">
                   {r.invitationSent
                     ? <Pill tone="sent"><FiCheckCircle className="h-3 w-3" /> Sent {fmtDate(r.invitedAt)}</Pill>
-                    : <Pill tone="not_sent"><FiClock className="h-3 w-3" /> Not Sent</Pill>}
+                    : <Pill tone="not_sent"><FiClock className="h-3 w-3" /> Not Started</Pill>}
                 </td>
                 <td className="px-4 py-3">
                   {r.source === 'preboarding'
@@ -203,7 +220,7 @@ export default function SendInvitationPage() {
                       onClick={() => openInvite(r)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
                     >
-                      <FiSend className="h-3 w-3" /> Send Invitation
+                      <FiSend className="h-3 w-3" /> Start Preboarding
                     </button>
                   )}
                 </td>
@@ -213,72 +230,144 @@ export default function SendInvitationPage() {
         </table>
       </div>
 
-      {/* Invite popup */}
+      {/* Invite popup — form (left) + email preview (right) */}
       {inviteFor && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={() => !sending && setInviteFor(null)}>
-          <div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl" onClick={e => e.stopPropagation()}>
+          <div className="max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-2xl bg-white p-5 shadow-xl" onClick={e => e.stopPropagation()}>
             <div className="mb-3 flex items-start justify-between">
               <div>
-                <h3 className="text-base font-bold text-slate-800">Send Invitation</h3>
+                <h3 className="text-base font-bold text-slate-800">Start Preboarding</h3>
                 <p className="text-xs text-slate-500">{inviteFor.candidateName} · {inviteFor.candidateEmail}</p>
               </div>
               <button onClick={() => setInviteFor(null)} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"><FiX className="h-4 w-4" /></button>
             </div>
 
-            <div className="mb-3 rounded-lg bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
-              <FiMail className="mr-1.5 inline h-3.5 w-3.5" />
-              One standard mail goes to the candidate with the portal link — they upload documents and fill My Profile there.
-            </div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              {/* Left — form */}
+              <div>
+                <div className="mb-3 rounded-lg bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
+                  <FiMail className="mr-1.5 inline h-3.5 w-3.5" />
+                  One standard mail goes to the candidate with the portal link — they upload documents and fill My Profile there.
+                </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <label className="text-xs font-semibold text-slate-600">
-                Joining date {data?.meta.joiningDateRequired !== false && <span className="text-rose-500">*</span>}
-                <input type="date" value={joinDate} onChange={e => setJoinDate(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
-              </label>
-              <label className="text-xs font-semibold text-slate-600">
-                Department <span className="text-rose-500">*</span>
-                <select value={deptId} onChange={e => setDeptId(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none">
-                  <option value="">Select…</option>
-                  {(data?.meta.departments || []).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
-                </select>
-              </label>
-              <label className="text-xs font-semibold text-slate-600">
-                CTC {data?.meta.ctcRequired !== false && <span className="text-rose-500">*</span>}
-                <input type="number" min="0" value={ctc} onChange={e => setCtc(e.target.value)} placeholder="LPA"
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
-              </label>
-            </div>
-
-            <div className="mt-3">
-              <div className="mb-1.5 text-xs font-semibold text-slate-600">Documents to request</div>
-              <div className="grid max-h-36 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg border border-slate-200 p-2.5">
-                {(data?.meta.documentChecklist || []).map(d => (
-                  <label key={d.label} className="flex items-center gap-2 text-xs text-slate-600">
-                    <input type="checkbox" checked={!!docSel[d.label]} onChange={e => setDocSel(s => ({ ...s, [d.label]: e.target.checked }))}
-                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-200" />
-                    <span className="truncate">{d.label}</span>
-                    <span className={`shrink-0 text-[10px] ${d.requirement === 'Required' ? 'text-rose-400' : 'text-slate-400'}`}>{d.requirement}</span>
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="text-xs font-semibold text-slate-600">
+                    Joining date {data?.meta.joiningDateRequired !== false && <span className="text-rose-500">*</span>}
+                    <input type="date" value={joinDate} onChange={e => setJoinDate(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
                   </label>
-                ))}
+                  <label className="text-xs font-semibold text-slate-600">
+                    Department <span className="text-rose-500">*</span>
+                    <select value={deptId} onChange={e => setDeptId(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none">
+                      <option value="">Select…</option>
+                      {(data?.meta.departments || []).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                    </select>
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600">
+                    CTC {data?.meta.ctcRequired !== false && <span className="text-rose-500">*</span>}
+                    <input type="number" min="0" value={ctc} onChange={e => setCtc(e.target.value)} placeholder="LPA"
+                      className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
+                  </label>
+                </div>
+
+                <div className="mt-3">
+                  <div className="mb-1.5 text-xs font-semibold text-slate-600">Documents to request</div>
+                  <div className="grid max-h-36 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg border border-slate-200 p-2.5">
+                    {(data?.meta.documentChecklist || []).map(d => (
+                      <label key={d.label} className="flex items-center gap-2 text-xs text-slate-600">
+                        <input type="checkbox" checked={!!docSel[d.label]} onChange={e => setDocSel(s => ({ ...s, [d.label]: e.target.checked }))}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-200" />
+                        <span className="truncate">{d.label}</span>
+                        <span className={`shrink-0 text-[10px] ${d.requirement === 'Required' ? 'text-rose-400' : 'text-slate-400'}`}>{d.requirement}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">Checklist is managed in Settings — untick anything not needed for this candidate.</p>
+                </div>
+
+                <label className="mt-3 block text-xs font-semibold text-slate-600">
+                  Note to candidate (optional)
+                  <textarea value={note} onChange={e => setNote(e.target.value)} rows={2}
+                    placeholder="Anything extra to tell the candidate…"
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
+                </label>
+
+                <div className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-700">
+                  <FiLock className="mr-1 inline h-3 w-3" />
+                  No second account is created and no password is sent — the candidate signs in with their existing candidate login.
+                </div>
+
+                <div className="mt-4 flex justify-end gap-2">
+                  <button onClick={() => setInviteFor(null)} className="rounded-lg px-3 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100">Cancel</button>
+                  <button onClick={sendInvitation} disabled={sending}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
+                    <FiSend className="h-3.5 w-3.5" /> {sending ? 'Starting…' : 'Start Preboarding'}
+                  </button>
+                </div>
               </div>
-              <p className="mt-1 text-[11px] text-slate-400">Checklist is managed in Settings — untick anything not needed for this candidate.</p>
-            </div>
 
-            <label className="mt-3 block text-xs font-semibold text-slate-600">
-              Note to candidate (optional)
-              <textarea value={note} onChange={e => setNote(e.target.value)} rows={2}
-                placeholder="Anything extra to tell the candidate…"
-                className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
-            </label>
+              {/* Right — email preview */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wide text-slate-500">Email preview</span>
+                  <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">what the candidate receives</span>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-white p-4 text-sm">
+                  <div className="border-b border-slate-100 pb-2">
+                    <div className="text-[10px] uppercase text-slate-400">Subject</div>
+                    <div className="font-semibold text-slate-800">Preboarding started — action required</div>
+                  </div>
+                  <div className="pt-3 text-xs leading-relaxed text-slate-600">
+                    <p>Dear {inviteFor.candidateName},</p>
+                    <p className="mt-2">
+                      Congratulations on accepting the offer for <b>{inviteFor.jobTitle || 'your role'}</b>.
+                      Your preboarding has started — please sign in to the candidate portal and complete
+                      the details and uploads below before your joining date.
+                    </p>
 
-            <div className="mt-4 flex justify-end gap-2">
-              <button onClick={() => setInviteFor(null)} className="rounded-lg px-3 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100">Cancel</button>
-              <button onClick={sendInvitation} disabled={sending}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
-                <FiSend className="h-3.5 w-3.5" /> {sending ? 'Sending…' : 'Send Invitation'}
-              </button>
+                    <div className="mt-3 rounded-lg bg-slate-50 p-3">
+                      <div className="text-[10px] font-bold uppercase tracking-wide text-indigo-500">Requested profile fields</div>
+                      <ul className="mt-1 space-y-0.5">
+                        <li>Joining date: <b>{joinDate ? fmtDate(joinDate) : '—'}</b></li>
+                        <li>Department: <b>{deptName}</b></li>
+                        <li>CTC: <b>{ctc ? `${ctc} LPA` : '—'}</b></li>
+                        <li>Employment type: <b>{inviteFor.employmentType || 'full-time'}</b></li>
+                        <li>Work location: <b>{inviteFor.workLocation || 'As discussed'}</b></li>
+                      </ul>
+                    </div>
+
+                    <div className="mt-3 rounded-lg bg-slate-50 p-3">
+                      <div className="text-[10px] font-bold uppercase tracking-wide text-indigo-500">Document checklist</div>
+                      {selectedChecklist.length ? (
+                        <ul className="mt-1 space-y-0.5">
+                          {selectedChecklist.map(d => (
+                            <li key={d.label} className="flex items-center justify-between gap-2">
+                              <span className="truncate">{d.label}</span>
+                              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${d.requirement === 'Required' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-600'}`}>
+                                {d.requirement}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="mt-1 text-slate-400">No documents selected.</p>
+                      )}
+                    </div>
+
+                    <p className="mt-3">
+                      Portal: <b>/candidate-portal/preboarding</b> — use your existing candidate login
+                      (the same account you used during recruitment). You will not receive a second account or a password.
+                    </p>
+                    <p className="mt-2">Joining due date: <b>{joinDate ? fmtDate(joinDate) : 'to be confirmed'}</b>.</p>
+                    <p className="mt-2 text-slate-500">Questions? Reply to this email or contact your HR team — we are happy to help.</p>
+                    {note && <p className="mt-2 rounded bg-indigo-50 p-2 text-indigo-700">Note from HR: {note}</p>}
+                  </div>
+                </div>
+                <p className="mt-2 text-[11px] text-slate-400">
+                  Sending is idempotent — starting twice is rejected server-side and shown as “Already started”.
+                </p>
+              </div>
             </div>
           </div>
         </div>

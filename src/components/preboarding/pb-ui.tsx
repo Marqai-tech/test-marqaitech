@@ -11,10 +11,10 @@ import Link from 'next/link';
 import { FiMail, FiFileText, FiShield, FiUserPlus, FiCheck, FiRefreshCw } from 'react-icons/fi';
 
 export const PB_STEPS = [
-  { key: 'invitation', label: 'Send Invitation', icon: FiMail, href: '/preboarding/invitation' },
-  { key: 'documents', label: 'Review Documents', icon: FiFileText, href: '/preboarding/documents' },
-  { key: 'bgv', label: 'Initiate BGV', icon: FiShield, href: '/preboarding/bgv' },
-  { key: 'employee', label: 'Create Employee', icon: FiUserPlus, href: '/preboarding/employee' },
+  { key: 'invitation', label: 'Start Preboarding', icon: FiMail, href: '/preboarding/invitation' },
+  { key: 'documents', label: 'Document Review', icon: FiFileText, href: '/preboarding/documents' },
+  { key: 'bgv', label: 'Background Checks', icon: FiShield, href: '/preboarding/bgv' },
+  { key: 'employee', label: 'Employee Setup & Access', icon: FiUserPlus, href: '/preboarding/employee' },
 ];
 
 export type PbRow = {

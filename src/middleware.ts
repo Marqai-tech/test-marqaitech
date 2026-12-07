@@ -137,17 +137,6 @@ export function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
 
   // ─── SANDBOX MOCK GUARD ────────────────────────────────────────────────
-  // This container serves the preboarding DESIGN MOCK at "/" and its DB is a
-  // stub (no real users), so the login/register pages can never authenticate.
-  // Any visit to them is bounced straight to the mock. This change is
-  // sandbox-local and is NEVER pushed — production keeps real login.
-  if (pathname === '/login' || pathname === '/register' || pathname.startsWith('/register')) {
-    const mockUrl = request.nextUrl.clone();
-    mockUrl.pathname = '/';
-    mockUrl.search = '';
-    return NextResponse.redirect(mockUrl);
-  }
-
   // 1. Detect locale
   const locale = detectLocale(request);
 

@@ -1,9 +1,11 @@
 /**
  * /api/preboarding/brd/candidate/[id]
  *
- * GET   — full BRD candidate profile:
+ * GET   — full BRD candidate profile (360°):
  *           candidate + documents (with fileUrl for authorized HR) +
- *           portalDetails + readiness checklist + offer/employment info.
+ *           portalDetails + readiness checklist + offer/employment info +
+ *           BGV case context + linked employee + onboarding tasks +
+ *           append-only audit timeline.
  * PATCH — BRD 5.2 C. Actions:
  *           action=update-joining-date  { joiningDate, reason }   (BRD: reason + notification)
  *           action=cancel               { reason }                (Cancel Preboarding)
@@ -11,6 +13,8 @@
  *           action=send-reminder                                  (Send Reminder)
  *           action=assign-hr            { hrAssignedTo }
  *           action=return-for-correction { note }                 (BRD 5.4 — reopen portal wizard)
+ *           action=record-consent       { consentName }           (PB-17 consent gate)
+ *           action=promote-access                                 (PB-37 authorized final action)
  *
  * Auth: HR/admin roles.
  */
@@ -98,6 +102,42 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     if (pb.designationId) { try { const r = await db.$queryRawUnsafe(`SELECT title FROM "Designation" WHERE id=$1 LIMIT 1`, pb.designationId) as any[]; designationName = r[0]?.title || null; } catch {} }
 
     const stage = deriveStage(pb);
+
+    // ─── 360° context: BGV case, linked employee, tasks, audit timeline ───
+    const bgvCase = (await db.$queryRawUnsafe(
+      `SELECT r."id", r."caseNumber", r."status", r."dueDate", r."createdAt" AS "initiatedAt",
+              r."checks", v."name" AS "vendorName",
+              (SELECT COUNT(*) FROM "BgvCheck" c WHERE c."bgvRequestId" = r."id") AS "checksTotal",
+              (SELECT COUNT(*) FROM "BgvCheck" c WHERE c."bgvRequestId" = r."id" AND c."status"='completed') AS "checksCompleted"
+         FROM "BgvRequest" r
+         LEFT JOIN "VendorCompany" v ON v."id" = r."vendorCompanyId"
+        WHERE r."preboardingCandidateId" = $1
+        ORDER BY r."createdAt" DESC LIMIT 1`, pb.id,
+    ).catch(() => [])) as any[];
+    const employee = (await db.$queryRawUnsafe(
+      `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."email", e."employeeStatus", e."status",
+              e."dateOfJoining", d."name" AS "department", de."title" AS "designation"
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" de ON de."id" = e."designationId"
+        WHERE e."preboardingCandidateId" = $1 LIMIT 1`, pb.id,
+    ).catch(() => [])) as any[];
+    const onboardingTasks = (await db.$queryRawUnsafe(
+      `SELECT "id","task","category","status","dueDate","priority","ownerRole","assignedBy",
+              "completedDate","createdAt"
+         FROM "OnboardingTask"
+        WHERE "preboardingCandidateId" = $1 OR ($2::text IS NOT NULL AND "employeeId" = $2)
+        ORDER BY "dueDate" ASC NULLS LAST LIMIT 100`,
+      pb.id, employee[0]?.id || null,
+    ).catch(() => [])) as any[];
+    const auditTimeline = (await db.$queryRawUnsafe(
+      `SELECT "id","action","module","details","createdAt"
+         FROM "AuditLog"
+        WHERE ("details" ILIKE $1 OR "details" ILIKE $2) AND "module" IN ('preboarding','onboarding')
+        ORDER BY "createdAt" DESC LIMIT 120`,
+      `%${pb.candidateEmail}%`, `%${preboardingId}%`,
+    ).catch(() => [])) as any[];
+
     return NextResponse.json({
       candidate: {
         ...pb,
@@ -111,6 +151,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       documents: docs,
       readiness,
       messages,
+      bgvCase: bgvCase[0] || null,
+      employee: employee[0] || null,
+      onboardingTasks,
+      auditTimeline,
       stageLabel: STAGE_LABELS[stage] || stage,
     }, { headers: CORS });
   } catch (error) {
@@ -212,8 +256,36 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         return NextResponse.json({ message: 'Returned for correction. Candidate portal reopened.' }, { headers: CORS });
       }
 
+      case 'record-consent': {
+        const consentName = String(body.consentName || pb.candidateName || '').trim();
+        if (consentName.length < 3) return NextResponse.json({ error: 'A consent name (min 3 chars) is required to record BGV consent' }, { status: 400, headers: CORS });
+        await db.$executeRawUnsafe(
+          `UPDATE "PreboardingCandidate" SET "bgvConsentAcceptedAt"=NOW(), "bgvConsentName"=$1, "bgvConsentSource"=$2, "updatedAt"=NOW() WHERE "id"=$3`,
+          consentName, String(body.source || 'hr_recorded'), pb.id,
+        );
+        await notifyCandidate(db, pb.candidateEmail, `Your consent for background verification has been recorded by HR (${who}). Background checks may now be initiated.`);
+        await audit(db, (decoded as any).userId, 'PREBOARDING_BGV_CONSENT_RECORDED', 'preboarding', `${preboardingId} ${pb.candidateName}: BGV consent recorded (${String(body.source || 'hr_recorded')}, name ${consentName}) by ${who}`);
+        return NextResponse.json({ message: 'Consent recorded. BGV can now be initiated.' }, { headers: CORS });
+      }
+
+      case 'promote-access': {
+        // PB-37 — the authorized final action. All gates are checked by the
+        // canonical promotion helper; it refuses to promote early.
+        const { maybePromoteToActiveEmployee } = await import('@/lib/employee-promotion');
+        const result = await maybePromoteToActiveEmployee(db, pb.id, { actorId: String((decoded as any).userId || '') || null });
+        if (!result.promoted) {
+          const missing: string[] = [];
+          if (!result.gates.employeeLinked) missing.push('employee record linked (Employee Setup & Access)');
+          if (!result.gates.bgvCleared) missing.push('BGV passed with HR disposition');
+          if (!result.gates.joiningGate) missing.push('joining/effective-date gate (confirm joining or the joining date must have arrived)');
+          return NextResponse.json({ error: `Cannot promote to full access yet. Missing: ${missing.join(', ')}.`, code: 'GATES_PENDING', gates: result.gates }, { status: 409, headers: CORS });
+        }
+        await notifyCandidate(db, pb.candidateEmail, `Welcome aboard! Your joining is finalized and your full HRMS access is now active. Employee record: ${result.gates.employeeLinked ? 'linked' : ''}`);
+        return NextResponse.json({ message: 'Employee promoted to full access (all gates met).', gates: result.gates }, { headers: CORS });
+      }
+
       default:
-        return NextResponse.json({ error: `Unknown action '${action}'. Valid: update-joining-date, cancel, confirm-joining, send-reminder, assign-hr, return-for-correction` }, { status: 400, headers: CORS });
+        return NextResponse.json({ error: `Unknown action '${action}'. Valid: update-joining-date, cancel, confirm-joining, send-reminder, assign-hr, return-for-correction, record-consent, promote-access` }, { status: 400, headers: CORS });
     }
   } catch (error) {
     console.error('[preboarding/brd/candidate] PATCH failed:', error);

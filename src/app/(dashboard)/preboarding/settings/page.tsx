@@ -52,7 +52,7 @@ export default function PreboardingSettingsPage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { const t = setTimeout(load, 0); return () => clearTimeout(t); }, [load]);
 
   const save = async () => {
     setSaving(true);

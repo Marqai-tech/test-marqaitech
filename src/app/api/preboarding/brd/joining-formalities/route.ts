@@ -136,7 +136,20 @@ export async function POST(req: NextRequest) {
         if (remarks) await db.$executeRawUnsafe(`UPDATE "PreboardingCandidate" SET "notes"=$1, "updatedAt"=NOW() WHERE "id"=$2`, remarks, candidateId);
         await notifyCandidate(db, pb.candidateEmail, `Joining confirmed for ${actual.toISOString().slice(0, 10)}${reportingTime ? ` at ${reportingTime}` : ''}${reportingLocation ? `, ${reportingLocation}` : ''}. Welcome aboard!`);
         await audit(db, (decoded as any).userId, 'JOINING_CONFIRMED', 'preboarding', `${preboardingId} ${pb.candidateName}: confirmed joined on ${actual.toISOString().slice(0, 10)} by ${who}`);
-        return NextResponse.json({ message: 'Joining confirmed. Proceed to Employee Creation to generate the employee record.' }, { headers: CORS });
+        // ─── Joining gate satisfied → attempt the canonical promotion ───
+        // Promotes to active employee + full access ONLY when BGV pass +
+        // HR disposition are also recorded (src/lib/employee-promotion.ts).
+        let promotion: any = null;
+        try {
+          const { maybePromoteToActiveEmployee } = await import('@/lib/employee-promotion');
+          promotion = await maybePromoteToActiveEmployee(db, candidateId, { confirmJoining: true, actorId: String((decoded as any).userId || '') || null });
+        } catch { /* promotion is gated — non-fatal */ }
+        return NextResponse.json({
+          message: promotion?.promoted
+            ? 'Joining confirmed — all gates met (BGV pass + HR disposition + joining). Employee promoted to ACTIVE with full access.'
+            : 'Joining confirmed. ' + (pb.employeeId ? 'The employee record stays provisional until BGV pass + HR disposition.' : 'Proceed to Employee Setup & Access to generate the employee record.'),
+          promotion: promotion || null,
+        }, { headers: CORS });
       }
 
       case 'did-not-join': {

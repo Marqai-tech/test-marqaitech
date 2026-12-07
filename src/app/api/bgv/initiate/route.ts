@@ -93,6 +93,51 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // ── Gate: candidate CONSENT must be recorded (PB-17). UI and API enforce
+    // the same rule — consent is recorded by the candidate's portal
+    // declaration, or by HR when captured offline.
+    const consentRows = await db.$queryRawUnsafe(
+      `SELECT "bgvConsentAcceptedAt", "bgvConsentName", "declarationAcceptedAt" FROM "PreboardingCandidate" WHERE "id"=$1 LIMIT 1`,
+      preboardingCandidateId,
+    ).catch(() => []) as any[];
+    const consentRow = consentRows[0] || {};
+    const hasConsent = Boolean(consentRow.bgvConsentAcceptedAt);
+    if (!hasConsent) {
+      return NextResponse.json(
+        {
+          error: 'Candidate consent for background verification has not been recorded yet. Record the consent (candidate portal declaration or HR capture) before initiating BGV.',
+          code: 'CONSENT_REQUIRED',
+        },
+        { status: 409, headers: CORS },
+      );
+    }
+
+    // ── Gate: every REQUIRED document approved + candidate profile submitted
+    // (PB-08 / PB-16 — server-side mirror of the UI eligibility gate).
+    const requiredDocRows = await db.$queryRawUnsafe(
+      `SELECT "status" FROM "OnboardingDocument" WHERE "preboardingCandidateId"=$1 AND "required" = true`,
+      preboardingCandidateId,
+    ).catch(() => []) as any[];
+    if (requiredDocRows.length > 0) {
+      const notApproved = requiredDocRows.filter((d: any) => d.status !== 'approved');
+      if (notApproved.length > 0) {
+        return NextResponse.json(
+          { error: `${notApproved.length} required document(s) are not approved yet. BGV can only start after all required documents are approved.`, code: 'REQUIRED_DOCS_NOT_APPROVED' },
+          { status: 409, headers: CORS },
+        );
+      }
+    }
+    const profileRows = await db.$queryRawUnsafe(
+      `SELECT "portalSubmittedAt" FROM "PreboardingCandidate" WHERE "id"=$1 LIMIT 1`,
+      preboardingCandidateId,
+    ).catch(() => []) as any[];
+    if (!profileRows[0]?.portalSubmittedAt) {
+      return NextResponse.json(
+        { error: 'The candidate has not submitted their profile details yet. BGV can only start after the required profile fields are submitted and approved.', code: 'PROFILE_NOT_SUBMITTED' },
+        { status: 409, headers: CORS },
+      );
+    }
+
     // ── Document ownership: every shared doc must belong to THIS candidate.
     const docIds = [...new Set(documents.map((d: any) => (typeof d === 'string' ? d : d?.id)).filter(Boolean))] as string[];
     if (docIds.length === 0) {

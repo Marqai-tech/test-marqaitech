@@ -413,6 +413,13 @@ export async function GET(request: Request) {
         const bgvInfo = await getBgvAccessForUser(dataDb, user.id);
         (employeeData as Record<string, unknown>).bgvStatus = bgvInfo.bgvStatus;
         (employeeData as Record<string, unknown>).bgvAccessRestricted = bgvInfo.restricted;
+        (employeeData as Record<string, unknown>).bgvAccessLookupError = bgvInfo.lookupError;
+        (employeeData as Record<string, unknown>).bgvJoiningGatePending = bgvInfo.joiningGatePending;
+        (employeeData as Record<string, unknown>).accessTier = bgvInfo.lookupError
+          ? 'restricted_error'
+          : bgvInfo.restricted
+            ? 'onboarding_only'
+            : 'full_employee';
       } catch (bgvErr) {
         console.warn('[Auth/Me] BGV access lookup skipped (non-fatal):', bgvErr instanceof Error ? bgvErr.message : bgvErr);
       }
@@ -423,7 +430,11 @@ export async function GET(request: Request) {
     // the platform DB and all tenant DBs. This handles the case where a
     // tenant_admin/HR user was found on the platform DB but their employee
     // record lives in a tenant DB (Vercel serverless cold-start inconsistency).
-    if (!employeeData && user.role !== 'super_admin') {
+    // SANDBOX E2E GUARD: TEST_TENANT_SLUG (local multi-tenant test runs) skips
+    // the full sweep — instantiating a PrismaClient per tenant in one request
+    // spikes RSS ~3GB and the 4GB sandbox kernel-kills the dev server.
+    // Production never sets TEST_TENANT_SLUG, so behavior is unchanged there.
+    if (!employeeData && user.role !== 'super_admin' && !process.env.TEST_TENANT_SLUG) {
       try {
         // Try platform DB first
         const platformEmp = await platformDb.employee.findUnique({
