@@ -1,0 +1,43 @@
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "allowJs": true,
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ],
+      "@/lib/tenant-db": [
+        "./.task2b-stubs/tenant-db.ts"
+      ],
+      "@/lib/auth": [
+        "./.task2b-stubs/auth.ts"
+      ],
+      "next/server": [
+        "./.task2b-stubs/next-server.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/app/api/onboarding/settings/route.ts",
+    "src/app/api/onboarding/employees/route.ts",
+    "src/app/api/onboarding/employees/[id]/route.ts",
+    "src/app/api/onboarding/joining-documents/route.ts",
+    "src/app/api/onboarding/follow-ups/route.ts",
+    "src/app/api/onboarding/completion/route.ts",
+    "src/app/api/onboarding/reports/route.ts",
+    ".task2b-stubs/tenant-db.ts",
+    ".task2b-stubs/auth.ts",
+    ".task2b-stubs/next-server.ts"
+  ]
+}

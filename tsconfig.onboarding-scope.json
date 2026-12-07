@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "incremental": false,
+    "tsBuildInfoFile": null
+  },
+  "include": [
+    "next-env.d.ts",
+    "src/components/onboarding/employee-picker.tsx",
+    "src/app/(dashboard)/onboarding/joining-documents/page.tsx",
+    "src/app/(dashboard)/onboarding/assets/page.tsx",
+    "src/app/(dashboard)/onboarding/finance/page.tsx",
+    "src/app/(dashboard)/onboarding/manager-buddy/page.tsx",
+    "src/app/(dashboard)/onboarding/training/page.tsx",
+    "src/app/(dashboard)/onboarding/policies/page.tsx",
+    "src/app/(dashboard)/onboarding/follow-ups/page.tsx",
+    "src/app/(dashboard)/onboarding/completion/page.tsx",
+    "src/app/(dashboard)/onboarding/settings/page.tsx",
+    "src/app/(dashboard)/onboarding/reports/page.tsx",
+    "src/lib/navData.tsx",
+    "src/lib/db.ts",
+    "src/lib/tenant-db.ts",
+    "src/lib/auth.ts",
+    "src/store/authStore.ts",
+    "src/components/ui/dialog.tsx"
+  ],
+  "exclude": ["node_modules"]
+}
