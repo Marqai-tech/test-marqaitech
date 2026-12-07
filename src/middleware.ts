@@ -57,6 +57,8 @@ const DEMO_DOMAINS = [
   '3boxes-hrms.vercel.app',
   '3boxeshrms.vercel.app',
   '3boxes-hrms-mu.vercel.app',
+  '3boxes-hrms-inky.vercel.app',
+  '3boxes-hrms-psi.vercel.app',
 ]
 
 // The demo tenant slug — this tenant's dedicated DB contains sample data only
