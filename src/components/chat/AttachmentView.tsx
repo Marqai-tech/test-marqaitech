@@ -58,13 +58,13 @@ export function AttachmentCard({
         href={a.url}
         target="_blank"
         rel="noopener noreferrer"
-        className="mt-1 flex w-64 items-center gap-3 rounded-xl border border-purple-200 bg-purple-50 p-3 transition hover:bg-purple-100"
+        className="mt-1 flex w-64 items-center gap-3 rounded-xl border border-[#40189D]/20 bg-[#40189D]/5 p-3 transition hover:bg-[#40189D]/10"
       >
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#5B3FD4] text-white">
+        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#40189D] text-white">
           <Video size={20} />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-semibold text-[#5B3FD4]">{label}</div>
+          <div className="truncate text-sm font-semibold text-[#40189D]">{label}</div>
           <div className="truncate text-xs text-gray-500">
             {a.code ? `Code: ${a.code}` : "Tap to join"}
           </div>

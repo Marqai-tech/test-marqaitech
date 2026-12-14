@@ -6,7 +6,7 @@ interface AvatarProps {
   name: string;
   src?: string | null;
   size?: number;
-  rounded?: string; // tailwind rounded class, default rounded-xl (square-ish)
+  rounded?: string; // default rounded-full (Jobie uses circular avatars)
   online?: boolean;
   className?: string;
 }
@@ -14,8 +14,8 @@ interface AvatarProps {
 export function Avatar({
   name,
   src,
-  size = 40,
-  rounded = "rounded-xl",
+  size = 44,
+  rounded = "rounded-full",
   online,
   className = "",
 }: AvatarProps) {
@@ -27,7 +27,6 @@ export function Avatar({
       style={dim}
     >
       {showImg ? (
-         
         <img
           src={src as string}
           alt={name}
@@ -41,7 +40,7 @@ export function Avatar({
       ) : (
         <div
           className="flex h-full w-full items-center justify-center font-semibold text-white"
-          style={{ backgroundColor: avatarColor(name), fontSize: size * 0.4 }}
+          style={{ backgroundColor: avatarColor(name), fontSize: size * 0.38 }}
         >
           {initials({ firstName: name.split(" ")[0] ?? "", lastName: name.split(" ")[1] ?? "" })}
         </div>
@@ -49,9 +48,9 @@ export function Avatar({
       {online !== undefined && (
         <span
           className={`absolute bottom-0 right-0 block rounded-full border-2 border-white ${
-            online ? "bg-green-500" : "bg-gray-400"
+            online ? "bg-[#22C55E]" : "bg-gray-400"
           }`}
-          style={{ width: size * 0.3, height: size * 0.3 }}
+          style={{ width: size * 0.28, height: size * 0.28 }}
         />
       )}
     </div>

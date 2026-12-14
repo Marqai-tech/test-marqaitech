@@ -67,7 +67,7 @@ export function CallModal({ employee, onClose }: CallModalProps) {
         name={fullName(employee)}
         src={employee.avatar}
         size={120}
-        rounded="rounded-3xl"
+        rounded="rounded-full"
         online={isOnline(employee.lastSeenAt)}
       />
       <div className="mt-4 text-2xl font-semibold">{fullName(employee)}</div>

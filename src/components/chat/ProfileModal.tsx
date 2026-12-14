@@ -70,7 +70,7 @@ export function ProfileModal({ employee, isMe, onClose, onUploadPhoto }: Profile
               name={fullName(employee)}
               src={employee.avatar}
               size={104}
-              rounded="rounded-2xl"
+              rounded="rounded-full"
               online={isOnline(employee.lastSeenAt)}
             />
             {isMe && (
@@ -78,7 +78,7 @@ export function ProfileModal({ employee, isMe, onClose, onUploadPhoto }: Profile
                 type="button"
                 onClick={() => fileRef.current?.click()}
                 disabled={uploading}
-                className="absolute -bottom-1 -right-1 flex h-9 w-9 items-center justify-center rounded-lg border-2 border-white bg-[#5B3FD4] text-white shadow transition hover:bg-[#4a2fb8] disabled:opacity-60"
+                className="absolute -bottom-1 -right-1 flex h-9 w-9 items-center justify-center rounded-full border-2 border-white bg-[#40189D] text-white shadow transition hover:bg-[#321175] disabled:opacity-60"
                 title="Change your photo"
               >
                 <Camera size={16} />
