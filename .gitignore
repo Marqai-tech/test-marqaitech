@@ -52,3 +52,5 @@ prompt
 server.log
 # Skills directory
 /skills/
+# zcode-site deploy stage
+.zcode-site/
