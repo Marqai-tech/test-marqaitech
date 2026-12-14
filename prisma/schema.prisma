@@ -36,10 +36,11 @@ model ChatRoom {
 }
 
 model ChatRoomMember {
-  id         String @id @default(cuid())
+  id         String   @id @default(cuid())
   roomId     String
   employeeId String
   joinedAt   DateTime @default(now())
+  lastReadAt DateTime?
 
   room     ChatRoom   @relation(fields: [roomId], references: [id], onDelete: Cascade)
   employee Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)

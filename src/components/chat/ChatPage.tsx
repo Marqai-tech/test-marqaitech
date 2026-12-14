@@ -3,28 +3,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Search, Send, Paperclip, Phone, Video, MoreVertical,
-  Edit3, Trash2, Check, X, Plug, Info, Settings, Smile,
-  LayoutGrid, User, FileText, Image as ImageIcon, Download, Eye,
+  Edit3, Trash2, Check, X, Plug, Info, Smile, Users, User,
+  ArrowLeft, Image as ImageIcon, FileText, Download,
 } from "lucide-react";
 import { Avatar } from "./Avatar";
 import { AttachmentCard, AttachmentLightbox } from "./AttachmentView";
 import { CallModal } from "./CallModal";
 import { ProfileModal } from "./ProfileModal";
+import { GroupCreateModal } from "./GroupCreateModal";
 import {
   type Attachment, type ChatMessage, type EmployeeLite, type Room,
-  parseAttachments, fullName, isOnline, formatTime, formatLastSeen,
+  parseAttachments, fullName, isOnline, formatTime, formatLastSeen, dateLabel,
 } from "./types";
 
-// Jobie color tokens (extracted from the template DOM)
 const PURPLE = "#40189D";
 const PURPLE_DARK = "#321175";
 const GREEN = "#22C55E";
-const BG_PAGE = "#F5F5F5";
-const BUBBLE_RECV = "#40189D"; // received (left) = purple
-const BUBBLE_SENT = "#FFFFFF"; // sent (right) = white
-const SEARCH_BG = "#E2E3E5";
 const TEXT_DARK = "#222222";
 const TEXT_GRAY = "#888888";
+
+type ChatTab = "all" | "direct" | "group";
 
 interface PendingAttachment {
   id: string;
@@ -52,6 +50,9 @@ export function ChatPage() {
   const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [mobileView, setMobileView] = useState<"list" | "chat">("list");
+  const [tab, setTab] = useState<ChatTab>("all");
+  const [showGroupModal, setShowGroupModal] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -113,13 +114,13 @@ export function ChatPage() {
 
   // ---- fetch messages ----
   const fetchMessages = useCallback(async () => {
-    if (!selectedRoomId) return;
+    if (!selectedRoomId || !me) return;
     try {
-      const r = await fetch(`/api/chat/rooms/${selectedRoomId}/messages`, { cache: "no-store" });
+      const r = await fetch(`/api/chat/rooms/${selectedRoomId}/messages?employeeId=${encodeURIComponent(me)}`, { cache: "no-store" });
       const d = await r.json();
       if (d.messages) setMessages(d.messages);
     } catch { /* */ }
-  }, [selectedRoomId]);
+  }, [selectedRoomId, me]);
 
   useEffect(() => {
     if (!selectedRoomId) return;
@@ -129,6 +130,12 @@ export function ChatPage() {
     const t = setInterval(fetchMessages, 2500);
     return () => clearInterval(t);
   }, [fetchMessages, selectedRoomId]);
+
+  // when messages arrive, clear the unread badge for the open room locally
+  useEffect(() => {
+    if (!selectedRoomId) return;
+    setRooms((rs) => rs.map((r) => (r.id === selectedRoomId ? { ...r, unreadCount: 0 } : r)));
+  }, [selectedRoomId, messages.length]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -148,23 +155,28 @@ export function ChatPage() {
     return other ? fullName(other) : "Direct chat";
   }, [selectedRoom, other]);
 
+  // ---- filter + search ----
   const filteredRooms = useMemo(() => {
-    const q = search.trim().toLowerCase();
     let list = rooms;
+    if (tab === "direct") list = rooms.filter((r) => r.type === "direct");
+    else if (tab === "group") list = rooms.filter((r) => r.type === "group");
+    const q = search.trim().toLowerCase();
     if (q) {
-      list = rooms.filter((r) => {
+      list = list.filter((r) => {
         const name = r.type === "group" ? r.name ?? "" : r.others.map((o) => fullName(o)).join(" ");
         return name.toLowerCase().includes(q);
       });
     }
     return [...list].sort((a, b) => {
-      const an = a.type === "group" ? a.name ?? "" : a.others[0] ? fullName(a.others[0]) : "";
-      const bn = b.type === "group" ? b.name ?? "" : b.others[0] ? fullName(b.others[0]) : "";
-      return an.localeCompare(bn);
+      const at = a.lastMessage?.createdAt ?? a.id;
+      const bt = b.lastMessage?.createdAt ?? b.id;
+      return new Date(bt).getTime() - new Date(at).getTime();
     });
-  }, [rooms, search]);
+  }, [rooms, search, tab]);
 
-  // ---- composer auto-resize ----
+  const totalUnread = useMemo(() => rooms.reduce((s, r) => s + (r.unreadCount || 0), 0), [rooms]);
+
+  // ---- composer ----
   const autosize = () => {
     const el = textareaRef.current;
     if (!el) return;
@@ -208,7 +220,6 @@ export function ChatPage() {
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
   };
-
   const cancelEdit = () => { setEditingId(null); setDraft(""); };
 
   const deleteMessage = async (m: ChatMessage) => {
@@ -219,7 +230,6 @@ export function ChatPage() {
       await fetchMessages(); await fetchRooms();
     } catch (e) { showToast("err", e instanceof Error ? e.message : "Delete failed"); }
   };
-
   const startEdit = (m: ChatMessage) => {
     setEditingId(m.id); setDraft(m.body ?? "");
     setTimeout(() => { textareaRef.current?.focus(); autosize(); }, 0);
@@ -244,7 +254,6 @@ export function ChatPage() {
     if (!other) { showToast("err", "Audio call is available in direct chats."); return; }
     setCallEmployee(other);
   };
-
   const createMeet = async () => {
     if (!selectedRoomId || !me) return;
     try {
@@ -255,10 +264,9 @@ export function ChatPage() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Could not create meeting");
       await fetchMessages(); await fetchRooms();
-      showToast(d.method === "fallback" ? "ok" : "ok", d.method === "fallback" ? "Meeting link created. Connect Google for real Meet." : "Google Meet link created and shared.");
+      showToast("ok", d.method === "google" ? "Google Meet link created and shared." : "Meeting link created.");
     } catch (e) { showToast("err", e instanceof Error ? e.message : "Could not create meeting"); }
   };
-
   const connectGoogle = async () => {
     try {
       const r = await fetch("/api/chat/meet/connect");
@@ -279,6 +287,20 @@ export function ChatPage() {
     showToast("ok", "Profile photo updated.");
   };
 
+  const createGroup = async (name: string, memberIds: string[]) => {
+    if (!me) return;
+    const r = await fetch("/api/chat/rooms", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ creatorId: me, name, memberIds }),
+    });
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || "Could not create group"); }
+    const d = await r.json();
+    await fetchRooms();
+    setShowGroupModal(false);
+    if (d.room?.id) { setSelectedRoomId(d.room.id); setMobileView("chat"); }
+    showToast("ok", `Group "${name}" created.`);
+  };
+
   const lastMessagePreview = (r: Room) => {
     if (!r.lastMessage) return "No messages yet";
     if (r.lastMessage.isDeleted) return "This message was deleted";
@@ -287,17 +309,27 @@ export function ChatPage() {
     if (atts.length > 0) return `${atts.length} attachment(s)`;
     return r.lastMessage.body || "";
   };
-
   const lastMessageTime = (r: Room) => {
     if (!r.lastMessage) return "";
     const diff = Date.now() - new Date(r.lastMessage.createdAt).getTime();
-    if (diff < 60_000) return "NOW";
-    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} MIN`;
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} HR`;
+    if (diff < 60_000) return "now";
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
     return new Date(r.lastMessage.createdAt).toLocaleDateString([], { month: "short", day: "numeric" });
   };
 
-  // collect all attachments in the current conversation for the right panel
+  // ---- message date separators ----
+  const messagesWithSeparators = useMemo(() => {
+    const out: ({ type: "sep"; label: string; key: string } | { type: "msg"; msg: ChatMessage; key: string })[] = [];
+    let lastLabel = "";
+    for (const m of messages) {
+      const label = dateLabel(m.createdAt);
+      if (label !== lastLabel) { out.push({ type: "sep", label, key: `sep-${label}-${m.id}` }); lastLabel = label; }
+      out.push({ type: "msg", msg: m, key: m.id });
+    }
+    return out;
+  }, [messages]);
+
   const mediaFiles = useMemo(() => {
     const items: { type: "image" | "file"; name: string; dataUrl?: string; url?: string; size?: number }[] = [];
     for (const m of messages) {
@@ -312,83 +344,73 @@ export function ChatPage() {
 
   const selectRoom = (id: string) => { setSelectedRoomId(id); setMobileView("chat"); };
 
-  return (
-    <div className="flex h-screen w-full overflow-hidden" style={{ backgroundColor: BG_PAGE, fontFamily: "var(--font-poppins), sans-serif" }}>
-      {/* ===== Column 1: Purple navigation sidebar (Jobie deznav) ===== */}
-      <nav className="hidden flex-col justify-between p-5 lg:flex" style={{ width: 250, backgroundColor: PURPLE, borderTopRightRadius: 24, borderBottomRightRadius: 24 }}>
-        <div>
-          {/* Logo */}
-          <div className="mb-8 flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white font-extrabold italic" style={{ color: PURPLE }}>3</div>
-            <span className="text-xl font-extrabold italic text-white">3Boxes</span>
-          </div>
-          {/* Nav items */}
-          <div className="space-y-1">
-            <NavItem icon={<LayoutGrid size={18} />} label="Dashboard" />
-            <NavItem icon={<User size={18} />} label="Profile" />
-            <NavItem icon={<Settings size={18} />} label="Account" />
-            <NavItem icon={<FileText size={18} />} label="CMS" />
-            <NavItem icon={<LayoutGrid size={18} />} label="Apps" active />
-            <div className="ml-4 mt-1 space-y-1 rounded-xl p-2" style={{ backgroundColor: PURPLE_DARK }}>
-              <SubNavItem label="Chat" active />
-              <SubNavItem label="Profile" />
-              <SubNavItem label="Post Details" />
-              <SubNavItem label="Edit Profile" />
-              <SubNavItem label="Email" />
-              <SubNavItem label="Calendar" />
-              <SubNavItem label="Shop" />
-            </div>
-            <NavItem icon={<LayoutGrid size={18} />} label="AiKit" />
-            <NavItem icon={<LayoutGrid size={18} />} label="Pages" />
-          </div>
-        </div>
-        {/* Bottom CTA */}
-        <button className="flex items-center justify-center gap-2 rounded-full px-4 py-3 text-sm font-bold text-white" style={{ backgroundColor: GREEN }}>
-          Docs & Components ↗
-        </button>
-      </nav>
+  const TabButton = ({ value, label, icon, count }: { value: ChatTab; label: string; icon: React.ReactNode; count?: number }) => (
+    <button
+      onClick={() => setTab(value)}
+      className={`relative flex flex-1 items-center justify-center gap-1.5 py-2.5 text-xs font-semibold transition ${tab === value ? "text-[#40189D]" : "text-gray-400 hover:text-gray-600"}`}
+    >
+      {icon}
+      <span>{label}</span>
+      {count !== undefined && count > 0 && (
+        <span className="ml-0.5 rounded-full bg-[#40189D] px-1.5 text-[10px] font-bold text-white">{count}</span>
+      )}
+      {tab === value && <span className="absolute bottom-0 left-1/2 h-0.5 w-8 -translate-x-1/2 rounded-full bg-[#40189D]" />}
+    </button>
+  );
 
-      {/* ===== Columns 2-4: chat card ===== */}
-      <div className="mx-auto flex w-full max-w-[1180px] overflow-hidden bg-white shadow-sm my-4 rounded-2xl" style={{ height: "calc(100vh - 32px)" }}>
-        {/* --- Column 2: Contact list --- */}
-        <aside className={`flex flex-col border-r border-gray-100 ${mobileView === "list" ? "flex" : "hidden"} md:flex`} style={{ width: 300 }}>
-          {/* Header */}
+  return (
+    <div className="flex h-screen w-full overflow-hidden bg-[#F5F5F5]" style={{ fontFamily: "var(--font-poppins), sans-serif" }}>
+      <div className="mx-auto flex w-full max-w-[1280px] overflow-hidden bg-white shadow-sm my-0 sm:my-4 sm:rounded-2xl" style={{ height: "calc(100vh)" , minHeight: 0 }}>
+        {/* ===== Conversation list ===== */}
+        <aside className={`flex flex-col border-r border-gray-100 ${mobileView === "list" ? "flex" : "hidden"} md:flex`} style={{ width: "100%", maxWidth: 340 }}>
+          {/* Header: my identity */}
           <div className="flex items-center gap-3 border-b border-gray-50 p-4">
-            <button onClick={() => meEmployee && setProfileEmployee(meEmployee)}>
+            <button onClick={() => meEmployee && setProfileEmployee(meEmployee)} className="relative">
               <Avatar name={meEmployee ? fullName(meEmployee) : "Me"} src={meAvatar} size={44} online={me ? true : undefined} />
             </button>
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold" style={{ color: TEXT_DARK }}>{meEmployee ? fullName(meEmployee) : "Loading…"}</div>
               <div className="truncate text-xs" style={{ color: TEXT_GRAY }}>{meEmployee?.title ?? ""}</div>
             </div>
-            <button className="flex h-9 w-9 items-center justify-center rounded-xl" style={{ backgroundColor: "#EDE7FB", color: PURPLE }} title="Settings">
-              <Settings size={16} />
+            <button onClick={() => setShowGroupModal(true)} className="flex h-9 w-9 items-center justify-center rounded-xl text-white" style={{ backgroundColor: PURPLE }} title="New group">
+              <Users size={16} />
             </button>
           </div>
+
           {/* Search */}
           <div className="p-3">
-            <div className="flex items-center gap-2 rounded-xl px-3 py-2.5" style={{ backgroundColor: SEARCH_BG }}>
+            <div className="flex items-center gap-2 rounded-xl bg-[#E2E3E5] px-3 py-2.5">
               <Search size={16} style={{ color: TEXT_GRAY }} />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search..."
+                placeholder="Search conversations..."
                 className="w-full bg-transparent text-sm outline-none placeholder:text-gray-400"
                 style={{ color: TEXT_DARK }}
               />
             </div>
           </div>
-          {/* Contact list */}
+
+          {/* Tabs: Chats / Direct / Groups */}
+          <div className="flex border-b border-gray-100 px-2">
+            <TabButton value="all" label="Chats" icon={<MoreVertical size={14} />} count={totalUnread} />
+            <TabButton value="direct" label="Direct" icon={<User size={14} />} />
+            <TabButton value="group" label="Groups" icon={<Users size={14} />} />
+          </div>
+
+          {/* List */}
           <div className="flex-1 overflow-y-auto px-2 pb-4">
-            <div className="px-3 pb-2 pt-1 text-xs font-semibold uppercase tracking-wide" style={{ color: TEXT_GRAY }}>Chat List</div>
             {filteredRooms.length === 0 && (
-              <div className="px-3 py-8 text-center text-sm" style={{ color: TEXT_GRAY }}>No conversations found.</div>
+              <div className="px-3 py-10 text-center text-sm" style={{ color: TEXT_GRAY }}>
+                {tab === "group" ? "No groups yet. Tap the group icon above to create one." : "No conversations found."}
+              </div>
             )}
             {filteredRooms.map((r) => {
               const isSel = r.id === selectedRoomId;
               const peer = r.type === "group" ? null : r.others[0];
               const title = r.type === "group" ? r.name : peer ? fullName(peer) : "";
               const online = peer ? isOnline(peer.lastSeenAt) : false;
+              const unread = r.unreadCount || 0;
               return (
                 <button
                   key={r.id}
@@ -406,9 +428,14 @@ export function ChatPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-sm font-semibold" style={{ color: isSel ? PURPLE : TEXT_DARK }}>{title}</span>
-                      <span className="flex-shrink-0 text-[10px] font-medium uppercase" style={{ color: TEXT_GRAY }}>{lastMessageTime(r)}</span>
+                      <span className="flex-shrink-0 text-[10px] font-medium" style={{ color: unread > 0 ? PURPLE : TEXT_GRAY }}>{lastMessageTime(r)}</span>
                     </div>
-                    <div className="truncate text-xs" style={{ color: TEXT_GRAY }}>{lastMessagePreview(r)}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs" style={{ color: TEXT_GRAY }}>{lastMessagePreview(r)}</span>
+                      {unread > 0 && (
+                        <span className="flex h-5 min-w-5 flex-shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-bold text-white" style={{ backgroundColor: PURPLE }}>{unread}</span>
+                      )}
+                    </div>
                   </div>
                 </button>
               );
@@ -416,14 +443,14 @@ export function ChatPage() {
           </div>
         </aside>
 
-        {/* --- Column 3: Chat area --- */}
+        {/* ===== Chat area ===== */}
         <main className={`flex min-w-0 flex-1 flex-col ${mobileView === "chat" ? "flex" : "hidden"} md:flex`}>
           {selectedRoom ? (
             <>
-              {/* Chat header */}
-              <header className="flex items-center gap-3 border-b border-gray-100 px-5 py-3.5">
+              {/* Header */}
+              <header className="flex items-center gap-3 border-b border-gray-100 px-4 py-3">
                 <button onClick={() => setMobileView("list")} className="text-gray-400 hover:text-gray-600 md:hidden">
-                  <MoreVertical size={20} />
+                  <ArrowLeft size={20} />
                 </button>
                 <button onClick={() => other && setProfileEmployee(other)} className="flex-shrink-0">
                   {selectedRoom.type === "group" ? (
@@ -442,82 +469,40 @@ export function ChatPage() {
                     {selectedRoom.type === "group" ? `${selectedRoom.members.length} members` : other ? (isOnline(other.lastSeenAt) ? "online" : formatLastSeen(other.lastSeenAt)) : ""}
                   </div>
                 </div>
-                {/* Call buttons: Google Meet (purple) + Audio (green) */}
-                <button
-                  onClick={createMeet}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl text-white transition hover:opacity-90"
-                  style={{ backgroundColor: PURPLE }}
-                  title="Create Google Meet meeting"
-                >
-                  <Video size={18} />
+                <button onClick={createMeet} className="flex h-9 w-9 items-center justify-center rounded-xl text-white transition hover:opacity-90 md:h-10 md:w-10" style={{ backgroundColor: PURPLE }} title="Google Meet">
+                  <Video size={17} />
                 </button>
-                <button
-                  onClick={startAudioCall}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl text-white transition hover:opacity-90"
-                  style={{ backgroundColor: GREEN }}
-                  title="Start audio call"
-                >
-                  <Phone size={18} />
+                <button onClick={startAudioCall} className="flex h-9 w-9 items-center justify-center rounded-xl text-white transition hover:opacity-90 md:h-10 md:w-10" style={{ backgroundColor: GREEN }} title="Audio call">
+                  <Phone size={17} />
                 </button>
-                <button onClick={() => other && setProfileEmployee(other)} className="flex h-10 w-10 items-center justify-center rounded-xl text-gray-500 hover:bg-gray-100" title="Profile">
+                <button onClick={() => setRightPanelOpen((v) => !v)} className="flex h-9 w-9 items-center justify-center rounded-xl text-gray-500 hover:bg-gray-100 md:h-10 md:w-10" title="Details">
                   <Info size={18} />
                 </button>
               </header>
 
               {/* Messages */}
-              <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-5" style={{ backgroundColor: "#FAFAFA" }}>
+              <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4" style={{ backgroundColor: "#FAFAFA" }}>
                 {loadingMessages && messages.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-sm" style={{ color: TEXT_GRAY }}>Loading messages…</div>
                 ) : messages.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-sm" style={{ color: TEXT_GRAY }}>No messages yet. Say hello!</div>
                 ) : (
-                  <div className="mx-auto flex max-w-2xl flex-col gap-3">
-                    {messages.map((m) => {
-                      const own = m.senderId === me;
-                      const atts = parseAttachments(m.attachments);
-                      return (
-                        <div key={m.id} className={`group flex items-end gap-2 ${own ? "justify-end" : "justify-start"}`}>
-                          {!own && <Avatar name={fullName(m.sender)} src={m.sender.avatar} size={32} />}
-                          <div className={`flex max-w-[75%] flex-col ${own ? "items-end" : "items-start"}`}>
-                            {!own && selectedRoom?.type === "group" && (
-                              <div className="mb-0.5 px-1 text-xs font-medium" style={{ color: TEXT_GRAY }}>{fullName(m.sender)}</div>
-                            )}
-                            <div
-                              className="relative px-4 py-2.5 text-sm"
-                              style={{
-                                backgroundColor: own ? BUBBLE_SENT : BUBBLE_RECV,
-                                color: own ? TEXT_DARK : "#FFFFFF",
-                                borderRadius: own ? "6px 0 6px 6px" : "0 12px 12px 12px",
-                                boxShadow: "0 1px 2px rgba(0,0,0,0.06)",
-                                border: own ? "1px solid #eee" : "none",
-                              }}
-                            >
-                              {m.body && <div className="whitespace-pre-wrap break-words">{m.body}</div>}
-                              {atts.map((a) => (
-                                <AttachmentCard key={a.id} a={a} onPreview={(att) => setLightbox(att)} />
-                              ))}
-                              {m.isDeleted && <span className="italic opacity-70">This message was deleted</span>}
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1 px-1 text-[10px]" style={{ color: TEXT_GRAY }}>
-                              {formatTime(m.createdAt)}
-                              {m.isEdited && <span>· edited</span>}
-                            </div>
-                            {own && !m.isDeleted && (
-                              <div className="hidden gap-1 group-hover:flex">
-                                <button onClick={() => startEdit(m)} className="rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700" title="Edit"><Edit3 size={12} /></button>
-                                <button onClick={() => deleteMessage(m)} className="rounded p-1 text-gray-400 hover:bg-red-100 hover:text-red-600" title="Delete"><Trash2 size={12} /></button>
-                              </div>
-                            )}
-                          </div>
+                  <div className="mx-auto flex max-w-2xl flex-col gap-2">
+                    {messagesWithSeparators.map((item) =>
+                      item.type === "sep" ? (
+                        <div key={item.key} className="my-2 flex items-center justify-center">
+                          <span className="rounded-full bg-gray-200 px-3 py-1 text-[11px] font-medium text-gray-500">{item.label}</span>
                         </div>
-                      );
-                    })}
+                      ) : (
+                        <MessageRow key={item.key} m={item.msg} own={item.msg.senderId === me} isGroup={selectedRoom?.type === "group"} onPreview={setLightbox} onEdit={startEdit} onDelete={deleteMessage} />
+                      )
+                    )}
                   </div>
                 )}
               </div>
 
               {/* Composer */}
-              <div className="border-t border-gray-100 p-4">
+              <div className="border-t border-gray-100 p-3">
                 {pending.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-2">
                     {pending.map((p) => (
@@ -533,19 +518,25 @@ export function ChatPage() {
                     ))}
                   </div>
                 )}
+                {editingId && (
+                  <div className="mb-2 flex items-center gap-2 rounded-lg bg-[#40189D]/5 px-3 py-1.5 text-xs text-[#40189D]">
+                    <Edit3 size={12} /> Editing message
+                    <button onClick={cancelEdit} className="ml-auto font-medium hover:underline">Cancel</button>
+                  </div>
+                )}
                 <div className="flex items-end gap-0">
                   <button onClick={() => fileInputRef.current?.click()} className="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-l-xl text-gray-500 hover:bg-gray-100" style={{ border: "1px solid #eee", borderRight: "none" }} title="Attach file">
                     <Paperclip size={18} />
                   </button>
                   <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
-                  <div className="flex flex-1 items-end" style={{ border: "1px solid #eee", borderRight: "none", borderTop: "1px solid #eee" }}>
+                  <div className="flex flex-1 items-end" style={{ border: "1px solid #eee", borderRight: "none" }}>
                     <textarea
                       ref={textareaRef}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={onKeyDown}
                       rows={1}
-                      placeholder={editingId ? "Edit your message…" : "Type your message..."}
+                      placeholder="Type your message..."
                       className="max-h-[120px] w-full resize-none bg-transparent px-3 py-3 text-sm outline-none placeholder:text-gray-400"
                       style={{ color: TEXT_DARK }}
                     />
@@ -553,30 +544,24 @@ export function ChatPage() {
                       <Smile size={18} />
                     </button>
                   </div>
-                  {editingId ? (
-                    <button onClick={cancelEdit} className="flex h-11 items-center justify-center rounded-r-xl bg-gray-200 px-4 text-sm font-semibold text-gray-700 hover:bg-gray-300" title="Cancel edit">
-                      <X size={18} />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={sendMessage}
-                      className="flex h-11 flex-shrink-0 items-center gap-1.5 rounded-r-xl px-5 text-sm font-semibold text-white transition hover:opacity-90"
-                      style={{ backgroundColor: PURPLE }}
-                      title="Send"
-                    >
-                      Send <Send size={16} />
-                    </button>
-                  )}
+                  <button
+                    onClick={sendMessage}
+                    className="flex h-11 flex-shrink-0 items-center gap-1.5 rounded-r-xl px-4 text-sm font-semibold text-white transition hover:opacity-90 md:px-5"
+                    style={{ backgroundColor: PURPLE }}
+                    title="Send"
+                  >
+                    <Send size={16} />
+                  </button>
                 </div>
               </div>
             </>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center text-center" style={{ color: TEXT_GRAY }}>
+            <div className="flex h-full flex-col items-center justify-center px-6 text-center" style={{ color: TEXT_GRAY }}>
               <div className="mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-white shadow-sm">
-                <Video size={28} style={{ color: PURPLE }} />
+                <Users size={28} style={{ color: PURPLE }} />
               </div>
               <div className="text-base font-medium" style={{ color: TEXT_DARK }}>Select a conversation</div>
-              <div className="mt-1 max-w-sm text-sm">Pick a contact on the left to start chatting.</div>
+              <div className="mt-1 max-w-sm text-sm">Pick a chat on the left, or start a new group with the purple button.</div>
               <div className="mt-6 w-full max-w-md rounded-2xl border border-gray-200 bg-white p-4 text-left">
                 <div className="mb-1 flex items-center gap-2 text-sm font-semibold" style={{ color: TEXT_DARK }}>
                   <Plug size={16} style={{ color: PURPLE }} /> Google Meet setup
@@ -594,21 +579,49 @@ export function ChatPage() {
           )}
         </main>
 
-        {/* --- Column 4: Media & Files panel (Jobie right panel) --- */}
-        <aside className="hidden flex-col border-l border-gray-100 xl:flex" style={{ width: 280 }}>
-          {selectedRoom && other ? (
-            <>
-              {/* Profile mini-header */}
-              <div className="flex flex-col items-center border-b border-gray-50 p-5">
-                <button onClick={() => setProfileEmployee(other)}>
-                  <Avatar name={fullName(other)} src={other.avatar} size={80} online={isOnline(other.lastSeenAt)} />
-                </button>
-                <button onClick={() => setProfileEmployee(other)} className="mt-3 text-sm font-semibold hover:underline" style={{ color: TEXT_DARK }}>{fullName(other)}</button>
-                <div className="text-xs" style={{ color: TEXT_GRAY }}>{other.title ?? ""}</div>
+        {/* ===== Right panel: members + shared media/files ===== */}
+        {selectedRoom && (
+          <aside className={`border-l border-gray-100 ${rightPanelOpen ? "block" : "hidden"} lg:block`} style={{ width: 280 }}>
+            <div className="flex h-full flex-col">
+              <div className="flex items-center justify-between border-b border-gray-50 p-4">
+                <span className="text-sm font-semibold" style={{ color: TEXT_DARK }}>
+                  {selectedRoom.type === "group" ? "Members" : "Profile"}
+                </span>
+                <button onClick={() => setRightPanelOpen(false)} className="text-gray-400 hover:text-gray-600 lg:hidden"><X size={18} /></button>
               </div>
-              {/* Media grid */}
+
+              {/* Direct: contact profile. Group: members list. */}
               <div className="border-b border-gray-50 p-4">
-                <div className="mb-2 text-sm font-semibold" style={{ color: TEXT_DARK }}>Media</div>
+                {selectedRoom.type === "group" ? (
+                  <div className="space-y-2">
+                    {selectedRoom.members.map((m) => (
+                      <button key={m.id} onClick={() => setProfileEmployee(m)} className="flex w-full items-center gap-3 rounded-lg p-1.5 text-left hover:bg-gray-50">
+                        <Avatar name={fullName(m)} src={m.avatar} size={36} online={isOnline(m.lastSeenAt)} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-sm font-medium" style={{ color: TEXT_DARK }}>{fullName(m)}{m.id === me && " (you)"}</div>
+                          <div className="truncate text-xs" style={{ color: TEXT_GRAY }}>{m.title ?? ""}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  other && (
+                    <div className="flex flex-col items-center">
+                      <button onClick={() => setProfileEmployee(other)}>
+                        <Avatar name={fullName(other)} src={other.avatar} size={80} online={isOnline(other.lastSeenAt)} />
+                      </button>
+                      <button onClick={() => setProfileEmployee(other)} className="mt-3 text-sm font-semibold hover:underline" style={{ color: TEXT_DARK }}>{fullName(other)}</button>
+                      <div className="text-xs" style={{ color: TEXT_GRAY }}>{other.title ?? ""}</div>
+                    </div>
+                  )
+                )}
+              </div>
+
+              {/* Shared media */}
+              <div className="border-b border-gray-50 p-4">
+                <div className="mb-2 flex items-center gap-2 text-sm font-semibold" style={{ color: TEXT_DARK }}>
+                  <ImageIcon size={15} /> Media
+                </div>
                 <div className="grid grid-cols-4 gap-1.5">
                   {mediaFiles.filter((f) => f.type === "image").slice(0, 8).map((f, i) => (
                     <button key={i} onClick={() => f.dataUrl && setLightbox({ id: `m-${i}`, name: f.name, type: "image/png", dataUrl: f.dataUrl })} className="aspect-square overflow-hidden rounded-lg">
@@ -616,13 +629,16 @@ export function ChatPage() {
                     </button>
                   ))}
                   {mediaFiles.filter((f) => f.type === "image").length === 0 && (
-                    <div className="col-span-4 py-4 text-center text-xs" style={{ color: TEXT_GRAY }}>No media shared yet</div>
+                    <div className="col-span-4 py-3 text-center text-xs" style={{ color: TEXT_GRAY }}>No media shared</div>
                   )}
                 </div>
               </div>
-              {/* Files list */}
+
+              {/* Shared files */}
               <div className="flex-1 overflow-y-auto p-4">
-                <div className="mb-2 text-sm font-semibold" style={{ color: TEXT_DARK }}>Files</div>
+                <div className="mb-2 flex items-center gap-2 text-sm font-semibold" style={{ color: TEXT_DARK }}>
+                  <FileText size={15} /> Files
+                </div>
                 <div className="space-y-2">
                   {mediaFiles.filter((f) => f.type === "file").map((f, i) => (
                     <div key={i} className="flex items-center gap-3 rounded-lg border border-gray-100 p-2">
@@ -639,25 +655,24 @@ export function ChatPage() {
                     </div>
                   ))}
                   {mediaFiles.filter((f) => f.type === "file").length === 0 && (
-                    <div className="py-4 text-center text-xs" style={{ color: TEXT_GRAY }}>No files shared yet</div>
+                    <div className="py-3 text-center text-xs" style={{ color: TEXT_GRAY }}>No files shared</div>
                   )}
                 </div>
               </div>
-            </>
-          ) : (
-            <div className="flex h-full items-center justify-center p-4 text-center text-xs" style={{ color: TEXT_GRAY }}>
-              Select a conversation to see shared media & files
             </div>
-          )}
-        </aside>
+          </aside>
+        )}
       </div>
 
-      {/* ===== Modals & overlays ===== */}
+      {/* ===== Modals ===== */}
       <AttachmentLightbox attachment={lightbox} onClose={() => setLightbox(null)} />
       {profileEmployee && (
         <ProfileModal employee={profileEmployee} isMe={profileEmployee.id === me} onClose={() => setProfileEmployee(null)} onUploadPhoto={uploadMyPhoto} />
       )}
       {callEmployee && <CallModal employee={callEmployee} onClose={() => setCallEmployee(null)} />}
+      {showGroupModal && me && (
+        <GroupCreateModal employees={employees} meId={me} onClose={() => setShowGroupModal(false)} onCreate={createGroup} />
+      )}
 
       {toast && (
         <div className={`fixed bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-xl px-4 py-2.5 text-sm font-medium text-white shadow-lg ${toast.kind === "ok" ? "bg-gray-900" : "bg-red-600"}`}>
@@ -668,22 +683,50 @@ export function ChatPage() {
   );
 }
 
-// ---- Jobie sidebar nav items ----
-function NavItem({ icon, label, active }: { icon: React.ReactNode; label: string; active?: boolean }) {
+// ---- single message row ----
+function MessageRow({
+  m, own, isGroup, onPreview, onEdit, onDelete,
+}: {
+  m: ChatMessage; own: boolean; isGroup: boolean;
+  onPreview: (a: Attachment) => void;
+  onEdit: (m: ChatMessage) => void;
+  onDelete: (m: ChatMessage) => void;
+}) {
+  const atts = parseAttachments(m.attachments);
   return (
-    <button className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${active ? "bg-white/15 text-white" : "text-white/80 hover:bg-white/10"}`}>
-      {icon}
-      <span className="flex-1 text-left">{label}</span>
-      {!active && <span className="text-white/40">›</span>}
-    </button>
-  );
-}
-
-function SubNavItem({ label, active }: { label: string; active?: boolean }) {
-  return (
-    <button className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${active ? "bg-white/15 font-semibold text-white" : "text-white/80 hover:bg-white/10"}`}>
-      <span className="h-1.5 w-1.5 rounded-full bg-white/50" />
-      <span>{label}</span>
-    </button>
+    <div className={`group flex items-end gap-2 ${own ? "justify-end" : "justify-start"}`}>
+      {!own && <Avatar name={fullName(m.sender)} src={m.sender.avatar} size={32} />}
+      <div className={`flex max-w-[75%] flex-col ${own ? "items-end" : "items-start"}`}>
+        {!own && isGroup && (
+          <div className="mb-0.5 px-1 text-xs font-medium" style={{ color: TEXT_GRAY }}>{fullName(m.sender)}</div>
+        )}
+        <div
+          className="relative px-4 py-2.5 text-sm"
+          style={{
+            backgroundColor: own ? "#FFFFFF" : "#40189D",
+            color: own ? TEXT_DARK : "#FFFFFF",
+            borderRadius: own ? "6px 0 6px 6px" : "0 12px 12px 12px",
+            boxShadow: "0 1px 2px rgba(0,0,0,0.06)",
+            border: own ? "1px solid #eee" : "none",
+          }}
+        >
+          {m.body && <div className="whitespace-pre-wrap break-words">{m.body}</div>}
+          {atts.map((a) => (
+            <AttachmentCard key={a.id} a={a} onPreview={onPreview} />
+          ))}
+          {m.isDeleted && <span className="italic opacity-70">This message was deleted</span>}
+        </div>
+        <div className="mt-0.5 flex items-center gap-1 px-1 text-[10px]" style={{ color: TEXT_GRAY }}>
+          {formatTime(m.createdAt)}
+          {m.isEdited && <span>· edited</span>}
+        </div>
+        {own && !m.isDeleted && (
+          <div className="hidden gap-1 group-hover:flex">
+            <button onClick={() => onEdit(m)} className="rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700" title="Edit"><Edit3 size={12} /></button>
+            <button onClick={() => onDelete(m)} className="rounded p-1 text-gray-400 hover:bg-red-100 hover:text-red-600" title="Delete"><Trash2 size={12} /></button>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

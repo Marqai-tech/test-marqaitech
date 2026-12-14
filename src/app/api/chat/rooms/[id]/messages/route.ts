@@ -12,16 +12,36 @@ interface Attachment {
 }
 
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+  const { searchParams } = new URL(req.url);
+  const employeeId = searchParams.get("employeeId");
 
   const membershipCount = await db.chatRoomMember.count({
     where: { roomId: id },
   });
   if (membershipCount === 0) {
     return NextResponse.json({ error: "Room not found" }, { status: 404 });
+  }
+
+  // Authorization + mark-as-read: only a member can read, and reading marks
+  // the room as read for that member (drives unread counts).
+  if (employeeId) {
+    const membership = await db.chatRoomMember.findUnique({
+      where: { roomId_employeeId: { roomId: id, employeeId } },
+    });
+    if (!membership) {
+      return NextResponse.json(
+        { error: "You are not a member of this chat" },
+        { status: 403 }
+      );
+    }
+    await db.chatRoomMember.update({
+      where: { id: membership.id },
+      data: { lastReadAt: new Date() },
+    });
   }
 
   const messages = await db.message.findMany({

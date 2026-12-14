@@ -46,6 +46,7 @@ export interface Room {
     createdAt: string;
     isDeleted: boolean;
   } | null;
+  unreadCount: number;
 }
 
 export function parseAttachments(raw: string | null): Attachment[] {
@@ -95,4 +96,17 @@ export function formatLastSeen(lastSeenAt?: string | null): string {
   if (diff < 3_600_000) return `last seen ${Math.floor(diff / 60_000)}m ago`;
   if (diff < 86_400_000) return `last seen ${Math.floor(diff / 3_600_000)}h ago`;
   return `last seen ${new Date(lastSeenAt).toLocaleDateString()}`;
+}
+
+// Returns "Today" | "Yesterday" | a formatted date, for message date separators.
+export function dateLabel(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round((startOfToday.getTime() - startOfDay.getTime()) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 7) return d.toLocaleDateString([], { weekday: "long" });
+  return d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
 }
