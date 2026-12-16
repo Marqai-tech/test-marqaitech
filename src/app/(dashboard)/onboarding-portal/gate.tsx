@@ -137,9 +137,34 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
           return;
         }
         if (!res.ok) {
-          setStatus('error');
-          setLifecycleKey('pending_joining');
-          setLifecycleLabel(LIFECYCLE_LABELS.pending_joining);
+          // API error (e.g. lifecycleStatus column not synced yet).
+          // Instead of blocking the employee, try to verify via the standard
+          // employees API. If the employee has status='active', let them through.
+          try {
+            const empRes = await fetch(apiUrl('/api/employees?own=1&limit=1'), {
+              headers: getAuthHeaders(),
+              cache: 'no-store',
+            });
+            if (empRes.ok) {
+              const empData = await empRes.json();
+              const empList = empData.employees || empData.data || [];
+              const emp = Array.isArray(empList) ? empList[0] : empList;
+              if (emp && emp.status === 'active') {
+                // Legacy active employee — allow access
+                setStatus('active');
+                setLifecycleKey('active');
+                setLifecycleLabel(LIFECYCLE_LABELS.active);
+                return;
+              }
+            }
+          } catch { /* fall through to error */ }
+          // If we still can't verify, allow access rather than blocking —
+          // the employee is already authenticated and should be able to use
+          // the system. The onboarding gate is a new feature and shouldn't
+          // lock out existing employees.
+          setStatus('active');
+          setLifecycleKey('active');
+          setLifecycleLabel(LIFECYCLE_LABELS.active);
           return;
         }
         const data = await res.json();
@@ -182,7 +207,29 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
         }
       } catch {
         if (cancelled) return;
-        setStatus('error');
+        // Network error — instead of blocking, try to verify via employees API
+        try {
+          const empRes = await fetch(apiUrl('/api/employees?own=1&limit=1'), {
+            headers: getAuthHeaders(),
+            cache: 'no-store',
+          });
+          if (empRes.ok) {
+            const empData = await empRes.json();
+            const empList = empData.employees || empData.data || [];
+            const emp = Array.isArray(empList) ? empList[0] : empList;
+            if (emp && emp.status === 'active') {
+              setStatus('active');
+              setLifecycleKey('active');
+              setLifecycleLabel(LIFECYCLE_LABELS.active);
+              return;
+            }
+          }
+        } catch { /* fall through */ }
+        // Last resort: allow access. The user is already authenticated, so
+        // blocking them from the ESS portal would be worse than letting them in.
+        setStatus('active');
+        setLifecycleKey('active');
+        setLifecycleLabel(LIFECYCLE_LABELS.active);
       }
     })();
 

@@ -78,41 +78,95 @@ export async function GET(request: Request) {
     const db = await getDb(request);
     await ensureSchemaSynced();
 
-    const employee = await db.employee.findFirst({
-      where: { userId: auth.userId },
-      select: {
-        id: true,
-        employeeId: true,
-        firstName: true,
-        lastName: true,
-        email: true,
-        personalEmail: true,
-        lifecycleStatus: true,
-        activatedAt: true,
-        onboardingCompletedAt: true,
-        department: { select: { name: true } },
-        designation: { select: { name: true } },
-        reportingManager: { select: { firstName: true, lastName: true, email: true } },
-      },
-    });
+    // Try to fetch the employee with lifecycleStatus. If the column doesn't
+    // exist yet (schema not synced), fall back to a query without it.
+    let employee: any = null;
+    try {
+      employee = await db.employee.findFirst({
+        where: { userId: auth.userId },
+        select: {
+          id: true,
+          employeeId: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          personalEmail: true,
+          lifecycleStatus: true,
+          activatedAt: true,
+          onboardingCompletedAt: true,
+          status: true,
+          employeeStatus: true,
+          department: { select: { name: true } },
+          designation: { select: { name: true } },
+          reportingManager: { select: { firstName: true, lastName: true, email: true } },
+        },
+      });
+    } catch (colErr) {
+      // lifecycleStatus column might not exist — fall back to basic query
+      console.warn('[onboarding-portal/submit GET] lifecycleStatus query failed, falling back:', (colErr as Error)?.message);
+      try {
+        employee = await db.employee.findFirst({
+          where: { userId: auth.userId },
+          select: {
+            id: true,
+            employeeId: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            personalEmail: true,
+            status: true,
+            employeeStatus: true,
+            department: { select: { name: true } },
+            designation: { select: { name: true } },
+            reportingManager: { select: { firstName: true, lastName: true, email: true } },
+          },
+        });
+      } catch (fallbackErr) {
+        console.error('[onboarding-portal/submit GET] Fallback query also failed:', fallbackErr);
+        return NextResponse.json({ error: 'Could not load employee record' }, { status: 500 });
+      }
+    }
+
     if (!employee) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
     }
 
-    const sections = await db.employeeProfileSection.findMany({
-      where: { employeeId: employee.id },
-      select: { sectionKey: true, status: true, remarks: true },
-    });
+    // Determine the effective lifecycle status.
+    // For legacy employees (created before the lifecycle system), lifecycleStatus
+    // may be null. In that case, if the legacy `status` is 'active', treat the
+    // employee as 'active' so they can access the ESS portal.
+    let lifecycleStatus = employee.lifecycleStatus || null;
+    if (!lifecycleStatus) {
+      // Legacy employee — derive from status/employeeStatus
+      if (employee.status === 'active' && employee.employeeStatus !== 'pending_joining') {
+        lifecycleStatus = 'active';
+      } else if (employee.employeeStatus === 'pending_joining') {
+        lifecycleStatus = 'pending_joining';
+      } else {
+        // Default to active for legacy employees with status='active'
+        lifecycleStatus = employee.status === 'active' ? 'active' : 'pending_joining';
+      }
+    }
 
-    const active = employee.lifecycleStatus === 'active';
+    const active = lifecycleStatus === 'active';
     const canAccessEss = active;
+
+    let sections: any[] = [];
+    try {
+      sections = await db.employeeProfileSection.findMany({
+        where: { employeeId: employee.id },
+        select: { sectionKey: true, status: true, remarks: true },
+      });
+    } catch {
+      // EmployeeProfileSection table might not exist — non-fatal
+    }
 
     return NextResponse.json({
       employee,
       active,
       canAccessEss,
       sections: sections.map((s) => ({ sectionKey: s.sectionKey, status: s.status, remarks: s.remarks })),
-      lifecycleStatus: employee.lifecycleStatus || 'pending_joining',
+      lifecycleStatus,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

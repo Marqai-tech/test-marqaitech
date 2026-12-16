@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>3Boxes HRMS — Employee Self-Service</title>
+<link rel="stylesheet" href="emp/styles.css" />
+<link rel="stylesheet" href="emp/me.css" />
+<link rel="stylesheet" href="emp/portal.css" />
+<link rel="stylesheet" href="emp/extra.css" />
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" src="emp/shell.jsx"></script>
+<script type="text/babel" src="emp/portal-data.jsx"></script>
+<script type="text/babel" src="emp/dashboard.jsx"></script>
+<script type="text/babel" src="emp/myprofile.jsx"></script>
+<script type="text/babel" src="emp/portal-screens.jsx"></script>
+<script type="text/babel">
+const EMP_LABELS = { dashboard: 'Employee Dashboard', profile: 'My Profile', requests: 'Update Requests', editlog: 'Edit Log', resign: 'Apply Resignation' };
+function EmpApp() {
+  const [cur, setCur] = React.useState(() => localStorage.getItem('esp2_screen') || 'dashboard');
+  const [ptab, setPtabS] = React.useState(() => localStorage.getItem('esp2_ptab') || 'Overview');
+  const [mode, setModeS] = React.useState(null);
+  const [initCat, setInitCat] = React.useState(null);
+  const [reqs, setReqs] = React.useState(MY_REQS_INIT);
+  const ref = React.useRef();
+  const setPtab = t => { setPtabS(t); localStorage.setItem('esp2_ptab', t); };
+  const setMode = (m, cat) => { setModeS(m); setInitCat(cat || null); if (ref.current) ref.current.scrollTop = 0; };
+  const go = (k, m, cat, tab) => { setCur(k); localStorage.setItem('esp2_screen', k); if (tab) setPtab(tab); setMode(m || null, cat); };
+  window.__goReq = () => go('requests');
+  const pending = reqs.filter(r => r.s === 'Pending').length;
+  let body;
+  if (cur === 'profile') body = <MyProfile tab={ptab} setTab={setPtab} go={go} />;
+  else if (cur === 'requests') body = <EmpRequests reqs={reqs} setReqs={setReqs} mode={mode} initCat={initCat} setMode={setMode} key={mode + (initCat || '')} />;
+  else if (cur === 'editlog') body = <EmpEditLog />;
+  else if (cur === 'resign') body = <EmpResign />;
+  else body = <EmpDashboard go={go} reqs={reqs} />;
+  return (
+    <div className="app">
+      <EmpSidebar cur={cur} go={go} pending={pending} />
+      <div className="main">
+        <EmpTopbar go={go} />
+        <div className="content" ref={ref}>
+          <div className="content-in" data-screen-label={EMP_LABELS[cur]} key={cur + (mode || '')}>{body}</div>
+        </div>
+      </div>
+      <ToastHost />
+    </div>
+  );
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<EmpApp />);
+</script>
+</body>
+</html>
