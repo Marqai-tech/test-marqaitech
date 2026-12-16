@@ -20,7 +20,7 @@ import toast from 'react-hot-toast';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import {
   FiSearch, FiCalendar, FiChevronDown, FiChevronLeft, FiChevronRight,
-  FiEye, FiUserPlus, FiClipboard, FiRefreshCw, FiUsers, FiSend, FiClock, FiXCircle,
+  FiEye, FiUserPlus, FiClipboard, FiRefreshCw, FiUsers, FiSend, FiClock, FiXCircle, FiPackage,
   FiHome, FiChevronRight as FiChevRight, FiFilter, FiSettings, FiShield, FiCheckCircle, FiFileText, FiMonitor, FiAlertTriangle,
 } from 'react-icons/fi';
 import { GraduationCap } from 'lucide-react';
@@ -596,6 +596,8 @@ export function NewOnboardingList() {
                             { label: 'Extend Due Date', icon: <FiCalendar className="h-3.5 w-3.5 text-[#0E9F6E]" />, fn: () => setModal({ type: 'extend', employee: emp }) },
                             { label: 'Send Reminder', icon: <FiSend className="h-3.5 w-3.5 text-[#0E9F6E]" />, fn: () => void runAction({ action: 'send_reminder', employeeId: emp.id }) },
                             { label: 'View Timeline', icon: <FiClock className="h-3.5 w-3.5 text-[#0E9F6E]" />, fn: () => setModal({ type: 'timeline', employee: emp }) },
+                            { label: 'IT Provisioning', icon: <FiMonitor className="h-3.5 w-3.5 text-[#0E9F6E]" />, fn: () => router.push(`/new-onboarding/assets-it?tab=provisioning&employee=${encodeURIComponent(emp.employeeCode)}`) },
+                            { label: 'Allocate Asset', icon: <FiPackage className="h-3.5 w-3.5 text-[#0E9F6E]" />, fn: () => router.push(`/new-onboarding/assets-it?tab=allocation&employee=${encodeURIComponent(emp.employeeCode)}`) },
                             { label: 'Close Onboarding', icon: <FiXCircle className="h-3.5 w-3.5 text-[#EF4444]" />, danger: true, fn: () => setModal({ type: 'close', employee: emp }) },
                           ].map(item => (
                             <button

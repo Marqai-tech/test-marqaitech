@@ -198,6 +198,13 @@ export default function DashboardLayout({
     if (!isSelfServiceRole(user.role)) return;
     const search = searchParams?.toString() ? `?${searchParams.toString()}` : '';
     if (!isSelfServicePathAllowed(pathname, search)) {
+      // BRD §3.1 — IT Admin is an onboarding stakeholder. The New
+      // Onboarding module's MODULE_ACCESS list explicitly grants it_admin
+      // (IT provisioning + asset allocation queue), so the self-service
+      // path guard must not trap them on /my-profile.
+      if (pathname.startsWith('/new-onboarding') && canRoleAccessModule(user.role, 'new-onboarding')) {
+        return;
+      }
       router.replace('/my-profile');
     }
   }, [user?.role, pathname, searchParams, router, isLoading]);

@@ -172,6 +172,119 @@ export async function recomputeOnboardingRecord(db: PrismaDB, id: string) {
 }
 
 /**
+ * Auto-generate the IT provisioning request for a newly created
+ * onboarding employee (provisioning workflow step 1 + 2: request
+ * created and the assigned IT Admin notified).
+ */
+async function autoProvision(
+  db: PrismaDB,
+  rec: { id: string; onboardingId: string; employeeCode: string; name: string; company: string; department: string; designation: string; email: string | null },
+): Promise<void> {
+  const existing = await db.newOnboardingProvisioning.findFirst({
+    where: { OR: [{ onboardingId: rec.onboardingId }, { employeeCode: rec.employeeCode, status: { not: 'revoked' } }] },
+    select: { id: true },
+  });
+  if (existing) return;
+
+  const year = new Date().getFullYear();
+  const last = await db.newOnboardingProvisioning.findFirst({
+    where: { requestId: { startsWith: `ITP-${year}-` } },
+    orderBy: { requestId: 'desc' },
+    select: { requestId: true },
+  });
+  const next = (last ? Number(last.requestId.split('-')[2]) || 0 : 0) + 1;
+
+  const itOwner = await db.user.findFirst({
+    where: { role: 'it_admin' },
+    select: { name: true },
+  }).catch(() => null);
+
+  const prov = await db.newOnboardingProvisioning.create({
+    data: {
+      requestId: `ITP-${year}-${String(next).padStart(3, '0')}`,
+      onboardingId: rec.onboardingId,
+      employeeCode: rec.employeeCode,
+      employeeName: rec.name,
+      company: rec.company,
+      department: rec.department,
+      designation: rec.designation,
+      itOwner: itOwner?.name || 'IT Admin',
+      status: 'pending',
+    },
+    select: { id: true, requestId: true },
+  });
+  await db.newOnboardingProvisioningEvent.createMany({
+    data: [
+      {
+        provisioningId: prov.id,
+        action: 'created',
+        detail: `IT provisioning request auto-generated from onboarding ${rec.onboardingId}`,
+        actor: 'System',
+      },
+      {
+        provisioningId: prov.id,
+        action: 'notified',
+        detail: `IT Admin notification sent to ${itOwner?.name || 'IT Admin'}`,
+        actor: 'System',
+      },
+    ],
+  });
+}
+
+/**
+ * Joining cancelled — the onboarding row is being removed: revoke any
+ * live provisioning and revoke active allocations (freeing their
+ * inventory assets back to 'available') per the implementation rules.
+ */
+async function revokeOnRemoval(db: PrismaDB, employeeCodes: string[]): Promise<void> {
+  if (!employeeCodes.length) return;
+  const now = new Date();
+
+  // provisioning: pending/approved/completed/active → revoked
+  const provs = await db.newOnboardingProvisioning.findMany({
+    where: { employeeCode: { in: employeeCodes }, status: { in: ['pending', 'approved', 'completed', 'active'] } },
+    select: { id: true, requestId: true },
+  });
+  for (const p of provs) {
+    await db.newOnboardingProvisioning.update({
+      where: { id: p.id },
+      data: { status: 'revoked', revokedAt: now, revokedByName: 'System' },
+    });
+    await db.newOnboardingProvisioningEvent.create({
+      data: {
+        provisioningId: p.id,
+        action: 'revoked',
+        detail: 'Provisioning revoked automatically — joining cancelled',
+        actor: 'System',
+      },
+    });
+  }
+
+  // allocations: pending/active → revoked + asset back to available
+  const allocs = await db.newOnboardingAssetAllocation.findMany({
+    where: { employeeCode: { in: employeeCodes }, status: { in: ['pending', 'active'] } },
+    select: { id: true, assetId: true, assetTag: true },
+  });
+  for (const a of allocs) {
+    await db.newOnboardingAssetAllocation.update({
+      where: { id: a.id },
+      data: { status: 'revoked', revokedAt: now },
+    });
+    await db.newOnboardingAssetEvent.create({
+      data: {
+        allocationId: a.id,
+        action: 'revoked',
+        detail: 'Allocation revoked automatically — joining cancelled',
+        actor: 'System',
+      },
+    });
+    if (a.assetId) {
+      await db.asset.update({ where: { id: a.assetId }, data: { status: 'available' } }).catch(() => undefined);
+    }
+  }
+}
+
+/**
  * Run the full pipeline sync. Safe to call on every list/dashboard GET —
  * it is a diff-based upsert and only touches rows whose source data
  * actually changed.
@@ -188,6 +301,14 @@ export async function syncNewOnboardingFromPreboarding(db: PrismaDB): Promise<Sy
   // ── 2. drop records no longer backed by a joined candidate (also
   //      sweeps away legacy static rows that have no pipeline link) ──
   const keepIds = pcs.map(p => p.id);
+  const staleRecs = await db.newOnboardingEmployee.findMany({
+    where: { OR: [{ preboardingCandidateId: null }, { preboardingCandidateId: { notIn: keepIds } }] },
+    select: { id: true, employeeCode: true },
+  });
+  if (staleRecs.length) {
+    // joining cancelled → revoke provisioning + allocations before dropping
+    await revokeOnRemoval(db, staleRecs.map(r => r.employeeCode));
+  }
   const stale = await db.newOnboardingEmployee.deleteMany({
     where: { OR: [{ preboardingCandidateId: null }, { preboardingCandidateId: { notIn: keepIds } }] },
   });
@@ -289,6 +410,17 @@ export async function syncNewOnboardingFromPreboarding(db: PrismaDB): Promise<Sy
           detail: `Preboarding completed (${pc.preboardingId || pc.id}) — onboarding started for ${fullName(emp)}`,
           actor: 'System',
         },
+      });
+      // employee created → auto-generate the IT provisioning request
+      await autoProvision(db, {
+        id: created.id,
+        onboardingId: `ONB-${year}-${String(next).padStart(3, '0')}`,
+        employeeCode: emp.employeeId,
+        name: fullName(emp),
+        company: companyName(emp.companyId),
+        department: emp.department?.name || '—',
+        designation: emp.designation?.title || pc.jobTitle || '—',
+        email: emp.email,
       });
     } else {
       const buddyName = pc.buddyEmployeeId ? buddyById.get(pc.buddyEmployeeId) || rec.buddyMentor : rec.buddyMentor;

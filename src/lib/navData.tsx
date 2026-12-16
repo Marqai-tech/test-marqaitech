@@ -541,7 +541,6 @@ export const navSections: NavSection[] = [
     ],
     items: [
       { label: 'Onboarding Dashboard', href: '/onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Onboarding 2.0', href: '/onboarding-v2', icon: <FiZap className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true, badge: 'NEW' },
 
       // ── Self-service (BRD §9.4 / §9.6) — no moduleKey so the module gate
       // doesn't hide them for self-service roles; APIs scope rows server-side.
@@ -645,6 +644,7 @@ export const navSections: NavSection[] = [
     items: [
       { label: 'Onboarding Dashboard', href: '/new-onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
       { label: 'Onboarding List', href: '/new-onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Assets & IT', href: '/new-onboarding/assets-it', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
     ],
   },
 

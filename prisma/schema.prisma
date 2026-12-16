@@ -10266,3 +10266,131 @@ model NewOnboardingFollowup {
 
   @@index([date])
 }
+
+// ════════════════ NEW ONBOARDING — ASSETS & IT ════════════════
+// Third tab of the New Onboarding module ("Equipment Assignment
+// Board"): IT account provisioning + asset allocation, wired to the
+// existing Assets inventory (Asset table) and the onboarding pipeline.
+
+// IT Account Provisioning request — auto-generated when an onboarding
+// employee is created, then walked through the workflow:
+// pending → approved / rejected → completed (accounts created) →
+// active (access activated); revocation any time after activation.
+model NewOnboardingProvisioning {
+  id                String   @id @default(cuid())
+  requestId         String   @unique // ITP-2026-001
+  onboardingId      String?  // ONB-2026-001 mirror link (informational)
+  employeeCode      String   // EMP03126 / Marq001
+  employeeName      String
+  company           String
+  department        String
+  designation       String
+  officialEmail     String?
+  loginUsername     String?
+  applicationAccess String?  // comma-separated applications granted
+  roleProfile       String?  // role / permission profile
+  vpnAccess         Boolean  @default(false)
+  deviceRequirement String?  // laptop | desktop | mobile | none
+  itOwner           String?  // assigned IT Admin
+  remarks           String?
+  // overall workflow status
+  status            String   @default("pending") // pending | approved | rejected | completed | active | revoked
+  // account creation status — separate from activation status (rule §4.1)
+  accountCreated      Boolean   @default(false)
+  accountCreatedByName String?
+  accountCreatedAt    DateTime?
+  // access activation status
+  activated         Boolean   @default(false)
+  activatedByName   String?
+  activatedAt       DateTime?
+  // approval / rejection / revocation trail
+  approvedByName    String?
+  approvedAt        DateTime?
+  rejectedByName    String?
+  rejectedAt        DateTime?
+  revokedByName     String?
+  revokedAt         DateTime?
+  // secure activation instructions last sent at
+  activationSentAt  DateTime?
+  requestDate       DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  events NewOnboardingProvisioningEvent[]
+
+  @@index([status])
+  @@index([employeeCode])
+}
+
+// Audit log for provisioning — account creation, permission changes,
+// activation, revocation (rule §4.4).
+model NewOnboardingProvisioningEvent {
+  id             String   @id @default(cuid())
+  provisioningId String
+  provisioning   NewOnboardingProvisioning @relation(fields: [provisioningId], references: [id], onDelete: Cascade)
+  action         String // created | notified | edited | approved | rejected | account_created | activated | activation_resent | revoked
+  detail         String?
+  actor          String   @default("System")
+  createdAt      DateTime @default(now())
+
+  @@index([provisioningId])
+}
+
+// Asset allocation record — an inventory Asset assigned to an
+// employee through the Asset Allocation form. Availability of the
+// inventory asset flips to 'assigned' on allocation and goes through
+// 'maintenance' (inspection) on return before becoming available again.
+model NewOnboardingAssetAllocation {
+  id             String   @id @default(cuid())
+  assetId        String?  // inventory Asset.id
+  assetTag       String   // AST-00123 / LT-9012
+  assetName      String
+  category       String   // laptop | monitor | accessory | mobile | ...
+  serialNumber   String?
+  brand          String?
+  model          String?
+  accessories    String?  // comma-separated accessories issued
+  onboardingId   String?  // ONB-2026-001 mirror link (informational)
+  employeeCode   String
+  employeeName   String
+  assignedDate   DateTime @default(now())
+  assetCondition String   @default("good") // new | excellent | good | fair | poor
+  issuedBy       String?
+  expectedReturn DateTime?
+  remarks        String?
+  notifyEmail    Boolean  @default(true)
+  // IT Admin verification of the handover
+  itVerified       Boolean   @default(false)
+  itVerifiedByName String?
+  itVerifiedAt     DateTime?
+  // employee acknowledgement of receipt (signature evidence)
+  acknowledgedAt       DateTime?
+  acknowledgedByName   String?
+  acknowledgementNote  String?
+  // active | pending | returned | revoked | inspection
+  status         String   @default("pending")
+  returnedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  events NewOnboardingAssetEvent[]
+
+  @@index([assetId])
+  @@index([employeeCode])
+  @@index([status])
+}
+
+// Allocation + return audit history (rule: complete allocation and
+// return audit trail per asset allocation).
+model NewOnboardingAssetEvent {
+  id           String   @id @default(cuid())
+  allocationId String
+  allocation   NewOnboardingAssetAllocation @relation(fields: [allocationId], references: [id], onDelete: Cascade)
+  action       String // allocated | notified | verified | acknowledged | edited | returned | inspection | revoked | receipt_downloaded
+  detail       String?
+  actor        String   @default("System")
+  createdAt    DateTime @default(now())
+
+  @@index([allocationId])
+}
