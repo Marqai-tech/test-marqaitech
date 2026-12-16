@@ -10,7 +10,7 @@
  *  GET   /api/attendance/remote-permissions           — list employees + their punch flags (admin)
  *  PATCH /api/attendance/remote-permissions           — update one employee's flags (admin)
  *          body: { employeeId, wfhPreApproved?, mobileCheckInEnabled?, webCheckInEnabled?,
- *                  biometricPunchEnabled?, selfieRequired? ('none'|'optional'|'mandatory') }
+ *                  biometricPunchEnabled?, qrPunchEnabled?, selfieRequired? ('none'|'optional'|'mandatory') }
  *
  *  GET   /api/attendance/remote-permissions?me=1     — the CALLER's own punch
  *        flags (any signed-in employee; used by the Selfie Punch screen to
@@ -40,6 +40,7 @@ const EMPLOYEE_SELECT = {
   webCheckInEnabled: true,
   holidayWeekendPunchEnabled: true,
   biometricPunchEnabled: true,
+  qrPunchEnabled: true,
   selfieRequired: true,
   department: { select: { name: true } },
   designation: { select: { title: true } },
@@ -69,6 +70,7 @@ function shapeRow(emp: Record<string, unknown>) {
     webCheckInEnabled: emp.webCheckInEnabled === true,
     holidayWeekendPunchEnabled: emp.holidayWeekendPunchEnabled === true,
     biometricPunchEnabled: emp.biometricPunchEnabled !== false,
+    qrPunchEnabled: emp.qrPunchEnabled === true,
     selfieRequired: selfie,
   };
 }
@@ -162,7 +164,7 @@ export async function PATCH(request: Request) {
     if (!employeeId) return fail('employeeId is required', 422);
 
     const updates: Record<string, boolean | string> = {};
-    for (const key of ['wfhPreApproved', 'mobileCheckInEnabled', 'webCheckInEnabled', 'holidayWeekendPunchEnabled', 'biometricPunchEnabled'] as const) {
+    for (const key of ['wfhPreApproved', 'mobileCheckInEnabled', 'webCheckInEnabled', 'holidayWeekendPunchEnabled', 'biometricPunchEnabled', 'qrPunchEnabled'] as const) {
       if (typeof body[key] === 'boolean') updates[key] = body[key];
     }
     if (typeof body.selfieRequired === 'string') {
@@ -173,7 +175,7 @@ export async function PATCH(request: Request) {
       updates.selfieRequired = level;
     }
     if (Object.keys(updates).length === 0) {
-      return fail('Nothing to update — provide wfhPreApproved / mobileCheckInEnabled / webCheckInEnabled / biometricPunchEnabled / selfieRequired', 422);
+      return fail('Nothing to update — provide wfhPreApproved / mobileCheckInEnabled / webCheckInEnabled / biometricPunchEnabled / qrPunchEnabled / selfieRequired', 422);
     }
 
     const existing = await db.employee.findUnique({ where: { id: employeeId }, select: { id: true, employeeId: true, firstName: true, lastName: true } });

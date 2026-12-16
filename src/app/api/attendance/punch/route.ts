@@ -272,8 +272,8 @@ export async function POST(request: NextRequest) {
         wfhPreApproved: true, mobileCheckInEnabled: true, webCheckInEnabled: true,
         // Task 109: holiday/weekend punch policy flag
         holidayWeekendPunchEnabled: true,
-        // Punch Configuration: office device channel gate + selfie level
-        biometricPunchEnabled: true, selfieRequired: true,
+        // Punch Configuration: office device + QR channel gates + selfie level
+        biometricPunchEnabled: true, qrPunchEnabled: true, selfieRequired: true,
       },
     }).catch(async () => {
       // Columns may not exist yet on a cold DB — retry without them so the
@@ -288,11 +288,12 @@ export async function POST(request: NextRequest) {
     }
 
     // ─── Task 108: method whitelist ───
-    // Only the two remote channels may punch through this route. Anything
-    // else (biometric / manual_edit / spoofed values) is rejected so the
-    // permission gate below cannot be bypassed by renaming the method.
+    // Only the employee-facing remote channels may punch through this route:
+    // web, the mobile app and the office QR scan. Anything else (biometric /
+    // manual_edit / spoofed values) is rejected so the permission gate below
+    // cannot be bypassed by renaming the method.
     const rawMethod = typeof body.method === 'string' ? body.method.toLowerCase() : '';
-    if (rawMethod && rawMethod !== 'mobile' && rawMethod !== 'web') {
+    if (rawMethod && rawMethod !== 'mobile' && rawMethod !== 'web' && rawMethod !== 'qr') {
       return NextResponse.json(
         { error: `Method '${body.method}' is not allowed on the punch endpoint. Use the office biometric device for attendance.`, code: 'INVALID_PUNCH_METHOD' },
         { status: 400, headers: corsHeaders() },
@@ -300,10 +301,11 @@ export async function POST(request: NextRequest) {
     }
 
     // ─── Task 108: REMOTE CHECK-IN PERMISSION GATE ───
-    // Mobile app punches = 'mobile', browser punches = 'web'. Both are
-    // remote channels that require an explicit employee-wise WFH
-    // pre-approval from admin/management (Attendance → Remote Check-In).
-    // Applies to check-in, check-out, break-in AND break-out.
+    // Mobile app punches = 'mobile', browser punches = 'web', office QR
+    // scans = 'qr'. All three are employee-facing channels that require an
+    // explicit employee-wise punch permission from the tenant admin
+    // (Attendance → Punch Configuration). Applies to check-in, check-out,
+    // break-in AND break-out.
     const method = rawMethod || (gps && gps.lat != null ? 'mobile' : 'web');
     const punchActions = ['checkin', 'checkout', 'breakin', 'breakout', 'entry'];
     if (punchActions.includes(action)) {
@@ -311,12 +313,14 @@ export async function POST(request: NextRequest) {
       // treat undefined as NOT enabled (fail-closed).
       const channelAllowed = method === 'mobile'
         ? (employee as Record<string, unknown>).mobileCheckInEnabled === true
-        : (employee as Record<string, unknown>).webCheckInEnabled === true;
+        : method === 'qr'
+          ? (employee as Record<string, unknown>).qrPunchEnabled === true
+          : (employee as Record<string, unknown>).webCheckInEnabled === true;
       if (!channelAllowed) {
-        const channel = method === 'mobile' ? 'Mobile check-in' : 'Web check-in';
+        const channel = method === 'mobile' ? 'Mobile check-in' : method === 'qr' ? 'QR punch' : 'Web check-in';
         return NextResponse.json(
           {
-            error: `${channel} is not enabled for your account. Your admin has not enabled ${method === 'mobile' ? 'mobile app' : 'web (selfie)'} punch for you yet. Please mark attendance using the office biometric device or contact your administrator to enable it from Attendance → Configuration → Selfie & Web Punch.`,
+            error: `${channel} is not enabled for your account. Your admin has not enabled ${method === 'mobile' ? 'mobile app' : method === 'qr' ? 'QR' : 'web (selfie)'} punch for you yet. Please mark attendance using the office biometric device or contact your administrator to enable it from Attendance → Punch Configuration.`,
             code: 'REMOTE_CHECKIN_NOT_ENABLED',
             permission: method,
           },

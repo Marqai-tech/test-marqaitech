@@ -548,14 +548,15 @@ model Employee {
   isManagement   Boolean @default(false)
 
   // ── Punch method configuration (tenant-admin, per employee) ──
-  // Which punch channels this employee may use. web/mobile are the remote
+  // Which punch channels this employee may use. web/mobile/qr are the remote
   // channels gated at /api/attendance/punch (Task 108); biometric gates the
   // office device channel. All default false (admin must opt in) except
   // biometric which defaults true — the office device is the default channel.
   webCheckInEnabled       Boolean @default(false) // punch from the browser (selfie/web punch screen)
   mobileCheckInEnabled    Boolean @default(false) // punch from the mobile app (GPS)
   biometricPunchEnabled   Boolean @default(true)  // punch on office face/finger terminals
-  // Selfie requirement for web/mobile punches: 'none' | 'optional' | 'mandatory'
+  qrPunchEnabled          Boolean @default(false) // punch by scanning the office QR code
+  // Selfie requirement for web/mobile/qr punches: 'none' | 'optional' | 'mandatory'
   selfieRequired          String @default("none")
   // Task 108 legacy remote check-in flags (runtime-ALTERed on tenant DBs since
   // before they entered the schema — kept identical so selects never fail).

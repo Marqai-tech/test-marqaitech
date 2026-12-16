@@ -51,6 +51,7 @@ module.exports = [
   // and the selfie requirement level for remote punches ('none' |
   // 'optional' | 'mandatory').
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "biometricPunchEnabled" BOOLEAN NOT NULL DEFAULT true`,
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "qrPunchEnabled" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "selfieRequired" TEXT NOT NULL DEFAULT 'none'`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankName" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankAccountNo" TEXT`,

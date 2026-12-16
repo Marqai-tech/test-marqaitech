@@ -47,11 +47,16 @@ function fmtHM(t?: string | null): string {
   if (!t) return null;
   const d = new Date(t);
   if (isNaN(d.getTime())) return null;
-  let h = d.getHours();
-  const m = String(d.getMinutes()).padStart(2, '0');
-  const ap = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return `${String(h).padStart(2, '0')}:${m}${ap}`;
+  // Punch times are stored as the employee's business wall-clock
+  // (Asia/Kolkata). Formatting with the browser's local timezone shifts
+  // the stored time by the viewer's offset (a 09:58 IST punch showed as
+  // 04:28 AM on a UTC machine). Render the Asia/Kolkata wall-clock via
+  // Intl so every browser shows the time the employee actually punched.
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
+  }).formatToParts(d);
+  const get = (type: string) => parts.find(p => p.type === type)?.value || '';
+  return `${get('hour')}:${get('minute')} ${get('dayPeriod')}`;
 }
 
 /* per-status cell design — unique identity per status:

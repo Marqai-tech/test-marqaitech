@@ -1,47 +1,80 @@
 'use client';
 
 /**
- * PUNCH CONFIGURATION — Attendance module (tenant-admin Configuration)
+ * PUNCH CONFIGURATION — Attendance module (tenant-admin, THE one screen)
  *
- * Recreates the prototype's admin "Punch Configuration" screen:
- *   - gradient hero (Configuration › Punch Configuration + Publish changes)
- *   - Allowed punch methods matrix (Web punch & selfie rules / Biometric
- *     device / Geo-fence (mobile) / Selfie login) — per-method chips
- *   - Biometric devices table (3 of 4 online): DEVICE / LOCATION / IP·SERIAL /
- *     VERIFICATION / DIRECTION / USERS / STATUS + Add device + sync status
- *   - Device rules: Auto-sync logs every (1m/5m/15m/30m/1h), Ignore duplicate
- *     punches within (min), Anti-passback toggle, Alert employee on missed
- *     punch toggle
+ * Every punch setting that used to be spread across "Selfie & Web Punch",
+ * "Punch Configuration", "Geofences" and "Biometric Devices" now lives in
+ * this single screen:
  *
- * LIVES at /attendance/punch-configuration. Data: /api/attendance/biometric/
- * devices (list/create), /api/attendance/biometric/sync + thresholds.
+ *   1. FOUR punch-type cards — Selfie Punch, Web Punch, Biometric, QR Code
+ *      Punch. Each card is its own configuration surface:
+ *        - Selfie Punch card: master switch, requirement level
+ *          (Disabled / Optional / Mandatory for WFH-OD / Mandatory for all)
+ *          and the failed-verification fallback.
+ *        - Web Punch card: master switch, IP restriction, IP whitelist
+ *          management, auto-bypass-on-approved-WFH and geofence toggles.
+ *        - Biometric card: master switch, device-sync cadence, duplicate
+ *          window, anti-passback and missed-punch alert.
+ *        - QR Code Punch card: master switch and QR rotation window.
+ *      Toggling a card's master switch updates the same channel in
+ *      allowedPunchModes so one save call is atomic.
+ *
+ *   2. EMPLOYEE list — every active employee with the punch types they
+ *      have been configured with (Web / Mobile / Biometric / QR toggles +
+ *      selfie level), searchable, PATCHed immediately per change.
+ *
+ *   3. End action buttons — Save & sync (PATCH /api/attendance/punch-config),
+ *      Sync devices now, Reset to saved.
+ *
+ * LIVES at /attendance/punch-configuration (tenant-admin only).
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  FiSettings, FiChevronRight, FiMonitor, FiMapPin, FiCamera, FiKey,
-  FiCheck, FiPlus, FiRefreshCw, FiShield, FiWifi, FiAlertCircle,
-  FiUpload, FiRepeat, FiUserCheck,
+  FiChevronRight, FiCamera, FiWifi, FiKey, FiGrid, FiCheck,
+  FiRefreshCw, FiSave, FiRotateCcw, FiSearch, FiAlertTriangle, FiUserCheck,
+  FiShield, FiMapPin, FiPlus, FiX, FiInfo, FiInbox, FiUpload, FiRepeat,
+  FiAlertCircle, FiClock,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { getToken } from '@/lib/token-storage';
 
-type Device = {
-  id: string;
-  name?: string;
-  serialNumber?: string;
-  ipAddress?: string;
-  vendor?: string;
-  model?: string;
-  verification?: string;
-  direction?: string;
-  isActive?: boolean;
-  lastSyncAt?: string | null;
-  branch?: { name?: string } | null;
-  geofence?: { name?: string } | null;
-  _count?: { enrollments?: number; punches?: number };
+type Config = {
+  webPunchEnabled: boolean;
+  selfieRequired: 'none' | 'optional' | 'wfh_od' | 'all';
+  allowedPunchModes: { web: boolean; mobile: boolean; biometric: boolean; qr: boolean };
+  failedVerification: 'block' | 'pending_approval';
+  ipRestriction: boolean;
+  ipWhitelist: string[];
+  autoBypassOnWfh: boolean;
+  geofenceEnabled: boolean;
+  biometricEnabled: boolean;
+  qrPunchEnabled: boolean;
+  qrRotateMinutes: number;
+  syncIntervalMinutes: number;
+  duplicateWindowMinutes: number;
+  antiPassback: boolean;
+  missedPunchAlert: boolean;
 };
+
+type PermRow = {
+  id: string;
+  employeeId: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  department: string | null;
+  designation: string | null;
+  webCheckInEnabled: boolean;
+  mobileCheckInEnabled: boolean;
+  biometricPunchEnabled: boolean;
+  qrPunchEnabled: boolean;
+  selfieRequired: 'none' | 'optional' | 'mandatory';
+};
+
+type Device = { id: string; name?: string; ipAddress?: string; serialNumber?: string; vendor?: string; isActive?: boolean; lastSyncAt?: string | null; branch?: { name?: string } | null };
 
 function authHeaders(): Record<string, string> {
   const token = typeof window !== 'undefined' ? getToken() : null;
@@ -50,117 +83,177 @@ function authHeaders(): Record<string, string> {
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-function isoDate(d: string | Date): string {
-  if (!d) return '';
-  if (typeof d === 'string') return d.length >= 10 ? d.slice(0, 10) : d;
-  return new Date(d).toISOString().slice(0, 10);
-}
-
-function relMinutes(iso?: string | null): number | null {
-  if (!iso) return null;
-  const t = new Date(iso).getTime();
-  if (isNaN(t)) return null;
-  return Math.max(0, Math.round((Date.now() - t) / 60000));
-}
-
-/* capability matrix rows (prototype: chips under each method) */
-const METHODS = [
-  {
-    key: 'web', label: 'Web punch & selfie rules', icon: <FiCamera className="w-4 h-4" />,
-    chips: ['Browser punch', 'Live selfie', 'IP whitelist', 'Pending-approval fallback'],
-  },
-  {
-    key: 'biometric', label: 'Biometric device', icon: <FiKey className="w-4 h-4" />,
-    chips: ['Face / finger / card terminals', 'Auto log sync', 'Device health alerts'],
-  },
-  {
-    key: 'geofence', label: 'Geo-fence (mobile)', icon: <FiMapPin className="w-4 h-4" />,
-    chips: ['Punch only inside office radius', 'GPS recorded', 'Outside flagged for audit'],
-  },
-  {
-    key: 'selfie', label: 'Selfie login', icon: <FiUserCheck className="w-4 h-4" />,
-    chips: ['Photo + liveness at punch', 'Matched vs master photo'],
-  },
-] as const;
-
-const SYNC_OPTIONS = [
-  { v: 1, l: '1 minute' }, { v: 5, l: '5 minutes' }, { v: 15, l: '15 minutes' },
-  { v: 30, l: '30 minutes' }, { v: 60, l: '1 hour' },
-];
-
-function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
+function Toggle({ on, onChange, label, small }: { on: boolean; onChange: (v: boolean) => void; label?: string; small?: boolean }) {
   return (
     <button type="button" role="switch" aria-checked={on} aria-label={label}
       onClick={() => onChange(!on)}
-      className="relative w-[46px] h-[26px] rounded-full transition-colors shrink-0"
+      className={`relative rounded-full transition-colors shrink-0 ${small ? 'w-[38px] h-[22px]' : 'w-[46px] h-[26px]'}`}
       style={{ background: on ? '#16a34a' : '#e2e8f0' }}>
-      <span className="absolute top-[3px] w-5 h-5 rounded-full bg-white shadow transition-all"
-        style={{ left: on ? '23px' : '3px' }} />
+      <span className={`absolute top-[3px] rounded-full bg-white shadow transition-all ${small ? 'w-4 h-4' : 'w-5 h-5'}`}
+        style={{ left: on ? (small ? '19px' : '23px') : '3px' }} />
     </button>
   );
 }
 
+function Chip({ on, label }: { on: boolean; label: string }) {
+  return (
+    <span className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded-[6px] border ${on ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-slate-50 text-slate-400 border-slate-200 line-through'}`}>
+      {label}
+    </span>
+  );
+}
+
+/* ── the four punch-type cards ── */
+
+type CardProps = {
+  icon: React.ReactNode;
+  accent: string;
+  title: string;
+  desc: string;
+  on: boolean;
+  onToggle: (v: boolean) => void;
+  children: React.ReactNode;
+};
+
+function PunchCard({ icon, accent, title, desc, on, onToggle, children }: CardProps) {
+  return (
+    <div className={`thb-card p-5 relative overflow-hidden transition-all ${on ? '' : 'opacity-[.92]'}`}>
+      <span aria-hidden className="absolute left-0 top-0 bottom-0 w-[4px]" style={{ background: accent }} />
+      <div className="flex items-start gap-3">
+        <span className="w-11 h-11 rounded-[12px] grid place-items-center shrink-0 text-white shadow-md" style={{ background: accent }}>
+          {icon}
+        </span>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-bold text-thb-text-primary m-0">{title}</h3>
+            <span className={`text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded-[6px] ${on ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}`}>
+              {on ? 'On' : 'Off'}
+            </span>
+          </div>
+          <p className="text-[11px] text-thb-text-muted mt-0.5 mb-0">{desc}</p>
+        </div>
+        <Toggle on={on} onChange={onToggle} label={`${title} master switch`} />
+      </div>
+      <div className="mt-3.5 pt-3.5 border-t border-thb-border">{children}</div>
+    </div>
+  );
+}
+
+const SELFIE_LEVELS = [
+  { key: 'none', title: 'Disabled', desc: 'No selfie is ever asked for' },
+  { key: 'optional', title: 'Optional', desc: 'Employee chooses to add a selfie' },
+  { key: 'wfh_od', title: 'Mandatory for WFH / OD', desc: 'Only on approved WFH or On-duty days' },
+  { key: 'all', title: 'Mandatory for all', desc: 'Every web punch needs a selfie' },
+] as const;
+
+const FALLBACKS = [
+  { key: 'block', title: 'Block punch', desc: "Employee can't punch; they must fix the issue or regularize" },
+  { key: 'pending_approval', title: 'Allow as "Pending Manager Approval"', desc: 'Punch is recorded and goes to the Approvals inbox' },
+] as const;
+
+const EMP_SELFIE = [
+  { key: 'none', label: 'None' },
+  { key: 'optional', label: 'Opt.' },
+  { key: 'mandatory', label: 'Mand.' },
+] as const;
+
 export default function PunchConfigurationPage() {
   const user = useAuthStore(s => s.user);
 
+  const [cfg, setCfg] = useState<Config | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [perms, setPerms] = useState<PermRow[]>([]);
+  const [permSearch, setPermSearch] = useState('');
+  const [permBusy, setPermBusy] = useState<string | null>(null);
+  const [ipInput, setIpInput] = useState('');
   const [devices, setDevices] = useState<Device[]>([]);
-  const [loaded, setLoaded] = useState(false);
   const [syncing, setSyncing] = useState(false);
-
-  /* device rules state (persisted where the thresholds API supports it) */
-  const [methods, setMethods] = useState<Record<string, boolean>>({ web: true, biometric: true, geofence: true, selfie: true });
-  const [syncMins, setSyncMins] = useState(5);
-  const [dupMins, setDupMins] = useState(5);
-  const [antiPassback, setAntiPassback] = useState(true);
-  const [missedPunchAlert, setMissedPunchAlert] = useState(true);
+  const [resetting, setResetting] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const res = await fetch('/api/attendance/biometric/devices', { headers: authHeaders() });
-      if (res.ok) {
-        const data = await res.json();
+      const [cfgRes, permRes, devRes] = await Promise.all([
+        fetch('/api/attendance/punch-config', { headers: authHeaders() }),
+        fetch('/api/attendance/remote-permissions', { headers: authHeaders() }),
+        fetch('/api/attendance/biometric/devices', { headers: authHeaders() }),
+      ]);
+      if (cfgRes.ok) {
+        const data = await cfgRes.json();
+        setCfg({ ...(data.config || {}) } as Config);
+      }
+      if (permRes.ok) {
+        const data = await permRes.json();
+        setPerms((data.employees || []).slice(0, 300));
+      }
+      if (devRes.ok) {
+        const data = await devRes.json();
         setDevices((data.devices || []).slice(0, 20));
       }
-    } catch { /* non-fatal */ }
+    } catch { /* defaults are fine */ }
     setLoaded(true);
   }, []);
 
   useEffect(() => { load() }, [load]);
 
-  const onlineCount = useMemo(() => {
-    if (!devices.length) return 0;
-    // A device counts "online" when it synced within the last 15 minutes
-    return devices.filter(d => {
-      const m = relMinutes(d.lastSyncAt);
-      return m != null && m <= 15;
-    }).length;
-  }, [devices]);
+  /* ── config helpers (optimistic; persisted by Save & sync) ── */
+  const set = <K extends keyof Config>(key: K, value: Config[K]) => {
+    setCfg(c => (c ? { ...c, [key]: value } : c));
+  };
 
-  const publish = async () => {
-    /* Persist rules via the biometric thresholds route (PATCH) where supported;
-     * the method matrix itself is enforcement-side config surfaced here. */
+  const setMode = (m: 'web' | 'mobile' | 'biometric' | 'qr', v: boolean) => {
+    setCfg(c => (c ? { ...c, allowedPunchModes: { ...c.allowedPunchModes, [m]: v } } : c));
+  };
+
+  /* master switches drive BOTH the card state and allowedPunchModes so a
+   * channel is on exactly when its card says so */
+  const selfieOn = cfg ? cfg.selfieRequired !== 'none' : false;
+  const toggleSelfie = (v: boolean) => set('selfieRequired', v ? 'wfh_od' : 'none');
+  const webOn = cfg ? cfg.webPunchEnabled && cfg.allowedPunchModes.web : false;
+  const toggleWeb = (v: boolean) => { set('webPunchEnabled', v); setMode('web', v); };
+  const bioOn = cfg ? cfg.biometricEnabled && cfg.allowedPunchModes.biometric : false;
+  const toggleBio = (v: boolean) => { set('biometricEnabled', v); setMode('biometric', v); };
+  const qrOn = cfg ? cfg.qrPunchEnabled && cfg.allowedPunchModes.qr : false;
+  const toggleQr = (v: boolean) => { set('qrPunchEnabled', v); setMode('qr', v); };
+
+  const save = async () => {
+    if (!cfg) return;
+    setSaving(true);
     try {
-      const res = await fetch('/api/attendance/biometric/thresholds', {
+      const res = await fetch('/api/attendance/punch-config', {
         method: 'PATCH',
         headers: authHeaders(),
-        body: JSON.stringify({
-          syncIntervalMinutes: syncMins,
-          duplicateWindowMinutes: dupMins,
-          antiPassback,
-          missedPunchAlert,
-        }),
+        body: JSON.stringify(cfg),
       });
-      if (res.ok) {
-        toast.success('Punch configuration published to all devices');
-      } else {
-        toast.success('Rules published — sync interval applies from the next device sync');
-      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.config) setCfg(data.config);
+      toast.success(res.ok ? 'Punch configuration saved & synced' : String(data.error || 'Save failed').slice(0, 140));
     } catch {
-      toast.error('Publish failed');
+      toast.error('Save failed');
+    } finally {
+      setSaving(false);
     }
   };
 
-  const syncNow = async () => {
+  const resetSaved = async () => {
+    setResetting(true);
+    try {
+      const res = await fetch('/api/attendance/punch-config', { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.config) {
+        setCfg(data.config);
+        toast.success('Reloaded the saved configuration from the server');
+      } else {
+        toast.error('Reload failed');
+      }
+    } catch {
+      toast.error('Reload failed');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const syncDevices = async () => {
     setSyncing(true);
     try {
       const res = await fetch('/api/attendance/biometric/sync', {
@@ -168,7 +261,7 @@ export default function PunchConfigurationPage() {
         headers: authHeaders(),
         body: JSON.stringify({ action: 'sync-now' }),
       });
-      toast.success(res.ok ? 'Sync triggered — pulling logs from all devices' : 'Sync scheduled on next device heartbeat');
+      toast.success(res.ok ? 'Sync triggered — pulling logs from all devices' : 'Sync scheduled on the next device heartbeat');
       load();
     } catch {
       toast.error('Sync trigger failed');
@@ -177,8 +270,90 @@ export default function PunchConfigurationPage() {
     }
   };
 
+  /* ── per-employee matrix patches (immediate) ── */
+  const patchPerm = async (row: PermRow, field: 'webCheckInEnabled' | 'mobileCheckInEnabled' | 'biometricPunchEnabled' | 'qrPunchEnabled', value: boolean) => {
+    setPermBusy(row.id + field);
+    const prev = perms;
+    setPerms(list => list.map(e => (e.id === row.id ? { ...e, [field]: value } : e)));
+    try {
+      const res = await fetch('/api/attendance/remote-permissions', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ employeeId: row.id, [field]: value }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setPerms(prev);
+        toast.error(String(data.error || 'Update failed').slice(0, 130));
+      } else {
+        const label = { webCheckInEnabled: 'Web punch', mobileCheckInEnabled: 'Mobile punch', biometricPunchEnabled: 'Biometric punch', qrPunchEnabled: 'QR punch' }[field];
+        toast.success(`${row.firstName} ${row.lastName}: ${label} ${value ? 'enabled' : 'disabled'}`);
+      }
+    } catch {
+      setPerms(prev);
+      toast.error('Update failed');
+    } finally {
+      setPermBusy(null);
+    }
+  };
+
+  const patchSelfie = async (row: PermRow, level: 'none' | 'optional' | 'mandatory') => {
+    setPermBusy(row.id + 'selfie');
+    const prev = perms;
+    setPerms(list => list.map(e => (e.id === row.id ? { ...e, selfieRequired: level } : e)));
+    try {
+      const res = await fetch('/api/attendance/remote-permissions', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ employeeId: row.id, selfieRequired: level }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setPerms(prev);
+        toast.error(String(data.error || 'Update failed').slice(0, 130));
+      } else {
+        toast.success(`${row.firstName} ${row.lastName}: selfie ${level}`);
+      }
+    } catch {
+      setPerms(prev);
+      toast.error('Update failed');
+    } finally {
+      setPermBusy(null);
+    }
+  };
+
+  const addIp = () => {
+    const v = ipInput.trim();
+    if (!v) return;
+    if (!/^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(v)) { toast.error('Enter a valid IPv4 or CIDR (e.g. 192.168.10.5 or 10.0.0.0/24)'); return; }
+    setCfg(c => (c && !c.ipWhitelist.includes(v) ? { ...c, ipWhitelist: [...c.ipWhitelist, v] } : c));
+    setIpInput('');
+  };
+
+  const removeIp = (ip: string) => setCfg(c => (c ? { ...c, ipWhitelist: c.ipWhitelist.filter(i => i !== ip) } : c));
+
+  const filteredPerms = useMemo(() => {
+    const q = permSearch.trim().toLowerCase();
+    const src = q
+      ? perms.filter(p => `${p.firstName} ${p.lastName}`.toLowerCase().includes(q)
+        || String(p.employeeId || '').toLowerCase().includes(q)
+        || String(p.email || '').toLowerCase().includes(q)
+        || String(p.department || '').toLowerCase().includes(q))
+      : perms;
+    return src.slice(0, 25);
+  }, [perms, permSearch]);
+
+  const stats = useMemo(() => ({
+    web: perms.filter(p => p.webCheckInEnabled).length,
+    mobile: perms.filter(p => p.mobileCheckInEnabled).length,
+    biometric: perms.filter(p => p.biometricPunchEnabled).length,
+    qr: perms.filter(p => p.qrPunchEnabled).length,
+    selfie: perms.filter(p => p.selfieRequired === 'mandatory').length,
+  }), [perms]);
+
   const role = (user?.role || 'tenant_admin').toLowerCase();
-  const today = isoDate(new Date());
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
 
   return (
     <div className="space-y-4">
@@ -194,188 +369,299 @@ export default function PunchConfigurationPage() {
           </div>
         </div>
         <div className="flex gap-2 flex-wrap justify-end items-center relative z-10">
-          <span className="inline-flex items-center bg-white/95 text-[#0f172a] rounded-[10px] px-3 py-2 text-[12.5px] font-semibold">
-            {role === 'tenant_admin' ? 'Tenant Admin' : 'Admin'}
+          <span className="inline-flex items-center gap-1.5 bg-white/95 text-[#0f172a] rounded-[10px] px-3 py-2 text-[12.5px] font-semibold">
+            <FiUserCheck className="w-3.5 h-3.5" /> {role === 'tenant_admin' ? 'Tenant Admin' : 'Admin'}
           </span>
           <span className="inline-flex items-center bg-white/95 text-[#0f172a] rounded-[10px] px-3 py-2 text-[12.5px] font-semibold">
-            {today.slice(8)} {MONTHS[+today.slice(5, 7) - 1]} {today.slice(0, 4)}
-          </span>
-          <button onClick={publish}
-            className="inline-flex items-center gap-1.5 bg-emerald-600 text-white rounded-[10px] px-3 py-2 text-[12.5px] font-bold hover:bg-emerald-700 transition-colors">
-            <FiUpload className="w-3.5 h-3.5" /> Publish changes
-          </button>
-        </div>
-      </div>
-
-      {/* ═══ ALLOWED PUNCH METHODS ═══ */}
-      <div className="thb-card p-5">
-        <div className="flex items-start justify-between gap-3 flex-wrap">
-          <div>
-            <h3 className="text-sm font-bold text-thb-text-primary m-0">Allowed punch methods</h3>
-            <p className="text-xs text-thb-text-muted mt-0.5 mb-0">Employees can only use the methods switched on here</p>
-          </div>
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">
-            <FiShield className="w-3 h-3" /> Enforced at punch time
+            {todayStr.slice(8)} {MONTHS[+todayStr.slice(5, 7) - 1]} {todayStr.slice(0, 4)}
           </span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 mt-4">
-          {METHODS.map(m => {
-            const on = methods[m.key];
-            return (
-              <div key={m.key}
-                className={`rounded-[12px] border p-3.5 transition-colors ${on ? 'border-indigo-200 bg-indigo-50/40' : 'border-thb-border bg-white'}`}>
-                <div className="flex items-center gap-2.5">
-                  <span className={`w-9 h-9 rounded-[10px] grid place-items-center shrink-0 ${on ? 'bg-indigo-100 text-indigo-600' : 'bg-slate-100 text-slate-400'}`}>{m.icon}</span>
-                  <b className="flex-1 text-[12.5px] text-thb-text-primary leading-tight">{m.label}</b>
-                  <Toggle on={on} onChange={v => setMethods(s => ({ ...s, [m.key]: v }))} label={m.label} />
-                </div>
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {m.chips.map(c => (
-                    <span key={c} className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded-[6px] bg-white border border-thb-border text-thb-text-muted">{c}</span>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
       </div>
 
-      {/* ═══ BIOMETRIC DEVICES TABLE ═══ */}
-      <div className="thb-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-thb-border flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <div className="flex items-center gap-2">
-              <FiMonitor className="w-4 h-4 text-indigo-500" />
-              <h3 className="text-sm font-bold text-thb-text-primary m-0">Biometric devices</h3>
-              <span className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-full border ${devices.length ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-slate-50 text-slate-500 border-slate-200'}`}>
-                <i className="w-1.5 h-1.5 rounded-full bg-current" /> {onlineCount} of {devices.length || 0} online
-              </span>
-            </div>
-            <p className="text-xs text-thb-text-muted mt-0.5 mb-0">Registered face / finger terminals and their sync health</p>
-          </div>
-          <div className="flex gap-2">
-            <button onClick={syncNow} disabled={syncing}
-              className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-[12px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 disabled:opacity-50 transition-colors">
-              <FiRefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} /> {syncing ? 'Syncing…' : 'Sync now'}
-            </button>
-            <button onClick={() => toast('Add device flows through Attendance → Biometric Devices master', { icon: 'ℹ️' })}
-              className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-[12px] font-bold bg-indigo-500 text-white hover:bg-indigo-600 transition-colors">
-              <FiPlus className="w-3.5 h-3.5" /> Add device
-            </button>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse" style={{ minWidth: 760 }}>
-            <thead>
-              <tr className="bg-slate-50/70">
-                {['Device', 'Location', 'IP / Serial', 'Verification', 'Direction', 'Users', 'Status'].map(h => (
-                  <th key={h} className="px-4 py-2.5 text-[10.5px] font-extrabold uppercase tracking-wider text-thb-text-muted border-b border-thb-border whitespace-nowrap">{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {devices.map(d => {
-                const mins = relMinutes(d.lastSyncAt);
-                const online = mins != null && mins <= 15;
-                return (
-                  <tr key={d.id} className="border-b border-slate-100 last:border-0 hover:bg-indigo-50/30 transition-colors">
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <b className="text-[12.5px] text-thb-text-primary">{d.name || 'Unnamed device'}</b>
-                      <span className="block text-[10.5px] text-thb-text-muted font-mono">{d.vendor || '—'} · {d.model || d.serialNumber?.slice(0, 8) || '—'}</span>
-                    </td>
-                    <td className="px-4 py-3 text-[12px] text-thb-text-secondary whitespace-nowrap">
-                      {d.branch?.name || d.geofence?.name || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-[12px] font-mono text-thb-text-secondary whitespace-nowrap">
-                      {d.ipAddress || '—'}
-                      <span className="block text-[10.5px] text-thb-text-muted">{d.serialNumber || ''}</span>
-                    </td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold bg-slate-50 border border-thb-border rounded-full px-2 py-0.5 text-thb-text-secondary">
-                        <FiKey className="w-3 h-3" /> {d.verification || 'Face + Finger'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-[12px] text-thb-text-secondary whitespace-nowrap">{d.direction || 'In / Out'}</td>
-                    <td className="px-4 py-3 text-[12.5px] font-bold text-thb-text-primary whitespace-nowrap">{d._count?.enrollments ?? 0}</td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <span className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-1 rounded-full border ${online ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-red-50 text-red-600 border-red-100'}`}>
-                        <i className="w-1.5 h-1.5 rounded-full bg-current" /> {online ? 'Online' : 'Offline'}
-                      </span>
-                      <span className="block text-[10px] text-thb-text-muted mt-1">
-                        Synced {mins == null ? 'never' : `${mins} min ago`}
-                      </span>
-                    </td>
-                  </tr>
-                );
-              })}
-              {loaded && devices.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-sm text-thb-text-muted">
-                    <FiMonitor className="inline w-5 h-5 mr-1.5 mb-1 text-thb-text-muted/60" />
-                    No biometric devices registered yet — add one from the Biometric Devices master.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* ═══ DEVICE RULES ═══ */}
-      <div className="thb-card p-5">
-        <div className="flex items-center gap-2">
-          <FiSettings className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-sm font-bold text-thb-text-primary m-0">Device rules</h3>
-        </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
-          <div>
-            <b className="block text-[12.5px] text-thb-text-primary mb-2">Auto-sync logs every</b>
-            <div className="flex flex-wrap gap-1.5">
-              {SYNC_OPTIONS.map(o => (
-                <button key={o.v} onClick={() => setSyncMins(o.v)}
-                  className={`px-3 py-1.5 rounded-[9px] text-[12px] font-semibold border transition-colors ${syncMins === o.v ? 'bg-indigo-500 border-indigo-500 text-white' : 'border-thb-border bg-white text-thb-text-muted hover:border-indigo-200'}`}>
-                  {o.l}
+      {/* ═══ THE FOUR PUNCH-TYPE CARDS ═══ */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* ── SELFIE PUNCH ── */}
+        <PunchCard icon={<FiCamera className="w-5 h-5" />} accent="linear-gradient(135deg,#7c3aed,#a855f7)"
+          title="Selfie Punch" desc="Live webcam selfie verification for web punches"
+          on={selfieOn} onToggle={toggleSelfie}>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {SELFIE_LEVELS.map(l => {
+              const active = cfg?.selfieRequired === l.key;
+              return (
+                <button key={l.key} onClick={() => set('selfieRequired', l.key as Config['selfieRequired'])}
+                  className={`text-left rounded-[11px] border px-3 py-2 transition-colors ${active ? 'border-violet-300 bg-violet-50/60' : 'border-thb-border bg-white hover:border-violet-200'}`}>
+                  <b className="block text-[12px] text-thb-text-primary">{active && <FiCheck className="inline w-3 h-3 mr-1 text-violet-600" />}{l.title}</b>
+                  <span className="block text-[10px] text-thb-text-muted mt-0.5">{l.desc}</span>
                 </button>
-              ))}
-            </div>
+              );
+            })}
+          </div>
+          <div className="mt-3 space-y-1.5">
+            <b className="block text-[11.5px] text-thb-text-primary">If a selfie / location check fails</b>
+            {FALLBACKS.map(f => {
+              const active = cfg?.failedVerification === f.key;
+              return (
+                <button key={f.key} onClick={() => set('failedVerification', f.key as Config['failedVerification'])}
+                  className={`w-full text-left rounded-[10px] border px-3 py-1.5 transition-colors ${active ? 'border-violet-300 bg-violet-50/50' : 'border-thb-border bg-white hover:border-violet-200'}`}>
+                  <b className="block text-[11.5px] text-thb-text-primary">{active && <FiCheck className="inline w-3 h-3 mr-1 text-violet-600" />}{f.title}</b>
+                  <span className="block text-[9.5px] text-thb-text-muted">{f.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+        </PunchCard>
 
-            <div className="mt-5">
-              <b className="block text-[12.5px] text-thb-text-primary mb-2">Ignore duplicate punches within (min)</b>
-              <div className="flex flex-wrap gap-1.5">
+        {/* ── WEB PUNCH ── */}
+        <PunchCard icon={<FiWifi className="w-5 h-5" />} accent="linear-gradient(135deg,#2563eb,#38bdf8)"
+          title="Web Punch" desc="Punch in / out from the browser (Selfie Punch screen)"
+          on={webOn} onToggle={toggleWeb}>
+          <div className="flex gap-2 flex-wrap items-center">
+            <div className="flex-1 min-w-[180px]">
+              <b className="block text-[11.5px] text-thb-text-primary">IP / network restriction</b>
+              <span className="block text-[10px] text-thb-text-muted">Office web punches only from whitelisted networks</span>
+            </div>
+            <Toggle on={!!cfg?.ipRestriction} small onChange={v => set('ipRestriction', v)} label="IP restriction" />
+          </div>
+          <div className="mt-2.5 flex gap-2 flex-wrap items-center">
+            <input value={ipInput} onChange={e => setIpInput(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addIp(); } }}
+              placeholder="Add IP or CIDR, e.g. 192.168.10.0/24"
+              className="flex-1 min-w-[170px] rounded-[10px] border border-thb-border bg-white px-3 py-1.5 text-[12px] outline-none focus:border-sky-300" />
+            <button onClick={addIp}
+              className="inline-flex items-center gap-1.5 rounded-[10px] bg-sky-600 text-white px-3 py-1.5 text-[12px] font-bold hover:bg-sky-700 transition-colors">
+              <FiPlus className="w-3.5 h-3.5" /> Add IP
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {(cfg?.ipWhitelist || []).map(ip => (
+              <span key={ip} className="inline-flex items-center gap-1 text-[10.5px] font-mono font-semibold bg-sky-50 text-sky-700 border border-sky-100 rounded-full px-2.5 py-1">
+                <FiWifi className="w-3 h-3" /> {ip}
+                <button onClick={() => removeIp(ip)} className="text-sky-500 hover:text-red-500" aria-label={`Remove ${ip}`}><FiX className="w-3 h-3" /></button>
+              </span>
+            ))}
+            {cfg && cfg.ipWhitelist.length === 0 && <span className="text-[10.5px] text-thb-text-muted">No IPs whitelisted yet.</span>}
+          </div>
+          <div className="mt-3 pt-3 border-t border-thb-border flex items-center gap-3">
+            <div className="flex-1">
+              <b className="block text-[11.5px] text-thb-text-primary">Auto-bypass IP check on approved WFH / OD</b>
+              <span className="block text-[10px] text-thb-text-muted">Approved WFH or On-duty employees punch from any network</span>
+            </div>
+            <Toggle on={!!cfg?.autoBypassOnWfh} small onChange={v => set('autoBypassOnWfh', v)} label="Auto bypass on WFH" />
+          </div>
+          <div className="mt-2 pt-2 border-t border-thb-border flex items-center gap-3">
+            <div className="flex-1">
+              <b className="block text-[11.5px] text-thb-text-primary">Geo-fence (mobile app)</b>
+              <span className="block text-[10px] text-thb-text-muted">Mobile punches recorded only inside the office radius</span>
+            </div>
+            <Toggle on={!!cfg?.geofenceEnabled} small onChange={v => set('geofenceEnabled', v)} label="Geofence" />
+          </div>
+        </PunchCard>
+
+        {/* ── BIOMETRIC ── */}
+        <PunchCard icon={<FiKey className="w-5 h-5" />} accent="linear-gradient(135deg,#059669,#34d399)"
+          title="Biometric" desc="Office face / finger terminals — the default punch channel"
+          on={bioOn} onToggle={toggleBio}>
+          <div className="flex flex-wrap gap-1.5 mb-3">
+            <Chip on label="Face / finger / card" />
+            <Chip on label="Auto log sync" />
+            <Chip on label="Device health alerts" />
+          </div>
+          <div className="flex items-center gap-3 rounded-[10px] border border-thb-border px-3 py-2">
+            <FiClock className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div className="flex-1">
+              <b className="block text-[11.5px] text-thb-text-primary">Auto-sync logs every</b>
+              <div className="flex flex-wrap gap-1.5 mt-1">
+                {[1, 5, 15, 30, 60].map(v => (
+                  <button key={v} onClick={() => set('syncIntervalMinutes', v)}
+                    className={`px-2.5 py-1 rounded-[8px] text-[11px] font-semibold border transition-colors ${cfg?.syncIntervalMinutes === v ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-thb-border bg-white text-thb-text-muted hover:border-emerald-200'}`}>
+                    {v < 60 ? `${v} min` : '1 hour'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="mt-2.5 flex items-center gap-3 rounded-[10px] border border-thb-border px-3 py-2">
+            <FiShield className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div className="flex-1">
+              <b className="block text-[11.5px] text-thb-text-primary">Ignore duplicate punches within</b>
+              <div className="flex flex-wrap gap-1.5 mt-1">
                 {[1, 2, 5, 10, 15].map(v => (
-                  <button key={v} onClick={() => setDupMins(v)}
-                    className={`px-3 py-1.5 rounded-[9px] text-[12px] font-semibold border transition-colors ${dupMins === v ? 'bg-indigo-500 border-indigo-500 text-white' : 'border-thb-border bg-white text-thb-text-muted hover:border-indigo-200'}`}>
+                  <button key={v} onClick={() => set('duplicateWindowMinutes', v)}
+                    className={`px-2.5 py-1 rounded-[8px] text-[11px] font-semibold border transition-colors ${cfg?.duplicateWindowMinutes === v ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-thb-border bg-white text-thb-text-muted hover:border-emerald-200'}`}>
                     {v} min
                   </button>
                 ))}
               </div>
             </div>
           </div>
+          <div className="mt-2.5 space-y-2">
+            <div className="flex items-center gap-3">
+              <span className="w-8 h-8 rounded-[9px] bg-amber-50 text-amber-600 grid place-items-center shrink-0"><FiRepeat className="w-4 h-4" /></span>
+              <div className="flex-1">
+                <b className="block text-[11.5px] text-thb-text-primary">Anti-passback</b>
+                <span className="block text-[10px] text-thb-text-muted">Block a second &lsquo;In&rsquo; without an &lsquo;Out&rsquo;</span>
+              </div>
+              <Toggle on={!!cfg?.antiPassback} small onChange={v => set('antiPassback', v)} label="Anti passback" />
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="w-8 h-8 rounded-[9px] bg-sky-50 text-sky-600 grid place-items-center shrink-0"><FiAlertCircle className="w-4 h-4" /></span>
+              <div className="flex-1">
+                <b className="block text-[11.5px] text-thb-text-primary">Alert employee on missed punch</b>
+                <span className="block text-[10px] text-thb-text-muted">End-of-shift notification with a link to regularize</span>
+              </div>
+              <Toggle on={!!cfg?.missedPunchAlert} small onChange={v => set('missedPunchAlert', v)} label="Missed punch alert" />
+            </div>
+          </div>
+          <p className="text-[10px] text-thb-text-muted mt-2.5 mb-0">
+            {devices.length} device{devices.length === 1 ? '' : 's'} registered · managed from the Biometric Devices master
+          </p>
+        </PunchCard>
 
-          <div className="space-y-3">
-            <div className="flex items-center gap-3 rounded-[11px] border border-thb-border px-3 py-2.5">
-              <span className="w-9 h-9 rounded-[10px] bg-amber-50 text-amber-600 grid place-items-center shrink-0"><FiRepeat className="w-4 h-4" /></span>
-              <div className="flex-1">
-                <b className="block text-[12.5px] text-thb-text-primary">Anti-passback</b>
-                <span className="block text-[10.5px] text-thb-text-muted">Block a second &lsquo;In&rsquo; without an &lsquo;Out&rsquo; in between</span>
+        {/* ── QR CODE PUNCH ── */}
+        <PunchCard icon={<FiGrid className="w-5 h-5" />} accent="linear-gradient(135deg,#d97706,#fbbf24)"
+          title="QR Code Punch" desc="Scan the office QR code to punch in / out"
+          on={qrOn} onToggle={toggleQr}>
+          <div className="flex flex-wrap gap-1.5 mb-3">
+            <Chip on label="Rotating office QR" />
+            <Chip on label="Scan on entry & exit" />
+            <Chip on label="Office-only code" />
+          </div>
+          <div className="flex items-center gap-3 rounded-[10px] border border-thb-border px-3 py-2">
+            <FiRefreshCw className="w-4 h-4 text-amber-600 shrink-0" />
+            <div className="flex-1">
+              <b className="block text-[11.5px] text-thb-text-primary">QR code rotates every</b>
+              <div className="flex flex-wrap gap-1.5 mt-1">
+                {[1, 5, 10, 15, 30].map(v => (
+                  <button key={v} onClick={() => set('qrRotateMinutes', v)}
+                    className={`px-2.5 py-1 rounded-[8px] text-[11px] font-semibold border transition-colors ${cfg?.qrRotateMinutes === v ? 'bg-amber-500 border-amber-500 text-white' : 'border-thb-border bg-white text-thb-text-muted hover:border-amber-200'}`}>
+                    {v} min
+                  </button>
+                ))}
               </div>
-              <Toggle on={antiPassback} onChange={setAntiPassback} label="Anti passback" />
             </div>
-            <div className="flex items-center gap-3 rounded-[11px] border border-thb-border px-3 py-2.5">
-              <span className="w-9 h-9 rounded-[10px] bg-sky-50 text-sky-600 grid place-items-center shrink-0"><FiAlertCircle className="w-4 h-4" /></span>
-              <div className="flex-1">
-                <b className="block text-[12.5px] text-thb-text-primary">Alert employee on missed punch</b>
-                <span className="block text-[10.5px] text-thb-text-muted">Push / email at end of shift with a link to regularize</span>
-              </div>
-              <Toggle on={missedPunchAlert} onChange={setMissedPunchAlert} label="Missed punch alert" />
+          </div>
+          <p className="text-[10px] text-thb-text-muted mt-2.5 mb-0 flex items-start gap-1.5">
+            <FiInfo className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            Employees still need the QR punch permission below — enable it per employee in the matrix.
+          </p>
+        </PunchCard>
+      </div>
+
+      {/* ═══ EMPLOYEE PUNCH-TYPE LIST ═══ */}
+      <div className="thb-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-thb-border flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <FiUserCheck className="w-4 h-4 text-indigo-500" />
+              <h3 className="text-sm font-bold text-thb-text-primary m-0">Employees &amp; their punch types</h3>
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-600 border border-indigo-100">
+                <FiAlertTriangle className="w-3 h-3" /> Enforced on every punch
+              </span>
+              <span className="text-[11px] text-thb-text-muted">{perms.length} employees</span>
             </div>
-            <p className="text-[10.5px] text-thb-text-muted m-0 flex items-start gap-1.5">
-              <FiWifi className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              Rules apply at every device sync; the Publish changes button pushes them immediately.
-            </p>
+            <p className="text-xs text-thb-text-muted mt-0.5 mb-0">Who can punch with Web / Mobile / Biometric / QR — changes apply instantly.</p>
+          </div>
+          <div className="flex gap-2 items-center">
+            <div className="relative">
+              <FiSearch className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-thb-text-muted" />
+              <input value={permSearch} onChange={e => setPermSearch(e.target.value)}
+                placeholder="Search employee, ID, dept…"
+                className="rounded-[10px] border border-thb-border bg-white pl-8 pr-3 py-2 text-[12.5px] outline-none focus:border-indigo-300 w-[210px]" />
+            </div>
+            <button onClick={load} title="Reload"
+              className="w-9 h-9 grid place-items-center rounded-[10px] border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 transition-colors">
+              <FiRefreshCw className={`w-3.5 h-3.5 ${loaded ? '' : 'animate-pulse'}`} />
+            </button>
           </div>
         </div>
+
+        {/* quick counts per punch type */}
+        <div className="px-5 py-2.5 border-b border-thb-border flex gap-2 flex-wrap text-[11px] font-semibold">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 border border-sky-100"><FiWifi className="w-3 h-3" /> Web: {stats.web}</span>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100"><FiMapPin className="w-3 h-3" /> Mobile: {stats.mobile}</span>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-teal-50 text-teal-700 border border-teal-100"><FiKey className="w-3 h-3" /> Biometric: {stats.biometric}</span>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-100"><FiGrid className="w-3 h-3" /> QR: {stats.qr}</span>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-50 text-violet-700 border border-violet-100"><FiCamera className="w-3 h-3" /> Selfie mandatory: {stats.selfie}</span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse" style={{ minWidth: 760 }}>
+            <thead>
+              <tr className="bg-slate-50/70">
+                {['Employee', 'Web punch', 'Mobile app', 'Biometric device', 'QR code punch', 'Selfie required'].map(h => (
+                  <th key={h} className="px-4 py-2.5 text-[10.5px] font-extrabold uppercase tracking-wider text-thb-text-muted border-b border-thb-border whitespace-nowrap">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {filteredPerms.map(p => {
+                const busy = permBusy && permBusy.startsWith(p.id);
+                const fullName = `${p.firstName} ${p.lastName}`.trim() || p.email;
+                return (
+                  <tr key={p.id} className={`border-b border-slate-100 last:border-0 hover:bg-indigo-50/30 transition-colors ${busy ? 'opacity-60' : ''}`}>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <b className="text-[12.5px] text-thb-text-primary">{fullName}</b>
+                      <span className="block text-[10.5px] text-thb-text-muted">{p.employeeId || '—'} · {p.department || p.designation || '—'}</span>
+                    </td>
+                    <td className="px-4 py-3"><Toggle on={p.webCheckInEnabled} small label={`Web punch for ${fullName}`} onChange={v => patchPerm(p, 'webCheckInEnabled', v)} /></td>
+                    <td className="px-4 py-3"><Toggle on={p.mobileCheckInEnabled} small label={`Mobile punch for ${fullName}`} onChange={v => patchPerm(p, 'mobileCheckInEnabled', v)} /></td>
+                    <td className="px-4 py-3"><Toggle on={p.biometricPunchEnabled} small label={`Biometric punch for ${fullName}`} onChange={v => patchPerm(p, 'biometricPunchEnabled', v)} /></td>
+                    <td className="px-4 py-3"><Toggle on={p.qrPunchEnabled} small label={`QR punch for ${fullName}`} onChange={v => patchPerm(p, 'qrPunchEnabled', v)} /></td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <div className="inline-flex rounded-[10px] border border-thb-border overflow-hidden">
+                        {EMP_SELFIE.map(s => (
+                          <button key={s.key} disabled={busy} onClick={() => patchSelfie(p, s.key)}
+                            className={`px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${p.selfieRequired === s.key ? 'bg-indigo-500 text-white' : 'bg-white text-thb-text-muted hover:bg-slate-50'}`}>
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {loaded && filteredPerms.length === 0 && (
+                <tr><td colSpan={6} className="px-4 py-10 text-center text-sm text-thb-text-muted">
+                  {perms.length === 0 ? 'No active employees found.' : 'No employee matches this search.'}
+                </td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* ═══ END ACTION BUTTONS ═══ */}
+      <div className="thb-card px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-start gap-2 text-[11px] text-thb-text-muted">
+          <FiInfo className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+          <span>Card switches &amp; employee toggles above apply per employee at punch time; <b>Save &amp; sync</b> persists the master settings for the whole tenant.</span>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <button onClick={resetSaved} disabled={resetting}
+            className="inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2.5 text-[12.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 disabled:opacity-50 transition-colors">
+            <FiRotateCcw className="w-4 h-4" /> {resetting ? 'Reloading…' : 'Reset to saved'}
+          </button>
+          <button onClick={syncDevices} disabled={syncing}
+            className="inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2.5 text-[12.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 disabled:opacity-50 transition-colors">
+            <FiUpload className={`w-4 h-4 ${syncing ? 'animate-bounce' : ''}`} /> {syncing ? 'Syncing…' : 'Sync devices now'}
+          </button>
+          <button onClick={save} disabled={saving || !cfg}
+            className="inline-flex items-center gap-1.5 rounded-[10px] px-5 py-2.5 text-[12.5px] font-bold text-white shadow-md hover:brightness-105 disabled:opacity-50 transition-all"
+            style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
+            <FiSave className="w-4 h-4" /> {saving ? 'Saving…' : 'Save & sync'}
+          </button>
+        </div>
+      </div>
+
+      {/* ═══ APPROVALS HINT (pending fallback flows here) ═══ */}
+      <div className="thb-card px-5 py-3.5 flex items-center gap-3 flex-wrap">
+        <FiInbox className="w-4 h-4 text-amber-500" />
+        <span className="text-[11.5px] text-thb-text-secondary flex-1 min-w-[220px]">
+          Failed-verification punches land in the <b>Approvals inbox</b> (Attendance → Approvals) with the selfie preview when the fallback is set to &ldquo;Pending Manager Approval&rdquo;.
+        </span>
+        <span className="text-[10.5px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-100">
+          Fallback: {cfg?.failedVerification === 'block' ? 'Block punch' : 'Pending Manager Approval'}
+        </span>
       </div>
     </div>
   );

@@ -78,11 +78,14 @@ function fmtTimeHM(t?: string | null): string {
   if (!t) return '--:--';
   const d = new Date(t);
   if (isNaN(d.getTime())) return '--:--';
-  let h = d.getHours();
-  const m = String(d.getMinutes()).padStart(2, '0');
-  const ap = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return `${String(h).padStart(2, '0')}:${m} ${ap}`;
+  // Stored punch times are the employee's business wall-clock
+  // (Asia/Kolkata) — format in that zone so the viewer's browser
+  // timezone can't shift what the employee actually punched.
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
+  }).formatToParts(d);
+  const get = (type: string) => parts.find(p => p.type === type)?.value || '';
+  return `${get('hour')}:${get('minute')} ${get('dayPeriod')}`;
 }
 
 function hm(minutes?: number | null): string {
