@@ -226,7 +226,7 @@ export default function SettingsPage() {
                 {departments.map((d: string) => <option key={d} value={d}>{d}</option>)}
               </select>,
               <span key="pr" className="mono">{s.prefix}{s.startingNumber}{s.suffix}</span>,
-              <Toggle key="m" on={s.allowManualOverride} onChange={() => setSettings(p) => { const idSeries = [...p.idSeries]; idSeries[i] = { ...s, allowManualOverride: !s.allowManualOverride }; return { ...p, idSeries }; }} />,
+              <Toggle key="m" on={s.allowManualOverride} onChange={() => setSettings(p => { const idSeries = [...p.idSeries]; idSeries[i] = { ...s, allowManualOverride: !s.allowManualOverride }; return { ...p, idSeries }; })} />,
               <Btn key="del" small variant="ghost" icon="trash" onClick={() => setSettings(p => ({ ...p, idSeries: p.idSeries.filter((_, idx) => idx !== i) }))} />,
             ])}
           />

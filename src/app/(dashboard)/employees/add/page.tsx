@@ -4,7 +4,10 @@ import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
   Grid, Section, Radio, Check, Dropzone, LockedInput, Modal, toast,
-  getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions, useCompanyInfo, useRoles, useLeavePolicies, apiUrl,
+  getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
+  useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
+  useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
+  useDesignationsByDepartment, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -99,6 +102,13 @@ export default function AddEmployeePage() {
   const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const leavePolicies = useLeavePolicies();
+  const companies = useCompanies();
+  const shifts = useShifts();
+  const holidayCalendars = useHolidayCalendars();
+  const attendancePolicies = useAttendancePolicies();
+  const vendors = useVendors();
+  const subDeptOptions = useSubDepartments(f.dept, deptObjs);
+  const desigOptions = useDesignationsByDepartment(f.dept, deptObjs, desigObjs);
   const { managers } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
   const { roles } = useRoles();
@@ -144,11 +154,12 @@ export default function AddEmployeePage() {
     setSubmitting(true);
     try {
       const officialEmail = f.workEmail || `${f.first.toLowerCase()}.${f.last.toLowerCase()}@${(companyName || 'marqaitech').toLowerCase().replace(/[^a-z]/g, '')}.com`;
-      // BUG-01 fix: Resolve department/designation/branch IDs from the selected names
+      // BUG-01 fix: Resolve department/designation/branch/company IDs from the selected names
       // so the API gets UUIDs directly instead of relying on name resolution.
       const deptObj = deptObjs.find(d => d.name === f.dept);
       const desigObj = desigObjs.find(d => d.title === f.desig);
       const branchObj = branchObjs.find(b => b.name === f.branch);
+      const companyObj = companies.find(c => c.name === f.entity);
       const payload = {
         employeeId: empId,
         salutation: f.salutation,
@@ -172,6 +183,7 @@ export default function AddEmployeePage() {
         branch: f.branch,
         branchId: branchObj?.id, // BUG-01: send UUID directly
         company: f.entity,
+        companyId: companyObj?.id, // Send company UUID directly
         plant: f.plant,
         posting: f.posting,
         costCentre: f.cc,
@@ -332,12 +344,12 @@ export default function AddEmployeePage() {
                 <DD value={f.dept} onChange={set('dept')} options={deptNames.length ? deptNames : ['Software Development', 'Quality Assurance', 'Operations', 'Human Resources', 'Finance', 'Management']} err={bad('dept')} placeholder="Select department" />
                 <Err show={bad('dept')}>Required</Err>
               </Field>
-              {/* BUG-04: Sub Department is now OPTIONAL, populated based on selected Department */}
+              {/* Sub Department — now loaded from API (child departments) */}
               <Field label="Sub Department" hint="Optional · based on department">
-                <DD value={f.subDept} onChange={set('subDept')} options={f.dept === 'Software Development' ? ['Platform', 'Web', 'Mobile', 'DevOps'] : f.dept === 'Operations' ? ['Production', 'Logistics', 'Stores', 'Maintenance'] : ['General']} disabled={!f.dept} placeholder="Select if applicable" />
+                <DD value={f.subDept} onChange={set('subDept')} options={subDeptOptions.length > 0 ? subDeptOptions : ['General']} disabled={!f.dept} placeholder="Select if applicable" />
               </Field>
               <Field label="Designation" req hint={f.dept ? `Showing roles in ${f.dept}` : 'Select a department first'}>
-                <DD value={f.desig} onChange={set('desig')} options={desigNames.length ? desigNames : ['Senior Developer', 'QA Analyst', 'Operations Executive', 'HR Executive']} disabled={!f.dept} err={bad('desig')} placeholder="Select designation" />
+                <DD value={f.desig} onChange={set('desig')} options={desigOptions.length > 0 ? desigOptions : (desigNames.length ? desigNames : ['Senior Developer', 'QA Analyst', 'Operations Executive', 'HR Executive'])} disabled={!f.dept} err={bad('desig')} placeholder="Select designation" />
                 <Err show={bad('desig')}>Required</Err>
               </Field>
               <Field label="Grade" req>
@@ -361,7 +373,7 @@ export default function AddEmployeePage() {
             <Grid cols={3}>
               {(f.type === 'Contract' || f.type === 'Casual') && (
                 <Field label="Contractor" req>
-                  <DD value={f.contractor} onChange={set('contractor')} options={CONTRACTORS} err={bad('contractor')} placeholder="Contractor master" />
+                  <DD value={f.contractor} onChange={set('contractor')} options={vendors.length > 0 ? vendors.map(v => v.name) : CONTRACTORS} err={bad('contractor')} placeholder="Select vendor/contractor" />
                 </Field>
               )}
               {['Contract', 'Casual', 'Apprentice', 'Consultant'].includes(f.type) && (
@@ -390,7 +402,7 @@ export default function AddEmployeePage() {
                 <DD value={f.plant} onChange={set('plant')} options={['Plant 1 — Hyderabad (Unit I)', 'Plant 2 — Pune (Unit II)']} placeholder="Select if applicable" />
               </Field>
               <Field label="Company / Legal Entity" req hint={f.entity ? `ID prefix: ${f.entity.slice(0, 2).toUpperCase()}` : 'No default — HR must select'}>
-                <DD value={f.entity} onChange={set('entity')} options={companyName ? [companyName, 'Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'] : ['Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP']} err={bad('entity')} placeholder="Select company" />
+                <DD value={f.entity} onChange={set('entity')} options={companies.length > 0 ? companies.map(c => c.name) : (companyName ? [companyName, 'Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'] : ['Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'])} err={bad('entity')} placeholder="Select company" />
                 <Err show={bad('entity')}>Map the employee to a company</Err>
               </Field>
               <Field label="Branch / Work Location" req>
@@ -537,9 +549,9 @@ export default function AddEmployeePage() {
               <Field label="Leave Policy" hint={leavePolicies.length ? `${leavePolicies.length} policies available` : 'Loading policies…'}>
                 <DD value={f.leave} onChange={set('leave')} options={leavePolicies.length ? leavePolicies.map(p => p.name) : ['Standard Leave 2026', 'Intern Leave', 'Contract Leave']} placeholder="Select leave policy" />
               </Field>
-              <Field label="Attendance Policy"><DD value={f.attendance} onChange={set('attendance')} options={['Office — Biometric', 'Hybrid — Geo-fence', 'Remote — Web Check-in']} /></Field>
-              <Field label="Shift"><DD value={f.shift} onChange={set('shift')} options={['General (9:30–18:30)', 'Morning (6:00–15:00)', 'Night (21:00–6:00)', 'Flexible']} /></Field>
-              <Field label="Holiday Calendar"><DD value={f.holiday} onChange={set('holiday')} options={['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']} /></Field>
+              <Field label="Attendance Policy"><DD value={f.attendance} onChange={set('attendance')} options={attendancePolicies.length > 0 ? attendancePolicies.map(p => p.name) : ['Office — Biometric', 'Hybrid — Geo-fence', 'Remote — Web Check-in']} placeholder="Select attendance policy" /></Field>
+              <Field label="Shift"><DD value={f.shift} onChange={set('shift')} options={shifts.length > 0 ? shifts.map(s => s.name) : ['General (9:30–18:30)', 'Morning (6:00–15:00)', 'Night (21:00–6:00)', 'Flexible']} placeholder="Select shift" /></Field>
+              <Field label="Holiday Calendar"><DD value={f.holiday} onChange={set('holiday')} options={holidayCalendars.length > 0 ? holidayCalendars : ['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']} placeholder="Select holiday calendar" /></Field>
               <Field label="Approval Workflow" span={2}><DD value={f.workflow} onChange={set('workflow')} options={['Default onboarding (Manager → HR)', 'HR only', 'Manager → HR → Dept Head']} /></Field>
               {/* BUG-08: Dynamic Asset Allocation — HR can add custom asset types */}
               <Field label="Asset Allocation" span={3} hint="Click assets to allocate · type below to add a new asset type">

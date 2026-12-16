@@ -200,6 +200,131 @@ export function useAssetCategories() {
   }, []);
   return assets;
 }
+
+// ─── Master data hooks for Add Employee dropdowns ───
+
+// Hook to load companies (legal entities) from /api/companies
+export function useCompanies() {
+  const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/companies?limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.companies || d.data || [];
+        setCompanies(list.map((x: any) => ({ id: x.id, name: x.name || x.legalName || '' })).filter((x: any) => x.name));
+      })
+      .catch(() => {});
+  }, []);
+  return companies;
+}
+
+// Hook to load shifts from /api/shifts
+export function useShifts() {
+  const [shifts, setShifts] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/shifts?limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.shifts || d.data || [];
+        setShifts(list.map((x: any) => ({ id: x.id, name: x.name || x.title || '' })).filter((x: any) => x.name));
+      })
+      .catch(() => {});
+  }, []);
+  return shifts;
+}
+
+// Hook to load holiday calendars from /api/holidays (returns unique holiday list names)
+export function useHolidayCalendars() {
+  const [holidays, setHolidays] = useState<string[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/holidays?limit=500'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.holidays || d.data || [];
+        // Extract unique holiday list/calendar names
+        const calSet = new Set<string>();
+        list.forEach((x: any) => {
+          if (x.name) calSet.add(x.name);
+          if (x.type) calSet.add(x.type);
+          if (x.region) calSet.add(`India — ${x.region}`);
+        });
+        const arr = Array.from(calSet);
+        setHolidays(arr.length > 0 ? arr : ['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']);
+      })
+      .catch(() => {});
+  }, []);
+  return holidays;
+}
+
+// Hook to load attendance policy rules from /api/attendance-policy-rules
+export function useAttendancePolicies() {
+  const [policies, setPolicies] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/attendance-policy-rules?limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.data || d.rules || d.policies || [];
+        setPolicies(list.map((x: any) => ({ id: x.id, name: x.name || x.title || '' })).filter((x: any) => x.name));
+      })
+      .catch(() => {});
+  }, []);
+  return policies;
+}
+
+// Hook to load vendors (contractors) from /api/vendors
+export function useVendors() {
+  const [vendors, setVendors] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/vendors?limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.vendors || d.data || [];
+        setVendors(list.map((x: any) => ({ id: x.id, name: x.name || x.companyName || '' })).filter((x: any) => x.name));
+      })
+      .catch(() => {});
+  }, []);
+  return vendors;
+}
+
+// Hook to load sub-departments (child departments) for a given department
+export function useSubDepartments(departmentName: string, departments: { id: string; name: string }[]) {
+  const [subDepts, setSubDepts] = useState<string[]>([]);
+  useEffect(() => {
+    if (!departmentName) { setSubDepts([]); return; }
+    // Try to find child departments via the API
+    const dept = departments.find(d => d.name === departmentName);
+    if (!dept) { setSubDepts(['General']); return; }
+    fetch(apiUrl(`/api/departments?limit=500`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.data || d.departments || [];
+        // Find departments whose parentDepartmentId matches the selected department
+        const children = list.filter((x: any) => x.parentDepartmentId === dept.id);
+        if (children.length > 0) {
+          setSubDepts(children.map((x: any) => x.name).filter(Boolean));
+        } else {
+          // No child departments — show a general option
+          setSubDepts(['General']);
+        }
+      })
+      .catch(() => setSubDepts(['General']));
+  }, [departmentName, departments]);
+  return subDepts;
+}
+
+// Hook to load designations filtered by department
+export function useDesignationsByDepartment(departmentName: string, departments: { id: string; name: string }[], allDesignations: { id: string; title: string; departmentId?: string }[]) {
+  const [filtered, setFiltered] = useState<string[]>([]);
+  useEffect(() => {
+    if (!departmentName) { setFiltered([]); return; }
+    const dept = departments.find(d => d.name === departmentName);
+    if (!dept) { setFiltered(allDesignations.map(d => d.title)); return; }
+    // Filter designations by the selected department's ID
+    const matches = allDesignations.filter(d => d.departmentId === dept.id);
+    setFiltered(matches.length > 0 ? matches.map(d => d.title) : allDesignations.map(d => d.title));
+  }, [departmentName, departments, allDesignations]);
+  return filtered;
+}
 export function useEmployeeOptions() {
   const [empOptions, setEmpOptions] = useState<string[]>([]);
   const [managers, setManagers] = useState<string[]>([]);
