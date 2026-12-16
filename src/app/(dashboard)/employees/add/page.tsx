@@ -7,14 +7,17 @@ import {
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
-  useDesignationsByDepartment, apiUrl,
+  useDesignationsByDepartment, useApprovalWorkflows, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
 // ─── Constants ───
-const EMP_TYPES = ['Permanent', 'Contract', 'Casual', 'Apprentice', 'Intern', 'Trainee', 'Consultant', 'Part-time'];
+// BUG-19: Added 'Probation' employment type
+const EMP_TYPES = ['Permanent', 'Probation', 'Contract', 'Casual', 'Apprentice', 'Intern', 'Trainee', 'Consultant', 'Part-time'];
 const SUB_TYPES: Record<string, string[]> = {
-  Permanent: ['Employee', 'Worker'], 'Part-time': ['Employee', 'Worker'],
+  Permanent: ['Employee', 'Worker'],
+  Probation: ['Employee', 'Worker'], // BUG-19: Probation sub-types
+  'Part-time': ['Employee', 'Worker'],
   Contract: ['Employee', 'Apprentice', 'Worker', 'Trainee'], Casual: ['Worker'], Apprentice: ['Apprentice'],
   Trainee: ['Graduate Trainee', 'Diploma Trainee', 'ITI Trainee'], Intern: ['Intern'], Consultant: ['Consultant'],
 };
@@ -109,6 +112,7 @@ export default function AddEmployeePage() {
   const vendors = useVendors();
   const subDeptOptions = useSubDepartments(f.dept, deptObjs);
   const desigOptions = useDesignationsByDepartment(f.dept, deptObjs, desigObjs);
+  const approvalWorkflows = useApprovalWorkflows();
   const { managers } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
   const { roles } = useRoles();
@@ -259,8 +263,26 @@ export default function AddEmployeePage() {
         setSubmitting(false);
         return;
       }
+      // BUG-15/16: Use the actual saved employee ID from the API response
+      const savedEmployeeId = data.employeeId || data.employee?.employeeId || empId;
+      const savedEmployeeDbId = data.employeeDbId || data.employee?.id || null;
+
+      // BUG-20: For 'Save & Add Another', confirm the save before resetting
+      if (mode === 'another') {
+        toast(`Employee saved · ${savedEmployeeId}`, 'blue');
+        // Reset the form for the next employee
+        setF(INIT);
+        setTried(false);
+        setDone(null);
+        setSubmitting(false);
+        // Show a brief confirmation that the previous employee was saved
+        setTimeout(() => toast('Ready for next employee', 'blue'), 500);
+        return;
+      }
+
       setDone({
-        id: data.employeeId || empId,
+        id: savedEmployeeId,
+        dbId: savedEmployeeDbId,
         mode,
         name,
         email: f.email,
@@ -268,7 +290,7 @@ export default function AddEmployeePage() {
         invitation: data.invitation || null,
         message: data.message || null,
       });
-      toast(data.message || `Employee created · ${data.employeeId || empId}`);
+      toast(data.message || `Employee created · ${savedEmployeeId}`);
     } catch (e: any) {
       toast(`Error: ${e.message || 'Failed to create employee'}`, 'red');
     } finally {
@@ -385,7 +407,8 @@ export default function AddEmployeePage() {
               {['Trainee', 'Apprentice', 'Intern'].includes(f.type) && (
                 <Field label="Trainee / Training End Date" req hint="365 days from DOJ (editable)"><input type="date" className="inp" value={f.traineeEnd} onChange={ev('traineeEnd')} /></Field>
               )}
-              {['Permanent', 'Part-time', 'Trainee'].includes(f.type) && (
+              {/* BUG-19: Probation type also gets probation period fields */}
+              {['Permanent', 'Probation', 'Part-time', 'Trainee'].includes(f.type) && (
                 <>
                   <Field label="Probation Period" hint="Starts from date of joining"><DD value={f.probDays} onChange={set('probDays')} options={['90', '180', '365']} /></Field>
                   <Field label="Confirmation Date" hint="Auto-calculated"><div className="locked"><Icon name="calendar" size={13} /><span>{f.doj && f.probDays ? new Date(new Date(f.doj).getTime() + parseInt(f.probDays) * 86400000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Needs date of joining'}</span></div></Field>
@@ -552,7 +575,10 @@ export default function AddEmployeePage() {
               <Field label="Attendance Policy"><DD value={f.attendance} onChange={set('attendance')} options={attendancePolicies.length > 0 ? attendancePolicies.map(p => p.name) : ['Office — Biometric', 'Hybrid — Geo-fence', 'Remote — Web Check-in']} placeholder="Select attendance policy" /></Field>
               <Field label="Shift"><DD value={f.shift} onChange={set('shift')} options={shifts.length > 0 ? shifts.map(s => s.name) : ['General (9:30–18:30)', 'Morning (6:00–15:00)', 'Night (21:00–6:00)', 'Flexible']} placeholder="Select shift" /></Field>
               <Field label="Holiday Calendar"><DD value={f.holiday} onChange={set('holiday')} options={holidayCalendars.length > 0 ? holidayCalendars : ['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']} placeholder="Select holiday calendar" /></Field>
-              <Field label="Approval Workflow" span={2}><DD value={f.workflow} onChange={set('workflow')} options={['Default onboarding (Manager → HR)', 'HR only', 'Manager → HR → Dept Head']} /></Field>
+              {/* BUG-22: Approval Workflow is now dynamic from the workflow-config API */}
+              <Field label="Approval Workflow" span={2} hint={approvalWorkflows.length ? `${approvalWorkflows.length} workflows configured` : 'Configure in Approval Workflows'}>
+                <DD value={f.workflow} onChange={set('workflow')} options={approvalWorkflows.length > 0 ? approvalWorkflows.map(w => `${w.name} (${w.tierCount} level${w.tierCount > 1 ? 's' : ''})`) : ['Default onboarding (Manager → HR)', 'HR only', 'Manager → HR → Dept Head']} placeholder="Select approval workflow" />
+              </Field>
               {/* BUG-08: Dynamic Asset Allocation — HR can add custom asset types */}
               <Field label="Asset Allocation" span={3} hint="Click assets to allocate · type below to add a new asset type">
                 <Chips options={assetOptions} value={f.assets} onChange={set('assets')} />
@@ -683,16 +709,37 @@ export default function AddEmployeePage() {
             </div>
           )}
 
-          {/* BUG-10: Show email delivery status */}
+          {/* BUG-10/17: Show email delivery status + resend option */}
           {done.invitation && (
             <div style={{ marginTop: 8, padding: '10px 14px', background: done.invitation.emailSent ? '#f0fdf4' : '#fef2f2', border: `1px solid ${done.invitation.emailSent ? '#10b981' : '#ef4444'}`, borderRadius: 8 }}>
               <div className="row g8" style={{ alignItems: 'center' }}>
                 <Icon name={done.invitation.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation.emailSent ? '#16a34a' : '#ef4444' }} />
                 <span className="sm strong">
-                  {done.invitation.emailSent ? 'Invitation email delivered to personal email' : 'Email delivery failed'}
+                  {done.invitation.emailSent ? 'Invitation email delivered to personal email' : 'Email delivery failed — credentials generated but email not sent'}
                 </span>
               </div>
               {done.invitation.emailError && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitation.emailError}</div>}
+              {!done.invitation.emailSent && done.dbId && (
+                <div style={{ marginTop: 8 }}>
+                  <Btn small icon="send" onClick={async () => {
+                    try {
+                      const res = await fetch(apiUrl('/api/employees/invitations'), {
+                        method: 'POST',
+                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ employeeId: done.dbId, resend: true }),
+                      });
+                      const data = await res.json().catch(() => ({}));
+                      if (res.ok) {
+                        toast('Invitation resent successfully', 'blue');
+                      } else {
+                        toast(`Resend failed: ${data.error || 'Unknown error'}`, 'red');
+                      }
+                    } catch (e: any) {
+                      toast(`Resend failed: ${e.message}`, 'red');
+                    }
+                  }}>Resend Invitation Email</Btn>
+                </div>
+              )}
             </div>
           )}
 

@@ -919,6 +919,28 @@ export async function POST(request: Request) {
     (body as any).branchId = resolvedBranchId;
     (body as any).companyId = resolvedCompanyId;
 
+    // ─── BUG-18: Resolve leave policy name to ID ───
+    // The form sends the leave policy name as `leavePolicy`, but the Employee
+    // schema stores `leavePolicyId`. Resolve the name to an ID here.
+    const leavePolicyName = (body as any).leavePolicy;
+    let resolvedLeavePolicyId = (body as any).leavePolicyId;
+    if (!resolvedLeavePolicyId && leavePolicyName) {
+      try {
+        const policy = await db.leavePolicyRule.findFirst({
+          where: { name: leavePolicyName },
+          select: { id: true },
+        });
+        if (policy) {
+          resolvedLeavePolicyId = policy.id;
+          (body as any).leavePolicyId = policy.id;
+        }
+      } catch { /* non-fatal — leavePolicyRule table may not exist */ }
+    }
+
+    // ─── BUG-22: Resolve approval workflow name ───
+    // The form sends the workflow name — store it as-is in the audit log.
+    // The actual workflow config is loaded from EmployeeWorkflowConfig when needed.
+
     // ─── Only pick fields that exist in the Employee schema ───
     // The employee form sends MANY extra fields (pfNumber, pfUAN, esiNumber,
     // professionalTaxNumber, lwfNumber, foreignCitizenship*, previousEmployer*,
@@ -1785,14 +1807,22 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           employee,
+          employeeId: employee.employeeId, // BUG-15/16: explicitly include employeeId for the frontend
+          employeeDbId: employee.id, // internal DB ID
           ...(invitationResult ? {
             invitation: invitationResult,
             message: sendInvitation === 'now'
-              ? 'Employee created and invitation sent'
+              ? (invitationResult.emailSent
+                ? 'Employee created and invitation email sent'
+                : invitationResult.emailError
+                ? 'Employee created — email delivery failed (credentials generated)'
+                : 'Employee created and invitation sent')
               : sendInvitation === 'schedule'
               ? 'Employee created, invitation scheduled'
               : 'Employee created',
-          } : {}),
+          } : {
+            message: 'Employee created',
+          }),
         },
         { status: 201, headers: corsHeaders() }
       );

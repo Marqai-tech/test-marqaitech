@@ -325,6 +325,26 @@ export function useDesignationsByDepartment(departmentName: string, departments:
   }, [departmentName, departments, allDesignations]);
   return filtered;
 }
+
+// BUG-22: Hook to load approval workflows from the workflow-config API
+export function useApprovalWorkflows() {
+  const [workflows, setWorkflows] = useState<{ id: string; name: string; type: string; tierCount: number }[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/employees/workflow-config'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.configs || [];
+        setWorkflows(list.map((c: any) => ({
+          id: c.id,
+          name: c.name || c.workflowType || 'Unnamed Workflow',
+          type: c.workflowType || 'unknown',
+          tierCount: c.parsedConfig?.tiers?.length || 0,
+        })));
+      })
+      .catch(() => {});
+  }, []);
+  return workflows;
+}
 export function useEmployeeOptions() {
   const [empOptions, setEmpOptions] = useState<string[]>([]);
   const [managers, setManagers] = useState<string[]>([]);

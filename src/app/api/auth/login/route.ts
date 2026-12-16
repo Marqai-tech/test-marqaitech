@@ -697,7 +697,21 @@ export async function POST(request: Request) {
           if (!hasEmployee) {
             for (const searchDb of [postLoginDataDb, platformDb]) {
               try {
-                const emp = await searchDb.employee.findFirst({ where: { email: loginUser.email }, select: { id: true } });
+                // BUG-15: Search by official email OR personal email.
+                // When HR creates an employee with "Create & Send Invite", the
+                // User account is created with the personal email as username.
+                // The Employee record has the official email in `email` and
+                // the personal email in `personalEmail`. We need to match
+                // against both so the employee can log in.
+                const emp = await searchDb.employee.findFirst({
+                  where: {
+                    OR: [
+                      { email: loginUser.email },
+                      { personalEmail: loginUser.email },
+                    ],
+                  },
+                  select: { id: true },
+                });
                 if (emp) {
                   await searchDb.employee.update({
                     where: { id: emp.id },
