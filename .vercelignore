@@ -10,3 +10,11 @@ upload
 scripts/task130-assets
 scripts/manual_assets
 *.wmf
+# Heavy folders never needed by the build (added after Request Entity Too
+# Large failures — public/downloads alone is 341MB).
+node_modules
+.next
+.git
+public/downloads
+test-shots
+pgdata
