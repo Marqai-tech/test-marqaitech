@@ -20,14 +20,15 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 
 import { useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import {
   FiFileText, FiDownload, FiMail, FiPhone, FiMapPin, FiCalendar,
-  FiBriefcase, FiStar, FiClock, FiBookOpen, FiAward, FiLoader,
-  FiAlertCircle, FiArrowUp,
+  FiBriefcase, FiStar, FiClock, FiBookOpen, FiAward,
+  FiAlertCircle,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { BackButton } from '@/components/hrms/BackButton';
+import '../../interview-mocks.css';
 
 function getAuthHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
@@ -81,8 +82,8 @@ const SEC_TITLE = 'text-[10px] font-extrabold uppercase tracking-[0.8px] text-sl
 
 /* ── Helpers ── */
 const AVATAR_COLORS = [
-  'from-violet-500 to-indigo-600', 'from-cyan-500 to-teal-600', 'from-amber-500 to-orange-600',
-  'from-green-500 to-emerald-600', 'from-rose-500 to-red-600', 'from-sky-500 to-blue-600',
+  'from-violet-500 to-green-600', 'from-cyan-500 to-green-600', 'from-amber-500 to-orange-600',
+  'from-green-500 to-emerald-600', 'from-rose-500 to-red-600', 'from-green-500 to-green-600',
 ];
 function initials(name?: string | null): string {
   return (name || '?').split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase() || '?';
@@ -119,6 +120,7 @@ function fmtMoney(v: number | null | undefined, currency?: string | null): strin
 }
 
 export default function CandidateProfilePage() {
+  const router = useRouter();
   const params = useParams<{ id: string }>();
   const interviewId = params?.id || '';
 
@@ -126,11 +128,10 @@ export default function CandidateProfilePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  /* Resume streaming — Blob URL (Chrome blocks PDF data: URLs). */
+  /* Resume streaming — Blob URL for the Download action (the VIEW action now
+     routes to the resume-only page; Chrome blocks PDF data: URLs). */
   const [resumeBlobUrl, setResumeBlobUrl] = useState<string | null>(null);
-  const [resumeLoading, setResumeLoading] = useState(false);
   const [resumeError, setResumeError] = useState('');
-  const [resumeOpen, setResumeOpen] = useState(false);
 
   /* ── Load the profile ── */
   useEffect(() => {
@@ -190,36 +191,21 @@ export default function CandidateProfilePage() {
     }
   };
 
-  /* ── Auto-open the resume as soon as the profile loads (full screen page —
-     the interviewer should see the document immediately, not hunt for it) ── */
-  useEffect(() => {
-    if (loading || !profile) return;
-    if (!profile.resumeAvailable || !profile.applicationId) return;
-    let cancelled = false;
-    queueMicrotask(async () => {
-      setResumeOpen(true);
-      setResumeLoading(true);
-      const ok = await loadResumeBlob(false);
-      if (!cancelled && !ok) setResumeOpen(false);
-      if (!cancelled) setResumeLoading(false);
-    });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, profile?.applicationId, profile?.resumeAvailable]);
+  /* ── ZAI-Handoff (2026-12): the resume NO LONGER opens inline on the
+     profile. "View Resume" navigates to the resume-ONLY full page at
+     /interviews/candidate/[id]/resume with a return link back here. The
+     auto-open effect below was removed with it — the profile stays a clean,
+     full-width prep view per candidate-profile.html. ── */
 
-  const toggleResume = async () => {
-    if (resumeOpen) { setResumeOpen(false); return; }
-    setResumeOpen(true);
-    if (resumeBlobUrl) return;
-    setResumeLoading(true);
-    await loadResumeBlob(false);
-    setResumeLoading(false);
+  const toggleResume = () => {
+    // Route to the resume-only page (Back link there returns to this profile)
+    router.push(`/interviews/candidate/${encodeURIComponent(String(profile?.applicationId || interviewId))}/resume`);
   };
 
   const displayName = profile?.name || 'Candidate';
 
   return (
-    <div className="space-y-4">
+    <div className="interview-mock fullmain space-y-4">
       {/* Back — returns to the PREVIOUS screen (Interview Management list,
           My Interviews tab, or the standalone My Interviews page) */}
       <div>
@@ -234,7 +220,7 @@ export default function CandidateProfilePage() {
       </div>
 
       {/* ── Header card — identity at a glance ── */}
-      <div className={`${CARD_CLS} p-5`}>
+      <div className={`${CARD_CLS} p-5 profilehead`}>
         {loading ? (
           <div className="flex items-center gap-4">
             <span className="w-16 h-16 rounded-2xl bg-slate-100 animate-pulse" />
@@ -264,7 +250,7 @@ export default function CandidateProfilePage() {
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5 mt-2">
                   {profile?.appliedRole && (
-                    <span className="inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10.5px] font-extrabold text-teal-700">Applied: {profile.appliedRole}</span>
+                    <span className="inline-flex items-center rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-[10.5px] font-extrabold text-green-700">Applied: {profile.appliedRole}</span>
                   )}
                   {profile?.totalExperience != null && Number(profile.totalExperience) >= 0 && (
                     <span className="inline-flex rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-[10.5px] font-extrabold text-green-700">{fmtExp(profile.totalExperience)}</span>
@@ -281,12 +267,12 @@ export default function CandidateProfilePage() {
                 </div>
               </div>
             </div>
-            {/* resume actions — always visible in the header */}
+            {/* resume actions — View Resume opens the resume-ONLY page */}
             {profile?.resumeAvailable && profile?.applicationId ? (
               <div className="flex gap-2 shrink-0">
-                <button onClick={toggleResume} disabled={resumeLoading} className={BTN_PRI}>
-                  {resumeLoading ? <FiLoader className="w-3.5 h-3.5 animate-spin" /> : <FiFileText className="w-3.5 h-3.5" />}
-                  {resumeOpen ? 'Hide Resume' : 'View Resume'}{profile.resumeFormat ? ` (${profile.resumeFormat})` : ''}
+                <button onClick={toggleResume} className={BTN_PRI}>
+                  <FiFileText className="w-3.5 h-3.5" />
+                  View Resume{profile.resumeFormat ? ` (${profile.resumeFormat})` : ''}
                 </button>
                 <button onClick={() => loadResumeBlob(true)} className={BTN_GHOST}>
                   <FiDownload className="w-3.5 h-3.5" /> Download
@@ -305,7 +291,7 @@ export default function CandidateProfilePage() {
       ) : error ? null : profile ? (
         /* ── Full-screen body: details on the left, resume on the right (sticky).
             On mobile the resume comes FIRST — it is the centerpiece. ── */
-        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(420px,44%)] gap-4 items-start">
+        <div className="profilelayout grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(420px,44%)] gap-4 items-start">
 
           {/* ═══ left column — the complete profile ═══ */}
           <div className="space-y-4 order-2 xl:order-1 min-w-0">
@@ -465,7 +451,8 @@ export default function CandidateProfilePage() {
             )}
           </div>
 
-          {/* ═══ right column — the resume, big and sticky ═══ */}
+          {/* ═══ right column — prep shortcuts (resume lives on its own page
+               per candidate-resume.html; nothing expands inline here) ═══ */}
           <div className="space-y-4 order-1 xl:order-2 xl:sticky xl:top-4 min-w-0">
             {profile.resumeAvailable && profile.applicationId ? (
               <div className={`${CARD_CLS} overflow-hidden`}>
@@ -479,43 +466,13 @@ export default function CandidateProfilePage() {
                       )}
                     </div>
                   </div>
-                  <div className="flex gap-2 shrink-0">
-                    <button onClick={toggleResume} disabled={resumeLoading} className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-[7px] border border-slate-300 bg-white text-[10.5px] font-bold text-slate-600 hover:bg-slate-100 transition disabled:opacity-50">
-                      {resumeLoading ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiFileText className="w-3 h-3" />}
-                      {resumeOpen ? 'Hide' : 'View'}
-                    </button>
-                    <button onClick={() => loadResumeBlob(true)} className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-[7px] bg-green-50 border border-green-200 text-green-700 text-[10.5px] font-bold hover:bg-green-100 transition">
-                      <FiDownload className="w-3 h-3" /> Download
-                    </button>
-                  </div>
                 </div>
-                {resumeError && (
-                  <p className="px-4 py-2 text-[11.5px] font-semibold text-red-600 bg-red-50 border-b border-red-100">{resumeError}</p>
-                )}
-                <div className="p-3 bg-slate-50/50">
-                  {resumeOpen ? (
-                    resumeBlobUrl ? (
-                      <iframe
-                        src={resumeBlobUrl}
-                        title={`${displayName} resume`}
-                        className="h-[72vh] min-h-[420px] w-full rounded-xl border border-slate-200 bg-white"
-                      />
-                    ) : resumeLoading ? (
-                      <div className="flex h-[420px] items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-[12.5px] font-semibold text-slate-500 gap-2">
-                        <FiLoader className="w-4 h-4 animate-spin" /> Loading resume…
-                      </div>
-                    ) : (
-                      <div className="flex h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-[12px] font-semibold text-slate-400">
-                        Resume preview unavailable
-                      </div>
-                    )
-                  ) : (
-                    <button onClick={toggleResume} className="flex h-[160px] w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-white text-slate-500 hover:border-green-400 hover:text-green-700 transition">
-                      <FiArrowUp className="w-3 h-3" />
-                      <span className="text-[12.5px] font-bold">Click to view the resume</span>
-                      <span className="text-[10.5px]">{profile.resumeFormat || 'PDF'}</span>
-                    </button>
-                  )}
+                <div className="p-4 bg-white">
+                  <button onClick={toggleResume} className="flex h-[150px] w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50/50 text-slate-500 hover:border-green-400 hover:text-green-700 transition">
+                    <FiFileText className="w-6 h-6" />
+                    <span className="text-[12.5px] font-bold">View Resume</span>
+                    <span className="text-[10.5px]">Opens the resume page · {profile.resumeFormat || 'PDF'}</span>
+                  </button>
                 </div>
               </div>
             ) : (

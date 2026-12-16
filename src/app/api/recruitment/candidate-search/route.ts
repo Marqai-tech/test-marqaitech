@@ -98,6 +98,15 @@ export async function GET(request: NextRequest) {
   if (!decoded || (decoded as any).kind === 'candidate') {
     return NextResponse.json({ error: 'Candidate tokens cannot access this endpoint' }, { status: 403, headers: CORS });
   }
+  // ─── 2026-12 (user requirement): candidate search is restricted ───
+  // Only HR/Admin roles and recruiters may search candidates. Other staff
+  // roles (employee, manager, finance, ...) are rejected — candidate
+  // details are visible only to the assigned recruiter + HR/admin.
+  const SEARCH_HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+  const searchRole = String((decoded as Record<string, unknown>).role || '');
+  if (!SEARCH_HR_ROLES.includes(searchRole) && searchRole !== 'recruiter') {
+    return NextResponse.json({ error: 'Only HR/Admin or recruiters can search candidates' }, { status: 403, headers: CORS });
+  }
 
   try {
     const url = new URL(request.url);
@@ -137,6 +146,23 @@ export async function GET(request: NextRequest) {
     } else {
       // Default: exclude rejected candidates
       where.status = { not: 'rejected' };
+    }
+
+    // ─── 2026-12 (user requirement): recruiter ownership scoping ───
+    // A recruiter only sees candidates of the requisitions assigned to THEM
+    // (applications carry recruiterId, stamped at apply time / re-stamped at
+    // assignment). HR/Admin/tenant admin keep the full company view; other
+    // recruiters never see another recruiter's candidates.
+    const jwtRole = String((decoded as Record<string, unknown>).role || '');
+    const jwtUserId = String((decoded as Record<string, unknown>).userId || '');
+    if (jwtRole === 'recruiter' && jwtUserId) {
+      try {
+        await db.$executeRawUnsafe(`ALTER TABLE "JobApplication" ADD COLUMN IF NOT EXISTS "recruiterId" TEXT`);
+        where.recruiterId = jwtUserId;
+      } catch {
+        // un-synced DB — fail closed: recruiter sees nothing rather than everything
+        where.recruiterId = '__none__';
+      }
     }
 
     // Fetch applications with their resume parse + job posting context.

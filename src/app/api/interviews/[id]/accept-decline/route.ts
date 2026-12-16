@@ -6,7 +6,7 @@
  * Body:
  *   { action: 'accept' | 'decline' | 'request_reschedule', reason?: string, userId: string }
  */
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
@@ -143,6 +143,9 @@ export async function POST(
     ) as any[];
     const interview = interviewRows[0];
 
+    // Email and HR notifications can involve slow SMTP/API calls. Run them
+    // after the response so the panel member sees their saved status promptly.
+    after(async () => {
     // Candidate notification is sent only when EVERY assigned interviewer has
     // accepted the interview. One pending interviewer = still pending for HR;
     // the candidate hears nothing until panel acceptance is complete.
@@ -231,6 +234,7 @@ export async function POST(
         }
       }
     } catch {}
+    });
 
     // Audit log
     await db.auditLog.create({

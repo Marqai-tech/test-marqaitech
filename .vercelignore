@@ -1,0 +1,12 @@
+# Excludes non-runtime folders from Vercel CLI deployments.
+# Verified (2026-12-15): nothing under these paths is imported by src/,
+# served by Next.js (only public/ is served), or used by the build command
+# in vercel.json (which needs only scripts/gen-missing-tables.py,
+# scripts/schema-sync.js and scripts/tenant-schema-sync.js).
+skills
+docs
+download
+upload
+scripts/task130-assets
+scripts/manual_assets
+*.wmf

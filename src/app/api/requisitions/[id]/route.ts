@@ -203,8 +203,8 @@ const REQUISITION_EVENT_LABELS: Record<string, string> = {
   REQUISITION_RECRUITER_ASSIGNED: 'Recruiter assigned — they now own this requisition',
   REQUISITION_SUBMITTED: 'Submitted for review',
   REQUISITION_RESUBMITTED: 'Resubmitted after changes',
-  REQUISITION_TIER_APPROVED: 'Approved (tier)',
-  REQUISITION_APPROVED: 'Approved',
+  REQUISITION_TIER_APPROVED: 'Approved',
+  REQUISITION_APPROVED: 'Fully approved',
   REQUISITION_REJECTED: 'Rejected',
   REQUISITION_RETURNED: 'Returned for changes',
   REQUISITION_EDITED: 'Requisition edited',
@@ -230,7 +230,12 @@ function parseRequisitionHistoryNote(details: unknown): string {
       return String(obj?.note || obj?.reason || obj?.comments || '');
     } catch { /* fall through to text parsing */ }
   }
-  const m = raw.match(/^([A-Za-z_ ]+)\s+requisition\s+\S+\s*(?:—|-|:)?\s*(.*)$/);
+  // BUG-REQ-HISTORY-NOTE (QA 2026-12): the PATCH-route entries are written as
+  // "LABEL — requisition REQ-XXXX — note" (em-dash after the label), but the
+  // regex only matched "LABEL requisition REQ-XXXX — note" — so approval,
+  // rejection and return reasons silently disappeared from the requisition
+  // timeline. Allow the optional dash/colon separator after the label too.
+  const m = raw.match(/^([A-Za-z_ ]+?)\s*(?:—|-|:)?\s+requisition\s+\S+\s*(?:—|-|:)?\s*(.*)$/);
   if (m && m[2]) {
     const tail = m[2].trim();
     // The tail often just repeats the action name (e.g. "submit") — drop it.
@@ -431,6 +436,15 @@ export async function GET(
       }
     } catch { /* non-fatal */ }
 
+    // BUG-REQ-DETAIL-NEXTTIER (QA 2026-12): the requisition detail screen pins
+    // its Approve / Return / Reject bar to requisition.nextTier — but this
+    // route only returned nextTier at the TOP level of the payload, so
+    // requisition.nextTier stayed null and approvers (HR / Finance / manager)
+    // saw NO approval buttons at all even though the API said eligible: true.
+    // Attach the resolved tier onto the requisition object too; the top-level
+    // field is kept for backwards compatibility with older clients.
+    (requisition as { nextTier?: unknown }).nextTier = nextTier;
+
     return NextResponse.json({ requisition, approvalHistory, nextTier }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Get requisition error:', error);
@@ -454,7 +468,7 @@ export async function PATCH(
     const { action, comments, departmentId, designationId, positionType, numberOfOpenings,
             employmentType, skillsRequired, experienceRequired, qualification,
             salaryBudget, priority, expectedJoiningDate, reason, interviewPlan,
-            grade, shiftTimings, branchId, shiftId } = body;
+            grade, shiftTimings, branchId, shiftId, hiringManagerId } = body;
     // 2026-12: Finance return-for-correction payload — the tier approver may
     // attach the budget fields they want changed along with the return.
     const returnFieldsInput = (body.returnFields && typeof body.returnFields === 'object') ? body.returnFields : null;
@@ -561,6 +575,14 @@ export async function PATCH(
     if (body.positionTitle !== undefined) (updateData as any).positionTitle = body.positionTitle || null;
     if (reason !== undefined) (updateData as any).reason = reason || null;
 
+    // 2026-12 (user requirement): the Hiring-manager dropdown lets the requester
+    // raise/edit the requisition on behalf of ANY department head. Validate the
+    // id (must be an existing user) before storing.
+    if (hiringManagerId !== undefined && hiringManagerId && String(hiringManagerId) !== existing.hiringManagerId) {
+      const hm = await db.user.findUnique({ where: { id: String(hiringManagerId) }, select: { id: true } }).catch(() => null);
+      if (hm) updateData.hiringManagerId = String(hiringManagerId);
+    }
+
     // Phase 3 fix: Only allow field edits if requester or admin AND status is draft/returned
     if (Object.keys(updateData).length > 0 && !action) {
       if (!isRequester && !isHr) {
@@ -611,6 +633,12 @@ export async function PATCH(
         }
         if (currentStatus !== 'draft' && currentStatus !== 'returned') {
           return NextResponse.json({ error: `Cannot submit: current status is ${currentStatus}` }, { status: 400, headers: corsHeaders() });
+        }
+        // QA-EDGE-DATE (2026-12): same future-date guard as POST — a past
+        // tentative joining date becomes a job closing date that is already
+        // expired on publish day.
+        if (existing.expectedJoiningDate && new Date(existing.expectedJoiningDate).getTime() < Date.now()) {
+          return NextResponse.json({ error: 'Tentative joining date must be in the future — edit the requisition before submitting' }, { status: 400, headers: corsHeaders() });
         }
         updateData.approvalStatus = 'pending';
         updateData.status = 'open';
@@ -778,6 +806,32 @@ export async function PATCH(
         updateData.assignedAt = new Date();
         updateData.assignedBy = decoded.userId;
         // Keep approvedBy/approvedAt untouched — the approval record stays.
+        // ─── Re-stamp EXISTING applications to the new recruiter ───
+        // The posting may already hold candidates (HR posted before assigning,
+        // or the requisition was re-assigned). Every application of this
+        // requisition's postings must be stamped with the assigned recruiter's
+        // userId so ONLY they (plus HR/Admin) see those candidates — other
+        // recruiters never do. Covers postings linked via JobPosting.requisitionId
+        // AND the legacy Requisition.jobPostingId back-link.
+        try {
+          await db.$executeRawUnsafe(`ALTER TABLE "JobApplication" ADD COLUMN IF NOT EXISTS "recruiterId" TEXT`);
+          const postingRows = await db.$queryRawUnsafe(
+            `SELECT DISTINCT jp."id" FROM "JobPosting" jp
+              WHERE jp."requisitionId" = $1
+                 OR jp."id" = (SELECT r2."jobPostingId" FROM "Requisition" r2 WHERE r2."id" = $1 AND r2."jobPostingId" IS NOT NULL)`,
+            existing.id,
+          ) as Array<{ id: string }>;
+          const postingIds = postingRows.map((p) => String(p.id)).filter(Boolean);
+          if (postingIds.length > 0) {
+            const stamped = await db.jobApplication.updateMany({
+              where: { jobPostingId: { in: postingIds } },
+              data: { recruiterId: recruiterUserId },
+            });
+            if (stamped.count > 0) console.log(`[assign_recruiter] re-stamped ${stamped.count} application(s) to recruiter ${recruiterUserId} for requisition ${existing.id}`);
+          }
+        } catch (restampErr) {
+          console.error('[assign_recruiter] application re-stamp failed (non-fatal):', restampErr);
+        }
       }
 
       else {
@@ -846,8 +900,24 @@ export async function PATCH(
       auditAction = prevApprovalStatus === 'returned' ? 'REQUISITION_RESUBMITTED' : 'REQUISITION_SUBMITTED';
     } else if (action === 'approve' || action === 'hr_approve' || action === 'finance_approve') {
       auditAction = updateData.approvalStatus === 'budget_approved' ? 'REQUISITION_APPROVED' : 'REQUISITION_TIER_APPROVED';
-      const doneTier = updateData.approvalStatus ? (STATUS_TO_TIER_INDEX[String(updateData.approvalStatus)] ?? 0) : 0;
-      auditNote = doneTier > 0 ? `Tier ${doneTier} of ${effectiveTotalTiers} approved` : '';
+      // Fix-2 (2026-12): the history entry names WHO approved in the
+      // user's wording — "HR Approved" / "Finance Approved", not the vague
+      // "Approved (tier)". The tier that just signed is tierIdxDone (the
+      // tier the approval was waiting on before this call advanced it).
+      // BUG-REQ-AUDIT-REF (QA 2026-12): this used `currentStatus`, which is
+      // scoped inside the action-dispatch block — ReferenceError → the PATCH
+      // returned 500 AFTER the approval had already committed, so the UI
+      // showed a stale step and the audit history lost the approval entry.
+      // Use prevApprovalStatus (same pre-action status, outer scope).
+      const tierIdxDone = STATUS_TO_TIER_INDEX[prevApprovalStatus] ?? 0;
+      const approvingTier = effectiveTiers[tierIdxDone];
+      const approvingLabel = approvingTier ? (approvingTier.label || approvingTier.approverType) : '';
+      const doneForm = approvingLabel
+        ? (/approval$/i.test(approvingLabel) ? approvingLabel.replace(/approval$/i, 'Approved') : `${approvingLabel} approved`)
+        : `Tier ${tierIdxDone + 1}`;
+      auditNote = updateData.approvalStatus === 'budget_approved'
+        ? `${doneForm} — all ${effectiveTotalTiers} approval steps complete`
+        : `${doneForm} — next: ${(effectiveTiers[tierIdxDone + 1]?.label || 'posting')}`;
     } else if (action === 'reject' || action === 'hr_reject' || action === 'finance_reject') {
       auditAction = 'REQUISITION_REJECTED';
       auditNote = String(updateData.rejectionReason || comments || '');
@@ -880,16 +950,21 @@ export async function PATCH(
         const empName = decoded.name || decoded.email || 'Approver';
 
         // ─── 2026-12: notify the assigned recruiter ───
+        // BUG-REC-ASSIGN-NOTIF (QA 2026-12): this previously dispatched the
+        // 'recruitment.requisition.submitted' template ("Please review and
+        // approve, reject, or return it") to the recruiter — an instruction
+        // the recruiter cannot act on and that pollutes their approval
+        // filters. Use the dedicated recruiter-assignment event instead.
         if (action === 'assign_recruiter' && updateData.assignedRecruiterId) {
           await dispatchNotification({
             tenantId: decoded.tenantId as string,
             module: 'recruitment',
-            eventKey: 'recruitment.requisition.submitted',
+            eventKey: 'recruitment.requisition.recruiter_assigned',
             recipients: [{ userId: String(updateData.assignedRecruiterId) }],
             vars: {
               Requisition_Title: `${(requisition as any).designation?.title || existing.requisitionId} (${existing.requisitionId})`,
               Department: (requisition as any).department?.name || '—',
-              Requested_By: empName,
+              Assigned_By: empName,
             },
             entity: { type: 'requisition', id, link: '/requisitions' },
             origin: request.headers.get('origin') || undefined,
@@ -919,7 +994,15 @@ export async function PATCH(
             }
           }
           else if (action === 'hr_reject' || action === 'finance_reject') { notifTitle = 'Requisition Rejected'; notifMsg = `Your requisition ${existing.requisitionId} was rejected. Reason: ${comments || 'N/A'}`; }
-          else if (action === 'return') { notifTitle = 'Requisition Returned for Correction'; notifMsg = `Your requisition ${existing.requisitionId} was returned. Please review and resubmit. Comments: ${comments || 'N/A'}`; }
+          else if (action === 'return') {
+            notifTitle = 'Requisition Returned for Correction';
+            // 2026-12 (user requirement): the returned notification leads with
+            // the PROPOSED BUDGET (old → new) instead of a comment block.
+            const rb = returnFieldsInput?.proposedBudget ? String(returnFieldsInput.proposedBudget) : '';
+            notifMsg = rb
+              ? `Your requisition ${existing.requisitionId} was returned. Proposed budget: ${existing.salaryBudget || 'not set'} → ${rb}. Please update the budget and resubmit.`
+              : `Your requisition ${existing.requisitionId} was returned. Please update the proposed budget and resubmit.`;
+          }
           else if (action === 'submit') { notifTitle = 'Requisition Submitted'; notifMsg = `Your requisition ${existing.requisitionId} has been submitted for HR approval.`; }
 
           if (notifTitle) {

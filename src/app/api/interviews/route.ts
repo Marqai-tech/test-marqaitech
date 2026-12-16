@@ -1039,6 +1039,28 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: `Decision must be one of: ${validDecisions.join(', ')}` }, { status: 400, headers: corsHeaders() });
       }
 
+      // ─── TIMING GATE (sign-off req): the consolidated final feedback is a
+      // post-interview action — it can only be sent on/after the scheduled
+      // date & time of the interview, never before it takes place.
+      {
+        const ivRows = await db.$queryRawUnsafe(
+          `SELECT "date", "time" FROM "Interview" WHERE "id" = $1 LIMIT 1`,
+          id,
+        ).catch(() => [] as any[]) as any[];
+        const iv = ivRows[0];
+        if (!iv) {
+          return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+        }
+        const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+        const gate = gateInterviewStart({ date: iv.date, time: iv.time });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            { error: gate.message || 'This interview has not taken place yet — final feedback is only available at/after the scheduled time.' },
+            { status: 423, headers: corsHeaders() },
+          );
+        }
+      }
+
       // ─── FEEDBACK GATE: every panel member must have submitted feedback ───
       // HR can only send the consolidated feedback to the candidate once the
       // panel is done — e.g. 2 interviewers → both feedbacks received; a
@@ -1228,6 +1250,24 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: 'Cannot mark a cancelled interview as completed' }, { status: 400, headers: corsHeaders() });
       }
 
+      // ─── TIMING GATE (sign-off req): an interview can only be marked
+      // completed on/after its scheduled date & time — a tomorrow interview
+      // cannot be "held and completed" today. Server-side enforced.
+      {
+        const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+        const gate = gateInterviewStart({ date: existingRows[0].date, time: existingRows[0].time });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            {
+              error: gate.message
+                || 'This interview is not open yet — it can only be attended and marked completed at its scheduled date and time.',
+              startsInMs: gate.startsInMs,
+            },
+            { status: 423, headers: corsHeaders() },
+          );
+        }
+      }
+
       // 1) Set interview status = 'completed'
       await db.$executeRawUnsafe(
         `UPDATE "Interview" SET "status" = 'completed', "updatedAt" = NOW() WHERE "id" = $1`,
@@ -1389,6 +1429,29 @@ export async function PATCH(req: NextRequest) {
 
       if (candidateAttendance && !validCandidateAttendance.includes(candidateAttendance)) {
         return NextResponse.json({ error: `Invalid candidate attendance. Must be: ${validCandidateAttendance.join(', ')}` }, { status: 400, headers: corsHeaders() });
+      }
+
+      // ─── TIMING GATE (sign-off req): attendance can only be recorded
+      // on/after the scheduled start — no "attended" a tomorrow interview.
+      {
+        const ivRows = await db.$queryRawUnsafe(
+          `SELECT "date", "time", "status" FROM "Interview" WHERE "id" = $1 LIMIT 1`,
+          id,
+        ).catch(() => [] as any[]) as any[];
+        const iv = ivRows[0];
+        if (!iv) {
+          return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+        }
+        if (iv.status !== 'completed' && iv.status !== 'cancelled') {
+          const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+          const gate = gateInterviewStart({ date: iv.date, time: iv.time });
+          if (!gate.allowed) {
+            return NextResponse.json(
+              { error: gate.message || 'This interview has not started yet — attendance can only be recorded at/after the scheduled time.' },
+              { status: 423, headers: corsHeaders() },
+            );
+          }
+        }
       }
 
       if (candidateAttendance) {

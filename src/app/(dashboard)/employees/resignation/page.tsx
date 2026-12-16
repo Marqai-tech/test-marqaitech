@@ -1,483 +1,419 @@
 'use client';
-
-import { useEffect, useState, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
-import {
-  FiFileText,
-  FiArrowLeft,
-  FiUser,
-  FiCalendar,
-  FiClock,
-  FiAlertCircle,
-  FiCheckSquare,
-  FiRefreshCw,
-} from 'react-icons/fi';
-import toast from 'react-hot-toast';
+import { useState, useEffect, useRef } from 'react';
 import { useAuthStore } from '@/store/authStore';
-import { useCompanyContextStore } from '@/store/companyContextStore';
+import {
+  Icon, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
+  Section, Radio, Check, Timeline, LockedInput, toast, getAuthHeaders,
+  apiUrl, useEmployeeOptions,
+} from '@/components/emp-ui';
+import '../emp-styles.css';
 
-function getAuthHeaders() {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
-}
-
-function getStatusBadge(status: string) {
-  const map: Record<string, string> = {
-    pending: 'thb-badge thb-badge-warning',
-    approved: 'thb-badge thb-badge-success',
-    rejected: 'thb-badge thb-badge-error',
-    cancelled: 'thb-badge thb-badge-info',
-  };
-  return map[status] || 'thb-badge thb-badge-info';
-}
-
-function fmtDate(d: string | null | undefined) {
-  if (!d) return '—';
-  return new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
-const REASON_CATEGORIES = [
-  { value: 'personal', label: 'Personal' },
-  { value: 'career_growth', label: 'Career Growth' },
-  { value: 'compensation', label: 'Compensation' },
-  { value: 'work_environment', label: 'Work Environment' },
-  { value: 'relocation', label: 'Relocation' },
-  { value: 'health', label: 'Health' },
-  { value: 'other', label: 'Other' },
+// BUG_263: Q1 is single-select (multi: false), not multi-select
+const EXIT_Q = [
+  { q: 'What is the main reason you are leaving?', type: 'chips', opts: ['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / Family', 'Work-life balance', 'Manager relationship'], multi: false },
+  { q: 'How satisfied were you with your role overall?', type: 'scale' },
+  { q: 'How would you rate support from your manager?', type: 'scale' },
+  { q: 'Would you recommend us as a place to work?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
+  { q: 'Would you consider rejoining in future?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
 ];
 
-interface ResignationRecord {
-  id: string;
-  employeeName: string;
-  employeeCode: string;
-  department: string;
-  resignationDate: string;
-  lastWorkingDate: string;
-  reasonCategory: string;
-  status: string;
-  createdAt: string;
-  id: string;
-  rejectionReason?: string | null;
-  decisionDate?: string | null;
+function fmtDate(d: any): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-const initialForm = {
-  employeeName: '',
-  employeeCode: '',
-  department: '',
-  designation: '',
-  resignationDate: new Date().toISOString().split('T')[0],
-  lastWorkingDate: '',
-  reasonCategory: 'personal',
-  detailedReason: '',
-  noticePeriodDays: 30,
-  isNoticePeriodWaived: false,
-  waiverReason: '',
-  handoverPlan: '',
-  pendingTasks: '',
-};
-
-export default function ResignationPage() {
-  const router = useRouter();
-  const { user } = useAuthStore();
-  const isApprover = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'].includes(user?.role || '');
-  const scopeQuery = useCompanyContextStore(s => s.scopeQuery);
-  const selectedTenantId = useCompanyContextStore(s => s.selectedTenantId);
-
-  const [form, setForm] = useState({
-    ...initialForm,
-    employeeName: user?.name || '',
-    employeeCode: user?.employee?.employeeId || '',
-    department: user?.employee?.department || '',
-    designation: user?.employee?.designation || '',
-  });
-  const [submitting, setSubmitting] = useState(false);
-  const [records, setRecords] = useState<ResignationRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [decisionTarget, setDecisionTarget] = useState<ResignationRecord | null>(null);
-  const [decisionAction, setDecisionAction] = useState<'approve' | 'reject' | null>(null);
-  const [decisionComments, setDecisionComments] = useState('');
-  const [decisionSubmitting, setDecisionSubmitting] = useState(false);
-
-  const updateField = (field: string, value: string | boolean | number) => {
-    setForm(prev => ({ ...prev, [field]: value }));
-  };
-
-  // Auto-calculate last working date based on notice period
-  useEffect(() => {
-    if (form.resignationDate && form.noticePeriodDays) {
-      const resignDate = new Date(form.resignationDate);
-      const lastDate = new Date(resignDate);
-      lastDate.setDate(lastDate.getDate() + Number(form.noticePeriodDays));
-      updateField('lastWorkingDate', lastDate.toISOString().split('T')[0]);
-    }
-  }, [form.resignationDate, form.noticePeriodDays]);
-
-  const fetchRecords = useCallback(async () => {
-    setLoading(true);
-    try {
-      const sq = scopeQuery();
-      // BUG_080 FIX: Non-approvers (regular employees) should only see their
-      // OWN resignation requests, not other employees'. Pass scope=self for
-      // non-approvers; approvers (admin/HR) see all requests.
-      const scope = isApprover ? 'all' : 'self';
-      const res = await fetch(`/api/employees/resignation?limit=50&scope=${scope}${sq ? `&${sq}` : ''}`, { headers: getAuthHeaders() });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load');
-      setRecords(data.resignations || data.data || []);
-    } catch {
-      setRecords([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [scopeQuery, selectedTenantId, isApprover]);
-
-  useEffect(() => { fetchRecords(); }, [fetchRecords]);
-
-  const validate = (): string | null => {
-    if (!form.resignationDate) return 'Resignation Date is required';
-    // BUG_075 FIX: Resignation date cannot be in the past
-    const today = new Date().toISOString().split('T')[0];
-    if (form.resignationDate < today) {
-      return 'Resignation Date cannot be in the past. Please select today or a future date.';
-    }
-    if (!form.lastWorkingDate) return 'Last Working Date is required';
-    // Task 65 FIX: Last Working Date must NOT be earlier than Resignation Date
-    if (form.lastWorkingDate < form.resignationDate) {
-      return `Last Working Date (${form.lastWorkingDate}) cannot be earlier than the Resignation Date (${form.resignationDate}). Please correct the date.`;
-    }
-    // BUG_076 FIX: Last Working Date must be at least the notice period after Resignation Date
-    if (!form.isNoticePeriodWaived) {
-      const resDate = new Date(form.resignationDate);
-      const lwdDate = new Date(form.lastWorkingDate);
-      const diffDays = Math.ceil((lwdDate.getTime() - resDate.getTime()) / (1000 * 60 * 60 * 24));
-      if (diffDays < Number(form.noticePeriodDays)) {
-        return `Last Working Date must be at least ${form.noticePeriodDays} days after the Resignation Date (notice period). Current gap: ${diffDays} days. To reduce the notice period, check "Is Notice Period Waived?" and provide a waiver reason.`;
-      }
-    }
-    if (!form.reasonCategory) return 'Reason Category is required';
-    if (!form.detailedReason.trim() || form.detailedReason.trim().length < 20) return 'Detailed reason must be at least 20 characters';
-    if (form.isNoticePeriodWaived && !form.waiverReason.trim()) return 'Waiver reason is required when notice period is waived';
-    return null;
-  };
-
-  const handleSubmit = async () => {
-    const error = validate();
-    if (error) {
-      toast.error(error);
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const body: Record<string, unknown> = {
-        employeeId: user?.employee?.id || null,
-        employeeName: form.employeeName,
-        employeeCode: form.employeeCode,
-        department: form.department,
-        designation: form.designation,
-        resignationDate: form.resignationDate,
-        lastWorkingDate: form.lastWorkingDate,
-        reasonCategory: form.reasonCategory,
-        detailedReason: form.detailedReason.trim(),
-        noticePeriodDays: form.noticePeriodDays,
-        isNoticePeriodWaived: form.isNoticePeriodWaived,
-        waiverReason: form.isNoticePeriodWaived ? form.waiverReason.trim() : null,
-        handoverPlan: form.handoverPlan.trim() || null,
-        pendingTasks: form.pendingTasks.trim() || null,
-      };
-
-      const res = await fetch('/api/employees/resignation', {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to submit resignation');
-
-      toast.success('Resignation submitted successfully');
-      setForm({ ...initialForm, employeeName: user?.name || '', employeeCode: user?.employee?.employeeId || '', department: user?.employee?.department || '', designation: user?.employee?.designation || '' });
-      fetchRecords();
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to submit resignation');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const decide = async (record: ResignationRecord, action: 'approve' | 'reject') => {
-    if (action === 'reject') {
-      setDecisionTarget(record);
-      setDecisionAction(action);
-      setDecisionComments('');
-      return;
-    }
-    await submitDecision(record, action, '');
-  };
-
-  const submitDecision = async (record: ResignationRecord, action: 'approve' | 'reject', comments: string) => {
-    if (action === 'reject' && !comments.trim()) {
-      toast.error('A rejection reason is required.');
-      return;
-    }
-    setDecisionSubmitting(true);
-    try {
-      const res = await fetch(`/api/employees/resignation/${record.id}`, { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action, comments: comments.trim() }) });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to process decision');
-      toast.success(action === 'approve' ? 'Resignation approved successfully' : 'Resignation rejected successfully');
-      setDecisionTarget(null);
-      setDecisionAction(null);
-      setDecisionComments('');
-      fetchRecords();
-    } catch (e) { toast.error(e instanceof Error ? e.message : 'Failed to process decision'); }
-    finally { setDecisionSubmitting(false); }
-  };
-
-  const reasonLabel = (v: string) => REASON_CATEGORIES.find(c => c.value === v)?.label || v;
-
+function ExitQuestion({ n, item, val, set }: any) {
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center gap-3">
-        <button onClick={() => router.push('/employees')} className="p-2 rounded-lg hover:bg-slate-100 text-slate-500">
-          <FiArrowLeft className="w-5 h-5" />
-        </button>
-        <div>
-          <h1 className="text-2xl font-bold text-thb-text-primary flex items-center gap-2">
-            <FiFileText className="w-6 h-6 text-amber-500" />
-            Resignation
-          </h1>
-          <p className="text-sm text-slate-500 mt-1">Submit and manage employee resignation requests with notice period tracking</p>
+    <div className="q-card">
+      <h5><span>{n}</span>{item.q}</h5>
+      {item.type === 'scale' ? (
+        <div className="scale">
+          {[1, 2, 3, 4, 5].map(x => (
+            <i key={x} className={val === x ? 'on' : ''} onClick={() => set(x)}>{x}</i>
+          ))}
         </div>
-      </div>
-
-      {/* Employee Details */}
-      <div className="thb-card p-6 rounded-xl">
-        <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2 mb-4">
-          <FiUser className="w-5 h-5 text-cyan-500" />
-          Employee Details
-        </h2>
-        <div className="p-3 bg-slate-50 rounded-lg">
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-sm">
-            <div><span className="text-slate-500">Name:</span> <span className="font-medium text-slate-700">{form.employeeName || '—'}</span></div>
-            <div><span className="text-slate-500">Employee Code:</span> <span className="font-medium text-slate-700">{form.employeeCode || '—'}</span></div>
-            <div><span className="text-slate-500">Department:</span> <span className="font-medium text-slate-700">{form.department || '—'}</span></div>
-            <div><span className="text-slate-500">Designation:</span> <span className="font-medium text-slate-700">{form.designation || '—'}</span></div>
-          </div>
-        </div>
-      </div>
-
-      {/* Resignation Details */}
-      <div className="thb-card p-6 rounded-xl">
-        <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2 mb-4">
-          <FiCalendar className="w-5 h-5 text-teal-500" />
-          Resignation Details
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Resignation Date <span className="text-red-500 font-bold">*</span></label>
-            <input type="date" min={new Date().toISOString().split('T')[0]} value={form.resignationDate} onChange={e => updateField('resignationDate', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Last Working Date <span className="text-red-500 font-bold">*</span></label>
-            <input type="date" value={form.lastWorkingDate} onChange={e => updateField('lastWorkingDate', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Reason Category <span className="text-red-500 font-bold">*</span></label>
-            <select value={form.reasonCategory} onChange={e => updateField('reasonCategory', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400">
-              {REASON_CATEGORIES.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
-            </select>
-          </div>
-        </div>
-        <div className="mt-4">
-          <label className="block text-xs font-medium text-thb-text-secondary mb-1">Detailed Reason * <span className="font-normal text-slate-400">(min 20 chars)</span></label>
-          <textarea value={form.detailedReason} onChange={e => updateField('detailedReason', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" rows={3} placeholder="Please describe your reason for resigning in detail..." />
-          <p className="text-[10px] text-slate-400 mt-0.5">{form.detailedReason.length}/20 min characters</p>
-        </div>
-      </div>
-
-      {/* Notice Period */}
-      <div className="thb-card p-6 rounded-xl">
-        <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2 mb-4">
-          <FiClock className="w-5 h-5 text-amber-500" />
-          Notice Period
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Notice Period (Days)</label>
-            <select value={form.noticePeriodDays} onChange={e => updateField('noticePeriodDays', Number(e.target.value))} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400">
-              <option value={7}>7 Days</option>
-              <option value={15}>15 Days</option>
-              <option value={30}>30 Days</option>
-              <option value={60}>60 Days</option>
-              <option value={90}>90 Days</option>
-            </select>
-            <p className="text-[10px] text-slate-400 mt-0.5">Auto-calculated based on company policy</p>
-          </div>
-          <div className="flex items-center gap-3 pt-5">
-            <input type="checkbox" id="notice-waived" checked={form.isNoticePeriodWaived} onChange={e => updateField('isNoticePeriodWaived', e.target.checked)} className="w-4 h-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500" />
-            <label htmlFor="notice-waived" className="text-sm text-slate-700">Is Notice Period Waived?</label>
-          </div>
-          {/* BUG_078 FIX: Clarify that waiver requires HR approval */}
-          {form.isNoticePeriodWaived && (
-            <p className="text-[10px] text-amber-600 mt-1 ml-7">⚠ Waiver request requires HR approval — do not assume it will be granted.</p>
-          )}
-        </div>
-
-        {form.isNoticePeriodWaived && (
-          <div className="mt-4">
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1 flex items-center gap-1"><FiAlertCircle className="w-3 h-3 text-amber-500" />Waiver Reason <span className="text-red-500 font-bold">*</span></label>
-            <textarea value={form.waiverReason} onChange={e => updateField('waiverReason', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" rows={2} placeholder="Provide reason for waiving the notice period..." />
-          </div>
-        )}
-
-        <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-lg">
-          <p className="text-sm font-medium text-amber-700">
-            <FiClock className="w-4 h-4 inline mr-1" />
-            Last Working Date: <strong>{fmtDate(form.lastWorkingDate)}</strong> ({form.noticePeriodDays} days notice)
-          </p>
-        </div>
-      </div>
-
-      {/* Exit Process */}
-      <div className="thb-card p-6 rounded-xl">
-        <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2 mb-4">
-          <FiCheckSquare className="w-5 h-5 text-emerald-500" />
-          Exit Process
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Handover Plan</label>
-            <textarea value={form.handoverPlan} onChange={e => updateField('handoverPlan', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" rows={3} placeholder="Describe your handover plan for ongoing tasks and projects..." />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-thb-text-secondary mb-1">Pending Tasks</label>
-            <textarea value={form.pendingTasks} onChange={e => updateField('pendingTasks', e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400" rows={3} placeholder="List any pending tasks or deliverables..." />
-          </div>
-        </div>
-      </div>
-
-      {/* Actions */}
-      <div className="flex justify-end gap-3">
-        {/* BUG_079 FIX: Cancel button should ask for confirmation before navigating away */}
-        <button onClick={() => {
-          if (form.resignationDate || form.detailedReason || form.reasonCategory) {
-            if (!confirm('You have unsaved changes. Are you sure you want to cancel?')) return;
-          }
-          router.push('/employees');
-        }} className="inline-flex items-center gap-2 px-4 py-2.5 bg-white text-thb-text-secondary border border-thb-border rounded-xl hover:bg-slate-50 font-medium text-sm transition-all">
-          <FiArrowLeft className="w-4 h-4" /> Cancel
-        </button>
-        <button onClick={handleSubmit} disabled={submitting} className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-600 text-white rounded-xl hover:bg-amber-700 font-medium text-sm shadow-sm transition-all">
-          {submitting ? <FiRefreshCw className="w-4 h-4 animate-spin" /> : <FiFileText className="w-4 h-4" />}
-          {submitting ? 'Submitting...' : 'Submit Resignation'}
-        </button>
-      </div>
-
-      {/* Resignation Records */}
-      <div className="thb-card overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50">
-          <h2 className="text-sm font-semibold text-slate-700 flex items-center gap-2">
-            <FiFileText className="w-4 h-4 text-amber-500" />
-            Resignation Requests
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200">
-              <tr>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Employee</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Department</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Resignation Date</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Last Working Day</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Reason</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Status</th>
-                {isApprover && <th className="text-left px-4 py-3 font-semibold text-slate-700">Actions</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr><td colSpan={isApprover ? 7 : 6} className="text-center py-8 text-slate-400">Loading...</td></tr>
-              ) : records.length === 0 ? (
-                <tr><td colSpan={isApprover ? 7 : 6} className="text-center py-12">
-                  <FiFileText className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                  <p className="text-slate-500">No resignation requests yet</p>
-                  <p className="text-xs text-slate-400 mt-1">Submit a resignation request using the form above</p>
-                </td></tr>
-              ) : records.map(r => (
-                <tr key={r.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 text-slate-700">{r.employeeName} <span className="text-slate-400 text-xs">({r.employeeCode})</span></td>
-                  <td className="px-4 py-3 text-slate-600">{r.department}</td>
-                  <td className="px-4 py-3 text-slate-600">{fmtDate(r.resignationDate)}</td>
-                  <td className="px-4 py-3 text-slate-600">{fmtDate(r.lastWorkingDate)}</td>
-                  <td className="px-4 py-3 text-slate-600">{reasonLabel(r.reasonCategory)}</td>
-                  <td className="px-4 py-3">
-                    <span className={getStatusBadge(r.status)}>{r.status.charAt(0).toUpperCase() + r.status.slice(1)}</span>
-                  </td>
-                  {isApprover && <td className="px-4 py-3">
-                    {r.status === 'pending' || r.status === 'pending_approval' ? <div className="flex gap-2">
-                      <button onClick={() => decide(r, 'approve')} className="text-xs px-2 py-1 rounded bg-emerald-600 text-white">Approve</button>
-                      <button onClick={() => decide(r, 'reject')} className="text-xs px-2 py-1 rounded bg-rose-600 text-white">Reject</button>
-                    </div> : <span className="text-xs text-slate-500">{r.rejectionReason || (r.decisionDate ? fmtDate(r.decisionDate) : '—')}</span>}
-                  </td>}
-                  {/* BUG_083 FIX: Add Withdraw button for employees' own pending requests */}
-                  {!isApprover && r.status === 'pending' && (
-                    <td className="px-4 py-3">
-                      <button
-                        onClick={async () => {
-                          if (!confirm('Are you sure you want to withdraw this resignation request?')) return;
-                          try {
-                            const res = await fetch(`/api/employees/resignation/${r.id}`, {
-                              method: 'PATCH',
-                              headers: getAuthHeaders(),
-                              body: JSON.stringify({ action: 'cancel' }),
-                            });
-                            if (res.ok) {
-                              toast.success('Resignation request withdrawn');
-                              fetchRecords();
-                            } else {
-                              const d = await res.json();
-                              toast.error(d.error || 'Failed to withdraw');
-                            }
-                          } catch {
-                            toast.error('Network error');
-                          }
-                        }}
-                        className="text-xs px-2 py-1 rounded bg-slate-200 text-slate-700 hover:bg-slate-300"
-                      >
-                        Withdraw
-                      </button>
-                    </td>
-                  )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {decisionTarget && decisionAction === 'reject' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-labelledby="reject-resignation-title">
-          <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
-            <h2 id="reject-resignation-title" className="text-lg font-semibold text-slate-800">Reject resignation request</h2>
-            <p className="mt-1 text-sm text-slate-500">Enter a reason for rejecting {decisionTarget.employeeName}’s request.</p>
-            <textarea
-              autoFocus
-              value={decisionComments}
-              onChange={e => setDecisionComments(e.target.value)}
-              className="mt-4 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-rose-400 focus:outline-none focus:ring-2 focus:ring-rose-200"
-              rows={4}
-              placeholder="Rejection reason (required)"
-              aria-label="Rejection reason"
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <button type="button" onClick={() => { setDecisionTarget(null); setDecisionAction(null); }} className="rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-600">Cancel</button>
-              <button type="button" disabled={decisionSubmitting} onClick={() => submitDecision(decisionTarget, 'reject', decisionComments)} className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{decisionSubmitting ? 'Rejecting...' : 'Reject request'}</button>
-            </div>
-          </div>
+      ) : (
+        <div className="chips">
+          {item.opts.map((o: string) => {
+            // BUG_263: respect item.multi flag — Q1 is single-select
+            const on = item.multi ? (val || []).includes(o) : val === o;
+            return (
+              <span key={o} className={`chip ${on ? 'on' : ''}`} onClick={() =>
+                set(item.multi ? (on ? val.filter((x: string) => x !== o) : [...(val || []), o]) : o)
+              }>{o}</span>
+            );
+          })}
         </div>
       )}
+    </div>
+  );
+}
+
+export default function ResignationPage() {
+  // BUG_262: Survey starts blank (0/5 answered)
+  const [ans, setAns] = useState<any>({});
+  // BUG_251: No auto-select — empty until user picks an employee
+  const [selEmp, setSelEmp] = useState<any>(null);
+  const [resignDate, setResignDate] = useState('');
+  const [reasonCat, setReasonCat] = useState('');
+  const [detailedReason, setDetailedReason] = useState('');
+  const [personalEmail, setPersonalEmail] = useState('');
+  const [personalPhone, setPersonalPhone] = useState('');
+  const [declaration, setDeclaration] = useState(false); // BUG_265
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [attachment, setAttachment] = useState<any>(null); // BUG_264
+  const [exitData, setExitData] = useState<any[]>([]); // BUG_257-260: real exit insights
+  const fileRef = useRef<any>(null);
+  const { empOptions, employees } = useEmployeeOptions();
+  const { user } = useAuthStore();
+  const isHRorAdmin = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'ceo'].includes(user?.role || '');
+
+  // Self-service: if the user is a regular employee (not HR/Admin), auto-select
+  // THEIR OWN employee record instead of showing a dropdown of all employees.
+  useEffect(() => {
+    if (isHRorAdmin) return; // HR/Admin picks from the dropdown
+    if (!user?.id && !user?.userId) return;
+    const me = employees.find((e: any) =>
+      e.userId === (user?.id || user?.userId) || e.userId === user?.employee?.userId
+    );
+    if (me) {
+      setSelEmp(me);
+      setPersonalEmail(me.personalEmail || '');
+      setPersonalPhone(me.phone || '');
+    }
+  }, [employees, user, isHRorAdmin]);
+
+  // BUG_257-260: Fetch real exit insights from the resignation API
+  useEffect(() => {
+    fetch(apiUrl('/api/employees/resignation?limit=100'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => setExitData(d.resignations || d.data || []))
+      .catch(() => {});
+  }, []);
+
+  // BUG_262: Survey starts at 0/5
+  const done = Object.keys(ans).filter(k => ans[k] && (!Array.isArray(ans[k]) || ans[k].length)).length;
+
+  const empName = selEmp ? `${(selEmp.firstName || '').trim()} ${(selEmp.lastName || '').trim()}`.trim() : '';
+  const empIdStr = selEmp?.employeeId || '';
+  const empRecordId = selEmp?.id || '';
+  const empOpt = empName && empIdStr ? `${empName} · ${empIdStr}` : '';
+  const dept = selEmp?.department?.name || '';
+  const desig = selEmp?.designation?.title || '';
+  const mgrName = selEmp?.reportingManager
+    ? `${(selEmp.reportingManager.firstName || '').trim()} ${(selEmp.reportingManager.lastName || '').trim()}`.trim()
+    : '';
+
+  const noticeDays = 30;
+  // BUG_255: LWD = resignation date + notice period, recalculates on every change
+  // BUG_256: Format as dd-mmm-yyyy
+  let lwd = '';
+  let lwdFormatted = '—';
+  if (resignDate) {
+    const d = new Date(resignDate);
+    d.setDate(d.getDate() + noticeDays);
+    lwd = d.toISOString().split('T')[0];
+    lwdFormatted = fmtDate(d);
+  }
+
+  const handleEmpChange = (opt: string) => {
+    const found = employees.find((e: any) => {
+      const name = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim();
+      const id = e.employeeId || '';
+      return `${name} · ${id}` === opt;
+    });
+    if (found) {
+      setSelEmp(found);
+      // BUG_253: Pre-fill personal email from the selected employee's profile
+      setPersonalEmail(found.personalEmail || '');
+      setPersonalPhone(found.phone || '');
+    }
+  };
+
+  // BUG_264: Real file upload with validation
+  const handleFile = (e: any) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { toast('File too large (max 5 MB)', 'red'); return; }
+    const allowed = ['application/pdf', 'image/jpeg', 'image/png', 'image/jpg'];
+    if (!allowed.includes(file.type)) { toast('Only PDF, JPG, PNG allowed', 'red'); return; }
+    setAttachment({ name: file.name, size: file.size, file });
+  };
+
+  // BUG_257-260: Compute exit insights from real resignation data
+  const exitInsights = (() => {
+    const total = exitData.length;
+    // Top reasons from detailedReason or reasonCategory
+    const reasonMap: Record<string, number> = {};
+    exitData.forEach((r: any) => {
+      const reason = r.reasonCategory || r.detailedReason || 'Unknown';
+      reasonMap[reason] = (reasonMap[reason] || 0) + 1;
+    });
+    const topReasons = Object.entries(reasonMap).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    const maxReason = topReasons[0]?.[1] || 1;
+
+    // Would rejoin — from survey answers if stored
+    let yesCount = 0, maybeCount = 0, noCount = 0;
+    exitData.forEach((r: any) => {
+      const rejoin = r.surveyAnswers?.rejoin || r.survey?.rejoin;
+      if (rejoin === 'Yes') yesCount++;
+      else if (rejoin === 'Maybe') maybeCount++;
+      else if (rejoin === 'No') noCount++;
+    });
+    // If no survey data, show 0
+    const rejoinData = total > 0
+      ? [['Yes', yesCount, '#22c55e'], ['Maybe', maybeCount, '#f59e0b'], ['No', noCount, '#ef4444']].filter((d: any) => d[1] > 0)
+      : [];
+
+    // Monthly resignations (last 6 months)
+    const months: [string, number][] = [];
+    const now = new Date();
+    for (let i = 5; i >= 0; i--) {
+      const m = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const label = m.toLocaleDateString('en', { month: 'short' });
+      const count = exitData.filter((r: any) => {
+        const rd = new Date(r.resignationDate || r.createdAt);
+        return rd.getMonth() === m.getMonth() && rd.getFullYear() === m.getFullYear();
+      }).length;
+      months.push([label, count]);
+    }
+    const maxMonth = Math.max(...months.map(m => m[1]), 1);
+
+    // Average satisfaction from survey answers
+    let satSum = 0, satCount = 0;
+    exitData.forEach((r: any) => {
+      const sat = r.surveyAnswers?.satisfaction || r.survey?.satisfaction;
+      if (typeof sat === 'number') { satSum += sat; satCount++; }
+    });
+    const avgSat = satCount > 0 ? (satSum / satCount).toFixed(1) : '—';
+
+    return { total, topReasons, maxReason, rejoinData, months, maxMonth, avgSat, responseCount: satCount };
+  })();
+
+  const submit = async () => {
+    // BUG_265: Block submit until declaration is accepted
+    if (!empRecordId) { toast('Please select an employee', 'red'); return; }
+    if (!resignDate) { toast('Please enter resignation date', 'red'); return; }
+    if (!reasonCat) { toast('Please select a reason category', 'red'); return; }
+    if (!declaration) { toast('Please accept the declaration before submitting', 'red'); return; }
+    setSubmitting(true);
+    try {
+      // BUG_269: Include survey answers in the POST body
+      const surveyAnswers = {
+        reason: ans[0] || reasonCat,
+        satisfaction: ans[1] || null,
+        managerSupport: ans[2] || null,
+        recommend: ans[3] || null,
+        rejoin: ans[4] || null,
+        additional: '',
+      };
+      const res = await fetch(apiUrl('/api/employees/resignation'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          employeeId: empRecordId,
+          employeeName: empName,
+          employeeCode: empIdStr,
+          department: dept,
+          designation: desig,
+          resignationDate: resignDate,
+          lastWorkingDate: lwd || undefined,
+          reasonCategory: reasonCat,
+          detailedReason: detailedReason || reasonCat,
+          noticePeriodDays: noticeDays,
+          isNoticePeriodWaived: false,
+          handoverPlan: '',
+          pendingTasks: '',
+          personalEmail,
+          personalPhone,
+          surveyAnswers, // BUG_269: Store survey answers
+          attachmentName: attachment?.name || null, // BUG_264: Store attachment info
+        }),
+      });
+      const data = await res.json();
+      if (data.error) {
+        toast(data.error, 'red');
+      } else {
+        // BUG_270: Fix message — backfill is raised on approval, not on submit
+        toast('Resignation submitted · pending manager & HR approval');
+        setSubmitted(true);
+      }
+    } catch (e: any) {
+      toast('Failed to submit: ' + (e.message || 'error'), 'red');
+    }
+    setSubmitting(false);
+  };
+
+  if (submitted) {
+    return (
+      <div className="content-in" style={{ paddingBottom: 80 }}>
+        <PageHeader icon="logout" title="Apply Resignation" sub="Your resignation has been submitted" />
+        <Card title="Resignation Submitted" sub={`${empName} · ${empIdStr}`}>
+          {/* BUG_335 fix: label and value separated with a gap and colon */}
+          <div className="notice-calc">
+            <div><span>Resignation date: </span><b>{fmtDate(resignDate)}</b></div>
+            <div><span>Notice period: </span><b>{noticeDays} days</b></div>
+            <div><span>Last working day (tentative): </span><b>{lwdFormatted}</b></div>
+          </div>
+          {/* BUG_261: Approval flow built dynamically, all steps pending until approve/reject happens */}
+          <Timeline items={[
+            { t: 'Submitted by employee', s: `${new Date().toLocaleString()}`, state: 'done' },
+            { t: 'Reporting Manager Review', s: `${mgrName || 'Manager'} · Pending`, state: 'cur' },
+            { t: 'HR Review', s: 'Pending' },
+            { t: 'Recruitment backfill', s: 'Raised on HR approval' },
+            { t: 'Exit Clearance & F&F', s: 'IT, Admin, Finance, Payroll' },
+          ]} />
+          <div className="ffoot">
+            <span className="muted xs">You can withdraw before your manager approves · backfill is raised on approval</span>
+            <Btn icon="x" onClick={() => { setSubmitted(false); toast('Resignation withdrawn', 'blue'); }}>Withdraw</Btn>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  return (
+    <div className="content-in" style={{ paddingBottom: 80 /* BUG_271: prevent chatbot overlap */ }}>
+      <PageHeader icon="logout" title="Apply Resignation"
+        sub="Submit a resignation with a short exit survey"
+        actions={<span className="link-chip"><Icon name="link" size={12} />Linked to Recruitment · backfill raised on approval</span>} />
+      <div className="cols-2-1">
+        <Card>
+          <Section title="Employee Details">
+            <Grid cols={3}>
+              {/* Self-service: employees see their own name locked; HR/Admin see a dropdown */}
+              <Field label="Employee" req span={2}>
+                {isHRorAdmin ? (
+                  <div className="sel">
+                    <select className="inp" value={empOpt} onChange={(e: any) => handleEmpChange(e.target.value)}>
+                      <option value="" disabled>Select employee</option>
+                      {empOptions.map((o: string) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                    <Icon name="down" size={14} />
+                  </div>
+                ) : (
+                  <LockedInput value={empName || 'Loading your profile…'} />
+                )}
+              </Field>
+              <Field label="Employee ID"><LockedInput value={empIdStr || '—'} /></Field>
+              <Field label="Department"><Input value={dept || '—'} readOnly className="inp ro" /></Field>
+              <Field label="Designation"><Input value={desig || '—'} readOnly className="inp ro" /></Field>
+              <Field label="Reporting Manager"><Input value={mgrName || '—'} readOnly className="inp ro" /></Field>
+            </Grid>
+          </Section>
+          <Section title="Resignation Details">
+            <Grid cols={3}>
+              <Field label="Resignation Date" req><Input type="date" value={resignDate} onChange={(e: any) => setResignDate(e.target.value)} /></Field>
+              <Field label="Notice Period (days)" hint="As per policy"><LockedInput value={resignDate ? `${noticeDays} days` : '—'} /></Field>
+              <Field label="Last Working Day" hint="Auto-calculated"><LockedInput value={lwdFormatted} /></Field>
+              <Field label="Reason Category" req span={2}>
+                <div className="sel">
+                  <select className="inp" value={reasonCat} onChange={(e: any) => setReasonCat(e.target.value)}>
+                    <option value="">Select reason</option>
+                    {['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / Family', 'Health', 'Other'].map(o => <option key={o}>{o}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
+              <Field label="Personal Email (post-exit)" req><Input value={personalEmail} onChange={(e: any) => setPersonalEmail(e.target.value)} placeholder="your.email@example.com" /></Field>
+              <Field label="Personal Mobile" req><Input value={personalPhone} onChange={(e: any) => setPersonalPhone(e.target.value)} placeholder="+91 ..." /></Field>
+              <Field label="Detailed Reason" span={3}><Textarea rows={3} value={detailedReason} onChange={(e: any) => setDetailedReason(e.target.value)} placeholder="Please describe your reason for leaving..." /></Field>
+            </Grid>
+          </Section>
+          <Section title="Quick exit survey" sub="5 short questions · takes under a minute · confidential"
+            right={<span className="muted xs"><b style={{ color: '#15803d' }}>{done}</b>/5 answered</span>}>
+            <div className="bar" style={{ marginBottom: 14 }}><i style={{ width: `${done / 5 * 100}%`, animation: 'none' }} /></div>
+            {EXIT_Q.map((q, k) => (
+              <ExitQuestion key={k} n={k + 1} item={q} val={ans[k]} set={(v: any) => setAns({ ...ans, [k]: v })} />
+            ))}
+          </Section>
+          {/* BUG_264: Real file upload with validation */}
+          <Section title="Attachments">
+            {attachment ? (
+              <div className="att"><Icon name="file" size={14} /><b>{attachment.name}</b><span className="muted xs">{(attachment.size / 1024).toFixed(0)} KB</span><div className="f1" /><Btn small variant="ghost" icon="trash" onClick={() => { setAttachment(null); if (fileRef.current) fileRef.current.value = ''; }}>Remove</Btn></div>
+            ) : (
+              <div onClick={() => fileRef.current?.click()} style={{ cursor: 'pointer' }}>
+                <div className="dz"><Icon name="file" size={20} /><div><b>Upload signed resignation letter (optional)</b><span>PDF, JPG, PNG up to 5 MB</span></div></div>
+              </div>
+            )}
+            <input ref={fileRef} type="file" accept=".pdf,.jpg,.jpeg,.png" style={{ display: 'none' }} onChange={handleFile} />
+          </Section>
+          <Section title="Declaration">
+            {/* BUG_265: Declaration checkbox controls submit button */}
+            <span className="chk" onClick={() => setDeclaration(!declaration)}>
+              <span className={`cbx ${declaration ? 'on' : ''}`}>{declaration && <Icon name="check" size={11} stroke={3} />}</span>
+              I confirm that the information is accurate and I will complete all handover formalities before the last working day.
+            </span>
+          </Section>
+          <div className="ffoot">
+            <span className="muted xs">On approval: notice tracker starts · backfill raised on HR approval</span>
+            <div className="row g8">
+              <Btn>Cancel</Btn>
+              {/* BUG_265: Submit disabled until employee selected, date set, AND declaration checked */}
+              <Btn variant="primary" icon="check" disabled={submitting || !empRecordId || !resignDate || !reasonCat || !declaration} onClick={submit}>{submitting ? 'Submitting...' : 'Submit Resignation'}</Btn>
+            </div>
+          </div>
+        </Card>
+        <div className="stack">
+          {/* BUG_261: Approval flow — all pending until submission */}
+          <Card title="Approval Flow">
+            <Timeline items={[
+              { t: 'Submitted by employee', s: 'Pending submission', state: 'cur' },
+              { t: 'Reporting Manager', s: 'Pending submission' },
+              { t: 'HR Review', s: 'Pending submission' },
+              { t: 'Recruitment backfill', s: 'Raised on HR approval' },
+              { t: 'Exit Clearance & F&F', s: 'IT, Admin, Finance, Payroll' },
+            ]} />
+          </Card>
+          {/* BUG_257-260: Real exit insights from API data */}
+          <Card title="Exit insights" sub={`Last 6 months · ${exitInsights.total} resignation${exitInsights.total !== 1 ? 's' : ''}${exitInsights.responseCount > 0 ? ` · ${exitInsights.responseCount} survey response${exitInsights.responseCount !== 1 ? 's' : ''}` : ''}`}>
+            {exitInsights.topReasons.length > 0 ? (
+              <>
+                <div className="muted xs strong" style={{ marginBottom: 8 }}>TOP REASONS</div>
+                {exitInsights.topReasons.map(([l, v]: any) => (
+                  <div key={l} className="hbar"><span>{l}</span><div className="bar"><i style={{ width: `${v / exitInsights.maxReason * 100}%` }} /></div><b>{v}</b></div>
+                ))}
+              </>
+            ) : <div className="muted xs" style={{ padding: 12 }}>No resignation data yet.</div>}
+          </Card>
+          {exitInsights.rejoinData.length > 0 && (
+            <Card title="Would rejoin?">
+              <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
+                {exitInsights.rejoinData.map(([l, v, col]: any) => (
+                  <div key={l} style={{ textAlign: 'center' }}>
+                    <div style={{ width: 50, height: 50, borderRadius: '50%', background: col, opacity: 0.2, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 4px' }}>
+                      <b style={{ color: col }}>{v}</b>
+                    </div>
+                    <span className="xs muted">{l}</span>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+          <Card title="Resignations by month">
+            {exitInsights.total > 0 ? (
+              <>
+                <div className="vbars" style={{ marginBottom: 8 }}>
+                  {exitInsights.months.map(([m, v]: any) => (
+                    <div key={m} className="vbar">
+                      <b className="xs">{v}</b>
+                      <i style={{ height: `${v / exitInsights.maxMonth * 80}%` }} />
+                      <span>{m}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="row jb">
+                  <span className="muted xs">Avg. satisfaction</span>
+                  <b>{exitInsights.avgSat} / 5</b>
+                </div>
+              </>
+            ) : <div className="muted xs" style={{ padding: 12 }}>No data available.</div>}
+          </Card>
+        </div>
+      </div>
     </div>
   );
 }

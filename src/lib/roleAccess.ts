@@ -16,15 +16,14 @@
 //     scope. Resolved via DottedLineManager(solid) + Employee.reportingManagerId.
 //
 // HR Admin / HR Manager (hr_admin) maps to 'admin' for full HR modules.
-// Employee, Finance Admin, and IT Admin are self-service only:
-// My Profile, Leave Application, Attendance, Documents, Helpdesk.
+// Employee and Finance are self-service only. IT Admin can manage IT
+// provisioning pages; those routes apply IT-specific server-side checks.
 //
 
 /** Roles that only get employee self-service menus (not HR / finance / IT admin suites). */
 export const SELF_SERVICE_ROLE_KEYS = [
   'employee',
   'finance',
-  'it_admin',
   'candidate',
   'job_seeker',
 ];
@@ -51,11 +50,27 @@ export const ROLE_LEVELS: Record<string, number> = {
  * manager: same self-service modules + team visibility (own + direct reports)
  */
 export const MODULE_ACCESS: Record<string, string[]> = {
-  dashboard: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  // BUG-REC-NO-MODULES (QA 2026-12): 'recruiter' added — recruiters log in to
+  // /dashboard (dashboardHrefForRole) and the Dashboard pinned item vanished
+  // without this, leaving an empty sidebar with no navigation at all.
+  dashboard: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'recruiter'],
   employees: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   company: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   recruitment: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'recruiter', 'recruiter_admin'],
-  onboarding: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
+  // BRD §3.1: IT Admin (IT provisioning / asset allocation) and Finance
+  // (payroll setup) are onboarding stakeholders. Their in-module visibility is
+  // still narrowed by per-item roles + the self-service path allowlist, and
+  // every API scopes rows server-side.
+  onboarding: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'it_admin', 'finance'],
+  // Onboarding 2 — new-hire operations after the preboarding handoff.
+  // HR Admin tier manages; HR read-only roles (hr_admin/company_hr_admin/
+  // hrhead) view; IT Admin works their own asset queue. In-module write
+  // actions are narrowed further server-side per route.
+  'onboarding-2': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'it_admin'],
+  // New Onboarding — standalone module (continuation after preboarding).
+  // HR/admin tier manage the journey; managers see their joiners. Kept fully
+  // separate from the legacy onboarding / onboarding-2 modules.
+  'new-onboarding': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'],
   attendance: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   leave: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   payroll: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
@@ -75,7 +90,7 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   travel: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   accounts: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   crm: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
-  it_admin_module: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
+  it_admin_module: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'it_admin'],
   separation: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
   grievances: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
   super_admin: ['super_admin'],
@@ -102,6 +117,9 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   vendors: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   ai_admin: ['super_admin'],
   governance: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
+  // HR Letters (R74) — letter templates, letterhead & module-integrated
+  // generation. HR/admin staff manage; recruiters view & issue offer letters.
+  letters: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'recruiter'],
 };
 
 /**
@@ -206,9 +224,12 @@ export const TENANT_MODULE_WHITELIST: Record<string, string[]> = {
     // Talent
     'recruitment',
     'onboarding',
+    'onboarding-2',
+    'new-onboarding',
     'preboarding',
     'appraisal',
     'learning',
+    'letters',
     // Operations
     'project',
     'travel-expense',
@@ -298,6 +319,32 @@ export function isNavSectionEnabled(role: string, tenantSlug: string, moduleKey:
     moduleKey === 'employees' &&
     ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'employee'].includes(role)
   ) return true;
+  // HR Letters shipped after most tenants were provisioned — their module
+  // overrides contain no 'hr-letters' entry, which hid the section from the
+  // sidebar and the Modules page entirely. Mirror the ai-insights fallback:
+  // without an explicit override, show the section for the roles the module
+  // supports (MODULE_ACCESS['letters']); item-level checks still gate pages.
+  if (moduleKey === 'hr-letters') {
+    if (!enabledModules) return true;
+    return enabledModules.has('hr-letters') ||
+      ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager', 'recruiter'].includes(role);
+  }
+  // Onboarding 2 shipped after most tenants were provisioned — mirror the
+  // hr-letters fallback so the section is visible for its supported roles
+  // when the tenant has no explicit module override.
+  if (moduleKey === 'onboarding-2') {
+    if (!enabledModules) return true;
+    return enabledModules.has('onboarding-2') ||
+      ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'it_admin'].includes(role);
+  }
+  // New Onboarding shipped after tenants were provisioned — mirror the
+  // onboarding-2 fallback so the module card is visible for its supported
+  // roles even without an explicit tenant module override.
+  if (moduleKey === 'new-onboarding') {
+    if (!enabledModules) return true;
+    return enabledModules.has('new-onboarding') ||
+      ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'].includes(role);
+  }
   return enabledModules ? enabledModules.has(moduleKey) : isModuleEnabledForTenant(tenantSlug, moduleKey);
 }
 
@@ -381,6 +428,9 @@ export function getDataScope(role: string): 'all' | 'team' | 'self' {
 
   // 'team' scope — manager + direct reports
   if (r === 'manager') return 'team';
+
+  // IT admins need organization-level access to manage IT provisioning.
+  if (r === 'it_admin') return 'all';
 
   // Everyone else (employee, recruiter, candidate, etc.) → self only
   return 'self';
@@ -511,7 +561,17 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
 
   if (path === '/employees' && viewSelf) return true;
   if (path === '/employees/dashboard') return true;
+  if (path === '/employees/my-approvals' || path.startsWith('/employees/my-approvals/')) return true;
+  if (path === '/employees/approval-history' || path.startsWith('/employees/approval-history/')) return true;
+  if (path === '/dashboards/employee' || path.startsWith('/dashboards/employee/')) return true;
   if (path === '/my-profile' || path.startsWith('/my-profile/')) return true;
+  // BRD §9.6 — employee self-service onboarding (own checklist only; the API
+  // scopes rows server-side to the caller's own employee record).
+  if (path === '/onboarding/my') return true;
+  // BRD §9.4 — IT Admin onboarding provisioning queue (role-scoped server-side).
+  if (path === '/it-admin/provisioning') return true;
+  // BRD §9.3 — Finance payroll setup queue (the page itself gates HR/finance).
+  if (path === '/onboarding/finance') return true;
   if (
     path === '/employees/update-requests' ||
     path.startsWith('/employees/update-requests/') ||

@@ -365,7 +365,7 @@ export default function CreateOfferPage() {
               <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
                 <b className="text-[13.5px] text-slate-900">Who are you offering to?</b>
                 <small className="text-[11px] text-slate-400">candidates marked “Offered” in your pipeline</small>
-                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 1 / 5</span>
+                <span className="text-[10px] font-extrabold tracking-wider text-slate-400">STEP 1 / 5</span>
               </div>
               <div className="p-4 flex flex-col gap-3 overflow-y-auto">
                 {/* URL-prefilled or manual pick summary */}
@@ -444,13 +444,13 @@ export default function CreateOfferPage() {
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
                 <b className="text-[13.5px] text-slate-900">Choose the offer letter template</b>
-                <small className="text-[11px] text-slate-400">you can still edit content later in Offer Templates</small>
-                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 2 / 5</span>
+                <small className="text-[11px] text-slate-400">you can still edit content later in Offer Management</small>
+                <span className="text-[10px] font-extrabold tracking-wider text-slate-400">STEP 2 / 5</span>
               </div>
               <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-2.5 overflow-y-auto">
                 {templates.length === 0 && (
                   <div className="md:col-span-2 rounded-xl border border-dashed border-slate-300 px-4 py-6 text-center text-[12px] text-slate-500">
-                    No active templates yet — pick <b>Blank</b>, or create one in <Link href="/offers/templates" className="text-green-700 font-bold hover:underline">Offer Templates</Link> first.
+                    No active templates yet — pick <b>Blank</b>, or create one in <Link href="/offers/templates" className="text-green-700 font-bold hover:underline">Offer Management</Link> first.
                   </div>
                 )}
                 {templates.map(t => {
@@ -461,7 +461,7 @@ export default function CreateOfferPage() {
                       onClick={() => setTemplateId(t.id)}
                       className={`relative border-[1.5px] rounded-xl px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors ${sel ? 'border-green-600 bg-green-50 shadow-[0_0_0_2px_rgba(22,163,74,.12)]' : 'border-slate-200 hover:border-green-300'}`}
                     >
-                      <div className="w-[34px] h-[34px] rounded-lg bg-blue-50 text-blue-600 grid place-items-center flex-shrink-0"><FiFileText className="w-4 h-4" /></div>
+                      <div className="w-[34px] h-[34px] rounded-lg bg-green-50 text-green-600 grid place-items-center flex-shrink-0"><FiFileText className="w-4 h-4" /></div>
                       <div className="min-w-0 flex-1">
                         <b className="block text-[12.5px] text-slate-900 truncate">{t.name}</b>
                         <small className="block text-[10.5px] text-slate-500">{t.language?.toUpperCase()} · {t.country === '*' ? 'All countries' : t.country}</small>
@@ -499,14 +499,14 @@ export default function CreateOfferPage() {
               <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
                 <b className="text-[13.5px] text-slate-900">Compensation for {picked?.name || 'the candidate'}</b>
                 <small className="text-[11px] text-slate-400">{picked?.position}{picked?.department ? ` · ${picked.department}` : ''}</small>
-                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 3 / 5</span>
+                <span className="text-[10px] font-extrabold tracking-wider text-slate-400">STEP 3 / 5</span>
               </div>
               <div className="p-4 flex flex-col gap-3 overflow-y-auto">
                 {/* 2026-12 offer-mgmt fix: make it explicit that everything typed
                     here is auto-filled into the selected template — whether it is
                     a pre-created template or blank. */}
-                <div className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2.5 text-[11.5px] text-teal-900 flex items-start gap-2">
-                  <FiCheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-teal-600" />
+                <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-[11.5px] text-slate-900 flex items-start gap-2">
+                  <FiCheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-green-600" />
                   <span>
                     These values are filled <b>automatically</b> into{' '}
                     <b>{templateId !== 'blank' ? (templates.find(t => t.id === templateId)?.name || 'the selected template') : 'the offer letter'}</b>{' '}
@@ -564,7 +564,7 @@ export default function CreateOfferPage() {
               <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
                 <b className="text-[13.5px] text-slate-900">Terms &amp; conditions</b>
                 <small className="text-[11px] text-slate-400">these go straight into the letter</small>
-                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 4 / 5</span>
+                <span className="text-[10px] font-extrabold tracking-wider text-slate-400">STEP 4 / 5</span>
               </div>
               <div className="p-4 flex flex-col gap-3 overflow-y-auto">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -598,7 +598,7 @@ export default function CreateOfferPage() {
               <div className="px-4 py-3 border-b border-slate-200 flex items-center gap-2.5 flex-wrap">
                 <b className="text-[13.5px] text-slate-900">Review everything, then send</b>
                 <small className="text-[11px] text-slate-400">nothing reaches the candidate until approvals finish</small>
-                <span className="ml-auto text-[10px] font-extrabold tracking-wider text-slate-400">STEP 5 / 5</span>
+                <span className="text-[10px] font-extrabold tracking-wider text-slate-400">STEP 5 / 5</span>
               </div>
               <div className="p-4 flex flex-col gap-3 overflow-y-auto">
                 <div className="border border-slate-200 rounded-xl overflow-hidden grid grid-cols-[150px_1fr]">

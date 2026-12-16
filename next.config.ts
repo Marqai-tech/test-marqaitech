@@ -10,25 +10,27 @@ const nextConfig: NextConfig = {
     ignoreBuildErrors: true,
   },
   // Sandbox has 4 GB RAM — cap Turbopack's memory so dev compiles of the big
-  // module pages don't get the dev server OOM-killed (bytes).
+  // module pages don't get the dev server OOM-killed.
+  // 768 MB (this key is the one Next 16.2.7 actually validates — a
+  // `turbopack.memoryLimit` key is rejected there) forces Turbopack to
+  // spill to disk instead of ballooning RSS. Verified on Vercel deploys.
   experimental: {
-    turbopackMemoryLimit: 1073741824, // 1.0 GB (sandbox 4GB — leave kernel headroom)
+    turbopackMemoryLimit: 805306368, // 768 MB in bytes
   },
   // BUG FIX: allow dev origins — Next.js 16 blocks requests from unknown
-  // origins in dev mode. Add all Vercel deployment URLs + localhost.
+  // origins in dev mode. NOTE (2026-12-17): allowedDevOrigins takes BARE
+  // HOSTNAMES — the previous full-URL entries ('http://127.0.0.1:3000')
+  // never matched, so every /_next dev resource was 403'd ("Blocked
+  // cross-origin request ... from '127.0.0.1'" in dev.log) and hydration
+  // silently never completed site-wide (buttons dead, login fell back to a
+  // native GET /login? reload). Verified fix in this sandbox.
   allowedDevOrigins: [
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    // Local LAN/WSL adapter IPs — browsing via "Network:" URL (e.g.
-    // http://172.22.144.1:3000) without these makes Next.js 16 block dev
-    // resources, which kills client-side hydration and the login form
-    // silently falls back to a native GET submit (GET /login?) that reloads
-    // the page instead of calling the API.
-    'http://172.22.144.1:3000',
+    'localhost',
+    '127.0.0.1',
     '172.22.144.1',
-    'https://test-marqaitech.vercel.app',
-    'https://test-marqaitech-marshshaik-5449s-projects.vercel.app',
-    'https://test-marqaitech-git-main-marshshaik-5449s-projects.vercel.app',
+    'test-marqaitech.vercel.app',
+    'test-marqaitech-marshshaik-5449s-projects.vercel.app',
+    'test-marqaitech-git-main-marshshaik-5449s-projects.vercel.app',
   ],
   // FIX: pin the Turbopack workspace root. A stray package-lock.json in
   // C:\Users\User made Turbopack infer the wrong root on Windows dev machines.

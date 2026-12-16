@@ -82,8 +82,7 @@ export async function GET(req: NextRequest) {
               pbc."portalDetails", pbc."portalSubmittedAt",
               pbc."correctionNote", pbc."readyToJoinAt", pbc."joiningConfirmed",
               pbc."didNotJoinAt", pbc."cancelledAt", pbc."hrAssignedTo", pbc."recruiterName",
-              pbc."branch", pbc."companyId", pbc."branchId", pbc."offerDate",
-              pbc."joinedFinalizedAt", pbc."bgvConsentAcceptedAt", pbc."actualJoiningDate", pbc."activationSentAt"
+              pbc."branch", pbc."companyId", pbc."branchId", pbc."offerDate"
        FROM "PreboardingCandidate" pbc
        ORDER BY pbc."createdAt" DESC
        LIMIT 300`,
@@ -239,11 +238,8 @@ export async function GET(req: NextRequest) {
       bgvInitiated: boolean; bgvPassed: boolean; bgvFailed: boolean;
       // step 4
       employeeId: string | null; employeeCode: string | null; loginEmail: string | null;
-      provisional: boolean; joinedFinalizedAt: string | null;
       hired: boolean; hiredAt: string | null; fullAccess: boolean | null;
-      accessLabel: 'Full Access' | 'Provisional — Onboarding Only' | 'Not Full Access' | null;
-      accessTier: 'full_employee' | 'onboarding_only' | 'restricted' | null;
-      consentRecorded: boolean; joiningGatePassed: boolean;
+      accessLabel: 'Full Access' | 'Not Full Access' | null;
       // lifecycle
       stage: string; stageLabel: string; cancelled: boolean; didNotJoin: boolean; joiningConfirmed: boolean;
       createdAt: string | null;
@@ -261,16 +257,7 @@ export async function GET(req: NextRequest) {
       const bgvFailed = bgvStatus === 'failed' || bgvStatus === 'rejected';
       const allApproved = docs.total > 0 && docs.approved === docs.total;
       const invitedInfo = pb.offerId ? invitedByOffer.get(String(pb.offerId)) : invitedByEmail.get(String(pb.candidateEmail).toLowerCase());
-      // PB-31/36/37: an employee row alone is NOT "Hired". Hired/active
-      // requires the joining gate to be finalized; everything before it is a
-      // PROVISIONAL employee with onboarding-only access.
-      const provisional = Boolean(pb.employeeId) && !pb.joinedFinalizedAt;
-      const hired = Boolean(pb.employeeId) && Boolean(pb.joinedFinalizedAt);
-      // Joining/effective-date gate (mirrors src/lib/bgv-access.ts).
-      const effRaw = pb.actualJoiningDate || pb.joiningDate || pb.startDate;
-      const eff = effRaw ? new Date(effRaw) : null;
-      const joiningGatePassed = Boolean(pb.joinedFinalizedAt) ||
-        Boolean(eff && !isNaN(eff.getTime()) && new Date(eff).setHours(0, 0, 0, 0) <= new Date().setHours(0, 0, 0, 0));
+      const hired = Boolean(pb.employeeId);
       const cancelled = Boolean(pb.cancelledAt) || pb.preboardingStage === 'cancelled';
       const didNotJoin = Boolean(pb.didNotJoinAt) || pb.preboardingStage === 'did_not_join';
       const stage = deriveStage(pb);
@@ -284,10 +271,7 @@ export async function GET(req: NextRequest) {
               : docs.submitted > 0 || docs.uploaded > 0 ? 'in_review'
                 : 'awaiting_upload';
 
-      const fullAccess = (hired || provisional) ? (bgvPassed && joiningGatePassed) : null;
-      const accessTier: UniRow['accessTier'] = !(hired || provisional) ? null
-        : fullAccess ? 'full_employee'
-          : bgvFailed ? 'restricted' : 'onboarding_only';
+      const fullAccess = hired ? bgvPassed : null;
       all.push({
         key: `pb:${pb.id}`, source: 'preboarding',
         id: pb.id, preboardingId, offerId: pb.offerId || null,
@@ -318,12 +302,8 @@ export async function GET(req: NextRequest) {
         employeeId: pb.employeeId || null,
         employeeCode: pb.employeeId ? (empCodeMap.get(pb.employeeId) || null) : null,
         loginEmail: pb.companyEmail || null,
-        provisional, joinedFinalizedAt: pb.joinedFinalizedAt || null,
-        hired, hiredAt: pb.joinedFinalizedAt || pb.activatedAt || null, fullAccess,
-        accessLabel: (hired || provisional) ? (fullAccess ? 'Full Access' : (bgvFailed ? 'Not Full Access' : 'Provisional — Onboarding Only')) : null,
-        accessTier,
-        consentRecorded: Boolean(pb.bgvConsentAcceptedAt),
-        joiningGatePassed,
+        hired, hiredAt: pb.activatedAt || null, fullAccess,
+        accessLabel: hired ? (bgvPassed ? 'Full Access' : 'Not Full Access') : null,
         stage, stageLabel: STAGE_LABELS[stage] || stage,
         cancelled, didNotJoin, joiningConfirmed: Boolean(pb.joiningConfirmed),
         createdAt: pb.createdAt || null,
@@ -356,9 +336,7 @@ export async function GET(req: NextRequest) {
         bgvInitiatedAt: null, bgvUpdatedAt: null, bgvChecksTotal: null, bgvChecksDone: null,
         bgvInitiated: false, bgvPassed: false, bgvFailed: false,
         employeeId: null, employeeCode: null, loginEmail: null,
-        provisional: false, joinedFinalizedAt: null,
-        hired: false, hiredAt: null, fullAccess: null, accessLabel: null, accessTier: null,
-        consentRecorded: false, joiningGatePassed: false,
+        hired: false, hiredAt: null, fullAccess: null, accessLabel: null,
         stage: 'to_invite', stageLabel: 'To Invite',
         cancelled: false, didNotJoin: false, joiningConfirmed: false,
         createdAt: o.respondedAt || null,
@@ -374,50 +352,33 @@ export async function GET(req: NextRequest) {
       if (r.cancelled) return 'cancelled';
       if (r.didNotJoin) return 'did_not_join';
       if (r.hired) return 'hired';
-      if (r.provisional) {
-        if (r.bgvFailed) return 'bgv_decision_needed';
-        if (r.bgvPassed && r.joiningGatePassed) return 'promote_access';
-        return 'provisional';
-      }
       if (r.source === 'offer') return r.invitationSent ? 'awaiting_candidate' : 'to_invite';
       if (!(r.docsTotal > 0 && r.docsApproved === r.docsTotal)) {
         if (!r.profileSubmitted && r.docsUploaded === 0) return 'awaiting_candidate';
         return 'pending_review';
       }
-      if (r.bgvFailed) return 'bgv_decision_needed';
       if (r.bgvPassed || r.bgvInitiated) return 'employee_to_create';
       return 'bgv_to_initiate';
     };
-    const pipeline = { toInvite: 0, awaitingCandidate: 0, pendingReview: 0, bgvToInitiate: 0, employeeToCreate: 0, provisional: 0, promoteAccess: 0, hired: 0, bgvDecisionNeeded: 0 };
+    const pipeline = { toInvite: 0, awaitingCandidate: 0, pendingReview: 0, bgvToInitiate: 0, employeeToCreate: 0, hired: 0 };
     for (const r of active) {
       const s = stepOf(r);
       if (s === 'to_invite') pipeline.toInvite += 1;
       else if (s === 'awaiting_candidate') pipeline.awaitingCandidate += 1;
       else if (s === 'pending_review') pipeline.pendingReview += 1;
       else if (s === 'bgv_to_initiate') pipeline.bgvToInitiate += 1;
-      else if (s === 'bgv_decision_needed') pipeline.bgvDecisionNeeded += 1;
       else if (s === 'employee_to_create') pipeline.employeeToCreate += 1;
-      else if (s === 'provisional') pipeline.provisional += 1;
-      else if (s === 'promote_access') pipeline.promoteAccess += 1;
       else if (s === 'hired') pipeline.hired += 1;
     }
 
     const counts = {
-      // PB-01 metric cards (offer-accepted → ready-to-join)
-      toStart: active.filter(r => stepOf(r) === 'to_invite').length,
-      awaitingCandidate: active.filter(r => stepOf(r) === 'awaiting_candidate').length,
-      hrReview: active.filter(r => stepOf(r) === 'pending_review').length,
-      bgvInProgress: active.filter(r => r.bgvInitiated && !r.bgvPassed && !r.bgvFailed).length,
-      hrDecision: active.filter(r => r.bgvFailed).length,
-      provisionalAccess: active.filter(r => r.provisional).length,
-      readyToJoin: active.filter(r => (r.provisional || r.hired) && r.joiningGatePassed && !r.hired).length + active.filter(r => !r.employeeId && (r.stage === 'ready_to_join')).length,
-      // HR's six cards (kept for compatibility)
+      // HR's six cards
       hired: hiredRows.length,
       bgvInProcess: active.filter(r => r.bgvInitiated && !r.bgvPassed && !r.bgvFailed).length,
       bgvPassed: all.filter(r => r.bgvPassed).length,
       bgvFailed: all.filter(r => r.bgvFailed).length,
-      fullAccess: all.filter(r => r.fullAccess).length,
-      notFullAccess: all.filter(r => (r.hired || r.provisional) && r.fullAccess === false).length,
+      fullAccess: hiredRows.filter(r => r.fullAccess).length,
+      notFullAccess: hiredRows.filter(r => r.fullAccess === false).length,
       // pipeline
       ...pipeline,
       // extras
@@ -438,22 +399,10 @@ export async function GET(req: NextRequest) {
           return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'documents', action: 'Review documents', detail: `${r.docsApproved}/${r.docsTotal} documents approved${r.docsRejected ? ` · ${r.docsRejected} rejected` : ''}` };
         }
         if (s === 'bgv_to_initiate') {
-          const blockers: string[] = [];
-          if (!r.consentRecorded) blockers.push('consent not recorded');
-          if (!r.profileSubmitted) blockers.push('profile not submitted');
-          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'bgv', action: 'Initiate BGV', detail: blockers.length ? `Blocked: ${blockers.join(', ')}` : 'All documents approved' };
-        }
-        if (s === 'bgv_decision_needed') {
-          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'bgv', action: 'BGV Failed — HR decision required', detail: 'Access stays restricted; record rework, reject or recheck' };
+          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'bgv', action: 'Initiate BGV', detail: 'All documents approved' };
         }
         if (s === 'employee_to_create') {
-          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'employee', action: 'Employee Setup & Access', detail: r.bgvPassed ? 'BGV passed — ready for setup' : 'BGV in process — setup allowed (parallel, restricted access)' };
-        }
-        if (s === 'provisional') {
-          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'employee', action: 'Provisional employee — monitor BGV', detail: r.bgvPassed ? 'BGV passed — confirm joining to finalize' : 'Onboarding-only access while BGV runs' };
-        }
-        if (s === 'promote_access') {
-          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'candidates', action: 'Promote to full access', detail: 'BGV passed + joining gate met — record the final decision' };
+          return { id: r.id, preboardingId: r.preboardingId, candidateName: r.candidateName, candidateEmail: r.candidateEmail, tab: 'employee', action: 'Create employee', detail: r.bgvPassed ? 'BGV passed — ready to hire' : 'BGV in process — hire is allowed (parallel)' };
         }
         return null;
       })

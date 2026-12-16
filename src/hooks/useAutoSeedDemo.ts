@@ -13,7 +13,7 @@
  *
  * LIVE MODE GUARD:
  *  On the production platform (3boxeshrms.com and tenant subdomains like
- *  marqaitechgroup.3boxeshrms.com), auto-seeding is COMPLETELY DISABLED.
+ *  tenant-site.3boxeshrms.com), auto-seeding is COMPLETELY DISABLED.
  *  No dummy/sample data will ever be auto-seeded into live databases.
  *  Only the demo site (nexus-hrms-mu.vercel.app) will auto-seed.
  *
@@ -63,7 +63,7 @@ export function useAutoSeedDemo(module: Module, onSeeded?: () => void) {
     // If the current tenant's slug matches a cleanup-excluded slug,
     // skip auto-seeding entirely. This prevents sample data from being
     // re-seeded after an admin runs the cleanup endpoint for production
-    // tenants (3boxeshrms.com, marqaitechgroup.3boxeshrms.com).
+    // tenants (3boxeshrms.com, tenant-site.3boxeshrms.com).
     // The demo at nexus-hrms-mu.vercel.app is NOT excluded.
     const tenantSlug = useAuthStore.getState().user?.tenant?.slug;
     if (tenantSlug && CLEANUP_EXCLUDED_SLUGS.includes(tenantSlug)) {

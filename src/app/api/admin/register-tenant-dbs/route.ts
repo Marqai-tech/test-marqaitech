@@ -12,7 +12,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
  * This is CRITICAL for the Golden Rule: each link must have a SEPARATE database.
  *   - 3boxeshrms.com (super admin) → neondb (platform DB)
  *   - nexus-hrms-mu.vercel.app (demo) → tenant_demo
- *   - marqaitechgroup.3boxeshrms.com (tenant) → tenant_marqaitechgroup
+ *   - tenant-site.3boxeshrms.com (tenant) → tenant_marqaitechgroup
  *
  * Without these records, getDbForTenant() falls back to the platform DB,
  * causing all three links to share the SAME database — violating the Golden Rule.
@@ -157,7 +157,7 @@ export async function POST(request: Request) {
       goldenRule: {
         '3boxeshrms.com (Super Admin)': 'neondb (platform DB)',
         'nexus-hrms-mu.vercel.app (Demo)': 'tenant_demo (separate DB)',
-        'marqaitechgroup.3boxeshrms.com (Tenant)': 'tenant_marqaitechgroup (separate DB)',
+        'tenant-site.3boxeshrms.com (Tenant)': 'tenant_marqaitechgroup (separate DB)',
       },
       allRegisteredDbs: allTenantDbs.map(td => ({
         tenantSlug: td.tenant?.slug,
@@ -214,7 +214,7 @@ export async function GET(request: Request) {
           database: 'tenant_demo (separate DB)',
           separate: allTenantDbs.some(td => td.tenant?.slug === '3boxes-hrms-demo' && td.isActive),
         },
-        'marqaitechgroup.3boxeshrms.com (Tenant)': {
+        'tenant-site.3boxeshrms.com (Tenant)': {
           database: 'tenant_marqaitechgroup (separate DB)',
           separate: allTenantDbs.some(td => td.tenant?.slug === 'marqaitechgroup' && td.isActive),
         },

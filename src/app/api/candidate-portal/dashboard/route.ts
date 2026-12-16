@@ -89,6 +89,7 @@ export async function GET(request: Request) {
             position: true,
             location: true,
             type: true,
+            interviewPlan: true,
             department: { select: { name: true, company: { select: { name: true, logo: true } } } },
             requirements: true,
           },
@@ -486,6 +487,11 @@ export async function GET(request: Request) {
           .filter((iv: any) => ['scheduled', 'rescheduled'].includes(iv.status))
           .sort((x: any, y: any) => new Date(x.date).getTime() - new Date(y.date).getTime());
         const latestParse = a.resumeParses[0];
+        let totalInterviewRounds = 0;
+        try {
+          const plan = JSON.parse(a.jobPosting.interviewPlan || '[]');
+          if (Array.isArray(plan)) totalInterviewRounds = plan.filter((round: any) => String(round?.name || '').trim()).length;
+        } catch { /* legacy job with no readable plan */ }
         return {
           id: a.id,
           jobTitle: a.jobPosting.title,
@@ -509,8 +515,10 @@ export async function GET(request: Request) {
           resumeConfidence: latestParse && !latestParse.parseError ? latestParse.confidence : null,
           resumeParseError: latestParse?.parseError || null,
           completedInterviews: doneIvs.length,
+          totalInterviewRounds,
           nextInterviewAt: upcomingIvs[0]?.date || null,
           nextInterviewType: upcomingIvs[0]?.type || null,
+          nextInterviewRound: upcomingIvs[0]?.round || null,
         };
       }),
       interviews: { upcoming, attended, missed },

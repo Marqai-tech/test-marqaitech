@@ -59,7 +59,7 @@ interface Offer {
 const STATUS_PILL: Record<string, { cls: string; icon: string; label: string }> = {
   draft: { cls: 'bg-slate-100 text-slate-600 border border-slate-200', icon: '✎', label: 'Draft' },
   pending_approval: { cls: 'bg-amber-50 text-amber-700 border border-amber-200', icon: '⏳', label: 'Pending Approval' },
-  approved: { cls: 'bg-blue-50 text-blue-700 border border-blue-200', icon: '✔', label: 'Approved' },
+  approved: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✔', label: 'Approved' },
   sent: { cls: 'bg-violet-50 text-violet-700 border border-violet-200', icon: '📨', label: 'Sent' },
   accepted: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✓', label: 'Accepted' },
   rejected: { cls: 'bg-red-50 text-red-700 border border-red-200', icon: '✕', label: 'Declined' },
@@ -104,7 +104,7 @@ function approvalPillCls(status: string): string {
   switch (status) {
     case 'approved': return 'bg-green-50 text-green-700 border border-green-200';
     case 'rejected': return 'bg-red-50 text-red-700 border border-red-200';
-    case 'sent_back': return 'bg-blue-50 text-blue-700 border border-blue-200';
+    case 'sent_back': return 'bg-green-50 text-green-700 border border-green-200';
     default: return 'bg-amber-50 text-amber-700 border border-amber-200';
   }
 }
@@ -204,7 +204,7 @@ function buildSteps(o: Offer | null): Step[] {
 
 const STEP_CIRCLE: Record<StepState, string> = {
   done: 'bg-green-600 text-white border-green-600',
-  active: 'bg-white text-green-700 border-2 border-green-600 ring-4 ring-green-600/10',
+  active: 'bg-white text-green-700 border-2 border-green-600 ring-4 ring-green-500/10',
   upcoming: 'bg-white text-slate-400 border-slate-300',
   declined: 'bg-red-500 text-white border-red-500',
   withdrawn: 'bg-slate-300 text-white border-slate-300',
@@ -522,14 +522,14 @@ export default function OfferDetailPage() {
                         <span className={`w-7 h-7 rounded-full grid place-items-center text-[11px] font-extrabold flex-shrink-0 ${
                           a.status === 'approved' ? 'bg-green-600 text-white'
                           : a.status === 'rejected' ? 'bg-red-500 text-white'
-                          : a.status === 'sent_back' ? 'bg-blue-500 text-white'
+                          : a.status === 'sent_back' ? 'bg-green-600 text-white'
                           : 'bg-amber-50 text-amber-700 border border-amber-300'
                         }`}>{a.level}</span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <p className="text-[12.5px] font-extrabold text-slate-900">Level {a.level} · {roleLabel(a.approverRole)}</p>
                             <span className={`inline-flex h-[20px] items-center rounded-full px-2 text-[10px] font-bold capitalize ${approvalPillCls(a.status)}`}>{a.status.replace('_', ' ')}</span>
-                            {signable && <span className="inline-flex h-[20px] items-center rounded-full bg-teal-50 border border-teal-200 px-2 text-[10px] font-bold text-teal-700">You can sign this</span>}
+                            {signable && <span className="inline-flex h-[20px] items-center rounded-full bg-green-50 border border-green-200 px-2 text-[10px] font-bold text-green-700">You can sign this</span>}
                           </div>
                           <p className="text-[10.5px] text-slate-400 mt-0.5">
                             {done ? `Signed${a.signedAt ? ` on ${fmtDate(a.signedAt)}` : ''}` : a.status === 'pending' ? 'Waiting for signature' : a.status.replace('_', ' ')}
@@ -543,7 +543,7 @@ export default function OfferDetailPage() {
                             value={apprComments[a.id] || ''}
                             onChange={(e) => setApprComments({ ...apprComments, [a.id]: e.target.value })}
                             placeholder="Comments (required to reject / send back)"
-                            className="w-full h-8 px-2.5 rounded-md border border-slate-200 bg-white text-[11.5px] font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-green-500/20 mb-2"
+                            className="w-full h-8 px-2.5 rounded-md border border-slate-200 bg-white text-[11.5px] font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-green-500/15 mb-2"
                           />
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button onClick={() => signApproval(a, 'approve')} disabled={apprBusy === a.id} className="h-8 px-3 rounded-lg bg-green-600 text-white text-[11.5px] font-bold hover:bg-green-700 disabled:opacity-50 inline-flex items-center gap-1.5">
@@ -657,8 +657,8 @@ export default function OfferDetailPage() {
               {/* accepted */}
               {offer.status === 'accepted' && (
                 <>
-                  <ConvertCandidateButton offerId={offer.id} defaultJoiningDate={offer.joiningDate} defaultProbationDays={offer.probationPeriod} className="h-9 px-3 rounded-lg bg-teal-600 text-white text-xs font-bold hover:bg-teal-700 inline-flex items-center justify-center gap-1.5" label="Convert to employee" />
-                  <button onClick={() => { window.location.href = `/preboarding/initiation?offerId=${offer.id}`; }} className="h-9 px-3 rounded-lg border border-teal-200 bg-white text-xs font-bold text-teal-700 hover:bg-teal-50 inline-flex items-center justify-center gap-1.5"><FiExternalLink className="w-3.5 h-3.5" /> Start onboarding initiation</button>
+                  <ConvertCandidateButton offerId={offer.id} defaultJoiningDate={offer.joiningDate} defaultProbationDays={offer.probationPeriod} className="h-9 px-3 rounded-lg bg-green-600 text-white text-xs font-bold hover:bg-green-700 inline-flex items-center justify-center gap-1.5" label="Convert to employee" />
+                  <button onClick={() => { window.location.href = `/preboarding/initiation?offerId=${offer.id}`; }} className="h-9 px-3 rounded-lg border border-green-200 bg-white text-xs font-bold text-green-700 hover:bg-green-50 inline-flex items-center justify-center gap-1.5"><FiExternalLink className="w-3.5 h-3.5" /> Start onboarding initiation</button>
                 </>
               )}
               {/* rejected / withdrawn */}

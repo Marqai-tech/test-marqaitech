@@ -66,7 +66,23 @@ export async function POST(request: Request) {
       status: 'info',
     });
     console.log(`[RegisterRoute] delivery=${JSON.stringify(delivery)}`);
-    if (!delivery.sent) return NextResponse.json({ error: 'We could not deliver the verification email. Please try again.' }, { status: 502 });
+    if (!delivery.sent) {
+      // Local development often has no external email provider. Keep the
+      // registration flow usable there by showing the OTP in the UI; never
+      // return a verification secret from a production deployment.
+      if (process.env.NODE_ENV === 'development') {
+        return NextResponse.json({
+          ok: true,
+          email,
+          message: 'Email delivery is unavailable locally. Use the on-screen verification code.',
+          deliveryFailed: true,
+          devOtp: otp,
+          expiresIn: 900,
+          resendAfter: 60,
+        });
+      }
+      return NextResponse.json({ error: 'We could not deliver the verification email. Please try again.' }, { status: 502 });
+    }
     return NextResponse.json({ ok: true, email, message: 'Verification code sent to your email.', expiresIn: 900, resendAfter: 60 });
   } catch (error: unknown) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Could not start candidate registration.' }, { status: 500 });

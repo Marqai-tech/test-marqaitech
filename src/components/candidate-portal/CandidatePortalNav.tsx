@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   FiBell, FiBriefcase, FiCalendar, FiCheckSquare, FiDroplet, FiFileText, FiGrid,
-  FiLogOut, FiMonitor, FiSearch, FiShield, FiUser, FiUsers,
+  FiChevronDown, FiLogOut, FiMonitor, FiSearch, FiShield, FiUser, FiUsers,
 } from 'react-icons/fi';
 
 export interface PortalPreboardingInfo {
@@ -67,6 +67,7 @@ export default function CandidatePortalNav({ state, active }: { state: PortalSta
   const router = useRouter();
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const name = state?.profile?.name || 'Candidate';
   const initials = name.split(/\s+/).map(part => part[0]).filter(Boolean).slice(0, 2).join('').toUpperCase() || 'C';
   const hasPreboarding = !!state?.preboarding;
@@ -120,8 +121,19 @@ export default function CandidatePortalNav({ state, active }: { state: PortalSta
             {!!state?.unreadNotifications && <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400" />}
           </Link>
           <span className="h-7 w-px bg-white/20" />
-          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-100 text-xs font-bold text-emerald-800">{initials}</span>
-          <div className="hidden sm:block"><p className="max-w-32 truncate text-sm font-semibold">{name}</p><p className="max-w-36 truncate text-[10px] text-slate-300">{state?.profile?.email || ''}</p></div>
+          <div className="relative" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAccountMenuOpen(false); }}>
+            <button type="button" onClick={() => setAccountMenuOpen(value => !value)} aria-haspopup="menu" aria-expanded={accountMenuOpen}
+              className="flex items-center gap-2 rounded-xl px-2 py-1.5 text-left hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-bold text-emerald-800">{initials}</span>
+              <span className="hidden sm:block"><span className="block max-w-32 truncate text-sm font-semibold">{name}</span><span className="block max-w-36 truncate text-[10px] text-slate-300">{state?.profile?.email || ''}</span></span>
+              <FiChevronDown className={`h-4 w-4 text-slate-300 transition-transform ${accountMenuOpen ? 'rotate-180' : ''}`} />
+            </button>
+            {accountMenuOpen && <div role="menu" className="absolute right-0 top-full z-[70] mt-2 w-56 overflow-hidden rounded-xl border border-slate-200 bg-white py-1.5 text-slate-800 shadow-xl">
+              <div className="border-b border-slate-100 px-3.5 py-2.5"><p className="truncate text-sm font-bold">{name}</p><p className="truncate text-xs text-slate-500">{state?.profile?.email || ''}</p></div>
+              <Link role="menuitem" href="/candidate-portal/profile" onClick={() => setAccountMenuOpen(false)} className="flex items-center gap-2.5 px-3.5 py-2.5 text-sm hover:bg-slate-50"><FiUser className="h-4 w-4 text-slate-500" /> My Profile</Link>
+              <button role="menuitem" type="button" onClick={() => portalLogout(router)} className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-sm font-semibold text-rose-600 hover:bg-rose-50"><FiLogOut className="h-4 w-4" /> Log out</button>
+            </div>}
+          </div>
         </div>
       </div>
     </header>
@@ -142,7 +154,6 @@ export default function CandidatePortalNav({ state, active }: { state: PortalSta
           })}
         </div>
         {!hasPreboarding && (state?.awaitingHR?.length || 0) > 0 && <div className="mt-3 rounded-xl border border-amber-300/20 bg-amber-400/10 p-3 text-[11px] text-amber-100"><p className="font-bold">Offer accepted</p><p className="mt-1 text-amber-100/80">Preboarding will unlock after HR initiates it.</p></div>}
-        <button onClick={() => portalLogout(router)} className="mt-auto flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-slate-200 hover:bg-rose-500/15 hover:text-rose-200"><FiLogOut className="h-4.5 w-4.5" /> Logout</button>
       </nav>
     </aside>
     <div className="h-16" aria-hidden />

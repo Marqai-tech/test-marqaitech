@@ -185,23 +185,17 @@ export function computeReadiness(pb: PBCandidateRow, docs: DocRow[]): { items: R
   const items: ReadinessItem[] = READINESS_REQUIREMENTS.map((req) => {
     const manual = MANUAL_ONLY.has(req) || stored[req];
     if (manual && stored[req]) {
-      // 'waived' items count as satisfied (authorized waiver — PB-39) and
-      // carry the approver/reason forward for audit display.
-      const raw = stored[req].status;
-      const status = raw === 'complete' || raw === 'waived' ? 'complete' : 'pending';
       return {
         requirement: req,
         responsibleRole: RESPONSIBLE_ROLE[req] || 'HR',
-        status,
+        status: stored[req].status === 'complete' ? 'complete' : 'pending',
         source: MANUAL_ONLY.has(req) ? 'manual' : 'computed',
-        updatedBy: stored[req].updatedBy || stored[req].waivedBy || null,
-        updatedAt: stored[req].updatedAt || stored[req].waivedAt || null,
-        waived: raw === 'waived' ? { by: stored[req].waivedBy || null, reason: stored[req].waivedReason || null, at: stored[req].waivedAt || null } : undefined,
-      } as ReadinessItem & { waived?: { by: string | null; reason: string | null; at: string | null } };
+        updatedBy: stored[req].updatedBy || null,
+        updatedAt: stored[req].updatedAt || null,
+      };
     }
     if (MANUAL_ONLY.has(req)) {
-      const raw = stored[req]?.status;
-      const st = raw === 'complete' || raw === 'waived';
+      const st = stored[req]?.status === 'complete';
       return { requirement: req, responsibleRole: RESPONSIBLE_ROLE[req] || 'HR', status: st ? 'complete' : 'pending', source: 'manual', updatedBy: stored[req]?.updatedBy || null, updatedAt: stored[req]?.updatedAt || null };
     }
     const fn = COMPUTED[req];
@@ -235,24 +229,13 @@ export async function notifyCandidate(db: PrismaClient, candidateEmail: string, 
   // column; the .catch(() => 0) swallowed the failure, so candidates never
   // received in-app messages (document approvals/rejections, BGV updates…).
   // CandidateMessage has a single content column: "body".
-  // Schema-resilience: some tenant DBs lack "updatedAt" — fall back to the
-  // narrower column set instead of silently dropping the notification.
-  const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const email = candidateEmail.toLowerCase();
-  const inserted = await db.$executeRawUnsafe(
+  await db.$executeRawUnsafe(
     `INSERT INTO "CandidateMessage" ("id","candidateEmail","senderName","senderRole","body","createdAt","updatedAt")
      VALUES ($1,$2,'HR System','system',$3,NOW(),NOW())`,
-    msgId, email, message,
-  ).catch(() => 0);
-  if (!inserted) {
-    await db.$executeRawUnsafe(
-      `INSERT INTO "CandidateMessage" ("id","candidateEmail","senderName","senderRole","body","createdAt")
-       VALUES ($1,$2,'HR System','system',$3,NOW())`,
-      msgId, email, message,
-    ).catch((e: unknown) => {
-      console.warn('[preboarding] candidate message skipped:', e instanceof Error ? e.message : e);
-    });
-  }
+    `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, candidateEmail.toLowerCase(), message,
+  ).catch((e: unknown) => {
+    console.warn('[preboarding] candidate message skipped:', e instanceof Error ? e.message : e);
+  });
 }
 
 /** Best-effort audit log write. */

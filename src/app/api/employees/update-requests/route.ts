@@ -89,13 +89,62 @@ export async function POST(req: NextRequest) {
     const auth = await getAuthInfo(req);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const body = await req.json();
-    const { employeeId, fieldName, newValue, reason, documentId } = body;
+    let { employeeId, fieldName, newValue, reason, documentId, action } = body;
 
-    if (!employeeId || !fieldName || newValue === undefined) {
-      return NextResponse.json({ error: 'employeeId, fieldName, and newValue are required' }, { status: 400, headers: corsHeaders() });
+    // §10.3 — Draft mode: save the request without submitting for approval.
+    // The employee can later submit it (PATCH /api/employees/update-requests/[id] { action: 'submit' })
+    if (action === 'draft') {
+      if (!fieldName) {
+        return NextResponse.json({ error: 'fieldName is required' }, { status: 400, headers: corsHeaders() });
+      }
+      const ownEmployee = await db.employee.findFirst({ where: { userId: auth.userId }, select: { id: true } });
+      if (!employeeId) {
+        if (!canEditEmployeeRecords(auth.role)) {
+          if (!ownEmployee?.id) {
+            return NextResponse.json({ error: 'Could not resolve your employee record.' }, { status: 400, headers: corsHeaders() });
+          }
+          employeeId = ownEmployee.id;
+        }
+      }
+      if (!canEditEmployeeRecords(auth.role) && ownEmployee?.id !== employeeId) {
+        return NextResponse.json({ error: 'You can only draft changes for your own profile' }, { status: 403, headers: corsHeaders() });
+      }
+
+      const draft = await db.employeeUpdateRequest.create({
+        data: {
+          employeeId,
+          fieldName,
+          fieldLabel: String(body.fieldLabel || fieldName),
+          category: String(body.category || 'personal'),
+          oldValue: body.oldValue ? String(body.oldValue) : null,
+          newValue: String(newValue ?? ''),
+          reason: reason || null,
+          documentId: documentId || null,
+          status: 'draft',
+          requestedById: auth.userId,
+        },
+      });
+      return NextResponse.json({ request: draft, message: 'Draft saved' }, { status: 201, headers: corsHeaders() });
+    }
+
+    if (!fieldName || newValue === undefined) {
+      return NextResponse.json({ error: 'fieldName and newValue are required' }, { status: 400, headers: corsHeaders() });
     }
 
     const ownEmployee = await db.employee.findFirst({ where: { userId: auth.userId }, select: { id: true } });
+    // Self-service convenience: when an employee omits employeeId (they only
+    // know their employee code, not the UUID), auto-resolve it from the JWT.
+    // Admins/HR still pass an explicit employeeId to edit someone else's record.
+    if (!employeeId) {
+      if (!canEditEmployeeRecords(auth.role)) {
+        if (!ownEmployee?.id) {
+          return NextResponse.json({ error: 'Could not resolve your employee record. Please pass employeeId explicitly.' }, { status: 400, headers: corsHeaders() });
+        }
+        employeeId = ownEmployee.id;
+      } else {
+        return NextResponse.json({ error: 'employeeId is required when acting on behalf of another employee' }, { status: 400, headers: corsHeaders() });
+      }
+    }
     if (!canEditEmployeeRecords(auth.role) && ownEmployee?.id !== employeeId) {
       return NextResponse.json({ error: 'You can only submit changes for your own profile' }, { status: 403, headers: corsHeaders() });
     }

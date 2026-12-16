@@ -7,7 +7,7 @@
  * GOLDEN RULES:
  *   1. Demo link (nexus-hrms-mu.vercel.app) shows SAMPLE data only —
  *      routed to the demo tenant's dedicated database.
- *   2. Tenant links (e.g., marqaitechgroup.3boxeshrms.com) show REAL data —
+ *   2. Tenant links (e.g., tenant-site.3boxeshrms.com) show REAL data —
  *      routed to that tenant's dedicated database.
  *   3. Every tenant + demo gets its own separate database.
  *   4. Same frontend for all links — only the DB routing differs.

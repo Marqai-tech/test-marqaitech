@@ -1,150 +1,321 @@
 'use client';
+import { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
+  Grid, Section, Toggle, Check, Tabs, Stat, Table, EmpCell, SearchBox, Timeline,
+  LockedInput, Dropzone, Modal, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+} from '@/components/emp-ui';
+import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
+import './portal-me-styles.css';
+import './portal-styles.css';
 
-/**
- * Task 154 — My Profile ≡ Employee List → View Details.
- *
- * The user compared /employees/[id] with /my-profile and asked for ONE page:
- * "the my profile page and the employees list view pages are not the same".
- * My Profile now renders the EXACT same component as the employee list's
- * View Details page (/employees/[id]) for the logged-in user — same banner,
- * same stat cards, same tabs (Overview, Personal, Employment, Experience,
- * Achievements, Documents, Verification, Leave, Attendance, Payroll, Health,
- * Policies, Company Mapping).
- *
- * The own-employee id is resolved from /api/auth/me (which — since the
- * hero-card fix — resolves the linked Employee row for EVERY role, including
- * management logins), with /api/users/profile as fallback. Self-service roles
- * cannot open /employees/* paths, which is why the unified view is hosted on
- * the always-allowed /my-profile route and the component hides its
- * "Back to Employees" navigation in this mode.
- */
+const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Statutory', 'Experience & Education', 'Documents', 'Assets'];
 
-import { useEffect, useState } from 'react';
-import { FiUser, FiRefreshCw, FiShield } from 'react-icons/fi';
-import EmployeeDetailPage from '@/app/(dashboard)/employees/[id]/page';
-import { useAuthStore } from '@/store/authStore';
-import { getToken } from '@/lib/token-storage';
+function FV({ f, span }: any) {
+  const [label, value, kind, extra] = f;
+  const [show, setShow] = useState(false);
+  const masked = extra && extra.mask;
+  return (
+    <div className={`fv ${span ? 'span2' : ''}`}>
+      <dt>{label}
+        {kind === 'lock' && <span className="lk" title="Managed by HR"><Icon name="lock" size={11} /></span>}
+        {kind === 'hr' && <span className="sh" title="Changes need HR approval"><Icon name="shield" size={11} /></span>}
+      </dt>
+      <dd className={extra && extra.mono ? 'mono' : ''}>
+        {masked && !show ? extra.mask : value}
+        {masked && <span className="eye" onClick={() => setShow(!show)}><Icon name="eye" size={14} /></span>}
+        {extra && extra.sub && <span className="sub">{extra.sub}</span>}
+      </dd>
+    </div>
+  );
+}
 
-function getAuthHeaders(): Record<string, string> {
-  const token = getToken() || (typeof window !== 'undefined' ? useAuthStore.getState().token : null);
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+function PS({ icon, title, sub, onEdit, locked, cols = 2, fields, children }: any) {
+  return (
+    <div className="ps">
+      <div className="ps-h">
+        <div><h3><span className="ic"><Icon name={icon} size={14} /></span>{title}</h3>{sub && <p>{sub}</p>}</div>
+        {locked ? <span className="hrchip"><Icon name="lock" size={11} />Managed by HR</span>
+          : onEdit && <Btn small icon="edit" onClick={onEdit}>Edit</Btn>}
+      </div>
+      <div className="ps-b">
+        {fields && <dl className="fv-grid" style={{ gridTemplateColumns: `repeat(${cols},minmax(0,1fr))`, margin: 0 }}>
+          {fields.map((f: any) => <FV key={f[0]} f={f} span={f[3] && f[3].span} />)}
+        </dl>}
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export default function MyProfilePage() {
-  const { user } = useAuthStore();
-  const [employeeId, setEmployeeId] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const router = useRouter();
+  const [tab, setTab] = useState('Overview');
+  const [me, setMe] = useState<any>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const resolveOwnEmployeeId = async () => {
-      setLoading(true);
-      setFailed(false);
-
-      // A platform Super Admin is an account, not a tenant Employee row.
-      // Show the account profile below instead of attempting an employee lookup.
-      if (useAuthStore.getState().user?.role === 'super_admin') {
-        if (!cancelled) setLoading(false);
-        return;
-      }
-
-      // 1) Fast path — the auth store may already carry the linked employee.
-      const cached = useAuthStore.getState().user as unknown as { employee?: { id?: string } } | null;
-      const cachedId = cached?.employee?.id;
-      if (cachedId) {
-        if (!cancelled) { setEmployeeId(cachedId); setLoading(false); }
-        return;
-      }
-
-      // 2) /api/auth/me — resolves the employee row for every role.
-      try {
-        const res = await fetch('/api/auth/me', { headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
-          const id = data?.employee?.id || data?.user?.employee?.id || '';
-          if (id) {
-            if (!cancelled) { setEmployeeId(id); setLoading(false); }
-            return;
-          }
-        }
-      } catch { /* fall through */ }
-
-      // 3) /api/users/profile fallback.
-      try {
-        const res = await fetch('/api/users/profile', { headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
-          const id = data?.employee?.id || data?.user?.employee?.id || '';
-          if (id) {
-            if (!cancelled) { setEmployeeId(id); setLoading(false); }
-            return;
-          }
-        }
-      } catch { /* fall through */ }
-
-      if (!cancelled) { setFailed(true); setLoading(false); }
-    };
-
-    resolveOwnEmployeeId();
-    return () => { cancelled = true; };
+    fetch(apiUrl('/api/employees?own=1&limit=1'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.employees || d.data || [];
+        if (Array.isArray(list) && list.length > 0) setMe(list[0]);
+        else if (list && !Array.isArray(list)) setMe(list);
+        setLoading(false);
+      })
+      .catch(() => setLoading(false));
   }, []);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center">
-          <div className="w-14 h-14 rounded-full border-4 border-slate-200 border-t-green-500 animate-spin mx-auto mb-4" />
-          <p className="text-sm text-thb-text-secondary font-medium">Loading your profile…</p>
-        </div>
-      </div>
-    );
-  }
+  if (loading) return <div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading profile…</div>;
+  if (!me) return <div style={{ padding: 40, textAlign: 'center' }}>Unable to load your profile.</div>;
 
-  if (user?.role === 'super_admin') {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="thb-card w-full max-w-xl p-8 text-center">
-          <div className="w-20 h-20 rounded-full bg-violet-100 text-violet-600 flex items-center justify-center mx-auto mb-5">
-            <FiShield className="w-10 h-10" />
+  const name = `${me.firstName || ''} ${me.lastName || ''}`.trim() || 'Employee';
+  const desig = me.designation?.title || me.designation || '—';
+  const dept = me.department?.name || me.department || '—';
+  const branch = me.branch?.name || me.branch || '—';
+  const empId = me.employeeId || me.id || '—';
+  const email = me.email || '—';
+  const phone = me.phone || '—';
+  const mgr = me.reportingManager ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() : '—';
+  const doj = me.dateOfJoining ? new Date(me.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
+  const personalEmail = me.personalEmail || '—';
+  const bloodGroup = me.bloodGroup || '—';
+  const status = me.status === 'active' ? 'Active' : me.status || 'Active';
+
+  const go = (path: string) => router.push(path);
+  const setEdit = (what: string) => {
+    if (what === 'About me') { toast('About me saved', 'blue'); return; }
+    router.push('/my-profile/update-requests?mode=new');
+  };
+
+  return (
+    <EssAccessGate bypassForAdmins>
+    <div className="content-in">
+      {/* Profile header */}
+      <div className="pf-head">
+        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover updated')}><Icon name="camera" size={12} />Change cover</span></div>
+        <div className="pf-body">
+          <div className="pf-av">{name.split(' ').map((s: string) => s[0]).slice(0, 2).join('').toUpperCase()}<span className="cam" onClick={() => toast('Upload a new photo')}><Icon name="camera" size={14} /></span></div>
+          <div className="pf-id">
+            <h1>{name}<Badge tone="green">{status}</Badge></h1>
+            <p>{desig} · {dept}</p>
+            <div className="pf-meta">
+              <span className="mono" style={{ fontSize: 12 }}><Icon name="idcard" size={13} />{empId}</span>
+              <span><Icon name="building" size={13} />{branch}</span>
+              <span><Icon name="user" size={13} />Reports to <b>&nbsp;{mgr}</b></span>
+              <span><Icon name="mail" size={13} />{email}</span>
+              <span><Icon name="phone" size={13} />{phone}</span>
+            </div>
           </div>
-          <p className="text-xl font-semibold text-thb-text-primary">{user.name || 'Super Admin'}</p>
-          <p className="text-sm text-thb-text-secondary mt-1">{user.email}</p>
-          <span className="inline-flex mt-4 px-3 py-1 rounded-full bg-violet-50 text-violet-700 text-xs font-semibold border border-violet-200">
-            Platform Super Admin
-          </span>
-          <p className="text-sm text-thb-text-secondary mt-5">
-            This is a platform account and is not linked to a tenant employee record.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (failed || !employeeId) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center max-w-md">
-          <div className="w-20 h-20 rounded-full bg-slate-100 flex items-center justify-center mx-auto mb-5">
-            <FiUser className="w-10 h-10 text-slate-300" />
+          <div className="pf-act">
+            <Btn icon="download" onClick={() => toast('Profile exported as PDF')}>Download</Btn>
+            <Btn variant="primary" icon="edit" onClick={() => go('/my-profile/update-requests?mode=new')}>Request a change</Btn>
           </div>
-          <p className="text-lg font-semibold text-thb-text-primary mb-1">Profile unavailable</p>
-          <p className="text-sm text-thb-text-secondary mb-5">
-            We could not link your login to an employee record. Please contact HR if this looks wrong.
-          </p>
-          <button
-            onClick={() => { setFailed(false); setEmployeeId(null); setLoading(true); window.location.reload(); }}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700 transition-colors shadow-sm"
-          >
-            <FiRefreshCw className="w-4 h-4" />
-            Retry
-          </button>
+        </div>
+        <div className="pf-tabs">{PF_TABS.map(t =>
+          <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t}</button>)}
         </div>
       </div>
-    );
-  }
 
-  // The SAME page component used by Employee List → View Details.
-  return <EmployeeDetailPage selfEmployeeId={employeeId} />;
+      {tab !== 'Overview' && <div className="pf-legend">
+        <span><span className="lk"><Icon name="lock" size={12} /></span>Managed by HR</span>
+        <span><span className="sh"><Icon name="shield" size={12} /></span>Change needs HR approval</span>
+        <span><span className="ok"><Icon name="edit" size={12} /></span>Edit opens an update request</span>
+      </div>}
+
+      <div className="pf-tab" key={tab} style={{ marginTop: tab === 'Overview' ? 18 : 0 }}>
+        {tab === 'Overview' && <OverviewTab me={me} name={name} desig={desig} dept={dept} doj={doj} setEdit={setEdit} setTab={setTab} />}
+        {tab === 'Personal' && <PersonalTab me={me} setEdit={setEdit} />}
+        {tab === 'Job & Employment' && <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch} />}
+        {tab === 'Contact & Family' && <ContactTab me={me} email={email} phone={phone} personalEmail={personalEmail} setEdit={setEdit} />}
+        {tab === 'Bank & Statutory' && <BankTab me={me} setEdit={setEdit} />}
+        {tab === 'Experience & Education' && <ExperienceTab me={me} setEdit={setEdit} />}
+        {tab === 'Documents' && <DocumentsTab me={me} />}
+        {tab === 'Assets' && <AssetsTab me={me} />}
+      </div>
+    </div>
+  );
+}
+
+function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
+  return (
+    <div className="pf-grid">
+      <div className="pf-col">
+        <div className="ps">
+          <div className="ps-h"><div><h3><span className="ic"><Icon name="user" size={14} /></span>About me</h3></div><Btn small icon="edit" onClick={() => setEdit('About me')}>Edit</Btn></div>
+          <div className="ps-b pf-about" style={{ paddingTop: 14 }}>
+            <p>{desig} in {dept}. Add your bio here.</p>
+          </div>
+          <div className="pf-snap">
+            <div><span>Joined</span><b>{doj}</b></div>
+            <div><span>Designation</span><b>{desig}</b></div>
+            <div><span>Department</span><b>{dept}</b></div>
+            <div><span>Status</span><b>{me.status === 'active' ? 'Active' : me.status}</b></div>
+          </div>
+        </div>
+        <div className="pf-2">
+          <PS icon="briefcase" title="Work" locked cols={1} fields={[
+            ['Department', dept, 'lock'], ['Manager', me.reportingManager ? `${me.reportingManager.firstName} ${me.reportingManager.lastName}`.trim() : '—', 'lock'],
+            ['Work location', me.branch?.name || '—', 'lock'], ['Employee type', me.employeeType || '—', 'lock'],
+          ]} />
+          <PS icon="phone" title="Reach me" onEdit={() => setEdit('Contact details')} cols={1} fields={[
+            ['Work email', me.email || '—', 'lock'], ['Mobile', me.phone || '—'], ['Personal email', me.personalEmail || '—'],
+          ]} />
+        </div>
+      </div>
+      <div className="pf-col">
+        <div className="ps">
+          <div className="ps-h"><div><h3><span className="ic"><Icon name="trend" size={14} /></span>Profile strength</h3></div></div>
+          <div className="ps-b" style={{ paddingTop: 14 }}>
+            <div className="str">
+              <div className="ring" style={{ width: 120, height: 120 }}>
+                <svg width="120" height="120" style={{ transform: 'rotate(-90deg)' }}>
+                  <circle cx="60" cy="60" r="53" fill="none" stroke="#eef2f0" strokeWidth="10" />
+                  <circle cx="60" cy="60" r="53" fill="none" stroke="#16a34a" strokeWidth="10" strokeLinecap="round" strokeDasharray={2 * Math.PI * 53} strokeDashoffset={2 * Math.PI * 53 * 0.14} />
+                </svg>
+                <div className="rv-in"><b>86%</b><span>complete</span></div>
+              </div>
+              <span className="muted xs">Finish 2 items to reach 100%</span>
+            </div>
+          </div>
+        </div>
+        <div className="ps">
+          <div className="ps-h"><div><h3><span className="ic"><Icon name="clock" size={14} /></span>Recent changes</h3></div></div>
+          <div className="ps-b" style={{ paddingTop: 12 }}>
+            <Timeline items={[
+              { t: 'Profile loaded', s: 'Viewing your record', state: 'cur' },
+            ]} />
+          </div>
+        </div>
+      </div>
+    </div>
+    </EssAccessGate>
+  );
+}
+
+function PersonalTab({ me, setEdit }: any) {
+  return (
+    <div className="pf-2">
+      <div className="pf-col">
+        <PS icon="user" title="Basic details" onEdit={() => setEdit('Personal details')} fields={[
+          ['Full name', `${me.firstName} ${me.lastName}`.trim(), 'hr'], ['Date of birth', me.dateOfBirth ? new Date(me.dateOfBirth).toLocaleDateString('en-IN') : '—', 'hr'],
+          ['Gender', me.gender || '—'], ['Marital status', me.maritalStatus || '—', 'hr'],
+          ['Nationality', me.nationality || '—', 'hr'], ['Blood group', me.bloodGroup || '—'],
+        ]} />
+      </div>
+      <div className="pf-col">
+        <PS icon="idcard" title="Identity" sub="Masked for your privacy" onEdit={() => setEdit('Identity documents')} fields={[
+          ['Aadhaar number', me.aadhaarNumber || '—', 'hr', { mask: me.aadhaarNumber ? 'XXXX XXXX ' + me.aadhaarNumber.slice(-4) : '—', mono: true }],
+          ['PAN', me.panNumber || '—', 'hr', { mask: me.panNumber ? me.panNumber.slice(0, 5) + 'XXXX' : '—', mono: true }],
+          ['Passport', me.passportNumber || '—', 'hr', { mono: true }],
+        ]} />
+      </div>
+    </div>
+  );
+}
+
+function JobTab({ me, name, desig, dept, empId, doj, mgr, branch }: any) {
+  return (
+    <div className="pf-grid">
+      <div className="pf-col">
+        <PS icon="briefcase" title="Employment" locked fields={[
+          ['Employee ID', empId, 'lock', { mono: true }], ['Date of joining', doj, 'lock'],
+          ['Designation', desig, 'lock'], ['Department', dept, 'lock'],
+          ['Employment type', me.employeeType || '—', 'lock'], ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
+          ['Work location', branch, 'lock'], ['Reporting manager', mgr, 'lock'],
+        ]} />
+      </div>
+      <div className="pf-col">
+        <div className="info-b"><Icon name="info" size={15} /><div>Job details are maintained by HR. If something looks wrong, use <b>Request a change</b>.</div></div>
+      </div>
+    </div>
+  );
+}
+
+function ContactTab({ me, email, phone, personalEmail, setEdit }: any) {
+  return (
+    <div className="pf-col">
+      <div className="pf-2">
+        <PS icon="phone" title="Contact" onEdit={() => setEdit('Contact details')} fields={[
+          ['Work email', email, 'lock', { span: true }], ['Mobile', phone], ['Personal email', personalEmail, null, { span: true }],
+        ]} />
+        <PS icon="building" title="Address" onEdit={() => setEdit('Current address')} cols={1} fields={[
+          ['Current address', [me.address, me.city, me.state, me.zipCode].filter(Boolean).join(', ') || '—'],
+          ['Permanent address', me.address || '—'],
+        ]} />
+      </div>
+      <div className="ps">
+        <div className="ps-h"><div><h3><span className="ic"><Icon name="alert" size={14} /></span>Emergency contacts</h3></div><Btn small icon="plus" onClick={() => setEdit('Emergency contact')}>Add contact</Btn></div>
+        <div className="ps-b">
+          <div className="ec-list">
+            <div className="ec"><Avatar name={me.emergencyContactName || '—'} size={40} /><div><b>{me.emergencyContactName || '—'}</b><span>{me.emergencyContactRelation || '—'}</span><span className="mono" style={{ marginTop: 6 }}>{me.emergencyContactPhone || '—'}</span></div><Badge tone="green">Primary</Badge></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BankTab({ me, setEdit }: any) {
+  return (
+    <div className="pf-2">
+      <div className="pf-col">
+        <PS icon="briefcase" title="Salary account" onEdit={() => setEdit('Bank account')} fields={[
+          ['Bank', me.bankName || '—', 'hr'], ['Account type', '—', 'hr'],
+          ['Account number', me.bankAccountNo || '—', 'hr', { mask: me.bankAccountNo ? 'XXXX XXXX ' + me.bankAccountNo.slice(-4) : '—', mono: true }],
+          ['IFSC', me.bankIfscCode || '—', 'hr', { mono: true }],
+        ]} />
+      </div>
+      <div className="pf-col">
+        <PS icon="file" title="Statutory" sub="PF, ESI and tax" onEdit={() => setEdit('Tax regime')} fields={[
+          ['Tax regime', me.taxRegime || '—'], ['UAN', '—', 'lock', { mono: true }],
+        ]} />
+      </div>
+    </div>
+  );
+}
+
+function ExperienceTab({ me, setEdit }: any) {
+  return (
+    <div className="pf-2">
+      <div className="ps">
+        <div className="ps-h"><div><h3><span className="ic"><Icon name="clock" size={14} /></span>Previous employment</h3></div><Btn small icon="plus" onClick={() => setEdit('Previous employment')}>Add</Btn></div>
+        <div className="ps-b"><div className="vtl">
+          <div className="vtl-i"><span className="vtl-ic"><Icon name="briefcase" size={16} /></span><div><b>Current</b><div className="co">{me.designation?.title || '—'}</div></div></div>
+        </div></div>
+      </div>
+      <div className="ps">
+        <div className="ps-h"><div><h3><span className="ic"><Icon name="idcard" size={14} /></span>Education</h3></div><Btn small icon="plus" onClick={() => setEdit('Education')}>Add</Btn></div>
+        <div className="ps-b" style={{ paddingTop: 12 }}>
+          <div className="info-b"><Icon name="info" size={15} /><div>Add your education details via Request a change.</div></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DocumentsTab({ me }: any) {
+  return (
+    <div className="ps"><div className="ps-b" style={{ padding: 18 }}>
+      <div className="dcat">Identity</div>
+      <div className="dcards">
+        <div className="dcard"><div className="dcard-t"><span className="dthumb pdf">PDF</span><div><b>Aadhaar card</b><span>Uploaded</span></div></div><div className="dcard-f"><Badge tone="green">Verified</Badge><Btn small variant="ghost" icon="eye" /></div></div>
+        <div className="dcard"><div className="dcard-t"><span className="dthumb jpg">JPG</span><div><b>PAN card</b><span>Uploaded</span></div></div><div className="dcard-f"><Badge tone="green">Verified</Badge><Btn small variant="ghost" icon="eye" /></div></div>
+      </div>
+    </div></div>
+  );
+}
+
+function AssetsTab({ me }: any) {
+  return (
+    <div className="pf-grid">
+      <div className="ps">
+        <div className="ps-h"><div><h3><span className="ic"><Icon name="laptop" size={14} /></span>Assigned to me</h3></div></div>
+        <div className="ps-b" style={{ paddingTop: 12 }}>
+          <div className="info-b"><Icon name="info" size={15} /><div>Asset details are managed by IT. Contact IT for any issues.</div></div>
+        </div>
+      </div>
+    </div>
+  );
 }

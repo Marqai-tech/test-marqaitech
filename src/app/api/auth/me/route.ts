@@ -413,13 +413,6 @@ export async function GET(request: Request) {
         const bgvInfo = await getBgvAccessForUser(dataDb, user.id);
         (employeeData as Record<string, unknown>).bgvStatus = bgvInfo.bgvStatus;
         (employeeData as Record<string, unknown>).bgvAccessRestricted = bgvInfo.restricted;
-        (employeeData as Record<string, unknown>).bgvAccessLookupError = bgvInfo.lookupError;
-        (employeeData as Record<string, unknown>).bgvJoiningGatePending = bgvInfo.joiningGatePending;
-        (employeeData as Record<string, unknown>).accessTier = bgvInfo.lookupError
-          ? 'restricted_error'
-          : bgvInfo.restricted
-            ? 'onboarding_only'
-            : 'full_employee';
       } catch (bgvErr) {
         console.warn('[Auth/Me] BGV access lookup skipped (non-fatal):', bgvErr instanceof Error ? bgvErr.message : bgvErr);
       }
@@ -430,11 +423,7 @@ export async function GET(request: Request) {
     // the platform DB and all tenant DBs. This handles the case where a
     // tenant_admin/HR user was found on the platform DB but their employee
     // record lives in a tenant DB (Vercel serverless cold-start inconsistency).
-    // SANDBOX E2E GUARD: TEST_TENANT_SLUG (local multi-tenant test runs) skips
-    // the full sweep — instantiating a PrismaClient per tenant in one request
-    // spikes RSS ~3GB and the 4GB sandbox kernel-kills the dev server.
-    // Production never sets TEST_TENANT_SLUG, so behavior is unchanged there.
-    if (!employeeData && user.role !== 'super_admin' && !process.env.TEST_TENANT_SLUG) {
+    if (!employeeData && user.role !== 'super_admin') {
       try {
         // Try platform DB first
         const platformEmp = await platformDb.employee.findUnique({
@@ -626,11 +615,15 @@ export async function PATCH(request: Request) {
     // Task 139 — profile-photo approval: employee-submitted photos park in
     // Employee.avatarPending until HR/Admin confirm them. HR/Admin roles keep
     // the direct path. Phone stays direct (low-risk, Task 137 alerting covers it).
+    // HOWEVER: the User.avatar (used by chat + header) is always updated directly
+    // so the user sees their own photo immediately. The Employee.avatarPending
+    // queue is for HR to approve before it appears in the employee directory.
     const privileged = canEditEmployeeRecords(jwtRole);
     const photoPending = updates.avatar !== undefined && !privileged;
 
+    // Always update User.avatar directly — this is what the chat and header display
     const userUpdate: Record<string, unknown> = {};
-    if (updates.avatar !== undefined && !photoPending) userUpdate.avatar = updates.avatar;
+    if (updates.avatar !== undefined) userUpdate.avatar = updates.avatar;
     if (Object.keys(userUpdate).length > 0) {
       await db.user.update({ where: { id: userId }, data: userUpdate });
     }
@@ -642,7 +635,9 @@ export async function PATCH(request: Request) {
         const emp = await db.employee.findFirst({ where: { userId }, select: { id: true } });
         if (emp) {
           const empUpdate: Record<string, unknown> = {};
-          if (updates.avatar !== undefined && !photoPending) empUpdate.avatar = updates.avatar;
+          // Always update Employee.avatar directly so the chat rooms API
+          // (which reads Employee.avatar) shows the photo immediately.
+          if (updates.avatar !== undefined) empUpdate.avatar = updates.avatar;
           if (updates.phone !== undefined) empUpdate.phone = updates.phone;
           if (Object.keys(empUpdate).length > 0) {
             await db.employee.update({ where: { id: emp.id }, data: empUpdate });

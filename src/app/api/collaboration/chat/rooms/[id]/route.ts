@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getChatContext } from '@/lib/chat-permissions';
+import { ensureChatSchema } from '@/lib/chat-schema';
 
 /**
  * PATCH /api/collaboration/chat/rooms/[id] — Task 122 (edit chat)
@@ -14,6 +15,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const db = await getDb(request);
   const platformDb = getPlatformDb();
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -23,6 +25,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const body = await request.json().catch(() => ({}));
     const name = typeof body?.name === 'string' ? body.name.trim() : undefined;
     const description = typeof body?.description === 'string' ? body.description.trim() : undefined;
+    const aiAgentEnabled = typeof body?.aiAgentEnabled === 'boolean' ? body.aiAgentEnabled : undefined;
     if (name !== undefined && name.length === 0) {
       return NextResponse.json({ error: 'Name cannot be empty' }, { status: 400 });
     }
@@ -37,9 +40,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     }
 
     const ctx = await getChatContext(request, db, platformDb, decoded, employee.id);
-    if (!ctx.permissions.canEditGroup) {
+    const isCreator = room.createdBy === employee.id;
+    if (!ctx.permissions.canEditGroup && !isCreator) {
       return NextResponse.json(
-        { error: 'Only HR/tenant admins (or selected chat managers) can edit chats' },
+        { error: 'Only the chat creator or HR/tenant admins can edit chats' },
         { status: 403 },
       );
     }
@@ -49,6 +53,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       data: {
         ...(name !== undefined && { name }),
         ...(description !== undefined && { description }),
+        ...(aiAgentEnabled !== undefined && { aiAgentEnabled }),
       },
     });
 
@@ -91,6 +96,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
   const db = await getDb(request);
   const platformDb = getPlatformDb();
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);

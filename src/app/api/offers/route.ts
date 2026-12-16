@@ -84,7 +84,7 @@ export async function POST(request: Request) {
     }
 
     // Phase 13 fix: Only HR/Admin can create offers
-    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'recruiter', 'recruiter_admin'];
     if (!HR_ROLES.includes((decoded.role as string) || '')) {
       return NextResponse.json({ error: 'Only HR/Admin can create offers' }, { status: 403, headers: corsHeaders() });
     }

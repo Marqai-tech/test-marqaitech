@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getChatContext } from '@/lib/chat-permissions';
+import { ensureChatSchema } from '@/lib/chat-schema';
 
 /**
  * GET /api/collaboration/chat/rooms/[id]/members
@@ -12,6 +13,7 @@ import { getChatContext } from '@/lib/chat-permissions';
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(request);
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -88,6 +90,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const db = await getDb(request);
   const platformDb = getPlatformDb();
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -115,12 +118,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       );
     }
 
-    // Task 122 — populating a chat is an EDIT right: chat managers only
-    // (HR/tenant admins by default, plus the custom manager list).
+    // Microsoft Teams behavior: the room CREATOR and chat managers (HR/admins)
+    // can add members. Regular members who didn't create the room cannot.
     const ctx = await getChatContext(request, db, platformDb, decoded, requester.id);
-    if (!ctx.permissions.canEditGroup) {
+    const isCreator = room.createdBy === requester.id;
+    if (!ctx.permissions.canEditGroup && !isCreator) {
       return NextResponse.json(
-        { error: 'Only HR/tenant admins (or selected chat managers) can add people to chats' },
+        { error: 'Only the chat creator or HR/tenant admins can add people to this chat' },
         { status: 403 },
       );
     }

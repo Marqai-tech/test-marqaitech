@@ -26,7 +26,7 @@ import type { NextRequest } from 'next/server'
  * We ALSO keep the existing tenant-detection logic (subdomain / ?tenant= query).
  *
  * GOLDEN RULE: Demo link (nexus-hrms-mu.vercel.app) must resolve to demo tenant.
- * Tenant links (marqaitechgroup.3boxeshrms.com) resolve to their own tenant.
+ * Tenant links (tenant-site.3boxeshrms.com) resolve to their own tenant.
  * x-tenant-slug is set on ALL requests so API routes can route to the correct DB.
  *
  * No URL rewriting happens — `/login` stays `/login`, `/dashboard` stays
@@ -34,7 +34,7 @@ import type { NextRequest } from 'next/server'
  *
  * PRODUCTION (Vercel): Subdomain routing works like this:
  *   - 3boxeshrms.com          → main site (super admin login)
- *   - marqaitechgroup.3boxeshrms.com → tenant "marqaitechgroup" login
+ *   - tenant-site.3boxeshrms.com → tenant "marqaitechgroup" login
  *   - nexus-hrms-mu.vercel.app → demo tenant
  *   - *.3boxeshrms.com        → any tenant subdomain
  */
@@ -57,8 +57,6 @@ const DEMO_DOMAINS = [
   '3boxes-hrms.vercel.app',
   '3boxeshrms.vercel.app',
   '3boxes-hrms-mu.vercel.app',
-  '3boxes-hrms-inky.vercel.app',
-  '3boxes-hrms-psi.vercel.app',
 ]
 
 // The demo tenant slug — this tenant's dedicated DB contains sample data only
@@ -114,7 +112,7 @@ function extractTenantSlug(request: NextRequest): string {
   }
 
   // 3. Subdomain of root domain.
-  // marqaitechgroup.3boxeshrms.com → tenant "marqaitechgroup" (production)
+  // tenant-site.3boxeshrms.com → tenant "marqaitechgroup" (production)
   // test.3boxeshrms.com → platform test site (super admin)
   // marqaitechgroup.test.3boxeshrms.com → tenant "marqaitechgroup" on the test site
   if (hostname.endsWith(`.${ROOT_DOMAIN}`)) {
@@ -138,7 +136,6 @@ function extractTenantSlug(request: NextRequest): string {
 export function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
 
-  // ─── SANDBOX MOCK GUARD ────────────────────────────────────────────────
   // 1. Detect locale
   const locale = detectLocale(request);
 
@@ -148,15 +145,11 @@ export function middleware(request: NextRequest) {
   const host = request.headers.get('host') || '';
 
   // 2b. Tenant subdomain redirect: if a tenant slug is resolved and the
-  //     user visits a landing page path ("/landing/*"), redirect to
-  //     /login — tenant users should see a branded login, not the public
-  //     marketing landing page.
-  //
-  //     SANDBOX MOCK NOTE: in this container "/" serves the preboarding
-  //     design mock (src/app/page.tsx) — the root path is NEVER redirected
-  //     to /login here. This file is sandbox-local and never pushed, so
-  //     production keeps its original tenant-root behavior.
-  if (tenantSlug && pathname.startsWith('/landing')) {
+  //     user visits the root path ("/") or any landing page path ("/landing/*"),
+  //     redirect to /login — tenant users should see a branded login, not the
+  //     public marketing landing page. The main domain (3boxeshrms.com) still
+  //     shows the landing page as usual.
+  if (tenantSlug && (pathname === '/' || pathname.startsWith('/landing'))) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = '/login';
     return NextResponse.redirect(loginUrl);

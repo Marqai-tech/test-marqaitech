@@ -23,6 +23,8 @@
  */
 import { requireUser, isAdminRole, ok, fail } from '@/lib/attendance-leave-api';
 import { getDb } from '@/lib/tenant-db';
+import { loadDutyRuleContext } from '@/lib/duty-rule-context';
+import { resolveDutyRulesForRange, DUTY_RULE_SOURCES } from '@/lib/duty-rule-resolution';
 
 const MONTH_RE = /^\d{4}-\d{2}$/;
 const INACTIVE_STATUSES = ['inactive', 'terminated', 'resigned'];
@@ -96,22 +98,19 @@ interface ShiftLite {
   status: string;
 }
 
-interface AssignmentRow {
-  id: string;
-  employeeId: string;
-  currentOffset: number;
-  startDate: string;
-  endDate: string | null;
-  roster: { id: string; name: string; pattern: unknown; rotationUnit: string; startDate: string; isActive: boolean } | null;
-}
-
 interface CalendarCell {
   shiftId: string | null;
   shiftName: string | null;
   shiftCode: string | null;
   source: 'roster' | 'policy-default';
+  /** 'shift-assignment' | 'shift-rotation' | 'roster' | 'attendance-policy'
+   *  — which module's rules and calculations drive the day. */
+  ruleSource: string;
+  ruleSourceLabel: string;
+  isWeekOff: boolean;
+  /** the merged ruleset actually applied that day (shift fields, policy fallback) */
+  rules: Record<string, number> | null;
 }
-
 interface PersonRow {
   employeeId: string;
   employeeCode: string;
@@ -124,29 +123,6 @@ interface EmployeeLite {
   firstName: string;
   lastName: string;
   employeeId: string;
-}
-
-/** Resolve ONE date from ONE assignment — replica of the admin route's resolveCell. */
-function resolveCell(
-  assignment: AssignmentRow,
-  dayKey: string,
-  shiftsById: Map<string, ShiftLite>,
-): CalendarCell {
-  const roster = assignment.roster;
-  if (!roster || roster.isActive === false) return { shiftId: null, shiftName: null, shiftCode: null, source: 'policy-default' };
-  const endDateKey = dateKeyOf(assignment.endDate);
-  if (endDateKey && endDateKey < dayKey) return { shiftId: null, shiftName: null, shiftCode: null, source: 'policy-default' };
-
-  const pattern = Array.isArray(roster.pattern) ? (roster.pattern as unknown[]).map(String) : [];
-  if (!pattern.length) return { shiftId: null, shiftName: null, shiftCode: null, source: 'policy-default' };
-
-  const anchor = dateKeyOf(roster.startDate) || dayKey;
-  const elapsed = Math.max(0, diffDays(anchor, dayKey));
-  const step = roster.rotationUnit === 'day' ? elapsed : Math.floor(elapsed / 7);
-  const idx = (((assignment.currentOffset || 0) + step) % pattern.length + pattern.length) % pattern.length;
-  const shift = shiftsById.get(String(pattern[idx]));
-  if (!shift) return { shiftId: null, shiftName: null, shiftCode: null, source: 'policy-default' };
-  return { shiftId: shift.id, shiftName: shift.name, shiftCode: shift.code ?? null, source: 'roster' };
 }
 
 export async function GET(request: Request) {
@@ -291,25 +267,12 @@ export async function GET(request: Request) {
     })) as ShiftLite[];
     const shiftsById = new Map(shifts.map(s => [s.id, s]));
 
-    const assignments = scopedEmployeeIds.length
-      ? (await db.employeeRosterAssignment.findMany({
-          where: { employeeId: { in: scopedEmployeeIds } },
-          include: {
-            roster: { select: { id: true, name: true, pattern: true, rotationUnit: true, startDate: true, isActive: true } },
-          },
-          orderBy: { startDate: 'desc' },
-        })) as unknown as AssignmentRow[]
-      : [];
-
-    const byEmployee = new Map<string, AssignmentRow[]>();
-    for (const a of assignments) {
-      const list = byEmployee.get(a.employeeId) || [];
-      list.push(a);
-      byEmployee.set(a.employeeId, list);
-    }
-    for (const list of byEmployee.values()) {
-      list.sort((a, b) => (dateKeyOf(b.startDate) || '').localeCompare(dateKeyOf(a.startDate) || ''));
-    }
+    // Legacy roster assignments are no longer resolved here — the shared
+    // duty-rule engine (loadDutyRuleContext + resolveDutyRulesForRange) reads
+    // them per employee together with ShiftAssignment rows, ShiftRotation
+    // patterns and the attendance policy, so every day carries the
+    // rules/calculations indicator. The roster tables are still ensured
+    // above (self-heal) and the punch engine keeps its own resolution.
 
     const employeeRows = scopedEmployeeIds.length
       ? (await db.employee.findMany({
@@ -319,21 +282,55 @@ export async function GET(request: Request) {
       : [];
     const nameById = new Map(employeeRows.map(e => [e.id, e]));
 
-    const calendar = scopedEmployeeIds.map(employeeId => {
+    const calendar = await Promise.all(scopedEmployeeIds.map(async employeeId => {
       const emp = nameById.get(employeeId);
       const person = people.find(p => p.employeeId === employeeId);
-      const rows = byEmployee.get(employeeId) || [];
       const cells: Record<string, CalendarCell> = {};
+
+      // ── duty-rule resolution: ShiftAssignment / ShiftRotation / roster /
+      //    attendance-policy decide the day's shift + rules (the engine is
+      //    shared with /api/attendance/my-duty-roster and the tests).
+      let engine: ReturnType<typeof resolveDutyRulesForRange> | null = null;
+      try {
+        const full = (await db.employee.findFirst({
+          where: { id: employeeId },
+          select: { id: true, branchId: true, departmentId: true, designationId: true, companyId: true },
+        })) as { id: string; branchId: string | null; departmentId: string | null; designationId: string | null; companyId: string | null } | null;
+        if (full) {
+          const ctx = await loadDutyRuleContext(db, full);
+          engine = resolveDutyRulesForRange({ ...ctx, days });
+        }
+      } catch {
+        engine = null;
+      }
+      const engineByDate = engine ? new Map(engine.map(d => [d.date, d])) : null;
+
       for (const dayKey of days) {
-        // Latest-startDate-wins among non-expired assignments — identical to
-        // loadEmployeeShiftWindows / the admin duty-roster route.
-        const winner = rows.find(a => {
-          const endKey = dateKeyOf(a.endDate);
-          return !endKey || endKey >= dayKey;
-        });
-        cells[dayKey] = winner
-          ? resolveCell(winner, dayKey, shiftsById)
-          : { shiftId: null, shiftName: null, shiftCode: null, source: 'policy-default' };
+        const duty = engineByDate?.get(dayKey) ?? null;
+        if (duty && duty.shift) {
+          cells[dayKey] = {
+            shiftId: duty.shift.id,
+            shiftName: duty.shift.name,
+            shiftCode: duty.shift.code ?? null,
+            source: 'roster', // a shift resolved — the legacy badge stays truthful
+            ruleSource: duty.source,
+            ruleSourceLabel: DUTY_RULE_SOURCES[duty.source],
+            isWeekOff: duty.isWeekOff,
+            rules: duty.rules as unknown as Record<string, number> | null,
+          };
+        } else {
+          // no shift module resolved the day → attendance policy rules
+          cells[dayKey] = {
+            shiftId: null,
+            shiftName: null,
+            shiftCode: null,
+            source: 'policy-default',
+            ruleSource: 'attendance-policy',
+            ruleSourceLabel: DUTY_RULE_SOURCES['attendance-policy'],
+            isWeekOff: duty?.isWeekOff ?? true,
+            rules: duty?.rules ? (duty.rules as unknown as Record<string, number>) : null,
+          };
+        }
       }
       return {
         employeeId,
@@ -342,7 +339,7 @@ export async function GET(request: Request) {
         relationship: person?.relationship || ('reportee' as const),
         days: cells,
       };
-    });
+    }));
 
     return ok({ viewer, people, shifts, calendar, days });
   } catch (e) {

@@ -18,6 +18,8 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText, isSafeDocumentUrl } from '@/lib/sanitize';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { writeAuditLog, hashFileBuffer } from '@/lib/employee-lifecycle';
 
 function corsHeaders() {
   return {
@@ -118,10 +120,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // ─── Upload mode (employee or admin uploads a document) ───
     // fileUrl is optional: a document entry may represent a physical/offline
     // document (e.g. collected during onboarding) with no digital file yet.
-    const name = sanitizeMultiLineText(body.name, 200).replace(/[<>]/g, '') || `${category} - ${type}`;
     const fileUrl = String(body.fileUrl || '');
     const category = VALID_CATEGORIES.includes(String(body.category)) ? String(body.category) : 'other';
     const type = VALID_TYPES.includes(String(body.type)) ? String(body.type) : 'other';
+    const name = sanitizeMultiLineText(body.name, 200).replace(/[<>]/g, '') || `${category} - ${type}`;
     const description = sanitizeMultiLineText(body.description, 500);
     const expiryDate = body.expiryDate ? new Date(body.expiryDate) : null;
     const fileNodeId = body.fileNodeId ? String(body.fileNodeId) : null;
@@ -145,27 +147,122 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (expiryDate && isNaN(expiryDate.getTime())) {
       return NextResponse.json({ error: 'Invalid expiry date' }, { status: 400, headers: corsHeaders() });
     }
-    const duplicate = await db.document.findFirst({ where: { employeeId: id, category, type, status: { not: 'archived' } }, select: { id: true } });
-    if (duplicate) {
-      return NextResponse.json({ error: 'A document of this type is already on record for this employee. Remove or replace the existing document first.' }, { status: 409, headers: corsHeaders() });
+
+    // §8 — Document version management: when a document of the same type already
+    // exists for this employee, create a new version instead of blocking.  The
+    // previous version is marked "superseded" and a new version row is created.
+    // The Document row itself is updated to point to the new file.
+    await ensureSchemaSynced();
+    const existing = await db.document.findFirst({
+      where: { employeeId: id, category, type, status: { not: 'archived' } },
+      include: { versions: { orderBy: { versionNumber: 'desc' }, take: 1 } },
+    });
+
+    let doc;
+    let versionNumber = 1;
+
+    if (existing) {
+      // §8 — Re-upload: supersede the previous version, create a new one
+      const now = new Date();
+      const nextVersionNumber = (existing.versions[0]?.versionNumber || 0) + 1;
+
+      // Mark all prior active versions as superseded
+      await db.employeeDocumentVersion.updateMany({
+        where: { documentId: existing.id, status: 'active' },
+        data: { status: 'superseded', supersededAt: now },
+      });
+
+      // Create the new version row
+      await db.employeeDocumentVersion.create({
+        data: {
+          documentId: existing.id,
+          employeeId: id,
+          versionNumber: nextVersionNumber,
+          fileName: name,
+          fileUrl: fileUrl || '',
+          mimeType: fileUrl.startsWith('data:') ? (fileUrl.split(';')[0].split(':')[1] || null) : null,
+          fileSize: fileUrl.startsWith('data:') ? Math.floor((fileUrl.length - fileUrl.indexOf(',') - 1) * 0.75) : null,
+          fileHash: fileUrl.startsWith('data:') ? hashFileBuffer(Buffer.from(fileUrl.split(',')[1] || '', 'base64')) : null,
+          uploadedById: auth.userId,
+          uploadedByName: auth.email || null,
+          status: 'active',
+        },
+      });
+
+      // Update the Document row to point to the new file
+      doc = await db.document.update({
+        where: { id: existing.id },
+        data: {
+          name,
+          fileUrl: fileUrl || null,
+          description,
+          expiryDate,
+          fileNodeId,
+          uploadedById: auth.userId,
+          uploadedAt: now,
+          status: 'active',
+        },
+      });
+      versionNumber = nextVersionNumber;
+
+      await writeAuditLog(db, {
+        userId: auth.userId,
+        action: 'EMPLOYEE_DOCUMENT_VERSION_UPLOADED',
+        module: 'employees',
+        details: `Document "${name}" re-uploaded as version ${nextVersionNumber}`,
+        targetEmployeeId: id,
+        section: 'documents',
+        fieldName: type,
+        newValue: `v${nextVersionNumber}`,
+      });
+    } else {
+      // First upload — create the Document row + version 1
+      doc = await db.document.create({
+        data: {
+          employeeId: id,
+          name,
+          type,
+          category,
+          fileUrl: fileUrl || null,
+          description,
+          expiryDate,
+          status: 'active',
+          fileNodeId,
+          uploadedById: auth.userId,
+          uploadedAt: new Date(),
+        },
+      });
+
+      if (fileUrl) {
+        await db.employeeDocumentVersion.create({
+          data: {
+            documentId: doc.id,
+            employeeId: id,
+            versionNumber: 1,
+            fileName: name,
+            fileUrl,
+            mimeType: fileUrl.startsWith('data:') ? (fileUrl.split(';')[0].split(':')[1] || null) : null,
+            fileSize: fileUrl.startsWith('data:') ? Math.floor((fileUrl.length - fileUrl.indexOf(',') - 1) * 0.75) : null,
+            fileHash: fileUrl.startsWith('data:') ? hashFileBuffer(Buffer.from(fileUrl.split(',')[1] || '', 'base64')) : null,
+            uploadedById: auth.userId,
+            uploadedByName: auth.email || null,
+            status: 'active',
+          },
+        });
+      }
+
+      await writeAuditLog(db, {
+        userId: auth.userId,
+        action: 'EMPLOYEE_DOCUMENT_UPLOADED',
+        module: 'employees',
+        details: `Document "${name}" uploaded (v1)`,
+        targetEmployeeId: id,
+        section: 'documents',
+        fieldName: type,
+      });
     }
 
-    const doc = await db.document.create({
-      data: {
-        employeeId: id,
-        name,
-        type,
-        category,
-        fileUrl: fileUrl || null,
-        description,
-        expiryDate,
-        status: 'active',
-        fileNodeId,
-        uploadedById: auth.userId,
-        uploadedAt: new Date(),
-      },
-    });
-    return NextResponse.json({ document: doc }, { status: 201, headers: corsHeaders() });
+    return NextResponse.json({ document: doc, versionNumber }, { status: 201, headers: corsHeaders() });
   } catch (error) {
     console.error('Employee docs POST error:', error);
     return NextResponse.json({ error: 'Failed to upload document' }, { status: 500, headers: corsHeaders() });

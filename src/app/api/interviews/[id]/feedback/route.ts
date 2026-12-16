@@ -151,6 +151,33 @@ export async function POST(
       }
     } catch { /* table may not exist yet — proceed */ }
 
+    // ─── TIMING GATE (sign-off req): feedback only on/after the interview's
+    // scheduled date & time — a tomorrow interview cannot be reviewed today.
+    // Enforced server-side so the UI cannot bypass it.
+    {
+      const ivRow = await db.$queryRawUnsafe(
+        `SELECT "date", "time", "status" FROM "Interview" WHERE "id" = $1 LIMIT 1`,
+        id,
+      ).catch(() => [] as any[]) as any[];
+      const iv = ivRow[0];
+      if (!iv) {
+        return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+      }
+      if (iv.status === 'completed' || iv.status === 'cancelled') {
+        // already happened (or gone) — feedback after completion is legitimate
+      } else {
+        const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+        const gate = gateInterviewStart({ date: iv.date, time: iv.time });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            { error: gate.message || 'This interview has not started yet — feedback opens at the scheduled time.' },
+            { status: 423, headers: corsHeaders() },
+          );
+        }
+      }
+    }
+
+
     // CRITICAL FIX #1: NEVER drop the table — this destroys ALL existing feedback.
     // Instead, use CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS to ensure
     // the table has all required columns without losing any data.

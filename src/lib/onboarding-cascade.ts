@@ -90,6 +90,44 @@ export async function convertCandidateToEmployee(db: Record<string, any>, input:
     const dept = await (db as any).department.findFirst({ select: { id: true } }).catch(() => null);
     departmentId = dept?.id || null;
   }
+  // BUG-CONVERT-DESIG (QA 2026-12): Employee.designationId is NOT NULL in the
+  // runtime DB, but the cascade never supplied it — prisma.employee.create()
+  // failed (with a misleading nested-relation error) and the whole convert
+  // endpoint 500'd. Resolve a designation: requisition's designation, else a
+  // title match on the posting/offer position, else the department's first
+  // designation, else the tenant's first designation.
+  let designationId = pickStr((offer as any)?.designationId);
+  if (!designationId) {
+    const desigFromReq = (offer?.id || application) ? await (db as any).requisition.findFirst({
+      where: { jobPostingId: pickStr(application?.jobPosting?.id) },
+      select: { designationId: true },
+    }).catch(() => null) : null;
+    designationId = pickStr(desigFromReq?.designationId);
+  }
+  if (!designationId) {
+    let desig = null;
+    try {
+      if (departmentId && position) {
+        desig = await (db as any).designation.findFirst({
+          where: { departmentId, title: { equals: position, mode: 'insensitive' } },
+          select: { id: true },
+        });
+      }
+      if (!desig && position) {
+        desig = await (db as any).designation.findFirst({
+          where: { title: { equals: position, mode: 'insensitive' } },
+          select: { id: true },
+        });
+      }
+      if (!desig && departmentId) {
+        desig = await (db as any).designation.findFirst({ where: { departmentId }, select: { id: true } });
+      }
+      if (!desig) {
+        desig = await (db as any).designation.findFirst({ select: { id: true } });
+      }
+    } catch { /* best-effort */ }
+    designationId = desig?.id || null;
+  }
   // Company (tenant DBs typically hold one company)
   let companyId = pickStr(candidate?.companyId);
   if (!companyId) {
@@ -111,12 +149,18 @@ export async function convertCandidateToEmployee(db: Record<string, any>, input:
       email,
       ...(phone ? { phone } : {}),
       ...(departmentId ? { departmentId } : {}),
+      ...(designationId ? { designationId } : {}),
       ...(companyId ? { companyId } : {}),
-      position,
+      // BUG-CONVERT-POSITION (QA 2026-12): the runtime Employee table has no
+      // `position` column (job title is carried by designationId) — passing
+      // it made prisma.employee.create() fail with "Unknown argument". The
+      // job title still lands on the PreboardingCandidate.jobTitle below.
       employeeStatus: 'probation',
       status: 'active',
       dateOfJoining: joiningDate,
-      workAnniversary: joiningDate,
+      // BUG-CONVERT-ANNIV (QA 2026-12): `workAnniversary` is not a column in
+      // the runtime Employee table — same schema-drift family as `position`.
+      // Dropped; the joining date already lives on dateOfJoining.
     },
   });
   result.employeeId = employee.id;
@@ -166,6 +210,9 @@ export async function convertCandidateToEmployee(db: Record<string, any>, input:
           dueDate: due,
           assignedBy: 'System (auto-generated)',
           templateId: t.id || null,
+          // Training tasks carry their module name so the Induction & Training
+          // screen treats the content as configured (BRD §8.7).
+          trainingModule: (t.category || '') === 'training' ? (t.name || t.task || null) : null,
           preboardingCandidateId: result.preboardingCandidateId,
         });
       }
@@ -202,11 +249,14 @@ export async function convertCandidateToEmployee(db: Record<string, any>, input:
   }
 
   // ── 5. Cross-departmental notifications ──
-  const notifyRoles: Array<{ roles: string[]; title: string; message: string }> = [
+  const notifyRoles: Array<{ roles: string[]; title: string; message: string; link?: string }> = [
     {
       roles: ['it_admin', 'it', 'admin'],
       title: `IT Provisioning Needed — ${firstName} ${lastName}`,
       message: `New hire ${firstName} ${lastName} (${position}) joins on ${joiningDate.toLocaleDateString()}. Please set up system access, corporate email, and device allocation.`,
+      // it_admin cannot open /onboarding (self-service guard) — send them to
+      // their own provisioning queue instead (BRD §9.4).
+      link: '/it-admin/provisioning',
     },
     {
       roles: ['tenant_admin', 'ceo', 'admin'],

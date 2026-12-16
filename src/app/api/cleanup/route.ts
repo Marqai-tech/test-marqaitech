@@ -20,7 +20,7 @@ export async function OPTIONS() {
  * This endpoint removes sample/demo data from the database for the specified
  * tenant domains. It ONLY affects:
  *   - 3boxeshrms.com
- *   - marqaitechgroup.3boxeshrms.com
+ *   - tenant-site.3boxeshrms.com
  *
  * It does NOT affect the demo login at nexus-hrms-mu.vercel.app/login
  *

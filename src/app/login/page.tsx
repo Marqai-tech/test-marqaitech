@@ -62,7 +62,7 @@ export default function LoginPage() {
   const [demoCredentials, setDemoCredentials] = useState<any>(null);
   const [demoLoading, setDemoLoading] = useState(false);
 
-  // Detect tenant from subdomain (e.g., marqaitechgroup.3boxeshrms.com) OR
+  // Detect tenant from subdomain (e.g., tenant-site.3boxeshrms.com) OR
   // from the ?tenant= query param (used on test deployments where wildcard
   // subdomains don't resolve — e.g. test-marqaitech-ontt.vercel.app/login?tenant=acme).
   useEffect(() => {

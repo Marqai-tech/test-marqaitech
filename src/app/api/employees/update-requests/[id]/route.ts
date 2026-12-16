@@ -64,12 +64,41 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     });
     if (!updateRequest) return NextResponse.json({ error: 'Request not found' }, { status: 404, headers: corsHeaders() });
 
-    // ─── Cancel (owner only, while pending) ───
+    // ─── §10.3 Submit a draft (employee converts draft → pending) ───
+    if (action === 'submit') {
+      if (updateRequest.requestedById !== auth.userId && !isAdmin) {
+        return NextResponse.json({ error: 'Only the requester can submit a draft' }, { status: 403, headers: corsHeaders() });
+      }
+      if (updateRequest.status !== 'draft') {
+        return NextResponse.json({ error: `Cannot submit a request that is ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
+      }
+      // Delegate to the shared engine to set up the approval chain
+      try {
+        const { applyEmployeeFieldChange } = await import('@/lib/employee-update-request');
+        await applyEmployeeFieldChange(db as Record<string, any>, {
+          auth: { userId: auth.userId, role: auth.role, tenantId: auth.tenantId },
+          employeeId: updateRequest.employeeId,
+          fieldName: updateRequest.fieldName,
+          newValue: updateRequest.newValue,
+          reason: updateRequest.reason || undefined,
+          documentId: updateRequest.documentId || null,
+          origin: req.headers.get('origin'),
+          req,
+          existingRequestId: id,
+        });
+        return NextResponse.json({ message: 'Draft submitted for approval', finalized: false }, { headers: corsHeaders() });
+      } catch (submitErr) {
+        console.error('Draft submit error:', submitErr);
+        return NextResponse.json({ error: 'Failed to submit draft' }, { status: 500, headers: corsHeaders() });
+      }
+    }
+
+    // ─── Cancel (owner only, while pending or draft) ───
     if (action === 'cancel') {
       if (updateRequest.requestedById !== auth.userId && !isAdmin) {
         return NextResponse.json({ error: 'Only the requester or admin can cancel' }, { status: 403, headers: corsHeaders() });
       }
-      if (updateRequest.status !== 'pending') {
+      if (!['pending', 'draft'].includes(updateRequest.status)) {
         return NextResponse.json({ error: `Cannot cancel a request that is ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
       }
       await db.employeeUpdateRequest.update({
@@ -81,6 +110,81 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         data: { status: 'skipped', comments: 'Request cancelled', actedAt: new Date() },
       });
       return NextResponse.json({ message: 'Request cancelled' }, { headers: corsHeaders() });
+    }
+
+    // ─── §10.3 Send Back for Correction (approver returns to employee) ───
+    if (action === 'send_back' || action === 'needs_correction') {
+      // Task 88: include the decision-maker's name in employee notifications.
+      const actor = await db.user.findUnique({ where: { id: auth.userId }, select: { name: true, email: true } }).catch(() => null);
+      const approverName = (actor as { name?: string | null; email?: string | null } | null)?.name
+        || (actor as { email?: string | null } | null)?.email
+        || 'Admin';
+      if (!isAdmin && !(updateRequest.approverUserId === auth.userId)) {
+        return NextResponse.json({ error: 'Only an approver or admin can send back for correction' }, { status: 403, headers: corsHeaders() });
+      }
+      if (!comments) {
+        return NextResponse.json({ error: 'Correction remarks are required when sending back (§10.3)' }, { status: 400, headers: corsHeaders() });
+      }
+      await db.employeeUpdateRequest.update({
+        where: { id },
+        data: { status: 'needs_correction', approverComments: comments, approverUserId: auth.userId },
+      });
+      await (db as any).employeeUpdateApprovalStep.updateMany({
+        where: { updateRequestId: id, status: 'pending' },
+        data: { status: 'skipped', comments: `Sent back for correction: ${comments}`, actedAt: new Date() },
+      });
+      // Notify the requester
+      try {
+        if (auth.tenantId) {
+          const { dispatchNotification } = await import('@/lib/notification-center');
+          await dispatchNotification({
+            tenantId: auth.tenantId,
+            module: 'core_hr',
+            eventKey: 'core_hr.profile.update_result',
+            recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
+            vars: {
+              Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
+              Status: 'NEEDS CORRECTION',
+              Approver_Name: approverName,
+              Comment: `Remarks: ${comments}`,
+            },
+            entity: { type: 'employee_update_request', id, link: '/my-profile/update-requests' },
+            origin: req.headers.get('origin') || undefined,
+          });
+        }
+      } catch { /* non-fatal */ }
+      return NextResponse.json({ message: 'Request sent back for correction', finalized: false }, { headers: corsHeaders() });
+    }
+
+    // ─── §10.3 Resubmit (employee resubmits a needs_correction request) ───
+    if (action === 'resubmit') {
+      if (updateRequest.requestedById !== auth.userId && !isAdmin) {
+        return NextResponse.json({ error: 'Only the requester can resubmit' }, { status: 403, headers: corsHeaders() });
+      }
+      if (updateRequest.status !== 'needs_correction') {
+        return NextResponse.json({ error: `Cannot resubmit a request that is ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
+      }
+      const { newValue: resubmitValue, reason: resubmitReason } = body;
+      if (resubmitValue === undefined) {
+        return NextResponse.json({ error: 'newValue is required to resubmit' }, { status: 400, headers: corsHeaders() });
+      }
+      // Reset to pending + recreate the approval chain
+      await db.employeeUpdateRequest.update({
+        where: { id },
+        data: {
+          status: 'pending',
+          newValue: String(resubmitValue),
+          reason: resubmitReason || updateRequest.reason,
+          approverComments: null,
+          currentTier: 1,
+        },
+      });
+      // Reactivate the first tier approval step
+      await (db as any).employeeUpdateApprovalStep.updateMany({
+        where: { updateRequestId: id, tier: 1 },
+        data: { status: 'pending', comments: null, actedAt: null },
+      });
+      return NextResponse.json({ message: 'Request resubmitted for approval', finalized: false }, { headers: corsHeaders() });
     }
 
     // ─── Approve / Reject ───

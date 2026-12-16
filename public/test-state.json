@@ -1,0 +1,93 @@
+{
+ "updatedAt": "2026-12-14T12:05:56.458460",
+ "current": "ROLE RESTRUCTURE COMPLETE \u2014 5/5 verified (roles in both DBs + login JWT tests all PASS)",
+ "steps": [
+  {
+   "id": "login",
+   "title": "Open production /lock-screen and sign in as HR (Madhuri)",
+   "status": "done",
+   "detail": "Signed in \u2014 landed on /home workspace"
+  },
+  {
+   "id": "step1",
+   "title": "Talent \u2192 Onboarding \u2192 Employee Onboarding List \u2192 open Profile 360",
+   "status": "done",
+   "detail": "Profile 360 open for Mohith (RQA006) \u2014 joining date, manager, buddy visible"
+  },
+  {
+   "id": "step2",
+   "title": "Apply onboarding template (14 tasks / 8 categories / owner roles)",
+   "status": "done",
+   "detail": "14 tasks created for Mohith across 8 categories with owner roles"
+  },
+  {
+   "id": "step3",
+   "title": "Assign Buddy (Madhuri) \u2192 buddy plan appears",
+   "status": "done",
+   "detail": "Buddy Madhuri assigned \u2014 'Buddy assigned: Madhuri Marqaitech' confirmed"
+  },
+  {
+   "id": "step4",
+   "title": "Assign Reporting Manager (Amrutha) \u2192 manager plan appears",
+   "status": "done",
+   "detail": "Manager Amrutha assigned \u2014 manager plan with introduction & work-allocation tasks confirmed"
+  },
+  {
+   "id": "step5",
+   "title": "Update Joining Date (reason required, audit old date)",
+   "status": "done",
+   "detail": "Joining date Jan 5 \u2192 Jan 12 2026, reason mandatory, audit preserves old date"
+  },
+  {
+   "id": "step6",
+   "title": "Generate Agreements (Employment / NDA / Code of Conduct)",
+   "status": "done",
+   "detail": "3 agreements generated (Employment/NDA/CoC) \u2014 idempotent, 2nd click skipped"
+  },
+  {
+   "id": "step7",
+   "title": "Joining Documents \u2192 send for signature \u2192 status sent",
+   "status": "done",
+   "detail": "All 3 agreements Sent (Employment 11:59, NDA 11:59, CoC 12:00)"
+  },
+  {
+   "id": "step8",
+   "title": "Policies \u2192 assign Code of Conduct + Info Security \u2192 compliance tasks",
+   "status": "done",
+   "detail": "Workplace Code of Conduct v1.0 + Information Security v1.0 assigned \u2014 acknowledgement tasks created"
+  },
+  {
+   "id": "step9",
+   "title": "Tasks screen \u2192 add extra task with owner-role notification",
+   "status": "done",
+   "detail": "Extra task created (it_setup/high/due Jan-15) \u2014 employee notified. GAP: no owner selector, ownerRole null"
+  }
+ ],
+ "log": [
+  "[11:58:13] Joining date update submitted \u2014 verifying new date + audit",
+  "[11:58:42] Date=2026-01-12, reason filled \u2014 submitting update",
+  "[11:58:51] Update submitted with Jan 12 2026 \u2014 verifying",
+  "[11:59:01] Activity Timeline opened \u2014 checking audit record for joining date change",
+  "[11:59:20] Generate agreements clicked \u2014 checking 3 pending agreements",
+  "[11:59:33] IDEMPOTENCE CHECK: Generate clicked again \u2014 verifying no duplicates",
+  "[11:59:52] Employment Agreement sent for signature",
+  "[12:00:10] All 3 agreements sent",
+  "[12:01:05] Workplace Code of Conduct v1.0 assigned to Mohith (due Jan 19)",
+  "[12:01:24] Information Security Policy v1.0 assigned to Mohith",
+  "[12:02:58] Extra task filled: IT setup / high / Jan 15 \u2014 creating",
+  "[12:03:04] Create clicked \u2014 verifying task appears",
+  "[12:04:52] Due date Jan 15 saved via Edit dialog \u2014 verifying",
+  "[12:05:16] Switching to employee side \u2014 mohith@marqaitech.com",
+  "[12:05:28] Logged in as Mohith (employee) \u2014 landed on employee home",
+  "[12:05:56] EMPLOYEE VIEW: 'Document awaiting signature' received by Mohith",
+  "[12:05:56] EMPLOYEE VIEW: Policy acknowledgement required x2 (CoC v1.0 + InfoSec v1.0)",
+  "[12:05:56] EMPLOYEE VIEW: New onboarding task + checklist-updated notifications received",
+  "[12:05:56] FINAL: Steps 1-8 PASS. Step 9 PASS with gap: manual task has no owner selector (ownerRole null)",
+  "[END] PHASE 1 E2E test finished on production \u2014 see scorecard",
+  "[05:19:06] mallesh@marqaitech.com -> hr_admin (verified: DB x2 + login JWT)",
+  "[05:19:06] manoj@marqaitech.com -> finance_admin (verified: DB x2 + login JWT)",
+  "[05:19:06] shaiksiraj@marqaitech.com -> manager + Dept Head Software Development (verified)",
+  "[05:19:06] amrutha@marqaitech.com -> recruiter (verified)",
+  "[05:19:06] Syed Shazeb / itadmin@marqaitech.com -> it_admin, login OK with Test@1234 (verified)"
+ ]
+}

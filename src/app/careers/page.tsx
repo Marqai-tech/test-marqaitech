@@ -9,7 +9,7 @@ import {
   FiMail, FiPhone, FiUser, FiDollarSign, FiFileText,
   FiHeart, FiShare2, FiChevronRight, FiExternalLink,
   FiGrid, FiZap, FiAward, FiTarget, FiLayers,
-  FiShield, FiCpu, FiUnlock, FiAlertCircle, FiLogOut,
+  FiShield, FiCpu, FiUnlock, FiAlertCircle, FiLogOut, FiArrowLeft,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
@@ -144,6 +144,7 @@ export default function CareersPage() {
   const [companyFilter, setCompanyFilter] = useState('');
   const [showApply, setShowApply] = useState(false);
   const [applyJob, setApplyJob] = useState<PublicJob | null>(null);
+  const [viewJob, setViewJob] = useState<PublicJob | null>(null); // FULL-SCREEN-JOB: job currently opened full screen
   const [form, setForm] = useState<ApplyFormState>(EMPTY_FORM);
   const [submitting, setSubmitting] = useState(false);
 
@@ -502,6 +503,9 @@ export default function CareersPage() {
     setParsedSkills([]);
   };
 
+  /* ── Full-screen job detail (FULL-SCREEN-JOB) ── */
+  const closeJobView = useCallback(() => setViewJob(null), []);
+
   /**
    * Resume upload handler — uploads the file, kicks off a server-side parse,
    * and auto-fills the form fields (name / email / phone) from the parsed
@@ -722,6 +726,16 @@ export default function CareersPage() {
             <a href="#why" className="hover:text-emerald-600 transition-colors">Why Join Us</a>
           </nav>
           <div className="flex items-center gap-2">
+            {/* FIX-HRMS-BACKLINK (2026-12, user requirement): candidates must be able
+                to go back to the HRMS portal from the careers/apply pages — not just
+                the candidate login. Mirrors the register/login pages' "HRMS Portal" link. */}
+            <Link
+              href="/login"
+              className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold text-slate-700 hover:text-emerald-600 transition-colors"
+              title="Go to the HRMS portal (employee / HR login)"
+            >
+              HRMS Portal
+            </Link>
             {loggedInCandidateEmail ? (
               <>
                 <div className="hidden sm:flex items-center gap-2 px-4 py-2">
@@ -784,8 +798,8 @@ export default function CareersPage() {
             </h1>
             <p className="text-base sm:text-lg text-slate-600 max-w-2xl mx-auto mb-8">
               {scopeInfo.effectiveTenantSlug
-                ? `Browse open roles at ${scopeInfo.userTenantName || 'this company'}, upload your resume, and apply in seconds. No account required — your application goes straight to the hiring team.`
-                : `Browse open roles across all our group companies, upload your resume once, and apply in seconds. No account required — your application goes straight to the hiring team.`}
+                ? `Browse open roles at ${scopeInfo.userTenantName || 'this company'}, create your free candidate account, upload your resume once, and apply in minutes — your application goes straight to the hiring team.`
+                : `Browse open roles across all our group companies, create your free candidate account, upload your resume once, and apply in minutes — your application goes straight to the hiring team.`}
             </p>
 
             {/* Scope badge — shows whether the viewer is seeing all jobs or just one tenant's jobs */}
@@ -957,7 +971,7 @@ export default function CareersPage() {
                 <JobCard
                   key={job.id}
                   job={job}
-                  onApply={() => openApply(job)}
+                  onView={() => setViewJob(job)}
                   isReferred={referralJobId === job.id}
                 />
               ))}
@@ -1115,6 +1129,16 @@ export default function CareersPage() {
         />
       )}
 
+      {/* ───────────── Full-Screen Job Detail (FULL-SCREEN-JOB) ───────────── */}
+      {viewJob && (
+        <JobDetailFullScreen
+          job={viewJob}
+          onBack={closeJobView}
+          onApply={() => openApply(viewJob)}
+          isReferred={referralJobId === viewJob.id}
+        />
+      )}
+
       {/* ───────────── Post-Apply Success Modal (REQ-CAND-05 onboarding) ───────────── */}
       {submittedEmail && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
@@ -1204,7 +1228,48 @@ export default function CareersPage() {
 /* ──────────────────────────────────────────────────────────────────── */
 /* Job Card                                                             */
 /* ──────────────────────────────────────────────────────────────────── */
-function JobCard({ job, onApply, isReferred }: { job: PublicJob; onApply: () => void; isReferred?: boolean }) {
+
+// FULL-SCREEN-JOB (2026-12, user requirement): job cards expose an "Apply Job"
+// button that opens the COMPLETE job advert FULL SCREEN — the same sectioned
+// layout the Post Jobs wizard preview shows (About the company / Role Review /
+// What you will do / Basic qualifications / Preferred Qualifications / Our
+// commitment to you) — with a Back button returning to the Browse Openings
+// grid and the Apply button inside the full-screen view. Nothing expands
+// inside the card anymore.
+const ADVERT_SECTION_LABELS = [
+  'About the company', 'Role Review', 'What you will do',
+  'Basic qualifications', 'Preferred Qualifications', 'Our commitment to you',
+];
+
+interface AdvertSection { label: string; body: string; bullets: boolean; }
+
+function parseAdvertSections(description: string): AdvertSection[] {
+  const blocks = description.replace(/<[^>]+>/g, '').split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const sections: AdvertSection[] = [];
+  for (const block of blocks) {
+    const lines = block.split('\n');
+    const first = (lines[0] || '').trim();
+    const rest = lines.slice(1).join('\n').trim();
+    const isBullets = /(^|\n)-\s/.test(rest);
+    if (rest && ADVERT_SECTION_LABELS.some((l) => l.toLowerCase() === first.toLowerCase())) {
+      sections.push({ label: first, body: rest, bullets: isBullets });
+    } else if (sections.length > 0) {
+      // continuation block without a heading — append to the previous section
+      sections[sections.length - 1].body += `\n\n${block}`;
+      sections[sections.length - 1].bullets = sections[sections.length - 1].bullets || /(^|\n)-\s/.test(block);
+    } else {
+      sections.push({ label: '', body: block, bullets: /(^|\n)-\s/.test(block) });
+    }
+  }
+  return sections;
+}
+
+function JobCard({ job, onView, isReferred }: { job: PublicJob; onView: () => void; isReferred?: boolean }) {
+  // FULL-SCREEN-JOB (2026-12, user requirement): job cards no longer expand
+  // inside the card. Clicking "Apply Job" (or the job title) opens the
+  // COMPLETE advert FULL SCREEN with a Back button that returns to the
+  // Browse Openings grid — the Apply button lives inside the full-screen view.
+  const plainDescription = job.description.replace(/<[^>]+>/g, '');
   return (
     <div
       className={`group bg-white border rounded-2xl p-5 hover:shadow-lg hover:shadow-slate-200/50 transition-all flex flex-col relative ${
@@ -1228,9 +1293,14 @@ function JobCard({ job, onApply, isReferred }: { job: PublicJob; onApply: () => 
             {job.company?.name || 'Confidential'}
             {job.tenant && <span className="text-slate-400"> · {job.tenant.name}</span>}
           </p>
-          <p className="font-bold text-slate-900 truncate group-hover:text-emerald-600 transition-colors">
+          <button
+            type="button"
+            onClick={onView}
+            title="View the full job requirement"
+            className="font-bold text-slate-900 truncate group-hover:text-emerald-600 transition-colors text-left hover:underline decoration-emerald-400 decoration-2 underline-offset-2"
+          >
             {job.title}
-          </p>
+          </button>
         </div>
       </div>
 
@@ -1250,10 +1320,15 @@ function JobCard({ job, onApply, isReferred }: { job: PublicJob; onApply: () => 
             <FiBriefcase className="w-3 h-3" /> {job.experience}
           </span>
         )}
+        {job.vacancies > 0 && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
+            <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
+          </span>
+        )}
       </div>
 
       <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 mb-4 flex-1">
-        {job.description.replace(/<[^>]+>/g, '').slice(0, 180)}
+        {plainDescription.slice(0, 180)}
         {job.description.length > 180 && '…'}
       </p>
 
@@ -1264,16 +1339,202 @@ function JobCard({ job, onApply, isReferred }: { job: PublicJob; onApply: () => 
             <span className="flex items-center gap-1"><FiUsers className="w-3 h-3" /> {job.applicants} applied</span>
           )}
         </div>
+        {/* FULL-SCREEN-JOB: opens the complete advert full screen — Back returns to Browse Openings, Apply lives inside */}
         <button
-          onClick={onApply}
-          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold text-white transition-all ${
+          onClick={onView}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-white transition-all ${
             isReferred
               ? 'bg-gradient-to-r from-teal-500 to-teal-600 hover:shadow-md hover:shadow-teal-500/30'
               : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:shadow-md hover:shadow-emerald-500/30'
           }`}
         >
-          Apply <FiArrowRight className="w-3 h-3" />
+          Apply Job <FiArrowRight className="w-3 h-3" />
         </button>
+      </div>
+    </div>
+  );
+}
+
+/* ──────────────────────────────────────────────────────────────────── */
+/* Full-Screen Job Detail (FULL-SCREEN-JOB)                             */
+/* ──────────────────────────────────────────────────────────────────── */
+
+function JobDetailFullScreen({ job, onBack, onApply, isReferred }: {
+  job: PublicJob;
+  onBack: () => void;
+  onApply: () => void;
+  isReferred?: boolean;
+}) {
+  // FULL-SCREEN-JOB (2026-12, user requirement): the job advert opens FULL
+  // SCREEN — a standalone page-level view, NOT an expansion inside the job
+  // card. A Back button in the sticky top bar returns to the Browse Openings
+  // grid; Escape does the same; background scroll is locked while open.
+  // The Apply button continues the existing apply / register flow.
+  const advertSections = useMemo(() => parseAdvertSections(job.description), [job.description]);
+  const hasLabeledSections = advertSections.some((s) => s.label);
+  const plainDescription = job.description.replace(/<[^>]+>/g, '');
+  const skills = (job.requirements || '')
+    .replace(/Key Skills:\s*/i, '')
+    .split(/[,;\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  useEffect(() => {
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onBack(); };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onBack]);
+
+  const applyBtnClass = `w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-bold text-white transition-all ${
+    isReferred
+      ? 'bg-gradient-to-r from-teal-500 to-teal-600 hover:shadow-md hover:shadow-teal-500/30'
+      : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:shadow-md hover:shadow-emerald-500/30'
+  }`;
+
+  return (
+    <div
+      className="fixed inset-0 z-[45] bg-slate-50 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Full job details for ${job.title}`}
+    >
+      {/* Sticky top bar — Back returns to the Browse Openings grid */}
+      <div className="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-slate-200">
+        <div className="max-w-3xl mx-auto px-4 py-3 flex items-center gap-3">
+          <button
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-bold text-slate-700 bg-white border border-slate-200 hover:border-emerald-300 hover:text-emerald-600 hover:bg-emerald-50 transition-all"
+          >
+            <FiArrowLeft className="w-4 h-4" /> Back
+          </button>
+          <p className="text-xs text-slate-500 truncate">
+            Browse Openings / <span className="font-semibold text-slate-700">{job.title}</span>
+          </p>
+        </div>
+      </div>
+
+      <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6 pb-28">
+        {/* ── Hero: title, company, badges ── */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 mb-5">
+          <div className="flex items-start gap-4 mb-4">
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white font-bold text-xl flex-shrink-0">
+              {job.company?.name?.charAt(0) || 'J'}
+            </div>
+            <div className="flex-1 min-w-0">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 leading-tight">{job.title}</h1>
+              <p className="text-sm text-slate-500 mt-1">
+                {job.company?.name || 'Confidential'}
+                {job.tenant && <span> · {job.tenant.name}</span>}
+              </p>
+            </div>
+            {isReferred && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-600 text-white text-[10px] font-bold uppercase tracking-wider shadow-sm flex-none">
+                <FiHeart className="w-2.5 h-2.5" /> Referred for you
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {job.type && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[11px] font-semibold ring-1 ring-emerald-100">
+                <FiClock className="w-3 h-3" /> {JOB_TYPE_LABELS[job.type] || job.type}
+              </span>
+            )}
+            {job.location && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-50 text-slate-600 text-[11px] font-semibold ring-1 ring-slate-100">
+                <FiMapPin className="w-3 h-3" /> {job.location}
+              </span>
+            )}
+            {job.experience && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[11px] font-semibold ring-1 ring-emerald-100">
+                <FiBriefcase className="w-3 h-3" /> {job.experience}
+              </span>
+            )}
+            {job.vacancies > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
+                <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-4 mt-4 text-[11px] text-slate-500">
+            <span className="flex items-center gap-1"><FiClock className="w-3 h-3" /> Posted {formatRelativeTime(job.postedDate)}</span>
+            {job.applicants > 0 && (
+              <span className="flex items-center gap-1"><FiUsers className="w-3 h-3" /> {job.applicants} applied</span>
+            )}
+          </div>
+        </div>
+
+        {/* ── Complete advert — same sectioned layout as the Post Jobs wizard preview ── */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+          {hasLabeledSections ? (
+            advertSections.filter((s) => s.label || s.body).map((sec, i) => (
+              <div key={i}>
+                {sec.label && (
+                  <h2 className="text-sm font-bold uppercase tracking-wider text-emerald-700 mb-2">{sec.label}</h2>
+                )}
+                {sec.bullets ? (
+                  <ul className="ml-5 list-disc space-y-1 text-sm text-slate-700 leading-relaxed">
+                    {sec.body.split('\n').map((l, j) => (l.trim() ? <li key={j}>{l.replace(/^-\s*/, '')}</li> : null))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">{sec.body}</p>
+                )}
+              </div>
+            ))
+          ) : (
+            <div>
+              <h2 className="text-sm font-bold uppercase tracking-wider text-emerald-700 mb-2">About this role</h2>
+              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                {plainDescription || 'Full description available at apply.'}
+              </p>
+            </div>
+          )}
+          {skills.length > 0 && (
+            <div>
+              <h2 className="text-sm font-bold uppercase tracking-wider text-emerald-700 mb-2">Skills required</h2>
+              <div className="flex flex-wrap gap-2">
+                {skills.map((s) => (
+                  <span key={s} className="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700">{s}</span>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+              <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Salary</span>
+              <b className="text-slate-800">{job.salary || 'Shared at offer stage'}</b>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+              <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Openings</span>
+              <b className="text-slate-800">{job.vacancies || 1}</b>
+            </div>
+            {job.department?.name && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Department</span>
+                <b className="text-slate-800">{job.department.name}</b>
+              </div>
+            )}
+            {job.closingDate && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Apply by</span>
+                <b className="text-slate-800">{new Date(job.closingDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}</b>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ── Fixed bottom Apply bar ── */}
+      <div className="fixed bottom-0 inset-x-0 z-10 bg-white/95 backdrop-blur border-t border-slate-200">
+        <div className="max-w-3xl mx-auto px-4 py-3">
+          <button onClick={onApply} className={applyBtnClass}>
+            Apply for this job <FiArrowRight className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );

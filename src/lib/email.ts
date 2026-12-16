@@ -256,7 +256,12 @@ export async function sendEmail(
       // to the Resend account owner, and one non-owner CC recipient makes Resend
       // reject the ENTIRE send.
       if (sender === RESEND_SANDBOX_FROM) {
-        return await sendWithSandbox(client, { to: primaryTo, subject, html }, true);
+        // PB-FIX (2026-12): fall through on sandbox failure instead of returning
+        // early — the env-SMTP last resort (and the QA SMTP_DEV_SINK capture)
+        // sat below this return and was unreachable whenever Resend failed.
+        const sb = await sendWithSandbox(client, { to: primaryTo, subject, html }, true);
+        if (sb.success) return sb;
+        resendError = sb.error || 'Resend sandbox send failed';
       }
 
       try {
@@ -271,16 +276,21 @@ export async function sendEmail(
         if (result.error) {
           logResendError(`Primary send failed from "${sender}"`, result.error);
 
-          // If this is a domain/sender verification error, retry with sandbox
+          // If this is a domain/sender verification error, retry with sandbox.
+          // PB-FIX (2026-12): do NOT return early — a failed sandbox retry used to
+          // short-circuit past the env-SMTP last resort below, so internal
+          // recipients (and the QA SMTP_DEV_SINK) never got a fallback attempt.
           if (isDomainVerificationError(result.error)) {
             console.warn(`[EmailService] ⚠️  Domain verification failed for "${sender}".`);
             console.warn(`[EmailService] ⚠️  ADMIN ACTION REQUIRED: Verify your domain at https://resend.com/domains`);
             console.warn(`[EmailService] ⚠️  Then set RESEND_FROM_EMAIL=noreply@your-verified-domain.com`);
             console.warn(`[EmailService] Retrying with sandbox sender ${RESEND_SANDBOX_FROM}...`);
-            return await sendWithSandbox(client, { to: primaryTo, subject, html }, false);
+            const sb = await sendWithSandbox(client, { to: primaryTo, subject, html }, false);
+            if (sb.success) return sb;
+            resendError = sb.error || 'Resend sandbox send failed';
+          } else {
+            resendError = (result.error as Record<string, unknown>)?.message?.toString() || 'Resend send failed';
           }
-
-          resendError = (result.error as Record<string, unknown>)?.message?.toString() || 'Resend send failed';
         } else {
           console.log(`[EmailService] ✉️  Email sent to ${recipients} — Subject: "${subject}" — From: "${sender}"`);
           return { success: true, usedFallbackFrom: false };
@@ -289,15 +299,18 @@ export async function sendEmail(
         logResendError(`Exception during primary send from "${sender}"`, err);
 
         // If this looks like a domain verification error, retry with sandbox
+        // (PB-FIX 2026-12: fall through to SMTP on sandbox failure — see above).
         if (isDomainVerificationError(err)) {
           console.warn(`[EmailService] ⚠️  Domain verification exception for "${sender}".`);
           console.warn(`[EmailService] ⚠️  ADMIN ACTION REQUIRED: Verify your domain at https://resend.com/domains`);
           console.warn(`[EmailService] ⚠️  Then set RESEND_FROM_EMAIL=noreply@your-verified-domain.com`);
           console.warn(`[EmailService] Retrying with sandbox sender ${RESEND_SANDBOX_FROM}...`);
-          return await sendWithSandbox(client, { to: primaryTo, subject, html }, false);
+          const sb = await sendWithSandbox(client, { to: primaryTo, subject, html }, false);
+          if (sb.success) return sb;
+          resendError = sb.error || 'Resend sandbox send failed';
+        } else {
+          resendError = err instanceof Error ? err.message : String(err);
         }
-
-        resendError = err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -312,7 +325,13 @@ export async function sendEmail(
   // here so callers surface a real error instead of lying.
   const toArr = Array.isArray(to) ? to : [to];
   const allInternal = toArr.length > 0 && toArr.every((addr) => isInternalEmail(String(addr)));
-  const smtp = allInternal ? getSmtpTransport() : null;
+  // QA-SINK (2026-12): SMTP_DEV_SINK=1 — local QA stack only. The sandbox SMTP
+  // endpoint is a capture sink, so external-looking recipients are deliverable
+  // there; without this, candidate OTP/ack emails hit the no-provider dev path
+  // and returned fake success:true while nothing was sent. Production never
+  // sets the flag, keeping the webhostbox external black-hole protection.
+  const devSink = process.env.SMTP_DEV_SINK === '1';
+  const smtp = (allInternal || devSink) ? getSmtpTransport() : null;
   if (smtp) {
     const smtpFrom = process.env.SMTP_FROM_EMAIL || process.env.SMTP_USERNAME || sender;
     try {
@@ -340,10 +359,22 @@ export async function sendEmail(
     return { success: false, error: parts.join('; '), usedFallbackFrom: false };
   }
 
-  // Dev mode: no provider configured at all — log the email so local flows don't break.
+  // Dev mode: no provider configured at all — log the message for diagnostics,
+  // but report failure so callers cannot tell users an email was delivered.
+  // Sensitive flows (such as candidate verification) may then provide their
+  // own development-only fallback without exposing secrets in production.
   console.log(`[EmailService DEV] To: ${recipients} | Subject: ${subject}`);
   console.log(`[EmailService DEV] From: ${sender}`);
-  return { success: true, usedFallbackFrom: false };
+  // QA dev sink (sandbox only — this branch runs when NO provider is configured):
+  // append the full rendered email to /tmp/mail-sink.jsonl so QA flows can
+  // inspect OTP codes / invitation content. Production uses SMTP and never
+  // hits this branch. The send still reports failure (see below) so callers
+  // never tell users an email was delivered when no provider exists.
+  try {
+    const { appendFileSync } = await import('fs');
+    appendFileSync('/tmp/mail-sink.jsonl', JSON.stringify({ ts: new Date().toISOString(), to: recipients, subject, html }) + '\n');
+  } catch { /* sink is best-effort */ }
+  return { success: false, error: 'No email provider is configured for this environment.', usedFallbackFrom: false };
 }
 
 /**

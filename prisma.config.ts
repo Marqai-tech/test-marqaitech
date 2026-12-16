@@ -1,13 +1,15 @@
-// Prisma 7 configuration.
-// In Prisma 7 the connection URL no longer lives in schema.prisma —
-// it is provided here (loaded from .env) and passed to the driver
-// adapters in src/lib/db.ts at runtime.
-import 'dotenv/config';
-import { defineConfig } from 'prisma/config';
+import { defineConfig } from "prisma/config";
 
 export default defineConfig({
-  schema: 'prisma/schema.prisma',
+  schema: "prisma/schema.prisma",
+  migrations: {
+    path: "prisma/migrations",
+    seed: "npx tsx prisma/seed.ts",
+  },
+  // Single database URL — only DATABASE_URL is used.
+  // Set this one variable in Vercel + local .env and you're done.
+  // No more POSTGRES_PRISMA_URL or POSTGRES_URL needed.
   datasource: {
-    url: process.env.DATABASE_URL ?? 'file:./db/custom.db',
+    url: process.env.DATABASE_URL || "",
   },
 });

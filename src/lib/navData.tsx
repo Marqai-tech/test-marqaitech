@@ -10,13 +10,12 @@ import {
   FiLayers, FiCreditCard, FiPercent, FiDatabase,
   FiCheckSquare, FiPlayCircle, FiGift, FiCpu,
   FiMap, FiVideo, FiMail, FiStar, FiSearch,
-  FiClipboard, FiHeart, FiBook, FiFile, FiUserCheck,
+  FiClipboard, FiHeart, FiFile, FiUserCheck, FiRepeat,
   FiSliders, FiUpload,
   FiMonitor, FiShoppingCart, FiBarChart2, FiAlertCircle,
-  FiHome, FiChevronLeft, FiChevronRight, FiChevronDown,
-  FiLogOut, FiBell, FiZap, FiHardDrive, FiGitBranch,
-  FiMoreHorizontal, FiArrowRight, FiPieChart, FiAward, FiCheckCircle,
-  FiPlus, FiDownload, FiPenTool, FiInbox, FiColumns, FiShare2,
+  FiHome, FiBell, FiZap, FiHardDrive, FiGitBranch,
+  FiAward, FiCheckCircle, FiShare2,
+  FiImage, FiLink2, FiInbox, FiCamera,
 } from 'react-icons/fi';
 
 export interface NavItem {
@@ -82,6 +81,7 @@ const C: Record<string, string> = {
   superadmin:   'from-red-500 to-rose-600',
   accounts:     'from-emerald-500 to-green-600',
   learning:     'from-violet-500 to-purple-600',
+  letters:      'from-indigo-500 to-violet-600',
 };
 
 // ══════════════════════════════════════════════════════════════
@@ -199,39 +199,45 @@ export const navSections: NavSection[] = [
       { label: 'Settings', key: 'settings', icon: <FiSettings className="w-4 h-4" />, isNew: true },
     ],
     items: [
-      // Self-service: visible to all roles (employee, manager, admin, etc.)
-      { label: 'Module Dashboard', href: '/employees/dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
-      { label: 'My Profile', href: '/my-profile', icon: <FiUser className="w-4 h-4" />, moduleKey: 'dashboard', roles: ['employee', 'manager'] },
-      { label: 'Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'dashboard', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
-      { label: 'Edit Log', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'dashboard', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
-      { label: 'Apply Resignation', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'dashboard', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // ── Employee Dashboard ──
+      { label: 'Employee Dashboard', href: '/employees/dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Employee Dashboard', href: '/dashboards/employee', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee', 'manager'] },
+
+      // ── Employee Management ──
+      { label: 'Employee Management', href: '#emp-mgmt-divider', icon: <FiUsers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
       { label: 'Employee List', href: '/employees', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      { label: 'Management List', href: '/employees/management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
+      { label: 'Manager List', href: '/employees/management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Employee Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
+      { label: 'Employee Audit Log', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
+      { label: 'Resignation Management', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
 
       // ── Lifecycle ──
-      // Admin-only: full lifecycle actions
       { label: 'Lifecycle', href: '#lifecycle-divider', icon: <FiRefreshCw className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
-      { label: 'Add Employee', href: '/employees/add', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Probation', href: '/employees/probation', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
-      { label: 'Transfer', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Rejoin Employee', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+      { label: 'Add Employee', href: '/employees/add', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Probation Management', href: '/employees/probation', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Employee Transfer', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Employee Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Employee Rejoining', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
 
       // ── Structure ──
       { label: 'Structure', href: '#structure-divider', icon: <FiLayers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
-      { label: 'Org Chart', href: '/org-chart', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
+      { label: 'Organization Chart', href: '/org-chart', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+
+      // ── Approvals ──
+      { label: 'Approvals', href: '#approvals-divider', icon: <FiCheckSquare className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'], isDivider: true },
+      { label: 'My Approvals', href: '/employees/my-approvals', icon: <FiInbox className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
+      { label: 'Proxy Management', href: '/employees/proxy-management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'] },
 
       // ── Settings ──
       { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isDivider: true },
-      { label: 'Employee Settings', href: '/employees/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Employee Configuration', href: '/employees/configuration', icon: <FiSliders className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Bulk Import', href: '/employees/bulk-import', icon: <FiUpload className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Approval Workflows', href: '/employees/approval-config', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Proxy Management', href: '/employees/proxy-management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'], isNew: true },
+      { label: 'Employee Settings', href: '/employees/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Employee Configuration', href: '/employees/configuration', icon: <FiSliders className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Bulk Employee Import', href: '/employees/bulk-import', icon: <FiUpload className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Approval Workflow Settings', href: '/employees/approval-config', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
 
       // ── Reports ──
       { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
-      { label: 'Employee Reports', href: '/employees/reports', icon: <FiBarChart2 className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
+      { label: 'Employee Reports', href: '/employees/reports', icon: <FiBarChart2 className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
     ],
   },
 
@@ -263,6 +269,12 @@ export const navSections: NavSection[] = [
       { label: 'Leave Setup', href: '/leave/setup', icon: <FiSliders className="w-4 h-4" />, moduleKey: 'leave', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       { label: 'Bulk Policy Mapping', href: '/leave/bulk-policy-mapping', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'leave', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       { label: 'Approval Workflows', href: '/leave/approval-workflows', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'leave', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+      { label: 'Leave Type Mapping', href: '/leave/leave-policy?tab=mapping', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'leave', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+
+      // ── Leave Adjustment (CR-03) — REMOVED per user request ──
+      // The /leave/adjustments and /leave/adjustments/request pages were
+      // deleted. The adjustment feature is not part of the current leave
+      // management workflow.
 
       // ── Reports ──
       // RBAC: Leave Reports are HR/Admin/tenant_admin only by default. A
@@ -289,11 +301,31 @@ export const navSections: NavSection[] = [
       { label: 'Reports', key: 'reports', icon: <FiFileText className="w-4 h-4" />, isNew: true },
     ],
     items: [
-      // Self-service dashboard: visible to all
-      { label: 'Attendance Dashboard', href: '/attendance', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // Admin dashboard (prototype: Attendance Dashboard · admin role) — tenant/
+      // admin landing. The self-service view stays at /attendance ("My
+      // Attendance" in the view pills) for employees.
+      { label: 'Attendance Dashboard', href: '/attendance/dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // Admin records console (prototype: Attendance Records) — day table with
+      // late highlighting, KPI cards, department filter.
+      { label: 'Attendance Records', href: '/attendance/records', icon: <FiList className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
+      // Approvals inbox (prototype: Approvals Inbox) — every employee request
+      // in one place with approve/reject. Badge shows pending count.
+      { label: 'Approvals Inbox', href: '/attendance/approvals', icon: <FiInbox className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true, badge: 'requests' },
+
+      // ── Employee self-service (prototype employee sidebar: MY ATTENDANCE) ──
+      // My Dashboard — punch console, attendance donut, week strip, quick actions.
+      { label: 'My Dashboard', href: '/attendance/my-dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // Selfie Punch — camera capture + web punch flow with rules panel.
+      { label: 'Selfie Punch', href: '/attendance/selfie-punch', icon: <FiCamera className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // My Calendar — own month grid with statuses, punch times and holidays.
+      { label: 'My Calendar', href: '/attendance/my-calendar', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
+      // My Requests — own request history with status filters and re-apply links.
+      { label: 'My Requests', href: '/attendance/my-requests', icon: <FiInbox className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
 
       // ── Requests (self-service) ──
       { label: 'Requests', href: '#requests-divider', icon: <FiClock className="w-3.5 h-3.5" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isDivider: true },
+      // Employee self-service: duty roster (own shifts, leave, week-offs)
+      { label: 'Duty Roster', href: '/attendance/my-duty-roster', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'], isNew: true },
       // HR-only: Apply attendance on behalf
       { label: 'Apply Attendance by HR', href: '/attendance/apply-by-hr', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       // Employee self-service: regularize attendance, WFH, permissions, gatepass, overtime
@@ -306,8 +338,10 @@ export const navSections: NavSection[] = [
 
       // ── Masters (admin/manager only) ──
       { label: 'Masters', href: '#masters-divider', icon: <FiDatabase className="w-3.5 h-3.5" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
-      { label: 'Shifts', href: '/attendance/shifts', icon: <FiWatch className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      { label: 'Holiday Master', href: '/attendance/holidays', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Shift Master', href: '/attendance/shifts', icon: <FiWatch className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Shift Assignments', href: '/attendance/shift-assignments', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Shift Rotation', href: '/attendance/shift-rotations', icon: <FiRepeat className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      { label: 'Holiday Master', href: '/attendance/holidays', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isNew: true },
 
       // ── Configuration (admin only) ──
       { label: 'Configuration', href: '#config-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isDivider: true },
@@ -410,17 +444,17 @@ export const navSections: NavSection[] = [
       // sub-tabs were duplicates of the same page; the raise-form opens from
       // the "+ Raise Requisition" button on the page itself).
       { label: 'Requisitions', href: '/requisitions', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'recruitment' },
-      { label: 'Create Jobs', href: '/recruitment?tab=jobs&single=jobs', icon: <FiBriefcase className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
+      { label: 'Post Jobs', href: '/recruitment?tab=jobs&single=jobs', icon: <FiBriefcase className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       { label: 'Find Candidates', href: '/recruitment?tab=candidates&single=candidates', icon: <FiSearch className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       { label: 'Interview Management', href: '/interviews', icon: <FiClock className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       { label: 'My Interviews', href: '/my-interviews', icon: <FiVideo className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       // Referral Management is an expandable parent — clicking it toggles the
       // Dashboard / Create / Apply sub-tabs open or closed (2026-12 mock:
-      // "Referral Management > Referral Dashboard, Create Referral, Apply Referral").
+      // "Referral Management > Referral Dashboard, Create Referral, Publish Jobs").
       { label: 'Referral Management', href: '/referrals', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true, children: [
         { label: 'Referral Dashboard', href: '/referrals?view=dashboard', icon: <FiGrid className="w-3.5 h-3.5" />, moduleKey: 'recruitment' },
         { label: 'Create Referral', href: '/referrals?view=create', icon: <FiUserPlus className="w-3.5 h-3.5" />, moduleKey: 'recruitment' },
-        { label: 'Apply Referral', href: '/referrals?view=apply', icon: <FiShare2 className="w-3.5 h-3.5" />, moduleKey: 'recruitment' },
+        { label: 'Publish Jobs', href: '/referrals?view=apply', icon: <FiShare2 className="w-3.5 h-3.5" />, moduleKey: 'recruitment' },
       ] },
       { label: 'Talent Pool', href: '/recruitment/talent-pool', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
 
@@ -428,13 +462,11 @@ export const navSections: NavSection[] = [
       { label: 'Additional Tools', href: '#pipeline-divider', icon: <FiBriefcase className="w-3.5 h-3.5" />, moduleKey: 'recruitment', isDivider: true },
       { label: 'AI Interview', href: '/ai-interview', icon: <FiCpu className="w-4 h-4" />, moduleKey: 'recruitment' },
 
-      // ── Offer Management (mock-approved 2026-11: every item = its own screen,
-      //    so Offer Dashboard can never be confused with Create Offer again) ──
-      { label: 'Offer Management', href: '#offer-divider', icon: <FiStar className="w-3.5 h-3.5" />, moduleKey: 'recruitment', isDivider: true },
-      { label: 'Offer Dashboard', href: '/offers/dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
-      { label: 'Create Offer', href: '/offers/create', icon: <FiPlus className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
-      { label: 'All Offers', href: '/offers', icon: <FiList className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
-      { label: 'Offer Templates', href: '/offers/templates', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'recruitment' },
+      // ── Offer Management (2026-12 user request: ONE entry. The old divider
+      //    with Offer Dashboard / Create Offer / All Offers / Offer Templates
+      //    sub-tabs was collapsed — the /offers/templates screen already has
+      //    those areas as its internal tabs, so nothing is lost.) ──
+      { label: 'Offer Management', href: '/offers/templates', icon: <FiStar className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
 
       // ── Analytics ──
       { label: 'Analytics', href: '#analytics-divider', icon: <FiBarChart2 className="w-3.5 h-3.5" />, moduleKey: 'recruitment', isDivider: true },
@@ -442,15 +474,45 @@ export const navSections: NavSection[] = [
 
       // ── Settings ──
       { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'recruitment', isDivider: true },
-      { label: 'Workflow Configuration', href: '/recruitment/workflow-config', icon: <FiGitBranch className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
+      { label: 'Workflow Configuration', href: '/recruitment/workflow-config', icon: <FiGitBranch className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true,
+        // BUG-REC-ADMIN-ITEMS (QA 2026-12): workflow/approval/settings screens
+        // are HR-admin configuration — hide them from recruiter/employee roles
+        // (the APIs behind them already 403 non-admins).
+        roles: ['super_admin', 'tenant_admin', 'ceo', 'admin'] },
       // Job Approval config was removed as a duplicate — it lives in
       // Workflow Configuration → Job Approval (same workflowType='job' engine).
-      { label: 'Requisition Approval', href: '/settings/requisition-approval', icon: <FiShield className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
-      { label: 'Recruitment Settings', href: '/recruitment/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
+      { label: 'Requisition Approval', href: '/settings/requisition-approval', icon: <FiShield className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true,
+        roles: ['super_admin', 'tenant_admin', 'ceo', 'admin'] },
+      { label: 'Recruitment Settings', href: '/recruitment/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true,
+        roles: ['super_admin', 'tenant_admin', 'ceo', 'admin'] },
+      { label: 'Role Permissions', href: '/recruitment/role-permissions', icon: <FiLock className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true,
+        roles: ['super_admin', 'tenant_admin', 'ceo'] },
 
       // ── Reports ──
       { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'recruitment', isDivider: true },
       { label: 'Recruitment Reports', href: '/recruitment/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
+    ],
+  },
+
+  // ─── 7b. HR LETTERS MODULE ───
+  // Letter templates, company letterhead & module-integrated letter
+  // generation (offer / appointment / termination / F&F settlement).
+  // Single screen with 5 tabs: dashboard | templates | letters | letterhead | integrations.
+  {
+    key: 'hr-letters',
+    label: 'HR Letters',
+    sectionIcon: FiFileText,
+    sectionColor: C.letters,
+    description: 'Letter templates, company letterhead & module-integrated generation (offer, appointment, termination, F&F)',
+    dashboardTabs: [
+      { label: 'Overview', key: 'overview', icon: <FiGrid className="w-4 h-4" /> },
+    ],
+    items: [
+      { label: 'Letters Dashboard', href: '/hr-letters', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'letters', isNew: true },
+      { label: 'Letter Templates', href: '/hr-letters?tab=templates', icon: <FiEdit3 className="w-4 h-4" />, moduleKey: 'letters', isNew: true },
+      { label: 'Generated Letters', href: '/hr-letters?tab=letters', icon: <FiList className="w-4 h-4" />, moduleKey: 'letters', isNew: true },
+      { label: 'Company Letterhead', href: '/hr-letters?tab=letterhead', icon: <FiImage className="w-4 h-4" />, moduleKey: 'letters', isNew: true },
+      { label: 'Module Integrations', href: '/hr-letters?tab=integrations', icon: <FiLink2 className="w-4 h-4" />, moduleKey: 'letters', isNew: true },
     ],
   },
 
@@ -469,23 +531,22 @@ export const navSections: NavSection[] = [
     ],
     items: [
       { label: 'Onboarding Dashboard', href: '/onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'Onboarding 2.0', href: '/onboarding-v2', icon: <FiZap className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true, badge: 'NEW' },
 
-      // ── Candidates ──
-      { label: 'Candidates', href: '#candidates-divider', icon: <FiUserPlus className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Onboarding Review', href: '/onboarding-review', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'BGV Dashboard', href: '/bgv-dashboard', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      // ── Self-service (BRD §9.4 / §9.6) — no moduleKey so the module gate
+      // doesn't hide them for self-service roles; APIs scope rows server-side.
+      { label: 'My Onboarding', href: '/onboarding/my', icon: <FiUserCheck className="w-4 h-4" />, roles: ['employee', 'finance', 'it_admin'], isNew: true },
+      { label: 'New Hire IT Provisioning', href: '/it-admin/provisioning', icon: <FiMonitor className="w-4 h-4" />, roles: ['it_admin'], isNew: true },
+
+      // ── Candidate Onboarding ──
+      { label: 'Candidate Onboarding', href: '#candidate-onboarding-divider', icon: <FiUserPlus className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'Employee Onboarding List', href: '/onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Tasks ──
-      { label: 'Tasks', href: '#tasks-divider', icon: <FiCheckSquare className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Onboarding Tasks', href: '/onboarding/tasks', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Onboarding Templates', href: '/onboarding/templates', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'BGV Cases', href: '/onboarding/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
 
       // ── Joining & provisioning ──
       { label: 'Joining & provisioning', href: '#joining-provisioning-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'Joining Documents', href: '/onboarding/joining-documents', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
       { label: 'Assets & IT', href: '/onboarding/assets', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Finance & Payroll', href: '/onboarding/finance', icon: <FiDollarSign className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
 
       // ── People & content ──
       { label: 'People & content', href: '#people-content-divider', icon: <FiHeart className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
@@ -496,11 +557,18 @@ export const navSections: NavSection[] = [
       // ── Journey ──
       { label: 'Journey', href: '#journey-divider', icon: <FiCalendar className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'Follow-ups', href: '/onboarding/follow-ups', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Completion Review', href: '/onboarding/completion', icon: <FiCheckCircle className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+
+      // ── Tasks ──
+      { label: 'Tasks', href: '#tasks-divider', icon: <FiCheckSquare className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
+      { label: 'Onboarding Tasks', href: '/onboarding/tasks', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'Onboarding Templates', href: '/onboarding/templates', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
 
       // ── Settings ──
       { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'Onboarding Settings', href: '/onboarding/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+
+      // ── Reports ──
+      { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'Onboarding Reports', href: '/onboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
     ],
   },
@@ -518,15 +586,12 @@ export const navSections: NavSection[] = [
       { label: 'Reports', key: 'reports', icon: <FiFileText className="w-4 h-4" />, isNew: true },
     ],
     items: [
-      // Simplified preboarding flow — every screen reachable from the sidebar.
+      // Simplified 4-step flow — ALL candidates visible in every tab.
       { label: 'Dashboard', href: '/preboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding' },
-      { label: 'Candidate Queue', href: '/preboarding/candidates', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Start Preboarding', href: '/preboarding/invitation', icon: <FiMail className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Document Review', href: '/preboarding/documents', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding' },
-      { label: 'Background Checks', href: '/preboarding/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Employee Setup & Access', href: '/preboarding/employee', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Tasks & Readiness', href: '/preboarding/tasks', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Activity & Audit', href: '/preboarding/activity', icon: <FiActivity className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'Send Invitation', href: '/preboarding/invitation', icon: <FiMail className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'Review Documents', href: '/preboarding/documents', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding' },
+      { label: 'Initiate BGV', href: '/preboarding/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'Create Employee', href: '/preboarding/employee', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
 
       // ── Settings ──
       { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
@@ -554,6 +619,42 @@ export const navSections: NavSection[] = [
       { label: 'Vendors', href: '#vm-vendors-divider', icon: <FiShield className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
       { label: 'BGV Vendors', href: '/vendor-management/vendors', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
       { label: 'BGV Requests', href: '/vendor-management/requests', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+    ],
+  },
+
+  // ─── 9c. ONBOARDING 2 MODULE (new-hire operations after the preboarding
+  // handoff — assets, manager & buddy, policies, BGV cases) ───
+  {
+    key: 'onboarding-2',
+    label: 'Onboarding 2',
+    sectionIcon: FiUserCheck,
+    sectionColor: C.onboarding,
+    description: 'New-hire operations after the preboarding handoff',
+    items: [
+      { label: 'Onboarding 2 Dashboard', href: '/onboarding-2', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
+      { label: 'Assets & IT', href: '/onboarding-2/assets', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
+      { label: 'Manager & Buddy', href: '/onboarding-2/manager-buddy', icon: <FiHeart className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
+      { label: 'Policies', href: '/onboarding-2/policies', icon: <FiCheckCircle className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
+      { label: 'BGV Cases', href: '/onboarding-2/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
+    ],
+  },
+
+  // ─── 9d. NEW ONBOARDING MODULE (standalone — continuation after the
+  // preboarding handoff. Employees who finish preboarding start their
+  // onboarding journey here. Completely separate from the legacy
+  // Onboarding / Onboarding 2 modules per the owner's directive.) ───
+  {
+    key: 'new-onboarding',
+    label: 'New Onboarding',
+    sectionIcon: FiUserCheck,
+    sectionColor: C.onboarding,
+    description: 'Onboarding journey after preboarding completion',
+    items: [
+      { label: 'Onboarding Dashboard', href: '/new-onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Employee Onboarding', href: '/new-onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Candidates', href: '/new-onboarding/candidates', icon: <FiUser className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Onboarding Tasks', href: '/new-onboarding/tasks', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Onboarding Reports', href: '/new-onboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
     ],
   },
 
@@ -988,10 +1089,17 @@ export const navSections: NavSection[] = [
 ];
 
 // ─── Pinned items always visible at the top of the sidebar ───
+// BUG-REC-NO-MODULES (QA 2026-12): 'recruiter' was missing from the Home and
+// Modules role lists, and MODULE_ACCESS['dashboard'] also excluded it — an
+// assigned recruiter logging in landed on /dashboard with an EMPTY sidebar
+// ("Select a Module") and no pinned link to reach the Modules page. The
+// recruiter could not reach any module even though MODULE_ACCESS['recruitment']
+// grants them the module. Recruiters are operational staff (not self-service),
+// so they get the same pinned navigation as other working roles.
 export const PINNED_ITEMS: NavItem[] = [
-  { label: 'Home', href: '/home', icon: <FiHome className="w-5 h-5" />, roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'] },
+  { label: 'Home', href: '/home', icon: <FiHome className="w-5 h-5" />, roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee', 'recruiter'] },
   { label: 'Dashboard', href: '/dashboard', icon: <FiGrid className="w-5 h-5" />, moduleKey: 'dashboard' },
-  { label: 'Modules', href: '/modules', icon: <FiGrid className="w-5 h-5" />, roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee'] },
+  { label: 'Modules', href: '/modules', icon: <FiGrid className="w-5 h-5" />, roles: ['super_admin', 'tenant_admin', 'admin', 'manager', 'employee', 'recruiter'] },
 ];
 
 // Routes where no module is auto-selected in the sidebar
@@ -1007,9 +1115,9 @@ export const MODULE_GROUPS: ModuleGroup[] = [
   },
   {
     groupLabel: 'Organization',
-    groupDescription: 'Company & workforce management',
+    groupDescription: 'Company, workforce management & HR letters',
     groupIcon: FiBriefcase,
-    sections: navSections.filter(s => ['company', 'employees'].includes(s.key)),
+    sections: navSections.filter(s => ['company', 'employees', 'hr-letters'].includes(s.key)),
   },
   {
     groupLabel: 'Time & Leave',
@@ -1027,7 +1135,7 @@ export const MODULE_GROUPS: ModuleGroup[] = [
     groupLabel: 'Talent',
     groupDescription: 'Recruitment, onboarding, preboarding, vendor mgmt & learning',
     groupIcon: FiUserPlus,
-    sections: navSections.filter(s => ['recruitment', 'onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
+    sections: navSections.filter(s => ['recruitment', 'onboarding', 'onboarding-2', 'new-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
   },
   {
     groupLabel: 'Operations',

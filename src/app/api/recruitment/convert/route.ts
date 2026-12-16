@@ -61,9 +61,11 @@ export async function POST(req: NextRequest) {
       const appRows = await (db as any).$queryRawUnsafe(
         `SELECT o."status" FROM "Offer" o
          WHERE o."status" = 'accepted'
-           AND (o."id" = $1 OR ($2::text IS NOT NULL AND LOWER(o."candidateEmail") = $2))
+           AND (o."id" = $1
+                OR ($2::text IS NOT NULL AND o."jobApplicationId" = $2)
+                OR ($3::text IS NOT NULL AND LOWER(o."candidateEmail") = $3))
          LIMIT 1`,
-        offerId || null, gateEmail || null,
+        offerId || null, applicationId || null, gateEmail || null,
       ).catch(() => []) as any[];
       if (!appRows.length) {
         return NextResponse.json({ error: 'BRD §2.1: no accepted offer found for this candidate/application. Conversion blocked.' }, { status: 409, headers: corsHeaders() });

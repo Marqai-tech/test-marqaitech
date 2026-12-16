@@ -6,9 +6,51 @@ import { FiBriefcase, FiCreditCard, FiFileText, FiLock, FiMail, FiPhone, FiUser 
 import CandidatePortalNav, { fetchPortalState, getPortalHeaders, type PortalState } from '@/components/candidate-portal/CandidatePortalNav';
 
 type Onboarding = {
-  candidateName?: string; candidateEmail?: string; portalDetails?: Record<string, string | number | null | undefined>;
+  candidateName?: string; candidateEmail?: string;
+  portalDetails?: {
+    personal?: Record<string, string | null | undefined>;
+    address?: Record<string, string | boolean | null | undefined>;
+    family?: Record<string, string | null | undefined>;
+    education?: {
+      records?: Array<Record<string, string | number | null | undefined>>;
+      prevEmployments?: Array<Record<string, string | null | undefined>>;
+      currentEmployment?: Record<string, string | null | undefined>;
+      noEducationRecords?: boolean;
+    };
+  } | null;
   documents?: Array<{ id: string; documentLabel: string; status: string }>;
 };
+
+function safeStr(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'object') return null; // never render objects as React children
+  const s = String(v).trim();
+  return s || null;
+}
+
+function formatDob(v: unknown): string | null {
+  const s = safeStr(v);
+  if (!s) return null;
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function formatGender(v: unknown): string | null {
+  const s = safeStr(v);
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : null;
+}
+
+function formatAddress(addr: Onboarding['portalDetails'], key: 'current' | 'permanent'): string | null {
+  if (!addr || typeof addr !== 'object') return null;
+  const a = addr as Record<string, string | boolean | null | undefined>;
+  const line1 = safeStr(a[`${key}AddressLine1`]);
+  const line2 = safeStr(a[`${key}AddressLine2`]);
+  const city = safeStr(a[`${key}City`]);
+  const state = safeStr(a[`${key}State`]);
+  const pin = safeStr(a[`${key}Pincode`]);
+  const parts = [line1, line2, city, state, pin].filter(Boolean);
+  return parts.length ? parts.join(', ') : null;
+}
 
 export default function CandidateProfilePage() {
   const [state, setState] = useState<PortalState | null>(null);
@@ -36,14 +78,14 @@ export default function CandidateProfilePage() {
         <section className="grid min-h-0 gap-3 lg:grid-cols-[.75fr_1.25fr]">
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <h2 className="mb-3 font-bold text-slate-900">Basic Candidate Profile</h2>
-            <div className="space-y-2.5"><Info icon={<FiUser />} label="Full name" value={profile?.name || '-'} /><Info icon={<FiMail />} label="Email" value={profile?.email || '-'} /><Info icon={<FiPhone />} label="Phone" value={p.mobileNumber || 'Add during preboarding'} /><Info icon={<FiBriefcase />} label="Resume" value="Available with applications" /></div>
+            <div className="space-y-2.5"><Info icon={<FiUser />} label="Full name" value={profile?.name || '-'} /><Info icon={<FiMail />} label="Email" value={profile?.email || '-'} /><Info icon={<FiPhone />} label="Phone" value={safeStr(p.personal?.mobileNumber) || 'Add during preboarding'} /><Info icon={<FiBriefcase />} label="Resume" value="Available with applications" /></div>
             <Link href="/candidate-portal/dashboard" className="mt-4 block rounded-lg border border-emerald-300 py-2 text-center text-xs font-bold text-emerald-700">View Applications & Resume</Link>
           </div>
 
           {!full ? <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center shadow-sm"><span className="flex h-16 w-16 items-center justify-center rounded-full bg-slate-100 text-slate-500"><FiLock className="h-7 w-7" /></span><h2 className="mt-4 text-xl font-bold text-slate-900">Joining profile is locked</h2><p className="mt-2 max-w-lg text-sm text-slate-500">Previous experience, education, address, emergency contacts and joining documents become available only after you accept an offer and HR initiates preboarding.</p><div className="mt-5 grid w-full max-w-xl grid-cols-2 gap-2 text-left text-xs text-slate-500">{['Personal & Address','Education','Previous Experience','Emergency Contact','Documents & BGV'].map(item => <div key={item} className="flex items-center gap-2 rounded-lg bg-slate-50 p-2.5"><FiLock className="text-slate-400" />{item}</div>)}</div></div>
           : <div className="grid min-h-0 grid-cols-2 gap-3">
-            <ProfileSection icon={<FiUser />} title="Personal & Address" rows={[['Date of birth',p.dateOfBirth],['Gender',p.gender],['Current address',p.currentAddress || p.address],['Emergency contact',p.emergencyContactName]]} />
-            <ProfileSection icon={<FiBriefcase />} title="Education & Experience" rows={[['Qualification',p.qualification || p.highestQualification],['Institution',p.institution],['Previous company',p.previousCompany || p.employerName],['Experience',p.totalExperience || p.experience]]} />
+            <ProfileSection icon={<FiUser />} title="Personal & Address" rows={[['Date of birth',formatDob(p.personal?.dateOfBirth)],['Gender',formatGender(p.personal?.gender)],['Current address',formatAddress(p.address,'current') || formatAddress(p.address,'permanent')],['Emergency contact',[safeStr(p.family?.emergencyContactName), safeStr(p.family?.emergencyContactRelation) && `(${safeStr(p.family?.emergencyContactRelation)})`].filter(Boolean).join(' ') || null]]} />
+            <ProfileSection icon={<FiBriefcase />} title="Education & Experience" rows={[['Qualification',safeStr(p.education?.records?.[0]?.qualification) || (p.education?.noEducationRecords ? 'Fresher (no formal records)' : null)],['Institution',safeStr(p.education?.records?.[0]?.institutionName)],['Previous company',safeStr(p.education?.prevEmployments?.[0]?.companyName) || safeStr(p.education?.currentEmployment?.currentCompany)],['Experience',safeStr(p.education?.prevEmployments?.[0]?.totalExperience) || (safeStr(p.education?.currentEmployment?.currentlyEmployed) === 'yes' ? 'Currently employed' : null)]]} />
             <ProfileSection icon={<FiCreditCard />} title="Bank & Statutory" rows={[['Bank details',null]]} subtitle="Not collected here — you will fill bank details in the HRMS portal after joining." />
             <ProfileSection icon={<FiFileText />} title="Documents & Verification" rows={[['Documents',`${details?.documents?.length || 0} assigned`],['Approved',`${details?.documents?.filter(d => d.status === 'approved').length || 0}`],['BGV status',state?.preboarding?.bgvStatus || 'Pending'],['Joining date',state?.preboarding?.joiningDate ? new Date(state.preboarding.joiningDate).toLocaleDateString() : null]]} />
             <Link href="/candidate-portal/preboarding" className="col-span-2 rounded-xl bg-emerald-600 py-2.5 text-center text-sm font-bold text-white">Update profile in Preboarding</Link>

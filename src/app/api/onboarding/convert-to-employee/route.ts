@@ -7,24 +7,18 @@
  *      documents in the Candidate Portal (preboarding wizard).
  *   2. HR reviews the documents in Onboarding Review and approves them.
  *   3. HR initiates BGV (vendor or manual).
- *   4. HR converts the candidate to an employee HERE — the employee record
- *      is created ONCE and linked to the candidate's EXISTING identity:
+ *   4. HR converts the candidate to an employee HERE — status becomes
+ *      "hired" and login details are created:
  *        • Employee ID auto-continues from the last number (Marq018 → Marq019)
- *        • NO password field — HR never sets or sees credentials. A NEW
- *          HRMS login receives a one-time SECURE ACTIVATION LINK (set your
- *          own password). An existing active login is linked untouched.
- *        • While BGV is in process (parallel mode) the record stays
- *          PROVISIONAL — restricted onboarding-only access. It becomes the
- *          full, active employee ("Hired/Joined") only after BGV pass + HR
- *          disposition + joining gate (src/lib/employee-promotion.ts).
+ *        • The password is set by HR
+ *        • An invitation with the login details goes to the candidate's email
  *   5. The new employee logs into the HRMS portal. Their My Profile is
  *      auto-populated from the candidate portal My Profile (personal,
  *      address, family, education). Bank details are NOT collected in the
  *      candidate portal — the employee fills them later in HRMS My Profile.
  *   6. Until BGV is approved the employee has view-only access to Leave and
- *      Attendance only (see src/lib/bgv-access.ts); once BGV is approved,
- *      HR disposition recorded and the joining gate passes they get full
- *      employee access automatically.
+ *      Attendance only (see src/lib/bgv-access.ts); once BGV is approved and
+ *      passed they get full employee access automatically.
  *
  * Gate: every uploaded document must be APPROVED by HR first (documents
  * review + accept). BGV may still be in process — the restriction above
@@ -162,14 +156,12 @@ export async function GET(req: NextRequest) {
 }
 
 /**
- * POST { preboardingCandidateId, companyEmail?, departmentId?,
+ * POST { preboardingCandidateId, password, companyEmail?, departmentId?,
  *        designationId?, reportingManagerId?, dateOfJoining?, employmentType?,
  *        workMode? }
  *
- * Creates the employee ONCE (provisional while BGV is pending), issues the
- * auto Employee ID, links the existing candidate identity and sends a
- * SECURE activation link (never a plaintext password). Marking the hire
- * fully active/joined happens through src/lib/employee-promotion.ts.
+ * Creates the employee (status hired), issues the auto Employee ID, sets the
+ * HR-provided password and emails the invitation to the candidate.
  */
 export async function POST(req: NextRequest) {
   const db = await getDb(req);
@@ -184,10 +176,11 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json().catch(() => ({}));
     const preboardingCandidateId = String(body.preboardingCandidateId || '');
+    const password = String(body.password || '');
     if (!preboardingCandidateId) return NextResponse.json({ error: 'preboardingCandidateId required' }, { status: 400, headers: CORS });
-    // NOTE: deliberately NO password field (PB-34). HR never sets, sees or
-    // emails credentials. A new login receives a one-time secure activation
-    // link; an existing active login is linked untouched.
+    if (password.length < 8) {
+      return NextResponse.json({ error: 'Set a login password for the employee (minimum 8 characters). You create it — it is sent in the invitation.' }, { status: 400, headers: CORS });
+    }
 
     const loaded = await loadCandidate(db, preboardingCandidateId);
     if (!loaded) return NextResponse.json({ error: 'Preboarding candidate not found' }, { status: 404, headers: CORS });
@@ -272,65 +265,37 @@ export async function POST(req: NextRequest) {
     }
     const loginEmail = String(pb.companyEmail || pb.candidateEmail || '').toLowerCase();
 
-    // ─── Auto Employee ID — continues from the last Marq number ───
-    const empCode = await nextMarqEmployeeCode(db);
-
-    // ─── Provision the login — identity continuity (PB-33/34) ───
-    // Existing active user: link it UNTOUCHED (no password overwrite, no
-    // status change). New user: create with an unknowable random secret and
-    // issue a one-time SECURE ACTIVATION link the employee uses to set
-    // their own password.
-    const crypto = await import('crypto');
-    const userRow = await db.$queryRawUnsafe(
-      `SELECT "id","status" FROM "User" WHERE LOWER("email")=$1 LIMIT 1`, loginEmail,
+    // ─── Employee ID — suggested automatically, optionally overridden by HR ───
+    const requestedEmployeeCode = String(body.employeeCode || '').trim();
+    const empCode = requestedEmployeeCode || await nextMarqEmployeeCode(db);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/.test(empCode)) {
+      return NextResponse.json({ error: 'Employee ID must be 2–40 characters and contain only letters, numbers, hyphens, or underscores.' }, { status: 400, headers: CORS });
+    }
+    const duplicateEmployeeCode = await db.$queryRawUnsafe(
+      `SELECT "id" FROM "Employee" WHERE LOWER("employeeId") = LOWER($1) LIMIT 1`, empCode,
     ).catch(() => []) as any[];
+    if (duplicateEmployeeCode.length) {
+      return NextResponse.json({ error: `Employee ID ${empCode} is already in use. Choose a different ID.` }, { status: 409, headers: CORS });
+    }
+
+    // ─── Provision the login with the HR-created password ───
+    const hashedPassword = await hashPassword(password);
+    const userRow = await db.$queryRawUnsafe(`SELECT "id" FROM "User" WHERE "email"=$1 LIMIT 1`, loginEmail).catch(() => []) as any[];
     let userId: string;
-    let activationLink: string | null = null;
-    let existingActiveLogin = false;
     if (userRow.length > 0) {
       userId = userRow[0].id;
-      if (String(userRow[0].status || '').toLowerCase() === 'active') {
-        // Already an active HRMS identity — reuse it, credentials untouched.
-        existingActiveLogin = true;
-      } else {
-        // Inactive user record: activate WITHOUT overwriting the password.
-        await db.$executeRawUnsafe(
-          `UPDATE "User" SET "role"='employee', "status"='active', "updatedAt"=NOW() WHERE "id"=$1`,
-          userId,
-        ).catch(() => 0);
-        existingActiveLogin = true;
-      }
+      await db.$executeRawUnsafe(
+        `UPDATE "User" SET "password"=$1, "role"='employee', "status"='active', "updatedAt"=NOW() WHERE "id"=$2`,
+        hashedPassword, userId,
+      ).catch(() => 0);
     } else {
       const newUserId = `usr-hire-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const unusableSecret = crypto.randomBytes(32).toString('hex');
-      const hashedSecret = await hashPassword(unusableSecret);
       await db.$executeRawUnsafe(
         `INSERT INTO "User" ("id","email","password","name","role","status","tenantId","createdAt","updatedAt")
          VALUES ($1,$2,$3,$4,'employee','active',$5,NOW(),NOW())`,
-        newUserId, loginEmail, hashedSecret, pb.candidateName || '', tenantId,
+        newUserId, loginEmail, hashedPassword, pb.candidateName || '', tenantId,
       ).catch((e: any) => { throw new Error(`Login create failed: ${e.message}`); });
       userId = newUserId;
-      // One-time secure activation token (hashed at rest, 7-day expiry).
-      const rawToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-      await db.$executeRawUnsafe(
-        `CREATE TABLE IF NOT EXISTS "PasswordReset" (
-           "id" TEXT NOT NULL,
-           "userId" TEXT NOT NULL,
-           "tokenHash" TEXT NOT NULL,
-           "expiresAt" TIMESTAMP(3) NOT NULL,
-           "usedAt" TIMESTAMP(3),
-           "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(),
-           CONSTRAINT "PasswordReset_pkey" PRIMARY KEY ("id")
-         )`,
-      ).catch(() => 0);
-      await db.$executeRawUnsafe(
-        `INSERT INTO "PasswordReset" ("id","userId","tokenHash","expiresAt","createdAt")
-         VALUES ($1,$2,$3,NOW() + INTERVAL '7 days',NOW())`,
-        `pwd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, userId, tokenHash,
-      ).catch(() => 0);
-      const loginUrlBase = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_BASE_URL || 'https://3boxes-hrms-inky.vercel.app';
-      activationLink = `${loginUrlBase}/reset-password?token=${rawToken}&email=${encodeURIComponent(loginEmail)}`;
     }
 
     const empId = `emp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -440,50 +405,51 @@ export async function POST(req: NextRequest) {
       }
     } catch { /* profile mirroring is best-effort */ }
 
-    // ─── Mark the pipeline: employee created (PROVISIONAL) ───
-    // PB-31/36: creating the employee/login is NOT "Hired". In parallel
-    // mode the record is provisional with restricted onboarding-only access
-    // until BGV pass + HR disposition + joining gate. If BGV is ALREADY
-    // cleared (e.g. strict mode) the promotion helper runs immediately and
-    // promotes when the joining gate is met.
-    // (bgvMarker was resolved earlier at Gate 2b.)
-    const bgvAlreadyCleared = ['cleared', 'approved', 'passed'].includes(bgvMarker);
+    // ─── Mark the pipeline HIRED ───
     await db.$executeRawUnsafe(
       `UPDATE "PreboardingCandidate"
-          SET "employeeId"=$1, "onboardingStatus"='provisional_employee', "status"='provisioning',
-              "preboardingStage"='ready_to_join', "activatedAt"=NOW(), "accountProvisioned"=TRUE,
-              "activationSentAt"=NOW(), "companyEmail"=$2, "convertedById"=$4, "updatedAt"=NOW()
+          SET "employeeId"=$1, "onboardingStatus"='active_employee', "status"='joined',
+              "preboardingStage"='joined', "activatedAt"=NOW(), "accountProvisioned"=TRUE,
+              "companyEmail"=$2, "updatedAt"=NOW()
         WHERE "id"=$3`,
-      empId, loginEmail, preboardingCandidateId, String((decoded as any).userId || '') || null,
+      empId, loginEmail, preboardingCandidateId,
     );
-
-    // Attempt the (idempotent) promotion — fires only when every gate is met.
-    const { maybePromoteToActiveEmployee } = await import('@/lib/employee-promotion');
-    const promotion = await maybePromoteToActiveEmployee(db, preboardingCandidateId, { actorId: String((decoded as any).userId || '') || null }).catch(() => null);
+    if (pb.jobApplicationId) {
+      await db.$executeRawUnsafe(
+        `UPDATE "JobApplication" SET "status"='hired', "updatedAt"=NOW() WHERE "id"=$1`,
+        pb.jobApplicationId,
+      ).catch(() => 0);
+      await db.$executeRawUnsafe(
+        `UPDATE "Candidate" c SET "status"='hired', "hiredAt"=NOW()
+           FROM "JobApplication" ja
+          WHERE ja."id"=$1 AND c."id" = ja."candidateId"`,
+        pb.jobApplicationId,
+      ).catch(() => 0);
+    }
 
     await notifyCandidate(db, pb.candidateEmail,
-      `Congratulations! Your employee record is ready. Employee ID: ${empCode}. Use your existing sign-in or the secure activation link we sent you to set your password — no credentials are shared by email.`);
+      `Congratulations! You are hired as a full-time employee. Employee ID: ${empCode}. Your HRMS login details have been emailed to you.`);
     await audit(db, (decoded as any).userId, 'CONVERT_CANDIDATE_TO_EMPLOYEE', 'onboarding',
-      `${preboardingId} ${pb.candidateName}: employee created (provisional) — employee ${empCode}, login linked ${loginEmail}${existingActiveLogin ? ' (existing identity reused, credentials untouched)' : ' (secure activation sent)'}, dept ${deptId}, designation ${desigId}, manager ${mgrId || '—'}, DOJ ${jDate.toISOString().slice(0, 10)}`);
+      `${preboardingId} ${pb.candidateName}: hired — employee ${empCode}, login ${loginEmail}, dept ${deptId}, designation ${desigId}, manager ${mgrId || '—'}, DOJ ${jDate.toISOString().slice(0, 10)}`);
 
-    // ─── SECURE activation notice (PB-34): link only, never credentials ───
-    const loginUrl = `${process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_BASE_URL || 'https://3boxes-hrms-inky.vercel.app'}/login`;
-    const emailVars: Record<string, string> = {
+    // ─── Invitation with the login details → candidate's email ───
+    const loginUrlBase = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_BASE_URL || 'https://3boxes-hrms-inky.vercel.app';
+    const loginUrl = `${loginUrlBase}/login`;
+    const emailVars = {
       Employee_Name: personal.firstName || nameParts[0] || pb.candidateName || 'there',
       Employee_Id: empCode,
       Login_Email: loginEmail,
+      Login_Password: password,
       Login_Url: loginUrl,
     };
-    if (activationLink) {
-      emailVars.Activation_Link = activationLink;
-      emailVars.Activation_Url = activationLink;
-    }
+    // Primary target: the candidate's email. A copy goes to the company
+    // login email as well so the credentials are discoverable in both boxes.
     const emailTargets = Array.from(new Set([String(pb.candidateEmail || '').toLowerCase(), loginEmail].filter(Boolean)));
     let emailSent = false;
     for (const target of emailTargets) {
       const result = await sendConfiguredEmail({
         db, tenantId: tenantId || '',
-        module: 'onboarding', eventKey: activationLink ? 'onboarding.employee.secure_activation' : 'onboarding.employee.hired_invitation',
+        module: 'onboarding', eventKey: 'onboarding.employee.hired_invitation',
         to: target,
         toName: emailVars.Employee_Name,
         vars: emailVars,
@@ -495,30 +461,21 @@ export async function POST(req: NextRequest) {
 
     if (tenantId) {
       try {
-        await db.notification.create({ data: { userId, tenantId, title: 'Welcome to the team!', message: `Your employee record is ready. Employee ID: ${empCode}. ${activationLink ? 'Use the secure activation link from your email to set your password.' : 'Sign in with your existing account.'}`, type: 'success', category: 'onboarding', isRead: false, isEmailSent: emailSent } }).catch(() => null);
+        await db.notification.create({ data: { userId, tenantId, title: 'Welcome to the team!', message: `You are hired! Employee ID: ${empCode}. Log in with your Employee ID or company email.`, type: 'success', category: 'onboarding', isRead: false, isEmailSent: emailSent } }).catch(() => null);
       } catch { /* non-fatal */ }
     }
 
     return NextResponse.json({
-      message: `Employee created — ${pb.candidateName}. Employee ID ${empCode} (auto). ${existingActiveLogin ? 'Existing login linked — credentials untouched.' : activationLink ? 'Secure activation link generated — the employee sets their own password.' : ''} ${promotion?.promoted ? 'All gates met — employee promoted to active with full access.' : 'Record stays provisional until BGV pass + joining gate.'}`,
+      message: `Employee created — ${pb.candidateName} is now HIRED. Employee ID ${empCode} (auto). Invitation ${emailSent ? 'emailed to ' + pb.candidateEmail : 'could not be emailed — share the details below manually'}.`,
       employeeRowId: empId,
       employeeCode: empCode,
       loginEmail,
       personalEmail: pb.candidateEmail || null,
+      password,
       loginUrl,
       emailSent,
-      secureActivation: true,
-      existingActiveLogin,
-      // The one-time activation link is returned ONLY when email delivery
-      // failed, so HR can pass it to the candidate through a secure channel.
-      // It is never returned alongside any password (no password exists).
-      activationLink: emailSent ? null : activationLink,
       preboardingId,
-      employeeStatus: promotion?.promoted ? 'active_employee' : 'provisional_employee',
-      promotion: promotion || { promoted: false, reason: 'gates_pending', gates: { employeeLinked: true, bgvCleared: bgvAlreadyCleared, joiningGate: false } },
       bgvStatus: pb.backgroundCheckStatus || 'pending',
-      bgvTiming,
-      accessTier: bgvAlreadyCleared ? 'pending_joining_gate' : 'onboarding_only_restricted',
     }, { status: 201, headers: CORS });
   } catch (error) {
     console.error('[onboarding/convert-to-employee] POST failed:', error);

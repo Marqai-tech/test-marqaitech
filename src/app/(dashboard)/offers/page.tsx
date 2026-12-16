@@ -47,7 +47,7 @@ const STATUS_ORDER = ['draft', 'pending_approval', 'approved', 'sent', 'accepted
 const STATUS_BADGE: Record<string, { cls: string; icon: string; label: string }> = {
   draft: { cls: 'bg-slate-100 text-slate-600 border border-slate-200', icon: '✎', label: 'Draft' },
   pending_approval: { cls: 'bg-amber-50 text-amber-700 border border-amber-200', icon: '⏳', label: 'Pending Approval' },
-  approved: { cls: 'bg-blue-50 text-blue-700 border border-blue-200', icon: '✔', label: 'Approved' },
+  approved: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✔', label: 'Approved' },
   sent: { cls: 'bg-violet-50 text-violet-700 border border-violet-200', icon: '📨', label: 'Sent' },
   accepted: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✓', label: 'Accepted' },
   rejected: { cls: 'bg-red-50 text-red-700 border border-red-200', icon: '✕', label: 'Declined' },
@@ -535,7 +535,7 @@ export default function OffersPage() {
                               {/* draft */}
                               {o.status === 'draft' && (
                                 <>
-                                  <button onClick={() => submitForApproval(o.id)} disabled={busyId === o.id} className="h-[26px] px-2.5 rounded-md bg-teal-600 text-white text-[10.5px] font-bold hover:bg-teal-700 disabled:opacity-50 inline-flex items-center gap-1" title="Route to the approval chain configured in Offer Rules"><FiSend className="w-3 h-3" /> Send for approval</button>
+                                  <button onClick={() => submitForApproval(o.id)} disabled={busyId === o.id} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 disabled:opacity-50 inline-flex items-center gap-1" title="Route to the approval chain configured in Offer Rules"><FiSend className="w-3 h-3" /> Send for approval</button>
                                   <Link href={`/offers/create?edit=${o.id}`} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 inline-flex items-center gap-1"><FiEdit2 className="w-3 h-3" /> Continue Draft</Link>
                                   <button onClick={() => setConfirmDeleteId(o.id)} className="h-[26px] px-2.5 rounded-md border border-red-200 text-red-600 text-[10.5px] font-bold hover:bg-red-50 inline-flex items-center gap-1"><FiTrash2 className="w-3 h-3" /> Discard</button>
                                   <label className={`h-[26px] px-2.5 rounded-md border border-slate-200 text-slate-600 text-[10.5px] font-bold hover:bg-slate-50 inline-flex items-center gap-1 cursor-pointer ${uploadingId === o.id ? 'opacity-50 pointer-events-none' : ''}`} title="Upload the offer letter PDF">
@@ -579,8 +579,8 @@ export default function OffersPage() {
                               {o.status === 'accepted' && (
                                 <>
                                   <button onClick={() => viewLetter(o)} className="h-[26px] px-2.5 rounded-md border border-slate-200 text-slate-600 text-[10.5px] font-bold hover:bg-slate-50 inline-flex items-center gap-1"><FiFileText className="w-3 h-3" /> View Letter</button>
-                                  <ConvertCandidateButton offerId={o.id} defaultJoiningDate={o.joiningDate} defaultProbationDays={o.probationPeriod} className="h-[26px] px-2.5 rounded-md bg-teal-600 text-white text-[10.5px] font-bold hover:bg-teal-700 inline-flex items-center gap-1" label="Convert" />
-                                  <button onClick={() => { window.location.href = `/preboarding/initiation?offerId=${o.id}`; }} className="h-[26px] px-2.5 rounded-md border border-teal-200 text-teal-700 text-[10.5px] font-bold hover:bg-teal-50 inline-flex items-center gap-1" title="Start the onboarding initiation"><FiExternalLink className="w-3 h-3" /> Initiate</button>
+                                  <ConvertCandidateButton offerId={o.id} defaultJoiningDate={o.joiningDate} defaultProbationDays={o.probationPeriod} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 inline-flex items-center gap-1" label="Convert" />
+                                  <button onClick={() => { window.location.href = `/preboarding/initiation?offerId=${o.id}`; }} className="h-[26px] px-2.5 rounded-md border border-green-200 text-green-700 text-[10.5px] font-bold hover:bg-green-50 inline-flex items-center gap-1" title="Start the onboarding initiation"><FiExternalLink className="w-3 h-3" /> Initiate</button>
                                 </>
                               )}
                               {/* rejected / withdrawn / any letter available */}

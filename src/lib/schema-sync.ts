@@ -1316,6 +1316,10 @@ const SYNC_STATEMENTS: string[] = [
   // ─── BRD 5.1 dashboard filters: Company / Branch on preboarding records ───
   `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "companyId" TEXT`,
   `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "branchId" TEXT`,
+  // PB-FIX: companyEmail is written by the BRD 5.3 send-invitation INSERT
+  // (null at invitation time; set only at employee conversion) but was never
+  // in the sync set — fresh tenant DBs failed send-invitation with 42703.
+  `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "companyEmail" TEXT`,
 
   // ─── BRD 5.8 document hardening: metadata, expiry, versioning, dup-detection ───
   `ALTER TABLE "OnboardingDocument" ADD COLUMN IF NOT EXISTS "documentNumber" TEXT`,
@@ -1426,9 +1430,6 @@ const SYNC_STATEMENTS: string[] = [
 
   // CandidateMessage schema convergence (some tenant DBs lack updatedAt).
   `ALTER TABLE "CandidateMessage" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP`,
-
-  // Onboarding settings persistence (4.16) — Setting rows live in the
-  // existing "Setting" table (category='onboarding'); nothing to migrate here.
 
   // Employee onboarding convenience fields.
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "buddyEmployeeId" TEXT`,
@@ -1579,6 +1580,153 @@ export const REFERRAL_HEAL_STATEMENTS: string[] = [
   `ALTER TABLE "Referral" ADD COLUMN IF NOT EXISTS "bonusApprovedAt" TIMESTAMP(3)`,
   `ALTER TABLE "Referral" ADD COLUMN IF NOT EXISTS "bonusPaidBy" TEXT`,
   `ALTER TABLE "Referral" ADD COLUMN IF NOT EXISTS "bonusPayoutRef" TEXT`,
+
+  // ─── Employee Module — Functional Document (§4–§15) ───
+  // §12.1 — lifecycle status columns on Employee
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "lifecycleStatus" TEXT`,
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "activatedAt" TIMESTAMP(3)`,
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingCompletedAt" TIMESTAMP(3)`,
+
+  // §15 — structured audit columns on AuditLog
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "targetEmployeeId" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "section" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "fieldName" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "oldValue" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "newValue" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "reason" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "requestId" TEXT`,
+  `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "approvalStatus" TEXT`,
+  `CREATE INDEX IF NOT EXISTS "AuditLog_module_idx" ON "AuditLog"("module")`,
+  `CREATE INDEX IF NOT EXISTS "AuditLog_targetEmployeeId_idx" ON "AuditLog"("targetEmployeeId")`,
+
+  // §12.1 — EmployeeLifecycleHistory
+  `CREATE TABLE IF NOT EXISTS "EmployeeLifecycleHistory" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "status" TEXT NOT NULL,
+    "fromStatus" TEXT,
+    "reason" TEXT,
+    "actorUserId" TEXT,
+    "actorName" TEXT,
+    "remarks" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeLifecycleHistory_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeLifecycleHistory_employeeId_idx" ON "EmployeeLifecycleHistory"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeLifecycleHistory_status_idx" ON "EmployeeLifecycleHistory"("status")`,
+
+  // §5/§6/§7 — EmployeeProfileSection
+  `CREATE TABLE IF NOT EXISTS "EmployeeProfileSection" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "sectionKey" TEXT NOT NULL,
+    "sectionName" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'not_started',
+    "data" TEXT,
+    "previousData" TEXT,
+    "remarks" TEXT,
+    "draftSavedAt" TIMESTAMP(3),
+    "submittedAt" TIMESTAMP(3),
+    "verifiedAt" TIMESTAMP(3),
+    "verifiedById" TEXT,
+    "verifiedByName" TEXT,
+    "resubmittedAt" TIMESTAMP(3),
+    "submissionVersion" INTEGER NOT NULL DEFAULT 0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeProfileSection_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeProfileSection_employeeId_sectionKey_key" ON "EmployeeProfileSection"("employeeId", "sectionKey")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeProfileSection_employeeId_idx" ON "EmployeeProfileSection"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeProfileSection_status_idx" ON "EmployeeProfileSection"("status")`,
+
+  // §6/§7 — EmployeeSectionVerification
+  `CREATE TABLE IF NOT EXISTS "EmployeeSectionVerification" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "sectionKey" TEXT NOT NULL,
+    "sectionName" TEXT NOT NULL,
+    "action" TEXT NOT NULL,
+    "fromStatus" TEXT,
+    "toStatus" TEXT NOT NULL,
+    "remarks" TEXT,
+    "actorUserId" TEXT,
+    "actorName" TEXT,
+    "actorRole" TEXT,
+    "submissionVersion" INTEGER,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeSectionVerification_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeSectionVerification_employeeId_idx" ON "EmployeeSectionVerification"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeSectionVerification_sectionKey_idx" ON "EmployeeSectionVerification"("sectionKey")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeSectionVerification_action_idx" ON "EmployeeSectionVerification"("action")`,
+
+  // §8 — EmployeeDocumentVersion
+  `CREATE TABLE IF NOT EXISTS "EmployeeDocumentVersion" (
+    "id" TEXT NOT NULL,
+    "documentId" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "versionNumber" INTEGER NOT NULL,
+    "fileName" TEXT NOT NULL,
+    "fileUrl" TEXT NOT NULL,
+    "mimeType" TEXT,
+    "fileSize" INTEGER,
+    "fileHash" TEXT,
+    "uploadedById" TEXT,
+    "uploadedByName" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'active',
+    "remarks" TEXT,
+    "supersededAt" TIMESTAMP(3),
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeDocumentVersion_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeDocumentVersion_documentId_versionNumber_key" ON "EmployeeDocumentVersion"("documentId", "versionNumber")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeDocumentVersion_documentId_idx" ON "EmployeeDocumentVersion"("documentId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeDocumentVersion_employeeId_idx" ON "EmployeeDocumentVersion"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeDocumentVersion_status_idx" ON "EmployeeDocumentVersion"("status")`,
+
+  // §9 — EmployeeActivationApproval
+  `CREATE TABLE IF NOT EXISTS "EmployeeActivationApproval" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "tier" INTEGER NOT NULL,
+    "approverType" TEXT NOT NULL,
+    "approverUserId" TEXT,
+    "approverName" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'pending',
+    "comments" TEXT,
+    "actedAt" TIMESTAMP(3),
+    "slaAt" TIMESTAMP(3),
+    "actorUserId" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeActivationApproval_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeActivationApproval_employeeId_tier_key" ON "EmployeeActivationApproval"("employeeId", "tier")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeActivationApproval_employeeId_idx" ON "EmployeeActivationApproval"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeActivationApproval_status_idx" ON "EmployeeActivationApproval"("status")`,
+
+  // §4.4 — EmployeeInvitation
+  `CREATE TABLE IF NOT EXISTS "EmployeeInvitation" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "token" TEXT NOT NULL,
+    "emailTarget" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'pending',
+    "expiresAt" TIMESTAMP(3) NOT NULL,
+    "sentAt" TIMESTAMP(3),
+    "acceptedAt" TIMESTAMP(3),
+    "sentById" TEXT,
+    "sentByName" TEXT,
+    "deliveryStatus" TEXT,
+    "deliveryError" TEXT,
+    "inviteCount" INTEGER NOT NULL DEFAULT 0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeInvitation_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeInvitation_token_key" ON "EmployeeInvitation"("token")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeInvitation_employeeId_idx" ON "EmployeeInvitation"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeInvitation_status_idx" ON "EmployeeInvitation"("status")`,
 ];
 
 export async function ensureSchemaSynced(opts?: { statements?: string[] }): Promise<void> {

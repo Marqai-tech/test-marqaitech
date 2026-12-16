@@ -62,6 +62,34 @@ function tenantApplicationFilter(id: string, decoded: Record<string, any> | null
   };
 }
 
+// BUG-REC-NO-ROLE-CHECK (QA 2026-12): PUT / PATCH / DELETE on this route had
+// NO role check at all — any authenticated employee in the tenant could edit,
+// publish or DELETE a job posting (cascading all of its applications) and
+// move candidate stages. Gate them the same way POST gates creation:
+// HR/Admin roles, or the requisition's assigned recruiter (they own the
+// posting created from their requisition).
+const MANAGE_POSTING_HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+
+async function canManagePosting(
+  db: { $executeRawUnsafe: (q: string, ...v: unknown[]) => Promise<number>; $queryRawUnsafe: (q: string, ...v: unknown[]) => Promise<Array<Record<string, unknown>>> },
+  decoded: Record<string, unknown>,
+  posting: { requisitionId?: string | null } | null,
+): Promise<boolean> {
+  if (!decoded) return false;
+  if (MANAGE_POSTING_HR_ROLES.includes(String(decoded.role || ''))) return true;
+  if (decoded.role === 'recruiter' && decoded.userId && posting?.requisitionId) {
+    try {
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "assignedRecruiterId" TEXT`);
+      const rows = await db.$queryRawUnsafe(
+        `SELECT 1 FROM "Requisition" WHERE "id" = $1 AND "assignedRecruiterId" = $2 LIMIT 1`,
+        String(posting.requisitionId), String(decoded.userId),
+      );
+      return rows.length > 0;
+    } catch { return false; }
+  }
+  return false;
+}
+
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
@@ -97,6 +125,32 @@ export async function GET(
           select: { id: true, name: true },
         },
         applications: {
+          // ─── 2026-12 (user requirement): recruiter ownership scoping ───
+          // Recruiters only see applications stamped with their own userId —
+          // candidates of requisitions assigned to THEM. HR/Admin see all.
+          ...(decodedRec.role === 'recruiter' && decodedRec.userId
+            ? { where: { recruiterId: String(decodedRec.userId) } }
+            : {}),
+          // RESUME FIX (same as the list route): never ship the raw base64
+          // resume in the payload — the applicant's profile shows
+          // resumeAvailable and the file streams from
+          // /api/recruitment/applications/[id]/resume.
+          select: {
+            id: true,
+            candidateName: true,
+            candidateEmail: true,
+            candidatePhone: true,
+            source: true,
+            status: true,
+            appliedDate: true,
+            rating: true,
+            expectedSalary: true,
+            notes: true,
+            jobPostingId: true,
+            recruiterId: true,
+            coverLetter: true,
+            resume: true,
+          },
           orderBy: { appliedDate: 'desc' },
         },
         _count: {
@@ -110,6 +164,28 @@ export async function GET(
         { error: 'Job posting not found' },
         { status: 404, headers: corsHeaders() }
       );
+    }
+
+    // ─── 2026-12 (user requirement): candidate-detail access gate ───
+    // Only HR/Admin roles and recruiters may see application details
+    // (name/email/phone). Recruiters are additionally scoped to their OWN
+    // applications by the where-clause above; every other staff role
+    // (employee, manager, finance, ...) gets an empty applications array.
+    const CANDIDATE_DETAIL_HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    const canSeeCandidates = CANDIDATE_DETAIL_HR_ROLES.includes(String(decodedRec.role || ''))
+      || (decodedRec.role === 'recruiter' && !!decodedRec.userId);
+    if (!canSeeCandidates && jobPosting.applications) {
+      (jobPosting as { applications?: unknown }).applications = [];
+    }
+
+    // RESUME FIX — swap the raw resume blob for a lightweight availability
+    // boolean per application (the resume streams from its own endpoint).
+    if (jobPosting.applications) {
+      const apps = jobPosting.applications as Array<Record<string, unknown>>;
+      for (const a of apps) {
+        a.resumeAvailable = typeof a.resume === 'string' && a.resume.length > 0;
+        delete a.resume;
+      }
     }
 
     return NextResponse.json(
@@ -149,6 +225,26 @@ export async function PUT(
     const decodedRec = decoded as unknown as Record<string, any>;
 
     const { id } = await params;
+
+    // Check if job posting exists AND belongs to caller's tenant
+    const existing = await db.jobPosting.findFirst({
+      where: tenantJobPostingFilter(id, decodedRec, request),
+    });
+    if (!existing) {
+      return NextResponse.json(
+        { error: 'Job posting not found' },
+        { status: 404, headers: corsHeaders() }
+      );
+    }
+
+    // BUG-REC-NO-ROLE-CHECK: PUT previously had NO role check.
+    if (!(await canManagePosting(db, decodedRec, existing))) {
+      return NextResponse.json(
+        { error: 'Only HR/Admin or the requisition\'s assigned recruiter can edit or publish this job posting' },
+        { status: 403, headers: corsHeaders() }
+      );
+    }
+
     const body = await request.json();
     const {
       title,
@@ -165,18 +261,8 @@ export async function PUT(
       interviewPlan,
       hiringTeam,
       status,
+      goLiveAt,
     } = body;
-
-    // Check if job posting exists AND belongs to caller's tenant
-    const existing = await db.jobPosting.findFirst({
-      where: tenantJobPostingFilter(id, decodedRec, request),
-    });
-    if (!existing) {
-      return NextResponse.json(
-        { error: 'Job posting not found' },
-        { status: 404, headers: corsHeaders() }
-      );
-    }
 
     // If moving to a new department, verify it's in the same tenant
     if (departmentId && departmentId !== existing.departmentId) {
@@ -239,6 +325,28 @@ export async function PUT(
       await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "hiringTeam" TEXT`);
     } catch { /* already exists */ }
 
+    // Fix-6 (2026-12): scheduled publishing — a PUT may store the posting as
+    // status 'scheduled' with goLiveAt = the recruiter's chosen slot (the
+    // recruitment GET flips it to 'open' once the slot passes). Validate the
+    // pair: 'scheduled' requires a FUTURE goLiveAt; going live now clears it.
+    if (goLiveAt !== undefined || status === 'scheduled') {
+      try {
+        await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "goLiveAt" TIMESTAMP(3)`);
+      } catch { /* already exists */ }
+      if (status === 'scheduled') {
+        const when = goLiveAt ? new Date(goLiveAt) : null;
+        if (!when || Number.isNaN(when.getTime()) || when.getTime() <= Date.now()) {
+          return NextResponse.json(
+            { error: 'A scheduled publish needs a valid future date and time' },
+            { status: 400, headers: corsHeaders() }
+          );
+        }
+        updateData.goLiveAt = when;
+      } else if (goLiveAt !== undefined) {
+        updateData.goLiveAt = goLiveAt ? new Date(goLiveAt) : null;
+      }
+    }
+
     const jobPosting = await db.jobPosting.update({
       where: { id },
       data: updateData,
@@ -257,6 +365,48 @@ export async function PUT(
         details: `Updated job posting: ${jobPosting.title}`,
       },
     }).catch(() => null);
+
+    // ─── BUG-JOB-PUBLISH-NOTIF (QA 2026-12, user requirement "all notification") ───
+    // The publish screen promises "Who gets notified: hiring manager · you
+    // (assigned)" — deliver on it. When a posting goes live (status → 'open'),
+    // notify the requisition's assigned recruiter and hiring manager.
+    if (updateData.status === 'open') {
+      try {
+        const reqRows = jobPosting.requisitionId
+          ? await db.$queryRawUnsafe(
+              `SELECT "assignedRecruiterId", "hiringManagerId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+              String(jobPosting.requisitionId),
+            ) as Array<{ assignedRecruiterId: string | null; hiringManagerId: string | null }>
+          : [];
+        const req = reqRows?.[0];
+        const recipientIds = Array.from(new Set([req?.assignedRecruiterId, req?.hiringManagerId]
+          .filter((v): v is string => !!v)));
+        if (recipientIds.length > 0) {
+          // Keep only ids that resolve to real users (hiringManagerId may point
+          // at an employee row on some tenants — skip those silently).
+          const users = await db.user.findMany({
+            where: { id: { in: recipientIds }, status: 'active' },
+            select: { id: true },
+          });
+          if (users.length > 0) {
+            const { dispatchNotification } = await import('@/lib/notification-center');
+            await dispatchNotification({
+              tenantId: decoded.tenantId as string,
+              module: 'recruitment',
+              eventKey: 'recruitment.job.posted',
+              recipients: users.map((u) => ({ userId: u.id })),
+              vars: {
+                Job_Title: jobPosting.title,
+                Department: jobPosting.department?.name || '—',
+                Published_By: String(decoded.name || decoded.email || 'HR'),
+              },
+              entity: { type: 'job_posting', id, link: `/recruitment/${id}` },
+              origin: request.headers.get('origin') || undefined,
+            }).catch(() => null);
+          }
+        }
+      } catch { /* publish notification is best-effort — never block the publish */ }
+    }
 
     return NextResponse.json(
       { jobPosting, resubmitted: false },
@@ -303,6 +453,14 @@ export async function PATCH(
       where: tenantJobPostingFilter(id, decodedRec, request),
     });
     if (jobPosting) {
+      // BUG-REC-NO-ROLE-CHECK: PATCH on a posting previously had NO role check
+      // (any authenticated employee could publish/close/hold a posting).
+      if (!(await canManagePosting(db, decodedRec, jobPosting))) {
+        return NextResponse.json(
+          { error: 'Only HR/Admin or the requisition\'s assigned recruiter can update this job posting' },
+          { status: 403, headers: corsHeaders() }
+        );
+      }
       const updateData: Record<string, unknown> = {};
       if (status !== undefined) updateData.status = status;
 
@@ -676,6 +834,16 @@ export async function DELETE(
       );
     }
 
+    // BUG-REC-NO-ROLE-CHECK: DELETE previously had NO role check — any
+    // authenticated employee could delete a posting and cascade-erase every
+    // application on it.
+    if (!(await canManagePosting(db, decodedRec, existing))) {
+      return NextResponse.json(
+        { error: 'Only HR/Admin or the requisition\'s assigned recruiter can delete this job posting' },
+        { status: 403, headers: corsHeaders() }
+      );
+    }
+
     // Delete associated applications first
     await db.jobApplication.deleteMany({
       where: { jobPostingId: id },
@@ -685,6 +853,26 @@ export async function DELETE(
     await db.jobPosting.delete({
       where: { id },
     });
+
+    // BUG-REC-DELETE-ORPHANS-REQ (QA 2026-12): when the deleted posting was
+    // created from a requisition, the requisition stayed stuck at
+    // status='in_progress' with a dangling jobPostingId pointing at the
+    // deleted row — the assigned recruiter could then NEVER create the
+    // posting again (POST gate 400s "Requisition must be fully approved").
+    // Release the requisition back to its approved state so the flow can be
+    // redone, and only when no OTHER posting still references it.
+    if (existing.requisitionId) {
+      const deletedReqId: string = existing.requisitionId;
+      try {
+        const other = await db.jobPosting.findFirst({ where: { requisitionId: deletedReqId } });
+        if (!other) {
+          await db.$executeRawUnsafe(
+            `UPDATE "Requisition" SET "jobPostingId" = NULL, "status" = CASE WHEN "status" = 'in_progress' THEN 'approved' ELSE "status" END, "updatedAt" = NOW() WHERE "id" = $1`,
+            deletedReqId,
+          );
+        }
+      } catch { /* non-fatal — never block the delete itself */ }
+    }
 
     await db.auditLog.create({
       data: {
