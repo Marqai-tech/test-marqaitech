@@ -209,11 +209,11 @@ export default function AttendanceRecordsPage() {
         <Link href="/attendance/dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiGrid className="w-3.5 h-3.5" /> Admin View
         </Link>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           Admin Calendar View
         </Link>
         <span className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold bg-indigo-50 text-indigo-600 shadow-[inset_0_0_0_1px_#c7d2fe]">Attendance Records</span>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           My Attendance
         </Link>
       </div>

@@ -228,11 +228,11 @@ export default function ApprovalsInboxPage() {
         <Link href="/attendance/dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiGrid className="w-3.5 h-3.5" /> Admin View
         </Link>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary">Admin Calendar View</Link>
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary">Admin Calendar View</Link>
         <Link href="/attendance/records" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiGrid className="w-3.5 h-3.5" /> Attendance Records
         </Link>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary">My Attendance</Link>
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary">My Attendance</Link>
       </div>
 
       {/* ═══ KPI CARDS ═══ */}

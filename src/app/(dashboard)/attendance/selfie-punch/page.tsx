@@ -72,6 +72,14 @@ export default function SelfiePunchPage() {
   const [todayPunchedIn, setTodayPunchedIn] = useState(false);
   const [now, setNow] = useState(() => new Date());
 
+  /* ── my punch permissions (dynamic, from admin's Punch Configuration) ── */
+  const [myPerms, setMyPerms] = useState<{
+    webCheckInEnabled: boolean;
+    mobileCheckInEnabled: boolean;
+    biometricPunchEnabled: boolean;
+    selfieRequired: 'none' | 'optional' | 'mandatory';
+  } | null>(null);
+
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => { if (streamRef.current) streamRef.current.getTracks().forEach(tr => tr.stop()); clearInterval(t); };
@@ -81,13 +89,27 @@ export default function SelfiePunchPage() {
 
   const loadRecent = useCallback(async () => {
     try {
-      const res = await fetch('/api/attendance/punch-log?limit=10', { headers: authHeaders() });
-      if (!res.ok) return;
-      const data = await res.json();
-      const rows: PunchRow[] = data.punches || data.events || data.punchLog || data.data || [];
-      setLastPunches(rows.slice(0, 6));
-      const todayRows = rows.filter((r) => isoDate(r.createdAt || r.timestamp || r.localDate || '') === today);
-      setTodayPunchedIn(todayRows.some(r => (r.action || '').toLowerCase().includes('checkin') || (r.action || '').toLowerCase() === 'in'));
+      const [logRes, permRes] = await Promise.all([
+        fetch('/api/attendance/punch-log?limit=10', { headers: authHeaders() }),
+        fetch('/api/attendance/remote-permissions?me=1', { headers: authHeaders() }),
+      ]);
+      if (logRes.ok) {
+        const data = await logRes.json();
+        const rows: PunchRow[] = data.punches || data.events || data.punchLog || data.data || [];
+        setLastPunches(rows.slice(0, 6));
+        const todayRows = rows.filter((r) => isoDate(r.createdAt || r.timestamp || r.localDate || '') === today);
+        setTodayPunchedIn(todayRows.some(r => (r.action || '').toLowerCase().includes('checkin') || (r.action || '').toLowerCase() === 'in'));
+      }
+      if (permRes.ok) {
+        const data = await permRes.json();
+        const e = data.employee;
+        if (e) setMyPerms({
+          webCheckInEnabled: e.webCheckInEnabled === true,
+          mobileCheckInEnabled: e.mobileCheckInEnabled === true,
+          biometricPunchEnabled: e.biometricPunchEnabled !== false,
+          selfieRequired: e.selfieRequired || 'none',
+        });
+      }
     } catch { /* non-fatal */ }
   }, [today]);
 
@@ -145,14 +167,18 @@ export default function SelfiePunchPage() {
           localTime: now.toTimeString().slice(0, 5),
           method: 'web',
           notes: selfieData ? 'Selfie punch' : undefined,
+          // Punch Configuration: flag a captured selfie so the API's
+          // selfieRequired='mandatory' gate can verify it.
+          selfieVerified: Boolean(selfieData),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        // Remote/web punch is gated by webCheckInEnabled (WFH pre-approval) —
-        // surface the API's own guidance instead of a generic error
+        // Remote/web punch is gated by the admin's per-employee punch
+        // configuration (webCheckInEnabled / selfieRequired) — surface the
+        // API's own guidance instead of a generic error
         // (prototype: "If a check fails → Pending manager approval").
-        toast.error(data.error ? String(data.error).slice(0, 160) : 'Punch failed — use the office biometric device or contact your administrator');
+        toast.error(data.error ? String(data.error).slice(0, 200) : 'Punch failed — use the office biometric device or contact your administrator');
         return;
       }
       toast.success(`${todayPunchedIn ? 'Punched out' : 'Punched in'}${selfieData ? ' · selfie verified' : ''}`);
@@ -180,13 +206,20 @@ export default function SelfiePunchPage() {
   const fmtDay = (d: string) => `${+d.slice(8)} ${MONTHS[+d.slice(5, 7) - 1]} ${d.slice(0, 4)}`;
   const firstName = user?.name?.split(' ')[0] || user?.email?.split('@')[0] || 'there';
 
+  /* dynamic rules card — mirrors what the punch endpoint will enforce */
+  const selfieLabel = myPerms?.selfieRequired === 'mandatory' ? 'Mandatory (admin setting)'
+    : myPerms?.selfieRequired === 'optional' ? 'Optional (admin setting)'
+    : myPerms?.selfieRequired === 'none' ? 'Not required' : 'Mandatory for all web punches';
   const RULES = [
-    { k: 'Web punch', v: 'Enabled' },
-    { k: 'Selfie', v: 'Mandatory for all web punches' },
-    { k: 'Allowed modes', v: 'Web, Mobile, Biometric' },
+    { k: 'Web punch', v: myPerms ? (myPerms.webCheckInEnabled ? 'Enabled for you' : 'Disabled for you') : 'Checking…' },
+    { k: 'Selfie', v: selfieLabel },
+    { k: 'Allowed modes', v: myPerms
+      ? [myPerms.webCheckInEnabled && 'Web', myPerms.mobileCheckInEnabled && 'Mobile', myPerms.biometricPunchEnabled && 'Biometric'].filter(Boolean).join(', ') || 'None — contact admin'
+      : 'Web, Mobile, Biometric' },
     { k: 'IP restriction', v: 'Office IPs only' },
     { k: 'If a check fails', v: 'Pending manager approval' },
   ];
+  const webBlocked = myPerms != null && myPerms.webCheckInEnabled === false;
 
   return (
     <div className="space-y-4">
@@ -268,27 +301,40 @@ export default function SelfiePunchPage() {
               Live capture only. Gallery and file uploads are disabled. The webcam turns off as soon as the photo is taken.
             </p>
 
+            {/* blocked banner — admin has not enabled web punch for you */}
+            {webBlocked && (
+              <div className="rounded-[12px] border border-amber-200 bg-amber-50 px-4 py-3 flex items-start gap-3">
+                <FiShield className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <b className="block text-[12.5px] text-amber-800">Web punch is not enabled for your account</b>
+                  <span className="block text-[11px] text-amber-700 mt-0.5">
+                    Your admin decides who can punch from the web — ask them to enable Web punch for you from Attendance → Configuration → Selfie &amp; Web Punch (Employee punch permissions). Meanwhile, please mark attendance using the office biometric device.
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* actions */}
             <div className="flex gap-2 flex-wrap">
               {cameraState === 'on' ? (
-                <button onClick={onCaptureAndPunch} disabled={punching}
+                <button onClick={onCaptureAndPunch} disabled={punching || webBlocked}
                   className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 disabled:opacity-50 transition-all"
                   style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
                   {punching ? 'Punching…' : <><FiCamera className="w-4 h-4" /> Capture &amp; punch {todayPunchedIn ? 'out' : 'in'}</>}
                 </button>
               ) : cameraState === 'idle' ? (
-                <button onClick={startCamera}
-                  className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 transition-all"
+                <button onClick={startCamera} disabled={webBlocked}
+                  className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 disabled:opacity-50 transition-all"
                   style={{ background: 'linear-gradient(135deg,#3b5bdb,#7c3aed)' }}>
                   <FiCamera className="w-4 h-4" /> Start camera
                 </button>
               ) : (
-                <button onClick={startCamera}
-                  className="inline-flex items-center gap-2 rounded-[11px] px-4 py-3 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 transition-colors">
+                <button onClick={startCamera} disabled={webBlocked}
+                  className="inline-flex items-center gap-2 rounded-[11px] px-4 py-3 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 transition-colors disabled:opacity-50">
                   <FiRefreshCw className="w-4 h-4" /> Try again
                 </button>
               )}
-              <button onClick={onCaptureAndPunch} disabled={punching}
+              <button onClick={onCaptureAndPunch} disabled={punching || webBlocked}
                 className="inline-flex items-center gap-2 rounded-[11px] px-4 py-3 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors disabled:opacity-40"
                 title="Presentation mode: simulate camera (prototype demo fallback)">
                 <FiLogIn className="w-4 h-4" /> Simulate punch

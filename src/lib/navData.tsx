@@ -345,6 +345,13 @@ export const navSections: NavSection[] = [
 
       // ── Configuration (admin only) ──
       { label: 'Configuration', href: '#config-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isDivider: true },
+      // Prototype Configuration section: Selfie & Web Punch settings (web
+      // punch master switch, selfie level, allowed modes, fallback, IP
+      // whitelist + per-employee punch permission matrix).
+      { label: 'Selfie & Web Punch', href: '/attendance/selfie-web-punch', icon: <FiCamera className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+      // Prototype Configuration section: Punch Configuration (allowed punch
+      // methods, biometric devices table with sync health, device rules).
+      { label: 'Punch Configuration', href: '/attendance/punch-configuration', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       { label: 'Geofences', href: '/attendance/geofence', icon: <FiMapPin className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Biometric Devices', href: '/attendance/biometric', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Muster Roll', href: '/attendance/muster-roll', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },

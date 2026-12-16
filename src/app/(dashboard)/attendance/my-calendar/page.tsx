@@ -16,6 +16,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   FiChevronLeft, FiChevronRight, FiRefreshCw, FiClock,
 } from 'react-icons/fi';
@@ -53,14 +54,39 @@ function fmtHM(t?: string | null): string {
   return `${String(h).padStart(2, '0')}:${m}${ap}`;
 }
 
-/* per-status cell colors (from the prototype legend) */
-const STATUS_CELL: Record<string, { label: string; bg: string; text: string; border: string }> = {
-  present: { label: 'Present', bg: '#f0fdf4', text: '#15803d', border: '#bbf7d0' },
-  late: { label: 'Late login', bg: '#fffbeb', text: '#b45309', border: '#fde68a' },
-  wfh: { label: 'WFH', bg: '#f0f9ff', text: '#0369a1', border: '#bae6fd' },
-  on_leave: { label: 'On leave', bg: '#f5f3ff', text: '#6d28d9', border: '#ddd6fe' },
-  half_day: { label: 'Half day', bg: '#fff1f2', text: '#be123c', border: '#fecdd3' },
-  absent: { label: 'Absent', bg: '#fef2f2', text: '#b91c1c', border: '#fecaca' },
+/* per-status cell design — unique identity per status:
+ * color + icon + left accent bar + pattern so each day type is readable at a
+ * glance (color-blind safe: icon + pattern differ, not just hue). */
+type CellStyle = { label: string; bg: string; text: string; border: string; icon: string; pattern?: string };
+const STATUS_CELL: Record<string, CellStyle> = {
+  present: {
+    label: 'Present', bg: '#f0fdf4', text: '#15803d', border: '#bbf7d0', icon: '✓',
+    pattern: 'repeating-linear-gradient(45deg,rgba(34,197,94,.07) 0 5px,transparent 5px 10px)',
+  },
+  late: {
+    label: 'Late login', bg: '#fffbeb', text: '#b45309', border: '#fde68a', icon: '◔',
+    pattern: 'repeating-linear-gradient(-45deg,rgba(245,158,11,.09) 0 4px,transparent 4px 8px)',
+  },
+  wfh: {
+    label: 'WFH', bg: '#f0f9ff', text: '#0369a1', border: '#bae6fd', icon: '⌂',
+    pattern: 'repeating-linear-gradient(90deg,rgba(14,165,233,.07) 0 6px,transparent 6px 12px)',
+  },
+  on_leave: {
+    label: 'On leave', bg: '#f5f3ff', text: '#6d28d9', border: '#ddd6fe', icon: '✈',
+    pattern: 'repeating-linear-gradient(135deg,rgba(139,92,246,.08) 0 5px,transparent 5px 10px)',
+  },
+  half_day: {
+    label: 'Half day', bg: '#fff1f2', text: '#be123c', border: '#fecdd3', icon: '◐',
+    pattern: 'linear-gradient(90deg,rgba(244,63,94,.10) 0 50%,transparent 50% 100%)',
+  },
+  absent: {
+    label: 'Absent', bg: '#fef2f2', text: '#b91c1c', border: '#fecaca', icon: '✕',
+    pattern: 'repeating-linear-gradient(0deg,rgba(239,68,68,.06) 0 3px,transparent 3px 9px)',
+  },
+  weekend: {
+    label: 'Week off', bg: '#fff7f7', text: '#be123c', border: '#fecdd3', icon: 'week',
+    pattern: 'repeating-linear-gradient(45deg,rgba(244,63,94,.05) 0 6px,transparent 6px 12px)',
+  },
 };
 
 export default function MyCalendarPage() {
@@ -225,24 +251,39 @@ export default function MyCalendarPage() {
             const sc = st ? STATUS_CELL[st] : null;
             const cin = fmtHM(row?.checkIn);
             const cout = fmtHM(row?.checkOut);
+            /* creative cell: status pattern wash + left accent bar in the
+             * status color + icon chip so every day type is unique at a glance */
+            const cellStyle: CSSProperties = {
+              ...(sc?.pattern ? { backgroundImage: sc.pattern } : {}),
+              ...(sc ? { boxShadow: `inset 3px 0 0 0 ${sc.text}` } : {}),
+            };
             return (
-              <div key={date} className={`min-h-[74px] border-t border-l border-slate-100 p-1.5 flex flex-col gap-1 relative [&:nth-child(7n)]:border-r
-                ${weekend && !hol ? 'bg-rose-50/40' : ''} ${hol ? 'bg-pink-50/50' : ''} ${isToday ? 'shadow-[inset_0_0_0_2px_#4f46e5]' : ''}`}>
+              <div key={date} style={cellStyle}
+                className={`min-h-[74px] border-t border-l border-slate-100 p-1.5 flex flex-col gap-1 relative [&:nth-child(7n)]:border-r
+                  ${weekend && !hol && !sc ? 'bg-rose-50/40' : ''} ${hol ? 'bg-pink-50/50' : ''} ${isToday ? 'shadow-[inset_0_0_0_2px_#4f46e5]' : ''}`}>
                 <div className="flex items-center justify-between">
-                  <b className={`text-[12px] ${weekend && !hol ? 'text-rose-400' : 'text-thb-text-primary'}`}>{day}</b>
+                  <b className={`text-[12px] ${weekend && !hol && !sc ? 'text-rose-400' : 'text-thb-text-primary'}`}>{day}</b>
                   {isToday && <span className="text-[8px] font-extrabold uppercase bg-indigo-500 text-white px-1 py-0.5 rounded">Today</span>}
                 </div>
                 {hol ? (
-                  <span className="text-[9.5px] font-bold text-pink-600 truncate" title={hol.name}>🎄 {hol.name}</span>
-                ) : weekend ? (
+                  <span className="text-[9.5px] font-bold text-pink-600 truncate flex items-center gap-1" title={hol.name}>
+                    <span aria-hidden>🎄</span><span className="truncate">{hol.name}</span>
+                  </span>
+                ) : weekend && !sc ? (
                   <span className="text-[9.5px] font-extrabold uppercase tracking-wide text-rose-400/80">WEEK OFF</span>
-                ) : row ? (
+                ) : sc ? (
                   <>
-                    <span className="text-[9px] font-extrabold uppercase tracking-wide" style={{ color: sc?.text }}>{sc?.label}</span>
+                    <span className="inline-flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-wide" style={{ color: sc.text }}>
+                      <i aria-hidden className="grid place-items-center w-3 h-3 rounded-[4px] text-[8px] font-black"
+                        style={{ background: sc.bg, color: sc.text, border: `1px solid ${sc.border}` }}>{sc.icon}</i>
+                      {sc.label}
+                    </span>
                     {(cin || cout) && (
                       <span className="font-mono text-[8.5px] text-thb-text-muted leading-tight">{cin || '—'} → {cout || '…'}</span>
                     )}
                   </>
+                ) : row ? (
+                  <span className="text-[9px] font-extrabold uppercase tracking-wide text-thb-text-muted">—</span>
                 ) : (
                   <span className="text-[9.5px] text-thb-text-muted">—</span>
                 )}
@@ -252,12 +293,14 @@ export default function MyCalendarPage() {
         </div>
         {/* legend */}
         <div className="flex flex-wrap gap-x-4 gap-y-1.5 px-4 py-3 border-t border-thb-border text-[10.5px] text-thb-text-secondary">
-          {Object.entries(STATUS_CELL).map(([, s]) => (
+          {Object.entries(STATUS_CELL).filter(([k]) => k !== 'weekend').map(([k, s]) => (
             <span key={s.label} className="inline-flex items-center gap-1.5">
-              <i className="w-2.5 h-2.5 rounded-[4px]" style={{ background: s.bg, border: `1px solid ${s.border}` }} /> {s.label}
+              <i className="w-2.5 h-2.5 rounded-[4px] grid place-items-center text-[8px] font-black"
+                style={{ background: s.bg, color: s.text, border: `1px solid ${s.border}` }}>{s.icon}</i>
+              {s.label}
             </span>
           ))}
-          <span className="inline-flex items-center gap-1.5"><i className="w-2.5 h-2.5 rounded-[4px] bg-pink-50 border border-pink-100" /> Holiday</span>
+          <span className="inline-flex items-center gap-1.5"><i aria-hidden className="w-2.5 h-2.5 rounded-[4px] bg-pink-50 border border-pink-100 grid place-items-center text-[8px]">🎄</i> Holiday</span>
           <span className="inline-flex items-center gap-1.5"><i className="w-2.5 h-2.5 rounded-[4px] bg-rose-50/60 border border-rose-100" /> Week off</span>
         </div>
       </div>

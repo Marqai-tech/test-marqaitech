@@ -433,7 +433,7 @@ export default function MyDutyRosterPage() {
                 <ActionTile icon={<FiRepeat className="h-4 w-4" />} label="Request shift change" bg="bg-emerald-50 text-emerald-600" onClick={openRequestModal} />
                 <ActionTile icon={<FiUserCheck className="h-4 w-4" />} label="Swap with colleague" bg="bg-blue-50 text-blue-600" href="/attendance/my-roster" />
                 <ActionTile icon={<FiCalendar className="h-4 w-4" />} label="Apply for leave" bg="bg-orange-50 text-orange-600" href="/leave/apply" />
-                <ActionTile icon={<FiFileText className="h-4 w-4" />} label="View attendance" bg="bg-purple-50 text-purple-600" href="/attendance" />
+                <ActionTile icon={<FiFileText className="h-4 w-4" />} label="View attendance" bg="bg-purple-50 text-purple-600" href="/attendance/my-calendar" />
                 <ActionTile icon={<FiTrendingUp className="h-4 w-4" />} label="Request overtime" bg="bg-rose-50 text-rose-600" href="/attendance/overtime" />
                 <ActionTile icon={<FiCalendar className="h-4 w-4" />} label="View full roster" bg="bg-teal-50 text-teal-600" href="/attendance/my-roster" />
               </div>

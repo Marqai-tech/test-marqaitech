@@ -210,13 +210,13 @@ export default function AttendanceDashboardPage() {
       {/* ═══ VIEW PILLS (per prototype vtabs) ═══ */}
       <div className="inline-flex gap-1 bg-white border border-thb-border rounded-xl p-1 shadow-sm">
         <span className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold bg-indigo-50 text-indigo-600 shadow-[inset_0_0_0_1px_#c7d2fe]">Admin View</span>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiCalendar className="w-3.5 h-3.5" /> Admin Calendar View
         </Link>
         <Link href="/attendance/records" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiGrid className="w-3.5 h-3.5" /> Attendance Records
         </Link>
-        <Link href="/attendance" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
+        <Link href="/attendance/my-dashboard" className="px-3.5 py-2 rounded-[9px] text-[13px] font-semibold text-thb-text-muted hover:text-thb-text-primary inline-flex items-center gap-1.5">
           <FiUser className="w-3.5 h-3.5" /> My Attendance
         </Link>
       </div>
@@ -255,7 +255,7 @@ export default function AttendanceDashboardPage() {
               </div>
             ))}
           </div>
-          <Link href="/attendance"
+          <Link href="/attendance/selfie-punch"
             className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 transition-all"
             style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
             <FiLogIn className="w-4 h-4" /> Punch in

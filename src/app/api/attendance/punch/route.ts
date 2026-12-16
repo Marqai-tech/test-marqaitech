@@ -272,6 +272,8 @@ export async function POST(request: NextRequest) {
         wfhPreApproved: true, mobileCheckInEnabled: true, webCheckInEnabled: true,
         // Task 109: holiday/weekend punch policy flag
         holidayWeekendPunchEnabled: true,
+        // Punch Configuration: office device channel gate + selfie level
+        biometricPunchEnabled: true, selfieRequired: true,
       },
     }).catch(async () => {
       // Columns may not exist yet on a cold DB — retry without them so the
@@ -314,11 +316,27 @@ export async function POST(request: NextRequest) {
         const channel = method === 'mobile' ? 'Mobile check-in' : 'Web check-in';
         return NextResponse.json(
           {
-            error: `${channel} is not enabled for your account. Mobile/Web check-in requires work-from-home pre-approval from admin/management. Please mark attendance using the office biometric device or contact your administrator.`,
+            error: `${channel} is not enabled for your account. Your admin has not enabled ${method === 'mobile' ? 'mobile app' : 'web (selfie)'} punch for you yet. Please mark attendance using the office biometric device or contact your administrator to enable it from Attendance → Configuration → Selfie & Web Punch.`,
             code: 'REMOTE_CHECKIN_NOT_ENABLED',
             permission: method,
           },
           { status: 403, headers: corsHeaders() },
+        );
+      }
+      // ─── Punch Configuration: selfie requirement (per employee) ───
+      // selfieRequired: 'mandatory' — every web/mobile punch MUST carry a
+      // captured selfie (selfieData image / selfieVerified flag from the
+      // Selfie Punch screen). 'optional' — recorded when provided, never
+      // demanded. 'none' — never asked for.
+      const selfieLevel = String((employee as Record<string, unknown>).selfieRequired || 'none').toLowerCase();
+      const hasSelfie = Boolean(body.selfieData || body.selfieVerified || (typeof body.notes === 'string' && body.notes.toLowerCase().includes('selfie')));
+      if (selfieLevel === 'mandatory' && !hasSelfie) {
+        return NextResponse.json(
+          {
+            error: `A live selfie is mandatory for your web punch (admin configuration). Capture a selfie on the punch screen and try again.`,
+            code: 'SELFIE_REQUIRED',
+          },
+          { status: 422, headers: corsHeaders() },
         );
       }
     }
@@ -730,6 +748,14 @@ export async function POST(request: NextRequest) {
       // Use raw SQL since the Prisma client may not know about PunchEvent yet
       // (generated after prisma generate)
       const eventId = `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      // Punch Configuration: stamp the selfie requirement level on the event
+      // so the punch log can show "selfie captured / not required" per row.
+      const selfieLevel = String((employee as Record<string, unknown>).selfieRequired || 'none').toLowerCase();
+      const hasSelfie = Boolean(body.selfieData || body.selfieVerified || (typeof body.notes === 'string' && body.notes.toLowerCase().includes('selfie')));
+      const eventNotes = [
+        notes || null,
+        selfieLevel !== 'none' ? `selfie:${selfieLevel}${hasSelfie ? ':captured' : ''}` : null,
+      ].filter(Boolean).join(' · ') || null;
       await db.$executeRawUnsafe(
         `INSERT INTO "PunchEvent" ("id", "employeeId", "type", "date", "timestamp", "gpsLat", "gpsLng", "gpsAccuracy", "gpsLabel", "method", "notes", "createdAt")
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
@@ -743,9 +769,9 @@ export async function POST(request: NextRequest) {
         gpsAccuracy,
         gpsLabel,
         method,
-        notes || null,
+        eventNotes,
       );
-      punchEvent = { id: eventId, type: action, timestamp, gpsLat, gpsLng, method };
+      punchEvent = { id: eventId, type: action, timestamp, gpsLat, gpsLng, method, selfieRequired: selfieLevel, selfieCaptured: hasSelfie };
     } catch (e) {
       console.warn('[punch] PunchEvent insert failed (non-fatal):', (e as Error).message);
     }

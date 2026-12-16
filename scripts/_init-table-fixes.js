@@ -46,6 +46,12 @@ module.exports = [
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "mobileCheckInEnabled" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "webCheckInEnabled" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "holidayWeekendPunchEnabled" BOOLEAN NOT NULL DEFAULT false`,
+  // Punch Configuration (tenant-admin, per employee): office biometric device
+  // channel gate (default TRUE — the office terminal is the default channel)
+  // and the selfie requirement level for remote punches ('none' |
+  // 'optional' | 'mandatory').
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "biometricPunchEnabled" BOOLEAN NOT NULL DEFAULT true`,
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "selfieRequired" TEXT NOT NULL DEFAULT 'none'`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankName" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankAccountNo" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankIfscCode" TEXT`,
