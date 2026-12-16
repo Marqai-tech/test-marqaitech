@@ -19,7 +19,7 @@ import { getHiddenSlugsForRequest, isTestPlatformHost } from '@/lib/tenant-filte
  *   The response marks `hasAutoFill: false` so the login page doesn't
  *   show a "click to auto-fill" UI.
  *
- * - On tenant subdomains (e.g., marqaitechgroup.3boxeshrms.com):
+ * - On tenant subdomains (e.g., tenant-site.3boxeshrms.com):
  *   Returns only the tenant admin for that specific tenant.
  *   NO auto-fill passwords — live production data.
  *

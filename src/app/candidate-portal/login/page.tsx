@@ -185,7 +185,10 @@ export default function CandidateLoginPage() {
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-emerald-50 lg:h-screen lg:overflow-hidden">
       <header className="flex h-16 items-center justify-between bg-gradient-to-r from-[#092744] via-[#103454] to-[#0f766e] px-6 text-white shadow-md">
         <div className="flex items-center gap-3"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500 text-xs font-black tracking-[-.15em]">•••</span><span className="text-xl font-bold">3Boxes <span className="text-emerald-300">HRMS</span></span><span className="ml-3 border-l border-white/30 pl-4 text-sm text-slate-200">Candidate Portal</span></div>
-        <Link href="/careers" className="rounded-lg border border-white/25 px-4 py-2 text-sm font-semibold hover:bg-white/10">Browse Jobs</Link>
+        <div className="flex items-center gap-2">
+          <Link href="/login" className="rounded-lg border border-emerald-200/50 bg-emerald-500/15 px-4 py-2 text-sm font-semibold hover:bg-emerald-500/25">HRMS Portal</Link>
+          <Link href="/careers" className="rounded-lg border border-white/25 px-4 py-2 text-sm font-semibold hover:bg-white/10">Browse Jobs</Link>
+        </div>
       </header>
       {/* Back navigation */}
       <div className="hidden">

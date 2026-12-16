@@ -591,7 +591,7 @@ export async function GET(request: Request) {
       await db.leaveType.upsert({
         where: { id: lt.id },
         update: {},
-        create: lt,
+        create: { ...lt, companyId: usaCompany.id },
       });
     }
 
@@ -1023,11 +1023,11 @@ export async function GET(request: Request) {
 
     // ============ TIMESHEETS ============
     const timesheets = [
-      { id: 'ts-1', employeeId: 'emp-alice', date: new Date('2025-03-10'), project: 'API Redesign', task: 'Implement new auth endpoints', hours: 8, description: 'Completed JWT auth implementation', status: 'approved', approvedBy: 'user-john', approvedAt: new Date('2025-03-12') },
-      { id: 'ts-2', employeeId: 'emp-bob', date: new Date('2025-03-10'), project: 'Mobile App', task: 'Fix navigation bugs', hours: 7.5, description: 'Fixed 3 critical navigation bugs', status: 'submitted' },
-      { id: 'ts-3', employeeId: 'emp-mike', date: new Date('2025-03-10'), project: 'Data Pipeline', task: 'Optimize ETL process', hours: 8, description: 'Reduced ETL processing time by 40%', status: 'approved', approvedBy: 'user-john', approvedAt: new Date('2025-03-13') },
-      { id: 'ts-4', employeeId: 'emp-raj', date: new Date('2025-03-10'), project: 'Platform v2', task: 'Build user dashboard components', hours: 8, description: 'Completed dashboard layout and charts', status: 'draft' },
-      { id: 'ts-5', employeeId: 'emp-grace', date: new Date('2025-03-10'), project: 'Product X', task: 'Write PRD for notification system', hours: 6, description: 'Drafted PRD with user stories and acceptance criteria', status: 'approved', approvedBy: 'user-admin', approvedAt: new Date('2025-03-11') },
+      { id: 'ts-1', employeeId: 'emp-alice', date: new Date('2025-03-10'), projectText: 'API Redesign', taskText: 'Implement new auth endpoints', hours: 8, description: 'Completed JWT auth implementation', status: 'approved', approvedBy: 'user-john', approvedAt: new Date('2025-03-12') },
+      { id: 'ts-2', employeeId: 'emp-bob', date: new Date('2025-03-10'), projectText: 'Mobile App', taskText: 'Fix navigation bugs', hours: 7.5, description: 'Fixed 3 critical navigation bugs', status: 'submitted' },
+      { id: 'ts-3', employeeId: 'emp-mike', date: new Date('2025-03-10'), projectText: 'Data Pipeline', taskText: 'Optimize ETL process', hours: 8, description: 'Reduced ETL processing time by 40%', status: 'approved', approvedBy: 'user-john', approvedAt: new Date('2025-03-13') },
+      { id: 'ts-4', employeeId: 'emp-raj', date: new Date('2025-03-10'), projectText: 'Platform v2', taskText: 'Build user dashboard components', hours: 8, description: 'Completed dashboard layout and charts', status: 'draft' },
+      { id: 'ts-5', employeeId: 'emp-grace', date: new Date('2025-03-10'), projectText: 'Product X', taskText: 'Write PRD for notification system', hours: 6, description: 'Drafted PRD with user stories and acceptance criteria', status: 'approved', approvedBy: 'user-admin', approvedAt: new Date('2025-03-11') },
     ];
 
     for (const ts of timesheets) {
@@ -1139,7 +1139,7 @@ export async function GET(request: Request) {
       await db.policy.upsert({
         where: { id: pol.id },
         update: {},
-        create: pol,
+        create: { ...pol, companyId: usaCompany.id },
       });
     }
 
@@ -1161,7 +1161,7 @@ export async function GET(request: Request) {
       await db.holiday.upsert({
         where: { id: hol.id },
         update: {},
-        create: hol,
+        create: { ...hol, companyId: usaCompany.id },
       });
     }
 
@@ -1191,7 +1191,7 @@ export async function GET(request: Request) {
       await db.shift.upsert({
         where: { id: sh.id },
         update: {},
-        create: sh,
+        create: { ...sh, companyId: usaCompany.id },
       });
     }
 
@@ -1247,7 +1247,7 @@ export async function GET(request: Request) {
       { id: 'client-2', name: 'Global Retail Ltd', code: 'GRL', companyId: usaCompany.id, industry: 'Retail', contactName: 'Patricia Jones', contactEmail: 'patricia@globalretail.com', contactPhone: '+44-555-3002', country: 'GB', billingCurrency: 'GBP', paymentTerms: 'net_45', contractValue: 350000 },
       { id: 'client-3', name: 'TechVentures India', code: 'TVI', companyId: indiaCompany.id, industry: 'IT Services', contactName: 'Vikram Reddy', contactEmail: 'vikram@techventures.in', contactPhone: '+91-555-3003', country: 'IN', billingCurrency: 'INR', paymentTerms: 'net_15', contractValue: 20000000 },
     ];
-    for (const cl of clientData) { await db.client.upsert({ where: { id: cl.id }, update: {}, create: cl }); }
+    for (const cl of clientData) { await db.client.upsert({ where: { id: cl.id }, update: {}, create: { ...cl, companyId: cl.companyId || usaCompany.id } }); }
 
     // ============ VENDORS ============
     const vendorData = [
@@ -1256,7 +1256,7 @@ export async function GET(request: Request) {
       { id: 'vendor-3', name: 'QuickHire India', code: 'QHI', companyId: indiaCompany.id, type: 'vendor', industry: 'Recruitment', contactName: 'Suresh Kumar', contactEmail: 'suresh@quickhire.in', specialization: 'BPO & IT Hiring', rating: 3.8 },
       { id: 'vendor-4', name: 'SubStaff Partners', code: 'SSP', companyId: usaCompany.id, type: 'sub_vendor', parentVendorId: 'vendor-1', industry: 'Recruitment', contactName: 'Amy Wilson', contactEmail: 'amy@substaff.com', specialization: 'Junior Developer Sourcing', rating: 3.5 },
     ];
-    for (const v of vendorData) { await db.vendor.upsert({ where: { id: v.id }, update: {}, create: v }); }
+    for (const v of vendorData) { await db.vendor.upsert({ where: { id: v.id }, update: {}, create: { ...v, companyId: usaCompany.id } }); }
 
     // ============ PROJECTS ============
     const projectData = [
@@ -1264,7 +1264,7 @@ export async function GET(request: Request) {
       { id: 'proj-2', name: 'Mobile App Development', code: 'MAD', companyId: usaCompany.id, clientId: 'client-2', departmentId: 'dept-eng', projectType: 'client', billingType: 'fixed', currency: 'GBP', budgetAmount: 200000, estimatedHours: 3000, startDate: new Date('2025-03-01'), endDate: new Date('2025-09-30'), status: 'active', description: 'Cross-platform mobile app', progress: 20 },
       { id: 'proj-3', name: 'Internal HR Portal', code: 'IHRP', companyId: indiaCompany.id, departmentId: 'dept-eng', projectType: 'internal', billingType: 'non_billable', currency: 'INR', budgetAmount: 5000000, estimatedHours: 2000, startDate: new Date('2025-02-01'), status: 'active', description: 'Internal HR portal', progress: 50 },
     ];
-    for (const proj of projectData) { await db.project.upsert({ where: { id: proj.id }, update: {}, create: proj }); }
+    for (const proj of projectData) { await db.project.upsert({ where: { id: proj.id }, update: {}, create: { ...proj, companyId: usaCompany.id } }); }
 
     // ============ PROJECT TASKS ============
     const projectTasks = [
@@ -1309,7 +1309,7 @@ export async function GET(request: Request) {
       { id: 'req-1', requisitionId: 'REQ-0001', companyId: usaCompany.id, departmentId: 'dept-eng', designationId: 'des-eng', positionType: 'new', numberOfOpenings: 2, employmentType: 'full-time', skillsRequired: 'React, Node.js, TypeScript', experienceRequired: '3-5 years', salaryBudget: '$90,000 - $130,000', priority: 'high', expectedJoiningDate: new Date('2025-05-01'), approvalStatus: 'hr_approved', status: 'approved' },
       { id: 'req-2', requisitionId: 'REQ-0002', companyId: usaCompany.id, departmentId: 'dept-sales', designationId: 'des-sales-exec', positionType: 'new', numberOfOpenings: 3, employmentType: 'full-time', skillsRequired: 'CRM, Lead Generation', experienceRequired: '1-2 years', salaryBudget: '$60,000 - $80,000', priority: 'medium', expectedJoiningDate: new Date('2025-06-01'), approvalStatus: 'pending', status: 'open' },
     ];
-    for (const req of requisitionData) { await db.requisition.upsert({ where: { id: req.id }, update: {}, create: req }); }
+    for (const req of requisitionData) { await db.requisition.upsert({ where: { id: req.id }, update: {}, create: { ...req, companyId: usaCompany.id } }); }
 
     // ============ OFFERS ============
     const offerData = [

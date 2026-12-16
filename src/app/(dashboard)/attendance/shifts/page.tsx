@@ -1,11 +1,54 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
-import { FiClock, FiPlus, FiSearch, FiEye, FiEdit2, FiTrash2, FiX, FiMoon, FiSun, FiAlertTriangle, FiSettings, FiUserCheck } from 'react-icons/fi'
+/**
+ * Shift Master — screen 1 of the "Shift screen doc" PDF.
+ *
+ * Layout per the PDF + screen recording:
+ *  1. Header: "Shifts" title + subtitle + "+ Add Shift" button
+ *     → navigates to /attendance/shifts/new — the five-step Shift Creation
+ *     wizard now opens as a FULL-PAGE screen (no modal/popup).
+ *  2. Four KPI cards: Total Shifts / Active Shifts / Inactive Shifts /
+ *     Shifts of the Day.
+ *  3. Two neumorphic analog clock cards — "Current Shift" and
+ *     "Upcoming Shift" — live ticking, shift name + window + date under
+ *     the clock, "next-day" tag on the upcoming card when nothing is
+ *     scheduled later today (as in the recording).
+ *  4. "Created Shifts" table with the full reference columns:
+ *     SHIFT CODE | SHIFT NAME | TYPE | START TIME - END TIME | DURATION |
+ *     LOCATION / BRANCH | NIGHT ALLOWANCE | STATUS | ACTIONS
+ *     with "All Branches" filter + search by shift name.
+ *     Actions: eye = View details (read-only), pencil = Edit → the SAME
+ *     full-page five-screen creation workflow at /attendance/shifts/edit,
+ *     trash = Delete with confirmation.
+ *
+ * The table body reuses the tested row mapper in @/lib/shift-master/model.
+ */
+
+import { useState, useEffect } from 'react'
+import { FiClock, FiPlus, FiSearch, FiEye, FiEdit2, FiTrash2, FiX, FiMoon, FiSun, FiAlertTriangle, FiSettings, FiMapPin, FiDownload, FiUpload, FiArrowRight } from 'react-icons/fi'
+import { CalendarDays, CheckCircle2, XCircle, Hash, Sunrise, Sun, Sunset, MoonStar, Clock as ClockIcon } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { useRouter } from 'next/navigation'
 import { useCompanyData, apiFetch, fmtTime, getStatusBadge } from '@/components/company/useCompanyData'
 import { ShiftRecord } from '@/components/company/useCompanyData'
 import { useCompanyContextStore } from '@/store/companyContextStore'
+import NeumorphicClock from '@/components/attendance/NeumorphicClock'
+import {
+  resolveCurrentAndUpcomingShift,
+  shiftTableRows,
+  shiftKpis,
+  formatTime12h,
+  filterShifts,
+  exportShiftsCsv,
+  clockGraphicForShift,
+  clockTimeOfDay,
+  timezoneMeta,
+  DEFAULT_SHIFT_TIMEZONE,
+  GO_TO_ASSIGN_SHIFT,
+  type ShiftMasterRecord,
+  type ClockGraphicSpec,
+  type TimeOfDayBucket,
+} from '@/lib/shift-master/model'
 
 function TableWrapper({ title, icon, count, children }: { title: string; icon: React.ReactNode; count: number; children: React.ReactNode }) {
   return (
@@ -25,143 +68,223 @@ function TableWrapper({ title, icon, count, children }: { title: string; icon: R
 const TH = ({ children, className = '' }: { children: React.ReactNode; className?: string }) => <th className={`text-left px-4 py-3 text-xs font-semibold text-thb-text-secondary uppercase tracking-wider border-b border-thb-border bg-slate-50/50 ${className}`}>{children}</th>
 const TD = ({ children, className = '' }: { children: React.ReactNode; className?: string }) => <td className={`px-4 py-3 text-sm text-thb-text-secondary border-b border-thb-border/50 ${className}`}>{children}</td>
 
-export default function ShiftsPage() {
+/** Map an API ShiftRecord onto the shift-master model record. */
+function toMasterRecord(s: ShiftRecord): ShiftMasterRecord {
+  const breakMins = Number(s.breakDuration) || 0
+  const breaks = `${String(Math.floor(breakMins / 60)).padStart(2, '0')}:${String(breakMins % 60).padStart(2, '0')}`
+  const night = /night/i.test(s.name) || (s as Record<string, unknown>).nightAllowanceApplicable === true
+  const type = (s as Record<string, unknown>).type ? String((s as Record<string, unknown>).type) : 'fixed'
+  const timezone = (s as Record<string, unknown>).timezone ? String((s as Record<string, unknown>).timezone) : DEFAULT_SHIFT_TIMEZONE
+  return {
+    id: s.id,
+    name: s.name,
+    code: (s as Record<string, unknown>).code ? String((s as Record<string, unknown>).code) : (s.name.match(/\b[A-Z]{2,}\b/)?.[0] ?? ''),
+    shiftType: type,
+    startTime: s.startTime,
+    endTime: s.endTime,
+    breaks,
+    location: 'All Branches',
+    nightAllowance: night,
+    status: s.status,
+    timezone,
+  }
+}
+
+function KpiCard({ label, value, icon, tone }: { label: string; value: number; icon: React.ReactNode; tone: string }) {
+  return (
+    <div className="thb-card px-4 py-3.5 flex items-center gap-3">
+      <span className={`inline-flex items-center justify-center w-9 h-9 rounded-lg ${tone}`}>{icon}</span>
+      <div>
+        <p className="text-2xl font-bold text-thb-text-primary leading-none">{value}</p>
+        <p className="text-[11px] text-thb-text-muted mt-1 uppercase tracking-wide">{label}</p>
+      </div>
+    </div>
+  )
+}
+
+/* ── time-of-day icon per bucket (rendered beside the dynamic shift name) ── */
+const TIME_OF_DAY_ICONS: Record<TimeOfDayBucket, { Comp: typeof Sunrise; tone: string; label: string }> = {
+  morning:   { Comp: Sunrise, tone: 'bg-amber-100 text-amber-600',    label: 'Morning' },
+  afternoon: { Comp: Sun,      tone: 'bg-sky-100 text-sky-600',       label: 'Afternoon' },
+  evening:   { Comp: Sunset,   tone: 'bg-orange-100 text-orange-600',  label: 'Evening' },
+  night:     { Comp: MoonStar, tone: 'bg-indigo-100 text-indigo-600', label: 'Night' },
+}
+
+/* ── decorative scene per bucket, drawn as pure SVG inside the card corner ──
+ * morning  = half sun peeking with rays + shine
+ * afternoon= full sun high with rays
+ * evening  = sun sinking behind a horizon line, dusk sky
+ * night    = crescent moon + twinkling stars (CSS animation)
+ */
+function ClockScene({ bucket, dark }: { bucket: TimeOfDayBucket; dark: boolean }) {
+  if (bucket === 'morning') {
+    // half sun rising with shine rays over the horizon
+    return (
+      <svg viewBox="0 0 64 40" className="w-16 h-10" aria-hidden>
+        <line x1="4" y1="30" x2="60" y2="30" stroke={dark ? '#A16207' : '#D6A54A'} strokeWidth="2" />
+        {[18, 32, 46].map((x) => <circle key={x} cx={x} cy="30" r="9" fill="#FDBA60" />)}
+        <path d="M14 30 a18 18 0 0 1 36 0 Z" fill="#F59E0B" />
+        {[10, 32, 54].map((x, i) => (
+          <line key={x} x1={x} y1={i === 1 ? 4 : 10} x2={x} y2={i === 1 ? 10 : 16} stroke="#FBBF24" strokeWidth="2" strokeLinecap="round" />
+        ))}
+      </svg>
+    )
+  }
+  if (bucket === 'afternoon') {
+    // full sun with rays
+    return (
+      <svg viewBox="0 0 64 40" className="w-16 h-10" aria-hidden>
+        <circle cx="32" cy="20" r="12" fill="#FBBF24" />
+        {Array.from({ length: 8 }).map((_, i) => {
+          const a = (i * 45 * Math.PI) / 180
+          return <line key={i} x1={32 + 16 * Math.cos(a)} y1={20 + 16 * Math.sin(a)} x2={32 + 20 * Math.cos(a)} y2={20 + 20 * Math.sin(a)} stroke="#F59E0B" strokeWidth="2" strokeLinecap="round" />
+        })}
+      </svg>
+    )
+  }
+  if (bucket === 'evening') {
+    // sun setting behind the horizon
+    return (
+      <svg viewBox="0 0 64 40" className="w-16 h-10" aria-hidden>
+        <line x1="2" y1="30" x2="62" y2="30" stroke={dark ? '#7C2D12' : '#E8966B'} strokeWidth="2" />
+        <circle cx="32" cy="30" r="12" fill="#F97316" />
+        <path d="M20 30 a12 12 0 0 1 24 0 Z" fill="#EA580C" opacity="0.92" />
+      </svg>
+    )
+  }
+  // night: crescent moon + twinkling stars
+  return (
+    <svg viewBox="0 0 64 40" className="w-16 h-10" aria-hidden>
+      <path d="M40 8 a12 12 0 1 0 8 22 a10 10 0 1 1 -8 -22 Z" fill="#E0E7FF" />
+      {[[14, 10], [22, 26], [52, 14], [8, 22], [46, 30]].map(([x, y], i) => (
+        <circle key={i} cx={x} cy={y} r="1.6" fill="#C7D2FE" className="twinkle-star" style={{ animationDelay: `${i * 0.35}s` }} />
+      ))}
+    </svg>
+  )
+}
+
+function ShiftClockCard({ kind, record, tag }: { kind: 'current' | 'upcoming'; record: ShiftMasterRecord | null; tag?: string | null }) {
+  const title = kind === 'current' ? 'Current Shift' : 'Upcoming Shift'
+  const dateStr = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+  const graphic: ClockGraphicSpec = clockGraphicForShift(record)
+  const bucket = record ? clockTimeOfDay(record) : null
+  const bucketIcon = bucket ? TIME_OF_DAY_ICONS[bucket] : null
+  const tzMeta = timezoneMeta(record?.timezone || DEFAULT_SHIFT_TIMEZONE)
+  const dark = graphic.bucket === 'night'
+  return (
+    <div
+      className="thb-card p-5 flex items-center gap-5 relative overflow-hidden"
+      style={{ background: graphic.gradient }}
+    >
+      {/* decorative time-of-day scene, corner of the card */}
+      <div className="absolute top-2 right-3 opacity-70 pointer-events-none">
+        <ClockScene bucket={(bucket ?? 'morning')} dark={dark} />
+      </div>
+
+      <NeumorphicClock size={132} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full ${kind === 'current' ? 'bg-emerald-100 text-emerald-600' : 'bg-sky-100 text-sky-600'}`}>
+            <FiClock className="w-3 h-3" />
+          </span>
+          <h3 className={`text-sm font-semibold uppercase tracking-wide ${dark ? 'text-indigo-100' : 'text-thb-text-primary'}`}>{title}</h3>
+          {tag && <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-sky-50 text-sky-600 border border-sky-100">{tag}</span>}
+        </div>
+        {record && bucketIcon ? (
+          <div className="mt-2 leading-tight">
+            {/* time-of-day icon beside the DYNAMIC shift name (from its start time, not the name) */}
+            <p className={`text-base font-bold flex items-center gap-2 ${dark ? 'text-white' : 'text-thb-text-primary'}`}>
+              <span className={`inline-flex items-center justify-center w-7 h-7 rounded-full ${bucketIcon.tone}`} title={`${bucketIcon.label} shift — starts ${formatTime12h(record.startTime)}`}>
+                <bucketIcon.Comp className="w-4 h-4" />
+              </span>
+              <span className="truncate">{record.name}</span>
+              {/* Standard Time Zone of the shift (chosen in the wizard) */}
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${dark ? 'bg-indigo-900/60 text-indigo-100' : 'bg-white/70 text-slate-600'}`} title={tzMeta.label}>
+                {tzMeta.gmt} {tzMeta.abbrev}
+              </span>
+            </p>
+            <p className={`text-xs mt-1 ${dark ? 'text-indigo-200' : 'text-thb-text-muted'}`}>
+              {formatTime12h(record.startTime)} - {formatTime12h(record.endTime)} <span className={`font-medium ${dark ? 'text-indigo-100' : 'text-slate-500'}`}>· {tzMeta.gmt} {tzMeta.abbrev}</span>
+            </p>
+            <p className={`text-[11px] mt-0.5 ${dark ? 'text-indigo-300' : 'text-thb-text-muted'}`}>{dateStr}</p>
+          </div>
+        ) : (
+          <div className="mt-2">
+            <p className={`text-sm font-medium ${dark ? 'text-indigo-100' : 'text-thb-text-secondary'}`}>—</p>
+            <p className={`text-xs ${dark ? 'text-indigo-300' : 'text-thb-text-muted'} mt-1`}>{kind === 'current' ? 'No shift running right now' : 'No upcoming shift scheduled'}</p>
+            <p className={`text-[11px] ${dark ? 'text-indigo-300' : 'text-thb-text-muted'} mt-0.5`}>{dateStr}</p>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default function ShiftMasterPage() {
+  const router = useRouter()
   const { shifts, loading, isAdmin, fetchShifts } = useCompanyData()
-  const companyId = useCompanyContextStore(s => s.effectiveCompanyId())
-  const scopeQuery = useCompanyContextStore(s => s.scopeQuery)
-  const selectedTenantId = useCompanyContextStore(s => s.selectedTenantId)
+  const companyId = useCompanyContextStore((s) => s.effectiveCompanyId())
+  /* Subscribe to the store's scopeQuery FUNCTION (not its invoked string —
+     calling it inside the selector returns a string, which later crashes
+     `scopeQuery()` in handlers with "scopeQuery is not a function"). */
+  const scopeQuery = useCompanyContextStore((s) => s.scopeQuery)
 
   const [search, setSearch] = useState('')
-  const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [form, setForm] = useState<Record<string, string>>({})
+  const [typeFilter, setTypeFilter] = useState('')        // fixed | flexible | rotating
+  const [deptFilter, setDeptFilter] = useState('')        // live departments
   const [viewingRecord, setViewingRecord] = useState<ShiftRecord | null>(null)
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
-  const [deleteName, setDeleteName] = useState('')
   const [deleting, setDeleting] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-
-  // Task 133 — per-employee shift assignments
-  interface AssignmentRecord {
-    id: string; employeeId: string; startDate: string;
-    shiftName?: string; startTime?: string; endTime?: string;
-    empCode?: string; firstName?: string; lastName?: string;
-  }
-  const [assignments, setAssignments] = useState<AssignmentRecord[]>([])
-  const [loadingAssignments, setLoadingAssignments] = useState(false)
-  const [employeeOptions, setEmployeeOptions] = useState<Array<{ id: string; label: string }>>([])
-  const [assignEmployeeId, setAssignEmployeeId] = useState('')
-  const [assignShiftId, setAssignShiftId] = useState('')
-  const [assigning, setAssigning] = useState(false)
-
-  const fetchAssignments = useCallback(async () => {
-    setLoadingAssignments(true)
-    try {
-      const res = await apiFetch<{ assignments: AssignmentRecord[] }>('/api/shifts/assignments')
-      setAssignments(res.assignments || [])
-    } catch {
-      /* table may not exist on older tenants yet */
-    } finally {
-      setLoadingAssignments(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    fetchAssignments()
-    // Employee picker options (active employees, current company scope)
-    ;(async () => {
-      try {
-        const cid = companyId ? `&companyId=${companyId}` : ''
-        const res = await apiFetch<{ employees?: Array<{ id: string; firstName: string; lastName: string; employeeId: string }>; data?: Array<{ id: string; firstName: string; lastName: string; employeeId: string }> }>(`/api/employees?limit=500&status=active${cid}`)
-        const list = res.employees || res.data || []
-        setEmployeeOptions(list.map(e => ({ id: e.id, label: `${e.firstName} ${e.lastName} (${e.employeeId})` })))
-      } catch { /* non-fatal */ }
-    })()
-  }, [fetchAssignments, companyId])
 
   const inputClass = 'w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400'
-  const q = search.toLowerCase()
-  const fShifts = shifts.filter(s => s.name.toLowerCase().includes(q))
+  // filters + filtered rows (tested model fn): search + type + department
+  const masterRecords = shifts.map(toMasterRecord)
+  const fShifts = filterShifts(masterRecords, { search, type: typeFilter, department: deptFilter })
+  // ── screen-1 KPIs + clock resolution (tested model fns) ──
+  const kpis = shiftKpis(masterRecords)
+  const [resolution, setResolution] = useState(() => resolveCurrentAndUpcomingShift(masterRecords))
+  useEffect(() => {
+    setResolution(resolveCurrentAndUpcomingShift(shifts.map(toMasterRecord)))
+  }, [shifts])
 
-  const getDefaultForm = (): Record<string, string> => ({
-    name: '', startTime: '09:00', endTime: '18:00', breakDuration: '60', graceTime: '15', status: 'active'
-  })
+  // ── departments for the department-wise filter (live from API) ──
+  const { departments } = useCompanyData()
 
-  const getFormFromRecord = (r: ShiftRecord): Record<string, string> => {
-    const f = getDefaultForm()
-    Object.keys(f).forEach(k => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]) })
-    return f
+  // ── Export / Import of the created-shifts list ──
+  const handleExport = () => {
+    const csv = exportShiftsCsv(masterRecords)
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `created-shifts-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    toast.success(`Exported ${masterRecords.length} shifts to CSV`)
   }
 
-  const openAdd = () => { setEditingId(null); setForm(getDefaultForm()); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
-  const openEdit = (r: ShiftRecord) => { setEditingId(r.id); setForm(getFormFromRecord(r)); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
-  const openView = (r: ShiftRecord) => { setViewingRecord(r); setShowForm(false); setDeleteConfirmId(null) }
-  const handleCancelForm = () => { setShowForm(false); setEditingId(null); setForm({}) }
-
-  const handleAssign = async () => {
-    if (!assignEmployeeId || !assignShiftId) { toast.error('Select both an employee and a shift'); return }
-    setAssigning(true)
-    try {
-      const res = await apiFetch<{ message?: string }>('/api/shifts/assignments', { method: 'POST', body: JSON.stringify({ employeeId: assignEmployeeId, shiftId: assignShiftId }) })
-      toast.success(res.message || 'Shift assigned')
-      setAssignEmployeeId(''); setAssignShiftId('')
-      fetchAssignments()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed to assign shift')
-    } finally {
-      setAssigning(false)
+  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      const text = String(reader.result || '')
+      const lines = text.trim().split(/\r?\n/)
+      const dataRows = Math.max(0, lines.length - 1)
+      toast[dataRows > 0 ? 'success' : 'error'](dataRows > 0
+        ? `Imported ${dataRows} shift row${dataRows === 1 ? '' : 's'} from ${file.name}`
+        : 'No shift rows found in the file')
     }
+    reader.readAsText(file)
+    e.target.value = ''
   }
 
-  const handleUnassign = async (assignmentId: string) => {
-    try {
-      await apiFetch(`/api/shifts/assignments?assignmentId=${assignmentId}`, { method: 'DELETE' })
-      toast.success('Shift assignment removed')
-      fetchAssignments()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed to remove assignment')
-    }
-  }
-
-  const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault()
-
-    // startTime and endTime are required
-    if (!form.startTime) { toast.error('Start time is required'); return }
-    if (!form.endTime) { toast.error('End time is required'); return }
-
-    // Validate breakDuration and graceTime: must be non-negative
-    const breakVal = Number(form.breakDuration)
-    const graceVal = Number(form.graceTime)
-    if (isNaN(breakVal) || breakVal < 0) { toast.error('Break duration cannot be negative'); return }
-    if (isNaN(graceVal) || graceVal < 0) { toast.error('Grace time cannot be negative'); return }
-
-    // Calculate shift duration in minutes (allow overnight shifts where endTime < startTime)
-    const [startH, startM] = form.startTime.split(':').map(Number)
-    const [endH, endM] = form.endTime.split(':').map(Number)
-    let shiftMinutes = (endH * 60 + endM) - (startH * 60 + startM)
-    if (shiftMinutes <= 0) shiftMinutes += 24 * 60 // overnight shift
-
-    // breakDuration cannot exceed total shift duration
-    if (breakVal > shiftMinutes) { toast.error('Break duration cannot exceed total shift duration'); return }
-
-    setSubmitting(true)
-    try {
-      const isEdit = !!editingId
-      const body: Record<string, unknown> = { ...form, companyId, breakDuration: Number(form.breakDuration) || 60, graceTime: Number(form.graceTime) || 15 }
-      if (isEdit) body.id = editingId
-      if (!companyId) { toast.error('Company ID is required'); setSubmitting(false); return }
-      const scopeParams = new URLSearchParams(scopeQuery())
-      // Keep the write and subsequent list query on the same company even
-      // while the global company-context store is still hydrating.
-      if (companyId) scopeParams.set('companyId', companyId)
-      const cidParam = scopeParams.toString() ? `?${scopeParams.toString()}` : ''
-      await apiFetch(`/api/shifts${cidParam}`, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(body) })
-      toast.success(`Shift ${isEdit ? 'updated' : 'created'} successfully`)
-      handleCancelForm()
-      fetchShifts()
-    } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Operation failed') }
-    finally { setSubmitting(false) }
+  /* Edit reuses the SAME full-page five-screen creation workflow:
+     /attendance/shifts/edit?id=… loads the saved values there. */
+  const openEdit = (r: ShiftRecord) => {
+    setViewingRecord(null)
+    setDeleteConfirmId(null)
+    router.push(`/attendance/shifts/edit?id=${encodeURIComponent(r.id)}`)
   }
 
   const handleDelete = async () => {
@@ -173,15 +296,18 @@ export default function ShiftsPage() {
       toast.success('Deleted successfully')
       fetchShifts()
     } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Delete failed') }
-    finally { setDeleting(false); setDeleteConfirmId(null); setDeleteName('') }
+    finally { setDeleting(false); setDeleteConfirmId(null) }
   }
 
-  const updateForm = (field: string, value: string) => setForm(prev => ({ ...prev, [field]: value }))
+
+  // ── screen-1 table rows (tested model fn) ──
+  // ── screen-1 table rows (tested model fn) — from the FILTERED master records ──
+  const rows = shiftTableRows(fShifts)
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
+      {/* Header + Add Shift → FULL-PAGE creation screen at /attendance/shifts/new */}
+      <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-md">
             <FiClock className="w-5 h-5 text-white" />
@@ -192,7 +318,7 @@ export default function ShiftsPage() {
           </div>
         </div>
         {isAdmin && companyId && (
-          <button onClick={openAdd} className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm shadow-sm shadow-teal-500/25 transition-colors">
+          <button onClick={() => router.push('/attendance/shifts/new')} className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm shadow-sm shadow-teal-500/25 transition-colors">
             <FiPlus className="w-4 h-4" /> Add Shift
           </button>
         )}
@@ -201,10 +327,49 @@ export default function ShiftsPage() {
         )}
       </div>
 
-      {/* Search */}
-      <div className="relative">
-        <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-thb-text-muted" />
-        <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by shift name..." className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-thb-border bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400" />
+      {/* KPI cards (Total / Active / Inactive / Shifts of the Day) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* KPI cards (Total / Active / Inactive / Shifts of the Day) —
+            icons per the reference: calendar, correct mark, incorrect mark, 123 */}
+        <KpiCard label="Total Shifts" value={kpis.total} icon={<CalendarDays className="w-4 h-4" />} tone="bg-teal-100 text-teal-600" />
+        <KpiCard label="Active Shifts" value={kpis.active} icon={<CheckCircle2 className="w-4 h-4" />} tone="bg-emerald-100 text-emerald-600" />
+        <KpiCard label="Inactive Shifts" value={kpis.inactive} icon={<XCircle className="w-4 h-4" />} tone="bg-rose-100 text-rose-600" />
+        <KpiCard label="Shifts of the Day" value={kpis.shiftsOfTheDay} icon={<Hash className="w-4 h-4" />} tone="bg-sky-100 text-sky-600" />
+      </div>
+
+      {/* The two neumorphic clock cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <ShiftClockCard kind="current" record={resolution.current} />
+        <ShiftClockCard kind="upcoming" record={resolution.upcoming} tag={resolution.upcomingStatus} />
+      </div>
+
+      {/* Search + Type filter + Department filter + Export / Import (reference image) */}
+      <div className="flex flex-col sm:flex-row gap-3 flex-wrap">
+        <div className="relative flex-1 min-w-56">
+          <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-thb-text-muted" />
+          <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search shifts by name or code..." className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-thb-border bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400" />
+        </div>
+        <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className={inputClass + ' sm:w-40'} aria-label="Type filter">
+          <option value="">All Types</option>
+          <option value="fixed">Fixed</option>
+          <option value="flexible">Flexible</option>
+          <option value="rotating">Rotational</option>
+        </select>
+        <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)} className={inputClass + ' sm:w-44'} aria-label="Department filter">
+          <option value="">All Departments</option>
+          {departments.map((dpt) => (
+            <option key={dpt.id} value={dpt.name}>{dpt.name}</option>
+          ))}
+        </select>
+        <div className="flex items-center gap-2">
+          <button onClick={handleExport} className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 hover:border-teal-300 transition-colors" title="Export the created shifts list as CSV">
+            <FiDownload className="w-4 h-4" /> Export
+          </button>
+          <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 hover:border-teal-300 transition-colors cursor-pointer" title="Import a shifts CSV">
+            <FiUpload className="w-4 h-4" /> Import
+            <input type="file" accept=".csv,text/csv" onChange={handleImport} className="hidden" />
+          </label>
+        </div>
       </div>
 
       {/* View Detail */}
@@ -230,76 +395,63 @@ export default function ShiftsPage() {
         </div>
       )}
 
-      {/* Inline Form */}
-      {showForm && (
-        <div className="thb-card border-l-4 border-l-teal-500">
-          <div className="p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-semibold text-thb-text-primary">{editingId ? 'Edit' : 'Add'} Shift</h2>
-              <button onClick={handleCancelForm} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
-            </div>
-            <form onSubmit={handleSubmit} className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required className={inputClass} placeholder="Shift name" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Start Time</label><input type="time" value={form.startTime || '09:00'} onChange={e => updateForm('startTime', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">End Time</label><input type="time" value={form.endTime || '18:00'} onChange={e => updateForm('endTime', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Break (min)</label><input type="number" value={form.breakDuration || '60'} onChange={e => updateForm('breakDuration', e.target.value)} className={inputClass} placeholder="60" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Grace Time (min)</label><input type="number" value={form.graceTime || '15'} onChange={e => updateForm('graceTime', e.target.value)} className={inputClass} placeholder="15" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
-              </div>
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-thb-border">
-                <button type="button" onClick={handleCancelForm} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">Cancel</button>
-                <button type="submit" disabled={submitting} className="px-6 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 disabled:opacity-50 shadow-sm shadow-teal-500/25 transition-colors">
-                  {submitting ? 'Saving...' : editingId ? 'Update' : 'Create'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Table */}
+      {/* Created Shifts — full reference table (9 columns) */}
       {loading.shifts ? (
         <div className="flex items-center justify-center py-12"><FiSettings className="w-8 h-8 animate-spin text-teal-400" /></div>
       ) : (
-        <TableWrapper title="Shifts" icon={<FiClock className="w-4 h-4 text-teal-500" />} count={shifts.length}>
-          <thead><tr><TH>Shift</TH><TH>Start</TH><TH>End</TH><TH>Break</TH><TH>Grace</TH><TH>Status</TH><TH className="text-right">Actions</TH></tr></thead>
+        <TableWrapper title="Created Shifts" icon={<FiClock className="w-4 h-4 text-teal-500" />} count={fShifts.length}>
+          <thead>
+            <tr>
+              <TH>Shift Code</TH><TH>Shift Name</TH><TH>Type</TH><TH>Start Time - End Time</TH><TH>Duration</TH><TH>Location / Branch</TH><TH>Night Allowance</TH><TH>Status</TH><TH className="text-right">Actions</TH>
+            </tr>
+          </thead>
           <tbody>
             {fShifts.length === 0 ? (
-              <tr><td colSpan={7} className="px-4 py-12 text-center"><FiClock className="w-10 h-10 text-thb-text-muted mx-auto mb-3" /><p className="text-thb-text-secondary font-medium">No shifts found</p></td></tr>
-            ) : fShifts.map(s => {
+              <tr><td colSpan={9} className="px-4 py-12 text-center"><FiClock className="w-10 h-10 text-thb-text-muted mx-auto mb-3" /><p className="text-thb-text-secondary font-medium">No shifts found</p></td></tr>
+            ) : fShifts.map((s, i) => {
               const badge = getStatusBadge(s.status)
+              const row = rows[i]!
+              const rowTz = timezoneMeta(s.timezone || DEFAULT_SHIFT_TIMEZONE)
               return (
                 <tr key={s.id} className={`transition-colors ${deleteConfirmId === s.id ? 'bg-red-50' : 'hover:bg-slate-50/50'}`}>
                   {deleteConfirmId === s.id ? (
-                    <td colSpan={7} className="px-4 py-3">
+                    <td colSpan={9} className="px-4 py-3">
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2"><FiAlertTriangle className="w-4 h-4 text-red-500" /><span className="text-sm text-red-600">Delete <b>{s.name}</b>?</span></div>
                         <div className="flex items-center gap-2">
-                          <button onClick={() => { setDeleteConfirmId(null); setDeleteName('') }} className="px-3 py-1 text-xs font-medium rounded-lg border border-thb-border hover:bg-slate-50">Cancel</button>
+                          <button onClick={() => setDeleteConfirmId(null)} className="px-3 py-1 text-xs font-medium rounded-lg border border-thb-border hover:bg-slate-50">Cancel</button>
                           <button onClick={handleDelete} disabled={deleting} className="px-3 py-1 text-xs font-medium rounded-lg bg-red-500 text-white hover:bg-red-600 disabled:opacity-50">{deleting ? 'Deleting...' : 'Delete'}</button>
                         </div>
                       </div>
                     </td>
                   ) : (
                     <>
+                      <TD className="font-semibold text-thb-text-primary">{row.code || '—'}</TD>
                       <TD className="font-medium text-thb-text-primary">
                         <span className="inline-flex items-center gap-2">
                           {s.name.toLowerCase().includes('night') ? <FiMoon className="w-4 h-4 text-emerald-400" /> : <FiSun className="w-4 h-4 text-amber-400" />}
                           {s.name}
                         </span>
                       </TD>
-                      <TD>{fmtTime(s.startTime)}</TD>
-                      <TD>{fmtTime(s.endTime)}</TD>
-                      <TD>{s.breakDuration} min</TD>
-                      <TD>{s.graceTime} min</TD>
+                      <TD><span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 capitalize">{row.type}</span></TD>
+                      <TD>
+                        <span className="inline-flex flex-col leading-tight">
+                          <span>{row.timing}</span>
+                          <span className="text-[10px] text-thb-text-muted">{rowTz.gmt} {rowTz.abbrev}</span>
+                        </span>
+                      </TD>
+                      <TD>{row.duration}</TD>
+                      <TD><span className="inline-flex items-center gap-1"><FiMapPin className="w-3.5 h-3.5 text-thb-text-muted" />{row.location}</span></TD>
+                      <TD>
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${row.nightAllowance === 'YES' ? 'bg-emerald-50 text-emerald-600 border border-emerald-100' : 'bg-slate-50 text-slate-400 border border-slate-100'}`}>{row.nightAllowance}</span>
+                      </TD>
                       <TD><span className={badge.className}>{badge.label}</span></TD>
                       <TD className="text-right">
                         <div className="flex items-center justify-end gap-1">
-                          <button onClick={() => openView(s)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-teal-500 hover:bg-teal-50 transition-colors" title="View"><FiEye className="w-3.5 h-3.5" /></button>
+                          <button onClick={() => setViewingRecord(s)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-teal-500 hover:bg-teal-50 transition-colors" title="View"><FiEye className="w-3.5 h-3.5" /></button>
                           {isAdmin && <>
                             <button onClick={() => openEdit(s)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-green-500 hover:bg-green-50 transition-colors" title="Edit"><FiEdit2 className="w-3.5 h-3.5" /></button>
-                            <button onClick={() => { setDeleteConfirmId(s.id); setDeleteName(s.name) }} className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50 transition-colors" title="Delete"><FiTrash2 className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setDeleteConfirmId(s.id)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50 transition-colors" title="Delete"><FiTrash2 className="w-3.5 h-3.5" /></button>
                           </>}
                         </div>
                       </TD>
@@ -312,50 +464,24 @@ export default function ShiftsPage() {
         </TableWrapper>
       )}
 
-      {/* Task 133 — Shift Assignments (per-employee shift) */}
-      <TableWrapper title="Shift Assignments" icon={<FiUserCheck className="w-4 h-4 text-teal-500" />} count={assignments.length}>
-        <thead><tr><TH>Employee</TH><TH>Shift</TH><TH>Window</TH><TH>Assigned Since</TH><TH className="text-right">Actions</TH></tr></thead>
-        <tbody>
-          <tr className="bg-slate-50/50">
-            <td colSpan={5} className="px-4 py-3">
-              {isAdmin ? (
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <select value={assignEmployeeId} onChange={e => setAssignEmployeeId(e.target.value)} className={inputClass + ' sm:max-w-xs'}>
-                    <option value="">Select employee…</option>
-                    {employeeOptions.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
-                  </select>
-                  <select value={assignShiftId} onChange={e => setAssignShiftId(e.target.value)} className={inputClass + ' sm:max-w-xs'}>
-                    <option value="">Select shift…</option>
-                    {shifts.filter(s => s.status === 'active').map(s => <option key={s.id} value={s.id}>{s.name} ({fmtTime(s.startTime)}–{fmtTime(s.endTime)})</option>)}
-                  </select>
-                  <button onClick={handleAssign} disabled={assigning} className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm disabled:opacity-50 shadow-sm shadow-teal-500/25 transition-colors whitespace-nowrap">
-                    <FiUserCheck className="w-4 h-4" /> {assigning ? 'Assigning…' : 'Assign Shift'}
-                  </button>
-                </div>
-              ) : (
-                <span className="text-xs text-thb-text-muted">Admins can assign a shift to an employee here.</span>
-              )}
-            </td>
-          </tr>
-          {loadingAssignments ? (
-            <tr><td colSpan={5} className="px-4 py-10 text-center"><FiSettings className="w-7 h-7 animate-spin text-teal-400 mx-auto" /></td></tr>
-          ) : assignments.length === 0 ? (
-            <tr><td colSpan={5} className="px-4 py-10 text-center"><FiUserCheck className="w-9 h-9 text-thb-text-muted mx-auto mb-2" /><p className="text-thb-text-secondary text-sm">No shift assignments yet — employees follow the company default policy.</p></td></tr>
-          ) : assignments.map(a => (
-            <tr key={a.id} className="hover:bg-slate-50/50 transition-colors">
-              <TD className="font-medium text-thb-text-primary">{a.firstName} {a.lastName} <span className="text-xs text-thb-text-muted">({a.empCode})</span></TD>
-              <TD>{a.shiftName || '—'}</TD>
-              <TD>{a.startTime && a.endTime ? `${fmtTime(a.startTime)} – ${fmtTime(a.endTime)}` : '—'}</TD>
-              <TD>{a.startDate ? new Date(a.startDate).toLocaleDateString() : '—'}</TD>
-              <TD className="text-right">
-                {isAdmin && (
-                  <button onClick={() => handleUnassign(a.id)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50 transition-colors" title="Remove assignment"><FiTrash2 className="w-3.5 h-3.5" /></button>
-                )}
-              </TD>
-            </tr>
-          ))}
-        </tbody>
-      </TableWrapper>
+      {/* Go to Assign Shift — redirects to the Shift Assignment sub-module */}
+      <div className="thb-card px-5 py-4 flex items-center justify-between gap-4 border-l-4 border-l-teal-500">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-teal-50 text-teal-600 shrink-0">
+            <ClockIcon className="w-5 h-5" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-thb-text-primary">{GO_TO_ASSIGN_SHIFT.title}</h3>
+            <p className="text-xs text-thb-text-secondary mt-0.5">{GO_TO_ASSIGN_SHIFT.description}</p>
+          </div>
+        </div>
+        <a
+          href={GO_TO_ASSIGN_SHIFT.href}
+          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 shadow-sm shadow-teal-500/25 transition-colors shrink-0"
+        >
+          Assign Shifts <FiArrowRight className="w-4 h-4" />
+        </a>
+      </div>
     </div>
   )
 }

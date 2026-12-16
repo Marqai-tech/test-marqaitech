@@ -85,6 +85,31 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
     }
   }, [tenantId, tenantSlug, fetchModules]);
 
+  // ─── Nav badge counts (2026-12, attendance prototype) ───
+  // Items can declare `badge: 'requests'` — the sidebar then shows the live
+  // pending count as a red pill (prototype: "Approvals Inbox 8"). Fetched once
+  // on mount from the unified attendance requests API.
+  const [badgeCounts, setBadgeCounts] = useState<Record<string, number>>({});
+  const isApproverRole = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'].includes(userRole);
+  useEffect(() => {
+    if (!isApproverRole) return; // badge only meaningful for approver roles
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = typeof window !== 'undefined' ? (localStorage.getItem('tb_token') || sessionStorage.getItem('tb_token')) : null;
+        if (!token) return;
+        const res = await fetch('/api/attendance/requests?scope=all&status=pending', {
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const n = Array.isArray(data.requests) ? data.requests.length : 0;
+        if (!cancelled && n > 0) setBadgeCounts({ requests: n });
+      } catch { /* non-fatal — badge just stays hidden */ }
+    })();
+    return () => { cancelled = true; };
+  }, [isApproverRole, pathname]);
+
   // Filter sections based on user role AND tenant module whitelist
   // Per-item role filtering:
   //   - If item.roles is set, the user's role must be in the list
@@ -114,6 +139,16 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
         ...section,
         items: section.items.filter(
           (item) => {
+            const itemPath = (item.href || '').split('?')[0];
+            const permissionAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(userRole);
+            const permissionModuleKey = itemPath === '/preboarding' || itemPath.startsWith('/preboarding/')
+              ? 'preboarding'
+              : itemPath === '/onboarding' || itemPath.startsWith('/onboarding/')
+                ? 'onboarding'
+                : item.moduleKey;
+            if (!permissionAdmin && permissionModuleKey && rbacPermissions[permissionModuleKey]?._moduleEnabled === false) {
+              return false;
+            }
             // 0. BGV restriction: only Leave & Attendance survive, and only
             //    the view routes (no apply/request actions).
             if (bgvRestricted && (!item.moduleKey || !BGV_ALLOWED_MODULE_KEYS.has(item.moduleKey))) {
@@ -129,7 +164,6 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
               // Interviews" tab from the recruitment module — everything else
               // stays hidden for self-service roles. The page + scope=mine API
               // are server-scoped to the logged-in panelist.
-              const itemPath = (item.href || '').split('?')[0];
               if (!(itemPath === '/my-interviews' && user?.isInterviewer === true)) {
                 return false;
               }
@@ -164,6 +198,22 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
             return true;
           }
         ),
+      }))
+      .filter((section) => section.items.length > 0)
+      .map((section) => ({
+        ...section,
+        // BUG-REC-ORPHAN-DIVIDER (QA 2026-12): when every item under a
+        // divider is hidden by role checks (e.g. recruiters lost the three
+        // Settings screens), the bare "Settings" label still rendered with
+        // nothing under it. Drop dividers with no surviving children.
+        items: section.items.filter((item, idx) => {
+          if (!item.isDivider) return true;
+          for (let j = idx + 1; j < section.items.length; j++) {
+            if (section.items[j].isDivider) return false;
+            if (!section.items[j].isDivider) return true; // a sibling survived
+          }
+          return false;
+        }),
       }))
       .filter((section) => section.items.length > 0);
   }, [userRole, tenantSlug, effectiveRoles, enabledModules, user, rbacPermissions, permissionsLoaded, bgvRestricted]);
@@ -485,6 +535,11 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
                         {item.icon}
                       </span>
                       <span className="flex-1 whitespace-nowrap overflow-hidden">{item.label}</span>
+                      {item.badge && badgeCounts[item.badge] > 0 && (
+                        <span className="flex-shrink-0 text-[9px] font-extrabold text-white bg-red-500 rounded-[9px] px-1.5 py-0.5 min-w-[18px] text-center">
+                          {badgeCounts[item.badge]}
+                        </span>
+                      )}
                       {item.isNew && (
                         <span className="flex-shrink-0 text-[8px] font-bold uppercase tracking-wider px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/20">
                           NEW

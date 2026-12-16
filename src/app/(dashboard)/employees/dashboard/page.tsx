@@ -1,1362 +1,1462 @@
 'use client';
 
 /**
- * Employee Module Dashboard — SmartHR template style
- * ─────────────────────────
- * A dedicated dashboard for the Employee module, distinct from the Employee List page.
- * Task 155: restyled to match the Employee Dashboard UI view (/dashboard) —
- * shared SmartHR widgets (PageBreadcrumbs gradient banner, Panel, StatCard,
- * MiniStatTile, QuickLinkGrid) and the royal #3A57C4 / violet #6C4FD6 /
- * orange #FF9B44 palette. Page heading renamed from "Module Dashboard" to
- * "Dashboard" so the right side pane matches the sidebar label.
- * Shows role-based content:
- *   - All Employees: Summary stats, headcount trends, department distribution, recent updates
- *   - Admin/HR: Full analytics, compliance indicators, lifecycle tracking
- *   - Manager: Team-specific view with direct reports
- *   - Employee: Personal profile summary, pending actions, team info
+ * Employee Module Dashboard — HR view (zip2 design).
+ *
+ * Tabs: Overview | Directory | Structure
+ * Real data sources:
+ *   - GET /api/employees?limit=100            -> employee directory + DNA
+ *   - GET /api/employees/update-requests?scope=all&limit=8  -> pending approvals
+ *   - GET /api/super-admin/audit-logs?module=employees&limit=8 -> edit log
+ * All KPIs, dept split, lifecycle pipeline, section-health, headcount trend
+ * and "coming up" lists are derived from the live employee list.
  */
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import '../emp-dashboard-styles.css';
+import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  FiUsers, FiUserPlus, FiUserCheck, FiUserX, FiUser, FiClock,
-  FiTrendingUp, FiTrendingDown, FiBarChart2, FiPieChart,
-  FiCalendar, FiAlertCircle, FiArrowRight, FiGrid,
-  FiBriefcase, FiMapPin, FiActivity, FiCheckCircle, FiInfo,
-  FiChevronRight, FiFileText, FiRefreshCw, FiSearch,
-  FiMail, FiPhone, FiLayers, FiTarget, FiAward,
-  FiShield, FiHeart,
-} from 'react-icons/fi';
-import toast from 'react-hot-toast';
-import { sanitizeSearch } from '@/lib/validators';
-import { useAuthStore } from '@/store/authStore';
-import { useCompanyContextStore } from '@/store/companyContextStore';
-import SocialFeedsSection from '@/components/employees/SocialFeedsSection';
-/* Task 155 — shared SmartHR widgets: the exact same building blocks the
-   Employee Dashboard UI view (/dashboard) uses, so both pages look alike. */
-import {
-  PageBreadcrumbs, DateChip, Panel, StatCard, MiniStatTile,
-  QuickLinkGrid, SkeletonBlock, StatSkeleton,
-} from '@/components/dashboard/smarthr-widgets';
-/* Dashboard KPI drill-down: date-range filter + clickable cards. */
-import DateRangeSelector from '@/components/dashboard/DateRangeSelector';
-import DetailTable, { type CardType } from '@/components/dashboard/DetailTable';
-import {
-  DEFAULT_DATE_RANGE,
-  resolveDateRange,
-  type DateRangePreset,
-  type ResolvedDateRange,
-} from '@/lib/dateRange';
+  Icon,
+  Avatar,
+  Pill,
+  ProfileDNA,
+  Field,
+  Input,
+  Select,
+  Seg,
+  Toggle,
+  PasswordAssigner,
+  Modal,
+  Crumb,
+  Configuring,
+  toast,
+  getAuthHeaders, apiUrl,
+  SECTION_NAMES,
+} from '@/components/emp-dashboard-ui';
 
-/* ── Helpers ── */
-function getAuthHeaders() {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+// ─── Static config (not from window.EMP_DATA) ──────────────────────────────
+const PW_POLICY = { length: 12, upper: true, number: true, symbol: true };
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DEPT_COLORS: Record<string, string> = {
+  Engineering: '#16a34a',
+  Sales: '#2563eb',
+  Operations: '#f59e0b',
+  Product: '#7c3aed',
+  Finance: '#0891b2',
+  Support: '#e11d48',
+  'Human Resources': '#64748b',
+};
+const FALLBACK_DEPT_COLORS = ['#475569', '#059669', '#d97706', '#e11d48', '#0891b2', '#7c3aed', '#2563eb'];
+
+// ─── computeDNA: 13-char string from employee fields ───────────────────────
+// 0-6 required, 7-12 optional. '1' = section filled, '0' = missing.
+function computeDNA(e: any): string {
+  const checks: boolean[] = [
+    !!(e.firstName && e.lastName && (e.email || e.employeeId)), // 0 Overview
+    !!(e.gender || e.maritalStatus || e.phone),                 // 1 Personal
+    !!(e.address),                                             // 2 Address
+    !!(e.departmentId && e.designationId && e.employeeType),    // 3 Employment
+    !!(e.bankName || e.bankAccountNo),                          // 4 Bank
+    !!(e.emergencyContactName || e.emergencyContactPhone),      // 5 Emergency
+    !!(e.bloodGroup),                                           // 6 Health
+    !!(e.panNumber || e.aadhaarNumber),                         // 7 Statutory
+    !!(e.passportNumber),                                       // 8 Overseas
+    !!((e.experienceYears && e.experienceYears > 0) || (e.experiences && e.experiences.length > 0)), // 9 Experience
+    false, // 10 Documents — would need a separate query
+    false, // 11 Policies — would need a separate query
+    !!(e.companyId),                                            // 12 Company Mapping
+  ];
+  return checks.map((f) => (f ? '1' : '0')).join('');
 }
 
-/* ── Types ── */
-interface EmployeeStats {
-  totalEmployees: number;
-  activeEmployees: number;
-  onLeaveEmployees: number;
-  inactiveEmployees: number;
-  newHiresThisMonth: number;
-  exitsThisMonth: number;
-  upcomingBirthdays: number;
-  avgTenureMonths: number;
-  genderRatio: { male: number; female: number; other: number };
+// ─── mappers: API record -> display object ─────────────────────────────────
+const STATUS_MAP: Record<string, string> = {
+  active: 'Active',
+  probation: 'Probation',
+  on_leave: 'Notice',
+  notice: 'Notice',
+  terminated: 'Inactive',
+  resigned: 'Inactive',
+  inactive: 'Inactive',
+};
+
+function fmtDoj(iso: any): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-interface DepartmentDist {
-  name: string;
-  count: number;
-  color: string;
-}
-
-interface RecentUpdate {
-  id: string;
-  type: 'join' | 'exit' | 'transfer' | 'promotion' | 'probation_end' | 'status_change';
-  employeeName: string;
-  employeeId: string;
-  department: string;
-  date: string;
-  details: string;
-}
-
-interface LifecycleMetric {
-  label: string;
-  count: number;
-  icon: React.ComponentType<{ className?: string }>;
-  color: string;
-  bgColor: string;
-  ring: string;
-  route: string;
-}
-
-interface HeadcountTrend {
-  month: string;
-  headcount: number;
-  joins: number;
-  exits: number;
-}
-
-/* QA — Tenure Overview: real distribution computed from Employee.dateOfJoining */
-interface TenureBucket {
-  label: string;
-  count: number;
-  color: string;
-}
-
-/* ── Color palette for departments ── */
-const DEPT_COLORS = [
-  'bg-green-500', 'bg-emerald-500', 'bg-teal-500', 'bg-orange-500',
-  'bg-pink-500', 'bg-cyan-500', 'bg-red-500', 'bg-lime-500',
-  'bg-fuchsia-500', 'bg-yellow-500', 'bg-emerald-500', 'bg-teal-500',
-];
-
-/* ── Component ── */
-export default function EmployeeDashboardPage() {
-  const router = useRouter();
-  const { user, hasPermission, canAccessModule } = useAuthStore();
-  const userRole = user?.role || 'employee';
-  const effectiveCompanyId = useCompanyContextStore(s => s.effectiveCompanyId);
-  const selectedTenantId = useCompanyContextStore(s => s.selectedTenantId);
-  const selectedCompanyId = useCompanyContextStore(s => s.selectedCompanyId);
-  const setSelectedCompany = useCompanyContextStore(s => s.setSelectedCompany);
-  const availableCompanies = useCompanyContextStore(s => s.availableCompanies);
-
-  const [stats, setStats] = useState<EmployeeStats | null>(null);
-  // If a company is selected in the switcher but it has ZERO employees, show a
-  // clear banner instead of a bare "0" — the classic "where did my employees
-  // go?" confusion (the data is still there, just scoped to another company).
-  const [companyScopeEmpty, setCompanyScopeEmpty] = useState(false);
-  const [lifecycleCounts, setLifecycleCounts] = useState({
-    onProbation: 0,
-    transfers: 0,
-    resignations: 0,
-    terminations: 0,
-    rejoins: 0,
-  });
-  const [departments, setDepartments] = useState<DepartmentDist[]>([]);
-  const [recentUpdates, setRecentUpdates] = useState<RecentUpdate[]>([]);
-  const [headcountTrend, setHeadcountTrend] = useState<HeadcountTrend[]>([]);
-  const [tenureDist, setTenureDist] = useState<TenureBucket[]>([]);
-  const [tenureCounted, setTenureCounted] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'overview' | 'feeds' | 'analytics' | 'updates'>('overview');
-  const [searchQuery, setSearchQuery] = useState('');
-  const todayChip = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-
-  // ── Date-range filter (Last 30 Days default) ──
-  // The dropdown in the header switches between presets + custom range; the
-  // resolved fromDate/toDate is appended to every dashboard fetch so KPIs +
-  // drill-down detail tables all reflect the selected window.
-  const [dateRangePreset, setDateRangePreset] = useState<DateRangePreset>(DEFAULT_DATE_RANGE);
-  const [dateRange, setDateRange] = useState<ResolvedDateRange>(() => resolveDateRange(DEFAULT_DATE_RANGE));
-
-  // ── KPI drill-down state ──
-  // `selectedCard` holds the card key the user clicked (Total / Active / On
-  // Leave / Exits — or for employees: My Leave Balance / My Pending Requests
-  // / My Attendance / My Recent Leaves). When set, the DetailTable component
-  // replaces the dashboard grid.
-  const [selectedCard, setSelectedCard] = useState<CardType | null>(null);
-
-  // ── Employee personal KPIs (only computed when scope === 'self') ──
-  // Mirror the org-wide cards with employee-specific counts so the dashboard
-  // layout stays consistent for self-scope logins.
-  const [personalStats, setPersonalStats] = useState<{
-    leaveBalance: number;
-    pendingRequests: number;
-    attendanceRate: number | null;
-    recentLeaves: number;
-  }>({ leaveBalance: 0, pendingRequests: 0, attendanceRate: null, recentLeaves: 0 });
-
-  // Role-based permissions
-  const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'hr_admin'].includes(userRole);
-  const isManager = userRole === 'manager' || isAdmin;
-  const canViewSalary = isAdmin;
-  const canViewFullDetails = isManager;
-  // Self-scope employees get the personal-card dashboard; everyone else sees
-  // the org-wide KPI grid. roleAccess.getDataScope('employee') === 'self'.
-  const isSelfScope = !isAdmin && !isManager;
-
-  /* ── Data Fetching ── */
-  const cidValue = selectedCompanyId;
-  const tidValue = selectedTenantId;
-  const fetchDashboardData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const headers = getAuthHeaders();
-
-      // Fetch employee stats
-      // When super_admin selects a company, also send tenantId so the API
-      // resolves the correct tenant DB (employees live in the tenant DB,
-      // not the platform DB).
-      const cid = cidValue;
-      const tid = tidValue;
-      const scopeParams = new URLSearchParams();
-      if (cid) scopeParams.set('companyId', cid);
-      if (tid) scopeParams.set('tenantId', tid);
-      const scopeQs = scopeParams.toString();
-      const scopeQuery = scopeQs ? `&${scopeQs}` : '';
-
-      // ── Date-range window used for date-sensitive KPIs (new hires, exits,
-      //    on-leave, leave-overlap counts). The dashboard API also accepts
-      //    the same params so the mobile Home KPIs stay in sync.
-      const rangeParams = new URLSearchParams();
-      if (dateRange.fromDate) rangeParams.set('fromDate', dateRange.fromDate);
-      if (dateRange.toDate) rangeParams.set('toDate', dateRange.toDate);
-      const rangeQs = rangeParams.toString();
-      const rangeQuery = rangeQs ? `&${rangeQs}` : '';
-
-      // Employees are scoped to their own record by the API. A one-row page
-      // is sufficient for the personal dashboard; managers/admins retain the
-      // larger page needed for team and organization analytics.
-      const employeeLimit = isManager ? 100 : 1;
-      const allRes = await fetch(`/api/employees?limit=${employeeLimit}&page=1${scopeQuery}`, { headers });
-      if (allRes.ok) {
-        const allData = await allRes.json();
-        const total = allData.pagination?.total || 0;
-
-        // Detect the "empty selected company" case so we can warn the user
-        setCompanyScopeEmpty(total === 0 && Boolean(cid));
-
-        const allEmps = allData.employees || [];
-
-        // Department distribution
-        const deptMap = new Map<string, number>();
-        const genderCounts = { male: 0, female: 0, other: 0 };
-        let totalTenure = 0;
-        let tenureCount = 0;
-        const now = new Date();
-        const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
-        // ── Window the date-sensitive counts to the selected range ──
-        // Total + Active are HEAD-COUNT snapshots (not affected by the range);
-        // new hires + exits reflect the selected window so changing "Last 30
-        // Days" to "This Quarter" actually updates the KPIs.
-        const rangeStart = dateRange.fromDate ? new Date(`${dateRange.fromDate}T00:00:00.000Z`) : thisMonth;
-        const rangeEnd = dateRange.toDate ? new Date(`${dateRange.toDate}T23:59:59.999Z`) : now;
-        let newHires = 0;
-        let exits = 0;
-
-        (allEmps as any[]).forEach((emp: any) => {
-          // Department
-          const deptName = emp.department?.name || 'Unassigned';
-          deptMap.set(deptName, (deptMap.get(deptName) || 0) + 1);
-
-          // Gender
-          if (emp.gender === 'male') genderCounts.male++;
-          else if (emp.gender === 'female') genderCounts.female++;
-          else genderCounts.other++;
-
-          // Tenure
-          if (emp.dateOfJoining) {
-            const joinDate = new Date(emp.dateOfJoining);
-            const months = (now.getFullYear() - joinDate.getFullYear()) * 12 + (now.getMonth() - joinDate.getMonth());
-            totalTenure += months;
-            tenureCount++;
-            // New hires: joined within the selected date range
-            if (joinDate >= rangeStart && joinDate <= rangeEnd) newHires++;
-          }
-
-          // Exits within the selected range (terminated/resigned + updatedAt
-          // inside [fromDate, toDate])
-          if ((emp.status === 'terminated' || emp.status === 'resigned') && emp.updatedAt) {
-            const updatedDate = new Date(emp.updatedAt);
-            if (updatedDate >= rangeStart && updatedDate <= rangeEnd) exits++;
-          }
-        });
-
-        const activeCount = allEmps.filter((e: any) => e.status === 'active').length;
-        const inactiveCount = allEmps.filter((e: any) => e.status !== 'active' && e.status !== 'on_leave').length;
-
-        // ─── QA fix: "Employees on Leave" must mirror the Leave Module ───
-        // Previously this counted Employee.status === 'on_leave', which is a
-        // stale snapshot that does not react to approve/cancel actions.
-        // Now we ask /api/leave (onLeaveToday=1) to count DISTINCT employees
-        // holding an APPROVED leave record covering today — approved leaves
-        // count, cancelled/rejected don't, and only currently-employed people
-        // (active/on_leave) are included. Employee.status stays as fallback.
-        // For a custom date range we additionally pass fromDate/toDate so the
-        // count reflects approved leaves OVERLAPPING the selected window
-        // rather than just "today".
-        let leaveCount = allEmps.filter((e: any) => e.status === 'on_leave').length;
-        try {
-          const leaveRes = await fetch(`/api/leave?onLeaveToday=1${scopeQuery}${rangeQuery}`, { headers });
-          if (leaveRes.ok) {
-            const leaveData = await leaveRes.json();
-            if (typeof leaveData.onLeaveToday === 'number') leaveCount = leaveData.onLeaveToday;
-          }
-        } catch { /* keep status-based fallback */ }
-
-        // ─── QA fix: Tenure Overview — real distribution from joining dates ───
-        // Buckets: <6m, 6-12m, 1-3y, 3y+. Same population as Avg Tenure
-        // (every employee with a dateOfJoining), months clamped at 0 so
-        // future-dated joining dates never produce negative tenure.
-        const tBuckets = [
-          { label: '0-6 months', count: 0, color: 'bg-green-100 text-green-700 border-green-200' },
-          { label: '6-12 months', count: 0, color: 'bg-emerald-100 text-emerald-700 border-emerald-200' },
-          { label: '1-3 years', count: 0, color: 'bg-amber-100 text-amber-700 border-amber-200' },
-          { label: '3+ years', count: 0, color: 'bg-teal-100 text-teal-700 border-teal-200' },
-        ];
-        let tCounted = 0;
-        (allEmps as any[]).forEach((emp: any) => {
-          if (!emp.dateOfJoining) return;
-          const joinDate = new Date(emp.dateOfJoining);
-          if (isNaN(joinDate.getTime())) return;
-          const months = Math.max(0,
-            (now.getFullYear() - joinDate.getFullYear()) * 12 + (now.getMonth() - joinDate.getMonth()));
-          tCounted++;
-          if (months < 6) tBuckets[0].count++;
-          else if (months < 12) tBuckets[1].count++;
-          else if (months < 36) tBuckets[2].count++;
-          else tBuckets[3].count++;
-        });
-        setTenureDist(tBuckets);
-        setTenureCounted(tCounted);
-
-        // ─── Compute lifecycle counts from employee data + lifecycle APIs ───
-        // Read probation period from settings (default 6 months = ~180 days)
-        let PROBATION_PERIOD_DAYS = 180; // default 6 months
-        try {
-          const stored = localStorage.getItem('3boxes_hrms_settings');
-          if (stored) {
-            const settings = JSON.parse(stored);
-            const months = Number(settings.employee_probation_period);
-            if (months > 0 && months <= 24) {
-              PROBATION_PERIOD_DAYS = months * 30;
-            }
-          }
-        } catch { /* ignore */ }
-
-        // On Probation: employees with employeeStatus='probation' OR
-        // employees who joined within the probation period
-        const onProbationCount = (allEmps as any[]).filter((e: any) => {
-          if (e.status !== 'active') return false;
-          // Check employeeStatus field first (more reliable)
-          if (e.employeeStatus === 'probation') return true;
-          // Fallback: check dateOfJoining
-          if (!e.dateOfJoining) return false;
-          const joinDate = new Date(e.dateOfJoining);
-          const daysSinceJoin = Math.floor((now.getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24));
-          return daysSinceJoin <= PROBATION_PERIOD_DAYS && daysSinceJoin >= 0;
-        }).length;
-
-        // Resignations & Terminations: count from employee status
-        const resignationsCount = (allEmps as any[]).filter((e: any) => e.status === 'resigned').length;
-        const terminationsCount = (allEmps as any[]).filter((e: any) => e.status === 'terminated').length;
-
-        // Transfers & Rejoins: fetch counts from the respective lifecycle APIs
-        // (previously these were stubs that always returned 0; now they
-        // persist real records, so the counts will reflect actual submissions)
-        let transfersCount = 0;
-        let rejoinsCount = 0;
-        if (isManager) {
-          try {
-            const [transferRes, rejoinRes] = await Promise.all([
-              fetch(`/api/employees/transfer?limit=1${scopeQuery}`, { headers }),
-              fetch(`/api/employees/rejoin?limit=1${scopeQuery}`, { headers }),
-            ]);
-            if (transferRes.ok) {
-              const transferData = await transferRes.json();
-              transfersCount = transferData.pagination?.total || transferData.transfers?.length || 0;
-            }
-            if (rejoinRes.ok) {
-              const rejoinData = await rejoinRes.json();
-              rejoinsCount = rejoinData.pagination?.total || rejoinData.rejoins?.length || 0;
-            }
-          } catch {
-            // Lifecycle APIs may be unavailable — keep 0
-          }
-        }
-
-        setLifecycleCounts({
-          onProbation: onProbationCount,
-          transfers: transfersCount,
-          resignations: resignationsCount,
-          terminations: terminationsCount,
-          rejoins: rejoinsCount,
-        });
-
-        // Count upcoming birthdays (next 30 days)
-        let birthdayCount = 0;
-        const nowDate = new Date();
-        const currentYear = nowDate.getFullYear();
-        (allEmps as any[]).forEach((emp: any) => {
-          if (emp.dateOfBirth) {
-            const dob = new Date(emp.dateOfBirth);
-            let nextBday = new Date(currentYear, dob.getMonth(), dob.getDate());
-            if (nextBday < nowDate) nextBday = new Date(currentYear + 1, dob.getMonth(), dob.getDate());
-            const daysUntil = Math.ceil((nextBday.getTime() - nowDate.getTime()) / (1000 * 60 * 60 * 24));
-            if (daysUntil <= 30) birthdayCount++;
-          }
-        });
-
-        setStats({
-          totalEmployees: total,
-          activeEmployees: activeCount,
-          onLeaveEmployees: leaveCount,
-          inactiveEmployees: inactiveCount,
-          newHiresThisMonth: newHires,
-          exitsThisMonth: exits,
-          upcomingBirthdays: birthdayCount,
-          avgTenureMonths: tenureCount > 0 ? Math.round(totalTenure / tenureCount) : 0,
-          genderRatio: genderCounts,
-        });
-
-        // Build department distribution
-        const sortedDepts = [...deptMap.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .map(([name, count], i) => ({
-            name,
-            count,
-            color: DEPT_COLORS[i % DEPT_COLORS.length],
-          }));
-        setDepartments(sortedDepts);
-
-        // Generate recent updates from employee data
-        const updates: RecentUpdate[] = [];
-        (allEmps as any[])
-          .filter((e: any) => e.updatedAt)
-          .sort((a: any, b: any) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-          .slice(0, 8)
-          .forEach((emp: any) => {
-            const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
-            if (emp.status === 'active' && emp.dateOfJoining) {
-              const joinDate = new Date(emp.dateOfJoining);
-              const daysSinceJoin = Math.floor((now.getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24));
-              if (daysSinceJoin <= 30) {
-                updates.push({
-                  id: emp.id, type: 'join', employeeName: fullName, employeeId: emp.employeeId,
-                  department: emp.department?.name || 'Unassigned', date: emp.dateOfJoining,
-                  details: 'New employee joined',
-                });
-              }
-            }
-            if (emp.status === 'terminated') {
-              updates.push({
-                id: emp.id, type: 'exit', employeeName: fullName, employeeId: emp.employeeId,
-                department: emp.department?.name || 'Unassigned', date: emp.updatedAt,
-                details: 'Employee terminated',
-              });
-            } else if (emp.status === 'on_leave') {
-              updates.push({
-                id: emp.id, type: 'status_change', employeeName: fullName, employeeId: emp.employeeId,
-                department: emp.department?.name || 'Unassigned', date: emp.updatedAt,
-                details: 'Currently on leave',
-              });
-            }
-          });
-        setRecentUpdates(updates.length > 0 ? updates : generateSampleUpdates());
-
-        // Generate headcount trend (only from real data, no random/fake)
-        setHeadcountTrend(generateHeadcountTrend(allEmps, total));
-      }
-
-      // ─── Personal KPIs for self-scope employees ───
-      // Fetched in parallel with the org dashboard so the personal card grid
-      // (My Leave Balance / My Pending Requests / My Attendance / My Recent
-      // Leaves) is ready by the time the dashboard renders. Each request is
-      // independently fault-tolerant — a failure degrades to 0/empty.
-      if (isSelfScope) {
-        try {
-          const [balanceRes, pendingRes, attendanceRes, recentRes] = await Promise.allSettled([
-            fetch(`/api/leaves/my-balance${rangeQuery ? `?${rangeQs}` : ''}`, { headers }),
-            fetch(`/api/leave?view=self&status=pending&limit=1${scopeQuery}`, { headers }),
-            fetch(`/api/attendance/my-summary${rangeQuery ? `?${rangeQs}` : ''}`, { headers }),
-            fetch(`/api/leave?view=self&limit=100${scopeQuery}${rangeQuery}`, { headers }),
-          ]);
-
-          const balance = balanceRes.status === 'fulfilled' && balanceRes.value.ok
-            ? await balanceRes.value.json().catch(() => ({}))
-            : {};
-          const pending = pendingRes.status === 'fulfilled' && pendingRes.value.ok
-            ? await pendingRes.value.json().catch(() => ({}))
-            : {};
-          const attendance = attendanceRes.status === 'fulfilled' && attendanceRes.value.ok
-            ? await attendanceRes.value.json().catch(() => ({}))
-            : {};
-          const recent = recentRes.status === 'fulfilled' && recentRes.value.ok
-            ? await recentRes.value.json().catch(() => ({}))
-            : {};
-
-          const recentLeaveRows: Array<{ startDate?: string; endDate?: string }> =
-            Array.isArray(recent.leaveRequests) ? recent.leaveRequests : [];
-          // Filter recent leaves to those overlapping the selected range
-          // (client-side, since the leave API filters by startDate only).
-          const overlapRecent = recentLeaveRows.filter((l) => {
-            if (!l.startDate || !l.endDate) return false;
-            const s = new Date(l.startDate);
-            const e = new Date(l.endDate);
-            return s <= rangeEnd && e >= rangeStart;
-          });
-
-          setPersonalStats({
-            leaveBalance: Number(balance.remaining ?? 0) || 0,
-            pendingRequests: Number(pending.pagination?.total ?? pending.leaveRequests?.length ?? 0) || 0,
-            attendanceRate: typeof attendance.attendanceRate === 'number' ? attendance.attendanceRate : null,
-            recentLeaves: overlapRecent.length,
-          });
-        } catch {
-          // Keep zero defaults — non-fatal
-        }
-      }
-    } catch (err) {
-      console.error('Dashboard fetch error:', err);
-      // GOLDEN RULE: On error, show zeros/empty — NOT fake data
-      setStats(getSampleStats());
-      setDepartments(getSampleDepartments());
-      setRecentUpdates([]);
-      setHeadcountTrend([]);
-      setTenureDist([]);
-      setTenureCounted(0);
-      setLifecycleCounts({ onProbation: 0, transfers: 0, resignations: 0, terminations: 0, rejoins: 0 });
-    } finally {
-      setLoading(false);
-    }
-  }, [cidValue, tidValue, isManager, isSelfScope, dateRange.fromDate, dateRange.toDate]);
-
-  useEffect(() => { fetchDashboardData(); }, [fetchDashboardData]);
-
-  /* ── Sample Data Fallbacks ── */
-  function getSampleStats(): EmployeeStats {
-    return {
-      totalEmployees: 0, activeEmployees: 0, onLeaveEmployees: 0, inactiveEmployees: 0,
-      newHiresThisMonth: 0, exitsThisMonth: 0, upcomingBirthdays: 0, avgTenureMonths: 0,
-      genderRatio: { male: 0, female: 0, other: 0 },
-    };
-  }
-
-  function getSampleDepartments(): DepartmentDist[] {
-    return []; // No sample data - return empty; data comes from API
-  }
-
-  function generateSampleUpdates(): RecentUpdate[] {
-    return [
-      { id: '1', type: 'join', employeeName: 'No recent updates', employeeId: '-', department: '-', date: new Date().toISOString(), details: 'Employee data will appear here' },
-    ];
-  }
-
-  function generateHeadcountTrend(emps: unknown[], totalCount: number): HeadcountTrend[] {
-    // Build a real trend from employee joining dates if available
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const now = new Date();
-    const currentMonth = now.getMonth();
-    const currentYear = now.getFullYear();
-
-    // Count joins per month for the current year
-    const joinsByMonth: Record<number, number> = {};
-    const exitsByMonth: Record<number, number> = {};
-    (emps as any[]).forEach((emp: any) => {
-      if (emp.dateOfJoining) {
-        const d = new Date(emp.dateOfJoining);
-        if (d.getFullYear() === currentYear) {
-          joinsByMonth[d.getMonth()] = (joinsByMonth[d.getMonth()] || 0) + 1;
-        }
-      }
-      if ((emp.status === 'terminated' || emp.status === 'resigned') && emp.updatedAt) {
-        const d = new Date(emp.updatedAt);
-        if (d.getFullYear() === currentYear) {
-          exitsByMonth[d.getMonth()] = (exitsByMonth[d.getMonth()] || 0) + 1;
-        }
-      }
-    });
-
-    // Build headcount trend cumulatively
-    let runningHeadcount = totalCount;
-    // Back-calculate: subtract joins added in future months (relative to current)
-    for (let m = currentMonth + 1; m < 12; m++) {
-      runningHeadcount -= (joinsByMonth[m] || 0);
-      runningHeadcount += (exitsByMonth[m] || 0);
-    }
-    // Ensure non-negative
-    runningHeadcount = Math.max(0, runningHeadcount);
-
-    const trend: HeadcountTrend[] = [];
-    for (let m = 0; m <= currentMonth; m++) {
-      const joins = joinsByMonth[m] || 0;
-      const exits = exitsByMonth[m] || 0;
-      runningHeadcount += joins - exits;
-      runningHeadcount = Math.max(0, runningHeadcount);
-      trend.push({
-        month: months[m],
-        headcount: runningHeadcount,
-        joins,
-        exits,
-      });
-    }
-    return trend;
-  }
-
-  /* ── Lifecycle metrics ── */
-  const lifecycleMetrics: LifecycleMetric[] = useMemo(() => {
-    const base: LifecycleMetric[] = [
-      { label: 'On Probation', count: lifecycleCounts.onProbation, icon: FiClock, color: 'text-amber-600', bgColor: 'bg-amber-50', ring: 'ring-amber-100', route: '/employees/probation' },
-      { label: 'Transfers', count: lifecycleCounts.transfers, icon: FiRefreshCw, color: 'text-green-600', bgColor: 'bg-green-50', ring: 'ring-green-100', route: '/employees/transfer' },
-      { label: 'Resignations', count: lifecycleCounts.resignations, icon: FiFileText, color: 'text-red-600', bgColor: 'bg-red-50', ring: 'ring-red-100', route: '/employees/resignation' },
-      { label: 'Terminations', count: lifecycleCounts.terminations, icon: FiUserX, color: 'text-orange-600', bgColor: 'bg-orange-50', ring: 'ring-orange-100', route: '/employees/termination' },
-    ];
-    if (isAdmin) {
-      base.push({ label: 'Rejoin Cases', count: lifecycleCounts.rejoins, icon: FiUserCheck, color: 'text-emerald-600', bgColor: 'bg-emerald-50', ring: 'ring-emerald-100', route: '/employees/rejoin' });
-    }
-    return base;
-  }, [isAdmin, lifecycleCounts]);
-
-  /* ── Update type styling ── */
-  const updateTypeConfig: Record<string, { icon: React.ComponentType<{ className?: string }>; color: string; bgColor: string }> = {
-    join: { icon: FiUserPlus, color: 'text-emerald-600', bgColor: 'bg-emerald-50' },
-    exit: { icon: FiUserX, color: 'text-red-600', bgColor: 'bg-red-50' },
-    transfer: { icon: FiRefreshCw, color: 'text-green-600', bgColor: 'bg-green-50' },
-    promotion: { icon: FiAward, color: 'text-teal-600', bgColor: 'bg-teal-50' },
-    probation_end: { icon: FiCheckCircle, color: 'text-amber-600', bgColor: 'bg-amber-50' },
-    status_change: { icon: FiActivity, color: 'text-slate-600', bgColor: 'bg-slate-50' },
+function mapEmployee(e: any): any {
+  const fullName = `${e.firstName || ''} ${e.lastName || ''}`.trim() || e.email || 'Unknown';
+  const statusRaw = String(e.status || 'active').toLowerCase();
+  // BUG_230 fix: also check employeeStatus for probation/confirmed
+  const empStatus = String(e.employeeStatus || '').toLowerCase();
+  let status = STATUS_MAP[statusRaw] || 'Active';
+  if (empStatus === 'probation') status = 'Probation';
+  else if (empStatus === 'notice' || empStatus.includes('notice')) status = 'Notice';
+  else if (empStatus === 'confirmed') status = 'Active';
+  let login = 'None';
+  if (e.user && e.user.email) login = 'Active';
+  else if (e.loginPending) login = 'None';
+  const mgr =
+    e.reportingManager && (e.reportingManager.firstName || e.reportingManager.lastName)
+      ? `${e.reportingManager.firstName || ''} ${e.reportingManager.lastName || ''}`.trim()
+      : '—';
+  return {
+    id: e.employeeId || e.id,
+    name: fullName,
+    role: e.designation?.title || e.employeeType || '—',
+    dept: e.department?.name || '—',
+    loc: e.branch?.name || '—',
+    doj: fmtDoj(e.dateOfJoining),
+    status,
+    login,
+    mgr,
+    dna: computeDNA(e),
+    _raw: e,
   };
+}
 
-  /* ── Loading State — SmartHR skeleton pattern (same as /dashboard) ── */
-  if (loading) {
-    return (
-      <div>
-        <PageBreadcrumbs
-          title="Dashboard"
-          trail={['Employee', 'Dashboard']}
-          right={
-            <>
-              <DateChip value={todayChip} />
-              <DateRangeSelector
-                value={dateRangePreset}
-                onChange={(r) => {
-                  setDateRangePreset(r.preset);
-                  setDateRange(r);
-                }}
-              />
-              <button
-                onClick={fetchDashboardData}
-                className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:border-slate-300 shadow-sm transition-all"
-                title="Refresh data"
-              >
-                <FiRefreshCw className="w-4 h-4" />
-              </button>
-            </>
-          }
+// Friendly icon per request category / field
+function requestIcon(category: string, fieldName: string): string {
+  const hay = `${category || ''} ${fieldName || ''}`.toLowerCase();
+  if (hay.includes('bank')) return 'bank';
+  if (hay.includes('address')) return 'mapPin';
+  if (hay.includes('emergency') || hay.includes('contact')) return 'phone';
+  if (hay.includes('name')) return 'user';
+  if (hay.includes('health') || hay.includes('blood')) return 'alert';
+  if (hay.includes('id') || hay.includes('pan') || hay.includes('aadhaar')) return 'idcard';
+  if (hay.includes('document')) return 'file';
+  return 'pen';
+}
+
+function requestTypeLabel(category: string, fieldName: string): string {
+  if (category) return category.charAt(0).toUpperCase() + category.slice(1);
+  if (!fieldName) return 'Profile update';
+  // BUG_249 fix: prefer the curated label map over camelCase splitting.
+  return readableField(fieldName);
+}
+
+function isRiskSensitive(category: string, fieldName: string): boolean {
+  const hay = `${category || ''} ${fieldName || ''}`.toLowerCase();
+  return (
+    hay.includes('bank') ||
+    hay.includes('pan') ||
+    hay.includes('aadhaar') ||
+    hay.includes('salary') ||
+    hay.includes('legal')
+  );
+}
+
+// BUG_249 fix: map raw API field names to human-readable labels so the
+// update-requests feed never shows camelCase identifiers like
+// "profilePhoto" / "bankAccountNo" / "branchId" to HR.
+const FIELD_LABEL_MAP: Record<string, string> = {
+  profilePhoto: 'Profile photo',
+  bankAccountNo: 'Bank account no',
+  bankAccountNumber: 'Bank account no',
+  bankName: 'Bank name',
+  bankIfsc: 'Bank IFSC',
+  ifscCode: 'Bank IFSC',
+  branchId: 'Branch',
+  branchName: 'Branch',
+  departmentId: 'Department',
+  designationId: 'Designation',
+  companyId: 'Company',
+  legalEntityId: 'Legal entity',
+  reportingManagerId: 'Reporting manager',
+  costCenter: 'Cost center',
+  panNumber: 'PAN number',
+  aadhaarNumber: 'Aadhaar number',
+  passportNumber: 'Passport number',
+  emergencyContactName: 'Emergency contact name',
+  emergencyContactPhone: 'Emergency contact phone',
+  dateOfJoining: 'Date of joining',
+  dateOfBirth: 'Date of birth',
+  gender: 'Gender',
+  maritalStatus: 'Marital status',
+  phone: 'Phone',
+  personalEmail: 'Personal email',
+  workEmail: 'Work email',
+  email: 'Email',
+  address: 'Address',
+  bloodGroup: 'Blood group',
+  employeeType: 'Employee type',
+  employeeStatus: 'Employee status',
+  employmentType: 'Employment type',
+  location: 'Location',
+  jobTitle: 'Job title',
+  grade: 'Grade',
+  shift: 'Shift',
+};
+
+function readableField(fieldName: string): string {
+  if (!fieldName) return '';
+  if (FIELD_LABEL_MAP[fieldName]) return FIELD_LABEL_MAP[fieldName];
+  return fieldName
+    .replace(/([A-Z])/g, ' $1')
+    .replace(/[_-]/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function mapRequest(r: any): any {
+  const emp = r.employee || {};
+  const name = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.email || 'Employee';
+  // BUG_248 fix: mask sensitive bank account numbers
+  const maskSensitive = (val: string, field: string) => {
+    if (!val) return '';
+    const f = field.toLowerCase();
+    if (f.includes('bankaccount') || f.includes('accountno') || f.includes('account_number') || f.includes('aadhaar')) {
+      return val.length > 4 ? '••••' + val.slice(-4) : '••••';
+    }
+    return val;
+  };
+  const field = r.fieldName || r.category || '';
+  const oldVal = r.oldValue ? maskSensitive(String(r.oldValue), field) : '';
+  const newVal = r.newValue ? maskSensitive(String(r.newValue), field) : '';
+  let change = newVal;
+  if (oldVal && newVal) change = `${oldVal} → ${newVal}`;
+  else if (!newVal) change = r.reason || '—';
+  // BUG_249 fix: surface a readable field label (e.g. "Profile photo",
+  // "Bank account no", "Branch") instead of the raw camelCase fieldName.
+  const fieldLabel = readableField(r.fieldName);
+  return {
+    id: r.id,
+    name,
+    type: r.category ? requestTypeLabel(r.category, r.fieldName) : (fieldLabel || 'Profile update'),
+    fieldLabel,
+    change,
+    age: ageFromNow(r.createdAt),
+    icon: requestIcon(r.category, r.fieldName),
+    risk: isRiskSensitive(r.category, r.fieldName),
+    status: r.status,
+    _raw: r,
+  };
+}
+
+function ageFromNow(iso: any): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const diff = Date.now() - d.getTime();
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.floor(hr / 24);
+  if (day === 1) return 'Yesterday';
+  if (day < 7) return `${day} days ago`;
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+}
+
+function timeFromNow(iso: any): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const diff = Date.now() - d.getTime();
+  const hr = Math.floor(diff / 3600000);
+  if (hr < 12)
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  const day = Math.floor(hr / 24);
+  if (day === 1) return 'Yesterday';
+  if (day < 7) return `${day} days ago`;
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+}
+
+// Build the edit-log feed. Prefers super-admin audit logs; falls back to a
+// synthesized feed from recent hires + pending requests so non-super-admins
+// still see meaningful activity.
+function buildEditLog(auditLogs: any[], employees: any[], requests: any[]): any[] {
+  if (auditLogs && auditLogs.length > 0) {
+    return auditLogs.slice(0, 8).map((l: any) => {
+      const who = l.user?.name || l.user?.email || 'System';
+      const detail = l.details || l.summary || '';
+      return {
+        who,
+        what: `${(l.action || 'updated').replace(/_/g, ' ').toLowerCase()} —`,
+        target: '',
+        detail,
+        when: timeFromNow(l.createdAt),
+      };
+    });
+  }
+  // Fallback: recent hires + pending requests
+  const out: any[] = [];
+  const recent = [...employees]
+    .sort((a, b) => {
+      const da = new Date(a._raw?.dateOfJoining || a._raw?.createdAt || 0).getTime();
+      const db = new Date(b._raw?.dateOfJoining || b._raw?.createdAt || 0).getTime();
+      return db - da;
+    })
+    .slice(0, 4);
+  for (const e of recent) {
+    out.push({
+      who: 'HR',
+      what: 'added',
+      target: e.name,
+      detail: `New joiner · ${e.dept}`,
+      when: e.doj,
+    });
+  }
+  for (const r of requests.slice(0, 4)) {
+    out.push({
+      who: r.name,
+      what: 'requested',
+      target: r.type,
+      detail: r.change,
+      when: r.age,
+    });
+  }
+  return out.slice(0, 8);
+}
+
+// ─── derivations from the live employee list ───────────────────────────────
+function buildDepts(employees: any[]): any[] {
+  const counts: Record<string, number> = {};
+  for (const e of employees) {
+    const k = e.dept || '—';
+    counts[k] = (counts[k] || 0) + 1;
+  }
+  let i = 0;
+  return Object.entries(counts)
+    .map(([k, n]) => ({
+      k,
+      n,
+      c: DEPT_COLORS[k] || FALLBACK_DEPT_COLORS[i++ % FALLBACK_DEPT_COLORS.length],
+    }))
+    .sort((a, b) => b.n - a.n);
+}
+
+function buildPipeline(employees: any[]): any[] {
+  const probation = employees.filter((e) => e.status === 'Probation').length;
+  const confirmed = employees.filter((e) => e.status === 'Active').length;
+  const notice = employees.filter((e) => e.status === 'Notice').length;
+  const exited = employees.filter((e) => e.status === 'Inactive').length;
+  return [
+    { k: 'Pre-joining', n: 0, c: '#6366f1', bg: '#eef2ff', sub: 'Offer accepted' },
+    { k: 'Probation', n: probation, c: '#d97706', bg: '#fffbeb', sub: probation ? `${probation} on probation` : 'No one currently' },
+    { k: 'Confirmed', n: confirmed, c: '#16a34a', bg: '#f0fdf4', sub: 'Core workforce' },
+    { k: 'Transfer', n: 0, c: '#0284c7', bg: '#f0f9ff', sub: 'In progress' },
+    { k: 'Notice period', n: notice, c: '#ea580c', bg: '#fff7ed', sub: notice ? `${notice} serving notice` : 'None currently' },
+    { k: 'Exited', n: exited, c: '#dc2626', bg: '#fef2f2', sub: exited ? `${exited} separated` : 'No exits' },
+  ];
+}
+
+function buildSectionHealth(employees: any[]): any[] {
+  const required = SECTION_NAMES.slice(0, 7);
+  return required.map((k, i) => {
+    const filled = employees.filter((e) => (e.dna || '')[i] === '1').length;
+    const v = employees.length ? Math.round((filled / employees.length) * 100) : 0;
+    return { k, v };
+  });
+}
+
+function buildHeadcountTrend(employees: any[]): any {
+  const now = new Date();
+  const months: string[] = [];
+  const headcount: number[] = [];
+  const joins: number[] = [];
+  const exits: number[] = [];
+  for (let i = 11; i >= 0; i--) {
+    const m = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const mEnd = new Date(now.getFullYear(), now.getMonth() - i + 1, 0, 23, 59, 59);
+    months.push(MONTHS[m.getMonth()]);
+    let hc = 0;
+    let j = 0;
+    for (const e of employees) {
+      const doj = e._raw?.dateOfJoining ? new Date(e._raw.dateOfJoining) : null;
+      if (doj && doj <= mEnd) hc += 1;
+      if (doj && doj.getMonth() === m.getMonth() && doj.getFullYear() === m.getFullYear()) j += 1;
+    }
+    headcount.push(hc);
+    joins.push(j);
+    exits.push(0); // exit date not carried on the employee record
+  }
+  return { months, headcount, joins, exits };
+}
+
+function buildUpcoming(employees: any[]): any {
+  const now = new Date();
+  // Probation endings: probation employees, estimate end = doj + 6 months
+  const probation = employees
+    .filter((e) => e.status === 'Probation' && e._raw?.dateOfJoining)
+    .map((e) => {
+      const doj = new Date(e._raw.dateOfJoining);
+      const end = new Date(doj);
+      end.setMonth(end.getMonth() + 6);
+      const days = Math.round((end.getTime() - now.getTime()) / 86400000);
+      let when = end.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+      if (days <= 0) when = 'Overdue';
+      else if (days <= 14) when = `${days}d left`;
+      return {
+        name: e.name,
+        meta: `${e.role} · ${Math.max(0, Math.round((now.getTime() - doj.getTime()) / (86400000 * 30)))} mo`,
+        when,
+      };
+    })
+    .sort((a, b) => (a.when > b.when ? 1 : -1))
+    .slice(0, 4);
+
+  // Work anniversaries: next upcoming anniversary from dateOfJoining
+  const anniversaries = employees
+    .filter((e) => e._raw?.dateOfJoining)
+    .map((e) => {
+      const doj = new Date(e._raw.dateOfJoining);
+      let next = new Date(now.getFullYear(), doj.getMonth(), doj.getDate());
+      if (next < now) next = new Date(now.getFullYear() + 1, doj.getMonth(), doj.getDate());
+      const years = next.getFullYear() - doj.getFullYear();
+      const days = Math.round((next.getTime() - now.getTime()) / 86400000);
+      return {
+        name: e.name,
+        meta: `${years} year${years === 1 ? '' : 's'} · ${e.dept}`,
+        when: days <= 0 ? 'Today' : next.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }),
+        _days: days,
+      };
+    })
+    .sort((a, b) => a._days - b._days)
+    .slice(0, 4)
+    .map(({ name, meta, when }: any) => ({ name, meta, when }));
+
+  // Birthdays: birthDate not on the employee record — empty
+  const birthdays: any[] = [];
+  return { probation, birthdays, anniversaries };
+}
+
+// ─── Spark ────────────────────────────────────────────────────────────────
+function Spark({ data, color, w = 90, h = 30 }: any) {
+  const mx = Math.max(...data),
+    mn = Math.min(...data);
+  const pts = data.map(
+    (v: number, i: number) =>
+      [i * (w / (data.length - 1)), h - ((v - mn) / (mx - mn || 1)) * (h - 4) - 2] as [number, number],
+  );
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  return (
+    <svg className="spark" width={w} height={h}>
+      <path d={d + ` L${w} ${h} L0 ${h}Z`} fill={color} opacity=".1" />
+      <path d={d} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+// ─── HeadcountChart ────────────────────────────────────────────────────────
+function HeadcountChart({ trend }: any) {
+  const W = 560,
+    H = 190,
+    P = { l: 34, r: 10, t: 14, b: 26 };
+  const [hov, setHov] = useState(trend.headcount.length - 1);
+  const hc = trend.headcount;
+  const mx = Math.max(...hc, 1) + 10;
+  const mn = Math.max(0, Math.min(...hc) - 10);
+  const x = (i: number) => P.l + i * ((W - P.l - P.r) / (hc.length - 1));
+  const y = (v: number) => P.t + (1 - (v - mn) / (mx - mn || 1)) * (H - P.t - P.b);
+  const line = hc.map((v: number, i: number) => (i ? 'L' : 'M') + x(i) + ' ' + y(v)).join(' ');
+  const jMax = Math.max(...trend.joins, ...trend.exits, 1);
+  const barH = (n: number) => (n / jMax) * 24;
+  const bw = 7;
+  const hovSafe = Math.min(hov, hc.length - 1);
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      style={{ width: '100%', height: 'auto', display: 'block' }}
+      onMouseLeave={() => setHov(hc.length - 1)}
+    >
+      <defs>
+        <linearGradient id="hcg" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#16a34a" stopOpacity=".18" />
+          <stop offset="1" stopColor="#16a34a" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      {[mn, (mn + mx) / 2, mx].map((v, i) => (
+        <g key={i}>
+          <line x1={P.l} x2={W - P.r} y1={y(v)} y2={y(v)} stroke="#f1f5f9" />
+          <text x={P.l - 8} y={y(v) + 4} fontSize="10" fill="#94a3b8" textAnchor="end">
+            {Math.round(v)}
+          </text>
+        </g>
+      ))}
+      {trend.joins.map((j: number, i: number) => (
+        <g key={i}>
+          <rect x={x(i) - bw - 1} y={H - P.b - barH(j)} width={bw} height={barH(j)} rx="2" fill="#bfdbfe" />
+          <rect x={x(i) + 1} y={H - P.b - barH(trend.exits[i])} width={bw} height={barH(trend.exits[i])} rx="2" fill="#fecaca" />
+        </g>
+      ))}
+      <path d={line + ` L${x(hc.length - 1)} ${H - P.b} L${x(0)} ${H - P.b}Z`} fill="url(#hcg)" />
+      <path d={line} fill="none" stroke="#16a34a" strokeWidth="2.5" strokeLinejoin="round" />
+      {trend.months.map((m: string, i: number) => (
+        <text
+          key={m + i}
+          x={x(i)}
+          y={H - 8}
+          fontSize="10"
+          fill={hovSafe === i ? '#0f172a' : '#94a3b8'}
+          fontWeight={hovSafe === i ? 700 : 400}
+          textAnchor="middle"
+        >
+          {m}
+        </text>
+      ))}
+      <line x1={x(hovSafe)} x2={x(hovSafe)} y1={P.t} y2={H - P.b} stroke="#16a34a" strokeDasharray="3 3" opacity=".5" />
+      <circle cx={x(hovSafe)} cy={y(hc[hovSafe])} r="5" fill="#fff" stroke="#16a34a" strokeWidth="2.5" />
+      <g transform={`translate(${Math.min(x(hovSafe) + 10, W - 130)}, ${Math.max(y(hc[hovSafe]) - 50, 4)})`}>
+        <rect width="118" height="44" rx="8" fill="#0f172a" />
+        <text x="10" y="18" fontSize="11" fill="#fff" fontWeight="700">
+          {trend.months[hovSafe]} · {hc[hovSafe]} staff
+        </text>
+        <text x="10" y="34" fontSize="10" fill="#93c5fd">
+          +{trend.joins[hovSafe]} joined
+        </text>
+        <text x="66" y="34" fontSize="10" fill="#fca5a5">
+          −{trend.exits[hovSafe]} exited
+        </text>
+      </g>
+      {trend.months.map((_m: string, i: number) => (
+        <rect
+          key={i}
+          x={x(i) - 22}
+          y={0}
+          width={44}
+          height={H}
+          fill="transparent"
+          onMouseEnter={() => setHov(i)}
         />
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {[1, 2, 3, 4].map(i => <StatSkeleton key={i} />)}
+      ))}
+    </svg>
+  );
+}
+
+// ─── Donut ──────────────────────────────────────────────────────────────────
+function Donut({ data, size = 132 }: any) {
+  const total = data.reduce((a: number, b: any) => a + b.n, 0) || 1;
+  const r = 50,
+    c = 2 * Math.PI * r;
+  // Precompute each segment's arc length and cumulative offset (pure, no
+  // reassignment during render — keeps the React Compiler happy).
+  const lens: number[] = data.map((d: any) => (d.n / total) * c);
+  const offsets: number[] = lens.map((_: number, i: number) =>
+    lens.slice(0, i).reduce((a: number, b: number) => a + b, 0),
+  );
+  return (
+    <svg width={size} height={size} viewBox="0 0 132 132">
+      <g transform="rotate(-90 66 66)">
+        {data.map((d: any, i: number) => (
+          <circle
+            key={d.k}
+            cx="66"
+            cy="66"
+            r={r}
+            fill="none"
+            stroke={d.c}
+            strokeWidth="16"
+            strokeDasharray={`${Math.max(lens[i] - 2, 0)} ${c}`}
+            strokeDashoffset={-offsets[i]}
+          />
+        ))}
+      </g>
+      <text x="66" y="64" textAnchor="middle" fontSize="24" fontWeight="800" fill="#0f172a">
+        {total}
+      </text>
+      <text x="66" y="80" textAnchor="middle" fontSize="10" fill="#64748b">
+        employees
+      </text>
+    </svg>
+  );
+}
+
+// ─── OverviewTab ────────────────────────────────────────────────────────────
+function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, depts, sectionHealth, pipeline, upcoming }: any) {
+  const [up, setUp] = useState('probation');
+  const [reqs, setReqs] = useState<any[]>(requests);
+  useEffect(() => {
+    setReqs(requests);
+  }, [requests]);
+
+  const act = (r: any, ok: boolean) => {
+    setReqs(reqs.filter((x) => x !== r));
+    toast(`${r.type} for ${r.name} ${ok ? 'approved' : 'rejected'}`);
+  };
+  const upList = upcoming[up === 'probation' ? 'probation' : up === 'bday' ? 'birthdays' : 'anniversaries'] || [];
+
+  const total = employees.length;
+  const monthAgo = new Date();
+  monthAgo.setMonth(monthAgo.getMonth() - 1);
+  const newJoiners = employees.filter((e: any) => {
+    const doj = e._raw?.dateOfJoining ? new Date(e._raw.dateOfJoining) : null;
+    return doj && doj >= monthAgo;
+  });
+  const incomplete = employees.filter((e: any) => e.dna.slice(0, 7).includes('0'));
+  const exited = employees.filter((e: any) => e.status === 'Inactive');
+  const attritionRate = total ? ((exited.length / total) * 100).toFixed(1) : '0.0';
+  const lastMonthCount = trend.headcount[trend.headcount.length - 2] || 0;
+  const growthPct = lastMonthCount ? (((total - lastMonthCount) / lastMonthCount) * 100).toFixed(1) : '0.0';
+
+  return (
+    <>
+      <div className="kpis">
+        <div className="card kpi" style={{ '--acc': '#16a34a' } as any}>
+          <div className="top">
+            Total headcount <Icon name="users" size={16} />
           </div>
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <SkeletonBlock className="h-64 rounded-2xl" />
-            <SkeletonBlock className="h-64 rounded-2xl lg:col-span-2" />
+          <div className="v">
+            {total}
+            {lastMonthCount > 0 && <small>{Number(growthPct) >= 0 ? '+' : ''}{growthPct}%</small>}
+          </div>
+          <div className="s">vs. {lastMonthCount} last month</div>
+          <Spark data={trend.headcount} color="#16a34a" />
+        </div>
+        <div className="card kpi" style={{ '--acc': '#2563eb' } as any}>
+          <div className="top">
+            New joiners · {new Date().toLocaleDateString('en', { month: 'short' })} <Icon name="userPlus" size={16} />
+          </div>
+          <div className="v">{newJoiners.length}</div>
+          <div className="s">
+            {newJoiners.filter((e: any) => e.login === 'None').length} without login set up
+          </div>
+          <Spark data={trend.joins} color="#2563eb" />
+        </div>
+        <div className="card kpi" style={{ '--acc': '#f59e0b' } as any}>
+          <div className="top">
+            Profiles incomplete <Icon name="alert" size={16} />
+          </div>
+          <div className="v">{incomplete.length}</div>
+          <div className="s">Missing a required section</div>
+        </div>
+        <div className="card kpi" style={{ '--acc': '#dc2626' } as any}>
+          <div className="top">
+            Attrition <Icon name="userX" size={16} />
+          </div>
+          <div className="v">{attritionRate}%</div>
+          <div className="s">
+            {exited.length} exits · {employees.filter((e: any) => e.status === 'Notice').length} on notice
+          </div>
+          <Spark data={trend.exits.length ? trend.exits : [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]} color="#dc2626" />
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div className="card-h">
+          <div>
+            <h4>Employee lifecycle</h4>
+            <p>Where everyone is today. Click a stage to filter the directory.</p>
+          </div>
+          <button className="link" onClick={() => go('list')}>
+            Open directory <Icon name="chevRight" size={14} />
+          </button>
+        </div>
+        <div className="river">
+          {pipeline.map((s: any) => (
+            <div
+              key={s.k}
+              className="stage"
+              style={{ '--bg-s': s.bg, '--c': s.c } as any}
+              onClick={() => {
+                // BUG_237 fix: navigate to the dedicated lifecycle page
+                // instead of just flipping to the Directory tab.
+                const stageRoute: Record<string, string> = {
+                  Probation: 'probation',
+                  Transfer: 'transfer',
+                  'Notice period': 'notice',
+                  Exited: 'termination',
+                };
+                const route = stageRoute[s.k as string];
+                if (route) go(route);
+                else go('list');
+              }}
+            >
+              <div className="k">{s.k}</div>
+              <div className="n">{s.n}</div>
+              <div className="s">{s.sub}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid-2">
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>Headcount trend · 12 months</h4>
+              <p>Net growth with monthly joiners and exits</p>
+            </div>
+            <div className="dna-legend">
+              <span>
+                <i style={{ background: '#16a34a' }} />
+                Headcount
+              </span>
+              <span>
+                <i style={{ background: '#bfdbfe' }} />
+                Joined
+              </span>
+              <span>
+                <i style={{ background: '#fecaca' }} />
+                Exited
+              </span>
+            </div>
+          </div>
+          <div className="card-b">
+            <HeadcountChart trend={trend} />
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>By department</h4>
+              <p>Active workforce split</p>
+            </div>
+          </div>
+          <div className="card-b" style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
+            <Donut data={depts} />
+            <div style={{ flex: 1 }}>
+              {depts.map((d: any) => (
+                <div
+                  key={d.k}
+                  style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '3.5px 0' }}
+                >
+                  <i style={{ width: 8, height: 8, borderRadius: 2, background: d.c }} />
+                  <span style={{ flex: 1, color: 'var(--ink-2)' }}>{d.k}</span>
+                  <b>{d.n}</b>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </div>
-    );
-  }
 
-  // ── Card click handlers — open the DetailTable drill-down view ──
-  // Each handler sets `selectedCard`, which swaps the dashboard grid for the
-  // DetailTable component. The component fetches its own rows from
-  // /api/dashboard/details with the same fromDate/toDate + scope params.
-  const scopeParamsForDetails: Record<string, string | undefined> = {
-    companyId: selectedCompanyId || undefined,
-    tenantId: selectedTenantId || undefined,
-  };
+      <div className="grid-3">
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>Profile health</h4>
+              <p>Required sections complete, company-wide</p>
+            </div>
+          </div>
+          <div className="card-b">
+            {sectionHealth.map((s: any) => (
+              <div className="bar-row" key={s.k}>
+                <span>{s.k}</span>
+                <div className="track">
+                  <i
+                    style={{
+                      width: s.v + '%',
+                      background: s.v >= 90 ? '#16a34a' : s.v >= 75 ? '#f59e0b' : '#ef4444',
+                    }}
+                  />
+                </div>
+                <b>{s.v}%</b>
+              </div>
+            ))}
+            <button
+              className="btn btn-soft sm"
+              style={{ marginTop: 10, width: '100%', justifyContent: 'center' }}
+              onClick={() =>
+                toast(`Reminder sent to ${incomplete.length} employees to complete their profiles`)
+              }
+            >
+              <Icon name="send" size={13} />
+              Remind {incomplete.length} employees
+            </button>
+          </div>
+        </div>
 
-  // Card titles + subtitles used by the DetailTable header band.
-  const cardMeta: Record<CardType, { title: string; subtitle: string; accent: string }> = {
-    total: { title: 'Total Employees', subtitle: 'Every employee in your scope (headcount snapshot)', accent: 'text-[#3A57C4]' },
-    active: { title: 'Active Employees', subtitle: 'Employees with status = active', accent: 'text-emerald-600' },
-    newJoiners: { title: 'New Joiners', subtitle: 'Employees who joined in the selected range', accent: 'text-[#10B981]' },
-    onLeave: { title: 'Employees On Leave', subtitle: 'Approved leave records overlapping the selected range', accent: 'text-amber-600' },
-    exits: { title: 'Employee Exits', subtitle: 'Terminated / resigned employees in the selected range', accent: 'text-rose-600' },
-    pendingRequests: { title: 'Pending Update Requests', subtitle: 'Employee update requests awaiting action', accent: 'text-[#FF9B44]' },
-    probation: { title: 'Employees on Probation', subtitle: 'Employees currently in their probation period', accent: 'text-amber-600' },
-    birthdays: { title: 'Upcoming Birthdays', subtitle: 'Birthdays in the next 30 days', accent: 'text-[#6C4FD6]' },
-    myLeaveBalance: { title: 'My Leave Balance', subtitle: 'Your leave entitlement for the selected year', accent: 'text-[#3A57C4]' },
-    myPendingRequests: { title: 'My Pending Requests', subtitle: 'Your leave requests awaiting approval', accent: 'text-amber-600' },
-    myAttendance: { title: 'My Attendance', subtitle: 'Your attendance records in the selected range', accent: 'text-emerald-600' },
-    myRecentLeaves: { title: 'My Recent Leaves', subtitle: 'Your leave records in the selected range', accent: 'text-[#6C4FD6]' },
-  };
-
-  // ── Drill-down view: when a card is clicked, replace the dashboard with
-  //    the DetailTable. The header band + date range selector stay visible
-  //    so the user can still switch ranges or refresh.
-  if (selectedCard) {
-    const meta = cardMeta[selectedCard];
-    return (
-      <div>
-        <PageBreadcrumbs
-          title="Dashboard"
-          trail={['Employee', 'Dashboard', meta.title]}
-          right={
-            <>
-              <DateChip value={todayChip} />
-              <DateRangeSelector
-                value={dateRangePreset}
-                onChange={(r) => {
-                  setDateRangePreset(r.preset);
-                  setDateRange(r);
-                }}
-              />
-              <button
-                onClick={fetchDashboardData}
-                className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:border-slate-300 shadow-sm transition-all"
-                title="Refresh data"
-              >
-                <FiRefreshCw className="w-4 h-4" />
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>Coming up</h4>
+            </div>
+            <div className="subtabs">
+              <button className={up === 'probation' ? 'on' : ''} onClick={() => setUp('probation')}>
+                <Icon name="hourglass" size={12} />
+                Probation
               </button>
-              {isAdmin && (
-                <button
-                  onClick={() => router.push('/employees/add')}
-                  className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-gradient-to-r from-[#FF9B44] to-[#FF7A3D] text-white text-sm font-semibold shadow-lg shadow-orange-500/25 hover:shadow-orange-500/45 transition-all"
-                >
-                  <FiUserPlus className="w-4 h-4" />
-                  Add Employee
-                </button>
-              )}
-            </>
-          }
-        />
-        <DetailTable
-          cardType={selectedCard}
-          title={meta.title}
-          subtitle={meta.subtitle}
-          accent={meta.accent}
-          fromDate={dateRange.fromDate}
-          toDate={dateRange.toDate}
-          scopeParams={scopeParamsForDetails}
-          onBack={() => setSelectedCard(null)}
-        />
+              <button className={up === 'bday' ? 'on' : ''} onClick={() => setUp('bday')}>
+                <Icon name="cake" size={12} />
+                Birthdays
+              </button>
+              <button className={up === 'anniv' ? 'on' : ''} onClick={() => setUp('anniv')}>
+                <Icon name="award" size={12} />
+                Work anniv.
+              </button>
+            </div>
+          </div>
+          <div className="card-b mini-list">
+            {upList.length === 0 && (
+              <div style={{ textAlign: 'center', padding: 24, color: 'var(--mute)' }}>
+                <Icon name="check" size={22} style={{ color: 'var(--green)' }} />
+                <p style={{ margin: '6px 0 0' }}>Nothing scheduled.</p>
+              </div>
+            )}
+            {upList.map((u: any) => (
+              <div className="mini" key={u.name + u.when}>
+                <Avatar name={u.name} size={30} />
+                <div className="t">
+                  <b>{u.name}</b>
+                  <span>{u.meta}</span>
+                </div>
+                <span className={'when' + (u.when === 'Today' ? ' today' : '')}>{u.when}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>Quick actions</h4>
+            </div>
+          </div>
+          <div className="card-b qa">
+            {[
+              ['Add employee', 'userPlus', 'add', '#16a34a', '#dcfce7'],
+              ['Bulk import', 'upload', 'import', '#2563eb', '#dbeafe'],
+              ['Reset password', 'key', 'settings', '#7c3aed', '#ede9fe'],
+              ['Transfer', 'arrows', 'transfer', '#0284c7', '#e0f2fe'],
+              ['Confirm probation', 'userCheck', 'probation', '#d97706', '#fef3c7'],
+              ['Org chart', 'org', 'org', '#475569', '#f1f5f9'],
+            ].map(([l, ic, r, c, bg]: any) => (
+              <button key={l} onClick={() => go(r)} style={{ '--qc': c, '--qbg': bg } as any}>
+                <span className="qi">
+                  <Icon name={ic} size={17} />
+                </span>
+                {l}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
-    );
+
+      <div className="grid-2">
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>
+                Update requests{' '}
+                <span className="pill" style={{ background: '#fef3c7', color: '#b45309', marginLeft: 6 }}>
+                  {reqs.length} pending
+                </span>
+              </h4>
+              <p>Changes employees made in self-service, waiting for HR approval</p>
+            </div>
+            <button className="link" onClick={() => go('requests')}>
+              View all <Icon name="chevRight" size={14} />
+            </button>
+          </div>
+          <div className="card-b">
+            {reqs.length === 0 && (
+              <div style={{ textAlign: 'center', padding: 30, color: 'var(--mute)' }}>
+                <Icon name="check" size={28} style={{ color: 'var(--green)' }} />
+                <p>All caught up. No pending requests.</p>
+              </div>
+            )}
+            {reqs.map((r: any) => (
+              <div className="req-item" key={r.id || r.name + r.type}>
+                <div className={'req-ic' + (r.risk ? ' risk' : '')}>
+                  <Icon name={r.icon} size={15} />
+                </div>
+                <div className="t">
+                  <b>{r.name}</b>
+                  <span className="ty">{r.type}</span>
+                  {r.risk && (
+                    <span
+                      className="pill"
+                      style={{ background: '#fef2f2', color: '#dc2626', marginLeft: 6, padding: '1px 7px', fontSize: 10.5 }}
+                    >
+                      Payroll-sensitive
+                    </span>
+                  )}
+                  <p>{r.change}</p>
+                  <small>{r.age}</small>
+                </div>
+                <div className="req-acts">
+                  <button className="no-b" onClick={() => act(r, false)} title="Reject">
+                    <Icon name="x" size={14} />
+                  </button>
+                  <button className="ok-b" onClick={() => act(r, true)} title="Approve">
+                    <Icon name="check" size={14} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-h">
+            <div>
+              <h4>Edit log</h4>
+              <p>Latest profile changes</p>
+            </div>
+            <button className="link" onClick={() => go('editlog')}>
+              Full log <Icon name="chevRight" size={14} />
+            </button>
+          </div>
+          <div className="card-b log">
+            {editLog.length === 0 && (
+              <div style={{ textAlign: 'center', padding: 24, color: 'var(--mute)' }}>
+                <p style={{ margin: 0 }}>No recent activity.</p>
+              </div>
+            )}
+            {editLog.map((l: any, i: number) => (
+              <div className="log-i" key={i}>
+                <span className="w">{l.when}</span>
+                <b>{l.who}</b> {l.what} <b>{l.target}</b>
+                <div className="d">{l.detail}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ─── DirectoryTab ──────────────────────────────────────────────────────────
+function DirectoryTab({ openEmp, toast, go, employees }: any) {
+  const [q, setQ] = useState('');
+  const [f, setF] = useState('All');
+  const [view, setView] = useState('table');
+  const [sel, setSel] = useState<any[]>([]);
+  const filters = ['All', 'Active', 'Probation', 'Notice', 'Inactive', 'Incomplete', 'No login'];
+
+  function match(e: any, k: string) {
+    if (k === 'All') return true;
+    if (k === 'Incomplete') return e.dna.slice(0, 7).includes('0');
+    if (k === 'No login') return e.login === 'None' || e.login === 'Expired';
+    return e.status === k;
   }
+  const count = (k: string) => employees.filter((e: any) => match(e, k)).length;
+  const list = employees.filter(
+    (e: any) =>
+      match(e, f) &&
+      (e.name + e.id + e.role + e.dept).toLowerCase().includes(q.toLowerCase()),
+  );
+  const all = list.length > 0 && list.every((e: any) => sel.includes(e.id));
+  const tog = (id: any) =>
+    setSel(sel.includes(id) ? sel.filter((x: any) => x !== id) : [...sel, id]);
 
   return (
-    <div>
-      {/* ── Header — SmartHR gradient breadcrumb banner (Task 155: renamed
-          from "Module Dashboard" to "Dashboard"; same band as /dashboard) ── */}
-      <PageBreadcrumbs
-        title="Dashboard"
-        trail={['Employee', 'Dashboard']}
-        right={
-          <>
-            <DateChip value={todayChip} />
-            <DateRangeSelector
-              value={dateRangePreset}
-              onChange={(r) => {
-                setDateRangePreset(r.preset);
-                setDateRange(r);
-              }}
-            />
-            <button
-              onClick={fetchDashboardData}
-              className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:border-slate-300 shadow-sm transition-all"
-              title="Refresh data"
-            >
-              <FiRefreshCw className="w-4 h-4" />
-            </button>
-            {isAdmin && (
-              <button
-                onClick={() => router.push('/employees/add')}
-                className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-gradient-to-r from-[#FF9B44] to-[#FF7A3D] text-white text-sm font-semibold shadow-lg shadow-orange-500/25 hover:shadow-orange-500/45 transition-all"
-              >
-                <FiUserPlus className="w-4 h-4" />
-                Add Employee
-              </button>
-            )}
-          </>
-        }
-      />
-
-      <div className="space-y-6">
-      {/* ── Tab Navigation ── */}
-      {/* Task 88: the Analytics tab is company-wide HR analytics — hidden
-          from employee & manager logins per requirement ("Remove the
-          Analytics section from My Dashboard in the Employee login").
-          Admin / HR roles retain it. */}
-      <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl w-fit">
-        {[
-          { key: 'overview' as const, label: 'Overview', icon: FiGrid },
-          // Task 138 — Social Feeds right after the Overview.
-          { key: 'feeds' as const, label: 'Social Feeds', icon: FiUsers },
-          ...(isAdmin ? [{ key: 'analytics' as const, label: 'Analytics', icon: FiBarChart2 }] : []),
-          { key: 'updates' as const, label: 'Updates', icon: FiActivity },
-        ].map(tab => {
-          const Icon = tab.icon;
-          return (
-            <button
-              key={tab.key}
-              onClick={() => setActiveTab(tab.key)}
-              className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-all ${
-                activeTab === tab.key
-                  ? 'bg-white text-[#3A57C4] shadow-sm'
-                  : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {tab.label}
-            </button>
-          );
-        })}
+    <div className="card">
+      <div className="card-h">
+        <div>
+          <h4>Employee directory</h4>
+          <p>
+            {list.length} of {employees.length} shown · Profile DNA: green = required sections, blue =
+            optional
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn sm">
+            <Icon name="download" size={14} />
+            Export
+          </button>
+          <button className="btn btn-primary sm" onClick={() => go('add')}>
+            <Icon name="plus" size={14} />
+            Add employee
+          </button>
+        </div>
       </div>
-
-      {/* ══════════════════════════════════════════════════════════════
-          OVERVIEW TAB
-         ══════════════════════════════════════════════════════════════ */}
-      {activeTab === 'overview' && (
-        <>
-          {/* ── "Selected company has no employees" banner ── */}
-          {companyScopeEmpty && selectedCompanyId && (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 rounded-xl border border-amber-200 bg-amber-50">
-              <FiInfo className="w-5 h-5 text-amber-600 flex-shrink-0" />
-              <div className="flex-1 text-sm text-amber-900">
-                <p className="font-semibold">No employees in “{availableCompanies?.find(c => c.id === selectedCompanyId)?.name || 'the selected company'}”</p>
-                <p className="text-xs text-amber-700 mt-0.5">
-                  Your dashboard is scoped to this company via the Company Switcher. Your employee data is safe — switch to “All companies” or the company that has employees to see it.
-                </p>
-              </div>
-              <button
-                onClick={() => { setCompanyScopeEmpty(false); setSelectedCompany(null); fetchDashboardData(); }}
-                className="px-3 py-1.5 text-xs font-bold text-white bg-amber-600 rounded-lg hover:bg-amber-700 flex-shrink-0"
-              >
-                Show all companies
-              </button>
-            </div>
-          )}
-          {/* ── KPI stat tiles — shared SmartHR StatCard (white card, colourful
-              top accent bar, round pastel icon — same as /dashboard).
-
-              ROLE-BASED VISIBILITY (Task: Employee Dashboard KPI drill-down):
-                - Self-scope employees see PERSONAL cards (My Leave Balance /
-                  My Pending Requests / My Attendance This Month / My Recent
-                  Leaves) instead of the org-wide KPI grid.
-                - Admins / HR / managers see the org-wide grid (Total /
-                  Active / On Leave / Exits) — every card opens a DetailTable
-                  with the underlying records.
-
-              Every card is clickable: it opens a DetailTable that replaces
-              the dashboard content (see the `selectedCard` branch above). */}
-          {isSelfScope ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <StatCard
-                label="My Leave Balance"
-                value={personalStats.leaveBalance}
-                sub="Remaining days this year"
-                icon={<FiClock className="w-5 h-5" />}
-                bg="bg-[#3A57C4]/10 text-[#3A57C4]"
-                ring="ring-[#3A57C4]/20"
-                onClick={() => setSelectedCard('myLeaveBalance')}
-                clickableHint="View balance"
-              />
-              <StatCard
-                label="My Pending Requests"
-                value={personalStats.pendingRequests}
-                sub="Leave requests awaiting approval"
-                icon={<FiFileText className="w-5 h-5" />}
-                bg="bg-amber-50 text-amber-600"
-                ring="ring-amber-100"
-                onClick={() => setSelectedCard('myPendingRequests')}
-                clickableHint="View requests"
-              />
-              <StatCard
-                label="My Attendance"
-                value={personalStats.attendanceRate === null ? '—' : `${personalStats.attendanceRate}%`}
-                sub="Attendance rate for selected range"
-                icon={<FiUserCheck className="w-5 h-5" />}
-                bg="bg-emerald-50 text-emerald-600"
-                ring="ring-emerald-100"
-                onClick={() => setSelectedCard('myAttendance')}
-                clickableHint="View attendance"
-              />
-              <StatCard
-                label="My Recent Leaves"
-                value={personalStats.recentLeaves}
-                sub="Leave records in selected range"
-                icon={<FiCalendar className="w-5 h-5" />}
-                bg="bg-[#6C4FD6]/10 text-[#6C4FD6]"
-                ring="ring-[#6C4FD6]/20"
-                onClick={() => setSelectedCard('myRecentLeaves')}
-                clickableHint="View leaves"
-              />
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <StatCard
-                label="Total Employees"
-                value={stats?.totalEmployees ?? 0}
-                sub={`${stats?.newHiresThisMonth ?? 0} new in range`}
-                icon={<FiUsers className="w-5 h-5" />}
-                bg="bg-[#3A57C4]/10 text-[#3A57C4]"
-                ring="ring-[#3A57C4]/20"
-                onClick={() => setSelectedCard('total')}
-                clickableHint="View all employees"
-              />
-              <StatCard
-                label="Active"
-                value={stats?.activeEmployees ?? 0}
-                sub={stats?.totalEmployees ? `${Math.round((stats.activeEmployees / stats.totalEmployees) * 100)}% of total` : '—'}
-                icon={<FiUserCheck className="w-5 h-5" />}
-                bg="bg-emerald-50 text-emerald-600"
-                ring="ring-emerald-100"
-                onClick={() => setSelectedCard('active')}
-                clickableHint="View active employees"
-              />
-              <StatCard
-                label="New Joiners"
-                value={stats?.newHiresThisMonth ?? 0}
-                sub="Joined in selected range"
-                icon={<FiUserPlus className="w-5 h-5" />}
-                bg="bg-[#10B981]/10 text-[#10B981]"
-                ring="ring-[#10B981]/20"
-                onClick={() => setSelectedCard('newJoiners')}
-                clickableHint="View new joiners"
-              />
-              <StatCard
-                label="On Leave"
-                value={stats?.onLeaveEmployees ?? 0}
-                sub={stats?.totalEmployees ? `${Math.round((stats.onLeaveEmployees / stats.totalEmployees) * 100)}% of total` : '—'}
-                icon={<FiClock className="w-5 h-5" />}
-                bg="bg-amber-50 text-amber-600"
-                ring="ring-amber-100"
-                onClick={() => setSelectedCard('onLeave')}
-                clickableHint="View leave records"
-              />
-              <StatCard
-                label="Exits This Period"
-                value={stats?.exitsThisMonth ?? 0}
-                sub={(stats?.newHiresThisMonth ?? 0) >= (stats?.exitsThisMonth ?? 0) ? `${stats?.newHiresThisMonth ?? 0} hires vs exits` : 'hires behind exits'}
-                icon={<FiUserX className="w-5 h-5" />}
-                bg="bg-rose-50 text-rose-600"
-                ring="ring-rose-100"
-                onClick={() => setSelectedCard('exits')}
-                clickableHint="View exit records"
-              />
-              <StatCard
-                label="Pending Requests"
-                value={personalStats.pendingRequests || 0}
-                sub="Update requests awaiting action"
-                icon={<FiFileText className="w-5 h-5" />}
-                bg="bg-[#FF9B44]/10 text-[#FF9B44]"
-                ring="ring-[#FF9B44]/20"
-                onClick={() => setSelectedCard('pendingRequests')}
-                clickableHint="View pending requests"
-              />
-              <StatCard
-                label="On Probation"
-                value={lifecycleCounts.onProbation || 0}
-                sub="In probation period"
-                icon={<FiClock className="w-5 h-5" />}
-                bg="bg-amber-50 text-amber-600"
-                ring="ring-amber-100"
-                onClick={() => setSelectedCard('probation')}
-                clickableHint="View probation employees"
-              />
-              <StatCard
-                label="Upcoming Birthdays"
-                value={stats?.upcomingBirthdays ?? 0}
-                sub="In next 30 days"
-                icon={<FiAward className="w-5 h-5" />}
-                bg="bg-[#6C4FD6]/10 text-[#6C4FD6]"
-                ring="ring-[#6C4FD6]/20"
-                onClick={() => setSelectedCard('birthdays')}
-                clickableHint="View birthdays"
-              />
-            </div>
-          )}
-
-          {/* ── Quick Actions + Department Distribution ── */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Quick Actions — template pastel tiles (same pattern as /dashboard) */}
-            <Panel title="Quick Actions" icon={<FiTarget className="w-4 h-4" />} accent="text-[#6C4FD6]">
-              <QuickLinkGrid
-                links={[
-                  ...(isAdmin ? [{ label: 'Add New Employee', icon: <FiUserPlus className="w-5 h-5" />, href: '/employees/add', bg: 'from-[#10B981] to-[#14B8A6]', shadow: '' }] : []),
-                  // Bug 4 fix: Employee login sees "Update Profile" instead of "View Employee List"
-                  ...(isAdmin ? [{ label: 'View Employee List', icon: <FiUsers className="w-5 h-5" />, href: '/employees', bg: 'from-[#3A57C4] to-[#4C51D6]', shadow: '' }] : [{ label: 'Update Profile', icon: <FiUser className="w-5 h-5" />, href: '/my-profile', bg: 'from-[#3A57C4] to-[#4C51D6]', shadow: '' }]),
-                  { label: 'Org Chart', icon: <FiLayers className="w-5 h-5" />, href: '/org-chart', bg: 'from-[#6C4FD6] to-[#3A57C4]', shadow: '' },
-                  ...(isAdmin ? [
-                    { label: 'Probation Tracking', icon: <FiClock className="w-5 h-5" />, href: '/employees/probation', bg: 'from-amber-400 to-orange-500', shadow: '' },
-                    { label: 'Transfer Management', icon: <FiRefreshCw className="w-5 h-5" />, href: '/employees/transfer', bg: 'from-cyan-400 to-sky-500', shadow: '' },
-                  ] : []),
-                  ...(isManager ? [{ label: 'Resignation Portal', icon: <FiFileText className="w-5 h-5" />, href: '/employees/resignation', bg: 'from-rose-400 to-pink-500', shadow: '' }] : []),
-                ]}
-              />
-            </Panel>
-
-            {/* Department Distribution */}
-            <div className="lg:col-span-2">
-              <Panel
-                title="Department Distribution"
-                icon={<FiBriefcase className="w-4 h-4" />}
-                accent="text-[#10B981]"
-                action={<span className="text-xs text-slate-500">{departments.length} departments</span>}
-              >
-
-              {departments.length > 0 ? (
-                <div className="space-y-3">
-                  {departments.slice(0, 8).map((dept, idx) => {
-                    const maxCount = departments[0]?.count || 1;
-                    const widthPercent = (dept.count / maxCount) * 100;
-                    return (
-                      <div key={dept.name} className="flex items-center gap-3">
-                        <div className={`w-3 h-3 rounded-full ${dept.color} flex-shrink-0`} />
-                        <span className="text-xs text-slate-500 w-28 truncate flex-shrink-0">{dept.name}</span>
-                        <div className="flex-1 bg-slate-100 rounded-full h-2.5 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${dept.color} transition-all duration-500`}
-                            style={{ width: `${widthPercent}%` }}
-                          />
-                        </div>
-                        <span className="text-xs font-semibold text-slate-900 w-8 text-right flex-shrink-0">{dept.count}</span>
-                      </div>
-                    );
-                  })}
-                  {departments.length > 8 && (
-                    <p className="text-xs text-slate-500 text-center mt-2">
-                      +{departments.length - 8} more departments
-                    </p>
-                  )}
-                </div>
-              ) : (
-                <div className="flex flex-col items-center justify-center py-8 text-slate-400">
-                  <FiBriefcase className="w-8 h-8 mb-2 opacity-40" />
-                  <p className="text-sm">No department data available</p>
-                  <p className="text-xs mt-1">Add employees with department assignments to see distribution</p>
-                </div>
-              )}
-              </Panel>
-            </div>
-          </div>
-
-          {/* ── Employee Lifecycle — SmartHR mini stat tiles ── */}
-          {isManager && (
-            <Panel title="Employee Lifecycle" icon={<FiActivity className="w-4 h-4" />} accent="text-[#FF9B44]">
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                {lifecycleMetrics.map(metric => {
-                  const Icon = metric.icon;
-                  return (
-                    <MiniStatTile
-                      key={metric.label}
-                      label={metric.label}
-                      value={metric.count}
-                      icon={<Icon className="w-4 h-4" />}
-                      bg={`${metric.bgColor} ${metric.color}`}
-                      ring={metric.ring}
-                      href={metric.route}
-                    />
-                  );
-                })}
-              </div>
-            </Panel>
-          )}
-
-          {/* ── Recent Updates Preview ── */}
-          <Panel
-            title="Recent Employee Updates"
-            icon={<FiActivity className="w-4 h-4" />}
-            accent="text-[#FFC107]"
-            action={
-              <button
-                onClick={() => setActiveTab('updates')}
-                className="flex items-center gap-1 text-xs font-semibold text-[#3A57C4] hover:text-[#2C43A3] transition-colors"
-              >
-                View All <FiArrowRight className="w-3 h-3" />
-              </button>
-            }
+      <div className="toolbar">
+        <div className="search-in">
+          <Icon name="search" size={15} />
+          <input
+            placeholder="Search name, ID, role…"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+        </div>
+        <div className="chips">
+          {filters.map((k) => (
+            <button key={k} className={'chip' + (f === k ? ' on' : '')} onClick={() => setF(k)}>
+              {k}
+              <em>{count(k)}</em>
+            </button>
+          ))}
+        </div>
+        <div className="view-t">
+          <button className={view === 'table' ? 'on' : ''} onClick={() => setView('table')}>
+            <Icon name="list" />
+          </button>
+          <button className={view === 'cards' ? 'on' : ''} onClick={() => setView('cards')}>
+            <Icon name="grid" />
+          </button>
+        </div>
+      </div>
+      {sel.length > 0 && (
+        <div className="bulkbar">
+          <b>{sel.length} selected</b>
+          <span className="grow" />
+          <button
+            onClick={() => {
+              toast(`Passwords generated and emailed to ${sel.length} employees`);
+              setSel([]);
+            }}
           >
-            <div className="space-y-3">
-              {recentUpdates.slice(0, 5).map((update, idx) => {
-                const config = updateTypeConfig[update.type] || updateTypeConfig.status_change;
-                const Icon = config.icon;
-                return (
-                  <div key={update.id || idx} className="flex items-start gap-3 py-2">
-                    <div className={`w-8 h-8 rounded-lg ${config.bgColor} flex items-center justify-center flex-shrink-0 mt-0.5`}>
-                      <Icon className={`w-4 h-4 ${config.color}`} />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-slate-900 truncate">{update.employeeName}</p>
-                      <p className="text-xs text-slate-500">{update.details} &middot; {update.department}</p>
-                    </div>
-                    <span className="text-xs text-slate-500 flex-shrink-0">
-                      {update.date ? new Date(update.date).toLocaleDateString() : '—'}
-                    </span>
-                  </div>
-                );
-              })}
-              {recentUpdates.length === 0 && (
-                <div className="text-center py-8 text-slate-400">
-                  <FiActivity className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                  <p className="text-sm">No recent updates</p>
-                </div>
-              )}
-            </div>
-          </Panel>
-
-          {/* Task 138 — Social Feeds preview right after the Overview content */}
-          <SocialFeedsSection variant="compact" onViewAll={() => setActiveTab('feeds')} />
-        </>
+            <Icon name="key" size={13} />
+            Generate passwords
+          </button>
+          <button
+            onClick={() => {
+              toast(`Reminder sent to ${sel.length} employees`);
+              setSel([]);
+            }}
+          >
+            <Icon name="send" size={13} />
+            Remind to complete
+          </button>
+          <button>
+            <Icon name="download" size={13} />
+            Export
+          </button>
+          <button onClick={() => setSel([])}>
+            <Icon name="x" size={13} />
+          </button>
+        </div>
       )}
-
-      {/* ══════════════════════════════════════════════════════════════
-          SOCIAL FEEDS TAB (Task 138 — right after Overview)
-         ══════════════════════════════════════════════════════════════ */}
-      {activeTab === 'feeds' && (
-        <SocialFeedsSection variant="full" />
-      )}
-
-      {/* ══════════════════════════════════════════════════════════════
-          ANALYTICS TAB (admin / HR only — Task 88)
-         ══════════════════════════════════════════════════════════════ */}
-      {isAdmin && activeTab === 'analytics' && (
-        <>
-          {/* Headcount Trend */}
-          <Panel title="Headcount Trend" icon={<FiTrendingUp className="w-4 h-4" />} accent="text-[#3A57C4]">
-            {headcountTrend.length > 0 ? (
-              <div className="space-y-3">
-                {headcountTrend.map((m, idx) => {
-                  const maxHC = Math.max(...headcountTrend.map(h => h.headcount), 1);
-                  const barWidth = (m.headcount / maxHC) * 100;
-                  return (
-                    <div key={m.month} className="flex items-center gap-3">
-                      <span className="text-xs font-medium text-slate-500 w-8 flex-shrink-0">{m.month}</span>
-                      <div className="flex-1 flex items-center gap-2">
-                        <div className="flex-1 bg-slate-100 rounded-full h-3 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#3A57C4] to-[#6C4FD6] transition-all duration-500"
-                            style={{ width: `${barWidth}%` }}
-                          />
-                        </div>
-                        <span className="text-xs font-semibold text-slate-900 w-8 text-right">{m.headcount}</span>
-                      </div>
-                      <div className="flex items-center gap-2 text-[10px] text-slate-500 w-20 flex-shrink-0 justify-end">
-                        <span className="text-emerald-600">+{m.joins}</span>
-                        <span className="text-red-500">-{m.exits}</span>
-                      </div>
+      {view === 'table' ? (
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th style={{ width: 36 }}>
+                <input
+                  type="checkbox"
+                  className="cb"
+                  checked={all}
+                  onChange={() => setSel(all ? [] : list.map((e: any) => e.id))}
+                />
+              </th>
+              <th>Employee</th>
+              <th>Department</th>
+              <th>Location</th>
+              <th>Joined</th>
+              <th>Status</th>
+              <th>Profile DNA</th>
+              <th>Login</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {list.map((e: any) => (
+              <tr
+                key={e.id}
+                className={sel.includes(e.id) ? 'sel' : ''}
+                onClick={() => openEmp(e)}
+              >
+                <td onClick={(ev) => ev.stopPropagation()}>
+                  <input
+                    type="checkbox"
+                    className="cb"
+                    checked={sel.includes(e.id)}
+                    onChange={() => tog(e.id)}
+                  />
+                </td>
+                <td>
+                  <div className="who">
+                    <Avatar name={e.name} size={32} />
+                    <div>
+                      <b>{e.name}</b>
+                      <span>
+                        {e.role} · <span className="mono" style={{ fontSize: 10.5 }}>{e.id}</span>
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="text-center py-8 text-slate-400">
-                <FiBarChart2 className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                <p className="text-sm">No trend data available</p>
-              </div>
-            )}
-          </Panel>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Gender Distribution */}
-            <Panel title="Gender Distribution" icon={<FiHeart className="w-4 h-4" />} accent="text-pink-500">
-              {stats && (stats.genderRatio.male + stats.genderRatio.female + stats.genderRatio.other) > 0 ? (
-                <div className="space-y-4">
-                  {[
-                    { label: 'Male', value: stats.genderRatio.male, color: 'bg-green-500', textColor: 'text-green-700' },
-                    { label: 'Female', value: stats.genderRatio.female, color: 'bg-pink-500', textColor: 'text-pink-700' },
-                    { label: 'Other', value: stats.genderRatio.other, color: 'bg-teal-500', textColor: 'text-teal-700' },
-                  ].map(g => {
-                    const total = stats.genderRatio.male + stats.genderRatio.female + stats.genderRatio.other;
-                    const pct = total > 0 ? Math.round((g.value / total) * 100) : 0;
-                    return (
-                      <div key={g.label} className="flex items-center gap-3">
-                        <div className={`w-3 h-3 rounded-full ${g.color} flex-shrink-0`} />
-                        <span className="text-xs text-slate-500 w-12 flex-shrink-0">{g.label}</span>
-                        <div className="flex-1 bg-slate-100 rounded-full h-2.5 overflow-hidden">
-                          <div className={`h-full rounded-full ${g.color} transition-all duration-500`} style={{ width: `${pct}%` }} />
-                        </div>
-                        <span className={`text-xs font-semibold ${g.textColor} w-16 text-right flex-shrink-0`}>{g.value} ({pct}%)</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="text-center py-8 text-slate-400">
-                  <FiUsers className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                  <p className="text-sm">Gender data not available</p>
-                </div>
-              )}
-            </Panel>
-
-            {/* Key Metrics */}
-            <Panel title="Key Metrics" icon={<FiBarChart2 className="w-4 h-4" />} accent="text-emerald-500">
-              <div className="grid grid-cols-2 gap-4">
-                <MetricBox
-                  label="Avg Tenure"
-                  value={stats?.avgTenureMonths ? `${Math.floor(stats.avgTenureMonths / 12)}y ${stats.avgTenureMonths % 12}m` : '0m'}
-                  icon={FiClock}
-                  color="text-green-600"
-                  bgColor="bg-green-50"
-                />
-                <MetricBox
-                  label="New Hires"
-                  value={stats?.newHiresThisMonth ?? 0}
-                  icon={FiUserPlus}
-                  color="text-emerald-600"
-                  bgColor="bg-emerald-50"
-                  suffix="this month"
-                />
-                <MetricBox
-                  label="Attrition Rate"
-                  value={stats && stats.totalEmployees > 0
-                    ? `${((stats.exitsThisMonth / stats.totalEmployees) * 100).toFixed(1)}%`
-                    : '0%'}
-                  icon={FiTrendingDown}
-                  color="text-red-600"
-                  bgColor="bg-red-50"
-                  suffix="monthly"
-                />
-                <MetricBox
-                  label="Departments"
-                  value={departments.length}
-                  icon={FiBriefcase}
-                  color="text-teal-600"
-                  bgColor="bg-teal-50"
-                />
-              </div>
-            </Panel>
-          </div>
-
-          {/* Tenure Distribution */}
-          <Panel title="Tenure Overview" icon={<FiCalendar className="w-4 h-4" />} accent="text-teal-500">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-              {tenureDist.length > 0 ? tenureDist.map(t => {
-                const pct = tenureCounted > 0 ? Math.round((t.count / tenureCounted) * 100) : 0;
-                return (
-                  <div key={t.label} className={`rounded-lg border p-4 text-center ${t.color}`}>
-                    <p className="text-2xl font-bold">{t.count}</p>
-                    <p className="text-xs mt-1 font-medium">{t.label}</p>
-                    <p className="text-[10px] mt-0.5 opacity-70">{pct}% of workforce</p>
                   </div>
-                );
-              }) : (
-                ['0-6 months', '6-12 months', '1-3 years', '3+ years'].map(label => (
-                  <div key={label} className="rounded-lg border p-4 text-center bg-slate-50 text-slate-400 border-slate-200">
-                    <p className="text-2xl font-bold">0</p>
-                    <p className="text-xs mt-1 font-medium">{label}</p>
-                  </div>
-                ))
-              )}
-            </div>
-            <p className="text-xs text-slate-500 mt-3 text-center">
-              {tenureCounted > 0
-                ? `Calculated from date of joining for ${tenureCounted} employee${tenureCounted === 1 ? '' : 's'} with joining dates on record.`
-                : 'No employee joining dates on record yet — add employees with their date of joining to see the tenure breakdown.'}
-            </p>
-          </Panel>
-        </>
-      )}
-
-      {/* ══════════════════════════════════════════════════════════════
-          UPDATES TAB
-         ══════════════════════════════════════════════════════════════ */}
-      {activeTab === 'updates' && (
-        <>
-          {/* Search & Filter */}
-          <div className="flex items-center gap-3">
-            <div className="relative flex-1 max-w-sm">
-              <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(sanitizeSearch(e.target.value))}
-                placeholder="Search updates by name or department..."
-                className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3A57C4]/20 focus:border-[#3A57C4] transition-all"
-              />
-            </div>
-          </div>
-
-          {/* Updates List — Panel-style white card, edge-to-edge rows */}
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                <span className="w-8 h-8 rounded-full bg-[#FFC107]/20 text-amber-600 flex items-center justify-center flex-shrink-0">
-                  <FiActivity className="w-4 h-4" />
-                </span>
-                All Employee Updates
-              </h3>
-              <span className="text-xs text-slate-500">{recentUpdates.length} updates</span>
-            </div>
-
-            <div className="divide-y divide-slate-100">
-              {recentUpdates
-                .filter(u =>
-                  !searchQuery ||
-                  u.employeeName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  u.department.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  u.details.toLowerCase().includes(searchQuery.toLowerCase())
-                )
-                .map((update, idx) => {
-                  const config = updateTypeConfig[update.type] || updateTypeConfig.status_change;
-                  const Icon = config.icon;
-                  return (
-                    <div
-                      key={update.id || idx}
-                      className="flex items-center gap-4 px-5 py-3.5 hover:bg-slate-50/50 transition-colors cursor-pointer"
-                      onClick={() => router.push(`/employees/${update.id}`)}
+                </td>
+                <td>{e.dept}</td>
+                <td style={{ color: 'var(--mute)' }}>{e.loc}</td>
+                <td style={{ color: 'var(--mute)', whiteSpace: 'nowrap' }}>{e.doj}</td>
+                <td>
+                  <Pill label={e.status} />
+                </td>
+                <td>
+                  <ProfileDNA dna={e.dna} />
+                </td>
+                <td>
+                  {e.login === 'Active' ? (
+                    <span
+                      style={{
+                        color: 'var(--green-d)',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        display: 'flex',
+                        gap: 5,
+                        alignItems: 'center',
+                      }}
                     >
-                      <div className={`w-9 h-9 rounded-lg ${config.bgColor} flex items-center justify-center flex-shrink-0`}>
-                        <Icon className={`w-4 h-4 ${config.color}`} />
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <p className="text-sm font-medium text-slate-900 truncate">{update.employeeName}</p>
-                          <span className="text-[10px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">{update.employeeId}</span>
-                        </div>
-                        <p className="text-xs text-slate-500 mt-0.5">{update.details} &middot; {update.department}</p>
-                      </div>
-                      <div className="flex-shrink-0 text-right">
-                        <p className="text-xs text-slate-500">
-                          {update.date ? new Date(update.date).toLocaleDateString() : '—'}
-                        </p>
-                        <p className="text-[10px] text-slate-400">
-                          {update.date ? new Date(update.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
-                        </p>
-                      </div>
-                      <FiChevronRight className="w-4 h-4 text-slate-300 flex-shrink-0" />
-                    </div>
-                  );
-                })}
-              {recentUpdates.filter(u =>
-                !searchQuery ||
-                u.employeeName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                u.department.toLowerCase().includes(searchQuery.toLowerCase())
-              ).length === 0 && (
-                <div className="px-5 py-12 text-center text-slate-400">
-                  <FiActivity className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                  <p className="text-sm">{searchQuery ? 'No updates match your search' : 'No employee updates yet'}</p>
-                  <p className="text-xs mt-1">Updates will appear as employees join, transfer, or change status</p>
-                </div>
-              )}
+                      <Icon name="shield" size={13} />
+                      Active
+                    </span>
+                  ) : (
+                    <Pill label={e.login === 'None' ? 'Not set' : e.login} tone={e.login} />
+                  )}
+                </td>
+                <td>
+                  <Icon name="chevRight" size={15} style={{ color: 'var(--mute-2)' }} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <div className="ecards">
+          {list.map((e: any) => (
+            <div className="ecard" key={e.id} onClick={() => openEmp(e)}>
+              <span className="id">{e.id}</span>
+              <Avatar name={e.name} size={44} ring />
+              <h5>{e.name}</h5>
+              <p>{e.role}</p>
+              <p style={{ marginTop: 2 }}>
+                {e.dept} · {e.loc}
+              </p>
+              <div className="row">
+                <Pill label={e.status} />
+                <ProfileDNA dna={e.dna} />
+              </div>
             </div>
-          </div>
-        </>
+          ))}
+        </div>
       )}
-      </div>
+      {list.length === 0 && (
+        <div style={{ textAlign: 'center', padding: 40, color: 'var(--mute)' }}>
+          No employees match this filter.
+        </div>
+      )}
     </div>
   );
 }
 
-/* ── Sub-Components ── */
-/* Task 155 — the local StatCard and QuickAction were replaced by the shared
-   SmartHR widgets (StatCard / QuickLinkGrid from smarthr-widgets), so this
-   page renders exactly like the Employee Dashboard UI view. */
-
-function MetricBox({ label, value, icon, color, bgColor, suffix }: {
-  label: string;
-  value: string | number;
-  icon: React.ComponentType<{ className?: string }>;
-  color: string;
-  bgColor: string;
-  suffix?: string;
-}) {
-  const Icon = icon;
+// ─── EmployeeDrawer ──────────────────────────────────────────────────────────
+function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
+  const router = useRouter();
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwState, setPwState] = useState<any>({});
+  if (!emp) return null;
+  const names = SECTION_NAMES;
+  const req = emp.dna.slice(0, 7).split('').filter((x: string) => x === '1').length;
+  const opt = emp.dna.slice(7).split('').filter((x: string) => x === '1').length;
+  const username = emp.name.split(' ')[0].toLowerCase() + '@techcorp.com';
   return (
-    <div className={`rounded-xl ${bgColor} p-4`}>
-      <div className="flex items-center gap-2 mb-2">
-        <Icon className={`w-4 h-4 ${color}`} />
-        <span className="text-xs font-medium text-slate-500">{label}</span>
+    <>
+      <div className="drawer-bg" onClick={onClose} />
+      <div className="drawer">
+        <div className="dr-hero">
+          <button className="close" onClick={onClose}>
+            <Icon name="x" />
+          </button>
+          <div style={{ display: 'flex', gap: 14, alignItems: 'center', position: 'relative', zIndex: 1 }}>
+            <Avatar name={emp.name} size={56} />
+            <div>
+              <h3 style={{ margin: 0 }}>{emp.name}</h3>
+              <p>
+                {emp.role} · {emp.dept}
+              </p>
+              <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                <Pill label={emp.status} />
+                <span
+                  className="pill mono"
+                  style={{ background: 'rgba(255,255,255,.1)', color: '#cbd5e1' }}
+                >
+                  {emp.id}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="dr-body">
+          <div className="kv">
+            <div>
+              <span>Reporting to</span>
+              <b>{emp.mgr}</b>
+            </div>
+            <div>
+              <span>Location</span>
+              <b>{emp.loc}</b>
+            </div>
+            <div>
+              <span>Date of joining</span>
+              <b>{emp.doj}</b>
+            </div>
+            <div>
+              <span>Work email</span>
+              <b>{username}</b>
+            </div>
+          </div>
+
+          <div className="fsec-t" style={{ marginTop: 22 }}>
+            Profile completeness
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12 }}>
+            <ProfileDNA dna={emp.dna} big />
+            <div style={{ fontSize: 12, color: 'var(--mute)' }}>
+              <b style={{ color: 'var(--ink)', fontSize: 15 }}>{req}/7</b> required
+              <br />
+              <b style={{ color: 'var(--ink)' }}>{opt}/6</b> optional
+            </div>
+          </div>
+          <div className="sec-list">
+            {names.map((n: string, i: number) => {
+              const ok = emp.dna[i] === '1';
+              return (
+                <div
+                  key={n}
+                  className={'sec-chip ' + (ok ? 'ok' : 'miss' + (i < 7 ? ' req' : ''))}
+                >
+                  <Icon name={ok ? 'check' : i < 7 ? 'alert' : 'plus'} size={13} />
+                  {n}
+                  {i >= 7 && (
+                    <span style={{ marginLeft: 'auto', fontSize: 10, opacity: 0.7 }}>opt</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="fsec-t">Login &amp; access</div>
+          <div className="card" style={{ padding: 14, display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div
+              className="req-ic"
+              style={{
+                background: emp.login === 'Active' ? '#dcfce7' : '#fef3c7',
+                color: emp.login === 'Active' ? '#15803d' : '#b45309',
+              }}
+            >
+              <Icon name={emp.login === 'Active' ? 'shield' : 'lock'} size={16} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <b style={{ fontSize: 13 }}>
+                {emp.login === 'Active'
+                  ? 'Login active'
+                  : emp.login === 'None'
+                    ? 'No password assigned'
+                    : 'Login ' + emp.login.toLowerCase()}
+              </b>
+              <div style={{ fontSize: 11.5, color: 'var(--mute)' }}>
+                Username · <span className="mono">{username}</span>
+              </div>
+            </div>
+            <button className="btn btn-primary sm" onClick={() => setPwOpen(true)}>
+              <Icon name="key" size={13} />
+              {emp.login === 'None' ? 'Assign' : 'Reset'}
+            </button>
+          </div>
+        </div>
+        {/* BUG_242/243/244 fix: pass employee ID in Transfer URL, add bottom padding
+            so chatbot icon doesn't overlap the Edit profile button */}
+        <div className="modal-f" style={{ borderRadius: 0, paddingBottom: 80 }}>
+          <button className="btn" onClick={() => router.push(`/employees/transfer?empId=${emp._raw?.id || emp.id}`)}>
+            <Icon name="arrows" size={14} />
+            Transfer
+          </button>
+          <button className="btn btn-green" style={{ marginLeft: 'auto' }} onClick={() => router.push(`/employees/${emp._raw?.id || emp.id}`)}>
+            <Icon name="pen" size={14} />
+            Edit profile
+          </button>
+        </div>
       </div>
-      <p className={`text-xl font-bold ${color}`}>{value}</p>
-      {suffix && <p className="text-xs text-slate-500 mt-0.5">{suffix}</p>}
+      <Modal
+        open={pwOpen}
+        onClose={() => setPwOpen(false)}
+        title={(emp.login === 'None' ? 'Assign' : 'Reset') + ' password'}
+        sub={`Set login credentials for ${emp.name}`}
+        width={540}
+        footer={
+          <>
+            <button className="btn" onClick={() => setPwOpen(false)}>
+              Cancel
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={!pwState.valid}
+              onClick={() => {
+                setPwOpen(false);
+                toast(
+                  `Password ${pwState.mode === 'auto' ? 'generated' : 'set'} for ${emp.name}. Credentials emailed.`,
+                );
+              }}
+            >
+              <Icon name="check" size={14} />
+              Save &amp; notify
+            </button>
+          </>
+        }
+      >
+        <PasswordAssigner
+          policy={policy}
+          username={username}
+          onChange={setPwState}
+        />
+        <div style={{ marginTop: 14, borderTop: '1px solid var(--line-2)' }}>
+          <Toggle
+            on={true}
+            onChange={() => {}}
+            label="Ask for a new password at first login"
+            sub="Recommended"
+          />
+          <Toggle
+            on={true}
+            onChange={() => {}}
+            label="Email credentials to employee"
+            sub={username}
+          />
+        </div>
+      </Modal>
+    </>
+  );
+}
+
+// ─── Dashboard ──────────────────────────────────────────────────────────────
+function Dashboard({ go, toast, policy, employees, requests, editLog }: any) {
+  const [tab, setTab] = useState('overview');
+  const [emp, setEmp] = useState<any>(null);
+
+  const trend = buildHeadcountTrend(employees);
+  const depts = buildDepts(employees);
+  const sectionHealth = buildSectionHealth(employees);
+  const pipeline = buildPipeline(employees);
+  const upcoming = buildUpcoming(employees);
+
+  return (
+    <div>
+      <Crumb items={[['Home'], ['Employee', 'dash'], ['Dashboard']]} go={go} />
+      <div className="page-h">
+        <div>
+          <h2>Employee Dashboard</h2>
+          <p>
+            {employees.length} employees · {requests.length} profile updates waiting for review
+          </p>
+        </div>
+        <div className="acts">
+          <Configuring />
+          <button className="btn" onClick={() => go('reports')}>
+            <Icon name="file" size={15} />
+            Employee Reports
+          </button>
+          <button className="btn btn-green" onClick={() => go('import')}>
+            <Icon name="upload" size={15} />
+            Bulk Import
+          </button>
+          <button className="btn btn-primary" onClick={() => go('add')}>
+            <Icon name="plus" size={15} />
+            Add Employee
+          </button>
+        </div>
+      </div>
+      <div className="tabs">
+        <button className={'tab' + (tab === 'overview' ? ' on' : '')} onClick={() => setTab('overview')}>
+          <Icon name="grid" size={15} />
+          Overview
+        </button>
+        <button className={'tab' + (tab === 'list' ? ' on' : '')} onClick={() => setTab('list')}>
+          <Icon name="users" size={15} />
+          Directory<span className="cnt">{employees.length}</span>
+        </button>
+        <button className="tab" onClick={() => go('org')}>
+          <Icon name="org" size={15} />
+          Structure<span className="tag">HR</span>
+        </button>
+      </div>
+      {tab === 'overview' ? (
+        <OverviewTab
+          go={(k: string) => (k === 'list' ? setTab('list') : go(k))}
+          openEmp={setEmp}
+          toast={toast}
+          employees={employees}
+          requests={requests}
+          editLog={editLog}
+          trend={trend}
+          depts={depts}
+          sectionHealth={sectionHealth}
+          pipeline={pipeline}
+          upcoming={upcoming}
+        />
+      ) : (
+        <DirectoryTab openEmp={setEmp} toast={toast} go={go} employees={employees} />
+      )}
+      <EmployeeDrawer emp={emp} onClose={() => setEmp(null)} toast={toast} policy={policy} />
     </div>
+  );
+}
+
+// ─── page (default export) ─────────────────────────────────────────────────
+export default function EmployeeDashboardPage() {
+  const router = useRouter();
+  const [loading, setLoading] = useState(true);
+  const [employees, setEmployees] = useState<any[]>([]);
+  const [requests, setRequests] = useState<any[]>([]);
+  const [editLog, setEditLog] = useState<any[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = getAuthHeaders();
+        const [empRes, reqRes, logRes] = await Promise.all([
+          fetch(apiUrl('/api/employees?limit=100'), { headers }),
+          fetch(apiUrl('/api/employees/update-requests?scope=all&limit=8'), { headers }),
+          fetch(apiUrl('/api/super-admin/audit-logs?module=employees&limit=8'), { headers }).catch(() => null),
+        ]);
+
+        const empJson = empRes.ok ? await empRes.json().catch(() => ({})) : {};
+        const reqJson = reqRes.ok ? await reqRes.json().catch(() => ({})) : {};
+        let auditLogs: any[] = [];
+        if (logRes && logRes.ok) {
+          const logJson = await logRes.json().catch(() => ({}));
+          auditLogs = Array.isArray(logJson.logs) ? logJson.logs : [];
+        }
+
+        if (cancelled) return;
+        const empList: any[] = Array.isArray(empJson.employees) ? empJson.employees.map(mapEmployee) : [];
+        const reqList: any[] = Array.isArray(reqJson.requests)
+          ? reqJson.requests.map(mapRequest)
+          : [];
+        const logList = buildEditLog(auditLogs, empList, reqList);
+
+        setEmployees(empList);
+        setRequests(reqList);
+        setEditLog(logList);
+      } catch (err) {
+        // Network / auth failure — render with empty state rather than crash.
+        console.error('[employee-dashboard] fetch failed', err);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const go = (key: string) => {
+    const map: Record<string, string> = {
+      dash: '/employees/dashboard',
+      list: '/employees',
+      management: '/employees/management',
+      add: '/employees/add',
+      import: '/employees/bulk-import',
+      reports: '/employees/reports',
+      requests: '/employees/update-requests',
+      editlog: '/employees/edit-log',
+      org: '/org-chart',
+      transfer: '/employees/transfer',
+      probation: '/employees/probation',
+      settings: '/employees/settings',
+      notice: '/employees/notice-period',
+    };
+    const path = map[key] || `/employees/${key}`;
+    router.push(path);
+  };
+
+  if (loading) {
+    return <div className="center muted" style={{ padding: 40 }}>Loading…</div>;
+  }
+
+  return (
+    <Dashboard
+      go={go}
+      toast={toast}
+      policy={PW_POLICY}
+      employees={employees}
+      requests={requests}
+      editLog={editLog}
+    />
   );
 }

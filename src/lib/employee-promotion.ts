@@ -39,7 +39,8 @@ export async function maybePromoteToActiveEmployee(
 ): Promise<PromotionResult> {
   const rows = await db.$queryRawUnsafe(
     `SELECT "id","candidateEmail","candidateName","employeeId","backgroundCheckStatus","onboardingStatus",
-            "actualJoiningDate","joiningDate","startDate","joinedFinalizedAt","jobApplicationId"
+            "actualJoiningDate","joiningDate","startDate","joinedFinalizedAt","jobApplicationId",
+            "joiningConfirmed"
        FROM "PreboardingCandidate" WHERE "id"=$1 LIMIT 1`,
     preboardingCandidateId,
   ).catch(() => []) as any[];
@@ -50,8 +51,13 @@ export async function maybePromoteToActiveEmployee(
   const employeeLinked = Boolean(pb.employeeId);
 
   // Joining gate: HR confirmed the actual joining date, or the configured
-  // joining/effective date has arrived.
-  const joinedConfirmed = Boolean(pb.actualJoiningDate) || Boolean(opts?.confirmJoining);
+  // joining/effective date has arrived. Honors ALL three confirmation sources:
+  //   • actualJoiningDate (Joining Formalities "confirm-joined" with a date)
+  //   • joiningConfirmed  (Candidate Profile "Confirm Joining" action — the
+  //     360° screen's button; previously ignored, which made HR's confirm
+  //     click a no-op for this gate)
+  //   • opts.confirmJoining (in-process callers)
+  const joinedConfirmed = Boolean(pb.actualJoiningDate) || Boolean(pb.joiningConfirmed) || Boolean(opts?.confirmJoining);
   const effRaw = pb.actualJoiningDate || pb.joiningDate || pb.startDate;
   const eff = effRaw ? new Date(effRaw) : null;
   const dateArrived = eff && !isNaN(eff.getTime()) ? dayStart(eff) <= dayStart(new Date()) : false;

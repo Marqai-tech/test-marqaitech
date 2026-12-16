@@ -6,12 +6,14 @@ import { isTestPlatformHost } from '@/lib/tenant-filter';
 import { validateEmail, validatePhone } from '@/lib/validators';
 import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
 import { resolveRecruitmentConfig } from '@/lib/recruitment-workflow';
-import { ensureJobApprovalColumns, releaseLegacyPendingApprovals } from '@/lib/job-approval';
+import { ensureJobApprovalColumns, releaseLegacyPendingApprovals, releaseDueScheduledPostings } from '@/lib/job-approval';
 
 // Release postings stranded by the removed job-posting approval flow once per
 // process (idempotent SQL — a no-op when no rows are stuck in pending_approval).
+// Fix-6: also flips 'scheduled' postings whose go-live moment has arrived.
 function releaseStrandedPendingPostings(db: Record<string, any>): void {
   releaseLegacyPendingApprovals(db).catch(() => null);
+  releaseDueScheduledPostings(db).catch(() => null);
 }
 
 function corsHeaders() {
@@ -129,6 +131,53 @@ export async function GET(request: Request) {
     const where: Record<string, unknown> = tenantWhere(decodedRec, request);
     if (status) where.status = status;
     if (departmentId) where.departmentId = departmentId;
+    const isRecruiterView = decodedRec.role === 'recruiter' && !!decodedRec.userId;
+
+    const loadSchedulingData = async () => {
+      const interviewApplicationWhere = {
+        status: 'interview',
+        ...(isRecruiterView ? { recruiterId: decodedRec.userId } : {}),
+      };
+      const [schedulingJobs, existingInterviews] = await Promise.all([
+        db.jobPosting.findMany({
+          where: { ...where, applications: { some: interviewApplicationWhere } },
+          select: {
+            id: true,
+            title: true,
+            interviewPlan: true,
+            department: { select: { id: true, name: true } },
+            applications: {
+              where: interviewApplicationWhere,
+              select: { id: true, candidateName: true, candidateEmail: true, status: true },
+              orderBy: { appliedDate: 'desc' },
+            },
+          },
+          orderBy: { postedDate: 'desc' },
+        }),
+        db.interview.findMany({
+          where: {
+            jobApplication: {
+              status: 'interview',
+              jobPosting: where,
+              ...(isRecruiterView ? { recruiterId: decodedRec.userId } : {}),
+            },
+          },
+          select: { id: true, jobApplicationId: true, date: true, status: true, round: true },
+          orderBy: { date: 'desc' },
+        }),
+      ]);
+
+      return NextResponse.json(
+        { jobPostings: schedulingJobs, interviews: existingInterviews },
+        { headers: corsHeaders() },
+      );
+    };
+
+    // HR/admin scheduling skips schema migration checks used by the full
+    // dashboard endpoint; no recruiter columns are needed for this query.
+    if (searchParams.get('view') === 'scheduling' && !isRecruiterView) {
+      return await loadSchedulingData();
+    }
 
     // ─── 2026-12 recruiter ownership scoping ───
     // Column guards run for EVERY role: the admin view also selects
@@ -142,7 +191,6 @@ export async function GET(request: Request) {
     // Recruiters only see postings created from requisitions assigned to them,
     // and only the applications stamped with their user id. HR/Admin keep the
     // full company view.
-    const isRecruiterView = decodedRec.role === 'recruiter' && !!decodedRec.userId;
     if (isRecruiterView) {
       try {
         const myReqs = await db.$queryRawUnsafe(
@@ -159,6 +207,10 @@ export async function GET(request: Request) {
         ];
       } catch { /* un-synced DB — recruiter sees nothing rather than everything */ }
     }
+
+    // The recruiter path needs its requisition ownership filter populated
+    // first; all other users returned above before schema checks and metrics.
+    if (searchParams.get('view') === 'scheduling') return await loadSchedulingData();
 
     const [jobPostings, total] = await Promise.all([
       db.jobPosting.findMany({
@@ -469,10 +521,21 @@ export async function POST(request: Request) {
         await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "requisitionId" TEXT`);
         const freshPosting = await db.jobPosting.findUnique({ where: { id: jobPostingId }, select: { requisitionId: true } }).catch(() => null);
         const reqId = (freshPosting as any)?.requisitionId || null;
-        if (reqId) {
+        // Legacy back-link: postings linked only via Requisition.jobPostingId
+        // (no JobPosting.requisitionId) must stamp the recruiter too.
+        let effectiveReqId = reqId;
+        if (!effectiveReqId) {
+          const legacyRow = await db.$queryRawUnsafe(
+            `SELECT "id", "assignedRecruiterId" FROM "Requisition" WHERE "jobPostingId" = $1 LIMIT 1`,
+            jobPostingId,
+          ).catch(() => []) as Array<{ id: string; assignedRecruiterId: string | null }>;
+          if (legacyRow[0]?.assignedRecruiterId) applicationRecruiterId = legacyRow[0].assignedRecruiterId || null;
+          effectiveReqId = legacyRow[0]?.id || null;
+        }
+        if (effectiveReqId && !applicationRecruiterId) {
           const reqRow = await db.$queryRawUnsafe(
             `SELECT "assignedRecruiterId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
-            reqId,
+            effectiveReqId,
           ).catch(() => []) as any[];
           applicationRecruiterId = reqRow[0]?.assignedRecruiterId || null;
         }

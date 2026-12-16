@@ -1,472 +1,303 @@
 'use client';
-
-/**
- * /employees/update-requests
- *
- * Employee profile-update workflow inbox:
- *   - My Requests   — requests the current employee submitted
- *   - Approvals     — requests waiting for MY approval (current tier)
- *   - All           — every request (admins)
- * Plus a "Request Change" modal to submit a profile-change request.
- * Low-risk fields apply immediately; high-risk fields route through the
- * configured approval chain (/employees/approval-config).
- */
-import { useCallback, useEffect, useState } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
-  FiArrowLeft, FiPlus, FiRefreshCw, FiCheck, FiX, FiInbox, FiSend, FiClock, FiCheckCircle, FiXCircle, FiChevronDown, FiUserCheck, FiZap,
-} from 'react-icons/fi';
-import toast from 'react-hot-toast';
-import { useRouter } from 'next/navigation';
-import { useAuthStore } from '@/store/authStore';
-import { getToken } from '@/lib/token-storage';
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
+  Grid, Section, Radio, Check, Tabs, SearchBox, Dropzone, Timeline, toast, getAuthHeaders, apiUrl,
+} from '@/components/emp-ui';
+import '../emp-styles.css';
 
-function getAuthHeaders() {
-  const token = getToken() || (typeof window !== 'undefined' ? useAuthStore.getState().token : null);
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+function fmtName(e: any): string {
+  if (!e) return '—';
+  return e.name || `${e.firstName || ''} ${e.lastName || ''}`.trim() || '—';
+}
+function fmtDate(d: any): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-// Editable fields (matches the API's FIELD_SENSITIVITY classification)
-const REQUESTABLE_FIELDS: { field: string; label: string; category: string }[] = [
-  { field: 'phone', label: 'Phone Number', category: 'Contact (applies directly)' },
-  { field: 'address', label: 'Address', category: 'Contact (applies directly)' },
-  { field: 'city', label: 'City', category: 'Contact (applies directly)' },
-  { field: 'state', label: 'State', category: 'Contact (applies directly)' },
-  { field: 'zipCode', label: 'ZIP Code', category: 'Contact (applies directly)' },
-  { field: 'country', label: 'Country', category: 'Contact (applies directly)' },
-  { field: 'personalEmail', label: 'Personal Email', category: 'Contact (applies directly)' },
-  { field: 'emergencyContactName', label: 'Emergency Contact Name', category: 'Contact (applies directly)' },
-  { field: 'emergencyContactPhone', label: 'Emergency Contact Phone', category: 'Contact (applies directly)' },
-  // Task 139 — firstName / lastName / dateOfBirth are LOCKED for self-service
-  // (direct AND request) — contact HR/Admin. Original Birthday is requestable.
-  { field: 'originalBirthday', label: 'Original Birthday (birthday wishes)', category: 'Personal (approval required)' },
-  { field: 'gender', label: 'Gender', category: 'Personal (approval required)' },
-  { field: 'maritalStatus', label: 'Marital Status', category: 'Personal (approval required)' },
-  { field: 'nationality', label: 'Nationality', category: 'Personal (approval required)' },
-  { field: 'bankName', label: 'Bank Name', category: 'Financial (approval required)' },
-  { field: 'bankAccountNo', label: 'Bank Account Number', category: 'Financial (approval required)' },
-  { field: 'bankIfscCode', label: 'Bank IFSC Code', category: 'Financial (approval required)' },
-  { field: 'panNumber', label: 'PAN Number', category: 'KYC (approval required)' },
-  { field: 'aadhaarNumber', label: 'Aadhaar Number', category: 'KYC (approval required)' },
-  { field: 'taxId', label: 'Tax ID', category: 'KYC (approval required)' },
+// ─── New Request categories (from zip design) ───
+const F = (f: string, v: string, by: string, o: any = {}) => ({ f, v, by, ...o });
+const STATES = ['Andhra Pradesh','Karnataka','Kerala','Maharashtra','Tamil Nadu','Telangana','Delhi','Gujarat','West Bengal','Uttar Pradesh'];
+const BANKS = ['HDFC Bank','ICICI Bank','State Bank of India','Axis Bank','Kotak Mahindra Bank','Yes Bank','Canara Bank','Bank of Baroda'];
+const RELATIONS = ['Father','Mother','Spouse','Sibling','Son','Daughter','Friend','Other'];
+const REQ_CATS = [
+  { k: 'Set by HR', ic: 'briefcase', by: 'HR', src: 'Add Employee · entered by HR',
+    note: 'Corrections only — HR checks the change against your offer letter and appointment records.', doc: 'Offer letter or supporting proof (optional)',
+    fields: [F('First Name','—','HR',{major:true}),F('Last Name','—','HR',{major:true}),F('Personal Email ID','—','HR',{major:true}),F('Date of Joining','—','HR',{major:true}),F('Employment Type','Permanent','HR',{major:true,opts:['Permanent','Contract','Intern','Trainee','Consultant','Part-time']}),F('Department','—','HR',{major:true}),F('Designation','—','HR',{major:true}),F('Reporting Manager','—','HR',{major:true}),F('Company / Legal Entity','—','HR',{major:true}),F('Branch / Work Location','—','HR',{major:true}),F('Work Email ID','—','HR',{major:true}),F('Grade','—','HR',{major:true})] },
+  { k: 'Personal Details', ic: 'user', by: 'You', src: 'ESS onboarding · Personal section',
+    doc: 'Proof for DOB / marital status / nationality changes (required if those are changed)',
+    fields: [F('Middle Name','—','You'),F('Date of Birth','—','You',{major:true}),F('Gender','—','You',{opts:['Female','Male','Non-binary','Prefer not to say']}),F('Marital Status','—','You',{major:true,opts:['Single','Married','Divorced','Widowed']}),F('Spouse Name','—','You'),F('Nationality','Indian','You',{major:true,opts:['Indian','Other']}),F("Father's Name",'—','You'),F('Mobile Number','—','You')] },
+  { k: 'Identification', ic: 'idcard', by: 'You', src: 'ESS onboarding · Identification details',
+    doc: 'Updated Aadhaar / PAN card copy (required)',
+    fields: [F('Aadhaar Number','—','You',{major:true}),F('Name as on Aadhaar','—','You',{major:true}),F('PAN Number','—','You',{major:true}),F('Name as on PAN','—','You',{major:true}),F('Voter ID','—','You'),F('Driving Licence','—','You')] },
+  { k: 'Address', ic: 'building', by: 'You', src: 'ESS onboarding · Address section',
+    doc: 'Address proof — rent agreement / utility bill',
+    fields: [F('Current Address Line 1','—','You'),F('Current Address Line 2','—','You'),F('City','—','You'),F('State','—','You',{opts:STATES}),F('PIN Code','—','You'),F('Residence Type','—','You',{opts:['Owned','Rented','With family','PG / Hostel']}),F('Permanent Address','—','You')] },
+  { k: 'Bank Details', ic: 'briefcase', by: 'You', src: 'ESS onboarding · Bank section',
+    doc: 'Cancelled cheque / passbook (required)',
+    fields: [F('Account Holder Name','—','You',{major:true}),F('Bank Name','—','You',{major:true,opts:BANKS}),F('Account Type','Savings','You',{major:true,opts:['Savings','Salary','Current']}),F('Account Number','—','You',{major:true}),F('IFSC Code','—','You',{major:true}),F('UPI ID','—','You')] },
+  { k: 'Emergency Contact', ic: 'phone', by: 'You', src: 'ESS onboarding · Emergency section',
+    fields: [F('Contact Name','—','You'),F('Relationship','—','You',{opts:RELATIONS}),F('Phone Number','—','You'),F('Alternate Phone','—','You')] },
+  { k: 'Health', ic: 'shield', by: 'You', src: 'ESS onboarding · Health section',
+    fields: [F('Blood Group','—','You',{opts:['A+','A−','B+','B−','O+','O−','AB+','AB−']}),F('Height (cm)','—','You'),F('Weight (kg)','—','You'),F('Physically Challenged','No','You',{opts:['No','Yes']}),F('Known Allergies','None declared','You')] },
+  { k: 'Statutory', ic: 'file', by: 'You', src: 'ESS onboarding · Statutory section',
+    doc: 'Previous PF statement / nomination form',
+    fields: [F('UAN','—','You',{major:true}),F('Previous PF Account No.','—','You',{major:true}),F('ESI IP Number','Not applicable','You'),F('Professional Tax State','—','You',{opts:STATES}),F('Tax Regime','New Regime','You',{opts:['New Regime','Old Regime']}),F('PF / Gratuity Nominee','—','You',{major:true})] },
+  { k: 'Overseas', ic: 'link', by: 'You', src: 'ESS onboarding · Overseas section (optional)',
+    doc: 'Passport first & last page',
+    fields: [F('Passport Number','—','You',{major:true}),F('Passport Expiry Date','—','You'),F('Place of Issue','—','You'),F('Visa / Work Permit','None on record','You')] },
 ];
 
-interface ApprovalStep { id: string; tier: number; approverType: string; approverName?: string; status: string; comments?: string | null; actedAt?: string | null }
-interface UpdateRequest {
-  id: string; fieldName: string; fieldLabel?: string; category: string;
-  oldValue?: string; newValue?: string; reason?: string;
-  status: string; currentTier: number; requestedAt?: string;
-  approvalSteps?: ApprovalStep[];
-  employee?: { id: string; firstName: string; lastName: string; employeeId: string };
-}
+// ─── New Request Form ───
+function NewRequestForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit: (q: any) => void }) {
+  const [cat, setCat] = useState(REQ_CATS[0].k);
+  const c = REQ_CATS.find(x => x.k === cat)!;
+  const [vals, setVals] = useState<any>({});
+  const [rem, setRem] = useState('');
+  const [ack, setAck] = useState(false);
+  const hrCats = REQ_CATS.filter(x => x.by === 'HR');
+  const youCats = REQ_CATS.filter(x => x.by === 'You');
+  const picked = c.fields.filter((x: any) => vals[x.f]?.on && vals[x.f]?.v);
+  const changes = picked.map((x: any) => [x.f, x.v, vals[x.f].v]);
+  const major = picked.some((x: any) => x.major) || c.by === 'HR';
+  const ok = changes.length > 0 && ack;
+  const set = (f: string, patch: any) => setVals((v: any) => ({ ...v, [f]: { ...v[f], ...patch } }));
 
-function statusBadge(status: string) {
-  const map: Record<string, string> = {
-    pending: 'thb-badge thb-badge-warning',
-    approved: 'thb-badge thb-badge-success',
-    applied: 'thb-badge thb-badge-success',
-    rejected: 'thb-badge thb-badge-error',
-    cancelled: 'thb-badge thb-badge-info',
-  };
-  return map[status] || 'thb-badge thb-badge-info';
-}
-
-// Task 158 — human-readable view for SECTION payloads (Experience /
-// Achievements / Documents / Verification / Health) on the approval cards.
-const SECTION_FIELDS = new Set(['experience', 'achievements', 'documents', 'verification', 'health']);
-function SectionPayloadView({ section, value, current }: { section: string; value?: string; current?: string }) {
-  const pretty = (raw?: string): string => {
-    if (!raw) return '—';
-    try {
-      const parsed = JSON.parse(raw);
-      if (section === 'verification' || section === 'health') {
-        const obj = section === 'verification' ? parsed : (parsed.current ?? parsed);
-        return Object.entries(obj || {}).map(([k, v]) => `${k}: ${String(v ?? '—')}`).join(' | ') || '—';
-      }
-      const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
-      if (!entries.length) return 'No entries';
-      return entries.map((e: Record<string, unknown>, i: number) => {
-        if (section === 'experience') return `${i + 1}. ${e.company} — ${e.designation} (${String(e.startDate).slice(0, 10)} → ${e.isCurrent ? 'current' : String(e.endDate).slice(0, 10)})`;
-        if (section === 'achievements') return `${i + 1}. ${e.title}${e.issuer ? ` (${e.issuer})` : ''}`;
-        return `${i + 1}. ${e.name} (${e.type})`;
-      }).join('\n');
-    } catch { return raw.slice(0, 200); }
-  };
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2.5 text-xs">
-      <div className="rounded-lg bg-slate-50 px-3 py-2"><span className="text-[10px] text-thb-text-muted block mb-0.5">Current</span><span className="text-thb-text-secondary whitespace-pre-line line-clamp-4">{pretty(current)}</span></div>
-      <div className="rounded-lg bg-teal-50/60 px-3 py-2"><span className="text-[10px] text-thb-text-muted block mb-0.5">Requested</span><span className="text-teal-800 font-medium whitespace-pre-line">{pretty(value)}</span></div>
-    </div>
-  );
-}
-
-// Left-edge status bar color (distinct from Requisition's emerald — My Approvals
-// uses a color-coded bar so status is scannable at a glance).
-function diffBarColor(status: string): string {
-  if (status === 'approved' || status === 'applied') return 'bg-emerald-500';
-  if (status === 'rejected') return 'bg-red-500';
-  if (status === 'cancelled') return 'bg-slate-400';
-  return 'bg-amber-500';
-}
-function initialsOf(first?: string, last?: string): string {
-  const a = (first || '').trim().charAt(0).toUpperCase();
-  const b = (last || '').trim().charAt(0).toUpperCase();
-  return (a + b) || '?';
-}
-
-function RequestCard({ r, canAct, onAct }: { r: UpdateRequest; canAct: boolean; onAct: (id: string, action: 'approve' | 'reject') => void }) {
-  const [open, setOpen] = useState(false);
-  const bar = diffBarColor(r.status);
-  const inits = initialsOf(r.employee?.firstName, r.employee?.lastName);
-  return (
-    // Diff-style card: [4px color bar] [body] — visually distinct from the
-    // Requisition dashboard's master-detail list.
-    <div className="thb-card overflow-hidden flex">
-      <div className={`w-1 shrink-0 ${bar}`} aria-hidden />
-      <div className="flex-1 p-3 min-w-0">
-        {/* Top row: avatar · field chip · requester · spacer · status · toggle */}
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-full bg-gradient-to-br from-teal-500 to-emerald-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0" title={r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : ''}>{inits}</div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[10px] font-semibold border border-teal-100">{r.fieldLabel || r.fieldName}</span>
-              {r.employee && (
-                <span className="text-[11px] text-thb-text-secondary truncate">{r.employee.firstName} {r.employee.lastName} · <span className="font-mono">{r.employee.employeeId}</span></span>
-              )}
-            </div>
-            <p className="text-[10px] text-thb-text-muted mt-0.5">{r.requestedAt ? new Date(r.requestedAt).toLocaleString() : ''}</p>
-          </div>
-          <span className={statusBadge(r.status)}>{r.status}</span>
-          <button onClick={() => setOpen(!open)} className="p-1 rounded-md text-slate-400 hover:bg-slate-100" title="Toggle approval chain"><FiChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? 'rotate-180' : ''}`} /></button>
+    <Card title="New update request" sub="Only the details captured during your onboarding are shown — pick a section, tick the fields to change and enter the new value">
+      <Section title="1 · What do you want to change?">
+        <div style={{ fontSize: 12, color: '#64748b', marginBottom: 8 }}><span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 7px', borderRadius: 20, fontSize: 10.5, fontWeight: 700, marginRight: 6 }}>HR</span>Entered by HR when your record was created</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8, marginBottom: 14 }}>
+          {hrCats.map(x => (
+            <button key={x.k} onClick={() => setCat(x.k)} style={{ border: cat === x.k ? '1px solid #16a34a' : '1px solid #e2e8f0', background: cat === x.k ? '#f0fdf4' : '#fff', borderRadius: 10, padding: 12, textAlign: 'left', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6, fontFamily: 'inherit' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><Icon name={x.ic} size={17} />{x.fields.some((f: any) => f.major) && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 9.5, fontWeight: 700, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '0 5px', borderRadius: 10 }}><Icon name="shield" size={10} />HR approval</span>}</div>
+              <b style={{ fontSize: 12.5 }}>{x.k}</b><span style={{ fontSize: 11, color: '#64748b' }}>{x.fields.length} fields</span>
+            </button>
+          ))}
         </div>
-
-        {SECTION_FIELDS.has(r.fieldName) ? (
-          <SectionPayloadView section={r.fieldName} value={r.newValue} current={r.oldValue} />
-        ) : (
-          // Diff layout: old (struck, muted) → arrow → new (teal, bold)
-          <div className="mt-2.5 flex items-center gap-2 flex-wrap text-xs">
-            <div className="rounded-md bg-slate-50 px-2.5 py-1.5 border border-slate-100 min-w-0">
-              <span className="text-[9px] text-thb-text-muted uppercase tracking-wide block mb-0.5">Current</span>
-              <span className="text-thb-text-secondary line-through decoration-slate-300 break-all">{r.oldValue || '—'}</span>
-            </div>
-            <span className="text-teal-600 text-sm font-bold">→</span>
-            <div className="rounded-md bg-teal-50/70 px-2.5 py-1.5 border border-teal-100 min-w-0">
-              <span className="text-[9px] text-teal-600 uppercase tracking-wide block mb-0.5">Requested</span>
-              <span className="text-teal-900 font-semibold break-all">{r.newValue || '—'}</span>
-            </div>
+        <div style={{ fontSize: 12, color: '#64748b', marginBottom: 8 }}><span style={{ background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0', padding: '1px 7px', borderRadius: 20, fontSize: 10.5, fontWeight: 700, marginRight: 6 }}>You</span>Filled by you in the onboarding profile (ESS)</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8 }}>
+          {youCats.map(x => (
+            <button key={x.k} onClick={() => setCat(x.k)} style={{ border: cat === x.k ? '1px solid #16a34a' : '1px solid #e2e8f0', background: cat === x.k ? '#f0fdf4' : '#fff', borderRadius: 10, padding: 12, textAlign: 'left', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6, fontFamily: 'inherit' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><Icon name={x.ic} size={17} />{x.fields.some((f: any) => f.major) && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 9.5, fontWeight: 700, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '0 5px', borderRadius: 10 }}><Icon name="shield" size={10} />HR</span>}</div>
+              <b style={{ fontSize: 12.5 }}>{x.k}</b><span style={{ fontSize: 11, color: '#64748b' }}>{x.fields.length} fields</span>
+            </button>
+          ))}
+        </div>
+      </Section>
+      <Section title={`2 · ${c.k}`} sub={c.src}
+        right={<span style={{ display: 'inline-flex', alignItems: 'center', height: 20, padding: '0 8px', borderRadius: 10, fontSize: 10.5, fontWeight: 700, background: c.by === 'HR' ? '#eff6ff' : '#f0fdf4', color: c.by === 'HR' ? '#1d4ed8' : '#15803d', border: `1px solid ${c.by === 'HR' ? '#bfdbfe' : '#bbf7d0'}` }}>{c.by === 'HR' ? 'Entered by HR' : 'Filled by you'}</span>}>
+        {c.by === 'HR' && <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', background: '#fefce8', border: '1px solid #fef3c7', borderRadius: 8, padding: 10, fontSize: 12.5, color: '#854d0e', marginBottom: 12 }}><Icon name="shield" size={15} /><div><b>These were set by HR during onboarding.</b> {c.note}</div></div>}
+        <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, overflow: 'hidden' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '22px 1.1fr 1fr 1.3fr', gap: 12, alignItems: 'center', padding: '9px 12px', fontSize: 11, color: '#64748b', fontWeight: 600, background: '#f8faf9', borderBottom: '1px solid #e2e8f0' }}>
+            <span /><span>Field</span><span>Value on record</span><span>Requested Value</span>
           </div>
-        )}
-
-        {/* Reason quoted */}
-        {r.reason && (
-          <div className="mt-2 flex items-start gap-1.5 text-[11px] text-thb-text-muted">
-            <span className="text-teal-500 font-bold leading-none mt-px">"</span>
-            <span className="italic">{r.reason}</span>
-          </div>
-        )}
-
-        {open && (
-          <div className="mt-2.5 border-t border-thb-border pt-2 space-y-1">
-            {(r.approvalSteps || []).sort((a, b) => a.tier - b.tier).map((s) => (
-              <div key={s.id} className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="text-thb-text-secondary">Tier {s.tier} · {s.approverName || s.approverType}</span>
-                <span className={s.status === 'approved' ? 'text-emerald-600' : s.status === 'rejected' ? 'text-red-500' : s.status === 'pending' ? 'text-amber-600' : 'text-slate-400'}>
-                  {s.status}{s.actedAt ? ` · ${new Date(s.actedAt).toLocaleDateString()}` : ''}{s.comments ? ` · "${s.comments}"` : ''}
-                </span>
+          {c.fields.map((x: any) => {
+            const s = vals[x.f] || {};
+            return (
+              <div key={x.f} style={{ display: 'grid', gridTemplateColumns: '22px 1.1fr 1fr 1.3fr', gap: 12, alignItems: 'center', padding: '9px 12px', borderBottom: '1px solid #f1f5f9', background: s.on ? '#f6fbf8' : 'transparent' }}>
+                <span onClick={() => set(x.f, { on: !s.on })} style={{ cursor: 'pointer', width: 16, height: 16, border: s.on ? '1px solid #16a34a' : '1px solid #cbd5e1', borderRadius: 4, background: s.on ? '#16a34a' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
+                <b style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6 }}>{x.f}{x.major && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 9.5, fontWeight: 700, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '0 5px', borderRadius: 10 }}><Icon name="shield" size={9} />HR</span>}</b>
+                <span style={{ color: '#64748b', fontSize: 12.5 }}>{x.v}</span>
+                {x.opts ? (
+                  <select disabled={!s.on} value={s.v || ''} onChange={e => set(x.f, { v: e.target.value })} style={{ height: 32, border: '1px solid #e2e8f0', borderRadius: 6, padding: '0 8px', fontSize: 13, background: '#fff', color: '#0f172a', outline: 'none', fontFamily: 'inherit', opacity: s.on ? 1 : 0.5 }}>
+                    <option value="" disabled>Select</option>
+                    {x.opts.filter(o => o !== x.v).map(o => <option key={o}>{o}</option>)}
+                  </select>
+                ) : (
+                  <input disabled={!s.on} type={/Date of|Expiry/.test(x.f) ? 'date' : 'text'} value={s.v || ''} placeholder={s.on ? 'New value' : '—'} onChange={e => set(x.f, { v: /IFSC|PAN|Name as on/.test(x.f) ? e.target.value.toUpperCase() : e.target.value })} style={{ height: 32, border: '1px solid #e2e8f0', borderRadius: 6, padding: '0 8px', fontSize: 13, background: '#fff', color: '#0f172a', outline: 'none', fontFamily: 'inherit', opacity: s.on ? 1 : 0.5 }} />
+                )}
               </div>
-            ))}
-          </div>
-        )}
-
-        {/* Action buttons — teal accent (NOT emerald like Requisition) */}
-        {canAct && r.status === 'pending' && (
-          <div className="flex items-center gap-2 mt-2.5">
-            <button onClick={() => onAct(r.id, 'approve')} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-teal-600 text-white text-[11px] font-medium hover:bg-teal-700 transition-colors"><FiCheck className="w-3 h-3" /> Approve</button>
-            <button onClick={() => onAct(r.id, 'reject')} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-50 text-red-600 text-[11px] font-medium hover:bg-red-100 transition-colors"><FiX className="w-3 h-3" /> Reject</button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// Task 139 — profile-photo approval queue (HR/Admin confirm employee photos)
-function PhotoApprovals() {
-  const [rows, setRows] = useState<Array<Record<string, unknown>>>([]);
-  const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch('/api/employees/avatar-approvals', { headers: getAuthHeaders() });
-      const data = await res.json();
-      setRows(data.pending || []);
-    } catch { /* keep empty */ } finally { setLoading(false); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
-
-  const act = async (employeeId: string, action: 'approve' | 'reject') => {
-    let comment = '';
-    if (action === 'approve') comment = window.prompt('Note for the employee? (optional)') || '';
-    else {
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        comment = window.prompt('Rejection reason (required):') || '';
-        if (comment.trim()) break;
-        if (window.confirm('A rejection reason is required. Cancel?')) return;
-      }
-    }
-    try {
-      const res = await fetch('/api/employees/avatar-approvals', {
-        method: 'POST', headers: getAuthHeaders(),
-        body: JSON.stringify({ employeeId, action, comment: comment || undefined }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed');
-      toast.success(`Photo ${action}d — the employee has been notified`);
-      void load();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed');
-    }
-  };
-
-  return (
-    <div className="space-y-3">
-      <p className="text-xs text-thb-text-muted">Profile photos submitted by employees. Nothing goes public until you confirm — approving replaces the current photo; rejecting keeps it.</p>
-      {loading ? (
-        <div className="py-10 text-center text-sm text-thb-text-muted">Loading…</div>
-      ) : rows.length === 0 ? (
-        <div className="py-10 text-center text-sm text-thb-text-muted">No photos waiting for approval.</div>
-      ) : (
-        rows.map((r) => (
-          <div key={String(r.employeeId)} className="flex items-center gap-3 p-3.5 rounded-xl border border-thb-border bg-white">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={String(r.pendingAvatar)} alt={String(r.name)} className="w-12 h-12 rounded-full object-cover border-2 border-amber-300" />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold text-thb-text-primary truncate">{String(r.name)}{r.employeeCode ? ` · ${String(r.employeeCode)}` : ''}</p>
-              <p className="text-xs text-thb-text-muted truncate">{String(r.designation || r.department || r.email || '')}</p>
-              <p className="text-[11px] text-amber-600">Submitted {r.submittedAt ? new Date(String(r.submittedAt)).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'recently'}</p>
-            </div>
-            <button onClick={() => act(String(r.employeeId), 'approve')} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 text-white text-xs font-semibold hover:bg-emerald-600">Approve</button>
-            <button onClick={() => act(String(r.employeeId), 'reject')} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 text-red-600 border border-red-200 text-xs font-semibold hover:bg-red-100">Reject</button>
-          </div>
-        ))
-      )}
-    </div>
-  );
-}
-
-function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const [employees, setEmployees] = useState<Array<{ id: string; name: string; code: string }>>([]);
-  const [employeeId, setEmployeeId] = useState('');
-  const [field, setField] = useState('');
-  const [newValue, setNewValue] = useState('');
-  const [reason, setReason] = useState('');
-  const [saving, setSaving] = useState(false);
-  const { user: authUser } = useAuthStore();
-  const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(authUser?.role || '');
-
-  useEffect(() => {
-    (async () => {
-      try {
-        // Task 139 — employees can only raise changes for THEMSELVES (the
-        // picker showed every employee in the tenant). Admins keep the picker.
-        if (!isAdmin) {
-          const me = await fetch('/api/users/profile', { headers: getAuthHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-          const emp = (me?.employee || {}) as Record<string, unknown>;
-          const own = { id: String(emp.id || ''), name: `${String(emp.firstName || '')} ${String(emp.lastName || '')}`.trim() || 'My profile', code: String(emp.employeeId || '') };
-          setEmployees(own.id ? [own] : []);
-          setEmployeeId(own.id);
-          return;
-        }
-        const res = await fetch('/api/employees?limit=500', { headers: getAuthHeaders() });
-        const data = await res.json();
-        const list = (data.employees || data.data || []) as Array<{ id: string; firstName?: string; lastName?: string; employeeId?: string }>;
-        const mapped = list.map((e) => ({ id: e.id, name: `${e.firstName || ''} ${e.lastName || ''}`.trim() || 'Unnamed', code: e.employeeId || '' }));
-        setEmployees(mapped);
-        if (mapped.length === 1) setEmployeeId(mapped[0].id);
-      } catch { /* ignore */ }
-    })();
-  }, []);
-
-  const submit = async () => {
-    if (!employeeId || !field || !newValue.trim()) { toast.error('Employee, field, and new value are required'); return; }
-    setSaving(true);
-    try {
-      const res = await fetch('/api/employees/update-requests', {
-        method: 'POST', headers: getAuthHeaders(),
-        body: JSON.stringify({ employeeId, fieldName: field, newValue: newValue.trim(), reason: reason || undefined }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to submit');
-      toast.success(data.message || 'Request submitted');
-      onDone();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed');
-    } finally { setSaving(false); }
-  };
-
-  const groups = [...new Set(REQUESTABLE_FIELDS.map((f) => f.category))];
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
-      <div className="bg-white rounded-xl shadow-xl w-full max-w-md" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-5 py-4 border-b border-thb-border"><h3 className="font-semibold text-sm">Request Profile Change</h3><button onClick={onClose}><FiX className="w-5 h-5 text-slate-400" /></button></div>
-        <div className="p-5 space-y-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Employee *</label>
-            {isAdmin ? (
-              <select value={employeeId} onChange={(e) => setEmployeeId(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm bg-white">
-              <option value="">Select employee…</option>
-              {employees.map((e) => <option key={e.id} value={e.id}>{e.name}{e.code ? ` · ${e.code}` : ''}</option>)}
-              </select>
-            ) : (
-              <input type="text" value="Your own profile" disabled className="w-full px-3 py-2 border rounded-lg text-sm bg-slate-50 text-slate-500" />
-            )}
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Field *</label>
-            <select value={field} onChange={(e) => setField(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm bg-white">
-              <option value="">Select field…</option>
-              {groups.map((g) => (
-                <optgroup key={g} label={g}>
-                  {REQUESTABLE_FIELDS.filter((f) => f.category === g).map((f) => <option key={f.field} value={f.field}>{f.label}</option>)}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-          <div><label className="block text-xs font-medium text-slate-600 mb-1">New Value *</label><input value={newValue} onChange={(e) => setNewValue(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm" /></div>
-          <div><label className="block text-xs font-medium text-slate-600 mb-1">Reason</label><textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} className="w-full px-3 py-2 border rounded-lg text-sm" /></div>
-          <p className="text-[10px] text-slate-400">Low-risk contact fields apply immediately. High-risk fields (personal / financial / KYC) route through the configured approval chain.</p>
+            );
+          })}
         </div>
-        <div className="flex justify-end gap-3 px-5 py-4 border-t"><button onClick={onClose} className="px-4 py-2 text-sm text-slate-600">Cancel</button><button onClick={submit} disabled={saving} className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">{saving ? 'Submitting…' : 'Submit Request'}</button></div>
+      </Section>
+      <Section title="3 · Remarks for the reviewer">
+        <Textarea value={rem} onChange={(e: any) => setRem(e.target.value)} placeholder="Why is this change needed?" />
+        <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5 }} onClick={() => setAck(!ack)}>
+          <span style={{ width: 16, height: 16, border: ack ? '1px solid #16a34a' : '1px solid #cbd5e1', borderRadius: 4, background: ack ? '#16a34a' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{ack && <Icon name="check" size={11} stroke={3} />}</span>
+          I confirm the new details are correct and match my documents.
+        </div>
+      </Section>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderTop: '1px solid #f1f5f9', marginTop: 12 }}>
+        <span style={{ fontSize: 11, color: '#64748b' }}>{changes.length ? <><b>{changes.length}</b> field{changes.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> Manager → applied on approval</>}</span>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Btn onClick={onCancel}>Cancel</Btn>
+          <Btn variant="primary" icon="send" disabled={!ok} onClick={() => onSubmit({ id: `UR-${Date.now()}`, cat, date: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }), s: 'Pending', major, changes, remarks: rem || '—' })}>Submit Request</Btn>
+        </div>
       </div>
-    </div>
+    </Card>
   );
 }
 
 export default function UpdateRequestsPage() {
-  const router = useRouter();
-  const { user } = useAuthStore();
-  const [scope, setScope] = useState<'mine' | 'inbox' | 'all' | 'photos'>('inbox');
-  const [requests, setRequests] = useState<UpdateRequest[]>([]);
+  const [tab, setTab] = useState('All');
+  const [sel, setSel] = useState(0);
+  const [search, setSearch] = useState('');
+  const [reqs, setReqs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showNew, setShowNew] = useState(false);
-  const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(user?.role || '');
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [mode, setMode] = useState<string | null>(null);
+  const [decision, setDecision] = useState('');
+  const [comments, setComments] = useState('');
+  const [effectiveFrom, setEffectiveFrom] = useState('');
+  const [acting, setActing] = useState(false);
 
-  const load = useCallback(async (s: 'mine' | 'inbox' | 'all' | 'photos') => {
-    if (s === 'photos') return; // photo tab has its own data loader
+  const fetchReqs = useCallback(() => {
     setLoading(true);
-    try {
-      const res = await fetch(`/api/employees/update-requests?scope=${s}`, { headers: getAuthHeaders() });
-      const data = await res.json();
-      setRequests(data.requests || []);
-    } catch { toast.error('Failed to load requests'); } finally { setLoading(false); }
+    fetch(apiUrl('/api/employees/update-requests?scope=all&limit=50'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { setReqs(d.requests || d.data || d.items || []); setLoading(false); })
+      .catch(() => setLoading(false));
   }, []);
 
-  useEffect(() => { if (scope !== 'photos') load(scope); }, [scope, load]);
+  useEffect(() => { fetchReqs(); }, [fetchReqs, refreshKey]);
+  useEffect(() => { setDecision(''); setComments(''); setEffectiveFrom(''); }, [sel]);
 
-  const act = async (id: string, action: 'approve' | 'reject') => {
-    // Task 88 (spec rule 4): a rejection reason is MANDATORY — the employee
-    // is notified with it and needs it to correct and resubmit.
-    let comments = '';
-    if (action === 'approve') {
-      comments = window.prompt('Comments for this approval? (optional)') || '';
-    } else {
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        comments = window.prompt('Rejection reason (required):') || '';
-        if (comments.trim()) break;
-        if (window.confirm('A rejection reason is required. Cancel the rejection?')) return;
-      }
-    }
+  const norm = useMemo(() => reqs.map((r: any) => {
+    const empName = fmtName(r.employee || r);
+    const empId = r.employee?.employeeId || r.employeeId || r.id || '';
+    const empDept = r.employee?.department?.name || r.department || '—';
+    // The API stores changes as individual field requests (fieldName + oldValue + newValue)
+    // Map them to the [field, oldVal, newVal] tuple format the UI expects
+    const changes = r.fieldName
+      ? [[r.fieldLabel || r.fieldName, r.oldValue || '—', r.newValue || '—']]
+      : Array.isArray(r.changes)
+        ? r.changes.map((c: any) => Array.isArray(c) ? c : [c.field || c.fieldName, c.oldValue || c.old || '—', c.newValue || c.new || '—'])
+        : [];
+    return {
+      id: r.id,
+      emp: { name: empName, id: empId, dept: empDept },
+      cat: r.category || r.type || r.fieldName || 'Profile Update',
+      date: fmtDate(r.requestedAt || r.createdAt || r.date),
+      s: r.status || 'Pending',
+      major: r.majorChange || r.requiresApproval || false,
+      changes,
+      doc: r.documentId || r.supportingDocument || r.document || r.doc || '',
+      remarks: r.reason || r.remarks || '',
+    };
+  }), [reqs]);
+
+  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending','pending','applied'].includes(r.s)).length, Approved: norm.filter(r => ['Approved','approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected','rejected'].includes(r.s)).length, All: norm.length }), [norm]);
+  const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => { const ls = x.s.toLowerCase(); if (tab === 'Pending') return ls === 'pending' || ls === 'applied'; return ls === tab.toLowerCase(); }); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
+  const r = list[sel] || list[0];
+
+  const submitDecision = async () => {
+    if (!r) return; if (!decision) { toast('Please select a decision', 'red'); return; }
+    setActing(true);
     try {
-      const res = await fetch(`/api/employees/update-requests/${id}`, {
-        method: 'PATCH', headers: getAuthHeaders(),
-        body: JSON.stringify({ action, comments }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed');
-      toast.success(data.message || `Request ${action}d`);
-      load(scope);
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed');
-    }
+      const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: decision === 'Approve' ? 'approve' : 'reject', comments, effectiveFrom }) });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
+      toast(decision === 'Approve' ? 'Approved · employee master updated' : 'Rejected · employee notified');
+      setDecision(''); setComments(''); setEffectiveFrom(''); setRefreshKey(k => k + 1);
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); } finally { setActing(false); }
   };
 
-  const tabs: { key: 'mine' | 'inbox' | 'all' | 'photos'; label: string; icon: React.ReactNode }[] = [
-    { key: 'inbox', label: 'My Approvals', icon: <FiInbox className="w-3.5 h-3.5" /> },
-    { key: 'mine', label: 'My Requests', icon: <FiSend className="w-3.5 h-3.5" /> },
-    ...(isAdmin ? [{ key: 'all' as const, label: 'All Requests', icon: <FiClock className="w-3.5 h-3.5" /> }] : []),
-    ...(isAdmin ? [{ key: 'photos' as const, label: 'Photo Approvals', icon: <FiUserCheck className="w-3.5 h-3.5" /> }] : []),
-  ];
-
   return (
-    <div className="p-3 sm:p-4 space-y-2.5 max-w-5xl mx-auto">
-      {/* Compact header — same scale as Requisition dashboard */}
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <button onClick={() => router.push('/employees')} className="p-1.5 rounded-lg border border-thb-border hover:bg-slate-50" title="Back to employees"><FiArrowLeft className="w-3.5 h-3.5" /></button>
-          <div>
-            <h1 className="text-base font-semibold text-thb-text-primary leading-tight">My Approvals</h1>
-            <p className="text-[11px] text-thb-text-muted mt-0.5">Profile-change requests and their approval progress.</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <button onClick={() => load(scope)} className="p-1.5 rounded-lg border border-thb-border hover:bg-slate-50" title="Refresh"><FiRefreshCw className="w-3.5 h-3.5" /></button>
-          <button onClick={() => setShowNew(true)} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 text-white rounded-lg text-[11px] font-medium hover:bg-teal-700 transition-colors"><FiPlus className="w-3.5 h-3.5" /> Request Change</button>
-        </div>
-      </div>
-
-      {/* Task 139 — self-service tips (kept; slightly tighter) */}
-      {scope === 'mine' && (
-        <div className="rounded-lg border border-sky-200 bg-sky-50 p-2.5 text-[11px] text-sky-900 space-y-0.5">
-          <p className="font-bold flex items-center gap-1.5"><FiZap className="w-3 h-3" /> Tips — what you can change yourself</p>
-          <p><span className="font-semibold">Direct (no approval):</span> phone, personal email, addresses, emergency contacts, interests, technical skills, experience entries, achievements, family details — edit them on My Profile and they save immediately.</p>
-          <p><span className="font-semibold">Needs HR/Admin approval:</span> the "Request Change" fields below (bank, KYC, gender, marital status, nationality, Original Birthday…) plus your profile photo (Employee → Update Requests → Photo Approvals is where HR confirms it).</p>
-          <p><span className="font-semibold">Locked:</span> first name, last name and Date of Birth — contact HR/Admin to change these.</p>
-        </div>
-      )}
-
-      {/* Tab pills with counts — teal active (distinct from Requisition's green) */}
-      <div className="flex gap-1.5 bg-white border border-thb-border rounded-lg p-1 w-fit">
-        {tabs.map((t) => {
-          const active = scope === t.key;
-          const cnt = active ? requests.length : null;
-          return (
-            <button key={t.key} onClick={() => setScope(t.key)} className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-medium transition-colors ${active ? 'bg-teal-600 text-white' : 'text-thb-text-secondary hover:bg-slate-50'}`}>
-              {t.icon} {t.label}
-              {cnt !== null && <span className={`px-1.5 py-px rounded-full text-[9px] font-bold ${active ? 'bg-white/25 text-white' : 'bg-slate-100 text-thb-text-secondary'}`}>{cnt}</span>}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Summary stat chips — same pattern as Requisition dashboard */}
-      {scope !== 'photos' && (
-        <div className="grid grid-cols-4 gap-2">
-          <div className="thb-card px-2.5 py-1.5 flex items-center justify-between"><span className="text-[9px] text-thb-text-muted uppercase tracking-wide">Total</span><span className="text-sm font-bold text-thb-text-primary">{requests.length}</span></div>
-          <div className="thb-card px-2.5 py-1.5 flex items-center justify-between"><span className="text-[9px] text-thb-text-muted uppercase tracking-wide">Pending</span><span className="text-sm font-bold text-amber-600">{requests.filter(r => r.status === 'pending').length}</span></div>
-          <div className="thb-card px-2.5 py-1.5 flex items-center justify-between"><span className="text-[9px] text-thb-text-muted uppercase tracking-wide">Approved</span><span className="text-sm font-bold text-emerald-600">{requests.filter(r => r.status === 'approved' || r.status === 'applied').length}</span></div>
-          <div className="thb-card px-2.5 py-1.5 flex items-center justify-between"><span className="text-[9px] text-thb-text-muted uppercase tracking-wide">Rejected</span><span className="text-sm font-bold text-red-600">{requests.filter(r => r.status === 'rejected').length}</span></div>
-        </div>
-      )}
-
-      {scope === 'photos' ? (
-        <PhotoApprovals />
-      ) : loading ? (
-        <p className="text-xs text-thb-text-muted py-10 text-center">Loading…</p>
-      ) : requests.length === 0 ? (
-        <div className="thb-card p-8 text-center">
-          {scope === 'inbox' ? <FiInbox className="w-8 h-8 text-slate-300 mx-auto mb-2" /> : <FiCheckCircle className="w-8 h-8 text-slate-300 mx-auto mb-2" />}
-          <p className="text-xs font-medium text-thb-text-secondary">No requests here</p>
-          <p className="text-[11px] text-thb-text-muted mt-1">{scope === 'inbox' ? 'Nothing is waiting for your approval right now.' : 'Use "Request Change" to submit a profile update.'}</p>
-        </div>
+    <div className="content-in">
+      <PageHeader icon="inbox" title="Update Requests" sub="Ask HR to change your profile details and track each request"
+        actions={<>{mode !== 'new' && <Btn variant="primary" icon="plus" onClick={() => setMode('new')}>New Request</Btn>}<Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn></>} />
+      <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div></div>
+      {mode === 'new' ? (
+        <NewRequestForm onCancel={() => setMode(null)} onSubmit={async (q) => {
+          // Submit each field change to the API individually
+          // The API accepts one fieldName + newValue per request
+          let successCount = 0;
+          let failCount = 0;
+          for (const change of q.changes) {
+            try {
+              const res = await fetch(apiUrl('/api/employees/update-requests'), {
+                method: 'POST',
+                headers: getAuthHeaders(),
+                body: JSON.stringify({
+                  fieldName: change[0],
+                  fieldLabel: change[0],
+                  newValue: change[2],
+                  reason: q.remarks || `Change request for ${q.cat}`,
+                  category: q.cat,
+                }),
+              });
+              if (res.ok) successCount++; else failCount++;
+            } catch { failCount++; }
+          }
+          if (successCount > 0) {
+            toast(`Request submitted · ${successCount} field(s) ${q.major ? 'sent for HR approval' : 'sent to your manager'}`);
+          }
+          if (failCount > 0) {
+            toast(`${failCount} field(s) failed to submit`, 'red');
+          }
+          setMode(null);
+          setTab('All');
+          setSel(0);
+          setRefreshKey(k => k + 1); // refresh the list from the API
+        }} />
       ) : (
-        <div className="space-y-2">
-          {requests.map((r) => <RequestCard key={r.id} r={r} canAct={scope === 'inbox'} onAct={act} />)}
-        </div>
+        <>
+          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Approved', counts.Approved], ['Rejected', counts.Rejected]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          {loading ? (
+            <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading requests…</div></Card>
+          ) : list.length === 0 ? (
+            <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><Icon name="inbox" size={26} style={{ opacity: 0.4, marginBottom: 8 }} /><div>No update requests.</div><div style={{ fontSize: 11 }}>Employee-submitted profile changes will appear here.</div></div></Card>
+          ) : (
+            <div className="cols-split">
+              <Card pad={false}>
+                <div className="req-list">
+                  {list.map((q, i) => (
+                    <div key={q.id || i} className={`req ${sel === i ? 'on' : ''}`} onClick={() => setSel(i)}>
+                      <Avatar name={q.emp.name} size={34} />
+                      <div className="f1">
+                        <div className="row jb"><b>{q.emp.name}</b><span className="muted xs">{q.date}</span></div>
+                        <div className="row jb mt4">
+                          <span className="muted xs">{q.cat} · {q.changes.length} field{q.changes.length > 1 ? 's' : ''}</span>
+                          <div className="row g6">{q.major && <span className="appr-badge"><Icon name="shield" size={10} />HR</span>}<Status s={q.s} /></div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+              {r && (
+                <Card title={`${r.cat} change request`} sub={`${r.emp.name} · ${r.emp.id} · ${r.emp.dept}`}
+                  actions={<div className="row g6">{r.major && <span className="appr-badge"><Icon name="shield" size={10} />Requires HR approval</span>}<Status s={r.s} /></div>}>
+                  <table className="diff"><thead><tr><th>Field</th><th>Current Value</th><th>Requested Value</th></tr></thead>
+                    <tbody>{r.changes.length > 0 ? r.changes.map((c: any, i: number) => <tr key={i}><td className="strong">{c[0]}</td><td><s>{c[1]}</s></td><td className="new">{c[2]}</td></tr>) : <tr><td colSpan={3} style={{ color: '#94a3b8', textAlign: 'center' }}>No field-level changes recorded.</td></tr>}</tbody>
+                  </table>
+                  {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document: <a>{r.doc}</a><Btn small variant="ghost" icon="eye">Preview</Btn></div>}
+                  <Section title="Employee remarks"><div className="quote">{r.remarks || 'No remarks provided.'}</div></Section>
+                  {['pending', 'Pending', 'applied'].includes(r.s) && (
+                    <Section title="Reviewer action">
+                      <Grid cols={2}>
+                        <Field label="Decision" req><Radio options={['Approve', 'Reject']} def={decision} onChange={(v: string) => setDecision(v)} /></Field>
+                        <Field label="Effective From" req><Input type="date" value={effectiveFrom} onChange={(e: any) => setEffectiveFrom(e.target.value)} /></Field>
+                        <Field label="Reviewer Comments" span={2}><Textarea value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder="Add a comment visible to the employee" /></Field>
+                      </Grid>
+                    </Section>
+                  )}
+                  <div className="ffoot">
+                    <span className="muted xs">{r.major ? 'Major change — only HR can approve' : 'Approved changes update the employee master instantly'}</span>
+                    <div className="row g8">
+                      {['approved','rejected','cancelled','Approved','Rejected','Cancelled'].includes(r.s) ? <span className="muted xs">This request has been finalized.</span> : <>
+                      <Btn disabled={acting} onClick={async () => {
+                        setActing(true);
+                        try {
+                          const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'cancel' }) });
+                          if (!res.ok) { toast('Cancel failed', 'red'); return; }
+                          toast('Request cancelled');
+                          setRefreshKey(k => k + 1);
+                        } catch { toast('Cancel failed', 'red'); } finally { setActing(false); }
+                      }}>Cancel Request</Btn>
+                      <Btn variant="primary" icon="check" disabled={acting || !decision} onClick={submitDecision}>{acting ? 'Submitting…' : decision === 'Reject' ? 'Reject' : 'Approve'}</Btn>
+                    </>}
+                    </div>
+                  </div>
+                </Card>
+              )}
+            </div>
+          )}
+        </>
       )}
-
-      {showNew && <NewRequestModal onClose={() => setShowNew(false)} onDone={() => { setShowNew(false); load(scope); }} />}
     </div>
   );
 }

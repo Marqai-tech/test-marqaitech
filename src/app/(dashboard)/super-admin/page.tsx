@@ -611,7 +611,7 @@ export default function SuperAdminPage() {
   // ─── Register Tenant Databases (Golden Rule: separate DBs) ────────────
   const [registeringDbs, setRegisteringDbs] = useState(false);
   const handleRegisterTenantDbs = async () => {
-    if (!confirm('Register separate databases for Demo and MarqAI tenants?\n\nThis ensures:\n• Super Admin (3boxeshrms.com) → neondb (platform DB)\n• Demo (nexus-hrms-mu.vercel.app) → tenant_demo\n• MarqAI (marqaitechgroup.3boxeshrms.com) → tenant_marqaitechgroup\n\nEach link will have its OWN separate database.')) return;
+    if (!confirm('Register separate databases for Demo and MarqAI tenants?\n\nThis ensures:\n• Super Admin (3boxeshrms.com) → neondb (platform DB)\n• Demo (nexus-hrms-mu.vercel.app) → tenant_demo\n• MarqAI (tenant-site.3boxeshrms.com) → tenant_marqaitechgroup\n\nEach link will have its OWN separate database.')) return;
     try {
       setRegisteringDbs(true);
       const res = await fetch('/api/admin/register-tenant-dbs', {
@@ -2532,7 +2532,7 @@ export default function SuperAdminPage() {
                 <ul className="text-xs text-emerald-600 mt-2 space-y-0.5 ml-4">
                   <li>• <strong>3boxeshrms.com</strong> (Super Admin) → neondb (platform DB)</li>
                   <li>• <strong>nexus-hrms-mu.vercel.app</strong> (Demo) → tenant_demo</li>
-                  <li>• <strong>marqaitechgroup.3boxeshrms.com</strong> (Tenant) → tenant_marqaitechgroup</li>
+                  <li>• <strong>tenant-site.3boxeshrms.com</strong> (Tenant) → tenant_marqaitechgroup</li>
                 </ul>
               </div>
               <button

@@ -15,7 +15,7 @@ import { hashPassword } from '@/lib/auth';
  * it doesn't touch any other tenant's data.
  *
  * Usage:
- *   curl -X POST https://marqaitechgroup.3boxeshrms.com/api/admin/fix-marqai-login
+ *   curl -X POST https://tenant-site.3boxeshrms.com/api/admin/fix-marqai-login
  *   Or just visit the URL in the browser with a POST extension
  *
  * After calling this, login with:
@@ -103,7 +103,7 @@ export async function POST(request: Request) {
       newPassword,
       results,
       loginInstructions: {
-        url: 'https://marqaitechgroup.3boxeshrms.com/login',
+        url: 'https://tenant-site.3boxeshrms.com/login',
         email: 'admin@marqaitechgroup.com',
         password: newPassword,
       },
@@ -119,7 +119,7 @@ export async function POST(request: Request) {
 
 /**
  * GET — same as POST but accessible via browser URL bar.
- * Visit: https://marqaitechgroup.3boxeshrms.com/api/admin/fix-marqai-login
+ * Visit: https://tenant-site.3boxeshrms.com/api/admin/fix-marqai-login
  */
 export async function GET(request: Request) {
   return POST(request);

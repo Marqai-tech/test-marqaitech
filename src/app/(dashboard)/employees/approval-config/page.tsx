@@ -1,265 +1,267 @@
 'use client';
-
-/**
- * /employees/approval-config
- *
- * Approver configuration for BOTH employee-module workflows:
- *   1. Profile Update Workflow        — who approves employee profile-change requests
- *   2. Probation → Confirmation       — who approves probation confirmation decisions
- *
- * Chains are stored in EmployeeWorkflowConfig (workflowType =
- * 'update_profile' | 'probation_confirmation'). Until a chain is configured,
- * the built-in defaults apply (Profile: Reporting Manager → HR Admin;
- * Probation: HR Review → MD/Admin Final Confirmation).
- */
-import { useCallback, useEffect, useState } from 'react';
-import {
-  FiArrowLeft, FiSettings, FiPlus, FiTrash2, FiArrowUp, FiArrowDown, FiSave, FiInfo, FiCheckCircle,
-} from 'react-icons/fi';
-import toast from 'react-hot-toast';
+import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { useAuthStore } from '@/store/authStore';
+import {
+  Icon, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
+  Section, Toggle, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+} from '@/components/emp-ui';
+import '../emp-styles.css';
 
-function getAuthHeaders() {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
-}
-
-type ApproverType = 'reporting_manager' | 'hr_admin' | 'tenant_admin' | 'ceo' | 'specific_user' | 'finance';
-
-const APPROVER_TYPES: { value: ApproverType; label: string; hint: string }[] = [
-  { value: 'reporting_manager', label: 'Reporting Manager', hint: "The employee's assigned reporting manager" },
-  { value: 'hr_admin', label: 'HR Admin', hint: 'All active HR / Admin users' },
-  { value: 'tenant_admin', label: 'MD / Tenant Admin', hint: 'Super admin & tenant admin users' },
-  { value: 'finance', label: 'Finance', hint: 'Finance role users' },
-  { value: 'specific_user', label: 'Specific User', hint: 'One named approver' },
+const WF_TYPES: [string, string, string, string][] = [
+  ['employee_activation', 'Employee Activation', '/employees/onboarding-tracker', 'New employee onboarding → activation approval chain'],
+  ['update_profile', 'Profile Update Request', '/employees/update-requests', 'Employee self-service profile change requests'],
+  ['probation_confirmation', 'Probation Confirmation', '/employees/probation', 'Probation review → confirm/extend/terminate'],
+  ['transfer', 'Transfer', '/employees/transfer', 'Employee transfer between departments/branches/companies'],
+  ['termination', 'Termination', '/employees/termination', 'Involuntary separation with compliance checks'],
+  ['resignation', 'Resignation', '/employees/resignation', 'Voluntary resignation with exit survey'],
+];
+const APPROVER_TYPES = [
+  ['reporting_manager', 'Reporting Manager'],
+  ['hr_admin', 'HR Admin'],
+  ['hr_head', 'HR Head'],
+  ['tenant_admin', 'MD / Tenant Admin'],
+  ['ceo', 'CEO'],
+  ['specific_employee', 'Specific Employee'],
+  ['finance', 'Finance'],
 ];
 
-interface Tier { approverType: ApproverType; approverUserId: string | null; approverName: string | null }
+export default function WorkflowsPage() {
+  const router = useRouter();
+  const [selType, setSelType] = useState('');
+  const [configs, setConfigs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [designations, setDesignations] = useState<any[]>([]);
+  const { employees } = useEmployeeOptions();
 
-const DEFAULT_TIERS: Record<'update_profile' | 'probation_confirmation', Tier[]> = {
-  update_profile: [
-    { approverType: 'reporting_manager', approverUserId: null, approverName: 'Reporting Manager' },
-    { approverType: 'hr_admin', approverUserId: null, approverName: 'HR Admin' },
-  ],
-  probation_confirmation: [
-    { approverType: 'hr_admin', approverUserId: null, approverName: 'HR Review' },
-    { approverType: 'tenant_admin', approverUserId: null, approverName: 'MD/Admin Final Confirmation' },
-  ],
-};
+  useEffect(() => {
+    fetch(apiUrl('/api/employees/workflow-config'), { headers: getAuthHeaders() })
+      .then(r => r.json()).then(d => { setConfigs(d.configs || []); setLoading(false); })
+      .catch(() => setLoading(false));
+    fetch(apiUrl('/api/designations?limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json()).then(d => setDesignations(d.data || d.designations || []))
+      .catch(() => {});
+  }, []);
 
-interface UserOption { id: string; name: string; code: string }
+  const curType = WF_TYPES.find(([k]) => k === selType);
+  const curConfig = configs.find((c: any) => c.workflowType === selType);
+  const curTiers = curConfig?.parsedConfig?.tiers || [];
 
-function TierBuilder({
-  tiers, setTiers, users,
-}: {
-  tiers: Tier[];
-  setTiers: (t: Tier[]) => void;
-  users: UserOption[];
-}) {
-  const move = (i: number, dir: -1 | 1) => {
-    const j = i + dir;
-    if (j < 0 || j >= tiers.length) return;
-    const next = [...tiers];
-    [next[i], next[j]] = [next[j], next[i]];
-    setTiers(next);
-  };
   return (
-    <div className="space-y-2">
-      {tiers.map((t, i) => (
-        <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg border border-thb-border bg-slate-50/60 px-3 py-2.5">
-          <span className="w-6 h-6 rounded-full bg-teal-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">{i + 1}</span>
-          <select
-            value={t.approverType}
-            onChange={(e) => {
-              const next = [...tiers];
-              const type = e.target.value as ApproverType;
-              next[i] = { approverType: type, approverUserId: type === 'specific_user' ? next[i].approverUserId : null, approverName: APPROVER_TYPES.find((a) => a.value === type)?.label || type };
-              setTiers(next);
-            }}
-            className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[150px]"
-          >
-            {APPROVER_TYPES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
-          </select>
-          {t.approverType === 'specific_user' && (
-            <select
-              value={t.approverUserId || ''}
-              onChange={(e) => { const next = [...tiers]; next[i] = { ...next[i], approverUserId: e.target.value || null }; setTiers(next); }}
-              className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[180px]"
-            >
-              <option value="">Select approver…</option>
-              {users.map((u) => <option key={u.id} value={u.id}>{u.name}{u.code ? ` · ${u.code}` : ''}</option>)}
-            </select>
+    <div className="content-in">
+      <PageHeader icon="workflow" title="Approval Workflows"
+        sub="Configure approval chains for each request type"
+        actions={<>
+          <Btn icon="inbox" onClick={() => router.push('/employees/my-approvals')}>My Approvals</Btn>
+          <Btn variant="primary" icon="plus" onClick={() => {
+            if (!selType) { toast('Please select a request type first', 'red'); return; }
+          }}>New Workflow</Btn>
+        </>} />
+
+      {/* DDL — Select request type */}
+      <Card style={{ marginBottom: 16 }}>
+        <Section title="Select Request Type" sub="Choose the request type to configure its approval flow">
+          <Grid cols={2}>
+            <Field label="Request Type" req>
+              <div className="sel" style={{ width: '100%' }}>
+                <select className="inp" style={{ height: 42, fontSize: 14 }} value={selType} onChange={(e: any) => setSelType(e.target.value)}>
+                  <option value="">— Select —</option>
+                  {WF_TYPES.map(([k, label]) => {
+                    const cfg = configs.find((c: any) => c.workflowType === k);
+                    const tierCount = cfg?.parsedConfig?.tiers?.length || 0;
+                    return <option key={k} value={k}>{label} {tierCount > 0 ? `· ${tierCount} level${tierCount > 1 ? 's' : ''}` : '· Not configured'}</option>;
+                  })}
+                </select>
+                <Icon name="down" size={14} />
+              </div>
+            </Field>
+            {curType && <Field label="Description"><Input value={curType[3]} readOnly className="inp ro" /></Field>}
+          </Grid>
+        </Section>
+      </Card>
+
+      {/* Left nav */}
+      {!loading && (
+        <div className="cfg">
+          <Card pad={false}>
+            <div className="cfg-nav">
+              {WF_TYPES.map(([k, label]) => {
+                const cfg = configs.find((c: any) => c.workflowType === k);
+                const tierCount = cfg?.parsedConfig?.tiers?.length || 0;
+                return (
+                  <a key={k} className={selType === k ? 'on' : ''} onClick={() => setSelType(k)}>
+                    <div><div>{label}</div><small>{tierCount > 0 ? `${tierCount} level${tierCount > 1 ? 's' : ''}` : 'Not configured'}</small></div>
+                    {tierCount === 0 ? <Badge>Draft</Badge> : <Badge tone="green">Active</Badge>}
+                  </a>
+                );
+              })}
+            </div>
+          </Card>
+
+          {selType && curType ? (
+            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers} designations={designations} employees={employees} />
+          ) : (
+            <Card>
+              <div style={{ padding: 60, textAlign: 'center' }}>
+                <Icon name="workflow" size={32} style={{ opacity: 0.3, marginBottom: 12 }} />
+                <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>Select a Request Type</div>
+                <div className="muted xs">Choose a type from the dropdown above</div>
+              </div>
+            </Card>
           )}
-          <span className="text-[10px] text-thb-text-muted flex-1 min-w-[120px]">{APPROVER_TYPES.find((a) => a.value === t.approverType)?.hint}</span>
-          <div className="flex items-center gap-1 shrink-0">
-            <button type="button" onClick={() => move(i, -1)} disabled={i === 0} className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 disabled:opacity-30" title="Move up"><FiArrowUp className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={() => move(i, 1)} disabled={i === tiers.length - 1} className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 disabled:opacity-30" title="Move down"><FiArrowDown className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={() => setTiers(tiers.filter((_, j) => j !== i))} disabled={tiers.length <= 1} className="p-1.5 rounded-lg text-red-500 hover:bg-red-50 disabled:opacity-30" title="Remove tier"><FiTrash2 className="w-3.5 h-3.5" /></button>
-          </div>
         </div>
-      ))}
-      {tiers.length < 6 && (
-        <button
-          type="button"
-          onClick={() => setTiers([...tiers, { approverType: 'hr_admin', approverUserId: null, approverName: 'HR Admin' }])}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-thb-border text-xs text-thb-text-secondary hover:bg-slate-50"
-        >
-          <FiPlus className="w-3.5 h-3.5" /> Add Approval Tier
-        </button>
+      )}
+
+      {loading && (
+        <Card><div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading…</div></Card>
       )}
     </div>
   );
 }
 
-function WorkflowCard({
-  type, title, subtitle, defaultValueNote, users,
-}: {
-  type: 'update_profile' | 'probation_confirmation';
-  title: string;
-  subtitle: string;
-  defaultValueNote: string;
-  users: UserOption[];
-}) {
-  const [tiers, setTiers] = useState<Tier[]>(DEFAULT_TIERS[type]);
-  const [configured, setConfigured] = useState(false);
-  const [configName, setConfigName] = useState('');
-  const [loading, setLoading] = useState(true);
+function TierEditor({ workflowType, workflowName, existingTiers, designations, employees }: any) {
+  const [tiers, setTiers] = useState<any[]>(existingTiers.length > 0 ? existingTiers.map((t: any) => ({ ...t })) : [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }]);
   const [saving, setSaving] = useState(false);
+  const [active, setActive] = useState(true);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch(`/api/employees/workflow-config?type=${type}`, { headers: getAuthHeaders() });
-        const data = await res.json();
-        const cfg = (data.configs || []).find((c: { isActive?: boolean }) => c.isActive !== false);
-        if (cfg && Array.isArray(cfg.parsedConfig?.tiers) && cfg.parsedConfig.tiers.length) {
-          setTiers(cfg.parsedConfig.tiers);
-          setConfigured(true);
-          setConfigName(cfg.name || '');
-        }
-      } catch { /* keep defaults */ } finally { setLoading(false); }
-    })();
-  }, [type]);
+  const addTier = () => setTiers([...tiers, { approverType: 'hr_admin', approverName: 'HR Admin' }]);
+  const removeTier = (i: number) => setTiers(tiers.filter((_, idx) => idx !== i));
+  const updateTier = (i: number, patch: any) => setTiers(tiers.map((t, idx) => idx === i ? { ...t, ...patch } : t));
+
+  // Filter employees by the selected designation for a tier
+  const getEmployeesForDesignation = (desigId: string) => {
+    if (!desigId) return employees;
+    return employees.filter((e: any) => e.designationId === desigId);
+  };
 
   const save = async () => {
-    if (tiers.some((t) => t.approverType === 'specific_user' && !t.approverUserId)) {
-      toast.error('Every "Specific User" tier needs a selected approver');
-      return;
+    for (let i = 0; i < tiers.length; i++) {
+      const t = tiers[i];
+      if (t.approverType === 'specific_employee' && t.employeeId && t.designationId) {
+        const emp = employees.find((e: any) => e.id === t.employeeId);
+        const empDesigId = emp?.designationId;
+        if (empDesigId && t.designationId !== empDesigId && !t.alternateApproverReason?.trim()) {
+          toast(`Level ${i + 1}: Reason for alternate approver is mandatory`, 'red'); return;
+        }
+      }
     }
     setSaving(true);
     try {
-      const res = await fetch('/api/employees/workflow-config', {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ workflowType: type, tiers, name: configName || undefined }),
+      const res = await fetch(apiUrl('/api/employees/workflow-config'), {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({ workflowType, name: workflowName + ' Approval Workflow', tiers, isActive: active }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save');
-      setConfigured(true);
-      toast.success(data.message || 'Approval workflow saved');
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed to save');
-    } finally { setSaving(false); }
+      const d = await res.json();
+      if (d.error) toast(d.error, 'red'); else toast(`${workflowName} workflow saved`);
+    } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
+    setSaving(false);
   };
 
   return (
-    <div className="thb-card p-6">
-      <div className="flex items-start justify-between gap-3 mb-1">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-teal-50 flex items-center justify-center"><FiSettings className="w-4.5 h-4.5 text-teal-600" /></div>
-          <div>
-            <h3 className="text-sm font-semibold text-thb-text-primary">{title}</h3>
-            <p className="text-xs text-thb-text-muted">{subtitle}</p>
-          </div>
+    <Card title={`${workflowName} Approval Workflow`} sub="Configure approval levels — select designation from masters, then pick employee"
+      actions={<Toggle on={active} onChange={setActive} label="Active" />}>
+      <Section title="Approval Levels" right={<Btn small icon="plus" onClick={addTier}>Add Level</Btn>}>
+        {tiers.map((t, i) => {
+          const filteredEmps = getEmployeesForDesignation(t.designationId || '');
+          const emp = employees.find((e: any) => e.id === t.employeeId);
+          const empDesigId = emp?.designationId;
+          const empDesigName = designations.find((d: any) => d.id === empDesigId)?.title || '—';
+          const isAlternate = t.approverType === 'specific_employee' && t.designationId && empDesigId && t.designationId !== empDesigId;
+
+          return (
+            <div key={i} style={{ border: '1px solid #e2e8f0', borderRadius: 10, marginBottom: 12, overflow: 'hidden' }}>
+              {/* Level header */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
+                <span style={{ background: '#16a34a', color: '#fff', borderRadius: 6, padding: '2px 8px', fontSize: 12, fontWeight: 700 }}>L{i + 1}</span>
+                <div className="sel" style={{ flex: 1 }}>
+                  <select className="inp" value={t.approverType} onChange={(e: any) => updateTier(i, { approverType: e.target.value, approverName: APPROVER_TYPES.find(([k]) => k === e.target.value)?.[1] })}>
+                    {APPROVER_TYPES.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+                <Btn small variant="ghost" icon="trash" onClick={() => removeTier(i)} />
+              </div>
+
+              {/* Level body — shown when approverType is specific_employee */}
+              {t.approverType === 'specific_employee' && (
+                <div style={{ padding: 14, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  {/* Designation dropdown — fetched from Company Masters */}
+                  <Field label="Designation (from Masters)" req>
+                    <div className="sel">
+                      <select className="inp" value={t.designationId || ''} onChange={(e: any) => {
+                        const desig = designations.find((d: any) => d.id === e.target.value);
+                        // When designation changes, clear the employee selection
+                        updateTier(i, { designationId: e.target.value, designationName: desig?.title || '', employeeId: '', employeeName: '' });
+                      }}>
+                        <option value="">Select designation</option>
+                        {designations.map((d: any) => <option key={d.id} value={d.id}>{d.title}</option>)}
+                      </select>
+                      <Icon name="down" size={14} />
+                    </div>
+                  </Field>
+
+                  {/* Employee dropdown — filtered by selected designation */}
+                  <Field label={t.designationId ? `Employee (${filteredEmps.length} with this designation)` : 'Employee'} req>
+                    <div className="sel">
+                      <select className="inp" value={t.employeeId || ''} disabled={!t.designationId} onChange={(e: any) => {
+                        const emp = employees.find((em: any) => em.id === e.target.value);
+                        updateTier(i, { employeeId: e.target.value, employeeName: emp ? `${emp.firstName} ${emp.lastName}`.trim() : '' });
+                      }}>
+                        <option value="">{t.designationId ? 'Select employee' : 'Select designation first'}</option>
+                        {filteredEmps.map((em: any) => <option key={em.id} value={em.id}>{em.firstName} {em.lastName} ({em.employeeId})</option>)}
+                      </select>
+                      <Icon name="down" size={14} />
+                    </div>
+                  </Field>
+
+                  {/* Alternate approver warning */}
+                  {isAlternate && (
+                    <div style={{ gridColumn: 'span 2', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 8, padding: 10 }}>
+                      <div style={{ fontSize: 12, color: '#dc2626', fontWeight: 600, marginBottom: 4 }}>
+                        <Icon name="alert" size={13} /> Alternate Approver — Designation Mismatch
+                      </div>
+                      <div style={{ fontSize: 11, color: '#7f1d1d' }}>
+                        Employee's designation is "{empDesigName}" but the selected designation is "{t.designationName}". Justification is mandatory.
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Mandatory justification */}
+                  {isAlternate && (
+                    <Field label="Reason for Selecting Alternate Approver" req span={2}>
+                      <Textarea rows={2} value={t.alternateApproverReason || ''} onChange={(e: any) => updateTier(i, { alternateApproverReason: e.target.value })}
+                        placeholder="Explain why this employee needs approval access despite designation mismatch..." />
+                    </Field>
+                  )}
+
+                  {/* Existing justification display */}
+                  {t.alternateApproverReason && !isAlternate && (
+                    <div style={{ gridColumn: 'span 2', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: 10 }}>
+                      <div style={{ fontSize: 11, color: '#15803d' }}>
+                        <Icon name="check" size={12} stroke={3} /> {t.alternateApproverReason}
+                        {t.alternateApproverAssignedAt && <span className="muted" style={{ marginLeft: 8 }}>— {new Date(t.alternateApproverAssignedAt).toLocaleString()}</span>}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </Section>
+
+      <Section title="Options">
+        <Toggle on label="Skip level if approver is the requester" />
+        <Toggle on label="Allow delegation when approver is on leave" />
+        <Toggle on label="Email + in-app notifications at each level" />
+      </Section>
+
+      <div className="ffoot">
+        <span className="muted xs">Designation fetched from Company Masters · employees filtered by selected designation</span>
+        <div className="row g8">
+          <Btn>Cancel</Btn>
+          <Btn variant="primary" icon="check" disabled={saving} onClick={save}>{saving ? 'Saving...' : 'Save Workflow'}</Btn>
         </div>
-        {configured && !loading && (
-          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-1 rounded-full bg-emerald-50 text-emerald-700 font-medium shrink-0">
-            <FiCheckCircle className="w-3 h-3" /> Custom chain active
-          </span>
-        )}
       </div>
-      {loading ? (
-        <p className="text-xs text-thb-text-muted py-6 text-center">Loading configuration…</p>
-      ) : (
-        <>
-          <div className="flex items-start gap-2 p-3 rounded-lg bg-sky-50 border border-sky-100 mb-4">
-            <FiInfo className="w-3.5 h-3.5 text-sky-600 mt-0.5 shrink-0" />
-            <p className="text-[11px] text-sky-800">{configured ? 'A custom approval chain is active. Requests route through the tiers below in order — only the final tier completes the workflow.' : `No custom chain configured yet — the built-in default applies: ${defaultValueNote}. Configure tiers below to override it.`}</p>
-          </div>
-          <TierBuilder tiers={tiers} setTiers={setTiers} users={users} />
-          <div className="flex justify-end mt-4">
-            <button type="button" onClick={save} disabled={saving} className="inline-flex items-center gap-2 px-4 py-2 bg-teal-600 text-white rounded-lg text-xs font-medium hover:bg-teal-700 disabled:opacity-50">
-              <FiSave className="w-3.5 h-3.5" /> {saving ? 'Saving…' : 'Save Approval Chain'}
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-export default function ApprovalConfigPage() {
-  const router = useRouter();
-  const { user } = useAuthStore();
-  const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(user?.role || '');
-  const [users, setUsers] = useState<UserOption[]>([]);
-
-  const loadUsers = useCallback(async () => {
-    try {
-      const res = await fetch('/api/employees?limit=500', { headers: getAuthHeaders() });
-      const data = await res.json();
-      const list = (data.employees || data.data || []) as Array<{ id: string; firstName?: string; lastName?: string; employeeId?: string; userId?: string | null }>;
-      setUsers(list
-        .filter((e) => e.userId)
-        .map((e) => ({ id: e.userId as string, name: `${e.firstName || ''} ${e.lastName || ''}`.trim() || 'Unnamed', code: e.employeeId || '' })));
-    } catch { /* ignore */ }
-  }, []);
-
-  useEffect(() => { if (isAdmin) loadUsers(); }, [isAdmin, loadUsers]);
-
-  if (!isAdmin) {
-    return (
-      <div className="p-6">
-        <div className="thb-card p-8 text-center">
-          <FiSettings className="w-10 h-10 text-slate-300 mx-auto mb-3" />
-          <p className="text-sm font-medium text-thb-text-secondary">Only administrators can configure approval workflows.</p>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="p-4 sm:p-6 space-y-6 max-w-5xl mx-auto">
-      <div className="flex items-center gap-3">
-        <button onClick={() => router.push('/employees')} className="p-2 rounded-lg border border-thb-border hover:bg-slate-50"><FiArrowLeft className="w-4 h-4" /></button>
-        <div>
-          <h1 className="text-lg font-semibold text-thb-text-primary">Approval Workflow Configuration</h1>
-          <p className="text-xs text-thb-text-muted">Configure who approves profile-update requests and probation confirmations. Chains apply tenant-wide.</p>
-        </div>
-      </div>
-
-      <WorkflowCard
-        type="update_profile"
-        title="Profile Update Workflow"
-        subtitle="Approver chain for employee profile-change requests (high-risk fields)"
-        defaultValueNote="Tier 1: Reporting Manager → Tier 2: HR Admin"
-        users={users}
-      />
-
-      <WorkflowCard
-        type="probation_confirmation"
-        title="Probation → Confirmation Workflow"
-        subtitle="Approver chain for probation end / employee confirmation decisions"
-        defaultValueNote="Stage 1: HR Review → Stage 2: MD/Admin Final Confirmation"
-        users={users}
-      />
-
-      <div className="thb-card p-4">
-        <p className="text-[11px] text-thb-text-muted">
-          <span className="font-semibold text-thb-text-secondary">How chaining works:</span> each request starts at Tier 1. When a tier records its decision (approve / extend / reject), the request moves to the next tier. Only the final tier&apos;s decision is applied — confirming a probation updates the employee status to &quot;Confirmed&quot;, and the final approval of a profile change applies the new value to the employee record. Super admins / tenant admins can act at any tier.
-        </p>
-      </div>
-    </div>
+    </Card>
   );
 }

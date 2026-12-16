@@ -663,13 +663,27 @@ export default function ApplyLeaveByHRPage() {
                 <div className="grid grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1.5">Start Date <span className="text-red-500 font-bold">*</span></label>
-                    {/* BUG_131 FIX: HR can select past dates — no min attribute. */}
-                    <input type="date" value={form.startDate} onChange={e => setForm({ ...form, startDate: e.target.value })} className="3boxes-input w-full" />
+                    {/* BUG_131 FIX: HR can select past dates — no min attribute.
+                        BUG_201 FIX: auto-bump endDate when startDate changes to a
+                        date after the current endDate (matches Apply Leave page behavior). */}
+                    <input type="date" value={form.startDate} onChange={e => {
+                      const newStart = e.target.value;
+                      setForm(prev => ({
+                        ...prev,
+                        startDate: newStart,
+                        // If endDate is empty or before the new startDate, bump it to startDate
+                        endDate: (!prev.endDate || prev.endDate < newStart) ? newStart : prev.endDate,
+                      }));
+                    }} className="3boxes-input w-full" />
                     {form.startDate && <p className="text-[10px] text-slate-400 mt-0.5">{new Date(form.startDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}</p>}
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1.5">End Date <span className="text-red-500 font-bold">*</span></label>
-                    <input type="date" value={form.endDate} onChange={e => setForm({ ...form, endDate: e.target.value })} min={form.startDate} className="3boxes-input w-full" />
+                    {/* BUG_201 FIX: removed min attribute entirely so the date picker
+                        has NO browser-level restriction. Same-day selection (From = To)
+                        now works without any issue. The server-side validation at line 411
+                        already checks endDate < startDate and rejects invalid ranges. */}
+                    <input type="date" value={form.endDate} onChange={e => setForm({ ...form, endDate: e.target.value })} className="3boxes-input w-full" />
                     {form.endDate && <p className="text-[10px] text-slate-400 mt-0.5">{new Date(form.endDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}</p>}
                   </div>
                 </div>

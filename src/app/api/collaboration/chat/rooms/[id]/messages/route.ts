@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { scanContentForPII } from '@/lib/dlp';
+import { ensureChatSchema } from '@/lib/chat-schema';
 
 /**
  * GET /api/collaboration/chat/rooms/[id]/messages?cursor=<iso>&limit=50
@@ -10,6 +11,7 @@ import { scanContentForPII } from '@/lib/dlp';
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(request);
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -54,6 +56,33 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       data: { lastReadAt: new Date() },
     });
 
+    // ─── Create read receipts for all messages not yet read by this user ───
+    // This enables Teams-style "Seen" indicators for the sender.
+    try {
+      const messageIds = items.map((m) => m.id);
+      // Bulk upsert read receipts (skip duplicates)
+      for (const msgId of messageIds) {
+        await db.chatMessageRead.upsert({
+          where: { messageId_userId: { messageId: msgId, userId: employee.id } },
+          update: {},
+          create: { messageId: msgId, userId: employee.id },
+        }).catch(() => null);
+      }
+
+      // Broadcast message:read to the room so senders see "Seen" in real-time
+      const broadcastUrl = process.env.CHAT_REALTIME_URL;
+      const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
+      if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-secret': broadcastSecret },
+        body: JSON.stringify({
+          event: 'message:read',
+          roomId: id,
+          payload: { roomId: id, readerId: employee.id, messageIds },
+        }),
+      }).catch(() => null);
+    } catch { /* best-effort */ }
+
     return NextResponse.json({
       messages: items.reverse(), // Return in chronological order
       nextCursor,
@@ -76,6 +105,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(request);
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -100,10 +130,27 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     // Task 122 — a deleted (deactivated) room rejects new messages. History
     // stays queryable by Super Admin; members see the room vanish instead.
-    const roomState = await db.chatRoom.findUnique({ where: { id }, select: { isActive: true } });
+    const roomState = await db.chatRoom.findUnique({ where: { id }, select: { isActive: true, roomType: true } });
     if (!roomState || !roomState.isActive) {
       return NextResponse.json({ error: 'This chat was deleted' }, { status: 404 });
     }
+
+    // ─── Block enforcement: check if the sender is blocked by any direct chat member ───
+    if (roomState.roomType === 'direct') {
+      const otherMembers = await db.chatRoomMember.findMany({
+        where: { roomId: id, userId: { not: employee.id } },
+        select: { userId: true },
+      });
+      for (const m of otherMembers) {
+        const blockExists = await db.chatBlock.findUnique({
+          where: { blockerId_blockedId: { blockerId: m.userId, blockedId: employee.id } },
+        }).catch(() => null);
+        if (blockExists) {
+          return NextResponse.json({ error: 'You cannot send messages to this person', code: 'BLOCKED' }, { status: 403 });
+        }
+      }
+    }
+
     const dlpResult = scanContentForPII(messageBody);
     if (dlpResult.action === 'block') {
       // Log the DLP block
@@ -178,6 +225,47 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       },
     });
 
+    // ─── Sync attachments to File Manager (FileNode table) ─────────────
+    // When a user shares a file/image in chat, also create a FileNode record
+    // so it appears in the File Manager's personal drive automatically.
+    if (safeAttachments && safeAttachments.length > 0) {
+      for (const att of safeAttachments) {
+        try {
+          await db.fileNode.create({
+            data: {
+              name: att.name as string,
+              driveType: 'personal',
+              ownerEmployeeId: employee.id,
+              companyId: employee.companyId || null,
+              nodeType: 'file',
+              mimeType: att.mimeType as string,
+              sizeBytes: att.sizeBytes as number,
+              storagePath: att.dataUrl as string, // base64 data URL stored as storagePath
+              currentVersion: 1,
+              dlpScanStatus: 'clean',
+              watermarkEnabled: false,
+              description: `Shared in chat`,
+              uploadedById: employee.id,
+              versions: {
+                create: {
+                  versionNumber: 1,
+                  sizeBytes: att.sizeBytes as number,
+                  storagePath: att.dataUrl as string,
+                  mimeType: att.mimeType as string,
+                  uploadedById: employee.id,
+                  changeLog: 'Shared via chat',
+                  isActive: true,
+                },
+              },
+            },
+          });
+        } catch (fileErr) {
+          // FileNode creation is best-effort — don't fail the message send
+          console.error('[chat] Failed to sync attachment to File Manager:', fileErr);
+        }
+      }
+    }
+
     // If DLP flagged, log it
     if (dlpResult.action === 'flag') {
       await db.dLPScanLog.create({
@@ -205,9 +293,93 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       .updateMany({ where: { roomId: id, isHidden: true }, data: { isHidden: false } })
       .catch(() => null);
 
-    // REQ-COL-04: AI Translation (async — caller can request translation separately)
-    // We don't auto-translate here to keep this endpoint fast. Translation is a
-    // separate endpoint: /api/collaboration/chat/translate
+    // ─── Broadcast to the real-time service ─────────────────────────────
+    // After the message is saved, notify all room members via socket.io so
+    // the message appears instantly without a page refresh.
+    try {
+      const members = await db.chatRoomMember.findMany({
+        where: { roomId: id, userId: { not: employee.id } },
+        select: { userId: true },
+      });
+      const recipientIds = members.map((m) => m.userId);
+      const senderName = `${employee.firstName} ${employee.lastName}`.trim();
+      const messagePreview = messageBody.length > 80 ? messageBody.substring(0, 80) + '…' : messageBody;
+
+      const broadcastUrl = process.env.CHAT_REALTIME_URL;
+      const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
+
+      // Broadcast message:new to the room
+      if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': broadcastSecret,
+        },
+        body: JSON.stringify({
+          event: 'message:new',
+          roomId: id,
+          payload: {
+            id: message.id,
+            roomId: id,
+            senderId: employee.id,
+            body: message.body,
+            createdAt: message.createdAt,
+            sender: message.sender,
+            attachments: message.attachments,
+            isEdited: false,
+            isDeleted: false,
+          },
+        }),
+      }).catch(() => null);
+
+      // Broadcast notification:new to each recipient (not the sender)
+      if (recipientIds.length > 0) {
+        if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': broadcastSecret,
+          },
+          body: JSON.stringify({
+            event: 'notification:new',
+            recipientIds,
+            payload: {
+              roomId: id,
+              senderId: employee.id,
+              senderName,
+              senderAvatar: employee.avatar || null,
+              messagePreview,
+            },
+          }),
+        }).catch(() => null);
+      }
+    } catch {
+      // Broadcast is best-effort — don't fail the message send if the real-time service is down
+    }
+
+    // ─── Trigger AI Agent if enabled for this room ─────────────────────
+    // After the message is saved + broadcast, check if the room has AI agent
+    // enabled. If so, call the AI agent endpoint to generate a response.
+    // This is fire-and-forget (non-blocking) so the message send isn't delayed.
+    try {
+      const roomInfo = await db.chatRoom.findUnique({
+        where: { id },
+        select: { aiAgentEnabled: true, roomType: true },
+      });
+      if (roomInfo?.aiAgentEnabled && roomInfo.roomType !== 'direct') {
+        // Fire-and-forget — don't block the response
+        fetch(`${new URL(request.url).origin}/api/collaboration/chat/ai-agent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ roomId: id, message: messageBody }),
+        }).catch(() => null);
+      }
+    } catch {
+      // AI agent trigger is best-effort
+    }
 
     return NextResponse.json({ message }, { status: 201 });
   } catch (error) {

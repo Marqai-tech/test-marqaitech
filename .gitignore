@@ -57,3 +57,11 @@ dev.log
 pgd.log
 dev-watchdog.log
 download/
+
+# local pglite dev database (sandbox)
+.pgdata-local/
+
+# runtime database files (never track)
+/db/*.db
+/db/*.db-journal
+/db/*.sqlite*

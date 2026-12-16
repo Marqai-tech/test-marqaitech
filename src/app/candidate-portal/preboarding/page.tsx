@@ -137,7 +137,7 @@ const STEPS = [
 
 const DOC_STATUS: Record<string, { label: string; color: string }> = {
   pending: { label: 'Not Uploaded', color: 'text-slate-600 bg-slate-50 border-slate-200' },
-  submitted: { label: 'Submitted — Awaiting HR', color: 'text-blue-600 bg-blue-50 border-blue-200' },
+  submitted: { label: 'Submitted — Awaiting HR', color: 'text-green-600 bg-green-50 border-green-200' },
   approved: { label: 'Approved', color: 'text-emerald-600 bg-emerald-50 border-emerald-200' },
   rejected: { label: 'Rejected — Re-upload Required', color: 'text-red-600 bg-red-50 border-red-200' },
   resubmission_requested: { label: 'Correction Requested', color: 'text-amber-600 bg-amber-50 border-amber-200' },
@@ -211,7 +211,6 @@ export default function CandidatePreboardingWizardPage() {
   const [address, setAddress] = useState<AddressForm>(EMPTY_ADDRESS);
   const [family, setFamily] = useState<FamilyForm>(EMPTY_FAMILY);
   const [eduRecords, setEduRecords] = useState<EduRecord[]>([NEW_EDU_RECORD]);
-  const [noEducationRecords, setNoEducationRecords] = useState(false);
   const [prevEmployments, setPrevEmployments] = useState<PrevEmploymentRecord[]>([]);
   const [currentEmployment, setCurrentEmployment] = useState<CurrentEmploymentForm>(EMPTY_CURRENT_EMPLOYMENT);
   const [declarationAccepted, setDeclarationAccepted] = useState(false);
@@ -225,7 +224,6 @@ export default function CandidatePreboardingWizardPage() {
     setFamily({ ...EMPTY_FAMILY, ...(pd.family || {}) });
     const edu = pd.education || {};
     setEduRecords(Array.isArray(edu.records) && edu.records.length ? edu.records : [NEW_EDU_RECORD]);
-    setNoEducationRecords(!!edu.noEducationRecords);
     setPrevEmployments(Array.isArray(pd.previousEmployment?.records) ? pd.previousEmployment.records : []);
     setCurrentEmployment({ ...EMPTY_CURRENT_EMPLOYMENT, ...(pd.currentEmployment || {}) });
     setDeclarationName(d.declarationName || d.candidateName || '');
@@ -285,7 +283,7 @@ export default function CandidatePreboardingWizardPage() {
       sec('personal'),
       sec('address'),
       sec('family'),
-      sec('education', Array.isArray(pd.education?.records) && (pd.education?.records?.length || 0) > 0 ? true : !!pd.education?.noEducationRecords),
+      sec('education', Array.isArray(pd.education?.records) && (pd.education?.records?.length || 0) > 0),
       docStatus,
       data.declarationAcceptedAt ? 'submitted' : 'not_started',
       data.portalSubmittedAt ? 'submitted' : 'not_started',
@@ -362,14 +360,12 @@ export default function CandidatePreboardingWizardPage() {
 
   function validateEducation(): Record<string, string> {
     const e: Record<string, string> = {};
-    if (!noEducationRecords) {
-      const hasOne = eduRecords.some(r => r.qualification.trim() && r.institutionName.trim() && r.startYear && r.endYear);
-      if (!hasOne) e['education.records'] = 'Add at least one education record (qualification, institution, years) or mark as fresher';
-      eduRecords.forEach((r, i) => {
-        if (r.startYear && r.endYear && Number(r.endYear) < Number(r.startYear)) e[`education.${i}.endYear`] = 'End year cannot be earlier than start year';
-        if (r.endYear && Number(r.endYear) > new Date().getFullYear() + 5) e[`education.${i}.endYear`] = 'End year looks invalid';
-      });
-    }
+    const hasOne = eduRecords.some(r => r.qualification.trim() && r.institutionName.trim() && r.startYear && r.endYear);
+    if (!hasOne) e['education.records'] = 'Add at least one education record (qualification, institution, and dates)';
+    eduRecords.forEach((r, i) => {
+      if (r.startYear && r.endYear && new Date(r.endYear) < new Date(r.startYear)) e[`education.${i}.endYear`] = 'End date cannot be earlier than start date';
+      if (r.endYear && new Date(r.endYear) > new Date(new Date().getFullYear() + 5, 11, 31)) e[`education.${i}.endYear`] = 'End date looks invalid';
+    });
     prevEmployments.forEach((r, i) => {
       if (r.dateOfJoining && r.lastWorkingDate && new Date(r.lastWorkingDate) < new Date(r.dateOfJoining))
         e[`employment.${i}.lastWorkingDate`] = 'Last working date cannot be earlier than joining date';
@@ -379,8 +375,7 @@ export default function CandidatePreboardingWizardPage() {
 
   function educationPayload(): Record<string, unknown> {
     return {
-      records: noEducationRecords ? [] : eduRecords,
-      noEducationRecords,
+      records: eduRecords,
       previousEmployment: { records: prevEmployments },
       currentEmployment,
     };
@@ -655,7 +650,7 @@ export default function CandidatePreboardingWizardPage() {
                     ) : isCurrent ? (
                       <span className="text-[11px] px-3 py-1.5 rounded-full bg-emerald-600 text-white font-semibold shrink-0">Start</span>
                     ) : st === 'in_progress' ? (
-                      <span className="text-[11px] px-2.5 py-1 rounded-full bg-blue-100 text-blue-700 font-semibold shrink-0">In progress</span>
+                      <span className="text-[11px] px-2.5 py-1 rounded-full bg-green-100 text-green-700 font-semibold shrink-0">In progress</span>
                     ) : (
                       <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium shrink-0">Not started</span>
                     )}
@@ -697,7 +692,7 @@ export default function CandidatePreboardingWizardPage() {
                     <span className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-semibold border-2 ${
                       done ? 'bg-emerald-500 border-emerald-500 text-white'
                         : st === 'rejected' ? 'bg-red-500 border-red-500 text-white'
-                        : st === 'in_progress' ? 'bg-blue-500 border-blue-500 text-white'
+                        : st === 'in_progress' ? 'bg-green-500 border-green-500 text-white'
                         : isActive ? 'border-emerald-500 text-emerald-600 bg-white' : 'border-slate-300 text-slate-400 bg-white'}`}>
                       {done ? <FiCheck className="h-4 w-4" /> : st === 'rejected' ? '!' : i + 1}
                     </span>
@@ -739,7 +734,6 @@ export default function CandidatePreboardingWizardPage() {
             {activeStep === 4 && (
               <EducationStep
                 eduRecords={eduRecords} setEduRecords={setEduRecords}
-                noEducationRecords={noEducationRecords} setNoEducationRecords={setNoEducationRecords}
                 prevEmployments={prevEmployments} setPrevEmployments={setPrevEmployments}
                 currentEmployment={currentEmployment} setCurrentEmployment={setCurrentEmployment}
                 errors={errors} locked={locked} />
@@ -803,7 +797,7 @@ function InfoTile({ icon, label, value, accent }: { icon: React.ReactNode; label
 function StepStatusChip({ status }: { status: StepStatus }) {
   const map: Record<StepStatus, { label: string; cls: string }> = {
     not_started: { label: 'Not Started', cls: 'text-slate-500 bg-slate-50 border-slate-200' },
-    in_progress: { label: 'In Progress', cls: 'text-blue-600 bg-blue-50 border-blue-200' },
+    in_progress: { label: 'In Progress', cls: 'text-green-600 bg-green-50 border-green-200' },
     submitted: { label: 'Submitted', cls: 'text-emerald-600 bg-emerald-50 border-emerald-200' },
     approved: { label: 'Approved', cls: 'text-emerald-700 bg-emerald-100 border-emerald-300' },
     rejected: { label: 'Correction Required', cls: 'text-red-600 bg-red-50 border-red-200' },
@@ -871,9 +865,9 @@ function WelcomeStep({ data, onNext }: { data: WizardData; onNext: () => void })
         <div className="border border-slate-200 rounded-lg p-3"><div className="text-xs text-slate-500 flex items-center gap-1"><FiCalendar className="h-3.5 w-3.5" /> Joining Date</div><div className="font-medium text-slate-800 mt-0.5">{data.joiningDate ? new Date(data.joiningDate).toLocaleDateString('en-IN') : '—'}</div></div>
         <div className="border border-slate-200 rounded-lg p-3"><div className="text-xs text-slate-500 flex items-center gap-1"><FiMapPin className="h-3.5 w-3.5" /> Work Location</div><div className="font-medium text-slate-800 mt-0.5">{data.workLocation || '—'}</div></div>
       </div>
-      <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800">
+      <div className="rounded-lg border border-green-200 bg-green-50 p-4 text-sm text-green-800">
         <strong>Important Information</strong>
-        <ul className="list-disc ml-5 mt-2 space-y-1 text-blue-700">
+        <ul className="list-disc ml-5 mt-2 space-y-1 text-green-700">
           <li>Complete all steps before your joining date.</li>
           <li>Upload clear and valid documents (PDF, JPG or PNG, max 10MB).</li>
           <li>Contact HR in case of any issues — use the Help button above.</li>
@@ -995,11 +989,10 @@ function FamilyStep({ family, setFamily, errors, locked }:
 }
 
 // ─────────────────── Step 5: Education & Experience ───────────────────
-function EducationStep({ eduRecords, setEduRecords, noEducationRecords, setNoEducationRecords,
+function EducationStep({ eduRecords, setEduRecords,
   prevEmployments, setPrevEmployments, currentEmployment, setCurrentEmployment, errors, locked }:
   {
     eduRecords: EduRecord[]; setEduRecords: React.Dispatch<React.SetStateAction<EduRecord[]>>;
-    noEducationRecords: boolean; setNoEducationRecords: (v: boolean) => void;
     prevEmployments: PrevEmploymentRecord[]; setPrevEmployments: React.Dispatch<React.SetStateAction<PrevEmploymentRecord[]>>;
     currentEmployment: CurrentEmploymentForm; setCurrentEmployment: React.Dispatch<React.SetStateAction<CurrentEmploymentForm>>;
     errors: Record<string, string>; locked: boolean;
@@ -1010,16 +1003,11 @@ function EducationStep({ eduRecords, setEduRecords, noEducationRecords, setNoEdu
       <div>
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-semibold text-slate-700 flex items-center gap-2"><FiAward className="h-4 w-4 text-emerald-600" /> Education Details</h3>
-          {!locked && !noEducationRecords && (
+          {!locked && (
             <button onClick={() => setEduRecords(r => [...r, { ...NEW_EDU_RECORD }])}
               className="text-xs px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-600 hover:bg-emerald-50">+ Add Education Record</button>
           )}
         </div>
-        <label className="flex items-center gap-2 text-sm text-slate-600 mb-3 cursor-pointer">
-          <input type="checkbox" checked={noEducationRecords} disabled={locked} onChange={e => setNoEducationRecords(e.target.checked)} className="w-4 h-4 accent-emerald-500" />
-          I am a fresher / have no formal education records to declare
-        </label>
-        {!noEducationRecords && (
           <div className="space-y-4">
             {eduRecords.map((r, i) => (
               <div key={i} className="border border-slate-200 rounded-lg p-4 relative">
@@ -1031,15 +1019,14 @@ function EducationStep({ eduRecords, setEduRecords, noEducationRecords, setNoEdu
                   <TextField label="Specialization" value={r.specialization} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, specialization: v } : x))} placeholder="e.g. Computer Science" disabled={locked} />
                   <TextField label="Institution Name" required value={r.institutionName} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, institutionName: v } : x))} error={err(errors, `education.${i}.institutionName`)} disabled={locked} />
                   <TextField label="University / Board" value={r.universityBoard} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, universityBoard: v } : x))} disabled={locked} />
-                  <TextField label="Start Year" required type="number" value={r.startYear} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, startYear: v } : x))} error={err(errors, `education.${i}.startYear`)} disabled={locked} />
-                  <TextField label="End Year" required type="number" value={r.endYear} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, endYear: v } : x))} error={err(errors, `education.${i}.endYear`)} disabled={locked} />
+                  <TextField label="Start Year" required type="date" value={r.startYear} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, startYear: v } : x))} error={err(errors, `education.${i}.startYear`)} disabled={locked} />
+                  <TextField label="End Year" required type="date" value={r.endYear} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, endYear: v } : x))} error={err(errors, `education.${i}.endYear`)} disabled={locked} />
                   <TextField label="Percentage / CGPA" value={r.percentage} onChange={v => setEduRecords(rec => rec.map((x, j) => j === i ? { ...x, percentage: v } : x))} disabled={locked} />
                 </div>
               </div>
             ))}
             {err(errors, 'education.records') && <FieldError msg={err(errors, 'education.records')} />}
           </div>
-        )}
       </div>
 
       {/* B. Previous Employment */}
@@ -1155,7 +1142,7 @@ function DocumentsStep({ docs, uploadingDocId, savingDocId, nowMs, onUpload, onS
         return (
           <div key={doc.id} className={`p-3 rounded-lg border ${doc.status === 'rejected' || doc.status === 'resubmission_requested' ? 'border-amber-300 bg-amber-50/40 border-l-4 border-l-amber-400' : 'border-slate-200'}`}>
             <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-              <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${doc.status === 'approved' ? 'bg-emerald-100 text-emerald-600' : doc.status === 'rejected' || doc.status === 'resubmission_requested' ? 'bg-red-100 text-red-600' : doc.status === 'submitted' ? 'bg-blue-100 text-blue-600' : 'bg-slate-100 text-slate-500'}`}>
+              <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${doc.status === 'approved' ? 'bg-emerald-100 text-emerald-600' : doc.status === 'rejected' || doc.status === 'resubmission_requested' ? 'bg-red-100 text-red-600' : doc.status === 'submitted' ? 'bg-green-100 text-green-600' : 'bg-slate-100 text-slate-500'}`}>
                 <FiFileText className="h-5 w-5" />
               </div>
               <div className="flex-1 min-w-0">

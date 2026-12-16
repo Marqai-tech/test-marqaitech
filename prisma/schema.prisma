@@ -1,11 +1,11 @@
 generator client {
-  provider = "prisma-client-js"
+  provider = "prisma-client"
   output   = "../src/generated/prisma"
+  engineType = "library"
 }
 
-// Prisma 7: connection URL lives in prisma.config.ts (driver-adapter setup)
 datasource db {
-  provider = "postgresql"
+  provider  = "postgresql"
 }
 
 // ============ SaaS MULTI-TENANT CORE ============
@@ -440,6 +440,7 @@ model Employee {
   personalEmail  String?  // Personal email (gmail/yahoo/etc.) — optional, used for backup contact
   phone          String?
   avatar         String?
+  lastSeenAt     DateTime? // Last seen timestamp for presence (updated on disconnect)
 
   userId         String? @unique
   user           User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -475,6 +476,39 @@ model Employee {
   bloodGroup     String?
   emergencyContactName  String?
   emergencyContactPhone String?
+  emergencyContactRelation String?
+
+  passportNumber String?
+  passportExpiry DateTime?
+
+  // ─── Add Employee form fields (mirrored from schema-sync.js) ───
+  middleName        String?
+  displayName       String?
+  salutation        String?
+  marriageAnniversary DateTime?
+  religion          String?
+  fatherName        String?
+  motherName        String?
+  spouseName        String?
+  childrenCount     Int?
+  physicallyChallenged String?
+  languagesKnown    String?
+  hobbies           String?
+  alternatePhone    String?
+  workPhone         String?
+  linkedinUrl       String?
+  costCenter        String?
+  shift             String?
+  noticePeriodDays  Int?
+  sourceOfHire      String?
+  accountHolderName String?
+  accountType       String?
+  upiId             String?
+  drivingLicense    String?
+  taxRegime         String?
+  joiningBonus      Float?
+  retentionBonus    Float?
+  variablePayPercentage Float?
 
   status         String @default("active") // active, on_leave, terminated, resigned
 
@@ -562,6 +596,7 @@ model Employee {
   grievances        Grievance[]
   separations       Separation[]
   onboardingTasks   OnboardingTask[]
+  itProvisioning    ItProvisioning?
   reimbursements    Reimbursement[]
   projectAllocations ProjectAllocation[]
   projectMembers     ProjectMember[]
@@ -670,7 +705,32 @@ model Employee {
   // ─── Implementation pack: onboarding workflow fields (runtime-synced) ───
   preboardingCandidateId String?   // link to the PreboardingCandidate this hire came from
   buddyEmployeeId        String?   // onboarding buddy (Employee.id)
-  onboardingStatus       String?   // not_started | in_progress | provisional | completed
+  onboardingStatus       String?   // not_started | in_progress | provisional | completed | on_hold
+
+  // ─── Onboarding 2 module back-references ───
+  onboarding2Assets           Onboarding2AssetAssignment[] @relation("Onboarding2AssetEmployee")
+  onboarding2Meetings         Onboarding2Meeting[]         @relation("Onboarding2MeetingEmployee")
+  onboarding2PolicyAssignments Onboarding2PolicyAssignment[] @relation("Onboarding2PolicyEmployee")
+  onboarding2BgvActions       Onboarding2BgvAction[]       @relation("Onboarding2BgvActionEmployee")
+
+  // ─── Employee Module — Functional Document back-references ───
+  // §12.1 lifecycle status history, §5/§6/§7 profile sections + verification,
+  // §8 document versions, §9 activation approvals, §4.4 invitations.
+  lifecycleHistory          EmployeeLifecycleHistory[]
+  profileSections           EmployeeProfileSection[]
+  sectionVerifications      EmployeeSectionVerification[]
+  documentVersions          EmployeeDocumentVersion[]
+  activationApprovals       EmployeeActivationApproval[]
+  invitations               EmployeeInvitation[]
+
+  // §12.1 — Structured lifecycle status (replaces ad-hoc employeeStatus values)
+  // draft | pending_joining | invitation_sent | profile_in_progress |
+  // submitted_for_verification | verification_in_progress | needs_correction |
+  // resubmitted | pending_approval | active | exited
+  lifecycleStatus           String? @default("pending_joining")
+  // §9.3 — Timestamp when the employee was activated (ESS access enabled)
+  activatedAt               DateTime?
+  onboardingCompletedAt     DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -988,11 +1048,79 @@ model OnboardingAgreement {
 }
 
 // 4.15 Onboarding Completion Review — authorized closure (immutable once closed).
+// BRD §8.6B — IT account provisioning structured record (per employee).
+model ItProvisioning {
+  id               String   @id @default(cuid())
+  tenantId         String?
+  employeeId       String   @unique
+  employee         Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  emailId          String?  // corporate email address
+  loginUsername    String?  // HRMS/system login username
+  applicationAccess String? // comma-separated applications granted
+  roleProfile      String?  // role/permission profile
+  vpnAccess        String?  // required / granted / not_required
+  softwareAccess   String?  // comma-separated software licenses
+  accessStartDate  DateTime?
+  provisionedByName String?
+  provisionedById  String?
+  status           String   @default("pending") // pending | in_progress | completed | failed
+  notes            String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([employeeId])
+}
+
+// BRD §10.3 — named onboarding template package (multi-task checklist).
+model OnboardingTemplatePackage {
+  id             String   @id @default(cuid())
+  tenantId       String?
+  name           String
+  description    String?
+  department     String?  // department name filter (null = all)
+  designation    String?  // designation filter (null = all)
+  employmentType String?  // employment type filter (null = all)
+  workMode       String?  // work mode filter (null = all)
+  targetDays     Int      @default(14) // expected completion window from DOJ
+  requiredPolicies  Json? // [{policyId,title,version}]
+  requiredTrainings Json? // [{title,category}]
+  followUpSchedule  Json? // [7,15,30,60,90]
+  status         String   @default("active") // active | inactive
+  createdById    String?
+  createdByName  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  tasks          OnboardingTemplatePackageTask[]
+
+  @@index([tenantId])
+}
+
+// Task row inside an onboarding template package.
+model OnboardingTemplatePackageTask {
+  id            String   @id @default(cuid())
+  packageId     String
+  package       OnboardingTemplatePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  task          String
+  description   String?
+  category      String   @default("general")
+  ownerRole     String?  // hr | manager | buddy | it | finance | trainer | employee
+  dueOffsetDays Int      @default(0) // days after joining date
+  priority      String   @default("medium") // low | medium | high
+  mandatory     Boolean  @default(true)
+  kra           String?
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([packageId])
+}
+
 model OnboardingClosure {
   id              String   @id @default(cuid())
   tenantId        String?
   employeeId      String   @unique
-  status          String   @default("open") // open | closed
+  status          String   @default("open") // open | review_requested | closed
   progressPercent Int      @default(0)
   waivers         Json?
   note            String?
@@ -1497,6 +1625,7 @@ model Asset {
   notes        String?
 
   assignments AssetAssignment[]
+  onboarding2Assignments Onboarding2AssetAssignment[] @relation("Onboarding2Asset")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1513,6 +1642,10 @@ model AssetAssignment {
   returnDate    DateTime?
   expectedReturn DateTime?
   condition     String @default("good")
+  accessories   String?   // BRD §8.6A — accessories issued with the asset (comma-separated)
+  issuedByName  String?   // BRD §8.6A — who issued the asset
+  acknowledgedAt  DateTime? // BRD §8.6A — employee acknowledgement of receipt
+  acknowledgedByName String?
   notes         String?
   status        String @default("assigned") // assigned, returned, lost
 
@@ -1556,6 +1689,9 @@ model Document {
   // Expiry alert tracking
   expiryAlertSent Boolean @default(false)
   expiryAlertDays Int @default(30) // alert N days before expiry
+
+  // §8 — Document version history back-reference
+  versions     EmployeeDocumentVersion[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1960,10 +2096,23 @@ model AuditLog {
   ip       String?
   userAgent String?
 
+  // §15 — Structured audit fields (so the Edit Log can show field-level changes
+  // without parsing free-text details).  All optional for backward compat.
+  targetEmployeeId String?
+  section          String?   // personal | bank | documents | etc.
+  fieldName        String?
+  oldValue         String?
+  newValue         String?
+  reason           String?
+  requestId        String?   // links to EmployeeUpdateRequest / Resignation etc.
+  approvalStatus   String?   // pending | approved | rejected | needs_correction
+
   createdAt DateTime @default(now())
 
   @@index([userId])
   @@index([action])
+  @@index([module])
+  @@index([targetEmployeeId])
 }
 
 // ============ LOGIN ACTIVITY ============
@@ -2010,6 +2159,7 @@ model Policy {
 
   documentVersions PolicyDocumentVersion[]
   acknowledgments  PolicyAcknowledgment[]
+  onboarding2Assignments Onboarding2PolicyAssignment[] @relation("Onboarding2Policy")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2143,9 +2293,29 @@ model Shift {
   otThresholdMinutes Int @default(480)  // OT starts after this many minutes worked (default 8h = 480m)
   otMultiplier      Float @default(1.5) // 1.5x = time-and-half, 2.0x = double time
   otApprovalRequired Boolean @default(true)
+  // Shift Master wizard (screen 4): OT buffer + night allowance — additive
+  otBufferAfterShiftEnd Float @default(0)   // grace hours after shift end before OT counts
+  nightAllowanceApplicable Boolean @default(false) // night-shift allowance flag (YES/NO in table)
+  // Shift Creation wizard full-payload persistence (additive columns so
+  // existing tenant DBs keep working — ensureShiftColumns ALTERs them in):
+  minimumDailyHours   String? @default("08:00") // step 2 minimum hours "HH:MM"
+  lateMarkWindow      Int     @default(15)  // step 3 late-mark window minutes
+  allowedLateCount    Int     @default(3)   // step 3 monthly allowed late marks
+  deductionAction     String? @default("Half-day") // step 3 action on violation
+  halfDayIfLateBeyond Int     @default(30)  // step 3 half-day threshold minutes
+  earlyLoginAction    String? @default("None — count from the start")
+  earlyLogoutAction   String? @default("Half-day")
+  otPolicy            String? // step 4 selected policy label (manual mode = null)
+  overtimeCalculationMethod String? @default("Standard")
+  weeklyOtThreshold   Float   @default(40)  // step 4 weekly OT threshold hours
+  departments         Json?   // scoping (empty/undefined = all departments)
   // Geofence / IP link for punch compliance
   geofenceId  String?
   allowedIpAddresses String?  // comma-separated CIDR or single IPs
+  // Standard Time Zone chosen in the Shift Creation wizard (step 2) — IANA
+  // name, e.g. "Asia/Kolkata". Drives the clock-card timezone label and the
+  // morning/afternoon/evening/night time-of-day bucketing on the Shifts page.
+  timezone    String? @default("Asia/Kolkata")
   status    String @default("active")
 
   companyId String
@@ -3108,6 +3278,9 @@ model PreboardingCandidate {
 
   // Offer link (raw string — not a FK to Offer, to keep the model self-contained)
   offerId         String?
+  // Job application this preboarding stems from (runtime column, schema-sync
+  // owned — kept in the Prisma model so the delegate accepts writes)
+  jobApplicationId String?
 
   // Status state machine:
   // offer_accepted → document_collection → bgv → provisioning → asset_request → joined → cancelled
@@ -3136,6 +3309,8 @@ model PreboardingCandidate {
   buddyEmployeeId    String?
   // Welcome series tracking
   welcomeSeriesInitiated Boolean @default(false)
+  // Onboarding-module status mirror (used by the onboarding workforce list SQL)
+  onboardingStatus   String?
 
   // ─── BRD Preboarding Portal Wizard (9-step candidate journey) ───
   // portalDetails: JSON of section data — personal, address, family,
@@ -3177,6 +3352,11 @@ model PreboardingCandidate {
   branch                 String?
   reminderSentAt         DateTime?
 
+  // Background checks (REQ-ONB-03)
+  backgroundChecks   BackgroundCheck[]
+  // Welcome series emails (REQ-ONB-04)
+  welcomeSeriesEmails WelcomeSeriesEmail[]
+
   // ─── Implementation pack (PB gates + provisional hire + secure activation) ───
   // PB-17: BGV consent gate — recorded by the candidate portal declaration or HR capture.
   bgvConsentAcceptedAt   DateTime?
@@ -3190,11 +3370,6 @@ model PreboardingCandidate {
   hiredById              String?
   // PB-34: secure activation — a one-time set-password link is sent; never a password.
   activationSentAt       DateTime?
-
-  // Background checks (REQ-ONB-03)
-  backgroundChecks   BackgroundCheck[]
-  // Welcome series emails (REQ-ONB-04)
-  welcomeSeriesEmails WelcomeSeriesEmail[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3692,6 +3867,8 @@ model Role {
 
   permissions RolePermission[]
   userRoles   UserRoleAssignment[]
+  pagePermissions   RoleModulePagePermission[]
+  accessSettings    RoleModuleAccessSettings[]
 
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -3750,6 +3927,66 @@ model RolePermission {
   @@unique([roleId, permissionId])
   @@index([roleId])
   @@index([permissionId])
+}
+
+// ─── Role & Permission Settings (page-level grants) ─────────────────────────
+// Stores per-PAGE action grants for a (role, module) pair — the expanded
+// permission model requested by the Role Permission Settings screen:
+// page-level actions (view/create/edit/delete/approve/submit/export/configure)
+// on top of the existing module-level Permission + RolePermission rows.
+model RoleModulePagePermission {
+  id         String   @id @default(cuid())
+  roleId     String
+  role       Role     @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  moduleKey  String   // 'recruitment' | 'preboarding' | 'onboarding'
+  pageKey    String   // stable page key within the module (matches the module's nav entry)
+  pageLabel  String   // display label snapshot (for audit readability)
+
+  actions    String   @default("[]") // JSON array of granted actions: ["view","create",...]
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([roleId, moduleKey, pageKey])
+  @@index([roleId])
+  @@index([moduleKey])
+}
+
+// Module-level extras for the same screen: record scope, sensitive-data and
+// document-download switches — saved per (role, module).
+model RoleModuleAccessSettings {
+  id                 String   @id @default(cuid())
+  roleId             String
+  role               Role     @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  moduleKey          String   // 'recruitment' | 'preboarding' | 'onboarding'
+  moduleEnabled      Boolean  @default(true)
+  recordScope        String?  // all_records | own_records | reporting_team | department | assigned
+  scopeDepartmentId  String?  // when recordScope = department
+  sensitiveData      Boolean  @default(false)
+  downloadDocuments  Boolean  @default(false)
+
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([roleId, moduleKey])
+  @@index([roleId])
+}
+
+// Audit trail for every save on the Role & Permission Settings screen.
+model RolePermissionAuditLog {
+  id         String   @id @default(cuid())
+  roleId     String
+  moduleKey  String
+  actorId    String?  // userId of the admin who saved
+  actorEmail String?
+  summary    String   // one-line human summary of what changed
+  snapshot   String   @default("{}") // JSON snapshot of the saved state
+  createdAt  DateTime @default(now())
+
+  @@index([roleId])
+  @@index([createdAt])
 }
 
 model UserRoleAssignment {
@@ -5209,6 +5446,11 @@ model ChatRoom {
   retentionDays Int?     // REQ-6.2: Auto-delete messages older than N days
   lastMessageAt DateTime?
   isActive      Boolean  @default(true)
+  // Task 122 — soft-delete audit columns (retained for Super Admin eDiscovery)
+  deletedAt     DateTime?
+  deletedBy     String?
+  // AI Agent — when enabled, an AI bot responds to messages in this room
+  aiAgentEnabled Boolean @default(false)
 
   members       ChatRoomMember[]
   messages      ChatMessage[]
@@ -5222,6 +5464,18 @@ model ChatRoom {
   @@index([projectId])
 }
 
+// ─── Chat Block — employees can block others from messaging them ───
+model ChatBlock {
+  id          String   @id @default(cuid())
+  blockerId   String   // Employee who blocked
+  blockedId   String   // Employee who was blocked
+  createdAt   DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+  @@index([blockerId])
+  @@index([blockedId])
+}
+
 model ChatRoomMember {
   id            String   @id @default(cuid())
   roomId        String
@@ -5231,6 +5485,10 @@ model ChatRoomMember {
   joinedAt      DateTime @default(now())
   lastReadAt    DateTime?
   mutedUntil    DateTime?
+  // Task 122 — per-member hide flag for "delete direct chat" (room stays
+  // for the other participant; a new message clears this to resurface it).
+  isHidden      Boolean  @default(false)
+  hiddenAt      DateTime?
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -5271,6 +5529,31 @@ model ChatMessage {
   @@index([roomId, createdAt])
   @@index([parentMessageId])
   @@index([senderId])
+}
+
+// ─── ChatMessageRead — per-message, per-user read tracking (Teams-style read receipts) ──
+model ChatMessageRead {
+  id          String   @id @default(cuid())
+  messageId   String
+  userId      String   // Employee who read the message
+  readAt      DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@index([messageId])
+  @@index([userId])
+}
+
+// ─── ChatMessageReaction — emoji reactions on messages ──
+model ChatMessageReaction {
+  id          String   @id @default(cuid())
+  messageId   String
+  userId      String   // Employee who reacted
+  emoji       String   // The emoji character
+  createdAt   DateTime @default(now())
+
+  @@unique([messageId, userId, emoji])
+  @@index([messageId])
+  @@index([userId])
 }
 
 // ─── REQ-COL-05/06/07: Voice & Video Calls ────────────────────────────
@@ -9512,4 +9795,442 @@ model CompanyLetterhead {
   updatedAt      DateTime @updatedAt
 
   @@index([companyId])
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// ONBOARDING 2 MODULE — new-hire operations (HR/IT) after the
+// Preboarding → employee-account handoff. Reuses Employee records, BGV
+// requests, Policy catalog, notifications and the User-access lifecycle;
+// these tables only track Onboarding 2's own assignment/meeting/audit state.
+// Tenant DBs are provisioned via src/lib/onboarding2.ts
+// (ensureOnboarding2Schema — idempotent DDL) so routes work on any tenant
+// database immediately.
+// ════════════════════════════════════════════════════════════════════════
+
+model Onboarding2AssetAssignment {
+  id            String  @id @default(cuid())
+  tenantId      String?
+  employeeId    String
+  employee      Employee @relation("Onboarding2AssetEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  // Optional link to the inventory Asset when the item is a physical device.
+  assetId       String?
+  asset         Asset?   @relation("Onboarding2Asset", fields: [assetId], references: [id], onDelete: SetNull)
+  // device | account | access | other
+  itemType      String  @default("device")
+  name          String    // e.g. Laptop, Corporate email, VPN & software access
+  identifier    String?   // asset tag / serial / email address / access label
+  // Work status: pending | in_progress | completed
+  status        String  @default("pending")
+  // Physical handover tracking: pending | handed_over
+  handoverStatus String @default("pending")
+  dueDate       DateTime?
+  handoverAt    DateTime?
+  handoverNotes String?
+  // Owner (IT Admin / HR Admin who created the assignment) — drives the
+  // IT-Admin "own queue" scoping enforced server-side.
+  assignedByUserId String
+  assignedByName   String?
+  // Employee acknowledgement of receipt (evidence).
+  acknowledgedAt     DateTime?
+  acknowledgedByName String?
+  acknowledgementNote String?
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([employeeId])
+  @@index([assignedByUserId])
+}
+
+model Onboarding2Meeting {
+  id           String  @id @default(cuid())
+  tenantId     String?
+  employeeId   String
+  employee     Employee @relation("Onboarding2MeetingEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  // video | in_person
+  type         String  @default("video")
+  scheduledAt  DateTime
+  // Optional for video meetings; mandatory for in-person (room/location).
+  videoLink    String?
+  location     String?
+  agenda       String?
+  // JSON: [{ kind: manager|buddy|employee|other, employeeId?, userId?, name, email }]
+  attendees    String?
+  // scheduled | rescheduled | completed | cancelled
+  status       String  @default("scheduled")
+  cancelReason String?
+  // JSON: [{ from, to, byName, at, reason? }]
+  rescheduleHistory String?
+  createdById  String?
+  createdByName String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeId])
+}
+
+model Onboarding2PolicyAssignment {
+  id           String  @id @default(cuid())
+  tenantId     String?
+  employeeId   String
+  employee     Employee @relation("Onboarding2PolicyEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  policyId     String
+  policy       Policy   @relation("Onboarding2Policy", fields: [policyId], references: [id], onDelete: Cascade)
+  // Snapshot of the source policy's version at assignment time.
+  policyVersion String?
+  // Derived from the source policy category: employee | leave | attendance
+  sourceModule String  @default("employee")
+  // awaiting_ack | acknowledged | rejected
+  status       String  @default("awaiting_ack")
+  acknowledgedAt  DateTime?
+  acknowledgedVia String? // self_service | admin_marked
+  reminderCount   Int     @default(0)
+  reminderSentAt  DateTime?
+  assignedByUserId String?
+  assignedByName   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([employeeId, policyId])
+  @@index([employeeId])
+  @@index([policyId])
+}
+
+model Onboarding2BgvAction {
+  id         String  @id @default(cuid())
+  tenantId   String?
+  employeeId String
+  employee   Employee @relation("Onboarding2BgvActionEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  // hold | resume | revoke_portal | restore_portal
+  action     String
+  reason     String
+  // BGV status at the time of the action (must be "failed" for hold/revoke).
+  bgvStatusAtAction String
+  actorUserId String?
+  actorName   String?
+  actorRole   String?
+  createdAt  DateTime @default(now())
+
+  @@index([employeeId])
+}
+
+// ─── Employee Module — Functional Document Implementation (§4–§15) ───
+// These models implement the employee lifecycle workflow described in the
+// Functional Workflow Document: HR creation → invitation → profile completion
+// → verification → correction → approval → activation → ESS access.
+
+// §12.1 — Employee lifecycle status tracking.
+// Replaces the ad-hoc free-text employeeStatus values with a structured enum.
+// Kept as a separate relation so the full lifecycle history is retained.
+model EmployeeLifecycleHistory {
+  id          String @id @default(cuid())
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  // draft | pending_joining | invitation_sent | profile_in_progress |
+  // submitted_for_verification | verification_in_progress | needs_correction |
+  // resubmitted | pending_approval | active | exited
+  status      String
+  fromStatus  String?
+  reason      String?
+  actorUserId String?
+  actorName   String?
+  remarks     String?
+  createdAt   DateTime @default(now())
+
+  @@index([employeeId])
+  @@index([status])
+}
+
+// §5.2 / §5.4 / §6 / §7 / §12.2 — Per-section profile data + verification state.
+// Each of the 13 onboarding sections gets one row per employee.  The row holds
+// the employee-entered JSON payload, the current section verification status,
+// and the submission/verification timestamps.  Corrections flip status back to
+// `needs_correction`; resubmissions flip to `resubmitted`.  Previous payloads
+// are retained in `previousData` so the full correction history is preserved.
+model EmployeeProfileSection {
+  id           String @id @default(cuid())
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  sectionKey   String   // overview | personal | address | employment | bank | emergency | health | statutory | overseas | experience | documents | policies | company_mapping
+  sectionName  String
+  // not_started | in_progress | submitted | under_review | verified | needs_correction | resubmitted
+  status       String @default("not_started")
+  // JSON payload of the section fields entered by the employee
+  data         String?
+  // JSON array of previous submissions (for correction history retention — §7.5)
+  previousData String?
+  // Free-text remarks — HR correction remarks (§7.3) or verification notes
+  remarks      String?
+  // Submission / verification timestamps
+  draftSavedAt  DateTime?
+  submittedAt   DateTime?
+  verifiedAt    DateTime?
+  verifiedById  String?
+  verifiedByName String?
+  resubmittedAt DateTime?
+  // Version counter — increments on each employee submission/resubmission
+  submissionVersion Int @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([employeeId, sectionKey])
+  @@index([employeeId])
+  @@index([status])
+  @@index([sectionKey])
+}
+
+// §6 / §7 — Section verification action history (one row per HR action).
+// Every verify / needs_correction / send_back / resubmit is recorded here so
+// the full correction + reverification trail is queryable.
+model EmployeeSectionVerification {
+  id            String @id @default(cuid())
+  employeeId    String
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  sectionKey    String
+  sectionName   String
+  // verify | needs_correction | send_back | resubmit | return_all | verify_all
+  action        String
+  // not_started | in_progress | submitted | under_review | verified | needs_correction | resubmitted
+  fromStatus    String?
+  toStatus      String
+  remarks       String?  // MANDATORY when action = needs_correction / send_back (§7.3)
+  actorUserId   String?
+  actorName     String?
+  actorRole     String?
+  submissionVersion Int?  // links to EmployeeProfileSection.submissionVersion
+  createdAt     DateTime @default(now())
+
+  @@index([employeeId])
+  @@index([sectionKey])
+  @@index([action])
+}
+
+// §8 — Employee document version management.
+// Each re-upload of a corrected document creates a new version row.  The live
+// Document row points to the latest version; previous versions remain
+// queryable with their upload date, uploader, and verification remarks.
+model EmployeeDocumentVersion {
+  id           String @id @default(cuid())
+  documentId   String
+  document     Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  versionNumber Int
+  fileName     String
+  fileUrl      String
+  mimeType     String?
+  fileSize     Int?
+  fileHash     String?  // SHA-256 for duplicate detection
+  uploadedById String?
+  uploadedByName String?
+  // active | superseded | needs_correction | verified
+  status       String @default("active")
+  remarks      String?  // verification remarks against this version (§8)
+  supersededAt DateTime?
+  createdAt    DateTime @default(now())
+
+  @@unique([documentId, versionNumber])
+  @@index([documentId])
+  @@index([employeeId])
+  @@index([status])
+}
+
+// §9 — Employee activation approval chain.
+// One row per approval tier (e.g. HR → Reporting Manager → HR Head → Final).
+// The employee is only activated when all required tiers are approved.
+model EmployeeActivationApproval {
+  id            String @id @default(cuid())
+  employeeId    String
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  tier          Int
+  approverType  String   // reporting_manager | hr_admin | hr_head | tenant_admin | ceo | specific_user
+  approverUserId String?
+  approverName  String?
+  // pending | approved | rejected | send_back | skipped | auto_approved
+  status        String @default("pending")
+  comments      String?
+  actedAt       DateTime?
+  slaAt         DateTime?
+  actorUserId   String?
+  createdAt     DateTime @default(now())
+
+  @@unique([employeeId, tier])
+  @@index([employeeId])
+  @@index([status])
+}
+
+// §4.4 — Secure onboarding invitation tokens.
+// Replaces the plaintext-password invitation flow.  Each invitation has a
+// cryptographically-random token, an expiry date, and a delivery status.
+// HR can resend expired invitations.
+model EmployeeInvitation {
+  id           String @id @default(cuid())
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  token        String @unique
+  emailTarget  String   // personal email (preferred) or official email
+  // pending | sent | accepted | expired | resent | revoked
+  status       String @default("pending")
+  expiresAt    DateTime
+  sentAt       DateTime?
+  acceptedAt   DateTime?
+  sentById     String?
+  sentByName   String?
+  deliveryStatus String?  // queued | delivered | bounced | failed
+  deliveryError  String?
+  inviteCount  Int @default(0)  // increments on each resend
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeId])
+  @@index([status])
+  @@index([token])
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// NEW ONBOARDING MODULE — standalone module (continuation after Preboarding).
+// Completely separate from the legacy Onboarding / Onboarding 2 modules.
+// Employees who finish Preboarding start their onboarding journey here.
+// All screens are data-driven: the dashboard aggregates live from these
+// tables and every HR action (assign task, send reminder, extend due date,
+// close onboarding…) writes back to them.
+// ═══════════════════════════════════════════════════════════════════════
+
+// One row per employee onboarding record (the Employee Onboarding list).
+model NewOnboardingEmployee {
+  id                String   @id @default(cuid())
+  onboardingId      String   @unique // ONB-2026-001
+  employeeCode      String   // EMP03124
+  name              String
+  email             String?
+  company           String   @default("TechNova Solutions")
+  department        String
+  designation       String
+  jobTitle          String
+  joiningDate       DateTime
+  reportingManager  String
+  buddyMentor       String?
+  // 0-100
+  completion        Int      @default(0)
+  pendingTasks      Int      @default(0)
+  overdueTasks      Int      @default(0)
+  // in_progress | awaiting_manager | awaiting_integration | completed | on_hold
+  status            String   @default("in_progress")
+  // accepted | pending | sent
+  offerStatus       String   @default("accepted")
+  // pending | submitted | verified
+  documentStatus    String   @default("pending")
+  // pending | in_progress | verified
+  verificationStatus String  @default("pending")
+  // offer_accepted | initiated | details_pending | verification | ready_to_join | joined
+  pipelineStage     String   @default("details_pending")
+  initiated         Boolean  @default(true)
+  assetsAllocated   Int      @default(0) // 0-100 percent
+  policyAcknowledged Boolean @default(false)
+  trainingCompleted Int      @default(0) // 0-100 percent
+  lastReminderAt    DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tasks     NewOnboardingTask[]
+  timeline  NewOnboardingTimelineEvent[]
+
+  @@index([department])
+  @@index([status])
+  @@index([name])
+}
+
+// Task-level detail behind every onboarding record. Powers pending /
+// overdue counters, the overdue category breakdown, extend-due-date and
+// send-reminder actions.
+model NewOnboardingTask {
+  id          String   @id @default(cuid())
+  employeeId  String
+  employee    NewOnboardingEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  title       String
+  // document | training | policy | it_setup | other
+  category    String   @default("other")
+  // pending | in_progress | completed
+  status      String   @default("pending")
+  dueDate     DateTime
+  completedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([employeeId])
+  @@index([category])
+  @@index([status])
+}
+
+// Timeline events per onboarding record — shown by the "View Timeline"
+// action and appended whenever HR performs an action.
+model NewOnboardingTimelineEvent {
+  id          String   @id @default(cuid())
+  employeeId  String
+  employee    NewOnboardingEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  action      String   // e.g. "Onboarding initiated"
+  detail      String?
+  actor       String   @default("Meera Bansal")
+  createdAt   DateTime @default(now())
+
+  @@index([employeeId])
+}
+
+// Dashboard aggregate stat cards (Total Onboarding, Tasks Pending, …).
+// Stored per scope: 'dashboard' (Onboarding Dashboard screen) and 'list'
+// (Employee Onboarding screen). Updated by HR actions so the cards stay live.
+model NewOnboardingStat {
+  id     String @id @default(cuid())
+  scope  String @default("dashboard") // dashboard | list
+  key    String // total_onboarding, tasks_pending, ...
+  label  String
+  value  Int    @default(0)
+  unit   String? // e.g. "days"
+
+  @@unique([scope, key])
+}
+
+// Onboarding Pipeline stages (Offer Accepted → Joined) with live counts.
+model NewOnboardingPipelineStage {
+  id   String @id @default(cuid())
+  // offer_accepted | initiated | details_pending | verification | ready_to_join | joined
+  stage String @unique
+  label String
+  count Int    @default(0)
+  // emerald | blue | orange | purple | green | darkgreen
+  tone  String @default("blue")
+}
+
+// Department-wise onboarding counts for the bar chart.
+model NewOnboardingDeptStat {
+  id         String @id @default(cuid())
+  department String @unique
+  count      Int    @default(0)
+}
+
+// Overall progress donut (completed / in progress / pending percentages).
+model NewOnboardingStatusStat {
+  id    String @id @default(cuid())
+  key   String @unique // completed | in_progress | pending
+  label String
+  value Int    @default(0)
+  tone  String @default("green")
+}
+
+// Weekly progress trend points for the line chart (Week 1 → Week 4).
+model NewOnboardingTrendPoint {
+  id    String @id @default(cuid())
+  week  Int    @unique // 1..N
+  label String // "Week 1"
+  value Int    @default(0)
+}
+
+// Upcoming follow-ups list on the dashboard.
+model NewOnboardingFollowup {
+  id    String   @id @default(cuid())
+  label String
+  date  DateTime
+  tone  String   @default("orange")
+
+  @@index([date])
 }

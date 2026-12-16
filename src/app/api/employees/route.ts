@@ -607,11 +607,31 @@ export async function GET(request: Request) {
             companyId: true, phone: true, status: true, employeeStatus: true,
             employeeType: true, dateOfJoining: true, reportingManagerId: true,
             createdAt: true, updatedAt: true,
-            // Bug 2 fix: include gender + maritalStatus so dashboard Gender Distribution widget works
             gender: true, maritalStatus: true,
-            // BUG FIX: include leavePolicyId so /leave/apply can resolve the
-            // employee's assigned policy without a second API round-trip
             leavePolicyId: true,
+            // Profile DNA fields — needed by the Employee Dashboard to compute
+            // which profile sections (Overview, Personal, Address, Employment,
+            // Bank, Emergency, Health, Statutory, etc.) are filled.
+            address: true, bloodGroup: true,
+            emergencyContactName: true, emergencyContactPhone: true, emergencyContactRelation: true,
+            bankName: true, bankAccountNo: true, bankIfscCode: true,
+            panNumber: true, aadhaarNumber: true,
+            passportNumber: true, passportExpiry: true,
+            // Add Employee form fields
+            middleName: true, displayName: true, salutation: true,
+            religion: true, fatherName: true, motherName: true, spouseName: true,
+            languagesKnown: true, hobbies: true,
+            alternatePhone: true, workPhone: true, linkedinUrl: true,
+            costCenter: true, shift: true, noticePeriodDays: true, sourceOfHire: true,
+            accountHolderName: true, accountType: true, upiId: true,
+            drivingLicense: true, taxRegime: true,
+            joiningBonus: true, retentionBonus: true, variablePayPercentage: true,
+            workMode: true,
+            lifecycleStatus: true,
+            activatedAt: true,
+            onboardingCompletedAt: true,
+            credentialsStatus: true,
+            credentialsInvitedAt: true,
             department: { select: { id: true, name: true } },
             designation: { select: { id: true, title: true } },
             branch: { select: { id: true, name: true } },
@@ -733,6 +753,7 @@ export async function POST(request: Request) {
     // Try auth but allow demo mode
     let isAuthed = false;
     let decodedUserId: string | undefined;
+    let decodedEmail: string | undefined;
 
     const token = getTokenFromHeaders(request);
     if (token) {
@@ -741,6 +762,7 @@ export async function POST(request: Request) {
         if (decoded) {
           isAuthed = true;
           decodedUserId = decoded.userId as string;
+          decodedEmail = (decoded.email as string) || undefined;
           const userRole = (decoded.role as string) || 'employee';
           const scope = getDataScope(userRole);
           if (scope === 'self') {
@@ -756,6 +778,147 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
+    // ─── Name → ID resolution for Department / Designation / Branch ───
+    // The Add Employee form sends human-readable names (e.g. "Operations",
+    // "Business Analyst", "Hyderabad HQ") because that's what the dropdowns
+    // show. The schema requires UUIDs (departmentId, designationId, branchId).
+    // Resolve names → IDs here so the form doesn't have to know about UUIDs.
+    const resolveByName = async (
+      nameValue: string | undefined,
+      idValue: string | undefined,
+      model: 'department' | 'designation' | 'branch',
+    ): Promise<string | undefined> => {
+      if (idValue) return idValue;
+      if (!nameValue) return undefined;
+      try {
+        // BUG-01 fix: Department has `name`, Designation has `title`, Branch has `name`.
+        // The previous OR query tried both fields on every model, which fails because
+        // the non-existent field causes a Prisma error. Use model-specific queries.
+        if (model === 'designation') {
+          const row = await db.designation.findFirst({
+            where: { title: nameValue },
+            select: { id: true },
+          });
+          return row?.id;
+        }
+        // department and branch both use `name`
+        // @ts-expect-error — Prisma client has these models at runtime
+        const row = await db[model].findFirst({
+          where: { name: nameValue },
+          select: { id: true },
+        });
+        return row?.id;
+      } catch (e) {
+        console.warn(`[employees POST] resolveByName(${model}, "${nameValue}") failed:`, (e as Error)?.message);
+        return undefined;
+      }
+    };
+    const departmentName = (body as any).department;
+    const designationName = (body as any).designation;
+    const branchName = (body as any).branch;
+    const companyName = (body as any).company;
+    const resolvedDepartmentId = await resolveByName(departmentName, (body as any).departmentId, 'department');
+    const resolvedDesignationId = await resolveByName(designationName, (body as any).designationId, 'designation');
+    const resolvedBranchId = await resolveByName(branchName, (body as any).branchId, 'branch');
+
+    // Also try to resolve companyId from company name
+    let resolvedCompanyId = (body as any).companyId;
+    if (!resolvedCompanyId && companyName) {
+      try {
+        const co = await db.company.findFirst({ where: { OR: [{ name: companyName }, { legalName: companyName }] }, select: { id: true } });
+        resolvedCompanyId = co?.id;
+      } catch { /* leave undefined */ }
+    }
+
+    // BUG-01 fix: If name resolution failed, try case-insensitive matching,
+    // and as a last resort, auto-create the department/designation so employee
+    // creation doesn't fail. This ensures HR can always create an employee.
+    let finalDepartmentId = resolvedDepartmentId;
+    let finalDesignationId = resolvedDesignationId;
+
+    if (!finalDepartmentId && departmentName) {
+      try {
+        // Try case-insensitive contains match
+        const dept = await db.department.findFirst({
+          where: { name: { contains: departmentName, mode: 'insensitive' } },
+          select: { id: true, companyId: true },
+        });
+        if (dept) {
+          finalDepartmentId = dept.id;
+        } else {
+          // Auto-create the department so employee creation doesn't fail
+          // Need a companyId — try to resolve from body or use first available
+          let deptCompanyId = (body as any).companyId || resolvedCompanyId;
+          if (!deptCompanyId) {
+            const firstCo = await db.company.findFirst({ select: { id: true } });
+            deptCompanyId = firstCo?.id;
+          }
+          if (deptCompanyId) {
+            const newDept = await db.department.create({
+              data: { name: departmentName, companyId: deptCompanyId, status: 'active' },
+            });
+            finalDepartmentId = newDept.id;
+            console.log(`[employees POST] Auto-created department "${departmentName}" (${newDept.id})`);
+          }
+        }
+      } catch (e) {
+        console.warn(`[employees POST] Department fallback resolution failed:`, (e as Error)?.message);
+      }
+    }
+
+    if (!finalDesignationId && designationName) {
+      try {
+        // Try case-insensitive contains match
+        const desig = await db.designation.findFirst({
+          where: { title: { contains: designationName, mode: 'insensitive' } },
+          select: { id: true, departmentId: true },
+        });
+        if (desig) {
+          finalDesignationId = desig.id;
+        } else if (finalDepartmentId) {
+          // Auto-create the designation under the resolved department
+          const newDesig = await db.designation.create({
+            data: { title: designationName, departmentId: finalDepartmentId, level: 1, status: 'active' },
+          });
+          finalDesignationId = newDesig.id;
+          console.log(`[employees POST] Auto-created designation "${designationName}" (${newDesig.id})`);
+        }
+      } catch (e) {
+        console.warn(`[employees POST] Designation fallback resolution failed:`, (e as Error)?.message);
+      }
+    }
+    // Auto-generate employeeId if not provided — §4.2 uses the configurable
+    // Employee ID format from src/lib/employee-id-format.ts (falls back to MARQ-001)
+    let resolvedEmployeeId = (body as any).employeeId;
+    if (!resolvedEmployeeId) {
+      try {
+        const { generateEmployeeId } = await import('@/lib/employee-id-format');
+        resolvedEmployeeId = await generateEmployeeId(db as any, {
+          employmentType: (body as any).employeeType || (body as any).employmentType || null,
+          departmentName: departmentName || null,
+          companyName: companyName || null,
+          tenantId: auth?.tenantId || null,
+          manualId: null,
+        });
+      } catch (e) {
+        console.warn('[employees POST] employee-id-format generator failed, falling back:', e);
+        try {
+          const existing = await db.employee.findMany({ select: { employeeId: true }, orderBy: { employeeId: 'desc' }, take: 200 });
+          const nums = existing.map(e => parseInt((e.employeeId || '').replace(/\D/g, ''), 10)).filter(n => !isNaN(n));
+          const nextNum = nums.length ? Math.max(...nums) + 1 : 1;
+          resolvedEmployeeId = `MARQ${String(nextNum).padStart(3, '0')}`;
+        } catch {
+          resolvedEmployeeId = `EMP-${Date.now()}`;
+        }
+      }
+    }
+    // Write resolved values back into body so the destructuring below picks them up
+    (body as any).employeeId = resolvedEmployeeId;
+    (body as any).departmentId = finalDepartmentId || resolvedDepartmentId;
+    (body as any).designationId = finalDesignationId || resolvedDesignationId;
+    (body as any).branchId = resolvedBranchId;
+    (body as any).companyId = resolvedCompanyId;
+
     // ─── Only pick fields that exist in the Employee schema ───
     // The employee form sends MANY extra fields (pfNumber, pfUAN, esiNumber,
     // professionalTaxNumber, lwfNumber, foreignCitizenship*, previousEmployer*,
@@ -1048,6 +1211,12 @@ export async function POST(request: Request) {
         employeeType: employeeType || 'full_time',
         isManagement: isManagement === true,
         status: 'active',
+        // §4.3 / §12.1 — New employees start at "Pending Joining" lifecycle status.
+        // They are NOT considered active for ESS purposes until the full onboarding
+        // + verification + approval chain completes and lifecycleStatus → 'active'.
+        // (The legacy `status` field stays 'active' for back-compat with existing
+        // employee-list filters, but `lifecycleStatus` is the authoritative gate.)
+        lifecycleStatus: 'pending_joining',
       };
 
       // Conditionally add optional relationship fields.
@@ -1163,6 +1332,35 @@ export async function POST(request: Request) {
           ['lwfNumber', body.lwfNumber],
           ['interests', body.interests],
           ['leavePolicyIds', body.leavePolicyIds],
+          // ─── Add Employee form fields — stored via raw SQL ───
+          ['middleName', body.middleName],
+          ['displayName', body.displayName],
+          ['salutation', body.salutation],
+          ['marriageAnniversary', body.marriageAnniversary],
+          ['religion', body.religion],
+          ['fatherName', body.fatherName],
+          ['motherName', body.motherName],
+          ['spouseName', body.spouseName],
+          ['childrenCount', body.childrenCount],
+          ['physicallyChallenged', body.physicallyChallenged],
+          ['languagesKnown', body.languagesKnown],
+          ['hobbies', body.hobbies],
+          ['alternatePhone', body.alternatePhone],
+          ['workPhone', body.workPhone],
+          ['linkedinUrl', body.linkedinUrl],
+          ['costCenter', body.costCenter],
+          ['shift', body.shift],
+          ['noticePeriodDays', body.noticePeriodDays],
+          ['sourceOfHire', body.sourceOfHire],
+          ['accountHolderName', body.accountHolderName],
+          ['accountType', body.accountType],
+          ['upiId', body.upiId],
+          ['drivingLicense', body.drivingLicense],
+          ['taxRegime', body.taxRegime],
+          ['joiningBonus', body.joiningBonus],
+          ['retentionBonus', body.retentionBonus],
+          ['variablePayPercentage', body.variablePayPercentage],
+          ['passportExpiry', body.passportExpiry],
         ];
         for (const [col, val] of extraMap) {
           if (val !== undefined && val !== '') {
@@ -1204,9 +1402,24 @@ export async function POST(request: Request) {
               action: 'CREATE_EMPLOYEE',
               module: 'employees',
               details: `Created employee ${employee.employeeId} - ${firstName} ${lastName}`,
+              targetEmployeeId: employee.id,
+              approvalStatus: 'pending_joining',
             },
           });
         } catch { /* non-critical */ }
+
+        // §12.1 — Write the initial lifecycle history row (Pending Joining)
+        try {
+          await db.employeeLifecycleHistory.create({
+            data: {
+              employeeId: employee.id,
+              status: 'pending_joining',
+              fromStatus: null,
+              reason: 'Employee record created by HR',
+              actorUserId: decodedUserId,
+            },
+          });
+        } catch { /* non-critical — schema-sync may not have run yet */ }
       }
 
       // ─── Role-based User account creation ───
@@ -1346,8 +1559,85 @@ export async function POST(request: Request) {
         }
       }
 
+      // ─── §4.4 — Send onboarding invitation if requested ───
+      // The Add Employee form sends `sendInvitation` = 'now' | 'schedule' | 'later'.
+      // When 'now', we immediately create a secure expiring token invitation.
+      // When 'schedule', the invitation is created but marked to be sent later
+      //   (the form's inviteDate is recorded — a cron job would pick it up).
+      // When 'later' or not set, no invitation is sent (HR can send it later
+      //   from the Onboarding Tracker or Login Credentials page).
+      const sendInvitation = String(body.sendInvitation || body.invite || 'later').toLowerCase();
+      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date } | null = null;
+      if ((sendInvitation === 'now' || sendInvitation === 'schedule') && isAuthed && decodedUserId) {
+        try {
+          const { createInvitation, transitionLifecycle, writeAuditLog } = await import('@/lib/employee-lifecycle');
+          const { token, expiresAt } = await createInvitation(db, employee.id, {
+            sentById: decodedUserId,
+            sentByName: decodedEmail || null,
+            expiryDays: 7,
+            emailTarget: personalEmail || email || undefined,
+          });
+
+          // Mark invitation as sent (if 'now') or pending (if 'schedule')
+          const invStatus = sendInvitation === 'now' ? 'sent' : 'pending';
+          const sentAt = sendInvitation === 'now' ? new Date() : null;
+          await db.employeeInvitation.update({
+            where: { token },
+            data: { status: invStatus, sentAt, deliveryStatus: sendInvitation === 'now' ? 'queued' : null },
+          });
+
+          // Update employee credentialsStatus for back-compat
+          await db.employee.update({
+            where: { id: employee.id },
+            data: {
+              credentialsStatus: 'invited',
+              credentialsInvitedAt: new Date(),
+              credentialsInvitedBy: decodedUserId,
+            },
+          }).catch(() => { /* non-fatal */ });
+
+          // Transition lifecycle to invitation_sent
+          try {
+            await transitionLifecycle(db, employee.id, 'invitation_sent', {
+              actorUserId: decodedUserId,
+              actorName: decodedEmail || null,
+              reason: sendInvitation === 'now' ? 'Onboarding invitation sent on employee creation' : 'Invitation scheduled on employee creation',
+            });
+          } catch { /* non-fatal — employee might already be in invitation_sent */ }
+
+          // Audit log
+          await writeAuditLog(db, {
+            userId: decodedUserId,
+            action: 'EMPLOYEE_INVITATION_SENT',
+            module: 'employees',
+            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${personalEmail || email}`,
+            targetEmployeeId: employee.id,
+            reason: `Expires at ${expiresAt.toISOString()}`,
+          });
+
+          const origin = new URL(request.url).origin;
+          invitationResult = {
+            token,
+            onboardingLink: `${origin}/onboarding-portal?token=${token}`,
+            expiresAt,
+          };
+        } catch (invErr) {
+          console.error('[Employees POST] Failed to send invitation (non-fatal):', invErr);
+        }
+      }
+
       return NextResponse.json(
-        { employee },
+        {
+          employee,
+          ...(invitationResult ? {
+            invitation: invitationResult,
+            message: sendInvitation === 'now'
+              ? 'Employee created and invitation sent'
+              : sendInvitation === 'schedule'
+              ? 'Employee created, invitation scheduled'
+              : 'Employee created',
+          } : {}),
+        },
         { status: 201, headers: corsHeaders() }
       );
     } catch (dbError) {

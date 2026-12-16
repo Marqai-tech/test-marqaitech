@@ -29,6 +29,11 @@ interface ShiftLite {
 interface CalendarCell {
   shiftId: string | null; shiftName: string | null; shiftCode: string | null;
   source: 'roster' | 'policy-default';
+  /** which module's rules/calculations drive the day */
+  ruleSource?: string;
+  ruleSourceLabel?: string;
+  isWeekOff?: boolean;
+  rules?: Record<string, number> | null;
 }
 interface CalendarRow {
   employeeId: string; employeeCode: string; employeeName: string;
@@ -188,6 +193,10 @@ export default function MyDutyRosterPage() {
         {data?.viewer?.isManager
           ? 'This is your duty roster and your reportees\u2019. Pick a person below — scheduling and changes are managed by HR/Admin on the Duty Roster page.'
           : 'Your personal duty roster — the shift shown here is exactly what the attendance engine applies to your punches. Scheduling and changes are managed by HR/Admin.'}
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold"><span className="w-2 h-2 rounded-full bg-emerald-500" /> Rules &amp; calculations follow the Shift configuration (Shift Assignment / Rotation)</span>
+          <span className="inline-flex items-center gap-1.5 font-semibold"><span className="w-2 h-2 rounded-full bg-violet-400" /> Rules &amp; calculations follow the Attendance Policy (no shift assigned — dot in the day cell shows which applies)</span>
+        </div>
       </div>
 
       {/* Stats */}
@@ -322,15 +331,25 @@ export default function MyDutyRosterPage() {
                     {days.map(d => {
                       const cell = selectedRow.days[d.key]
                       const sh = shiftOf(cell)
+                      // rules indicator: shift-configured vs attendance-policy rules
+                      const fromShift = cell?.ruleSource && cell.ruleSource !== 'attendance-policy'
+                      const rulesTip = cell?.rules
+                        ? `Rules applied — grace ${cell.rules.gracePeriodMinutes}m, late allowance ${cell.rules.allowedLateCount}/month, half-day after ${cell.rules.halfDayIfLateBeyondMinutes}m late, full day ${cell.rules.minFullDayMinutes / 60}h`
+                        : `Rules and calculations follow the ${cell?.ruleSourceLabel || 'Attendance Policy'} configuration`
                       return (
                         <td key={d.key} className={`border-b border-l border-slate-100 p-0.5 ${d.dow === 0 || d.dow === 6 ? 'bg-slate-50/70' : ''} ${d.key === todayKey ? 'ring-1 ring-inset ring-[#3A57C4]/30' : ''}`}>
                           <div
-                            className={`w-full h-7 px-1 rounded-md border text-[10px] font-semibold truncate flex items-center justify-center ${sh ? chipColor(sh.id) : 'bg-slate-100 text-slate-400 border-slate-200'}`}
+                            className={`w-full h-7 px-1 rounded-md border text-[10px] font-semibold truncate flex items-center justify-center gap-0.5 ${sh ? chipColor(sh.id) : 'bg-slate-100 text-slate-400 border-slate-200'}`}
                             title={sh
-                              ? `${sh.name} — ${fmtTime(sh.startTime)}–${fmtTime(sh.endTime)} (duty roster)`
-                              : 'Company default shift — no duty-roster assignment for this day'}
+                              ? `${sh.name} — ${fmtTime(sh.startTime)}–${fmtTime(sh.endTime)} · Rules: ${cell?.ruleSourceLabel || 'Shift'} (duty roster)`
+                              : `No shift — ${rulesTip}`}
                           >
                             {sh ? (sh.code || sh.name || 'Shift') : 'Default'}
+                            {/* rules indicator dot: emerald = shift rules, violet = attendance policy */}
+                            <span
+                              title={rulesTip}
+                              className={`inline-block w-1.5 h-1.5 rounded-full ${fromShift ? 'bg-emerald-500' : 'bg-violet-400'}`}
+                            />
                           </div>
                         </td>
                       )
@@ -344,12 +363,14 @@ export default function MyDutyRosterPage() {
             <div className="flex flex-wrap items-center gap-2 mt-4">
               <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide mr-1">Legend:</span>
               {shifts.map(s => (
-                <span key={s.id} className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold ${chipColor(s.id)} ${s.status !== 'active' ? 'opacity-50' : ''}`} title={`${s.name} — ${s.status}`}>
-                  {s.code || s.name}
-                  <span className="font-normal opacity-70">{fmtTime(s.startTime)}–{fmtTime(s.endTime)}</span>
-                </span>
-              ))}
-              <span className="inline-flex items-center px-2 py-1 rounded-md border text-[11px] font-semibold bg-slate-100 text-slate-400 border-slate-200">Default</span>
+              <span key={s.id} className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold ${chipColor(s.id)} ${s.status !== 'active' ? 'opacity-50' : ''}`} title={`${s.name} — ${s.status}`}>
+                {s.code || s.name}
+                <span className="font-normal opacity-70">{fmtTime(s.startTime)}–{fmtTime(s.endTime)}</span>
+              </span>
+            ))}
+            <span className="inline-flex items-center px-2 py-1 rounded-md border text-[11px] font-semibold bg-slate-100 text-slate-400 border-slate-200">Default</span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200" title="Day driven by a Shift Assignment / Rotation / roster — the shift's own rules and calculations apply"><span className="w-2 h-2 rounded-full bg-emerald-500" />Shift rules</span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold bg-violet-50 text-violet-700 border-violet-200" title="Day driven by the Attendance Policy — no shift assigned; the policy's rules and calculations apply"><span className="w-2 h-2 rounded-full bg-violet-400" />Attendance Policy rules</span>
             </div>
             <p className="text-[11px] text-slate-400 mt-2">
               Read-only — this mirrors exactly what HR/Admin scheduled. Weekend columns are tinted; today is outlined. Need a change? Raise it with HR/Admin on the Duty Roster page.

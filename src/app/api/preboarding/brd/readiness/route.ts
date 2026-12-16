@@ -113,50 +113,11 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ message: 'Candidate marked Ready to Join.', percent: readiness.percent }, { headers: CORS });
     }
 
-    // ─── Authorized waivers (PB-39): approver + reason recorded, audited ───
-    if (body.action === 'waive' || body.action === 'unwaive') {
-      const requirement = String(body.requirement || '').trim();
-      if (!requirement) return NextResponse.json({ error: 'requirement is required' }, { status: 400, headers: CORS });
-      const { parseJsonMap } = await import('@/lib/preboarding');
-      const stored = parseJsonMap(pb.readinessChecklist);
-      if (body.action === 'waive') {
-        const reason = String(body.reason || '').trim();
-        if (reason.length < 5) {
-          return NextResponse.json({ error: 'A meaningful waiver reason (min 5 chars) is required' }, { status: 400, headers: CORS });
-        }
-        stored[requirement] = {
-          status: 'waived',
-          waivedBy: who,
-          waivedById: String((decoded as any).userId || '') || null,
-          waivedReason: reason,
-          waivedAt: new Date().toISOString(),
-        };
-        await db.$executeRawUnsafe(
-          `UPDATE "PreboardingCandidate" SET "readinessChecklist"=$1::jsonb, "readinessWaivers"=COALESCE("readinessWaivers",'{}'::jsonb) || $2::jsonb, "updatedAt"=NOW() WHERE "id"=$3`,
-          JSON.stringify(stored),
-          JSON.stringify({ [requirement]: { reason, by: who, at: new Date().toISOString() } }),
-          candidateId,
-        );
-        await audit(db, (decoded as any).userId, 'PREBOARDING_READINESS_WAIVED', 'preboarding', `${preboardingId} ${pb.candidateName}: waived "${requirement}" — reason: ${reason} (approver ${who})`);
-        const readiness = computeReadiness({ ...pb, readinessChecklist: stored }, docs);
-        return NextResponse.json({ message: `${requirement} waived by ${who}.`, percent: readiness.percent, completed: readiness.completed }, { headers: CORS });
-      }
-      // unwaive
-      delete stored[requirement];
-      await db.$executeRawUnsafe(
-        `UPDATE "PreboardingCandidate" SET "readinessChecklist"=$1::jsonb, "updatedAt"=NOW() WHERE "id"=$2`,
-        JSON.stringify(stored), candidateId,
-      );
-      await audit(db, (decoded as any).userId, 'PREBOARDING_READINESS_UNWAIVED', 'preboarding', `${preboardingId} ${pb.candidateName}: waiver removed for "${requirement}" (by ${who})`);
-      const readiness = computeReadiness({ ...pb, readinessChecklist: stored }, docs);
-      return NextResponse.json({ message: `Waiver removed for ${requirement}.`, percent: readiness.percent, completed: readiness.completed }, { headers: CORS });
-    }
-
     // Manual checklist item update
     const requirement = String(body.requirement || '');
     const status = String(body.status || '');
     if (!requirement || !['complete', 'pending'].includes(status)) {
-      return NextResponse.json({ error: "requirement + status ('complete'|'pending') required, or action 'mark-ready-to-join'|'waive'|'unwaive'" }, { status: 400, headers: CORS });
+      return NextResponse.json({ error: "requirement + status ('complete'|'pending') required" }, { status: 400, headers: CORS });
     }
     const { parseJsonMap } = await import('@/lib/preboarding');
     const stored = parseJsonMap(pb.readinessChecklist);

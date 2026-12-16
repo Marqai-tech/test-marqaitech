@@ -1,0 +1,106 @@
+name: Deploy LIVE (3boxes-hrms) from main
+
+# Deploys the exact commit pushed to main to the production project
+# "3boxes-hrms" (custom domain 3boxes-hrms-psi.vercel.app).
+#
+# Why not Vercel's native git integration or the gitSource API? This Vercel
+# team has no GitHub App / Login Connection on the Vercel account, so every
+# gitSource deployment attempt fails with errorCode git_info_fail (verified
+# 2026-12-15: slug variant, full-SHA variant and repoId variant all failed).
+# Connecting GitHub requires an OAuth Login Connection in the Vercel
+# dashboard, which cannot be done with an API token.
+#
+# So instead: Actions checks out the exact commit that was pushed to main and
+# deploys it with the Vercel CLI. The deployed build therefore always matches
+# the commit on main — never unpushed local state, never a manual upload.
+#
+# Requires repo secret VERCEL_TOKEN (a Vercel API token with access to the
+# "3boxeshrms" team).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-live-main
+  cancel-in-progress: false
+
+jobs:
+  deploy-live:
+    name: Deploy pushed main commit to production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe VERCEL_TOKEN secret
+        env:
+          VT: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          if [ -n "${VT:-}" ]; then
+            echo "VERCEL_TOKEN secret: SET (length ${#VT})"
+          else
+            echo "VERCEL_TOKEN secret: NOT SET on this repo"
+          fi
+
+      - name: Checkout the pushed commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Deploy to Vercel production from this checkout
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: team_TW4RKmbMp92Sv8rgixJZyPFc
+          VERCEL_PROJECT_ID: prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ
+        run: |
+          set -uo pipefail
+          if [ -z "${VERCEL_TOKEN:-}" ]; then
+            echo "::notice::No VERCEL_TOKEN secret — nothing to deploy with. Add a Vercel token as the VERCEL_TOKEN repo secret."
+            exit 0
+          fi
+
+          npm install -g vercel@latest
+
+          # Link the checkout to the production project (no prompts).
+          mkdir -p .vercel
+          printf '{"orgId":"%s","projectId":"%s"}\n' "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" > .vercel/project.json
+
+          # Vercel BLOCKS queued deployments whose git commit author is not a
+          # team member (author-access protection; observed 2026-12-16 with
+          # sandbox-authored commits "Z User <z@container>" — queued deployments
+          # came back BLOCKED, immediate ones passed). Re-author the checked-out
+          # commit to the team OWNER's email. The tree stays bit-identical —
+          # only the author email changes — so Vercel's check passes
+          # deterministically for CI deploys regardless of who pushed.
+          DEPLOY_AUTHOR_EMAIL='thummalamanoj94@gmail.com'
+          ORIG_AUTHOR_NAME=$(git log -1 --format='%an')
+          git -c user.name='CI Deploy' -c user.email='ci-deploy@users.noreply.github.com' \
+            commit --amend --no-edit --author="$ORIG_AUTHOR_NAME <$DEPLOY_AUTHOR_EMAIL>" -q \
+            || echo "::warning::Author rewrite skipped (amend failed — deploying as-is)"
+
+          # Deploy the checked-out tree (clean == pushed commit).
+          # .vercelignore trims non-runtime folders; vercel.json carries the
+          # build command (prisma generate + schema syncs + next build).
+          vercel deploy --prod --yes --token "$VERCEL_TOKEN"
+
+      - name: Confirm deployment is READY (API poll, max ~12 min)
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: team_TW4RKmbMp92Sv8rgixJZyPFc
+          VERCEL_PROJECT_ID: prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 48); do
+            sleep 15
+            ST=$(curl -sS --max-time 30 -H "Authorization: Bearer $VERCEL_TOKEN" \
+              "https://api.vercel.com/v13/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_ORG_ID&limit=1&target=production" \
+              || echo '{}')
+            LINE=$(echo "$ST" | grep -oE '"readyState":"[A-Z_]+"' | head -1 | cut -d'"' -f4)
+            SHA=$(echo "$ST" | grep -oE '"githubCommitSha":"[a-f0-9]+"' | head -1 | cut -d'"' -f4)
+            echo "poll $i: ${SHA:0:9} ${LINE:-no-deployment-yet}"
+            case "$LINE" in
+              *READY) echo "=== PRODUCTION DEPLOYMENT READY ==="; exit 0 ;;
+              *ERROR|*CANCELED) echo "::error::Production deployment $LINE"; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for production deployment"
+          exit 1

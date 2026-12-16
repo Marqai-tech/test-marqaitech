@@ -414,7 +414,7 @@ export async function POST(request: Request) {
       nextSteps: upsertResult
         ? [
             '1. Log out of the tenant admin account',
-            '2. Log back in at marqaitechgroup.3boxeshrms.com',
+            '2. Log back in at tenant-site.3boxeshrms.com',
             '3. Go to /my-profile — data should now load',
             '4. If still empty, run: GET /api/admin/diagnose-profile?slug=marqaitechgroup',
           ]

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getChatContext } from '@/lib/chat-permissions';
+import { ensureChatSchema } from '@/lib/chat-schema';
 
 /**
  * GET /api/collaboration/chat/rooms
@@ -10,6 +11,7 @@ import { getChatContext } from '@/lib/chat-permissions';
 export async function GET(request: NextRequest) {
   const db = await getDb(request);
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -21,17 +23,10 @@ export async function GET(request: NextRequest) {
     const rooms = await db.chatRoom.findMany({
       where: {
         isActive: true,
-        // Task 122 — rooms the member hid via "delete direct chat" stay out
-        // of the list until a new message resurfaces them (messages POST
-        // clears the flag).
         members: { some: { userId: employee.id, isHidden: false } },
       },
       include: {
-        members: {
-          include: {
-            room: { select: { id: true, name: true, avatarUrl: true, roomType: true } },
-          },
-        },
+        members: true,
         messages: {
           orderBy: { createdAt: 'desc' },
           take: 1,
@@ -42,9 +37,31 @@ export async function GET(request: NextRequest) {
       orderBy: { lastMessageAt: 'desc' },
     });
 
+    // ─── Fetch employee details for all member userIds (for direct chat names) ───
+    const allMemberIds = new Set<string>();
+    for (const room of rooms) {
+      for (const m of room.members) {
+        allMemberIds.add(m.userId);
+      }
+    }
+    const memberEmployees = await db.employee.findMany({
+      where: { id: { in: Array.from(allMemberIds) } },
+      select: { id: true, firstName: true, lastName: true, avatar: true, email: true, status: true, lastSeenAt: true },
+    });
+    const memberById = new Map(memberEmployees.map((e) => [e.id, e]));
+
+    // Attach employee details to each member
+    const roomsWithMemberDetails = rooms.map((room) => ({
+      ...room,
+      members: room.members.map((m) => ({
+        ...m,
+        employee: memberById.get(m.userId) || null,
+      })),
+    }));
+
     // For each room, find the current user's lastReadAt to compute unread count
     const roomsWithUnread = await Promise.all(
-      rooms.map(async (room) => {
+      roomsWithMemberDetails.map(async (room) => {
         const myMembership = room.members.find((m) => m.userId === employee.id);
         const lastReadAt = myMembership?.lastReadAt;
         const unreadCount = lastReadAt
@@ -79,6 +96,7 @@ export async function POST(request: NextRequest) {
   const db = await getDb(request);
   const platformDb = getPlatformDb();
   try {
+    await ensureChatSchema(db);
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const decoded = await verifyToken(token);
@@ -97,19 +115,10 @@ export async function POST(request: NextRequest) {
     const creator = await db.employee.findFirst({ where: { userId: decoded.userId } });
     if (!creator) return NextResponse.json({ error: 'Employee profile not found' }, { status: 404 });
 
-    // ── Task 122: chat governance ─────────────────────────────────────────
-    // Direct chats stay open to everyone. Group / project / team rooms can
-    // only be created by chat managers (HR/tenant admins by default; plus
-    // the custom manager list when enabled in Collaboration Settings).
-    if (roomType !== 'direct') {
-      const ctx = await getChatContext(request, db, platformDb, decoded, creator.id);
-      if (!ctx.permissions.canCreateGroup) {
-        return NextResponse.json(
-          { error: 'Only HR/tenant admins (or selected chat managers) can create group chats' },
-          { status: 403 },
-        );
-      }
-    }
+    // ── Microsoft Teams behavior: everyone can create group chats ──────────
+    // The governance toggle (customManagersEnabled) still restricts who is a
+    // chat MANAGER, but group chat creation is open to all employees.
+    // Direct chats have always been open to everyone.
 
     // For direct chats: check if a room already exists with exactly these 2 members
     if (roomType === 'direct' && memberIds.length === 1) {

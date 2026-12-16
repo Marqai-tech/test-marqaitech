@@ -1,24 +1,668 @@
 'use client';
+import React, { useState, useMemo } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
+  Grid, Section, Radio, Check, Dropzone, LockedInput, Modal, toast,
+  getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions, useCompanyInfo, useRoles, useLeavePolicies, apiUrl,
+} from '@/components/emp-ui';
+import '../emp-styles.css';
 
-import { Suspense } from 'react';
-import { EmployeesPageContent } from '../page';
+// ─── Constants ───
+const EMP_TYPES = ['Permanent', 'Contract', 'Casual', 'Apprentice', 'Intern', 'Trainee', 'Consultant', 'Part-time'];
+const SUB_TYPES: Record<string, string[]> = {
+  Permanent: ['Employee', 'Worker'], 'Part-time': ['Employee', 'Worker'],
+  Contract: ['Employee', 'Apprentice', 'Worker', 'Trainee'], Casual: ['Worker'], Apprentice: ['Apprentice'],
+  Trainee: ['Graduate Trainee', 'Diploma Trainee', 'ITI Trainee'], Intern: ['Intern'], Consultant: ['Consultant'],
+};
+const GRADES = ['L1 — Leadership', 'L2 — Manager', 'L3 — Senior', 'L4 — Associate', 'L5 — Entry / Intern'];
+const COST_CENTRES = ['CC-100 Corporate', 'CC-200 Engineering', 'CC-300 Operations', 'CC-400 Quality', 'CC-500 People & HR'];
+const EMP_CATEGORIES = ['Staff', 'Management', 'Worker', 'Trainee'];
+const ASSET_OPTS = ['Laptop', 'ID & Access card', 'Mobile', 'SIM card', 'Headset', 'Monitor'];
+const SKILLS = ['Unskilled', 'Semi-skilled', 'Skilled', 'Highly skilled'];
+const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staffing Pvt Ltd', 'CTR-003 · Shree Labour Contractors'];
 
-/**
- * /employees/add — Dedicated Add Employee page
- * Renders ONLY the employee form (Personal, Address, Employment, Bank, etc.)
- * without the dashboard stats, employee list, or bulk import tabs.
- */
-export default function AddEmployeePage() {
+type FormState = Record<string, any>;
+const INIT: FormState = {
+  salutation: '', first: '', middle: '', last: '', suffix: '', alias: '',
+  email: '', mobile: '', doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
+  mgr: '', branch: '', entity: '', plant: '', posting: '', cc: '', category: '',
+  grade: '', skill: '', hod: false,
+  contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '180',
+  punch: true, transport: '', bus: false, pickup: '', stay: false, qtr: '', room: '', entry: '', exit: '',
+  canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
+  salaryCalc: true, currency: 'INR — Indian Rupee', payMode: 'Bank Transfer',
+  pfOn: true, esiOn: false, ggci: '', edli: '', gmc: '', gpa: '', salaryEmail: '',
+  workEmail: '',
+  role: 'Employee', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
+  leave: 'Standard Leave 2026', attendance: 'Office — Biometric', shift: 'General (9:30–18:30)',
+  holiday: 'India — Telangana', workflow: 'Default onboarding (Manager → HR)',
+  assets: ['Laptop', 'ID & Access card'],
+  idMode: 'auto', manualId: '', idReason: '',
+  apprModules: ['Leave', 'Attendance', 'Onboarding', 'Confirmation'],
+  appr2: '', appr3: '', itMgr: '', finMgr: '', mgmt: '', hrHead: '', admin: '', hrTa: '',
+};
+
+// BUG-04/BUG-05: Sub Department, Plant, and Posting At are now OPTIONAL
+const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'entity', 'grade', 'skill'];
+
+// ESS plan: what the employee fills based on type + branch
+function essPlan(f: FormState) {
+  const intern = f.type === 'Intern' || f.type === 'Trainee';
+  const consultant = f.type === 'Consultant';
+  const overseas = f.branch && f.branch.toLowerCase().includes('dubai');
+  return [
+    ['Personal & Additional', 'Required'], ['Address & Contact', 'Required'],
+    ['Bank', f.payMode && f.payMode !== 'Bank Transfer' ? 'N/A' : 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
+    ['Family / Dependents', 'Required'], ['Nominees', consultant ? 'N/A' : 'Required'],
+    ['Statutory (PAN, Aadhaar, UAN)', consultant ? 'Optional' : 'Required'],
+    ['Overseas / Passport', overseas ? 'Required' : 'Optional'],
+    ['Experience & Education', intern ? 'Optional' : 'Required'],
+    ['Documents', 'Required'],
+  ];
+}
+
+// Controlled dropdown
+function DD({ value, onChange, options, placeholder = 'Select', err, disabled }: any) {
   return (
-    <Suspense fallback={
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-green-500 mx-auto mb-4" />
-          <p className="text-sm text-thb-text-secondary">Loading Add Employee Form...</p>
+    <div className="sel"><select className={`inp ${err ? 'err' : ''}`} value={value} disabled={disabled} onChange={e => onChange(e.target.value)}>
+      <option value="" disabled>{placeholder}</option>
+      {options.map((o: string) => <option key={o} value={o}>{o}</option>)}
+    </select><Icon name="down" size={14} /></div>
+  );
+}
+function Err({ show, children }: any) { return show ? <span className="ferr"><Icon name="alert" size={11} />{children}</span> : null; }
+function Chips({ options, value, onChange }: any) {
+  return <div className="chips">{options.map((o: string) => {
+    const on = value.includes(o);
+    return <span key={o} className={`chip ${on ? 'on' : ''}`} onClick={() => onChange(on ? value.filter((x: string) => x !== o) : [...value, o])}>{on && <Icon name="check" size={11} stroke={3} />}{o}</span>;
+  })}</div>;
+}
+function TglF({ label, value, onChange, on = 'Yes', off = 'No', hint, disabled }: any) {
+  return <Field label={label} hint={hint}><div className={`tgl-inline ${disabled ? 'dis' : ''}`} onClick={() => !disabled && onChange(!value)}><span className={`tgl ${value ? 'on' : ''}`}><i /></span>{value ? on : off}</div></Field>;
+}
+
+export default function AddEmployeePage() {
+  const router = useRouter();
+  const [f, setF] = useState<FormState>(INIT);
+  const [tried, setTried] = useState(false);
+  const [showOpt, setShowOpt] = useState(true);
+  const [showCfg, setShowCfg] = useState(false);
+  const [showAppr, setShowAppr] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const [done, setDone] = useState<any>(null);
+  const [submitting, setSubmitting] = useState(false);
+  // BUG-08: dynamic asset list — starts with defaults, can be extended by HR
+  const [assetOptions, setAssetOptions] = useState<string[]>(ASSET_OPTS);
+  const [newAsset, setNewAsset] = useState('');
+
+  const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
+  const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
+  const leavePolicies = useLeavePolicies();
+  const { managers } = useEmployeeOptions();
+  const { companyName } = useCompanyInfo();
+  const { roles } = useRoles();
+
+  const set = (k: string) => (v: any) => setF(s => ({
+    ...s,
+    [k]: v,
+    ...(k === 'dept' ? { desig: '' } : {}), // BUG-04: don't clear subDept, just reset designation
+    ...(k === 'type' ? { subType: '', contractor: '', contractStart: '', contractEnd: '' } : {}),
+  }));
+  const ev = (k: string) => (e: any) => set(k)(e.target.value);
+
+  const emailFmt = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(f.email.trim());
+  const RK = REQ_KEYS;
+  const missing = RK.filter(k => !String(f[k] || '').trim());
+  const bad = (k: string) => tried && !String(f[k] || '').trim();
+  const filled = RK.length - missing.length;
+  const valid = !missing.length && emailFmt;
+
+  const plan = essPlan(f);
+  const mgrName = f.mgr ? f.mgr.split(' · ')[0] : '—';
+  const name = `${f.first || 'First'} ${f.last || 'Last'}`;
+
+  // Auto-generate employee ID
+  const empId = useMemo(() => {
+    if (f.idMode === 'manual') return f.manualId.trim().toUpperCase();
+    // Auto-generate based on company code + dept code + running number
+    if (!f.entity || !f.type || !f.dept) return '';
+    const coCode = (f.entity || 'MQ').slice(0, 2).toUpperCase();
+    const deptCode = (f.dept || 'EMP').slice(0, 2).toUpperCase();
+    const ts = Date.now().toString().slice(-4);
+    return `${coCode}-${deptCode}-${ts}`;
+  }, [f.idMode, f.manualId, f.entity, f.type, f.dept]);
+
+  const submit = async (mode: string) => {
+    setTried(true);
+    if (!valid) {
+      toast(missing.length ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending` : 'Enter a valid personal email', 'red');
+      return;
+    }
+    if (mode === 'draft') { toast('Saved as draft — no Employee ID generated yet'); return; }
+
+    setSubmitting(true);
+    try {
+      const officialEmail = f.workEmail || `${f.first.toLowerCase()}.${f.last.toLowerCase()}@${(companyName || 'marqaitech').toLowerCase().replace(/[^a-z]/g, '')}.com`;
+      // BUG-01 fix: Resolve department/designation/branch IDs from the selected names
+      // so the API gets UUIDs directly instead of relying on name resolution.
+      const deptObj = deptObjs.find(d => d.name === f.dept);
+      const desigObj = desigObjs.find(d => d.title === f.desig);
+      const branchObj = branchObjs.find(b => b.name === f.branch);
+      const payload = {
+        employeeId: empId,
+        salutation: f.salutation,
+        firstName: f.first,
+        middleName: f.middle,
+        lastName: f.last,
+        suffix: f.suffix,
+        alias: f.alias,
+        email: officialEmail,
+        personalEmail: f.email,
+        phone: f.mobile,
+        dateOfJoining: f.doj,
+        employmentType: f.type,
+        employeeSubType: f.subType,
+        department: f.dept,
+        departmentId: deptObj?.id, // BUG-01: send UUID directly
+        subDepartment: f.subDept,
+        designation: f.desig,
+        designationId: desigObj?.id, // BUG-01: send UUID directly
+        reportingManager: f.mgr,
+        branch: f.branch,
+        branchId: branchObj?.id, // BUG-01: send UUID directly
+        company: f.entity,
+        plant: f.plant,
+        posting: f.posting,
+        costCentre: f.cc,
+        employeeCategory: f.category,
+        grade: f.grade,
+        skill: f.skill,
+        isHOD: f.hod,
+        // Contract / tenure
+        contractor: f.contractor,
+        contractStartDate: f.contractStart,
+        contractEndDate: f.contractEnd,
+        traineeEndDate: f.traineeEnd,
+        probationDays: parseInt(f.probDays) || 180,
+        // Facilities
+        punchApplicable: f.punch,
+        transportMode: f.transport,
+        busFacility: f.bus,
+        pickupPoint: f.pickup,
+        stayInCompany: f.stay,
+        quarterCategory: f.qtr,
+        roomNumber: f.room,
+        entryDate: f.entry,
+        exitDate: f.exit,
+        canteenFree: f.canteenFree === 'Yes',
+        afternoonRate: f.afternoonRate,
+        eveningRate: f.eveningRate,
+        wcCategory: f.wcCategory,
+        // Payroll
+        salaryCalculate: f.salaryCalc,
+        payrollCurrency: f.currency,
+        paymentMode: f.payMode,
+        pfApplicable: f.pfOn,
+        esiApplicable: f.esiOn,
+        ggciNumber: f.ggci,
+        edliNumber: f.edli,
+        groupMediclaimNo: f.gmc,
+        groupPersonalAccidentNo: f.gpa,
+        salaryEmail: f.salaryEmail,
+        // Access
+        role: f.role.toLowerCase().replace(/ /g, '_'),
+        essLoginAccess: f.login,
+        sendInvitation: f.invite,
+        inviteDate: f.inviteDate,
+        profileCompletionDue: f.dueDays,
+        // Policies
+        leavePolicy: f.leave,
+        attendancePolicy: f.attendance,
+        shift: f.shift,
+        holidayCalendar: f.holiday,
+        approvalWorkflow: f.workflow,
+        assets: f.assets,
+        // Approvers
+        approverModules: f.apprModules,
+        approver2: f.appr2,
+        approver3: f.appr3,
+        hrHead: f.hrHead,
+        itManager: f.itMgr,
+        financeManager: f.finMgr,
+        management: f.mgmt,
+        admin: f.admin,
+        hrTa: f.hrTa,
+        // Status
+        employeeStatus: 'pending_joining',
+        status: 'active',
+      };
+      const res = await fetch(apiUrl('/api/employees'), {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(`Failed: ${data.error || res.statusText}`, 'red');
+        setSubmitting(false);
+        return;
+      }
+      setDone({
+        id: data.employeeId || empId,
+        mode,
+        name,
+        email: f.email,
+        doj: f.doj,
+        invitation: data.invitation || null,
+        message: data.message || null,
+      });
+      toast(data.message || `Employee created · ${data.employeeId || empId}`);
+    } catch (e: any) {
+      toast(`Error: ${e.message || 'Failed to create employee'}`, 'red');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const reset = () => { setF(INIT); setTried(false); setDone(null); };
+
+  return (
+    <div className="content-in">
+      <PageHeader icon="userPlus" title="Add Employee"
+        sub="Enter only what HR needs to create the record — the employee completes personal, statutory and document details in ESS"
+        actions={<>
+          <Btn icon="upload" onClick={() => router.push('/employees/bulk-import')}>Bulk Import</Btn>
+          <Btn icon="file" onClick={() => submit('draft')}>Save Draft</Btn>
+        </>} />
+
+      {/* Steps banner */}
+      <div className="ae-steps">
+        {[['HR creates employee', 'You are here'], ['Employee ID generated', 'Automatic'], ['Invitation sent', 'Personal email'], ['Employee completes profile', 'In ESS'], ['Documents uploaded', 'In ESS'], ['HR verifies', 'Onboarding tracker →'], ['Employee activated', 'HR Head approval']].map(([t, s], i) => (
+          <div key={t} className={`ae-st ${i === 0 ? 'on' : ''}`}><span>{i + 1}</span><div><b>{t}</b><small>{s}</small></div></div>
+        ))}
+      </div>
+
+      <div className="cols-2-1 ae">
+        <div className="stack">
+          {/* 1. Basic */}
+          <Card title={<><span className="ae-n">1</span>Basic Information</>} sub="Used to identify the employee and send the onboarding invitation">
+            <Grid cols={3}>
+              <Field label="Salutation" req>
+                <DD value={f.salutation} onChange={set('salutation')} options={['Mr.', 'Ms.', 'Mrs.', 'Dr.']} err={bad('salutation')} />
+                <Err show={bad('salutation')}>Required</Err>
+              </Field>
+              <Field label="First Name" req>
+                <input className={`inp ${bad('first') ? 'err' : ''}`} value={f.first} onChange={ev('first')} placeholder="e.g. Ananya" maxLength={26} />
+                <Err show={bad('first')}>First name is required</Err>
+              </Field>
+              <Field label="Middle Name" hint="Optional"><input className="inp" value={f.middle} onChange={ev('middle')} maxLength={26} /></Field>
+              <Field label="Last Name" req>
+                <input className={`inp ${bad('last') ? 'err' : ''}`} value={f.last} onChange={ev('last')} placeholder="e.g. Rao" />
+                <Err show={bad('last')}>Last name is required</Err>
+              </Field>
+              <Field label="Suffix" hint="Optional · e.g. Jr."><input className="inp" value={f.suffix} onChange={ev('suffix')} maxLength={15} /></Field>
+              <Field label="Alias" hint="Optional · known as"><input className="inp" value={f.alias} onChange={ev('alias')} maxLength={26} /></Field>
+              <Field label="Employee Status" hint="System default"><div className="locked st"><Icon name="clock" size={13} /><span>Pending Joining</span></div></Field>
+              <Field label="Personal Email ID" req span={2}>
+                <input className={`inp ${(bad('email') || (f.email && !emailFmt)) ? 'err' : ''}`} value={f.email} onChange={ev('email')} placeholder="name@gmail.com" />
+                {f.email && !emailFmt && <span className="ferr"><Icon name="alert" size={11} />Enter a valid email format</span>}
+                {f.email && emailFmt && <span className="fok"><Icon name="check" size={11} stroke={3} />Valid · invitation will be sent here</span>}
+                {!f.email && <Err show={bad('email')}>Personal email is required to send the invite</Err>}
+              </Field>
+              <Field label="Mobile Number" hint="Optional · SMS invite"><input className="inp" value={f.mobile} onChange={ev('mobile')} maxLength={10} placeholder="10 digits" /></Field>
+            </Grid>
+          </Card>
+
+          {/* 2. Employment */}
+          <Card title={<><span className="ae-n">2</span>Employment Information</>} sub="Selected from configured master data">
+            <Grid cols={3}>
+              <Field label="Date of Joining" req>
+                <input type="date" className={`inp ${bad('doj') ? 'err' : ''}`} value={f.doj} onChange={ev('doj')} />
+                <Err show={bad('doj')}>Required</Err>
+              </Field>
+              <Field label="Employment Type" req>
+                <DD value={f.type} onChange={set('type')} options={EMP_TYPES} err={bad('type')} placeholder="Select type" />
+                <Err show={bad('type')}>Required</Err>
+              </Field>
+              <Field label="Employee Sub Type" req hint={f.type ? `Sub types of ${f.type}` : 'Select employment type first'}>
+                <DD value={f.subType} onChange={set('subType')} options={SUB_TYPES[f.type] || []} disabled={!f.type} err={bad('subType')} />
+                <Err show={bad('subType')}>Required</Err>
+              </Field>
+              <Field label="Department" req>
+                <DD value={f.dept} onChange={set('dept')} options={deptNames.length ? deptNames : ['Software Development', 'Quality Assurance', 'Operations', 'Human Resources', 'Finance', 'Management']} err={bad('dept')} placeholder="Select department" />
+                <Err show={bad('dept')}>Required</Err>
+              </Field>
+              {/* BUG-04: Sub Department is now OPTIONAL, populated based on selected Department */}
+              <Field label="Sub Department" hint="Optional · based on department">
+                <DD value={f.subDept} onChange={set('subDept')} options={f.dept === 'Software Development' ? ['Platform', 'Web', 'Mobile', 'DevOps'] : f.dept === 'Operations' ? ['Production', 'Logistics', 'Stores', 'Maintenance'] : ['General']} disabled={!f.dept} placeholder="Select if applicable" />
+              </Field>
+              <Field label="Designation" req hint={f.dept ? `Showing roles in ${f.dept}` : 'Select a department first'}>
+                <DD value={f.desig} onChange={set('desig')} options={desigNames.length ? desigNames : ['Senior Developer', 'QA Analyst', 'Operations Executive', 'HR Executive']} disabled={!f.dept} err={bad('desig')} placeholder="Select designation" />
+                <Err show={bad('desig')}>Required</Err>
+              </Field>
+              <Field label="Grade" req>
+                <DD value={f.grade} onChange={set('grade')} options={GRADES} err={bad('grade')} placeholder="Select grade" />
+                <Err show={bad('grade')}>Required</Err>
+              </Field>
+              <Field label="Skill" req>
+                <DD value={f.skill} onChange={set('skill')} options={SKILLS} err={bad('skill')} />
+                <Err show={bad('skill')}>Required</Err>
+              </Field>
+              <TglF label="Head of Department (HOD)" value={f.hod} onChange={set('hod')} on="Yes — HOD" off="No" />
+              <Field label="Reporting Manager" req span={3}>
+                <DD value={f.mgr} onChange={set('mgr')} options={managers.length ? managers : ['Select from employee list']} err={bad('mgr')} placeholder="Search or select manager" />
+                <Err show={bad('mgr')}>Required for reporting hierarchy</Err>
+              </Field>
+            </Grid>
+          </Card>
+
+          {/* 2b. Tenure, Probation & Contract */}
+          <Card title={<><span className="ae-n">2b</span>Tenure, Probation & Contract</>} sub={f.type ? `Rules applied for ${f.type}` : 'Fields switch on or off based on the employment type'}>
+            <Grid cols={3}>
+              {(f.type === 'Contract' || f.type === 'Casual') && (
+                <Field label="Contractor" req>
+                  <DD value={f.contractor} onChange={set('contractor')} options={CONTRACTORS} err={bad('contractor')} placeholder="Contractor master" />
+                </Field>
+              )}
+              {['Contract', 'Casual', 'Apprentice', 'Consultant'].includes(f.type) && (
+                <>
+                  <Field label="Contract Start Date" req><input type="date" className="inp" value={f.contractStart || f.doj} onChange={ev('contractStart')} /></Field>
+                  <Field label="Contract End Date" req hint="Renewal reminder 30 days before"><input type="date" className="inp" value={f.contractEnd} onChange={ev('contractEnd')} /></Field>
+                </>
+              )}
+              {['Trainee', 'Apprentice', 'Intern'].includes(f.type) && (
+                <Field label="Trainee / Training End Date" req hint="365 days from DOJ (editable)"><input type="date" className="inp" value={f.traineeEnd} onChange={ev('traineeEnd')} /></Field>
+              )}
+              {['Permanent', 'Part-time', 'Trainee'].includes(f.type) && (
+                <>
+                  <Field label="Probation Period" hint="Starts from date of joining"><DD value={f.probDays} onChange={set('probDays')} options={['90', '180', '365']} /></Field>
+                  <Field label="Confirmation Date" hint="Auto-calculated"><div className="locked"><Icon name="calendar" size={13} /><span>{f.doj && f.probDays ? new Date(new Date(f.doj).getTime() + parseInt(f.probDays) * 86400000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Needs date of joining'}</span></div></Field>
+                </>
+              )}
+            </Grid>
+          </Card>
+
+          {/* 3. Company mapping */}
+          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="HR maps the employee to a company — it drives the Employee ID prefix, payroll entity and statutory registration">
+            <Grid cols={3}>
+              {/* BUG-05: Plant is now OPTIONAL */}
+              <Field label="Plant" hint="Optional · defaults to primary plant">
+                <DD value={f.plant} onChange={set('plant')} options={['Plant 1 — Hyderabad (Unit I)', 'Plant 2 — Pune (Unit II)']} placeholder="Select if applicable" />
+              </Field>
+              <Field label="Company / Legal Entity" req hint={f.entity ? `ID prefix: ${f.entity.slice(0, 2).toUpperCase()}` : 'No default — HR must select'}>
+                <DD value={f.entity} onChange={set('entity')} options={companyName ? [companyName, 'Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'] : ['Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP']} err={bad('entity')} placeholder="Select company" />
+                <Err show={bad('entity')}>Map the employee to a company</Err>
+              </Field>
+              <Field label="Branch / Work Location" req>
+                <DD value={f.branch} onChange={set('branch')} options={branchNames.length ? branchNames : ['Hyderabad HQ', 'Bengaluru', 'Pune', 'Chennai', 'Remote', 'Dubai (Overseas)']} err={bad('branch')} placeholder="Select branch" />
+                <Err show={bad('branch')}>Required</Err>
+              </Field>
+              <Field label="Cost Centre" hint="Optional"><DD value={f.cc} onChange={set('cc')} options={COST_CENTRES} placeholder="Select if known" /></Field>
+              {/* BUG-05: Posting At is now OPTIONAL */}
+              <Field label="Posting At" hint="Optional · shop / line / office within branch">
+                <input className="inp" value={f.posting} onChange={ev('posting')} maxLength={26} placeholder="e.g. Assembly Line 2" />
+              </Field>
+              <Field label="Employment Category"><DD value={f.category} onChange={set('category')} options={EMP_CATEGORIES} placeholder="If applicable" /></Field>
+            </Grid>
+          </Card>
+
+          {/* Employee ID */}
+          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub="Generated from the series for this company, employment type and department"
+            actions={<div className="radios">{[['auto', 'Auto (series)'], ['manual', 'Enter manually']].map(([k, l]) =>
+              <span key={k} className={`rad ${f.idMode === k ? 'on' : ''}`} onClick={() => set('idMode')(k)}><i />{l}</span>)}</div>}>
+            {f.idMode === 'auto' && !empId ? (
+              <div className="idg-wait">
+                <Icon name="info" size={15} />
+                <div><b>ID is generated once these are selected</b>
+                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ['Department', f.dept]].map(([l, v]) =>
+                    <span key={l} className={v ? 'ok' : ''}><Icon name={v ? 'check' : 'clock'} size={11} stroke={2.6} />{l}</span>)}</div></div>
+              </div>
+            ) : f.idMode === 'manual' ? (
+              <Grid cols={3}>
+                <Field label="Employee ID" req span={2} hint={empId ? `Suggested from series: ${empId}` : 'Must follow a configured series format'}>
+                  <input className="inp mono" value={f.manualId} onChange={ev('manualId')} placeholder={empId || 'e.g. MQ-SD-0054'} />
+                </Field>
+                <Field label="Reason" hint="Logged in edit log"><DD value={f.idReason} onChange={set('idReason')} options={['Rejoining employee', 'Migrated from old HRMS', 'Client-mandated ID', 'Other']} placeholder="Select reason" /></Field>
+              </Grid>
+            ) : (
+              <div className="idg">
+                <div className="idg-out">
+                  <span className="muted xs">Will be assigned on save</span>
+                  <b className="mono">{empId}</b>
+                </div>
+              </div>
+            )}
+          </Card>
+
+          {/* Optional */}
+          <Card title={<><span className="ae-n o">+</span>Optional Details</>} sub="Fill only if already available — can be added later"
+            actions={<Btn small variant="ghost" icon={showOpt ? 'down' : 'right'} onClick={() => setShowOpt(!showOpt)}>{showOpt ? 'Hide' : 'Show'}</Btn>}>
+            {showOpt ? <Grid cols={4}>
+              <Field label="Company Email ID" span={2} hint="Leave blank to auto-create firstname.l@marqaitech.com">
+                <input className="inp" value={f.workEmail} onChange={ev('workEmail')} placeholder={f.first ? `${f.first.toLowerCase()}.${(f.last[0] || 'x').toLowerCase()}@marqaitech.com` : 'name@marqaitech.com'} />
+              </Field>
+              <Field label="Salary Email ID" hint="Payslips sent here"><input className="inp" value={f.salaryEmail} onChange={ev('salaryEmail')} placeholder="Defaults to company email" /></Field>
+            </Grid> : <div className="muted xs">Company email and salary email.</div>}
+          </Card>
+
+          {/* 5. Attendance, Transport & Facilities */}
+          <Card title={<><span className="ae-n">5</span>Attendance, Transport & Facilities</>} sub="Dependent fields enable only when the parent option is switched on">
+            <Grid cols={4}>
+              <TglF label="Punch Applicable" value={f.punch} onChange={set('punch')} on="Yes — biometric" />
+              <Field label="Mode of Transport"><DD value={f.transport} onChange={set('transport')} options={['Own vehicle', 'Company bus', 'Public transport', 'Walk']} /></Field>
+              <TglF label="Bus Facility" value={f.bus} onChange={set('bus')} on="Yes" />
+              <Field label="Pick-up Point" req={f.bus}>
+                <input className="inp" value={f.pickup} onChange={ev('pickup')} placeholder="e.g. Kukatpally stop" disabled={!f.bus} />
+              </Field>
+              <TglF label="Stay in Company" value={f.stay} onChange={set('stay')} on="Yes — quarters" />
+              <Field label="Quarter Category" req={f.stay}><DD value={f.qtr} onChange={set('qtr')} options={['Type A — Family', 'Type B — Single', 'Hostel / Dorm']} disabled={!f.stay} /></Field>
+              <Field label="Room Number" req={f.stay}><input className="inp" value={f.room} onChange={ev('room')} maxLength={6} disabled={!f.stay} /></Field>
+              <Field label="Entry / Exit Date" req={f.stay}><div className="row g6"><input type="date" className="inp" value={f.entry} onChange={ev('entry')} disabled={!f.stay} /><input type="date" className="inp" value={f.exit} onChange={ev('exit')} disabled={!f.stay} /></div></Field>
+              <TglF label="Canteen Free" value={f.canteenFree === 'Yes'} onChange={(v: boolean) => set('canteenFree')(v ? 'Yes' : 'No')} on="Yes — free" off="No — chargeable" />
+              <Field label="Afternoon Rate (₹)"><input type="number" className="inp" value={f.afternoonRate} onChange={ev('afternoonRate')} disabled={f.canteenFree === 'Yes'} /></Field>
+              <Field label="Evening Rate (₹)"><input type="number" className="inp" value={f.eveningRate} onChange={ev('eveningRate')} disabled={f.canteenFree === 'Yes'} /></Field>
+              <Field label="WC Category"><DD value={f.wcCategory} onChange={set('wcCategory')} options={['WC-1 Shop floor', 'WC-2 Machine operator', 'WC-3 Loading / Driver']} disabled={f.subType !== 'Worker'} /></Field>
+            </Grid>
+          </Card>
+
+          {/* 6. Payroll & Company Statutory */}
+          <Card title={<><span className="ae-n">6</span>Payroll & Company Statutory</>} sub="Company-assigned numbers. PAN, Aadhaar, UAN, bank account are filled by the employee in ESS.">
+            <Grid cols={4}>
+              <TglF label="Salary Calculate" value={f.salaryCalc} onChange={set('salaryCalc')} on="Include in payroll" off="Excluded" />
+              <Field label="Payroll Currency"><DD value={f.currency} onChange={set('currency')} options={['INR — Indian Rupee', 'AED — UAE Dirham', 'USD — US Dollar']} disabled={!f.salaryCalc} /></Field>
+              <Field label="Payment Mode" hint={f.payMode === 'Bank Transfer' ? 'Employee adds bank details in ESS' : 'Bank section hidden in ESS'}><DD value={f.payMode} onChange={set('payMode')} options={['Bank Transfer', 'Cash', 'Cheque']} disabled={!f.salaryCalc} /></Field>
+              <div />
+              <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
+              <Field label="PF Number" hint="Generated from plant PF sub code"><div className="locked"><Icon name="lock" size={13} /><span>{f.plant ? `TS/HYD/0045821/000/####` : 'Select plant'}</span></div></Field>
+              <TglF label="ESI Applicable" value={f.esiOn} onChange={set('esiOn')} on="Yes" hint="Gross ≤ ₹21,000" />
+              <Field label="ESI Number" hint="If new — HR registers on ESIC"><input className="inp" placeholder="17-digit IP number" disabled={!f.esiOn} /></Field>
+              <Field label="GGCI Number"><input className="inp" value={f.ggci} onChange={ev('ggci')} placeholder="Group gratuity" /></Field>
+              <Field label="EDLI Number"><input className="inp" value={f.edli} onChange={ev('edli')} /></Field>
+              <Field label="Group Mediclaim No."><input className="inp" value={f.gmc} onChange={ev('gmc')} /></Field>
+              <Field label="Group Personal Accident No."><input className="inp" value={f.gpa} onChange={ev('gpa')} /></Field>
+            </Grid>
+          </Card>
+
+          {/* 7. Approver Configuration */}
+          <Card title={<><span className="ae-n">7</span>Approver Configuration</>} sub="Who approves this employee's requests, per module"
+            actions={<Btn small variant="ghost" icon={showAppr ? 'down' : 'right'} onClick={() => setShowAppr(!showAppr)}>{showAppr ? 'Hide' : 'Edit approvers'}</Btn>}>
+            <div className="appr-flow">
+              {[['Approver 1', mgrName], ['Approver 2', f.appr2 ? f.appr2.split(' · ')[0] : 'Dept head'], ['HR Head', f.hrHead ? f.hrHead.split(' · ')[0] : 'HR Head']].map(([l, v], i, a) => (
+                <React.Fragment key={l}><div><span>{l}</span><b>{v}</b></div>{i < a.length - 1 && <Icon name="right" size={13} />}</React.Fragment>
+              ))}
+              <span className="muted xs" style={{ marginLeft: 'auto' }}>Applies to: {f.apprModules.join(', ') || 'none'}</span>
+            </div>
+            {showAppr && <div className="mt16"><Grid cols={3}>
+              <Field label="Modules" span={3}><Chips options={['Leave', 'Attendance', 'Onboarding', 'Confirmation', 'Transfer', 'Claims', 'Exit']} value={f.apprModules} onChange={set('apprModules')} /></Field>
+              <Field label="Approver 1" hint="Always the reporting manager"><div className="locked"><Icon name="lock" size={13} /><span>{mgrName}</span></div></Field>
+              <Field label="Approver 2" hint="Department head"><DD value={f.appr2} onChange={set('appr2')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
+              <Field label="HR Head"><DD value={f.hrHead} onChange={set('hrHead')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
+              <Field label="IT Manager" hint="Assets & access"><DD value={f.itMgr} onChange={set('itMgr')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
+              <Field label="Finance Manager" hint="Payroll & claims"><DD value={f.finMgr} onChange={set('finMgr')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
+            </Grid></div>}
+          </Card>
+
+          {/* 4. Access & Invitation */}
+          <Card title={<><span className="ae-n">4</span>Access & Invitation</>} sub="Login and welcome email to the personal email ID">
+            <Grid cols={3}>
+              <Field label="Employee Role" req hint="Admin controls permissions">
+                <div className="sel">
+                  <select className="inp" value={f.role} onChange={ev('role')}>
+                    {roles.map((r: any) => <option key={r.key} value={r.label}>{r.label}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
+              <Field label="Profile Completion Due" hint="Reminders sent until submitted">
+                <DD value={f.dueDays} onChange={set('dueDays')} options={['3 days before joining', '7 days before joining', 'On joining day', 'Within 7 days of joining']} />
+              </Field>
+              <Field label="ESS Login Access">
+                <div className="tgl-inline" onClick={() => set('login')(!f.login)}><span className={`tgl ${f.login ? 'on' : ''}`}><i /></span>{f.login ? 'Enabled on creation' : 'Disabled'}</div>
+              </Field>
+              <Field label="Send Invitation" span={2}>
+                <div className="radios">{[['now', 'Send now'], ['schedule', 'Schedule'], ['later', "Don't send yet"]].map(([k, l]) =>
+                  <span key={k} className={`rad ${f.invite === k ? 'on' : ''}`} onClick={() => set('invite')(k)}><i />{l}</span>)}</div>
+              </Field>
+              {f.invite === 'schedule'
+                ? <Field label="Send On"><input type="datetime-local" className="inp" value={f.inviteDate} onChange={ev('inviteDate')} /></Field>
+                : <Field label="Invitation Email"><Btn icon="eye" onClick={() => setPreview(true)}>Preview email</Btn></Field>}
+            </Grid>
+          </Card>
+
+          {/* Policies & Assignments */}
+          <Card title={<><span className="ae-n o"><Icon name="settings" size={12} /></span>Policies & Assignments</>} sub="Defaulted from employee type & location — HR can change now or later"
+            actions={<Btn small variant="ghost" icon={showCfg ? 'down' : 'right'} onClick={() => setShowCfg(!showCfg)}>{showCfg ? 'Hide' : 'Review defaults'}</Btn>}>
+            {showCfg ? <Grid cols={3}>
+              {/* BUG-07: Leave Policy loads dynamically from the Leave module */}
+              <Field label="Leave Policy" hint={leavePolicies.length ? `${leavePolicies.length} policies available` : 'Loading policies…'}>
+                <DD value={f.leave} onChange={set('leave')} options={leavePolicies.length ? leavePolicies.map(p => p.name) : ['Standard Leave 2026', 'Intern Leave', 'Contract Leave']} placeholder="Select leave policy" />
+              </Field>
+              <Field label="Attendance Policy"><DD value={f.attendance} onChange={set('attendance')} options={['Office — Biometric', 'Hybrid — Geo-fence', 'Remote — Web Check-in']} /></Field>
+              <Field label="Shift"><DD value={f.shift} onChange={set('shift')} options={['General (9:30–18:30)', 'Morning (6:00–15:00)', 'Night (21:00–6:00)', 'Flexible']} /></Field>
+              <Field label="Holiday Calendar"><DD value={f.holiday} onChange={set('holiday')} options={['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']} /></Field>
+              <Field label="Approval Workflow" span={2}><DD value={f.workflow} onChange={set('workflow')} options={['Default onboarding (Manager → HR)', 'HR only', 'Manager → HR → Dept Head']} /></Field>
+              {/* BUG-08: Dynamic Asset Allocation — HR can add custom asset types */}
+              <Field label="Asset Allocation" span={3} hint="Click assets to allocate · type below to add a new asset type">
+                <Chips options={assetOptions} value={f.assets} onChange={set('assets')} />
+                <div className="row g8 mt8">
+                  <input
+                    className="inp"
+                    style={{ height: 34, maxWidth: 200 }}
+                    value={newAsset}
+                    onChange={(e) => setNewAsset(e.target.value)}
+                    placeholder="Add custom asset type…"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newAsset.trim()) {
+                        e.preventDefault();
+                        const v = newAsset.trim();
+                        if (!assetOptions.includes(v)) {
+                          setAssetOptions([...assetOptions, v]);
+                          toast(`Asset type "${v}" added`, 'blue');
+                        }
+                        setNewAsset('');
+                      }
+                    }}
+                  />
+                  <Btn small icon="plus" onClick={() => {
+                    if (newAsset.trim()) {
+                      const v = newAsset.trim();
+                      if (!assetOptions.includes(v)) {
+                        setAssetOptions([...assetOptions, v]);
+                        toast(`Asset type "${v}" added`, 'blue');
+                      }
+                      setNewAsset('');
+                    }
+                  }}>Add Asset Type</Btn>
+                </div>
+              </Field>
+            </Grid> : <div className="cfg-sum">
+              {[['Leave', f.leave], ['Attendance', f.attendance], ['Shift', f.shift], ['Workflow', f.workflow.split(' (')[0]], ['Assets', f.assets.length ? f.assets.join(', ') : 'None']].map(([k, v]) => <span key={k}><em>{k}</em>{v}</span>)}
+            </div>}
+          </Card>
+
+          <div className="ffoot ae-foot card">
+            <span className="muted xs">{filled}/{RK.length} mandatory fields · <em className="req">*</em> required</span>
+            <div className="row g8">
+              <Btn onClick={reset}>Cancel</Btn>
+              <Btn onClick={() => submit('another')}>Save & Add Another</Btn>
+              <Btn variant="primary" icon={f.invite === 'later' ? 'check' : 'send'} disabled={submitting} onClick={() => submit('invite')}>
+                {submitting ? 'Creating…' : f.invite === 'later' ? 'Create Employee' : f.invite === 'schedule' ? 'Create & Schedule Invite' : 'Create & Send Invite'}
+              </Btn>
+            </div>
+          </div>
+        </div>
+
+        {/* Right rail */}
+        <div className="stack ae-rail">
+          <Card>
+            <div className="ae-card-prev">
+              <Avatar name={name} size={46} />
+              <div className="f1"><b>{name}</b><span>{f.desig || 'Designation'} · {f.dept || 'Department'}</span></div>
+            </div>
+            <dl className="mini">
+              <dt>Employee ID</dt><dd className="mono">{empId || '—'}</dd>
+              <dt>Company</dt><dd>{f.entity || '—'}</dd>
+              <dt>Joining</dt><dd>{f.doj ? new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
+              <dt>Type</dt><dd>{f.type || '—'}{f.subType ? ` · ${f.subType}` : ''}</dd>
+              <dt>Manager</dt><dd>{mgrName}</dd>
+              <dt>Location</dt><dd>{f.branch || '—'}</dd>
+              <dt>Status</dt><dd><Badge tone="amber">Pending Joining</Badge></dd>
+            </dl>
+            <div className="wz-prog" style={{ padding: '14px 0 0', marginTop: 14 }}>
+              <div className="row jb xs muted"><span>Mandatory fields</span><b>{filled}/{RK.length}</b></div>
+              <div className="bar"><i style={{ width: `${filled / RK.length * 100}%` }} /></div>
+            </div>
+          </Card>
+          <Card title="Employee completes in ESS" sub={f.type ? `Based on ${f.type}${f.branch ? ' · ' + f.branch : ''}` : 'Rules apply once type & location are set'}>
+            <div className="ess-plan">{plan.map(([s, r]: any) => <div key={s}><span>{s}</span><Badge tone={r === 'Required' ? 'green' : r === 'Optional' ? 'blue' : 'gray'}>{r}</Badge></div>)}</div>
+            <div className="info-b mt16"><Icon name="lock" size={15} /><div>Employee ID, joining date, department and reporting manager stay HR-controlled. The employee sees them read-only.</div></div>
+          </Card>
+          <Card title="Who fills what" sub="Segregated as per the design document">
+            <ul className="own-list">
+              {['Name, salutation, alias', 'Personal email & mobile', 'Plant, branch, posting', 'Type, sub type, dept, sub dept', 'Designation, grade, skill, HOD', 'Contract / trainee / probation dates', 'Payroll, PF / ESI / GGCI / EDLI / GMC / GPA', 'Approvers'].map(x => <li key={x}><Icon name="briefcase" size={12} />{x}</li>)}
+            </ul>
+            <div className="muted xs" style={{ marginTop: 8, fontWeight: 600 }}>Employee fills in ESS:</div>
+            <ul className="own-list">
+              {['DOB, gender, marital status, photo', 'Permanent & present address', 'Bank account & IFSC', 'PAN, Aadhaar, UAN, passport, DL', 'Experience & education', 'Documents'].map(x => <li key={x}><Icon name="user" size={12} />{x}</li>)}
+            </ul>
+          </Card>
         </div>
       </div>
-    }>
-      <EmployeesPageContent formOnly={true} />
-    </Suspense>
+
+      {/* Invitation preview */}
+      <Modal open={preview} onClose={() => setPreview(false)} w={600} title="Invitation email preview" sub={`To ${f.email || 'personal email'}`}
+        footer={<Btn variant="primary" onClick={() => setPreview(false)}>Close</Btn>}>
+        <div className="mail-prev">
+          <div className="mail-top"><span>To</span><b>{f.email || 'personal email'}</b><span>Cc</span><span>{mgrName}</span><span>Subject</span><b>Welcome to {companyName || 'Marqaitech'}, {f.first || 'there'} — complete your onboarding profile</b></div>
+          <div className="mail-hero"><h2>Welcome aboard, {f.first || 'there'}</h2><p>You join {f.dept || 'the team'} as {f.desig || 'a new member'}{f.doj ? ` on ${new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}` : ''}.</p></div>
+          <div className="mail-body">
+            Your employee record has been created. Sign in to the Employee Self-Service portal and fill in your personal, address, bank, emergency, statutory and experience details, then upload your documents.
+            <dl className="cred">
+              <div><dt>Employee ID</dt><dd>{empId || 'Generated on save'}</dd></div>
+              <div><dt>Username</dt><dd>{f.email || '—'}</dd></div>
+              <div><dt>Activation link</dt><dd>Valid for 72 hours · set your own password</dd></div>
+              <div><dt>Complete by</dt><dd>{f.dueDays}</dd></div>
+            </dl>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Success */}
+      <Modal open={!!done} onClose={() => setDone(null)} w={560} title="Employee created" sub={done && `${done.name} · ${done.id}`}
+        footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
+        {done && <div className="send-prog">
+          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${plan.filter((p: any) => p[1] === 'Required').length} sections required`]].map(([l, ic, s], i) =>
+            <div key={l} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} /></div>)}
+          {done.invitation?.onboardingLink && <div style={{ marginTop: 16, padding: '12px 14px', background: '#f0f7ff', border: '1px solid #bfdbfe', borderRadius: 8 }}>
+            <div className="strong sm" style={{ marginBottom: 6, color: '#1e40af' }}>Onboarding Invitation Link</div>
+            <div className="muted xs" style={{ marginBottom: 8 }}>Share this secure link with the employee (expires in 7 days):</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input className="inp" readOnly value={done.invitation.onboardingLink} style={{ flex: 1, fontSize: 12 }} />
+              <Btn small icon="copy" onClick={() => { navigator.clipboard?.writeText(done.invitation.onboardingLink); toast('Invitation link copied', 'blue'); }}>Copy</Btn>
+            </div>
+          </div>}
+        </div>}
+      </Modal>
+    </div>
   );
 }

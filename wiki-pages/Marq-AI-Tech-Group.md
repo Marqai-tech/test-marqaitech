@@ -2,7 +2,7 @@
 
 > **Git Branch:** `marqai-tech-group`  
 > **Tenant Slug:** `marqaitechgroup`  
-> **Domain:** `marqaitechgroup.3boxeshrms.com`  
+> **Domain:** `tenant-site.3boxeshrms.com`  
 > **Last Updated:** 2026-07-02
 
 ---
@@ -31,7 +31,7 @@ Marq AI Tech Group is the first production tenant on 3Boxes HRMS. This page docu
 ### Tenant Admin (Group Level)
 - **Email:** `admin@marqaitechgroup.com`
 - **Access:** All 4 companies under Marq AI Tech Group
-- **Login URL:** `https://marqaitechgroup.3boxeshrms.com`
+- **Login URL:** `https://tenant-site.3boxeshrms.com`
 - **Initial Password:** `MarqAI@2026` ⚠️ Change immediately after first login
 
 ### Company HR Admins
@@ -123,7 +123,7 @@ Each company has one Head Office branch. More branches can be added:
 - **Default Domain:** nexus-hrms-mu.vercel.app
 - **Custom Domain:** 3boxeshrms.com
 - **Production URL:** https://3boxeshrms.com
-- **Tenant URL:** https://marqaitechgroup.3boxeshrms.com
+- **Tenant URL:** https://tenant-site.3boxeshrms.com
 
 ### Database
 - **Provider:** Neon PostgreSQL (Serverless)
@@ -164,8 +164,8 @@ When onboarding a new group of companies, follow this workflow:
 
 ## Troubleshooting
 
-### Cannot login at marqaitechgroup.3boxeshrms.com
-1. Check DNS: `dig marqaitechgroup.3boxeshrms.com` should resolve to Vercel
+### Cannot login at tenant-site.3boxeshrms.com
+1. Check DNS: `dig tenant-site.3boxeshrms.com` should resolve to Vercel
 2. Check SSL: Vercel auto-provisions SSL (may take 5-10 min)
 3. Check tenant API: `curl https://3boxeshrms.com/api/public/tenant-info?slug=marqaitechgroup`
 4. Check Vercel domain: Verify `*.3boxeshrms.com` is in Vercel project domains

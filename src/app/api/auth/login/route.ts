@@ -69,7 +69,7 @@ export async function POST(request: Request) {
 
     // ─── Subdomain-based tenant validation ───
     // When the app is accessed via a tenant subdomain (e.g.,
-    // marqaitechgroup.3boxeshrms.com), we verify that the user
+    // tenant-site.3boxeshrms.com), we verify that the user
     // belongs to that specific tenant. Super admins can log in
     // from any domain. All other roles must match the subdomain tenant.
     const hostHeader = (request.headers.get('x-tenant-domain') || request.headers.get('host') || '').split(':')[0].toLowerCase();
@@ -490,16 +490,17 @@ export async function POST(request: Request) {
       );
     }
 
-    // If the user's status was not 'active' but password matched (or was self-healed),
-    // we already set user.status = 'active' above. No need to block.
+    // ─── Deactivated account gate (Onboarding 2 BGV revoke + admin deactivation)
+    // Previously this check was nested inside `if (!isValid)` — dead code, since
+    // a valid password never reaches it — so deactivated users with a correct
+    // password could still sign in. The gate now blocks ANY non-active status
+    // after password validation (self-healing above may have re-activated a
+    // stale-seed account legitimately; that path sets user.status='active').
     if (user.status !== 'active') {
-      // One more check — if status is still not active after self-healing, block
-      if (!isValid) {
-        return NextResponse.json(
-          { error: 'Account is deactivated. Please contact administrator.' },
-          { status: 401, headers: corsHeaders() }
-        );
-      }
+      return NextResponse.json(
+        { error: 'Account is deactivated. Please contact administrator.' },
+        { status: 403, headers: corsHeaders() }
+      );
     }
 
     // Ensure user.tenant is populated (for tenant DB users, we resolved it separately)
@@ -521,13 +522,13 @@ export async function POST(request: Request) {
     // Rule 0: On the main domain (3boxeshrms.com, no tenantSlug), ONLY super_admin
     //         can log in. This is the platform control center — tenant_admins and
     //         other roles must log in via their own tenant subdomain
-    //         (e.g., marqaitechgroup.3boxeshrms.com/login).
+    //         (e.g., tenant-site.3boxeshrms.com/login).
     // Rule 1: Super admin can ONLY log in on the main domain (3boxeshrms.com/login)
     //         OR on the demo domain (nexus-hrms-mu.vercel.app/login).
     //         Tenant subdomains must REJECT super_admin login — each tenant
     //         has only a tenant_admin, and the single platform super admin
     //         controls all tenants from 3boxeshrms.com.
-    // Rule 2: On tenant subdomains (e.g., marqaitechgroup.3boxeshrms.com),
+    // Rule 2: On tenant subdomains (e.g., tenant-site.3boxeshrms.com),
     //         only users belonging to that specific tenant can log in.
     // Rule 3: Demo domain (nexus-hrms-mu.vercel.app) is fully independent —
     //         allows ALL roles including super_admin, tenant_admin, hr_admin, etc.

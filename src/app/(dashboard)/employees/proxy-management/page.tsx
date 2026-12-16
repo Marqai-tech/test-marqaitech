@@ -26,7 +26,6 @@ export default function EmployeeProxyManagementPage() {
     refreshFnRef.current = fn;
   }, []);
 
-  // Fetch shared data: employees + leave types
   const fetchSharedData = useCallback(async () => {
     setLoading(true);
     try {
@@ -75,7 +74,6 @@ export default function EmployeeProxyManagementPage() {
 
   return (
     <div className="space-y-4">
-      {/* Header */}
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3">
           <button
@@ -91,17 +89,14 @@ export default function EmployeeProxyManagementPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {/* Redirect button to Leave Approval Workflows → Proxy tab */}
           <button
-            onClick={() => router.push('/leave/approval-workflows?tab=proxy')}
+            onClick={() => router.push('/leave/approval-workflows')}
             className="h-9 px-3 rounded-lg border border-slate-200 text-sm font-semibold text-slate-600 hover:bg-slate-50 flex items-center gap-1.5 relative group"
-            title="Open in Leave Approval Workflows"
           >
             <FiInfo className="w-4 h-4" />
             Open in Leave Module
-            {/* Hover tooltip */}
             <div className="absolute bottom-full right-0 mb-2 px-3 py-2 bg-slate-800 text-white text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg z-50">
-              Click to open Proxy Management in the Leave Approval Workflows page
+              Open Proxy Management in the Leave Approval Workflows page
               <div className="absolute top-full right-4 w-2 h-2 bg-slate-800 rotate-45 -mt-1" />
             </div>
           </button>
@@ -114,7 +109,6 @@ export default function EmployeeProxyManagementPage() {
         </div>
       </div>
 
-      {/* Proxy Management Tab component */}
       <ProxyManagementTab
         employees={employees}
         leaveTypes={leaveTypes}

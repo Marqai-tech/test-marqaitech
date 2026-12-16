@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
-import { getDb, getPlatformDb } from '@/lib/tenant-db';
+import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { createNotification } from '@/lib/notifications';
 
 function corsHeaders() {
   return {
@@ -14,41 +15,72 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
 
-const HR_ROLES_ONBOARD = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
-const VALID_STATUSES = ['pending', 'in_progress', 'completed', 'skipped', 'blocked', 'waived', 'submitted'];
+const HR_ROLES_ONBOARD = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+const VALID_STATUSES = ['pending', 'in_progress', 'submitted', 'completed', 'skipped', 'blocked'];
 
-async function auth(request: Request) {
-  const token = getTokenFromHeaders(request);
-  if (!token) return { decoded: null, error: 'No token provided' };
-  const decoded = await verifyToken(token).catch(() => null);
-  if (!decoded) return { decoded: null, error: 'Invalid or expired token' };
-  return { decoded, error: null };
+type Caller = {
+  role: string;
+  userId: string;
+  employeeId: string | null;
+  isHr: boolean;
+};
+
+async function resolveCaller(db: any, decoded: any): Promise<Caller> {
+  const role = (decoded.role as string) || '';
+  let employeeId: string | null = null;
+  try {
+    const emp = await db.employee.findFirst({ where: { userId: decoded.userId as string }, select: { id: true } });
+    employeeId = emp?.id ?? null;
+  } catch {
+    employeeId = null;
+  }
+  return {
+    role,
+    userId: decoded.userId as string,
+    employeeId,
+    isHr: HR_ROLES_ONBOARD.includes(role),
+  };
 }
 
-export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const db = await getDb(request);
+/**
+ * Role-aware permission check for a single onboarding task.
+ * BRD §3.2 — every permission enforced at backend/API level:
+ *  - HR Admin / HR Executive: all tasks in the tenant
+ *  - Manager: only tasks of their reporting employees
+ *  - IT Admin: only IT setup tasks (or tasks with ownerRole 'it')
+ *  - Finance: only payroll setup tasks (or tasks with ownerRole 'finance')
+ *  - Employee: only their own tasks
+ */
+function canActOnTask(task: any, caller: Caller): boolean {
+  if (caller.isHr) return true;
+  if (caller.role === 'manager' && caller.employeeId && task.employee?.reportingManagerId === caller.employeeId) return true;
+  if (caller.role === 'it_admin' && (task.category === 'it_setup' || task.ownerRole === 'it')) return true;
+  if (caller.role === 'finance' && (task.category === 'payroll_setup' || task.ownerRole === 'finance')) return true;
+  if (caller.role === 'employee' && task.employee?.userId === caller.userId) return true;
+  return false;
+}
+
+async function notifyUser(db: any, tenantId: string, userId: string | null, title: string, message: string, link: string, type = 'info') {
+  if (!userId) return;
   try {
-    const { id } = await params;
-    const { decoded, error } = await auth(request);
-    if (!decoded) return NextResponse.json({ error }, { status: 401, headers: corsHeaders() });
+    await createNotification({ tenantId, userId, title, message, type, category: 'onboarding', link });
+  } catch (e) {
+    console.error('Onboarding notification failed (non-fatal):', e);
+  }
+}
 
-    const task = await db.onboardingTask.findUnique({
-      where: { id },
-      include: { employee: { select: { id: true, firstName: true, lastName: true, employeeId: true } } },
+/** Notify all HR-role users in the tenant (ONB-003: task submitted/completed → HR notified). */
+async function notifyHrUsers(db: any, tenantId: string, title: string, message: string, link: string) {
+  try {
+    const hrUsers = await db.user.findMany({
+      where: { role: { in: HR_ROLES_ONBOARD }, tenantId },
+      select: { id: true },
     });
-    if (!task) return NextResponse.json({ error: 'Task not found' }, { status: 404, headers: corsHeaders() });
-
-    // Employees may read their own tasks; staff roles read any task.
-    if (!HR_ROLES_ONBOARD.includes(String(decoded.role || ''))) {
-      const emp = await db.employee.findFirst({ where: { userId: decoded.userId as string }, select: { id: true } });
-      if (!emp || emp.id !== (task as any).employeeId) {
-        return NextResponse.json({ error: 'You can only view your own tasks' }, { status: 403, headers: corsHeaders() });
-      }
+    for (const u of hrUsers) {
+      await notifyUser(db, tenantId, u.id, title, message, link);
     }
-    return NextResponse.json({ task }, { headers: corsHeaders() });
-  } catch (error) {
-    console.error('Get onboarding task error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
+  } catch (e) {
+    console.error('HR notification fan-out failed (non-fatal):', e);
   }
 }
 
@@ -56,49 +88,88 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   const db = await getDb(request);
   try {
     const { id } = await params;
-    const { decoded, error } = await auth(request);
-    if (!decoded) return NextResponse.json({ error }, { status: 401, headers: corsHeaders() });
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
 
-    // C-004 fix: only HR/Admin/managers may transition task status from the
-    // staff side. Employees can advance their OWN task (start/submit) but
-    // never complete/approve/waive others' work.
     const body = await request.json();
-    const taskRow = await db.onboardingTask.findUnique({ where: { id }, include: { employee: { select: { id: true, employeeId: true } } } });
-    if (!taskRow) return NextResponse.json({ error: 'Task not found' }, { status: 404, headers: corsHeaders() });
+    const tenantId = decoded.tenantId as string;
 
-    const isManagerial = HR_ROLES_ONBOARD.includes(String(decoded.role || ''));
-    let ownEmployeeId: string | null = null;
-    if (!isManagerial) {
-      const emp = await db.employee.findFirst({ where: { userId: decoded.userId as string }, select: { id: true } });
-      ownEmployeeId = emp?.id || null;
-      if (!ownEmployeeId || ownEmployeeId !== (taskRow as any).employeeId) {
-        return NextResponse.json({ error: 'Only HR/Admin/Managers (or the task owner) can update this task' }, { status: 403, headers: corsHeaders() });
-      }
-      // Owner-side allowed transitions: start + submit own work only.
-      const ownerAllowed = ['in_progress', 'submitted'];
-      if (body.status && !ownerAllowed.includes(body.status)) {
-        return NextResponse.json({ error: `Task owners may only start or submit their own task (${ownerAllowed.join(', ')}). Completion/approval is an HR/manager action.` }, { status: 403, headers: corsHeaders() });
-      }
+    const task = await db.onboardingTask.findUnique({
+      where: { id },
+      include: {
+        employee: {
+          select: { id: true, firstName: true, lastName: true, employeeId: true, userId: true, reportingManagerId: true, reportingManager: { select: { userId: true } } },
+        },
+      },
+    });
+    if (!task) return NextResponse.json({ error: 'Task not found' }, { status: 404, headers: corsHeaders() });
+
+    const caller = await resolveCaller(db, decoded);
+    if (!canActOnTask(task, caller)) {
+      return NextResponse.json({ error: 'You do not have permission to update this task' }, { status: 403, headers: corsHeaders() });
     }
 
     const data: Record<string, unknown> = {};
-    if (body.status) {
+    const isSelfAction = !caller.isHr && caller.role !== 'manager';
+
+    if (body.status !== undefined) {
       if (!VALID_STATUSES.includes(body.status)) {
         return NextResponse.json({ error: `Invalid status. Must be one of: ${VALID_STATUSES.join(', ')}` }, { status: 400, headers: corsHeaders() });
       }
+      // Employees / IT / Finance acting on their own queues may only work the task
+      // forward (start → submit → complete). Returning or skipping is HR-only.
+      if (isSelfAction && !['in_progress', 'submitted', 'completed'].includes(body.status)) {
+        return NextResponse.json({ error: 'Only HR can return, skip or block a task' }, { status: 403, headers: corsHeaders() });
+      }
       data.status = body.status;
-      if (body.status === 'completed') data.completedDate = new Date();
-      if (body.status === 'submitted') data.submittedAt = new Date();
+      if (body.status === 'completed') {
+        data.completedDate = new Date();
+      } else {
+        data.completedDate = null;
+      }
+      if (body.status === 'submitted') {
+        data.submittedAt = new Date();
+        if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote || '');
+      }
     }
-    if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote).slice(0, 1000);
+    if (body.evidenceNote !== undefined && body.status === undefined) data.evidenceNote = String(body.evidenceNote || '');
+    if (body.notes !== undefined) data.notes = body.notes;
 
-    const task = await db.onboardingTask.update({
+    const updated = await db.onboardingTask.update({
       where: { id },
       data,
       include: { employee: { select: { firstName: true, lastName: true, employeeId: true } } },
     });
 
-    return NextResponse.json({ task }, { headers: corsHeaders() });
+    const employeeName = `${task.employee?.firstName ?? ''} ${task.employee?.lastName ?? ''}`.trim() || task.employee?.employeeId || 'New hire';
+    const taskName = task.task || 'Onboarding task';
+
+    // ─── Notifications (BRD §11.2) ───
+    if (body.status === 'submitted') {
+      await notifyHrUsers(db, tenantId, 'Onboarding task awaiting review', `${employeeName} submitted "${taskName}" for review.`, '/onboarding/tasks');
+      const mgrUser = (task.employee as any)?.reportingManager?.userId ?? null;
+      if (mgrUser && mgrUser !== caller.userId) {
+        await notifyUser(db, tenantId, mgrUser, 'Onboarding task submitted', `${employeeName} submitted "${taskName}".`, '/onboarding/tasks');
+      }
+      if (isSelfAction && task.employee?.userId) {
+        await notifyUser(db, tenantId, task.employee.userId, 'Task submitted', `You submitted "${taskName}" for HR review.`, '/onboarding/my', 'success');
+      }
+    }
+    if (body.status === 'completed') {
+      if (!caller.isHr) {
+        await notifyHrUsers(db, tenantId, 'Onboarding task completed', `${employeeName} completed "${taskName}".`, '/onboarding/tasks');
+      }
+      if (task.employee?.userId && task.employee.userId !== caller.userId) {
+        await notifyUser(db, tenantId, task.employee.userId, 'Task completed', `"${taskName}" was marked complete.`, '/onboarding/my', 'success');
+      }
+    }
+    if (body.status === 'pending' && caller.isHr && task.employee?.userId && task.employee.userId !== caller.userId) {
+      await notifyUser(db, tenantId, task.employee.userId, 'Task returned for correction', `"${taskName}" was returned — please check the HR remarks.`, '/onboarding/my', 'warning');
+    }
+
+    return NextResponse.json({ task: updated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Update onboarding task error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -109,20 +180,32 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
   const db = await getDb(request);
   try {
     const { id } = await params;
-    const { decoded, error } = await auth(request);
-    if (!decoded) return NextResponse.json({ error }, { status: 401, headers: corsHeaders() });
-
-    // C-004 fix: Only HR/Admin/managers can fully edit onboarding tasks
-    const HR_ROLES_EDIT = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
-    if (!HR_ROLES_EDIT.includes((decoded.role as string) || '')) {
-      return NextResponse.json({ error: 'Only HR/Admin/Managers can update onboarding tasks' }, { status: 403, headers: corsHeaders() });
-    }
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
 
     const body = await request.json();
 
+    // C-004 fix: Only HR/Admin/managers (plus IT/Finance on their own queues) can edit tasks
+    const task = await db.onboardingTask.findUnique({
+      where: { id },
+      include: {
+        employee: {
+          select: { id: true, firstName: true, lastName: true, employeeId: true, userId: true, reportingManagerId: true },
+        },
+      },
+    });
+    if (!task) return NextResponse.json({ error: 'Task not found' }, { status: 404, headers: corsHeaders() });
+
+    const caller = await resolveCaller(db, decoded);
+    if (!canActOnTask(task, caller)) {
+      return NextResponse.json({ error: 'You do not have permission to update this task' }, { status: 403, headers: corsHeaders() });
+    }
+
     // C-005 fix: Validate status transitions
     if (body.status !== undefined) {
-      const validStatuses = ['pending', 'in_progress', 'completed', 'skipped', 'blocked', 'waived', 'submitted'];
+      const validStatuses = ['pending', 'in_progress', 'completed', 'skipped', 'blocked', 'submitted'];
       if (!validStatuses.includes(body.status)) {
         return NextResponse.json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` }, { status: 400, headers: corsHeaders() });
       }
@@ -145,26 +228,20 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     if (body.trainingModule !== undefined) data.trainingModule = body.trainingModule || null;
     if (body.mentorEmployeeId !== undefined) data.mentorEmployeeId = body.mentorEmployeeId || null;
     if (body.remindersEnabled !== undefined) data.remindersEnabled = Boolean(body.remindersEnabled);
-    if (body.ownerRole !== undefined) data.ownerRole = body.ownerRole || null;
-    if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote).slice(0, 1000);
-    // Waiver fields — reason + actor recorded for audit (PB-39 / OB-40)
-    if (body.waivedReason !== undefined) data.waivedReason = String(body.waivedReason).slice(0, 500);
-    if (body.waivedByName !== undefined) data.waivedByName = String(body.waivedByName).slice(0, 200);
-    if (body.status === 'waived') {
-      if (!body.waivedReason || String(body.waivedReason).trim().length < 5) {
-        return NextResponse.json({ error: 'A meaningful waiver reason (min 5 chars) is required' }, { status: 400, headers: corsHeaders() });
-      }
-      data.waivedById = decoded.userId as string;
-      data.waivedAt = new Date();
-    }
+    if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote || '');
 
-    const task = await db.onboardingTask.update({
+    const updated = await db.onboardingTask.update({
       where: { id },
       data,
       include: { employee: { select: { firstName: true, lastName: true, employeeId: true } } },
     });
 
-    return NextResponse.json({ task }, { headers: corsHeaders() });
+    // Notify the employee when an HR-owned edit lands on their checklist
+    if (caller.isHr && task.employee?.userId && task.employee.userId !== caller.userId && (body.task !== undefined || body.dueDate !== undefined || body.status !== undefined)) {
+      await notifyUser(db, decoded.tenantId as string, task.employee.userId, 'Checklist updated', `"${updated.task}" was updated by HR.`, '/onboarding/my');
+    }
+
+    return NextResponse.json({ task: updated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Update onboarding task error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -175,8 +252,10 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
   const db = await getDb(request);
   try {
     const { id } = await params;
-    const { decoded, error } = await auth(request);
-    if (!decoded) return NextResponse.json({ error }, { status: 401, headers: corsHeaders() });
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
 
     // Check if user is admin
     const user = await db.user.findUnique({ where: { id: decoded.userId as string } });

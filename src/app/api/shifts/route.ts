@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { getCompanyFilter, getAuthInfo } from '@/lib/companyScope';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
+import { ensureShiftColumns } from '@/lib/shift-master/ensure-columns';
 
 function corsHeaders() {
   return {
@@ -17,37 +18,11 @@ export async function OPTIONS() {
 }
 
 // Older tenant databases have the original Shift columns only. Prisma still
-// writes the newer fields (type, grace windows, overtime), so create fails
-// with "column does not exist" until those columns are added.
-let shiftColumnsReady = false;
-
-async function ensureShiftColumns(db: { $executeRawUnsafe: (sql: string) => Promise<unknown> }) {
-  if (shiftColumnsReady) return;
-  const statements = [
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "breakDuration" INTEGER NOT NULL DEFAULT 60`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "graceTime" INTEGER NOT NULL DEFAULT 15`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "code" TEXT`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "type" TEXT NOT NULL DEFAULT 'fixed'`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "crossMidnight" BOOLEAN NOT NULL DEFAULT false`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "breakIntervals" JSONB`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "earlyInGrace" INTEGER NOT NULL DEFAULT 15`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "lateInGrace" INTEGER NOT NULL DEFAULT 15`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "earlyOutGrace" INTEGER NOT NULL DEFAULT 15`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "lateOutGrace" INTEGER NOT NULL DEFAULT 15`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "earliestCheckIn" TEXT`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "latestCheckOut" TEXT`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "otEnabled" BOOLEAN NOT NULL DEFAULT false`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "otThresholdMinutes" INTEGER NOT NULL DEFAULT 480`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "otMultiplier" DOUBLE PRECISION NOT NULL DEFAULT 1.5`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "otApprovalRequired" BOOLEAN NOT NULL DEFAULT true`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "geofenceId" TEXT`,
-    `ALTER TABLE "Shift" ADD COLUMN IF NOT EXISTS "allowedIpAddresses" TEXT`,
-  ];
-  for (const sql of statements) {
-    try { await db.$executeRawUnsafe(sql); } catch { /* column already exists or table is locked */ }
-  }
-  shiftColumnsReady = true;
-}
+// SELECTs/INSERTs every field the schema declares, so any missing column
+// 500s the whole route. ensureShiftColumns() (shared module — see
+// src/lib/shift-master/ensure-columns.ts and its drift-guard test) ALTERs in
+// whatever the live table lacks, including the "departments" JSONB column
+// whose absence broke Shift creation entirely.
 
 export async function GET(req: NextRequest) {
   try {
@@ -80,6 +55,11 @@ export async function GET(req: NextRequest) {
     const where: Record<string, unknown> = { ...companyFilter };
     if (status) {
       where.status = status;
+    }
+    // ?id= narrows the list to that one shift (full-page Edit loads it here)
+    const singleId = url.searchParams.get('id');
+    if (singleId) {
+      where.id = singleId;
     }
 
     const [shifts, total] = await Promise.all([
@@ -118,7 +98,19 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { name, startTime, endTime, breakDuration, graceTime, status, companyId } = body;
+    // Shift Master wizard (screens 2–6) sends the full field set; older/simple
+    // callers still send only the legacy subset, so everything below except
+    // name/startTime/endTime is optional and defaults to the old behavior.
+    const {
+      name, startTime, endTime, breakDuration, graceTime, status, companyId,
+      code, type, crossMidnight, breakIntervals,
+      minimumDailyHours, lateMarkWindow, allowedLateCount, deductionAction,
+      halfDayIfLateBeyond, earlyLoginBuffer, earlyLoginAction,
+      earlyLogoutBuffer, earlyLogoutAction,
+      nightAllowanceApplicable, otEnabled, otBufferAfterShiftEnd, otPolicy,
+      overtimeCalculationMethod, dailyOtThreshold, weeklyOtThreshold,
+      timezone,
+    } = body;
 
     if (!name || !startTime || !endTime) {
       return NextResponse.json(
@@ -168,6 +160,29 @@ export async function POST(req: NextRequest) {
         graceTime: parsedGraceTime,
         status: status || 'active',
         companyId: resolvedCompanyId,
+        // ─── Shift Master wizard fields (all optional, additive) ───
+        ...(code != null && { code }),
+        ...(type != null && { type }),
+        ...(crossMidnight != null && { crossMidnight }),
+        ...(breakIntervals != null && { breakIntervals }),
+        ...(nightAllowanceApplicable != null && { nightAllowanceApplicable }),
+        ...(otEnabled != null && { otEnabled }),
+        ...(otBufferAfterShiftEnd != null && { otBufferAfterShiftEnd: Number(otBufferAfterShiftEnd) || 0 }),
+        ...(dailyOtThreshold != null && { otThresholdMinutes: Math.round(Number(dailyOtThreshold) * 60) || 480 }),
+        ...(weeklyOtThreshold != null && { weeklyOtThreshold: Number(weeklyOtThreshold) || 40 }),
+        ...(otPolicy != null && { otPolicy }),
+        ...(overtimeCalculationMethod != null && { overtimeCalculationMethod }),
+        ...(lateMarkWindow != null && { lateMarkWindow: Number(lateMarkWindow) || 0 }),
+        ...(lateMarkWindow != null && { lateInGrace: Number(lateMarkWindow) || 0 }),
+        ...(allowedLateCount != null && { allowedLateCount: Number(allowedLateCount) || 0 }),
+        ...(deductionAction != null && { deductionAction }),
+        ...(halfDayIfLateBeyond != null && { halfDayIfLateBeyond: Number(halfDayIfLateBeyond) || 0 }),
+        ...(earlyLoginBuffer != null && { earlyInGrace: Number(earlyLoginBuffer) || 0 }),
+        ...(earlyLoginAction != null && { earlyLoginAction }),
+        ...(earlyLogoutBuffer != null && { earlyOutGrace: Number(earlyLogoutBuffer) || 0 }),
+        ...(earlyLogoutAction != null && { earlyLogoutAction }),
+        ...(minimumDailyHours != null && { minimumDailyHours }),
+        ...(timezone != null && { timezone }),
       },
       include: {
         company: { select: { id: true, name: true } },
@@ -192,7 +207,7 @@ export async function PUT(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { id, ...updateData } = body;
+    const { id, companyId: _ignoredCompanyId, dailyOtThreshold, earlyLoginBuffer, earlyLogoutBuffer, lateMarkWindow, ...rest } = body;
 
     if (!id) {
       return NextResponse.json({ error: 'Shift ID is required' }, { status: 400, headers: corsHeaders() });
@@ -208,6 +223,28 @@ export async function PUT(req: NextRequest) {
     if (companyFilter && 'companyId' in companyFilter && existing.companyId !== companyFilter.companyId) {
       return NextResponse.json({ error: 'Forbidden: cannot modify shift outside your company' }, { status: 403, headers: corsHeaders() });
     }
+
+    // Map the wizard's derived field names onto the actual columns before the
+    // passthrough update (Prisma rejects unknown keys):
+    const updateData: Record<string, unknown> = { ...rest };
+    if (dailyOtThreshold != null) {
+      updateData.otThresholdMinutes = Math.round(Number(dailyOtThreshold) * 60) || 480;
+      delete updateData.dailyOtThreshold;
+    }
+    if (earlyLoginBuffer != null) updateData.earlyInGrace = Number(earlyLoginBuffer) || 0;
+    if (earlyLogoutBuffer != null) updateData.earlyOutGrace = Number(earlyLogoutBuffer) || 0;
+    if (lateMarkWindow != null) {
+      updateData.lateInGrace = Number(lateMarkWindow) || 0;
+      updateData.lateMarkWindow = Number(lateMarkWindow) || 0;
+    }
+    if (updateData.breakDuration != null) updateData.breakDuration = Number(updateData.breakDuration) || 60;
+    if (updateData.graceTime != null) updateData.graceTime = Number(updateData.graceTime) || 15;
+    if (updateData.otBufferAfterShiftEnd != null) updateData.otBufferAfterShiftEnd = Number(updateData.otBufferAfterShiftEnd) || 0;
+    if (updateData.weeklyOtThreshold != null) updateData.weeklyOtThreshold = Number(updateData.weeklyOtThreshold) || 40;
+    for (const n of ['lateMarkWindow', 'allowedLateCount', 'halfDayIfLateBeyond'] as const) {
+      if (updateData[n] != null) updateData[n] = Number(updateData[n]) || 0;
+    }
+    delete updateData.companyId; // company cannot be moved by an edit
 
     const shift = await db.shift.update({
       where: { id },

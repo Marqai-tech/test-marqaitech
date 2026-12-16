@@ -51,7 +51,7 @@ export async function POST(
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
 
-    const HR_ROLES = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'company_hr_admin'];
+    const HR_ROLES = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'company_hr_admin', 'recruiter', 'recruiter_admin'];
     if (!HR_ROLES.includes((decoded as any).role || '')) {
       return NextResponse.json({ error: 'Only HR/Admin can send offers' }, { status: 403, headers: corsHeaders() });
     }

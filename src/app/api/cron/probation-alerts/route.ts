@@ -17,7 +17,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
  * CRON_SECRET query param check.
  *
  * Usage:
- *   curl https://marqaitechgroup.3boxeshrms.com/api/cron/probation-alerts?secret=YOUR_CRON_SECRET
+ *   curl https://tenant-site.3boxeshrms.com/api/cron/probation-alerts?secret=YOUR_CRON_SECRET
  *
  * Or set up a daily cron job to hit this URL.
  *

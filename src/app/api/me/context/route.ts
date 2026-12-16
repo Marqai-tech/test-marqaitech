@@ -528,7 +528,7 @@ export async function GET(request: Request) {
     // (only super_admin gets the full tenant list). This causes the safety net
     // filter (below) to build an empty visibleTenantIdSet, which wipes out ALL
     // company groups and companies — making the company switcher show nothing
-    // for tenant_admins on their own tenant subdomain (e.g. marqaitechgroup.3boxeshrms.com).
+    // for tenant_admins on their own tenant subdomain (e.g. tenant-site.3boxeshrms.com).
     // We must add the caller's own tenant so the safety net preserves their data.
     if (callerTenantId && callerTenant && !availableTenants.some(t => t.id === callerTenantId)) {
       availableTenants.push({

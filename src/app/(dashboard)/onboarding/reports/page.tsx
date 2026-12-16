@@ -1,450 +1,351 @@
 'use client';
 
-/**
- * TASK 2-d2 (J) — REPORTS & AUDIT (BRD 4.17). REAL DATA, HR ONLY.
- *
- * GET /api/onboarding/reports?department=&from=&to=&bgv=&status= with a
- * filter bar (department select from byDepartment, DOJ date range, BGV,
- * derived status). Summary cards: Completion %, Avg days to complete,
- * Overdue, BGV pending. Sections:
- *   byDepartment table with completion bars (click → /onboarding/list?department=),
- *   byOwnerRole table, overdueTasks table (red overdue days, profile links via
- *   the employee roster name→id map), joiningTrend mini bar list and the
- *   reconciliation panel (employeesWithOpenTasks, employeesCompletedNoClosure,
- *   closuresClosed, closureMismatches).
- *
- * Export CSV is generated client-side from byDepartment + overdueTasks with a
- * masked-fields note (no salary/bank values exist in this payload).
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { FiFileText, FiRefreshCw, FiCheckCircle, FiClock, FiAlertTriangle, FiTrendingUp, FiUsers, FiShield, FiLock } from 'react-icons/fi';
 import toast from 'react-hot-toast';
-import {
-  ArrowLeft, BarChart2, CalendarDays, Download, ExternalLink, Loader2,
-  Percent, RefreshCw, ShieldAlert, Timer,
-} from 'lucide-react';
-import { getAuthHeaders, fmtDate } from '@/components/onboarding/employee-picker';
+import { useAuthStore } from '@/store/authStore';
 
-interface Summary {
-  totalOnboarding: number;
-  inProgress: number;
-  completed: number;
-  overdue: number;
-  completionRate: number;
-  avgDaysToComplete: number | null;
-  bgvPending: number;
-  assetsPending: number;
-  trainingPending: number;
-  policyPending: number;
-  financePending: number;
-}
+const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
-interface DeptRow { department: string; total: number; completed: number; overdue: number }
-interface OwnerRow { ownerRole: string; total: number; completed: number; overdue: number }
-interface OverdueTask { id: string; task: string; employeeName: string; dueDate: string | null; daysOverdue: number }
-interface Recon { employeesWithOpenTasks: number; employeesCompletedNoClosure: number; closuresClosed: number; closureMismatches?: number }
-
-interface ReportData {
-  summary: Summary;
-  byDepartment: DeptRow[];
-  byOwnerRole: OwnerRow[];
-  overdueTasks: OverdueTask[];
+type ReportsShape = {
+  summary: {
+    totalOnboarding: number;
+    inProgress: number;
+    completed: number;
+    overdue: number;
+    completionRate: number;
+    avgDaysToComplete: number;
+    bgvPending: number;
+    assetsPending: number;
+    trainingPending: number;
+    policyPending: number;
+    financePending: number;
+  };
+  byDepartment: Array<{ department: string; total: number; completed: number; overdue: number }>;
+  byOwnerRole: Array<{ ownerRole: string; total: number; completed: number; overdue: number }>;
+  overdueTasks: Array<{ id: string; task: string; employeeName: string; dueDate: string; daysOverdue: number }>;
   joiningTrend: Array<{ month: string; joined: number }>;
-  reconciliation: Recon;
-}
-
-const OWNER_LABELS: Record<string, string> = {
-  hr: 'HR', manager: 'Manager', buddy: 'Buddy', it: 'IT', finance: 'Finance',
-  trainer: 'Trainer / L&D', employee: 'Employee', unassigned: 'Unassigned',
+  reconciliation: { employeesWithOpenTasks: number; employeesCompletedNoClosure: number; closuresClosed: number; closureMismatches: number };
 };
 
-function downloadCsv(filename: string, sections: Array<{ title: string; rows: Array<Record<string, string | number>> }>) {
-  const lines: string[] = [];
-  lines.push(`# 3Boxes HRMS — Onboarding report export — ${new Date().toISOString()}`);
-  lines.push('# Note: masked export — this report contains no salary or bank values (aggregates and task names only).');
-  for (const section of sections) {
-    lines.push('');
-    lines.push(`## ${section.title}`);
-    if (section.rows.length) {
-      const headers = Object.keys(section.rows[0]);
-      lines.push(headers.join(','));
-      for (const row of section.rows) {
-        lines.push(headers.map(h => {
-          const v = String(row[h] ?? '');
-          return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-        }).join(','));
-      }
-    } else {
-      lines.push('(no rows)');
-    }
-  }
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+const REPORT_TYPES = [
+  { key: 'summary', label: 'Onboarding Summary', icon: FiFileText, blurb: 'Summary of onboarding activities and new hire progress.' },
+  { key: 'tasks', label: 'Task Completion', icon: FiCheckCircle, blurb: 'Onboarding task completion rates and details.' },
+  { key: 'ttp', label: 'Time to Productivity', icon: FiTrendingUp, blurb: 'Time-to-productivity metrics and trends.' },
+] as const;
+
+function getAuthHeaders(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  const token = localStorage.getItem('tb_token');
+  return token ? { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+}
+
+function StatCard({ label, value, tone = 'green', icon }: { label: string; value: string | number; tone?: 'green' | 'amber' | 'red' | 'slate'; icon?: React.ReactNode }) {
+  const tones: Record<string, string> = {
+    green: 'bg-green-50 text-green-700',
+    amber: 'bg-amber-50 text-amber-700',
+    red: 'bg-red-50 text-red-700',
+    slate: 'bg-slate-100 text-slate-600',
+  };
+  return (
+    <div className="thb-card p-4">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-medium text-thb-text-muted uppercase tracking-wide">{label}</p>
+        {icon ? <span className={`p-1.5 rounded-lg ${tones[tone]}`}>{icon}</span> : null}
+      </div>
+      <p className="mt-2 text-2xl font-bold text-thb-text-primary">{value}</p>
+    </div>
+  );
+}
+
+function BarRow({ label, total, completed, overdue }: { label: string; total: number; completed: number; overdue: number }) {
+  const max = Math.max(total, 1);
+  const pct = (n: number) => `${Math.round((n / max) * 100)}%`;
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-xs">
+        <span className="font-medium text-thb-text-primary">{label || 'Unassigned'}</span>
+        <span className="text-thb-text-muted">
+          {completed}/{total} completed{overdue > 0 ? ` · ${overdue} overdue` : ''}
+        </span>
+      </div>
+      <div className="h-2.5 rounded-full bg-slate-100 overflow-hidden flex">
+        <div className="h-full bg-green-500" style={{ width: pct(completed) }} />
+        <div className="h-full bg-red-400" style={{ width: pct(Math.min(overdue, total - completed)) }} />
+      </div>
+    </div>
+  );
 }
 
 export default function OnboardingReportsPage() {
-  const router = useRouter();
-
-  const [data, setData] = useState<ReportData | null>(null);
+  const { user } = useAuthStore();
+  const isHr = HR_ROLES.includes(user?.role || '');
+  const [reportType, setReportType] = useState<'summary' | 'tasks' | 'ttp'>('summary');
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-
-  /* filters */
-  const [fDept, setFDept] = useState('');
-  const [fFrom, setFFrom] = useState('');
-  const [fTo, setFTo] = useState('');
-  const [fBgv, setFBgv] = useState('');
-  const [fStatus, setFStatus] = useState('');
-
-  /* name → employee pk id map for overdue-task profile links */
-  const [empMap, setEmpMap] = useState<Record<string, string>>({});
+  const [denied, setDenied] = useState(false);
+  const [data, setData] = useState<ReportsShape | null>(null);
 
   const load = useCallback(async () => {
-    setRefreshing(true);
-    setError(null);
+    setLoading(true);
+    setDenied(false);
     try {
-      const params = new URLSearchParams();
-      if (fDept) params.set('department', fDept);
-      if (fFrom) params.set('from', fFrom);
-      if (fTo) params.set('to', fTo);
-      if (fBgv) params.set('bgv', fBgv);
-      if (fStatus) params.set('status', fStatus);
-      const res = await fetch(`/api/onboarding/reports?${params.toString()}`, { headers: getAuthHeaders() });
+      const res = await fetch('/api/onboarding/reports', { headers: getAuthHeaders() });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load onboarding reports');
-      setData(json as ReportData);
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Failed to load onboarding reports';
-      setError(msg);
-      toast.error(msg);
+      if (res.ok) {
+        setData(json);
+      } else if (res.status === 403) {
+        setDenied(true);
+      } else {
+        toast.error(json?.error || 'Failed to load reports');
+      }
+    } catch {
+      toast.error('Failed to load reports');
     } finally {
       setLoading(false);
-      setRefreshing(false);
     }
-  }, [fDept, fFrom, fTo, fBgv, fStatus]);
-
-  useEffect(() => {
-    const t = setTimeout(load, 0); // deferred — avoids sync setState in effect
-    return () => clearTimeout(t);
-  }, [load]);
-
-  /* Roster for profile links on overdue tasks (best effort) */
-  useEffect(() => {
-    const run = async () => {
-      try {
-        const res = await fetch('/api/onboarding/employees?limit=300', { headers: getAuthHeaders() });
-        if (!res.ok) return;
-        const json = await res.json();
-        const rows = (json.rows || json.employees || []) as Array<{ id: string; name: string }>;
-        const map: Record<string, string> = {};
-        rows.forEach(r => { if (r.name) map[r.name] = r.id; });
-        setEmpMap(map);
-      } catch { /* links stay disabled without the roster */ }
-    };
-    const t = setTimeout(run, 50);
-    return () => clearTimeout(t);
   }, []);
 
-  const summary = data?.summary;
-  const maxTrend = useMemo(() => Math.max(1, ...(data?.joiningTrend || []).map(t => t.joined)), [data]);
-  const hasFilters = Boolean(fDept || fFrom || fTo || fBgv || fStatus);
+  useEffect(() => {
+    if (user?.role) load();
+  }, [load, user?.role]);
 
-  const exportCsv = () => {
-    if (!data) return;
-    downloadCsv(`onboarding-report-${new Date().toISOString().slice(0, 10)}.csv`, [
-      {
-        title: 'By department',
-        rows: data.byDepartment.map(d => ({ Department: d.department, Total: d.total, Completed: d.completed, Overdue: d.overdue })),
-      },
-      {
-        title: 'Overdue tasks (top 20)',
-        rows: data.overdueTasks.map(t => ({ Task: t.task, Employee: t.employeeName, Due: t.dueDate ? fmtDate(t.dueDate) : '', DaysOverdue: t.daysOverdue })),
-      },
-      {
-        title: 'Summary',
-        rows: [
-          { Metric: 'Total onboarding', Value: summary?.totalOnboarding ?? '' },
-          { Metric: 'In progress', Value: summary?.inProgress ?? '' },
-          { Metric: 'Completed', Value: summary?.completed ?? '' },
-          { Metric: 'Overdue employees', Value: summary?.overdue ?? '' },
-          { Metric: 'Completion rate (%)', Value: summary?.completionRate ?? '' },
-          { Metric: 'Avg days to complete', Value: summary?.avgDaysToComplete ?? '' },
-          { Metric: 'BGV pending', Value: summary?.bgvPending ?? '' },
-        ],
-      },
-    ]);
-    toast.success('CSV exported (aggregates only — masked by design)');
+  const maxTrend = useMemo(() => Math.max(1, ...(data?.joiningTrend || []).map((t) => t.joined)), [data]);
+
+  const monthLabel = (m: string) => {
+    // m like 2026-03
+    const [y, mm] = m.split('-');
+    const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${names[parseInt(mm) - 1]} ${y?.slice(2)}`;
   };
 
+  if (!isHr) {
+    return (
+      <div className="thb-card p-10 flex flex-col items-center justify-center text-center gap-3">
+        <FiLock className="w-10 h-10 text-slate-400" />
+        <p className="font-semibold text-thb-text-primary">Permission denied</p>
+        <p className="text-sm text-thb-text-muted">Onboarding reports are restricted to HR administrators.</p>
+      </div>
+    );
+  }
+
+  const activeType = REPORT_TYPES.find((r) => r.key === reportType)!;
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       {/* Header */}
-      <div className="rounded-xl bg-gradient-to-r from-emerald-600 via-emerald-600 to-teal-500 px-5 py-4 text-white shadow">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <Link href="/onboarding" className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3 py-2 text-xs font-semibold hover:bg-white/25">
-              <ArrowLeft className="h-3.5 w-3.5" /> Dashboard
-            </Link>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">Reports &amp; Audit</h1>
-              <p className="mt-0.5 text-sm text-emerald-100">Onboarding analytics, overdue tasks, joining trend and reconciliation</p>
-            </div>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 rounded-xl bg-green-50 text-green-600">
+            <FiFileText className="w-5 h-5" />
           </div>
-          <div className="flex items-center gap-2">
-            <button onClick={exportCsv} disabled={!data}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3 py-2 text-xs font-semibold hover:bg-white/25 disabled:opacity-50">
-              <Download className="h-3.5 w-3.5" /> Export CSV
-            </button>
-            <button onClick={load} className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3 py-2 text-xs font-semibold hover:bg-white/25">
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} /> Refresh
-            </button>
+          <div>
+            <h1 className="text-xl font-bold text-thb-text-primary">Onboarding Reports</h1>
+            <p className="text-sm text-thb-text-secondary">Track onboarding progress and effectiveness</p>
           </div>
         </div>
+        <button
+          onClick={load}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors"
+        >
+          <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
       </div>
 
-      {/* Filter bar */}
-      <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
-        <div className="flex flex-wrap items-center gap-2">
-          <select value={fDept} onChange={e => setFDept(e.target.value)} className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs" title="Department">
-            <option value="">All departments</option>
-            {(data?.byDepartment || []).map(d => <option key={d.department} value={d.department}>{d.department}</option>)}
-          </select>
-          <select value={fBgv} onChange={e => setFBgv(e.target.value)} className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs" title="BGV state">
-            <option value="">All BGV</option>
-            <option value="none">No BGV link</option>
-            <option value="pending">BGV pending</option>
-            <option value="in_progress">BGV in progress</option>
-            <option value="cleared">BGV cleared</option>
-            <option value="failed">BGV failed</option>
-          </select>
-          <select value={fStatus} onChange={e => setFStatus(e.target.value)} className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs" title="Onboarding status">
-            <option value="">All states</option>
-            <option value="not_started">Not started</option>
-            <option value="in_progress">In progress</option>
-            <option value="provisional">Provisional</option>
-            <option value="completed">Completed</option>
-          </select>
-          <CalendarDays className="h-3.5 w-3.5 text-slate-400" />
-          <input type="date" value={fFrom} onChange={e => setFFrom(e.target.value)} className="rounded-lg border border-slate-200 px-2 py-2 text-xs" title="Joined from" />
-          <span className="text-[11px] text-slate-500">to</span>
-          <input type="date" value={fTo} onChange={e => setFTo(e.target.value)} className="rounded-lg border border-slate-200 px-2 py-2 text-xs" title="Joined to" />
-          {hasFilters && (
-            <button onClick={() => { setFDept(''); setFFrom(''); setFTo(''); setFBgv(''); setFStatus(''); }}
-              className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">Clear</button>
-          )}
-          <span className="ml-auto text-[11px] text-slate-400">Aggregates only — salary/bank values are never included in report payloads</span>
-        </div>
+      {/* Report type selector */}
+      <div className="flex flex-wrap gap-2">
+        {REPORT_TYPES.map((r) => (
+          <button
+            key={r.key}
+            onClick={() => setReportType(r.key)}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              reportType === r.key
+                ? 'bg-green-600 text-white shadow-sm'
+                : 'border border-thb-border text-thb-text-secondary hover:bg-slate-50'
+            }`}
+          >
+            <r.icon className="w-4 h-4" />
+            {r.label}
+          </button>
+        ))}
       </div>
 
-      {/* Error banner */}
-      {error && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3">
-          <span className="text-sm font-medium text-rose-700">{error}</span>
-          <button onClick={load} className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700">Retry</button>
+      {loading ? (
+        <div className="thb-card p-10 flex items-center justify-center">
+          <FiRefreshCw className="w-6 h-6 animate-spin text-green-500" />
         </div>
-      )}
+      ) : denied ? (
+        <div className="thb-card p-10 flex flex-col items-center justify-center text-center gap-3">
+          <FiShield className="w-10 h-10 text-slate-400" />
+          <p className="font-semibold text-thb-text-primary">No access to onboarding analytics</p>
+          <p className="text-sm text-thb-text-muted">Ask an HR administrator to review your permissions.</p>
+        </div>
+      ) : !data ? (
+        <div className="thb-card p-10 text-center text-sm text-thb-text-muted">No report data available.</div>
+      ) : (
+        <div className="space-y-6">
+          <p className="text-sm text-thb-text-secondary">{activeType.blurb}</p>
 
-      {/* Summary cards */}
-      {loading && !data ? (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={`sks-${i}`} className="h-24 animate-pulse rounded-xl border border-slate-200 bg-white" />
-          ))}
-        </div>
-      ) : summary ? (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[
-            { label: 'Completion rate', value: `${summary.completionRate}%`, sub: `${summary.completed}/${summary.totalOnboarding} employees completed`, icon: Percent, cls: 'text-emerald-700' },
-            { label: 'Avg days to complete', value: summary.avgDaysToComplete === null ? '—' : `${summary.avgDaysToComplete}d`, sub: 'task creation → completion', icon: Timer, cls: 'text-sky-700' },
-            { label: 'Overdue employees', value: String(summary.overdue), sub: `${summary.inProgress} still in progress`, icon: ShieldAlert, cls: 'text-rose-700' },
-            { label: 'BGV pending', value: String(summary.bgvPending), sub: `assets ${summary.assetsPending} · training ${summary.trainingPending} · policy ${summary.policyPending} · finance ${summary.financePending}`, icon: BarChart2, cls: 'text-amber-700' },
-          ].map(c => (
-            <div key={c.label} className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-500">{c.label}</p>
-                <c.icon className={`h-4 w-4 ${c.cls}`} />
+          {reportType === 'summary' && (
+            <>
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+                <StatCard label="Total Onboardings" value={data.summary.totalOnboarding} icon={<FiUsers className="w-4 h-4" />} />
+                <StatCard label="In Progress" value={data.summary.inProgress} tone="amber" icon={<FiClock className="w-4 h-4" />} />
+                <StatCard label="Completed" value={data.summary.completed} icon={<FiCheckCircle className="w-4 h-4" />} />
+                <StatCard label="Overdue Employees" value={data.summary.overdue} tone="red" icon={<FiAlertTriangle className="w-4 h-4" />} />
+                <StatCard label="Completion Rate" value={`${data.summary.completionRate}%`} />
+                <StatCard label="Avg Days to Complete" value={data.summary.avgDaysToComplete} tone="slate" />
               </div>
-              <p className={`mt-1 text-2xl font-bold ${c.cls}`}>{c.value}</p>
-              <p className="mt-0.5 text-[11px] text-slate-400">{c.sub}</p>
-            </div>
-          ))}
-        </div>
-      ) : null}
 
-      {/* byDepartment with bars + drill-down */}
-      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
-        <div className="border-b border-slate-100 px-4 py-3">
-          <p className="text-sm font-semibold text-slate-700">By department <span className="text-xs font-normal text-slate-400">(click a row to open the filtered employee list)</span></p>
-        </div>
-        <table className="min-w-full divide-y divide-slate-100 text-sm">
-          <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-            <tr>
-              <th className="px-3 py-2.5">Department</th>
-              <th className="px-3 py-2.5">Total</th>
-              <th className="px-3 py-2.5">Completed</th>
-              <th className="px-3 py-2.5">Overdue</th>
-              <th className="px-3 py-2.5 w-56">Completion</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {loading && !data ? (
-              Array.from({ length: 4 }).map((_, i) => (
-                <tr key={`skd-${i}`} className="animate-pulse"><td colSpan={5} className="px-3 py-3"><div className="h-4 w-full rounded bg-slate-100" /></td></tr>
-              ))
-            ) : !data || !data.byDepartment.length ? (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-sm text-slate-400">No department data for the current filters.</td></tr>
-            ) : data.byDepartment.map(d => (
-              <tr key={d.department} className="cursor-pointer hover:bg-emerald-50/30" onClick={() => router.push(`/onboarding/list?department=${encodeURIComponent(d.department)}`)}>
-                <td className="px-3 py-2.5 font-semibold text-slate-700">{d.department}</td>
-                <td className="px-3 py-2.5 text-slate-600">{d.total}</td>
-                <td className="px-3 py-2.5 text-emerald-700">{d.completed}</td>
-                <td className="px-3 py-2.5 text-rose-600">{d.overdue}</td>
-                <td className="px-3 py-2.5">
-                  <div className="flex items-center gap-2">
-                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
-                      <div className={`h-full rounded-full ${d.total && d.completed === d.total ? 'bg-emerald-500' : 'bg-sky-400'}`} style={{ width: `${d.total ? Math.round((d.completed / d.total) * 100) : 0}%` }} />
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <StatCard label="BGV Pending" value={data.summary.bgvPending} tone="amber" />
+                <StatCard label="IT Setup Pending" value={data.summary.assetsPending} tone="amber" />
+                <StatCard label="Training Pending" value={data.summary.trainingPending} tone="amber" />
+                <StatCard label="Policy Pending" value={data.summary.policyPending} tone="amber" />
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-4">Department-wise Onboarding</h3>
+                {data.byDepartment.length === 0 ? (
+                  <p className="text-sm text-thb-text-muted">No onboarding activity yet.</p>
+                ) : (
+                  <div className="space-y-4">
+                    {data.byDepartment.map((d) => (
+                      <BarRow key={d.department} label={d.department} total={d.total} completed={d.completed} overdue={d.overdue} />
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-4">Joining Trend (last 6 months)</h3>
+                <div className="flex items-end gap-4 h-40">
+                  {data.joiningTrend.map((t) => (
+                    <div key={t.month} className="flex-1 flex flex-col items-center gap-1">
+                      <span className="text-xs font-semibold text-thb-text-primary">{t.joined}</span>
+                      <div
+                        className="w-full max-w-14 rounded-t-md bg-green-500/80"
+                        style={{ height: `${Math.max(4, (t.joined / maxTrend) * 100)}%` }}
+                      />
+                      <span className="text-[11px] text-thb-text-muted">{monthLabel(t.month)}</span>
                     </div>
-                    <span className="w-10 text-right text-xs font-bold text-slate-600">{d.total ? Math.round((d.completed / d.total) * 100) : 0}%</span>
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                  ))}
+                </div>
+              </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* byOwnerRole */}
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 px-4 py-3">
-            <p className="text-sm font-semibold text-slate-700">By owner role <span className="text-xs font-normal text-slate-400">(task engine)</span></p>
-          </div>
-          <table className="min-w-full divide-y divide-slate-100 text-sm">
-            <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-              <tr>
-                <th className="px-3 py-2.5">Owner</th>
-                <th className="px-3 py-2.5">Total</th>
-                <th className="px-3 py-2.5">Completed</th>
-                <th className="px-3 py-2.5">Overdue</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading && !data ? (
-                Array.from({ length: 3 }).map((_, i) => (
-                  <tr key={`sko-${i}`} className="animate-pulse"><td colSpan={4} className="px-3 py-3"><div className="h-4 w-full rounded bg-slate-100" /></td></tr>
-                ))
-              ) : !data || !data.byOwnerRole.length ? (
-                <tr><td colSpan={4} className="px-4 py-8 text-center text-sm text-slate-400">No task data.</td></tr>
-              ) : data.byOwnerRole.map(o => (
-                <tr key={o.ownerRole} className="hover:bg-emerald-50/30">
-                  <td className="px-3 py-2.5 font-semibold text-slate-700">{OWNER_LABELS[o.ownerRole] || o.ownerRole}</td>
-                  <td className="px-3 py-2.5 text-slate-600">{o.total}</td>
-                  <td className="px-3 py-2.5 text-emerald-700">{o.completed}</td>
-                  <td className="px-3 py-2.5 text-rose-600">{o.overdue}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-3">Reconciliation &amp; Data Health</h3>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <StatCard label="Employees With Open Tasks" value={data.reconciliation.employeesWithOpenTasks} tone="amber" />
+                  <StatCard label="Completed, No Closure" value={data.reconciliation.employeesCompletedNoClosure} tone="red" />
+                  <StatCard label="Closures Closed" value={data.reconciliation.closuresClosed} />
+                  <StatCard label="Closure Mismatches" value={data.reconciliation.closureMismatches} tone={data.reconciliation.closureMismatches > 0 ? 'red' : 'green'} />
+                </div>
+                <p className="mt-3 text-xs text-thb-text-muted">
+                  Mismatches list employees whose checklist is complete but the onboarding closure was never authorized.
+                </p>
+              </div>
+            </>
+          )}
 
-        {/* joiningTrend mini bars */}
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <p className="text-sm font-semibold text-slate-700">Joining trend <span className="text-xs font-normal text-slate-400">(last 6 months)</span></p>
-          {!data || !data.joiningTrend.length ? (
-            <p className="mt-4 text-sm text-slate-400">No joining data.</p>
-          ) : (
-            <ul className="mt-4 space-y-2">
-              {data.joiningTrend.map(t => (
-                <li key={t.month} className="flex items-center gap-3">
-                  <span className="w-16 font-mono text-xs text-slate-500">{t.month}</span>
-                  <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
-                    <div className="h-full rounded-full bg-emerald-500" style={{ width: `${Math.round((t.joined / maxTrend) * 100)}%` }} />
+          {reportType === 'tasks' && (
+            <>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <StatCard label="IT Setup Pending" value={data.summary.assetsPending} tone="amber" />
+                <StatCard label="Training Pending" value={data.summary.trainingPending} tone="amber" />
+                <StatCard label="Policy Pending" value={data.summary.policyPending} tone="amber" />
+                <StatCard label="Payroll Pending" value={data.summary.financePending} tone="amber" />
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-4">Completion by Owner Role</h3>
+                {data.byOwnerRole.length === 0 ? (
+                  <p className="text-sm text-thb-text-muted">No tasks assigned yet.</p>
+                ) : (
+                  <div className="space-y-4">
+                    {data.byOwnerRole.map((r) => (
+                      <BarRow key={r.ownerRole || 'none'} label={r.ownerRole || 'Unassigned owner'} total={r.total} completed={r.completed} overdue={r.overdue} />
+                    ))}
                   </div>
-                  <span className="w-8 text-right text-xs font-bold text-slate-700">{t.joined}</span>
-                </li>
-              ))}
-            </ul>
+                )}
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-4">Overdue Tasks (top {data.overdueTasks.length})</h3>
+                {data.overdueTasks.length === 0 ? (
+                  <div className="flex items-center gap-2 text-sm text-green-700">
+                    <FiCheckCircle className="w-4 h-4" /> No overdue onboarding tasks — great!
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="text-left text-xs uppercase tracking-wide text-thb-text-muted border-b border-thb-border">
+                          <th className="pb-2 pr-4">Task</th>
+                          <th className="pb-2 pr-4">Employee</th>
+                          <th className="pb-2 pr-4">Due</th>
+                          <th className="pb-2">Days Overdue</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.overdueTasks.map((t) => (
+                          <tr key={t.id} className="border-b border-thb-border/60 last:border-0">
+                            <td className="py-2 pr-4 font-medium text-thb-text-primary">{t.task}</td>
+                            <td className="py-2 pr-4 text-thb-text-secondary">{t.employeeName}</td>
+                            <td className="py-2 pr-4 text-thb-text-secondary">{t.dueDate ? new Date(t.dueDate).toLocaleDateString('en-IN') : '—'}</td>
+                            <td className="py-2">
+                              <span className="px-2 py-0.5 rounded-full bg-red-50 text-red-700 text-xs font-semibold">{t.daysOverdue}</span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {reportType === 'ttp' && (
+            <>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <StatCard label="Avg Days to Complete" value={data.summary.avgDaysToComplete} tone="slate" />
+                <StatCard label="Completion Rate" value={`${data.summary.completionRate}%`} />
+                <StatCard label="Completed Onboardings" value={data.summary.completed} />
+                <StatCard label="In Progress" value={data.summary.inProgress} tone="amber" />
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-4">New joiners per month (last 6 months)</h3>
+                <div className="flex items-end gap-4 h-40">
+                  {data.joiningTrend.map((t) => (
+                    <div key={t.month} className="flex-1 flex flex-col items-center gap-1">
+                      <span className="text-xs font-semibold text-thb-text-primary">{t.joined}</span>
+                      <div
+                        className="w-full max-w-14 rounded-t-md bg-emerald-500/80"
+                        style={{ height: `${Math.max(4, (t.joined / maxTrend) * 100)}%` }}
+                      />
+                      <span className="text-[11px] text-thb-text-muted">{monthLabel(t.month)}</span>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-3 text-xs text-thb-text-muted">
+                  Time to productivity tracks the average duration from task creation to completion across all finished onboarding checklists.
+                </p>
+              </div>
+
+              <div className="thb-card p-6">
+                <h3 className="text-sm font-semibold text-thb-text-primary mb-3">Open items blocking productivity</h3>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <StatCard label="IT Setup Pending" value={data.summary.assetsPending} tone="amber" />
+                  <StatCard label="Training Pending" value={data.summary.trainingPending} tone="amber" />
+                  <StatCard label="Policy Pending" value={data.summary.policyPending} tone="amber" />
+                  <StatCard label="Overdue Employees" value={data.summary.overdue} tone="red" />
+                </div>
+              </div>
+            </>
           )}
         </div>
-      </div>
-
-      {/* overdueTasks */}
-      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
-        <div className="border-b border-slate-100 px-4 py-3">
-          <p className="text-sm font-semibold text-slate-700">Overdue tasks <span className="text-xs font-normal text-slate-400">(top 20 by age)</span></p>
-        </div>
-        <table className="min-w-full divide-y divide-slate-100 text-sm">
-          <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-            <tr>
-              <th className="px-3 py-2.5">Task</th>
-              <th className="px-3 py-2.5">Employee</th>
-              <th className="px-3 py-2.5">Due</th>
-              <th className="px-3 py-2.5 text-right">Days overdue</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {loading && !data ? (
-              Array.from({ length: 4 }).map((_, i) => (
-                <tr key={`skt-${i}`} className="animate-pulse"><td colSpan={4} className="px-3 py-3"><div className="h-4 w-full rounded bg-slate-100" /></td></tr>
-              ))
-            ) : !data || !data.overdueTasks.length ? (
-              <tr><td colSpan={4} className="px-4 py-8 text-center text-sm text-slate-400">Nothing overdue — the onboarding queue is clean.</td></tr>
-            ) : data.overdueTasks.map(t => {
-              const empId = empMap[t.employeeName];
-              return (
-                <tr key={t.id} className="hover:bg-emerald-50/30">
-                  <td className="px-3 py-2.5 font-medium text-slate-700">{t.task}</td>
-                  <td className="px-3 py-2.5 text-slate-600">
-                    {empId ? (
-                      <Link href={`/onboarding/employees/${empId}`} className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline">
-                        {t.employeeName} <ExternalLink className="h-3 w-3" />
-                      </Link>
-                    ) : (
-                      t.employeeName
-                    )}
-                  </td>
-                  <td className="px-3 py-2.5 text-xs text-slate-500">{fmtDate(t.dueDate)}</td>
-                  <td className="px-3 py-2.5 text-right">
-                    <span className="inline-block rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 ring-1 ring-rose-200">{t.daysOverdue}d</span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Reconciliation */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <p className="text-sm font-semibold text-slate-700">Reconciliation <span className="text-xs font-normal text-slate-400">(audit hygiene)</span></p>
-        <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[
-            { label: 'Employees with open tasks', value: data?.reconciliation.employeesWithOpenTasks, cls: 'text-amber-700' },
-            { label: 'Completed but no closure record', value: data?.reconciliation.employeesCompletedNoClosure, cls: 'text-sky-700' },
-            { label: 'Closures closed', value: data?.reconciliation.closuresClosed, cls: 'text-emerald-700' },
-            { label: 'Closed with open tasks', value: data?.reconciliation.closureMismatches, cls: 'text-rose-700' },
-          ].map(c => (
-            <div key={c.label} className="rounded-lg bg-slate-50 px-3 py-3 text-center">
-              <p className={`text-2xl font-bold ${c.cls}`}>{c.value ?? '—'}</p>
-              <p className="mt-0.5 text-[11px] font-medium text-slate-500">{c.label}</p>
-            </div>
-          ))}
-        </div>
-        <p className="mt-3 text-[11px] text-slate-400">
-          Employees completed but never closed should be reviewed in the <Link href="/onboarding/completion" className="font-semibold text-emerald-700 hover:underline">Completion review</Link>; closed-with-open-tasks mismatches indicate authorized corrections were applied after closure.
-        </p>
-      </div>
-
-      {/* Loading footer */}
-      {loading && data && (
-        <p className="flex items-center gap-2 text-xs text-slate-400"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Updating report…</p>
       )}
     </div>
   );

@@ -1,24 +1,31 @@
 'use client';
 
+/* eslint-disable react/no-children-prop -- ModuleDashboardShell's API takes
+   `children` as a Record<tabKey, ReactNode> (keyed tab map), not nested JSX. */
+
 /**
- * TASK 2-d1 (A) — ONBOARDING DASHBOARD (BRD 4.1 + 4.12).
+ * Task 4-a — Onboarding Dashboard rebuilt to BRD §8.1.
  *
- * HR/Admin/Manager view:
- *   - Clickable metric cards (drill into the filtered employee queue; task-queue
- *     cards route to the dedicated screens).
- *   - Filter bar (department, manager, employee type, work mode, DOJ range,
- *     BGV state, onboarding status) applied to both the employee list and the
- *     embedded task list.
- *   - Needs-action queue (overdue tasks / BGV blockers) with deep links into
- *     the Employee Onboarding Profile 360.
- *   - Existing task CRUD + progress dashboard preserved.
+ * Overview (top → bottom):
+ *   1. Filters row (BRD C) — Department / Onboarding Status / Task Status /
+ *      Employee Type. Applies to the Task Management table below (client-side).
+ *   2. 10 clickable metric cards (BRD A) → navigate to their module screens.
+ *   3. Quick Actions row (BRD D) — emerald outline buttons.
+ *   4. Widgets grid (BRD B) — pipeline stepper, department bars, progress /
+ *      policy / training / asset donuts, overdue tasks, new joiners, and
+ *      Day 7/30/60/90 follow-ups.
+ *   5. Existing "Task Management" CRUD panel (search/filter/add/edit/delete).
+ *   6. Existing per-employee "Onboarding Progress" panel.
+ *   7. ModuleTips + ModuleWorkflow.
  *
- * Employee view (BRD 4.12): a personal onboarding home — progress, my tasks
- * (start / submit with evidence), training & policies due, manager/buddy,
- * access-state note and HR help.
+ * Data: single GET /api/onboarding/dashboard aggregate (+ the existing
+ * /api/onboarding, /api/onboarding/progress, /api/employees and
+ * /api/onboarding/templates feeds). Non-HR roles get a friendly restricted card.
  */
-import { useEffect, useState, useCallback, useMemo, Suspense } from 'react';
+
+import { useEffect, useState, useCallback, useMemo, Suspense, type ReactNode } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   FiUserPlus,
   FiPlus,
@@ -32,15 +39,12 @@ import {
   FiUserCheck,
   FiLink,
   FiGrid, FiFileText, FiSettings, FiBarChart2,
-  FiAlertTriangle,
-  FiChevronRight,
-  FiExternalLink,
-  FiDollarSign, FiBell, FiShield, FiCheckSquare,
+  FiUsers, FiActivity, FiCalendar, FiAlertTriangle,
+  FiMonitor, FiBookOpen, FiShield, FiCheckCircle,
+  FiList, FiBell, FiFlag, FiPlay, FiChevronRight,
+  FiLock, FiAlertCircle, FiRefreshCw, FiPackage,
+  FiPieChart, FiBriefcase,
 } from 'react-icons/fi';
-import {
-  ClipboardList, FileCheck2, MonitorSmartphone, GraduationCap, ShieldCheck,
-  Send, Loader2,
-} from 'lucide-react';
 import ModuleDashboardShell, { DashboardTabConfig } from '@/components/ModuleDashboardShell';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
@@ -49,7 +53,6 @@ import ModuleWorkflow from '@/components/ModuleWorkflow';
 /* Task 156-b — shared SmartHR widgets (white StatCards + Panels); the shell
    now renders the SmartHR gradient banner itself. */
 import { Panel, StatCard } from '@/components/dashboard/smarthr-widgets';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 
 /* ── Types ── */
 interface OnboardingTask {
@@ -62,9 +65,6 @@ interface OnboardingTask {
   notes: string | null;
   employeeId: string;
   assignedBy: string | null;
-  ownerRole?: string | null;
-  evidenceNote?: string | null;
-  trainingModule?: string | null;
   // ─── REQ-ONB-08/09: cascade wiring ───
   preboardingCandidateId?: string | null;
   templateId?: string | null;
@@ -84,39 +84,63 @@ interface OnboardingTaskTemplate {
   category: string;
 }
 
-/** Row shape of GET /api/onboarding/employees (subset used here). */
-interface OnboardingEmployeeRow {
-  id: string;
-  employeeId: string;
-  name: string;
-  email: string | null;
-  department: string | null;
-  designation: string | null;
-  dateOfJoining: string | null;
-  employeeType: string | null;
-  workMode: string | null;
-  onboardingStatus: string;
-  bgvStatus: string | null;
-  accessTier: string | null;
-  tasksTotal: number;
-  tasksCompleted: number;
-  tasksOverdue: number;
-  closureStatus: string | null;
-  templateVersion: string | null;
-  buddy: string | null;
-  manager: string | null;
-}
-
-interface EmployeeCounts {
-  total: number; inProgress: number; pending: number; overdue: number; completed: number; bgvPending: number;
-}
-
 interface Employee {
   id: string;
   employeeId: string;
   firstName: string;
   lastName: string;
+  employeeType?: string | null;
+  onboardingStatus?: string | null;
+  department?: { id: string; name: string } | null;
 }
+
+/* ─── BRD §8.1 dashboard aggregate (GET /api/onboarding/dashboard) ─── */
+interface DashboardData {
+  cards: {
+    totalOnboardings: number;
+    inProgress: number;
+    startedThisMonth: number;
+    tasksPending: number;
+    tasksOverdue: number;
+    documentsPending: number;
+    itSetupPending: number;
+    trainingPending: number;
+    policyPending: number;
+    onboardingCompleted: number;
+  };
+  pipeline: { assigned: number; started: number; verificationPending: number; readyToJoin: number; joined: number };
+  statuses: Record<string, number>;
+  progress: { completed: number; inProgress: number; pending: number };
+  byDepartment: Array<{ department: string; total: number; completed: number }>;
+  pendingByDept: Array<{ department: string; count: number }>;
+  overdueTasks: Array<{ id: string; task: string; category: string; employeeName: string; employeeId: string | null; dueDate: string | null; daysOverdue: number }>;
+  upcomingFollowUps: Array<{ id: string; task: string; employeeName: string; employeeId: string | null; dueDate: string | null }>;
+  newJoiners: Array<{ id: string; name: string; code: string; department: string; dateOfJoining: string | null; progress: number }>;
+  newJoinersCount: number;
+  assetStatus: { allocated: number; pending: number; acknowledged: number };
+  policyStatus: { acknowledged: number; pending: number; rate: number };
+  trainingStatus: { completed: number; inProgress: number; pending: number; rate: number };
+}
+
+const EMPTY_DASH: DashboardData = {
+  cards: {
+    totalOnboardings: 0, inProgress: 0, startedThisMonth: 0, tasksPending: 0,
+    tasksOverdue: 0, documentsPending: 0, itSetupPending: 0, trainingPending: 0,
+    policyPending: 0, onboardingCompleted: 0,
+  },
+  pipeline: { assigned: 0, started: 0, verificationPending: 0, readyToJoin: 0, joined: 0 },
+  statuses: {},
+  progress: { completed: 0, inProgress: 0, pending: 0 },
+  byDepartment: [],
+  pendingByDept: [],
+  overdueTasks: [],
+  upcomingFollowUps: [],
+  newJoiners: [],
+  newJoinersCount: 0,
+  assetStatus: { allocated: 0, pending: 0, acknowledged: 0 },
+  policyStatus: { acknowledged: 0, pending: 0, rate: 0 },
+  trainingStatus: { completed: 0, inProgress: 0, pending: 0, rate: 0 },
+};
 
 /* ── Helpers ── */
 function getAuthHeaders() {
@@ -135,18 +159,12 @@ function getStatusBadge(status: string) {
     in_progress: 'bg-cyan-50 text-cyan-700 thb-badge',
     completed: 'thb-badge thb-badge-success',
     skipped: 'bg-slate-100 text-slate-600 thb-badge',
-    submitted: 'bg-violet-50 text-violet-700 thb-badge',
-    blocked: 'bg-rose-50 text-rose-700 thb-badge',
-    waived: 'bg-slate-100 text-slate-500 thb-badge',
   };
   const labels: Record<string, string> = {
     pending: 'Pending',
     in_progress: 'In Progress',
     completed: 'Completed',
     skipped: 'Skipped',
-    submitted: 'Submitted',
-    blocked: 'Blocked',
-    waived: 'Waived',
   };
   return { className: map[status] || 'thb-badge thb-badge-info', label: labels[status] || status };
 }
@@ -163,7 +181,6 @@ function getCategoryBadge(category: string) {
     buddy_setup: 'bg-pink-50 text-pink-700 thb-badge',
     payroll_setup: 'bg-emerald-50 text-emerald-700 thb-badge',
     project_allocation: 'bg-violet-50 text-violet-700 thb-badge',
-    follow_up: 'bg-sky-50 text-sky-700 thb-badge',
   };
   const labels: Record<string, string> = {
     general: 'General',
@@ -176,46 +193,59 @@ function getCategoryBadge(category: string) {
     buddy_setup: 'Buddy Setup',
     payroll_setup: 'Payroll Setup',
     project_allocation: 'Project Allocation',
-    follow_up: 'Follow-up',
   };
   return { className: map[category] || 'thb-badge thb-badge-info', label: labels[category] || category };
 }
 
-function onboardingStateChip(status: string) {
-  const map: Record<string, { label: string; cls: string }> = {
-    not_started: { label: 'Not Started', cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' },
-    in_progress: { label: 'In Progress', cls: 'bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200' },
-    provisional: { label: 'Provisional', cls: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' },
-    completed: { label: 'Completed', cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' },
-  };
-  return map[status] || { label: status, cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' };
+/* Employee Type filter normaliser — "Full-time" / "full_time" / "FULLTIME" → fulltime */
+function normEmpType(v: string | null | undefined): string {
+  const s = String(v || '').toLowerCase().replace(/[^a-z]/g, '');
+  if (s.includes('full')) return 'fulltime';
+  if (s.includes('part')) return 'parttime';
+  if (s.includes('contract')) return 'contract';
+  if (s.includes('intern') || s.includes('trainee') || s.includes('apprentice')) return 'intern';
+  return s;
 }
 
-function bgvChip(status: string | null) {
-  const s = String(status || '').toLowerCase();
-  if (!status) return { label: 'No BGV link', cls: 'bg-slate-100 text-slate-500 ring-1 ring-slate-200' };
-  if (['cleared', 'approved', 'passed', 'completed'].includes(s)) return { label: 'BGV Cleared', cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' };
-  if (['failed', 'rejected'].includes(s)) return { label: 'BGV Failed', cls: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200' };
-  return { label: `BGV ${status}`, cls: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' };
+function getInitials(name: string): string {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  return parts.slice(0, 2).map(p => p[0]?.toUpperCase() || '').join('');
 }
 
-function accessChip(tier: string | null) {
-  const map: Record<string, { label: string; cls: string }> = {
-    full_employee: { label: 'Full Access', cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' },
-    pending_joining_gate: { label: 'Joining Gate Pending', cls: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' },
-    onboarding_only: { label: 'Onboarding Only', cls: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' },
-  };
-  return (tier && map[tier]) || { label: 'Direct Employee', cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' };
+/* ── BRD A — 10 clickable metric cards ── */
+interface MetricCardConfig {
+  key: keyof DashboardData['cards'];
+  label: string;
+  sub: string;
+  icon: ReactNode;
+  bg: string;
+  ring: string;
+  href: string;
 }
 
-/** BGV classifier used by the filter dropdown. */
-function classifyBgv(status: string | null): string {
-  const s = String(status || '').toLowerCase();
-  if (!status) return 'none';
-  if (['cleared', 'approved', 'passed', 'completed'].includes(s)) return 'cleared';
-  if (['failed', 'rejected'].includes(s)) return 'failed';
-  return 'in_progress';
-}
+const METRIC_CARDS: MetricCardConfig[] = [
+  { key: 'totalOnboardings', label: 'Total Onboardings', sub: 'All active onboarding records', icon: <FiUsers className="w-5 h-5" />, bg: 'bg-emerald-50 text-emerald-600', ring: 'ring-emerald-500/20', href: '/onboarding/list' },
+  { key: 'inProgress', label: 'Onboarding In Progress', sub: 'Currently being onboarded', icon: <FiActivity className="w-5 h-5" />, bg: 'bg-amber-50 text-amber-600', ring: 'ring-amber-500/20', href: '/onboarding/list?status=in_progress' },
+  { key: 'startedThisMonth', label: 'Started This Month', sub: 'New hires joined this month', icon: <FiCalendar className="w-5 h-5" />, bg: 'bg-violet-50 text-violet-600', ring: 'ring-violet-500/20', href: '/onboarding/list' },
+  { key: 'tasksPending', label: 'Tasks Pending', sub: 'Open tasks across new hires', icon: <FiClock className="w-5 h-5" />, bg: 'bg-teal-50 text-teal-700', ring: 'ring-teal-500/20', href: '/onboarding/tasks' },
+  { key: 'tasksOverdue', label: 'Tasks Overdue', sub: 'Past due — needs attention', icon: <FiAlertTriangle className="w-5 h-5" />, bg: 'bg-rose-50 text-rose-600', ring: 'ring-rose-500/20', href: '/onboarding/tasks' },
+  { key: 'documentsPending', label: 'Documents Pending', sub: 'HR docs & verification open', icon: <FiFileText className="w-5 h-5" />, bg: 'bg-emerald-50 text-emerald-600', ring: 'ring-emerald-500/20', href: '/onboarding/joining-documents' },
+  { key: 'itSetupPending', label: 'IT Setup Pending', sub: 'Accounts & hardware setup', icon: <FiMonitor className="w-5 h-5" />, bg: 'bg-amber-50 text-amber-600', ring: 'ring-amber-500/20', href: '/it-admin/provisioning' },
+  { key: 'trainingPending', label: 'Training Pending', sub: 'Mandatory trainings open', icon: <FiBookOpen className="w-5 h-5" />, bg: 'bg-violet-50 text-violet-600', ring: 'ring-violet-500/20', href: '/onboarding/training' },
+  { key: 'policyPending', label: 'Policy Ack Pending', sub: 'Policies awaiting sign-off', icon: <FiShield className="w-5 h-5" />, bg: 'bg-rose-50 text-rose-600', ring: 'ring-rose-500/20', href: '/onboarding/policies' },
+  { key: 'onboardingCompleted', label: 'Onboarding Completed', sub: 'Fully onboarded employees', icon: <FiCheckCircle className="w-5 h-5" />, bg: 'bg-emerald-50 text-emerald-600', ring: 'ring-emerald-500/20', href: '/onboarding/list?status=completed' },
+];
+
+/* ── BRD D — quick actions ── */
+const QUICK_ACTIONS: Array<{ label: string; href: string; icon: ReactNode }> = [
+  { label: 'View Employees', href: '/onboarding/list', icon: <FiUsers className="w-4 h-4" /> },
+  { label: 'Assign Onboarding Checklist', href: '/onboarding/templates', icon: <FiList className="w-4 h-4" /> },
+  { label: 'Assign Buddy', href: '/onboarding/manager-buddy', icon: <FiUserCheck className="w-4 h-4" /> },
+  { label: 'Schedule Induction', href: '/onboarding/training', icon: <FiCalendar className="w-4 h-4" /> },
+  { label: 'Allocate Assets', href: '/onboarding/assets', icon: <FiMonitor className="w-4 h-4" /> },
+  { label: 'Send Reminder', href: '/onboarding/tasks', icon: <FiBell className="w-4 h-4" /> },
+];
 
 const onboardingTips = [
   { title: 'Create Task Templates', description: 'Set up onboarding task templates for common roles to speed up new hire setup' },
@@ -263,7 +293,7 @@ function OnboardingReportsPlaceholder() {
       <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-green-500 to-emerald-600 flex items-center justify-center shadow-lg mb-4">
         <FiFileText className="w-7 h-7 text-white" />
       </div>
-      <h3 className="text-lg font-bold text-thb-text-primary mb-1">Reports &amp; Analytics</h3>
+      <h3 className="text-lg font-bold text-thb-text-primary mb-1">Reports & Analytics</h3>
       <p className="text-sm text-thb-text-secondary text-center max-w-md mb-4">
         Onboarding progress reports, completion rates, and analytics
       </p>
@@ -280,7 +310,7 @@ function OnboardingSettingsPlaceholder() {
       <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-slate-500 to-slate-700 flex items-center justify-center shadow-lg mb-4">
         <FiSettings className="w-7 h-7 text-white" />
       </div>
-      <h3 className="text-lg font-bold text-thb-text-primary mb-1">Settings &amp; Configuration</h3>
+      <h3 className="text-lg font-bold text-thb-text-primary mb-1">Settings & Configuration</h3>
       <p className="text-sm text-thb-text-secondary text-center max-w-md mb-4">
         Configure onboarding templates, task checklists, and buddy assignments
       </p>
@@ -291,27 +321,141 @@ function OnboardingSettingsPlaceholder() {
   );
 }
 
+/* ── BRD B widget primitives ── */
+
+/* Small inline SVG donut (stroke-dasharray circles) — reused by the progress,
+   asset, policy and training widgets. */
+function Donut({ segments, size = 140, strokeWidth = 16, centerValue, centerLabel }: {
+  segments: Array<{ value: number; color: string }>;
+  size?: number;
+  strokeWidth?: number;
+  centerValue: string;
+  centerLabel: string;
+}) {
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const total = segments.reduce((s, seg) => s + Math.max(0, seg.value), 0);
+  let acc = 0;
+  return (
+    <div className="relative flex-shrink-0" style={{ width: size, height: size }}>
+      <svg width={size} height={size} className="-rotate-90">
+        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="#F1F5F9" strokeWidth={strokeWidth} />
+        {total > 0 && segments.filter(seg => seg.value > 0).map((seg, i) => {
+          const len = (seg.value / total) * circumference;
+          const offset = acc;
+          acc += len;
+          return (
+            <circle
+              key={i}
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              stroke={seg.color}
+              strokeWidth={strokeWidth}
+              strokeDasharray={`${len} ${circumference - len}`}
+              strokeDashoffset={-offset}
+            />
+          );
+        })}
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+        <p className="text-2xl font-bold text-slate-900">{centerValue}</p>
+        <p className="text-[10px] font-medium text-slate-500 text-center px-3">{centerLabel}</p>
+      </div>
+    </div>
+  );
+}
+
+function LegendRow({ color, label, value }: { color: string; label: string; value: number }) {
+  return (
+    <div className="flex items-center justify-between gap-4 text-xs">
+      <span className="flex items-center gap-2 text-slate-600">
+        <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
+        {label}
+      </span>
+      <span className="font-bold text-slate-900">{value}</span>
+    </div>
+  );
+}
+
+function WidgetEmpty({ message }: { message: string }) {
+  return <p className="text-xs text-slate-400 text-center py-6">{message}</p>;
+}
+
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-4 animate-pulse" aria-label="Loading onboarding dashboard">
+      <div className="bg-white rounded-xl border border-slate-100 p-4 h-[68px]" />
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+        {Array.from({ length: 10 }).map((_, i) => (
+          <div key={i} className="bg-white rounded-2xl border border-slate-100 p-5 h-[124px]" />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="bg-white rounded-2xl border border-slate-100 p-6 h-[210px] lg:col-span-2" />
+        <div className="bg-white rounded-2xl border border-slate-100 p-6 h-[210px]" />
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="bg-white rounded-2xl border border-slate-100 p-6 h-[190px]" />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RestrictedNotice() {
+  return (
+    <div className="bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
+      <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow-lg mx-auto mb-4">
+        <FiLock className="w-7 h-7 text-white" />
+      </div>
+      <h3 className="text-lg font-bold text-slate-900 mb-1">Restricted Dashboard</h3>
+      <p className="text-sm text-slate-500 max-w-md mx-auto">
+        The onboarding dashboard is available to HR, Admin and Manager roles only. If you believe you
+        should have access, please contact your HR administrator.
+      </p>
+    </div>
+  );
+}
+
+function DashErrorNotice({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
+      <div className="w-14 h-14 rounded-2xl bg-rose-50 border border-rose-100 flex items-center justify-center mx-auto mb-4">
+        <FiAlertCircle className="w-7 h-7 text-rose-500" />
+      </div>
+      <h3 className="text-lg font-bold text-slate-900 mb-1">Couldn&apos;t load the dashboard</h3>
+      <p className="text-sm text-slate-500 max-w-md mx-auto mb-4">
+        Something went wrong while fetching onboarding metrics. Please try again.
+      </p>
+      <button
+        onClick={onRetry}
+        className="inline-flex items-center gap-2 px-5 min-h-[44px] rounded-lg bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-sm font-semibold shadow-sm hover:opacity-90 transition-all"
+      >
+        <FiRefreshCw className="w-4 h-4" /> Retry
+      </button>
+    </div>
+  );
+}
+
 function OnboardingPageContent() {
-  const { user } = useAuthStore();
-  const isEmployee = user?.role === 'employee';
   return (
     <ModuleDashboardShell
       moduleKey="onboarding"
       moduleLabel="Onboarding"
-      title={isEmployee ? 'My Onboarding' : 'Onboarding Dashboard'}
-      trail={['Onboarding', isEmployee ? 'My Onboarding' : 'Dashboard']}
+      title="Onboarding Dashboard"
+      trail={['Onboarding', 'Dashboard']}
       moduleIcon={<FiUserPlus className="w-5 h-5 text-white" />}
       gradientColor="from-emerald-500 to-teal-600"
       tabs={onboardingTabs}
-      overviewContent={isEmployee ? <EmployeeOnboardingHome /> : <OnboardingContent />}
-    >
-      {{
-        reports: isEmployee ? (
-          <div className="thb-card p-6 text-sm text-thb-text-secondary">Reports are available to HR roles.</div>
-        ) : <OnboardingReportsPlaceholder />,
+      overviewContent={<OnboardingContent />}
+      children={{
+        reports: <OnboardingReportsPlaceholder />,
         settings: <OnboardingSettingsPlaceholder />,
       }}
-    </ModuleDashboardShell>
+    />
   );
 }
 
@@ -323,355 +467,18 @@ export default function OnboardingPage() {
   );
 }
 
-/* ═══════════════════════════ 4.12 EMPLOYEE ONBOARDING HOME ═══════════════════════════ */
-
-interface HomeProfile {
-  employee: {
-    id: string; employeeId: string; name: string; email: string | null;
-    department: string | null; designation: string | null; manager: string | null;
-    buddy: string | null; dateOfJoining: string | null; onboardingStatus: string;
-  } | null;
-  accessTier?: string;
-  tasks?: { total: number; completed: number; pending: number; overdue: number; completionPct: number };
-  bgv?: { status: string | null } | null;
-}
-
-function EmployeeOnboardingHome() {
-  const { user } = useAuthStore();
-  const [ownId, setOwnId] = useState<string>('');
-  const [tasks, setTasks] = useState<OnboardingTask[]>([]);
-  const [profile, setProfile] = useState<HomeProfile | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [submitTask, setSubmitTask] = useState<OnboardingTask | null>(null);
-  const [evidence, setEvidence] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-
-  /* Resolve own employee id: authStore first, /api/auth/me as fallback. */
-  const resolveOwnId = useCallback(async (): Promise<string> => {
-    const cached = user?.employee?.id;
-    if (cached) return cached;
-    const res = await fetch('/api/auth/me', { headers: getAuthHeaders() });
-    const json = await res.json();
-    const empId = (json?.employee?.id || json?.user?.employee?.id || '') as string;
-    if (!empId) throw new Error('No employee record linked to your login');
-    return empId;
-  }, [user]);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const empId = await resolveOwnId();
-      setOwnId(empId);
-      const [tRes, pRes] = await Promise.allSettled([
-        fetch(`/api/onboarding?employeeId=${encodeURIComponent(empId)}&limit=100`, { headers: getAuthHeaders() }),
-        fetch(`/api/onboarding/employees/${encodeURIComponent(empId)}`, { headers: getAuthHeaders() }),
-      ]);
-      if (tRes.status === 'fulfilled') {
-        const json = await tRes.value.json();
-        if (!tRes.value.ok) throw new Error(json.error || 'Failed to load your onboarding tasks');
-        setTasks(Array.isArray(json?.tasks) ? json.tasks : []);
-      }
-      if (pRes.status === 'fulfilled' && pRes.value.ok) {
-        setProfile(await pRes.value.json());
-      }
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Failed to load your onboarding home';
-      setError(msg);
-    } finally {
-      setLoading(false);
-    }
-  }, [resolveOwnId]);
-
-  useEffect(() => { queueMicrotask(() => load()); }, [load]);
-
-  const openTasks = tasks.filter(t => !['completed', 'waived', 'skipped'].includes(t.status));
-  const trainingDue = openTasks.filter(t => t.category === 'training');
-  const policiesDue = openTasks.filter(t => t.category === 'compliance');
-  const hrDocsDue = openTasks.filter(t => t.category === 'hr_docs' || t.category === 'documentation');
-  const completionPct = profile?.tasks?.completionPct ?? (
-    tasks.length ? Math.round((tasks.filter(t => t.status === 'completed').length / tasks.length) * 100) : 0
-  );
-
-  /* Access-state note (BGV driven). */
-  const accessNote = useMemo(() => {
-    const tier = profile?.accessTier || '';
-    const bgv = String(profile?.bgv?.status || user?.employee?.bgvStatus || '').toLowerCase();
-    if (tier === 'full_employee' || (!profile && !bgv)) return { text: 'Full access — all modules available.', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
-    if (['failed', 'rejected'].includes(bgv)) return { text: 'BGV failed — access is restricted until HR records a decision.', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
-    if (tier === 'onboarding_only' || (bgv && !['cleared', 'approved', 'passed', 'completed'].includes(bgv)))
-      return { text: 'BGV in progress — limited access (view-only Leave & Attendance).', cls: 'bg-amber-50 text-amber-700 border-amber-200' };
-    if (tier === 'pending_joining_gate') return { text: 'BGV cleared — full access unlocks once HR finalizes your joining.', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
-    return { text: 'Full access — all modules available.', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
-  }, [profile, user]);
-
-  const startTask = async (t: OnboardingTask) => {
-    try {
-      setBusyId(t.id);
-      const res = await fetch(`/api/onboarding/${t.id}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ status: 'in_progress' }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to start task');
-      toast.success('Task started');
-      load();
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to start task');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const submitTaskWithEvidence = async () => {
-    if (!submitTask) return;
-    if (!evidence.trim()) { toast.error('Add a short evidence note of what you completed'); return; }
-    try {
-      setSubmitting(true);
-      const res = await fetch(`/api/onboarding/${submitTask.id}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ status: 'submitted', evidenceNote: evidence.trim() }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to submit task');
-      toast.success('Submitted for HR/manager approval');
-      setSubmitTask(null);
-      setEvidence('');
-      load();
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to submit task');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const TaskRow = ({ t }: { t: OnboardingTask }) => {
-    const badge = getStatusBadge(t.status);
-    const cat = getCategoryBadge(t.category);
-    const overdue = t.dueDate && new Date(t.dueDate).getTime() < Date.now() && !['completed', 'waived', 'skipped'].includes(t.status);
-    const actionable = ['pending', 'in_progress', 'blocked'].includes(t.status);
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-thb-border px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold text-thb-text-primary truncate">{t.task}</p>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <span className={cat.className}>{cat.label}</span>
-            <span className={badge.className}>{badge.label}</span>
-            <span className={`inline-flex items-center gap-1 text-[11px] ${overdue ? 'text-rose-600 font-semibold' : 'text-thb-text-muted'}`}>
-              <FiClock className="w-3 h-3" /> Due {formatDate(t.dueDate)}
-            </span>
-          </div>
-        </div>
-        {actionable && (
-          <div className="flex items-center gap-2">
-            {t.status === 'pending' && (
-              <button onClick={() => startTask(t)} disabled={busyId === t.id}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">
-                {busyId === t.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FiCheck className="w-3.5 h-3.5" />} Start
-              </button>
-            )}
-            <button onClick={() => { setSubmitTask(t); setEvidence(t.evidenceNote || ''); }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
-              <Send className="w-3.5 h-3.5" /> Submit
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  return (
-    <div className="space-y-6">
-      {/* Header / welcome */}
-      <div className="thb-card p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-lg font-bold text-thb-text-primary">Welcome, {user?.name || 'there'}</h2>
-            <p className="text-sm text-thb-text-secondary mt-0.5">
-              Your onboarding tasks, training and policy acknowledgements in one place.
-              {profile?.employee?.dateOfJoining ? ` Joining date: ${formatDate(profile.employee.dateOfJoining)}.` : ''}
-            </p>
-          </div>
-          <button onClick={load} className="inline-flex items-center gap-1.5 rounded-lg border border-thb-border px-3 py-2 text-xs font-semibold text-thb-text-secondary hover:bg-slate-50">
-            <FiFilter className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
-          </button>
-        </div>
-        {accessNote && (
-          <div className={`mt-4 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${accessNote.cls}`}>
-            <FiAlertTriangle className="w-4 h-4 flex-shrink-0" /> {accessNote.text}
-          </div>
-        )}
-      </div>
-
-      {error && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3">
-          <span className="text-sm font-medium text-rose-700">{error}</span>
-          <button onClick={load} className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700">Retry</button>
-        </div>
-      )}
-
-      {/* Progress */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <StatCard label="Onboarding Progress" value={`${completionPct}%`} sub={`${profile?.tasks?.completed ?? tasks.filter(t => t.status === 'completed').length} of ${profile?.tasks?.total ?? tasks.length} tasks done`} icon={<FiBarChart2 className="w-5 h-5" />} bg="bg-[#10B981]/10 text-[#10B981]" ring="ring-[#10B981]/20" />
-        <StatCard label="Open Tasks" value={openTasks.length} sub={`${profile?.tasks?.overdue ?? 0} overdue`} icon={<ClipboardList className="w-5 h-5" />} bg="bg-[#3A57C4]/10 text-[#3A57C4]" ring="ring-[#3A57C4]/20" />
-        <StatCard label="Training Due" value={trainingDue.length} sub="Modules awaiting completion" icon={<GraduationCap className="w-5 h-5" />} bg="bg-[#FF9B44]/15 text-[#FF9B44]" ring="ring-[#FF9B44]/20" />
-        <StatCard label="Policies Due" value={policiesDue.length} sub="Acknowledgements pending" icon={<ShieldCheck className="w-5 h-5" />} bg="bg-rose-50 text-rose-600" ring="ring-rose-200" />
-      </div>
-
-      {/* My tasks */}
-      <Panel title="My Tasks" icon={<ClipboardList className="w-4 h-4" />} accent="text-[#3A57C4]">
-        {loading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 3 }).map((_, i) => <div key={i} className="h-14 animate-pulse rounded-lg bg-slate-100" />)}
-          </div>
-        ) : tasks.length === 0 ? (
-          <div className="py-10 text-center">
-            <FiUserPlus className="w-10 h-10 text-thb-text-muted mx-auto mb-3" />
-            <p className="text-sm font-medium text-thb-text-secondary">No onboarding tasks assigned yet</p>
-            <p className="text-xs text-thb-text-muted mt-1">Tasks appear here once HR assigns your onboarding checklist.</p>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {openTasks.length === 0 ? (
-              <p className="py-6 text-center text-sm font-medium text-emerald-600">All tasks completed — onboarding done.</p>
-            ) : openTasks.map(t => <TaskRow key={t.id} t={t} />)}
-            {tasks.filter(t => ['completed', 'waived', 'skipped'].includes(t.status)).length > 0 && (
-              <details className="mt-2 rounded-lg border border-thb-border px-4 py-2">
-                <summary className="cursor-pointer text-xs font-semibold text-thb-text-secondary">
-                  Show completed ({tasks.filter(t => ['completed', 'waived', 'skipped'].includes(t.status)).length})
-                </summary>
-                <div className="mt-2 space-y-2">
-                  {tasks.filter(t => ['completed', 'waived', 'skipped'].includes(t.status)).map(t => <TaskRow key={t.id} t={t} />)}
-                </div>
-              </details>
-            )}
-          </div>
-        )}
-      </Panel>
-
-      {/* Quick queues + help */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <Panel title="Training Due" icon={<GraduationCap className="w-4 h-4" />} accent="text-[#FF9B44]">
-          {trainingDue.length === 0 ? (
-            <p className="text-sm text-thb-text-muted">No training tasks pending.</p>
-          ) : (
-            <div className="space-y-2">
-              {trainingDue.slice(0, 5).map(t => (
-                <div key={t.id} className="flex items-center justify-between gap-2 rounded-lg border border-thb-border px-3 py-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-thb-text-primary">{t.trainingModule || t.task}</p>
-                    <p className="text-[11px] text-thb-text-muted">Due {formatDate(t.dueDate)}</p>
-                  </div>
-                  <Link href="/onboarding/training" className="inline-flex items-center gap-1 text-xs font-semibold text-[#3A57C4] hover:underline">Open <FiExternalLink className="w-3 h-3" /></Link>
-                </div>
-              ))}
-            </div>
-          )}
-        </Panel>
-        <Panel title="Policies & Documents Due" icon={<FileCheck2 className="w-4 h-4" />} accent="text-rose-500">
-          {policiesDue.length === 0 && hrDocsDue.length === 0 ? (
-            <p className="text-sm text-thb-text-muted">No policy acknowledgements or HR documents pending.</p>
-          ) : (
-            <div className="space-y-2">
-              {[...policiesDue, ...hrDocsDue].slice(0, 6).map(t => (
-                <div key={t.id} className="flex items-center justify-between gap-2 rounded-lg border border-thb-border px-3 py-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-thb-text-primary">{t.task}</p>
-                    <p className="text-[11px] text-thb-text-muted">{getCategoryBadge(t.category).label} · Due {formatDate(t.dueDate)}</p>
-                  </div>
-                  <Link href={`/onboarding/employees/${ownId}?tab=documents`} className="inline-flex items-center gap-1 text-xs font-semibold text-[#3A57C4] hover:underline">Open <FiExternalLink className="w-3 h-3" /></Link>
-                </div>
-              ))}
-            </div>
-          )}
-        </Panel>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <Panel title="Manager & Buddy" icon={<FiUserCheck className="w-4 h-4" />} accent="text-emerald-500">
-          <div className="space-y-3 text-sm">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-thb-text-secondary">Reporting Manager</span>
-              <span className="font-semibold text-thb-text-primary">{profile?.employee?.manager || 'To be assigned'}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-thb-text-secondary">Onboarding Buddy</span>
-              <span className="font-semibold text-thb-text-primary">{profile?.employee?.buddy || 'To be assigned'}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-thb-text-secondary">Department</span>
-              <span className="font-semibold text-thb-text-primary">{profile?.employee?.department || '—'}</span>
-            </div>
-          </div>
-        </Panel>
-        <Panel title="HR Help & Contact" icon={<FiLink className="w-4 h-4" />} accent="text-violet-500">
-          <p className="text-sm text-thb-text-secondary">
-            For onboarding help, reach out to your HR team directly or raise a query from the Helpdesk.
-            Access issues (login, tools, equipment) go to IT via the asset queue.
-          </p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <Link href={`/onboarding/employees/${ownId}`} className="inline-flex items-center gap-1.5 rounded-lg border border-thb-border px-3 py-1.5 text-xs font-semibold text-thb-text-secondary hover:bg-slate-50">
-              My onboarding profile <FiChevronRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
-        </Panel>
-      </div>
-
-      {/* Submit evidence dialog */}
-      <Dialog open={!!submitTask} onOpenChange={o => { if (!o) setSubmitTask(null); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Submit &quot;{submitTask?.task}&quot;</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-thb-text-secondary">Add a short evidence note describing what you completed. HR or your manager will review and approve.</p>
-          <textarea value={evidence} onChange={e => setEvidence(e.target.value)} rows={4}
-            placeholder="e.g. Signed NDA uploaded; read the security policy deck"
-            className="w-full rounded-lg border border-thb-border px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20" />
-          <DialogFooter>
-            <button onClick={() => setSubmitTask(null)} className="rounded-lg border border-thb-border px-4 py-2 text-sm font-medium text-thb-text-secondary hover:bg-slate-50">Cancel</button>
-            <button onClick={submitTaskWithEvidence} disabled={submitting}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />} Submit
-            </button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
-  );
-}
-
-/* ═══════════════════════════ 4.1 HR DASHBOARD ═══════════════════════════ */
-
-type QueueKey = 'all' | 'in_progress' | 'not_started' | 'overdue' | 'completed';
-
+/* ── Component ── */
 function OnboardingContent() {
   const { user } = useAuthStore();
+  const router = useRouter();
   const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(user?.role || '');
-  const isManagerial = isAdmin || user?.role === 'manager' || ['hr_admin', 'company_hr_admin', 'hrhead'].includes(user?.role || '');
 
   const [tasks, setTasks] = useState<OnboardingTask[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
-  const [empRows, setEmpRows] = useState<OnboardingEmployeeRow[]>([]);
-  const [empCounts, setEmpCounts] = useState<EmployeeCounts>({ total: 0, inProgress: 0, pending: 0, overdue: 0, completed: 0, bgvPending: 0 });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [filterCategory, setFilterCategory] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
-
-  /* Employee filter bar state */
-  const [fDept, setFDept] = useState('');
-  const [fManager, setFManager] = useState('');
-  const [fWorkMode, setFWorkMode] = useState('');
-  const [fEmpType, setFEmpType] = useState('');
-  const [fDojFrom, setFDojFrom] = useState('');
-  const [fDojTo, setFDojTo] = useState('');
-  const [fBgv, setFBgv] = useState('');
-  const [fObStatus, setFObStatus] = useState('');
-  const [queue, setQueue] = useState<QueueKey>('all');
 
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -684,17 +491,78 @@ function OnboardingContent() {
   const [completingId, setCompletingId] = useState<string | null>(null);
   const [templates, setTemplates] = useState<OnboardingTaskTemplate[]>([]);
 
+  /* Captured when the task feed loads (not synchronously in an effect, to
+     keep render pure) — a stable "now" for client-side overdue detection. */
+  const [nowMs, setNowMs] = useState<number | null>(null);
+
+  /* ── BRD §8.1 dashboard aggregate (single call) ── */
+  const [dash, setDash] = useState<DashboardData>(EMPTY_DASH);
+  const [dashLoading, setDashLoading] = useState(true);
+  const [dashError, setDashError] = useState<null | 'restricted' | 'error'>(null);
+
+  /* ── BRD C filters (apply to the Task Management table below) ── */
+  const [filterDept, setFilterDept] = useState('');
+  const [filterOnbStatus, setFilterOnbStatus] = useState('');
+  const [filterTaskStatus, setFilterTaskStatus] = useState('');
+  const [filterEmpType, setFilterEmpType] = useState('');
+
+  /* Fetch dashboard data */
+  const fetchDash = useCallback(async () => {
+    setDashLoading(true);
+    setDashError(null);
+    try {
+      const res = await fetch('/api/onboarding/dashboard', { headers: getAuthHeaders() });
+      if (!res.ok) {
+        let msg = '';
+        try { const d = await res.json(); msg = String(d?.error || ''); } catch { /* body optional */ }
+        if (res.status === 403 || msg.toLowerCase().includes('forbidden')) {
+          setDashError('restricted');
+        } else {
+          setDashError('error');
+        }
+        return;
+      }
+      const data = await res.json();
+      /* Merge over EMPTY_DASH so a sparse response (e.g. manager with no
+         reports → { empty: true }) never produces undefined fields. */
+      setDash({
+        ...EMPTY_DASH,
+        ...data,
+        cards: { ...EMPTY_DASH.cards, ...(data.cards || {}) },
+        pipeline: { ...EMPTY_DASH.pipeline, ...(data.pipeline || {}) },
+        progress: { ...EMPTY_DASH.progress, ...(data.progress || {}) },
+        assetStatus: { ...EMPTY_DASH.assetStatus, ...(data.assetStatus || {}) },
+        policyStatus: { ...EMPTY_DASH.policyStatus, ...(data.policyStatus || {}) },
+        trainingStatus: { ...EMPTY_DASH.trainingStatus, ...(data.trainingStatus || {}) },
+        statuses: data.statuses || {},
+        byDepartment: Array.isArray(data.byDepartment) ? data.byDepartment : [],
+        pendingByDept: Array.isArray(data.pendingByDept) ? data.pendingByDept : [],
+        overdueTasks: Array.isArray(data.overdueTasks) ? data.overdueTasks : [],
+        upcomingFollowUps: Array.isArray(data.upcomingFollowUps) ? data.upcomingFollowUps : [],
+        newJoiners: Array.isArray(data.newJoiners) ? data.newJoiners : [],
+        newJoinersCount: Number(data.newJoinersCount || 0),
+      });
+    } catch {
+      setDashError('error');
+      toast.error('Failed to load onboarding dashboard');
+    } finally {
+      setDashLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { queueMicrotask(() => fetchDash()); }, [fetchDash]);
+
   /* Fetch data */
   const fetchData = useCallback(async () => {
     try {
       setLoading(true);
+      setNowMs(Date.now());
       const headers = getAuthHeaders();
 
-      const [tasksRes, empRes, tplRes, obEmpRes] = await Promise.allSettled([
-        fetch('/api/onboarding?limit=300', { headers }),
+      const [tasksRes, empRes, tplRes] = await Promise.allSettled([
+        fetch('/api/onboarding?limit=100', { headers }),
         fetch('/api/employees?limit=500', { headers }),
         fetch('/api/onboarding/templates?isActive=true', { headers }),
-        fetch('/api/onboarding/employees?limit=300', { headers }),
       ]);
 
       if (tasksRes.status === 'fulfilled' && tasksRes.value.ok) {
@@ -716,15 +584,6 @@ function OnboardingContent() {
         setTemplates(Array.isArray(data?.templates) ? data.templates : []);
       } else {
         setTemplates([]);
-      }
-
-      if (obEmpRes.status === 'fulfilled' && obEmpRes.value.ok) {
-        const data = await obEmpRes.value.json();
-        const rows: OnboardingEmployeeRow[] = Array.isArray(data?.rows) ? data.rows : (Array.isArray(data?.employees) ? data.employees : []);
-        setEmpRows(rows);
-        if (data?.counts) setEmpCounts({ ...{ total: 0, inProgress: 0, pending: 0, overdue: 0, completed: 0, bgvPending: 0 }, ...data.counts });
-      } else {
-        setEmpRows([]);
       }
     } catch (err) {
       console.error(err);
@@ -750,71 +609,59 @@ function OnboardingContent() {
   }, []);
   useEffect(() => { queueMicrotask(() => fetchProgress()); }, [fetchProgress]);
 
-  /* ── Derived employee filters ── */
-  const deptOptions = useMemo(
-    () => Array.from(new Set(empRows.map(r => r.department).filter(Boolean) as string[])).sort(),
-    [empRows],
-  );
-  const managerOptions = useMemo(
-    () => Array.from(new Set(empRows.map(r => r.manager).filter(Boolean) as string[])).sort(),
-    [empRows],
-  );
-  const workModeOptions = useMemo(
-    () => Array.from(new Set(empRows.map(r => r.workMode).filter(Boolean) as string[])).sort(),
-    [empRows],
-  );
-  const empTypeOptions = useMemo(
-    () => Array.from(new Set(empRows.map(r => r.employeeType).filter(Boolean) as string[])).sort(),
-    [empRows],
-  );
+  /* ── Derived dashboard figures (BRD B widgets) ── */
+  const dprog = dash.progress;
+  const ast = dash.assetStatus;
+  const pol = dash.policyStatus;
+  const trn = dash.trainingStatus;
+  const assetAckRate = ast.allocated > 0 ? Math.round((ast.acknowledged / ast.allocated) * 100) : 0;
+  const progressTotal = dprog.completed + dprog.inProgress + dprog.pending;
+  const progressPct = progressTotal > 0 ? Math.round((dprog.completed / progressTotal) * 100) : 0;
+  const maxPendingCount = Math.max(1, ...dash.pendingByDept.map(d => d.count));
 
-  const filteredEmpRows = useMemo(() => {
-    let out = empRows;
-    if (fDept) out = out.filter(r => r.department === fDept);
-    if (fManager) out = out.filter(r => r.manager === fManager);
-    if (fWorkMode) out = out.filter(r => r.workMode === fWorkMode);
-    if (fEmpType) out = out.filter(r => r.employeeType === fEmpType);
-    if (fBgv) out = out.filter(r => classifyBgv(r.bgvStatus) === fBgv);
-    if (fObStatus) out = out.filter(r => r.onboardingStatus === fObStatus);
-    if (fDojFrom) out = out.filter(r => r.dateOfJoining && new Date(r.dateOfJoining) >= new Date(fDojFrom));
-    if (fDojTo) out = out.filter(r => r.dateOfJoining && new Date(r.dateOfJoining) <= new Date(`${fDojTo}T23:59:59`));
-    switch (queue) {
-      case 'in_progress': out = out.filter(r => ['in_progress', 'provisional'].includes(r.onboardingStatus)); break;
-      case 'not_started': out = out.filter(r => r.onboardingStatus === 'not_started'); break;
-      case 'overdue': out = out.filter(r => r.tasksOverdue > 0); break;
-      case 'completed': out = out.filter(r => r.onboardingStatus === 'completed'); break;
-      default: break;
+  const pipelineSteps = [
+    { label: 'Onboarding Assigned', count: dash.pipeline.assigned, icon: <FiUserPlus className="w-4 h-4" /> },
+    { label: 'Onboarding Started', count: dash.pipeline.started, icon: <FiPlay className="w-4 h-4" /> },
+    { label: 'Verification Pending', count: dash.pipeline.verificationPending, icon: <FiShield className="w-4 h-4" /> },
+    { label: 'Ready to Join', count: dash.pipeline.readyToJoin, icon: <FiUserCheck className="w-4 h-4" /> },
+    { label: 'Joined', count: dash.pipeline.joined, icon: <FiFlag className="w-4 h-4" /> },
+  ];
+
+  /* ── Filter helpers ── */
+  const hasDashFilters = !!(filterDept || filterOnbStatus || filterTaskStatus || filterEmpType);
+  const resetDashFilters = () => {
+    setFilterDept('');
+    setFilterOnbStatus('');
+    setFilterTaskStatus('');
+    setFilterEmpType('');
+  };
+
+  /* employeeId → { dept, empType, onboardingStatus } for the BRD-C filters */
+  const empMetaById = useMemo(() => {
+    const m = new Map<string, { dept: string; empType: string; onboardingStatus: string }>();
+    for (const e of employees) {
+      m.set(e.id, {
+        dept: String(e.department?.name || 'Unassigned'),
+        empType: normEmpType(e.employeeType),
+        onboardingStatus: String(e.onboardingStatus || '').trim(),
+      });
     }
-    return out;
-  }, [empRows, fDept, fManager, fWorkMode, fEmpType, fBgv, fObStatus, fDojFrom, fDojTo, queue]);
+    return m;
+  }, [employees]);
 
-  const filteredEmpIds = useMemo(() => new Set(filteredEmpRows.map(r => r.id)), [filteredEmpRows]);
+  /* Employees whose onboarding is fully complete (from the progress feed) */
+  const completedEmpIds = useMemo(
+    () => new Set(progress.rows.filter(r => r.onboardingCompleted).map(r => r.employeeId)),
+    [progress],
+  );
 
-  /* Task-queue pending counts by category (for the action cards). */
-  const catPending = useMemo(() => {
-    const open = (t: OnboardingTask) => !['completed', 'waived', 'skipped'].includes(t.status);
-    return {
-      documents: tasks.filter(t => open(t) && ['hr_docs', 'documentation'].includes(t.category)).length,
-      it: tasks.filter(t => open(t) && t.category === 'it_setup').length,
-      training: tasks.filter(t => open(t) && t.category === 'training').length,
-      policy: tasks.filter(t => open(t) && t.category === 'compliance').length,
-    };
-  }, [tasks]);
+  const isTaskOverdue = (t: OnboardingTask) => {
+    if (!t.dueDate || nowMs === null) return false;
+    if (['completed', 'skipped', 'waived'].includes(t.status)) return false;
+    return new Date(t.dueDate).getTime() < nowMs;
+  };
 
-  /* Needs-action queue: overdue tasks or BGV blockers. */
-  const needsAction = useMemo(() => {
-    return filteredEmpRows
-      .map(r => {
-        const reasons: string[] = [];
-        if (r.tasksOverdue > 0) reasons.push(`${r.tasksOverdue} task${r.tasksOverdue === 1 ? '' : 's'} overdue`);
-        if (classifyBgv(r.bgvStatus) === 'failed') reasons.push('BGV failed — decision needed');
-        return { row: r, action: reasons.join(' · ') };
-      })
-      .filter(x => x.action)
-      .slice(0, 6);
-  }, [filteredEmpRows]);
-
-  /* ── Filtered tasks (search + category/status + employee filters) ── */
+  /* Filtered tasks */
   const filteredTasks = tasks.filter(t => {
     const matchSearch = !search ||
       t.task.toLowerCase().includes(search.toLowerCase()) ||
@@ -823,24 +670,47 @@ function OnboardingContent() {
       t.category.toLowerCase().includes(search.toLowerCase());
     const matchCategory = !filterCategory || t.category === filterCategory;
     const matchStatus = !filterStatus || t.status === filterStatus;
-    const matchEmployee = filteredEmpIds.size === 0 ? true : filteredEmpIds.has(t.employeeId)
-      || (t.employee ? filteredEmpIds.has(t.employee.id) : false);
-    return matchSearch && matchCategory && matchStatus && matchEmployee;
+    const matchDashboardFilters = (() => {
+      const meta = t.employeeId ? empMetaById.get(t.employeeId) : undefined;
+
+      /* Department */
+      if (filterDept) {
+        const dept = meta?.dept || 'Unassigned';
+        if (dept !== filterDept) return false;
+      }
+
+      /* Onboarding status — exact match when the employees feed exposes it,
+         sensible fallbacks derived from the progress feed otherwise. */
+      if (filterOnbStatus) {
+        const explicit = meta?.onboardingStatus;
+        if (explicit) {
+          if (explicit !== filterOnbStatus) return false;
+        } else if (filterOnbStatus === 'completed') {
+          if (!t.employeeId || !completedEmpIds.has(t.employeeId)) return false;
+        } else if (filterOnbStatus === 'in_progress') {
+          if (t.employeeId && completedEmpIds.has(t.employeeId)) return false;
+        } else {
+          /* initiated / awaiting_* / on_hold / not_started need the explicit
+             onboarding status which the employees feed may not expose. */
+          return false;
+        }
+      }
+
+      /* Task status (incl. derived overdue) */
+      if (filterTaskStatus === 'pending' && t.status !== 'pending') return false;
+      if (filterTaskStatus === 'overdue' && !isTaskOverdue(t)) return false;
+      if (filterTaskStatus === 'completed' && t.status !== 'completed') return false;
+
+      /* Employee type (client-side only) */
+      if (filterEmpType && meta?.empType !== filterEmpType) return false;
+
+      return true;
+    })();
+    return matchSearch && matchCategory && matchStatus && matchDashboardFilters;
   });
 
   /* Summary stats */
   const totalTasks = tasks.length;
-  const pendingCount = tasks.filter(t => t.status === 'pending').length;
-  const inProgressCount = tasks.filter(t => t.status === 'in_progress').length;
-  const completedCount = tasks.filter(t => t.status === 'completed').length;
-
-  const activeQueueChip: Record<QueueKey, { label: string; cls: string } | null> = {
-    all: null,
-    in_progress: { label: 'Filtered: In Progress onboarding', cls: 'bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200' },
-    not_started: { label: 'Filtered: Onboarding not started', cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' },
-    overdue: { label: 'Filtered: Employees with overdue tasks', cls: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200' },
-    completed: { label: 'Filtered: Onboarding completed', cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' },
-  };
 
   /* Show Add Form */
   const handleShowAddForm = () => {
@@ -982,295 +852,221 @@ function OnboardingContent() {
   };
 
   const colCount = 7;
-  const resetFilters = () => {
-    setFDept(''); setFManager(''); setFWorkMode(''); setFEmpType(''); setFDojFrom(''); setFDojTo(''); setFBgv(''); setFObStatus(''); setQueue('all');
-  };
-  const hasActiveFilters = Boolean(fDept || fManager || fWorkMode || fEmpType || fDojFrom || fDojTo || fBgv || fObStatus || queue !== 'all');
 
   return (
     <div className="space-y-6">
-      {/* Task 156 — header actions (moved from the old in-content banner; the shell now renders the SmartHR banner) */}
-      {isManagerial && (
-        <div className="flex items-center justify-between gap-2 flex-wrap -mt-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <Link
-              href="/onboarding/list"
-              className="inline-flex items-center gap-1.5 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-sm text-xs font-semibold rounded-lg px-3 py-2 transition-colors"
-            >
-              Employee Onboarding List
-            </Link>
-            <Link
-              href="/onboarding/tasks"
-              className="inline-flex items-center gap-1.5 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-sm text-xs font-semibold rounded-lg px-3 py-2 transition-colors"
-            >
-              Task Work Queue
-            </Link>
-            <Link
-              href="/onboarding/templates"
-              className="inline-flex items-center gap-1.5 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-sm text-xs font-semibold rounded-lg px-3 py-2 transition-colors"
-            >
-              Templates
-            </Link>
+      {/* ═══════════ BRD §8.1 — Onboarding Dashboard overview ═══════════ */}
+      {dashLoading ? (
+        <DashboardSkeleton />
+      ) : dashError === 'restricted' ? (
+        <RestrictedNotice />
+      ) : dashError === 'error' ? (
+        <DashErrorNotice onRetry={() => { fetchDash(); }} />
+      ) : (
+        <>
+          {/* 2 — Key metrics: the remaining detail stays in the dedicated widgets below. */}
+          <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+            {METRIC_CARDS.slice(0, 4).map(c => (
+              <StatCard
+                key={c.label}
+                label={c.label}
+                value={dash.cards[c.key]}
+                sub={c.sub}
+                icon={c.icon}
+                bg={c.bg}
+                ring={c.ring}
+                onClick={() => router.push(c.href)}
+              />
+            ))}
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              onClick={handleShowAddForm}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-[#FF9B44] to-[#FFC107] text-white text-sm font-semibold shadow-sm hover:opacity-90 transition-all"
-            >
-              <FiPlus className="w-4 h-4" />
-              Add Task
-            </button>
-          </div>
-        </div>
-      )}
 
-      {/* Module Tips */}
-      <ModuleTips
-        moduleKey="onboarding"
-        title="Onboarding Tips"
-        tips={onboardingTips}
-        userRole={user?.role}
-      />
-
-      {/* Metric cards — employee funnel (clickable) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-        <StatCard label="Total Onboarding" value={empCounts.total} sub="Employees in onboarding scope" icon={<FiGrid className="w-5 h-5" />} bg="bg-[#3A57C4]/10 text-[#3A57C4]" ring="ring-[#3A57C4]/20" onClick={() => { resetFilters(); setQueue('all'); }} clickableHint="Show all" />
-        <StatCard label="In Progress" value={empCounts.inProgress} sub="Active onboarding journeys" icon={<FiUserCheck className="w-5 h-5" />} bg="bg-[#009EFB]/10 text-[#009EFB]" ring="ring-[#009EFB]/20" onClick={() => { resetFilters(); setQueue('in_progress'); }} clickableHint="Filter list" />
-        <StatCard label="Tasks Pending" value={empCounts.pending} sub="Not started yet" icon={<FiClock className="w-5 h-5" />} bg="bg-[#FF9B44]/15 text-[#FF9B44]" ring="ring-[#FF9B44]/20" onClick={() => { resetFilters(); setQueue('not_started'); }} clickableHint="Filter list" />
-        <StatCard label="Tasks Overdue" value={empCounts.overdue} sub="Employees with overdue work" icon={<FiAlertTriangle className="w-5 h-5" />} bg="bg-rose-50 text-rose-600" ring="ring-rose-200" onClick={() => { resetFilters(); setQueue('overdue'); }} clickableHint="Filter list" />
-        <StatCard label="Onboarding Completed" value={empCounts.completed} sub="Fully closed onboarding" icon={<FiCheck className="w-5 h-5" />} bg="bg-[#10B981]/10 text-[#10B981]" ring="ring-[#10B981]/20" onClick={() => { resetFilters(); setQueue('completed'); }} clickableHint="Filter list" />
-      </div>
-
-      {/* Metric cards — task queues (route to dedicated screens) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <StatCard label="Documents Pending" value={catPending.documents} sub="Joining documents & HR docs" icon={<FileCheck2 className="w-5 h-5" />} bg="bg-indigo-50 text-indigo-600" ring="ring-indigo-200" onClick={() => window.location.assign('/onboarding/joining-documents')} clickableHint="Open documents" />
-        <StatCard label="IT Setup Pending" value={catPending.it} sub="Assets, accounts, access" icon={<MonitorSmartphone className="w-5 h-5" />} bg="bg-teal-50 text-teal-600" ring="ring-teal-200" onClick={() => window.location.assign('/onboarding/assets')} clickableHint="Open asset queue" />
-        <StatCard label="Training Pending" value={catPending.training} sub="Orientation & modules" icon={<GraduationCap className="w-5 h-5" />} bg="bg-amber-50 text-amber-600" ring="ring-amber-200" onClick={() => window.location.assign('/onboarding/training')} clickableHint="Open training" />
-        <StatCard label="Policy Pending" value={catPending.policy} sub="Compliance acknowledgements" icon={<ShieldCheck className="w-5 h-5" />} bg="bg-rose-50 text-rose-600" ring="ring-rose-200" onClick={() => window.location.assign('/onboarding/policies')} clickableHint="Open policies" />
-      </div>
-
-      {/* Static module links — always visible, independent of task counts */}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-thb-border bg-white px-4 py-3 shadow-sm">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-thb-text-muted">Quick links</span>
-        {[
-          { href: '/onboarding/joining-documents', label: 'Documents', icon: <FiFileText className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/assets', label: 'IT & Assets', icon: <FiSettings className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/training', label: 'Training', icon: <GraduationCap className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/policies', label: 'Policies', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/finance', label: 'Finance', icon: <FiDollarSign className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/follow-ups', label: 'Follow-ups', icon: <FiBell className="w-3.5 h-3.5" /> },
-          { href: '/onboarding/completion', label: 'Completion', icon: <FiCheckSquare className="w-3.5 h-3.5" /> },
-          { href: '/bgv-dashboard', label: 'BGV gate', icon: <FiShield className="w-3.5 h-3.5" /> },
-        ].map(l => (
-          <Link key={l.href} href={l.href}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700">
-            {l.icon} {l.label}
-          </Link>
-        ))}
-      </div>
-
-      {/* Needs-action queue */}
-      {needsAction.length > 0 && (
-        <Panel
-          title="Needs Action"
-          icon={<FiAlertTriangle className="w-4 h-4" />}
-          accent="text-rose-500"
-          action={<span className="text-[10px] px-2 py-1 rounded-full bg-rose-50 text-rose-600 font-medium">{needsAction.length} employee{needsAction.length === 1 ? '' : 's'} blocked or overdue</span>}
-        >
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {needsAction.map(({ row, action }) => (
-              <Link key={row.id} href={`/onboarding/employees/${row.id}`}
-                className="group flex items-center justify-between gap-3 rounded-lg border border-rose-100 bg-rose-50/40 px-4 py-3 hover:border-rose-300 hover:bg-rose-50">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-thb-text-primary">{row.name} <span className="font-normal text-thb-text-muted">· {row.employeeId}</span></p>
-                  <p className="mt-0.5 text-xs font-medium text-rose-600">{action}</p>
-                  <p className="mt-0.5 text-[11px] text-thb-text-muted">Owner: {row.manager || 'HR'} · DOJ {formatDate(row.dateOfJoining)}</p>
-                </div>
-                <FiChevronRight className="w-4 h-4 flex-shrink-0 text-rose-400 group-hover:text-rose-600" />
+          {/* 3 — Quick actions (BRD D) */}
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {QUICK_ACTIONS.slice(0, 4).map(a => (
+              <Link
+                key={a.label}
+                href={a.href}
+                className="inline-flex items-center gap-2 px-4 min-h-[44px] rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-100 text-emerald-700 text-sm font-semibold shadow-sm transition-colors"
+              >
+                {a.icon} {a.label}
               </Link>
             ))}
           </div>
-        </Panel>
+
+          {/* Onboarding analytics: stage progress, completion, joiners, and clear next steps. */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            <div className="xl:col-span-7">
+              <Panel
+                title="New hire pipeline"
+                icon={<FiActivity className="w-4 h-4" />}
+                accent="text-emerald-500"
+                action={<span className="text-xs font-semibold text-emerald-700">{dash.pipeline.joined} of {dash.pipeline.assigned} joined</span>}
+              >
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  {pipelineSteps.map((step, index) => (
+                    <div key={step.label} className={`rounded-xl border p-3 text-center ${step.count > 0 ? 'border-emerald-200 bg-emerald-50' : 'border-slate-100 bg-slate-50'}`}>
+                      <div className={`mx-auto mb-2 flex h-9 w-9 items-center justify-center rounded-full ${step.count > 0 ? 'bg-emerald-600 text-white' : 'bg-white text-slate-400 border border-slate-200'}`}>{step.icon}</div>
+                      <p className={`text-xl font-bold ${step.count > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>{step.count}</p>
+                      <p className="mt-1 text-[11px] font-semibold leading-tight text-slate-600">{step.label}</p>
+                      <p className="mt-1 text-[10px] text-slate-400">Step {index + 1}</p>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            </div>
+            <div className="xl:col-span-5">
+              <Panel
+                title="Overall completion"
+                icon={<FiPieChart className="w-4 h-4" />}
+                accent="text-emerald-500"
+                action={<span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">{progressPct}%</span>}
+              >
+                <div className="flex items-center justify-center gap-5 py-1">
+                  <Donut size={132} strokeWidth={16} centerValue={`${progressPct}%`} centerLabel="complete" segments={[
+                    { value: dprog.completed, color: '#10B981' },
+                    { value: dprog.inProgress, color: '#F59E0B' },
+                    { value: dprog.pending, color: '#CBD5E1' },
+                  ]} />
+                  <div className="min-w-[130px] flex-1 space-y-3">
+                    <LegendRow color="#10B981" label="Completed" value={dprog.completed} />
+                    <LegendRow color="#F59E0B" label="In progress" value={dprog.inProgress} />
+                    <LegendRow color="#CBD5E1" label="Not started" value={dprog.pending} />
+                    <p className="border-t border-slate-100 pt-2 text-xs text-slate-500">Across {dash.cards.totalOnboardings} active hires</p>
+                  </div>
+                </div>
+              </Panel>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <Panel title="New joiners" icon={<FiUserPlus className="w-4 h-4" />} accent="text-emerald-500" action={<span className="text-xs font-semibold text-slate-500">{dash.newJoinersCount} this month</span>}>
+              <div className="space-y-3">
+                {dash.newJoiners.length === 0 ? <WidgetEmpty message="No new joiners this month yet" /> : dash.newJoiners.slice(0, 3).map(person => (
+                  <div key={person.id} className="flex items-center gap-3 rounded-xl border border-slate-100 p-2.5">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-bold text-emerald-700">{getInitials(person.name)}</div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2"><p className="truncate text-xs font-semibold text-slate-800">{person.name}</p><span className="text-xs font-bold text-slate-600">{person.progress}%</span></div>
+                      <p className="truncate text-[11px] text-slate-500">{person.department} · Starts {formatDate(person.dateOfJoining)}</p>
+                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-emerald-500" style={{ width: `${person.progress}%` }} /></div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+
+            <Panel title="Progress by department" icon={<FiBriefcase className="w-4 h-4" />} accent="text-sky-500" href="/onboarding/list">
+              <div className="space-y-4">
+                {dash.byDepartment.length === 0 ? <WidgetEmpty message="Department progress will appear when hires are added" /> : dash.byDepartment.slice(0, 4).map(department => {
+                  const percent = department.total ? Math.round(department.completed / department.total * 100) : 0;
+                  return <div key={department.department}>
+                    <div className="mb-1.5 flex items-center justify-between gap-3 text-xs"><span className="truncate font-medium text-slate-700">{department.department}</span><span className="shrink-0 text-slate-500">{department.completed}/{department.total}</span></div>
+                    <div className="h-2.5 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-500 transition-all" style={{ width: `${percent}%` }} /></div>
+                  </div>;
+                })}
+              </div>
+            </Panel>
+
+            <Panel title="A clear first 90 days" icon={<FiCalendar className="w-4 h-4" />} accent="text-violet-500">
+              <p className="mb-4 text-xs leading-relaxed text-slate-500">A simple path keeps new hires supported from day one.</p>
+              <div className="space-y-3">
+                {[
+                  { day: 'Before day one', title: 'Get ready', detail: 'Documents, access and equipment', tone: 'bg-emerald-100 text-emerald-700' },
+                  { day: 'First week', title: 'Feel welcome', detail: 'Meet the buddy and team', tone: 'bg-sky-100 text-sky-700' },
+                  { day: 'Days 30–90', title: 'Grow with support', detail: 'Training and manager check-ins', tone: 'bg-violet-100 text-violet-700' },
+                ].map((milestone, index) => (
+                  <div key={milestone.day} className="flex items-center gap-3">
+                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${milestone.tone}`}>{String(index + 1).padStart(2, '0')}</div>
+                    <div className="min-w-0"><p className="text-xs font-semibold text-slate-800">{milestone.title} <span className="font-normal text-slate-400">· {milestone.day}</span></p><p className="text-[11px] text-slate-500">{milestone.detail}</p></div>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          </div>
+
+          <Panel title="Needs attention" icon={<FiAlertTriangle className="w-4 h-4" />} accent="text-amber-500" href="/onboarding/tasks" action={<span className="text-xs font-semibold text-slate-500">{dash.overdueTasks.length} overdue</span>}>
+            {dash.overdueTasks.length === 0 ? (
+              <div className="flex items-center gap-3 rounded-xl bg-emerald-50 px-4 py-3"><span className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-emerald-600">✓</span><div><p className="text-sm font-semibold text-emerald-800">You’re all caught up</p><p className="text-xs text-emerald-700">No overdue onboarding tasks need attention right now.</p></div></div>
+            ) : (
+              <div className="grid gap-2 md:grid-cols-2">{dash.overdueTasks.slice(0, 4).map(task => <div key={task.id} className="flex items-center justify-between gap-3 rounded-xl border border-amber-100 bg-amber-50/60 px-3 py-2.5"><div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-800">{task.employeeName}</p><p className="truncate text-[11px] text-slate-500">{task.task}</p></div><span className="shrink-0 rounded-full bg-white px-2 py-1 text-[10px] font-bold text-amber-700">{task.daysOverdue}d overdue</span></div>)}</div>
+            )}
+          </Panel>
+        </>
       )}
 
-      {/* Module Workflow */}
-      <ModuleWorkflow
-        moduleKey="onboarding"
-        title="How to Onboard a New Employee"
-        subtitle="Follow this workflow to set up a new hire for success"
-        steps={onboardingWorkflowSteps}
-        accentColor="emerald"
-        userRole={user?.role}
-      />
-
-      {/* Employee filter bar */}
-      {isManagerial && (
-        <Panel
-          title="Employee Onboarding"
-          icon={<FiUserCheck className="w-4 h-4" />}
-          accent="text-emerald-500"
-          action={
-            <span className="flex items-center gap-2">
-              {activeQueueChip[queue] && (
-                <button onClick={() => setQueue('all')} className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ${activeQueueChip[queue]!.cls}`}>
-                  {activeQueueChip[queue]!.label} <FiX className="w-3 h-3" />
+      {!dashLoading && !dashError && (
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wide mr-1">
+                <FiFilter className="w-4 h-4 text-emerald-600" /> Filters
+              </span>
+              <select
+                value={filterDept}
+                onChange={e => setFilterDept(e.target.value)}
+                aria-label="Filter by department"
+                className="px-3 py-2.5 rounded-lg border border-slate-200 text-sm text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400"
+              >
+                <option value="">All Departments</option>
+                {dash.byDepartment.map(d => (
+                  <option key={d.department} value={d.department}>{d.department}</option>
+                ))}
+              </select>
+              <select
+                value={filterOnbStatus}
+                onChange={e => setFilterOnbStatus(e.target.value)}
+                aria-label="Filter by onboarding status"
+                className="px-3 py-2.5 rounded-lg border border-slate-200 text-sm text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400"
+              >
+                <option value="">All Onboarding Status</option>
+                <option value="in_progress">In Progress</option>
+                <option value="initiated">Initiated</option>
+                <option value="awaiting_employee">Awaiting Employee</option>
+                <option value="awaiting_hr">Awaiting HR</option>
+                <option value="awaiting_manager">Awaiting Manager</option>
+                <option value="awaiting_it">Awaiting IT</option>
+                <option value="awaiting_finance">Awaiting Finance</option>
+                <option value="on_hold">On Hold</option>
+                <option value="completed">Completed</option>
+                <option value="not_started">Not Started</option>
+              </select>
+              <select
+                value={filterTaskStatus}
+                onChange={e => setFilterTaskStatus(e.target.value)}
+                aria-label="Filter by task status"
+                className="px-3 py-2.5 rounded-lg border border-slate-200 text-sm text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400"
+              >
+                <option value="">All Task Status</option>
+                <option value="pending">Pending</option>
+                <option value="overdue">Overdue</option>
+                <option value="completed">Completed</option>
+              </select>
+              <select
+                value={filterEmpType}
+                onChange={e => setFilterEmpType(e.target.value)}
+                aria-label="Filter by employee type"
+                className="px-3 py-2.5 rounded-lg border border-slate-200 text-sm text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400"
+              >
+                <option value="">All Employee Types</option>
+                <option value="fulltime">Full-time</option>
+                <option value="parttime">Part-time</option>
+                <option value="contract">Contract</option>
+                <option value="intern">Intern</option>
+              </select>
+              {hasDashFilters && (
+                <button
+                  onClick={resetDashFilters}
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors"
+                >
+                  <FiX className="w-3.5 h-3.5" /> Clear
                 </button>
               )}
-              {hasActiveFilters && (
-                <button onClick={resetFilters} className="rounded-lg border border-thb-border px-2.5 py-1 text-[11px] font-semibold text-thb-text-secondary hover:bg-slate-50">Clear filters</button>
-              )}
-              <Link href="/onboarding/list" className="inline-flex items-center gap-1 text-xs font-semibold text-[#3A57C4] hover:underline">Full list <FiExternalLink className="w-3 h-3" /></Link>
-            </span>
-          }
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <select value={fDept} onChange={e => setFDept(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="Department">
-              <option value="">All departments</option>
-              {deptOptions.map(d => <option key={d} value={d}>{d}</option>)}
-            </select>
-            <select value={fManager} onChange={e => setFManager(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="Manager">
-              <option value="">All managers</option>
-              {managerOptions.map(m => <option key={m} value={m}>{m}</option>)}
-            </select>
-            <select value={fEmpType} onChange={e => setFEmpType(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="Employee type">
-              <option value="">All types</option>
-              {empTypeOptions.map(t => <option key={t} value={t}>{t}</option>)}
-            </select>
-            <select value={fWorkMode} onChange={e => setFWorkMode(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="Work mode">
-              <option value="">All work modes</option>
-              {workModeOptions.map(w => <option key={w} value={w}>{w}</option>)}
-            </select>
-            <select value={fBgv} onChange={e => setFBgv(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="BGV state">
-              <option value="">All BGV states</option>
-              <option value="none">No BGV link</option>
-              <option value="in_progress">BGV in progress</option>
-              <option value="cleared">BGV cleared</option>
-              <option value="failed">BGV failed</option>
-            </select>
-            <select value={fObStatus} onChange={e => setFObStatus(e.target.value)} className="rounded-lg border border-thb-border px-2.5 py-1.5 text-xs bg-white" title="Onboarding status">
-              <option value="">All onboarding states</option>
-              <option value="not_started">Not Started</option>
-              <option value="in_progress">In Progress</option>
-              <option value="provisional">Provisional</option>
-              <option value="completed">Completed</option>
-            </select>
-            <span className="inline-flex items-center gap-1 text-[11px] text-thb-text-muted">DOJ</span>
-            <input type="date" value={fDojFrom} onChange={e => setFDojFrom(e.target.value)} className="rounded-lg border border-thb-border px-2 py-1.5 text-xs" title="Joining from" />
-            <span className="text-[11px] text-thb-text-muted">to</span>
-            <input type="date" value={fDojTo} onChange={e => setFDojTo(e.target.value)} className="rounded-lg border border-thb-border px-2 py-1.5 text-xs" title="Joining to" />
+              <span className="ml-auto text-xs font-medium text-slate-500">
+                {filteredTasks.length} of {totalTasks} tasks shown below
+              </span>
+            </div>
           </div>
 
-          {/* Employee mini-table */}
-          <div className="mt-4 overflow-x-auto rounded-lg border border-thb-border">
-            <table className="w-full">
-              <thead>
-                <tr className="border-b border-thb-border bg-slate-50/50">
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">Employee</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">Department</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">DOJ</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">Manager</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">Tasks</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">State</th>
-                  <th className="text-left px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">BGV</th>
-                  <th className="text-right px-3 py-2 text-[11px] font-semibold text-thb-text-secondary uppercase tracking-wider">Profile</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  Array.from({ length: 4 }).map((_, i) => (
-                    <tr key={i} className="border-b border-thb-border/50 animate-pulse">
-                      <td className="px-3 py-2.5"><div className="h-3 w-36 bg-slate-200 rounded" /></td>
-                      <td className="px-3 py-2.5"><div className="h-3 w-24 bg-slate-200 rounded" /></td>
-                      <td className="px-3 py-2.5"><div className="h-3 w-20 bg-slate-200 rounded" /></td>
-                      <td className="px-3 py-2.5"><div className="h-3 w-24 bg-slate-200 rounded" /></td>
-                      <td className="px-3 py-2.5"><div className="h-3 w-16 bg-slate-200 rounded" /></td>
-                      <td className="px-3 py-2.5"><div className="h-4 w-20 bg-slate-200 rounded-full" /></td>
-                      <td className="px-3 py-2.5"><div className="h-4 w-20 bg-slate-200 rounded-full" /></td>
-                      <td className="px-3 py-2.5"><div className="h-3 w-14 bg-slate-200 rounded ml-auto" /></td>
-                    </tr>
-                  ))
-                ) : filteredEmpRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="px-3 py-8 text-center">
-                      <FiUserPlus className="w-8 h-8 text-thb-text-muted mx-auto mb-2" />
-                      <p className="text-sm text-thb-text-secondary font-medium">No onboarding employees match</p>
-                      <p className="text-xs text-thb-text-muted mt-1">{empRows.length ? 'Adjust or clear the filters above.' : 'Onboarding employees appear once created from preboarding or Employees.'}</p>
-                    </td>
-                  </tr>
-                ) : (
-                  filteredEmpRows.slice(0, 10).map(r => {
-                    const st = onboardingStateChip(r.onboardingStatus);
-                    const bg = bgvChip(r.bgvStatus);
-                    return (
-                      <tr key={r.id} className="border-b border-thb-border/50 hover:bg-slate-50/50 transition-colors">
-                        <td className="px-3 py-2.5">
-                          <p className="text-sm font-medium text-thb-text-primary">{r.name}</p>
-                          <p className="text-[11px] text-thb-text-muted">{r.employeeId}{r.designation ? ` · ${r.designation}` : ''}</p>
-                        </td>
-                        <td className="px-3 py-2.5 text-sm text-thb-text-secondary">{r.department || '—'}</td>
-                        <td className="px-3 py-2.5 text-sm text-thb-text-secondary">{formatDate(r.dateOfJoining)}</td>
-                        <td className="px-3 py-2.5 text-sm text-thb-text-secondary">{r.manager || '—'}</td>
-                        <td className="px-3 py-2.5">
-                          <span className="text-xs font-semibold text-thb-text-primary">{r.tasksCompleted}/{r.tasksTotal}</span>
-                          {r.tasksOverdue > 0 && <span className="ml-1.5 rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-600">{r.tasksOverdue} overdue</span>}
-                        </td>
-                        <td className="px-3 py-2.5"><span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.cls}`}>{st.label}</span></td>
-                        <td className="px-3 py-2.5"><span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${bg.cls}`}>{bg.label}</span></td>
-                        <td className="px-3 py-2.5 text-right">
-                          <Link href={`/onboarding/employees/${r.id}`} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700">
-                            View <FiExternalLink className="w-3 h-3" />
-                          </Link>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-            {filteredEmpRows.length > 10 && (
-              <div className="border-t border-thb-border px-3 py-2 text-right text-[11px] text-thb-text-muted">
-                Showing 10 of {filteredEmpRows.length} — open the full list for search, bulk actions and pagination.
-              </div>
-            )}
-          </div>
-        </Panel>
       )}
-
-      {/* Summary Cards — shared SmartHR StatCard (Task 156-b) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <StatCard
-          label="Total Tasks"
-          value={totalTasks}
-          sub="All onboarding tasks"
-          icon={<FiGrid className="w-5 h-5" />}
-          bg="bg-[#3A57C4]/10 text-[#3A57C4]"
-          ring="ring-[#3A57C4]/20"
-        />
-        <StatCard
-          label="Pending"
-          value={pendingCount}
-          sub="Awaiting completion"
-          icon={<FiClock className="w-5 h-5" />}
-          bg="bg-[#FF9B44]/15 text-[#FF9B44]"
-          ring="ring-[#FF9B44]/20"
-        />
-        <StatCard
-          label="In Progress"
-          value={inProgressCount}
-          sub="Currently being worked on"
-          icon={<FiEdit2 className="w-5 h-5" />}
-          bg="bg-[#009EFB]/10 text-[#009EFB]"
-          ring="ring-[#009EFB]/20"
-        />
-        <StatCard
-          label="Completed"
-          value={completedCount}
-          sub="Marked as done"
-          icon={<FiCheck className="w-5 h-5" />}
-          bg="bg-[#10B981]/10 text-[#10B981]"
-          ring="ring-[#10B981]/20"
-        />
-      </div>
+      {/* ═══════════ Task Management (existing CRUD, now BRD-filtered) ═══════════ */}
 
       {/* Search & Filters */}
       <div className="flex flex-col sm:flex-row gap-3">
@@ -1298,21 +1094,14 @@ function OnboardingContent() {
             <option value="buddy_setup">Buddy Setup</option>
             <option value="payroll_setup">Payroll Setup</option>
             <option value="project_allocation">Project Allocation</option>
-            <option value="follow_up">Follow-up</option>
           </select>
           <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500/20 focus:border-green-400">
             <option value="">All Status</option>
             <option value="pending">Pending</option>
             <option value="in_progress">In Progress</option>
-            <option value="submitted">Submitted</option>
             <option value="completed">Completed</option>
             <option value="skipped">Skipped</option>
-            <option value="blocked">Blocked</option>
-            <option value="waived">Waived</option>
           </select>
-          <Link href="/onboarding/tasks" className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-thb-border bg-white px-3 py-2.5 text-xs font-semibold text-thb-text-secondary hover:bg-slate-50">
-            Open work queue <FiExternalLink className="w-3 h-3" />
-          </Link>
         </div>
       </div>
 
@@ -1372,7 +1161,6 @@ function OnboardingContent() {
                   <option value="buddy_setup">Buddy Setup</option>
                   <option value="payroll_setup">Payroll Setup</option>
                   <option value="project_allocation">Project Allocation</option>
-                  <option value="follow_up">Follow-up</option>
                 </select>
               </div>
               <div>
@@ -1396,9 +1184,6 @@ function OnboardingContent() {
                     <option value="in_progress">In Progress</option>
                     <option value="completed">Completed</option>
                     <option value="skipped">Skipped</option>
-                    <option value="blocked">Blocked</option>
-                    <option value="submitted">Submitted</option>
-                    <option value="waived">Waived</option>
                   </select>
                 </div>
               )}
@@ -1469,50 +1254,20 @@ function OnboardingContent() {
         </div>
       )}
 
-      {/* Onboarding Progress Dashboard — SmartHR Panel (Task 156-b) */}
-      {progress.rows.length > 0 && (
-        <Panel
-          title="Onboarding Progress"
-          icon={<FiBarChart2 className="w-4 h-4" />}
-          accent="text-[#10B981]"
-          action={
-            <span className="text-[10px] px-2 py-1 rounded-full bg-[#10B981]/10 text-[#10B981] font-medium">
-              {progress.summary.fullyComplete}/{progress.summary.newHires} fully onboarded
-            </span>
-          }
-        >
-          <p className="text-xs text-slate-400 -mt-2 mb-4">
-            Real-time completion for every new hire — {progress.summary.avgCompletion}% average, {progress.summary.overdueTasks} overdue task(s)
-          </p>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {progress.rows.slice(0, 8).map((r) => (
-              <div key={r.employeeId} className="rounded-lg border border-thb-border p-3">
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <p className="text-xs font-semibold text-thb-text-primary truncate">{r.name} <span className="text-thb-text-muted font-normal">· {r.code}</span></p>
-                  <span className={`text-xs font-bold ${r.completionPct === 100 ? 'text-emerald-600' : r.completionPct >= 50 ? 'text-amber-600' : 'text-slate-500'}`}>{r.completionPct}%</span>
-                </div>
-                <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                  <div className={`h-full rounded-full ${r.completionPct === 100 ? 'bg-emerald-500' : r.completionPct >= 50 ? 'bg-amber-400' : 'bg-teal-400'}`} style={{ width: `${r.completionPct}%` }} />
-                </div>
-                <p className="text-[10px] text-thb-text-muted mt-1.5">
-                  {r.completed}/{r.total} done{r.overdue ? ` · ${r.overdue} overdue` : ''}{r.nextDue ? ` · next: ${r.nextDue.task.slice(0, 40)}${r.nextDue.task.length > 40 ? '…' : ''}` : ''}
-                </p>
-                {r.onboardingCompleted ? (
-                  <p className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5 mt-1.5 w-max" title={r.onboardingCompletedAt ? `All tasks completed ${new Date(r.onboardingCompletedAt).toLocaleDateString('en-IN')}` : 'All tasks completed'}>
-                    Onboarding completed{r.onboardingCompletedAt ? ` · ${new Date(r.onboardingCompletedAt).toLocaleDateString('en-IN')}` : ''}
-                  </p>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </Panel>
-      )}
-
-      {/* Tasks Table — SmartHR Panel (Task 156-b) */}
+      {/* Tasks Table — SmartHR Panel (Task 156-b / Task 4-a) */}
       <Panel
-        title="Onboarding Tasks"
+        title="Task Management"
         icon={<FiFileText className="w-4 h-4" />}
-        accent="text-[#3A57C4]"
+        accent="text-emerald-500"
+        action={isAdmin ? (
+          <button
+            onClick={handleShowAddForm}
+            className="inline-flex items-center gap-2 px-4 min-h-[44px] rounded-lg bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-sm font-semibold shadow-sm hover:opacity-90 transition-all"
+          >
+            <FiPlus className="w-4 h-4" />
+            Add Task
+          </button>
+        ) : undefined}
       >
         <div className="overflow-x-auto">
           <table className="w-full">
@@ -1551,7 +1306,7 @@ function OnboardingContent() {
                   </td>
                 </tr>
               ) : (
-                filteredTasks.slice(0, 25).map(t => {
+                filteredTasks.map(t => {
                   const statusBadge = getStatusBadge(t.status);
                   const categoryBadge = getCategoryBadge(t.category);
                   return (
@@ -1578,7 +1333,7 @@ function OnboardingContent() {
                             {t.buddyEmployeeId && (
                               <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded mt-1">
                                 <FiUserCheck className="w-2.5 h-2.5" />
-                                Buddy linked
+                                Buddy: {t.buddyEmployeeId.slice(0, 8)}...
                               </span>
                             )}
                           </td>
@@ -1598,7 +1353,7 @@ function OnboardingContent() {
                             })()}
                             {t.preboardingCandidateId && (
                               <p className="text-[10px] text-thb-text-muted mt-0.5" title="Originating preboarding candidate">
-                                preboarding linked
+                                preboarding: {t.preboardingCandidateId.slice(0, 8)}...
                               </p>
                             )}
                           </td>
@@ -1631,13 +1386,65 @@ function OnboardingContent() {
               )}
             </tbody>
           </table>
-          {filteredTasks.length > 25 && (
-            <div className="border-t border-thb-border px-4 py-2 text-right text-[11px] text-thb-text-muted">
-              Showing 25 of {filteredTasks.length} matching tasks — use the Task Work Queue for the full list.
-            </div>
-          )}
         </div>
       </Panel>
+
+      {/* Onboarding Progress Dashboard — per-employee (GET /api/onboarding/progress) */}
+      {progress.rows.length > 0 && (
+        <Panel
+          title="Onboarding Progress"
+          icon={<FiBarChart2 className="w-4 h-4" />}
+          accent="text-emerald-500"
+          action={
+            <span className="text-[10px] px-2 py-1 rounded-full bg-emerald-50 text-emerald-700 font-medium">
+              {progress.summary.fullyComplete}/{progress.summary.newHires} fully onboarded
+            </span>
+          }
+        >
+          <p className="text-xs text-slate-400 -mt-2 mb-4">
+            Real-time completion for every new hire — {progress.summary.avgCompletion}% average, {progress.summary.overdueTasks} overdue task(s)
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {progress.rows.slice(0, 8).map((r) => (
+              <div key={r.employeeId} className="rounded-lg border border-thb-border p-3">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <p className="text-xs font-semibold text-thb-text-primary truncate">{r.name} <span className="text-thb-text-muted font-normal">· {r.code}</span></p>
+                  <span className={`text-xs font-bold ${r.completionPct === 100 ? 'text-emerald-600' : r.completionPct >= 50 ? 'text-amber-600' : 'text-slate-500'}`}>{r.completionPct}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                  <div className={`h-full rounded-full ${r.completionPct === 100 ? 'bg-emerald-500' : r.completionPct >= 50 ? 'bg-amber-400' : 'bg-teal-400'}`} style={{ width: `${r.completionPct}%` }} />
+                </div>
+                <p className="text-[10px] text-thb-text-muted mt-1.5">
+                  {r.completed}/{r.total} done{r.overdue ? ` · ${r.overdue} overdue` : ''}{r.nextDue ? ` · next: ${r.nextDue.task.slice(0, 40)}${r.nextDue.task.length > 40 ? '…' : ''}` : ''}
+                </p>
+                {r.onboardingCompleted ? (
+                  <p className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5 mt-1.5 w-max" title={r.onboardingCompletedAt ? `All tasks completed ${new Date(r.onboardingCompletedAt).toLocaleDateString('en-IN')}` : 'All tasks completed'}>
+                    ✓ Onboarding completed{r.onboardingCompletedAt ? ` · ${new Date(r.onboardingCompletedAt).toLocaleDateString('en-IN')}` : ''}
+                  </p>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
+
+      {/* Module Tips */}
+      <ModuleTips
+        moduleKey="onboarding"
+        title="Onboarding Tips"
+        tips={onboardingTips}
+        userRole={user?.role}
+      />
+
+      {/* Module Workflow */}
+      <ModuleWorkflow
+        moduleKey="onboarding"
+        title="How to Onboard a New Employee"
+        subtitle="Follow this workflow to set up a new hire for success"
+        steps={onboardingWorkflowSteps}
+        accentColor="emerald"
+        userRole={user?.role}
+      />
     </div>
   );
 }

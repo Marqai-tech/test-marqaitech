@@ -295,7 +295,7 @@ Stage Summary:
 ---
 Task ID: 1
 Agent: Main Agent
-Task: Fix employee creation failure on tenant link (marqaitechgroup.3boxeshrms.com)
+Task: Fix employee creation failure on tenant link (tenant-site.3boxeshrms.com)
 
 Work Log:
 - Diagnosed root cause: Employee.reportingManagerId column was added to Prisma schema in commit c9c0aab0 but was NOT being created on the production DB at runtime. Vercel can't run `prisma db push` interactively, so the schema-sync scripts must add new columns explicitly.
@@ -308,7 +308,7 @@ Work Log:
 Stage Summary:
 - After Vercel deploys, the schema-sync runs at build time → adds the missing `reportingManagerId` column to the Employee table in the marqaitechgroup tenant DB
 - If schema-sync misses it for any reason, the db-push endpoint will fix it on first page load after login
-- Employee creation on marqaitechgroup.3boxeshrms.com/employees will work after deploy
+- Employee creation on tenant-site.3boxeshrms.com/employees will work after deploy
 - Better error messages will help diagnose any future failures
 
 ---
@@ -324,10 +324,10 @@ Work Log:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- Employee creation on marqaitechgroup.3boxeshrms.com will now succeed
+- Employee creation on tenant-site.3boxeshrms.com will now succeed
 - Extra form fields (pfUAN, esiNumber, etc.) are silently ignored by the API
 - Defensive retry ensures the create works even if the reportingManagerId column is missing from the DB
-- After deploy, test: visit marqaitechgroup.3boxeshrms.com/employees → Add Employee → fill form → should succeed
+- After deploy, test: visit tenant-site.3boxeshrms.com/employees → Add Employee → fill form → should succeed
 
 ---
 Task ID: 1
@@ -365,7 +365,7 @@ Work Log:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- After deploy, credentials page on marqaitechgroup.3boxeshrms.com will run inline schema-sync first → add missing Employee + User columns → findMany succeeds → display all employees
+- After deploy, credentials page on tenant-site.3boxeshrms.com will run inline schema-sync first → add missing Employee + User columns → findMany succeeds → display all employees
 - If it still fails, the toast will show the exact Prisma error message so we can diagnose
 
 ---
@@ -381,7 +381,7 @@ Work Log:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- After deploy, login as admin@marqaitechgroup.com (or any company_hr_admin user) on marqaitechgroup.3boxeshrms.com:
+- After deploy, login as admin@marqaitechgroup.com (or any company_hr_admin user) on tenant-site.3boxeshrms.com:
   - Sidebar shows all admin items (Employee List, Add Employee, Leave Policy, Attendance Settings, Payroll Processing, etc.)
   - Credentials page shows ALL employees in the tenant DB (not just self)
   - All API routes that use getDataScope() now return 'all' for legacy roles
@@ -401,7 +401,7 @@ Work Log:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- After deploy, probation reviews on marqaitechgroup.3boxeshrms.com/employees/probation will:
+- After deploy, probation reviews on tenant-site.3boxeshrms.com/employees/probation will:
   1. Actually save to the PerformanceReview table
   2. Show up in the review list below the form
   3. Persist reviewComments, performanceRating, decision, etc.
@@ -423,7 +423,7 @@ Work Log:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- After deploy, the probation list table on marqaitechgroup.3boxeshrms.com/employees/probation will show:
+- After deploy, the probation list table on tenant-site.3boxeshrms.com/employees/probation will show:
   - Employee: 'Admin MAT (EMP-MAT-HR001)'
   - Period: '6 months'
   - Start: 'Jan 15, 2026'
@@ -474,7 +474,7 @@ TASK 2 — Red Asterisks on All Mandatory Fields:
 - Build succeeded, committed and pushed to main
 
 Stage Summary:
-- After deploy, login on marqaitechgroup.3boxeshrms.com will reject personal emails (gmail, yahoo, etc.) with a clear error message
+- After deploy, login on tenant-site.3boxeshrms.com will reject personal emails (gmail, yahoo, etc.) with a clear error message
 - All mandatory fields across all modules now show a red asterisk (*) next to the label
 
 ---
@@ -653,7 +653,7 @@ Stage Summary:
 - Confirmed EMP-MTPL-001 ≠ tenant admin's existing employee ID (tenant admin had either no Employee record, or one with ID like EMP-MAT-HR001)
 - Created /api/admin/map-tenant-admin-emp-id endpoint (idempotent, safe)
 - Added "Map Admin EMP" button to super-admin UI for one-click mapping
-- After mapping: tenant admin user is linked to Employee record with employeeId="EMP-MTPL-001", visible in both super admin (3boxeshrms.com/super-admin) and tenant admin (marqaitechgroup.3boxeshrms.com) links
+- After mapping: tenant admin user is linked to Employee record with employeeId="EMP-MTPL-001", visible in both super admin (3boxeshrms.com/super-admin) and tenant admin (tenant-site.3boxeshrms.com) links
 
 ---
 Task ID: 3
@@ -1177,7 +1177,7 @@ Stage Summary:
 ---
 Task ID: 12
 Agent: Main Agent
-Task: "Employees missing / count zero" on marqaitechgroup.3boxeshrms.com/employees/dashboard
+Task: "Employees missing / count zero" on tenant-site.3boxeshrms.com/employees/dashboard
 
 Work Log:
 1. READ-ONLY diagnosis via direct psycopg2 inspection of production
@@ -1225,7 +1225,7 @@ Stage Summary:
 ---
 Task ID: 13
 Agent: Main Agent
-Task: LIVE incident — marqaitechgroup.3boxeshrms.com employees still zero after Task 12 fix ("no stil the same")
+Task: LIVE incident — tenant-site.3boxeshrms.com employees still zero after Task 12 fix ("no stil the same")
 
 Work Log:
 1. Re-investigated from scratch. Task 12's DB inspection used raw SQL
@@ -1399,7 +1399,7 @@ Work Log:
 6. Deployed (1e4b673b..d03ce613) and verified on Vercel: demo-credentials
    returns 2 employees; demo login issues demo-DB identity
    (cmtsc1g00000104kwxmio2eh4); deployed demo admin apply → 201;
-   marqaitechgroup.3boxeshrms.com/api/leave-types → 18 types.
+   tenant-site.3boxeshrms.com/api/leave-types → 18 types.
 
 Stage Summary:
 - Leave apply now works on BOTH sites for employees and admins.
@@ -1485,7 +1485,7 @@ Work Log:
 6. Deployed: commit 8bc85e19 → push origin main → Vercel auto-build.
    Verified post-deploy: demo /attendance/regularize = HTTP 200,
    /attendance/wfh = 200, /attendance/permission = 200,
-   /attendance/gatepass = 200; live marqaitechgroup.3boxeshrms.com
+   /attendance/gatepass = 200; live tenant-site.3boxeshrms.com
    same paths = 200; demo and live HTML share identical chunk lists
    (same deployment).
 
@@ -2052,7 +2052,7 @@ Work Log:
 - Push 1 (a5e56b9f) — Vercel build FAILED: FiHistory icon does not exist in react-icons/fi (Turbopack hard error)
 - Fixed by replacing FiHistory → FiArchive in PolicyVersionHistory.tsx; local next build passed (674 pages, /offer/[token] in manifest)
 - Push 2 (a8beb66f) — deployed
-- Verified on demo (nexus-hrms-mu.vercel.app) AND LIVE (marqaitechgroup.3boxeshrms.com):
+- Verified on demo (nexus-hrms-mu.vercel.app) AND LIVE (tenant-site.3boxeshrms.com):
   /offer/test-token 200 · /employees/approval-config 200 · /employees/update-requests 200
   /api/offers/accept/<bad> → 404 JSON (tenant-resolved) · workflow-config / acknowledgments / onboarding progress → 401 unauth (correct)
 
@@ -2128,7 +2128,7 @@ Work Log:
 Stage Summary:
 - Demo Super Admin tenant management now fully testable: 4 tenants spanning plans (enterprise/starter/professional), statuses (active x3, suspended), currencies (USD/INR/EUR), subscription states (paid/monthly/annual/overdue), module toggles (Zenith missing payroll+CRM)
 - Fixed long-hidden bug: tenant detail employees section was ALWAYS empty for every tenant (invalid tenantId filter + invalid Designation.name select) — now returns real data everywhere
-- LIVE isolation proven: sample tenants invisible on 3boxeshrms.com and marqaitechgroup.3boxeshrms.com
+- LIVE isolation proven: sample tenants invisible on 3boxeshrms.com and tenant-site.3boxeshrms.com
 
 ---
 Task ID: 28
@@ -2227,7 +2227,7 @@ Work Log:
 - Browser E2E (agent-browser): workflow-config editor, sprints, capacity planner, projects list → PASS. FOUND: /project-management/tasks + workspace Delivery Board crashed with error boundary "s is not defined".
 - ROOT CAUSE of the crash + why QA missed it: two `S{s.sprint.sprintNumber}` typos (should be t.sprint) in the task cards; tsc NEVER checked the new files because legacy syntax-error files (currency.ts, cleanup-rbac-3roles.ts) abort full tsc — "0 errors" was a false negative. Proper check = temporarily move broken legacy files out, exclude .next generated validator noise, then tsc: surfaced 6 more real errors in new code (intake GET invalid projectManager relation select + missing approvalSteps include, resource-requests employeeCode select, reviews isActive on User, timesheets taskRow null-safety, timesheet form shape, capacity 999% denominator).
 - ALL FIXED: commit 3c8eb479 pushed → Vercel redeploy → browser re-verification: tasks board PASS, Delivery Board PASS (dependency chip emerald when blocker done / amber "(gate)" when pending = intended), Sprints PASS, Resources PASS (matchmaking form + requirement + 5 allocations), Closure PASS. No error boundaries anywhere. Residual PMWF-VERIFY test projects + orphaned sprints removed from demo DB.
-- LIVE (marqaitechgroup.3boxeshrms.com) after deploy: root 307, /login 200, new APIs 401 (auth-gated) — healthy; no live data touched anywhere in this task.
+- LIVE (tenant-site.3boxeshrms.com) after deploy: root 307, /login 200, new APIs 401 (auth-gated) — healthy; no live data touched anywhere in this task.
 
 Stage Summary:
 - Dynamic Project Delivery Workflow is LIVE on demo (nexus-hrms-mu.vercel.app) and fully verified: API E2E 33/33 + browser UI checks all green.
@@ -2244,7 +2244,7 @@ Work Log:
 - Resume audit: worklog showed Task 30/31 complete (project delivery workflow 33/33 + browser green, recruitment workflow shipped, LIVE /offers cleaned). Git log showed Task 32 (tenant management console) already BUILT + PUSHED in 3 commits (f226c954, 80127e77, c8045088, all in origin/main) with localhost verification only (25/25 + browser E2E) but NO deployment verification and NO worklog entry — session had ended right after push.
 - DEPLOYMENT VERIFIED: scripts/verify-tenant-management.mjs against https://nexus-hrms-mu.vercel.app → 25/25 PASS (super_admin login, RBAC 401 guards, tenant list + pagination + GOLDEN RULE hiding marqaitechgroup in demo mode, DB isolation list w/ dedicated 3boxes-hrms-demo, live DB test 308ms + flush-cache, full scratch-tenant lifecycle create→dup-409→detail→PATCH extended fields/trial→trial→active→DELETE→404, provision validation 400/404). Scratch tenant auto-cleaned.
 - BROWSER E2E on deployment: logged in as superadmin, /super-admin/tenant-management renders: KPI cards (4 tenants / 3 active / 1 needs attention / 1 dedicated DB), filters, tenant table, Refresh / Flush DB Caches / New Tenant actions. Dismissed first-login welcome + 8-step tour overlays. Detail drawer for demo tenant renders: Profile (domain/country/baseCurrency/language/dataRegion/caps/employees 54), Database Isolation w/ Dedicated badge + Test Connection / Flush DB Cache / Re-provision buttons, Lifecycle Actions (Suspend/Deactivate/Delete), 4 tabs (Overview/Groups & Companies 1/Users 15/Subscriptions 0). Page runtime errors: CLEAN (only stale localhost ServiceWorker noise from an old local session — unrelated to deployment).
-- LIVE health (read-only, zero writes): marqaitechgroup.3boxeshrms.com → /login 200, /api/auth/login 405 (POST-only route), new tenant APIs 401 auth-gated — healthy and protected; no login performed on live.
+- LIVE health (read-only, zero writes): tenant-site.3boxeshrms.com → /login 200, /api/auth/login 405 (POST-only route), new tenant APIs 401 auth-gated — healthy and protected; no login performed on live.
 
 Stage Summary:
 - Task 32 (Tenant Management) is CONFIRMED DEPLOYED and fully verified on demo: API 25/25 + drawer/tabs/lifecycle UI green on the Vercel build.
@@ -2734,7 +2734,7 @@ Work Log:
   * Self-loopback test email noreply@3boxeshrms.com → noreply@3boxeshrms.com → PASS (messageId=<1879a255-4311-0950-514d-8fcee1c3c538@3boxeshrms.com>); webhostbox accepted the message for local delivery. User can check the noreply@3boxeshrms.com webmail inbox to read it.
 - VERCEL-SIDE VERIFIED (scripts/verify-smtp-configured-e2e.js, run against the demo deployment): 10/10 PASS — login OK; GET /api/settings/smtp shows the new config (provider=smtp, host=md-in-59.webhostbox.net, port=465, username=noreply@3boxeshrms.com, encryption=ssl, emailIntegrationEnabled=true, smtpVerifiedAt set, password masked as `••••••••`); POST /api/settings/smtp verify from the Vercel network → success=true (Vercel can reach webhostbox:465).
 - BROWSER VERIFIED on demo /settings → "SMTP Email" tab as admin: SMTP Host field shows "md-in-59.webhostbox.net", Port shows "465 (SSL)" (selected), Username shows "noreply@3boxeshrms.com", Encryption shows "SSL" (selected), From Address + Reply-To both "noreply@3boxeshrms.com", "Last verified" timestamp line + Test Connection + Save Configuration buttons present — i.e. the user can change the config/email in the future directly from this UI without touching code.
-- LIVE TENANT (marqaitechgroup.3boxeshrms.com): per the standing LIVE-read-only golden rule, did NOT write directly to tenant_marqaitechgroup. Delivered scripts/configure-live-smtp.js — a self-contained, 5-second-abort-protected script that the user/owner runs themselves when ready: verifies SMTP creds, UPDATEs (or INSERTs if no row exists, after resolving tenantId from the platform DB) CollaborationSettings on tenant_marqaitechgroup, sends a self-loopback test email, prints result + reminder to verify on the LIVE site at https://marqaitechgroup.3boxeshrms.com/settings → SMTP Email tab.
+- LIVE TENANT (tenant-site.3boxeshrms.com): per the standing LIVE-read-only golden rule, did NOT write directly to tenant_marqaitechgroup. Delivered scripts/configure-live-smtp.js — a self-contained, 5-second-abort-protected script that the user/owner runs themselves when ready: verifies SMTP creds, UPDATEs (or INSERTs if no row exists, after resolving tenantId from the platform DB) CollaborationSettings on tenant_marqaitechgroup, sends a self-loopback test email, prints result + reminder to verify on the LIVE site at https://tenant-site.3boxeshrms.com/settings → SMTP Email tab.
 - SUPER ADMIN LINK: the super_admin user (superadmin@3boxeshrms.com) lives on the same demo deployment and can scope to any tenant via x-tenant-slug; the same /settings → SMTP Email tab works for them. Once configure-live-smtp.js is run on the LIVE DB, the LIVE tenant's SMTP will be live and editable at the LIVE /settings URL too.
 - E2E DISPATCH PATH CONFIRMED by code review: every module's notification flow (leave approvals, attendance requests, gatepass, overtime, WFH, compoff, payroll, recruitment, helpdesk, performance reviews) ultimately calls `sendTenantEmail(db, tenantId, { to, subject, html })` in src/lib/notification-channels.ts, which loads the seeded CollaborationSettings and routes through the new webhostbox SMTP. No module-specific code changes required.
 - PUSH BLOCKED, then UNBLOCKED: initial pushes failed with `401 Bad credentials` — the GitHub PAT embedded in remote.origin.url had expired mid-session. User supplied a fresh PAT (ghp_…ALeH). After git remote set-url with the new token, push was attempted but rejected because origin/main had moved forward during the sandbox reset (the demo deployment was already at Task 51 / 9022547e — Tasks 49/50/51 commits were never actually lost from remote; my earlier read of stale remote-tracking refs was wrong). git reset --hard origin/main synced local to remote, then the SMTP scripts + worklog entry were committed on top and pushed.
@@ -2759,7 +2759,7 @@ Work Log:
   * BEFORE: tenant_marqaitechgroup.CollaborationSettings had NO row (none — will INSERT). The script resolved the platform tenant id (cmrmrwc00xwda0d4340861d7291) from neondb.Tenant and INSERTed a fresh CollaborationSettings row with all defaults + the real SMTP creds.
   * AFTER (DB-verified directly via tenant_marqaitechgroup): emailProvider=smtp, smtpHost=md-in-59.webhostbox.net, smtpPort=465, smtpUsername=noreply@3boxeshrms.com, smtpEncryption=ssl, smtpFromAddress=noreply@3boxeshrms.com, smtpReplyTo=noreply@3boxeshrms.com, emailIntegrationEnabled=true, smtpVerifiedAt=2026-09-23T10:18:14Z.
   * Self-loop test email noreply@3boxeshrms.com → noreply@3boxeshrms.com → PASS (messageId=<9e665560-4a6f-9e4c-45a4-406664b9da3d@3boxeshrms.com>).
-- LIVE-SITE API VERIFIED (scripts/_tmp_verify_live_api.js, run against https://marqaitechgroup.3boxeshrms.com):
+- LIVE-SITE API VERIFIED (scripts/_tmp_verify_live_api.js, run against https://tenant-site.3boxeshrms.com):
   * Login as admin@marqaitechgroup.com / MarqAI@2026 → 200 OK (creds resolved from tenant_marqaitechgroup.User table — admin email is `admin@marqaitechgroup.com` with role=tenant_admin).
   * GET /api/settings/smtp with x-tenant-slug: marqaitechgroup → 200 OK. Returns: smtpHost=md-in-59.webhostbox.net, smtpPort=465, smtpUsername=noreply@3boxeshrms.com, smtpEncryption=ssl, smtpFromAddress=noreply@3boxeshrms.com, emailIntegrationEnabled=true, smtpVerifiedAt=2026-09-23T10:18:14Z, password masked as `••••••••`. → 9/9 PASS.
   * POST /api/settings/smtp verify from the Vercel network (LIVE deployment) → success=true (Vercel → webhostbox:465 OK).
@@ -2767,8 +2767,8 @@ Work Log:
 - E2E DISPATCH PATH CONFIRMED: the same `sendTenantEmail(db, tenantId, params)` in src/lib/notification-channels.ts that serves the demo also serves the LIVE tenant — it loads `CollaborationSettings` from `tenant_marqaitechgroup.CollaborationSettings` (per-tenant scoping), so all LIVE modules' notifications (leave approvals, attendance, gatepass, overtime, WFH, compoff, payroll, recruitment, helpdesk, performance) now route through noreply@3boxeshrms.com via webhostbox, exactly mirroring the demo behavior.
 
 Stage Summary:
-- The LIVE tenant (marqaitechgroup / https://marqaitechgroup.3boxeshrms.com) is now configured with the same SMTP credentials as the demo — noreply@3boxeshrms.com via md-in-59.webhostbox.net:465 SSL — verified via direct DB read AND via the LIVE site's own /api/settings/smtp endpoint. All LIVE modules' email notifications will be sent from noreply@3boxeshrms.com through webhostbox.
-- The LIVE admin can edit the SMTP config in the future at https://marqaitechgroup.3boxeshrms.com/settings → "SMTP Email" tab (host, port, username, password, encryption, from-name, from-address, reply-to, Test Connection, Save Configuration) without touching code.
+- The LIVE tenant (marqaitechgroup / https://tenant-site.3boxeshrms.com) is now configured with the same SMTP credentials as the demo — noreply@3boxeshrms.com via md-in-59.webhostbox.net:465 SSL — verified via direct DB read AND via the LIVE site's own /api/settings/smtp endpoint. All LIVE modules' email notifications will be sent from noreply@3boxeshrms.com through webhostbox.
+- The LIVE admin can edit the SMTP config in the future at https://tenant-site.3boxeshrms.com/settings → "SMTP Email" tab (host, port, username, password, encryption, from-name, from-address, reply-to, Test Connection, Save Configuration) without touching code.
 - Both demo + LIVE tenants are now live on the same SMTP channel; the super_admin user (superadmin@3boxeshrms.com on the demo deployment) can scope to any tenant via x-tenant-slug and manage their SMTP config from the same UI.
 
 ---
@@ -3503,7 +3503,7 @@ Stage Summary:
 ---
 Task ID: 61
 Agent: Super Z (main agent)
-Task: User-reported bug — on the LIVE tenant (marqaitechgroup.3boxeshrms.com), admin changed an employee's email from admin@marqaitechgroup.com to hr@gmail.com and sent an invite. The invite email contained a randomly-generated password. When the user tried to login with that password, they got 'Invalid login credentials'.
+Task: User-reported bug — on the LIVE tenant (tenant-site.3boxeshrms.com), admin changed an employee's email from admin@marqaitechgroup.com to hr@gmail.com and sent an invite. The invite email contained a randomly-generated password. When the user tried to login with that password, they got 'Invalid login credentials'.
 
 Work Log:
 - DIAGNOSIS via direct DB inspection (tenant_marqaitechgroup via psql):
@@ -3592,7 +3592,7 @@ Verification:
   * Scoped tsc — 0 errors in the touched files.
   * 'next build' succeeds locally (no FiSliders duplication issue from Task 60 — that was fixed in commit 46cdc48d).
   * Pushed ed72f06c → origin/main → Vercel rebuilt (state: success).
-  * Endpoints verified on LIVE tenant (marqaitechgroup.3boxeshrms.com):
+  * Endpoints verified on LIVE tenant (tenant-site.3boxeshrms.com):
     - /forgot-password → HTTP 200 ✓
     - /reset-password → HTTP 200 ✓
     - /employees/edit-log → HTTP 200 ✓
@@ -3645,7 +3645,7 @@ Verification:
   * Scoped tsc — 0 errors in the touched files (also fixed an accidental duplicate validateZipCode declaration that broke the build on first push).
   * 'next build' succeeds locally.
   * Pushed e70ccab2 → origin/main → Vercel rebuilt (state: success).
-  * Pages verified on LIVE tenant (marqaitechgroup.3boxeshrms.com):
+  * Pages verified on LIVE tenant (tenant-site.3boxeshrms.com):
     - /company/companies → HTTP 200 ✓
     - /company/branches → HTTP 200 ✓
     - /company/departments → HTTP 200 ✓
@@ -3749,12 +3749,12 @@ Work Log:
   5c243f78 → 'Vercel – nexus-hrms' success (14:19:35) and 'Vercel – 3-boxes-hrms'
   success (14:23:50). Both deployments completed.
 - SMOKE TESTS: demo nexus-hrms-mu.vercel.app home 200, /employees/management 200,
-  /api/auth/login 405 (route live); LIVE marqaitechgroup.3boxeshrms.com same —
+  /api/auth/login 405 (route live); LIVE tenant-site.3boxeshrms.com same —
   all healthy.
 
 Stage Summary:
 - Code from git is now DEPLOYED to Vercel on both projects: demo
-  (nexus-hrms-mu.vercel.app) and LIVE (marqaitechgroup.3boxeshrms.com).
+  (nexus-hrms-mu.vercel.app) and LIVE (tenant-site.3boxeshrms.com).
 - Deployment head 5c243f78 includes: explicit Management designation (Task 76),
   attendance punch flow rules (user's commit), bun.lock install fix.
 - Root causes of previous deploy failures fixed: (1) Vercel git-author access
@@ -3769,7 +3769,7 @@ Task: User request — "deploy the code to this git - https://github.com/Marqait
 Work Log:
 - PUSHED all pending commits to Marqaitech/3-Boxes-HRMS (multiple deploy cycles,
   all verified via GitHub commit status API → both Vercel projects success).
-- SYMPTOM: LIVE tenant (marqaitechgroup.3boxeshrms.com) showed no data. Login OK,
+- SYMPTOM: LIVE tenant (tenant-site.3boxeshrms.com) showed no data. Login OK,
   /api/departments 200, but /api/employees → 503 DB_UNAVAILABLE and
   /api/employees/[id] → 404.
 - DIAGNOSIS CHAIN (key turns):
@@ -4407,7 +4407,7 @@ Task: "is the above updates are updated in this git link - https://github.com/Ma
 
 Work Log:
 - GIT STATE CONFIRMED: all Task 95 updates (super-admin dummy-data cleanup + company-switcher golden-rule scoping + change-approval workflow) ARE in Marqaitech/3-Boxes-HRMS — marqai/main = 8f304d9f (includes 75cd10c8, 4ef6d130, a8b68988, 8203e209, 14afaef8) and the LIVE Vercel (3-boxes-hrms) build succeeded at 14afaef8. Origin (maheshkpreddy/nexus-hrms) also at 8f304d9f. One LOCAL-ONLY commit e424ea1d (GUID-named: download PDFs/screenshots, task88/95 scripts, draft candidate-portal pages) intentionally left unpushed — not needed for any deploy.
-- ROOT CAUSE OF "INTERNAL SERVER ERROR" (not code): authenticated probe (scripts/task96-probe-500.mjs) — POST /api/auth/login on BOTH 3boxeshrms.com and marqaitechgroup.3boxeshrms.com returns 500 {"error":"Internal server error","details":"Your account or project has exceeded the quota. Upgrade your plan to increase limits."} — a verbatim Neon Postgres platform error. The LIVE Neon project has exceeded its plan quota, so EVERY DB query on LIVE fails (login is the first DB touch). DEMO (nexus-hrms-mu.vercel.app) login works (valid JWT) — demo's Neon project is fine. Static pages return 200 because they don't touch the DB, which is why the error only appears on action (login/data load).
+- ROOT CAUSE OF "INTERNAL SERVER ERROR" (not code): authenticated probe (scripts/task96-probe-500.mjs) — POST /api/auth/login on BOTH 3boxeshrms.com and tenant-site.3boxeshrms.com returns 500 {"error":"Internal server error","details":"Your account or project has exceeded the quota. Upgrade your plan to increase limits."} — a verbatim Neon Postgres platform error. The LIVE Neon project has exceeded its plan quota, so EVERY DB query on LIVE fails (login is the first DB touch). DEMO (nexus-hrms-mu.vercel.app) login works (valid JWT) — demo's Neon project is fine. Static pages return 200 because they don't touch the DB, which is why the error only appears on action (login/data load).
 - QUOTA-BURN SOURCE IDENTIFIED: collaborator commit 27dad23b (Manoj, Oct 13 "Run biometric sync every minute") changed vercel.json cron /api/cron/biometric-sync from once daily (0 2 * * *) to * * * * * = 1,440 invocations/day, each doing platform-DB tenant lookup + tenant-DB connect + ETimeOffice device pull — keeping the Neon compute permanently active (no autosuspend) and burning compute-hours/data-transfer ~1,440x faster. Quota tipped over within ~19 hours.
 - MITIGATION APPLIED (vercel.json): biometric-sync cron reduced * * * * * -> */5 * * * * (288/day, 80% cut, still near-real-time for punches). policy-ack-reminders (daily 3:30) untouched. Committed and pushed to BOTH remotes (LIVE + demo deploy from the same file). NOTE: this is an infra/quota fix under the user's explicit "pls check and update it now" outage authorization — to be registered in the super-admin change-request workflow as soon as the DB is reachable again (the workflow APIs need the platform DB, which is currently over quota).
 - CANNOT FIX FROM SANDBOX (user action required): the Neon quota is a BILLING state — no code, redeploy or push can clear it. User must open Neon console -> the project powering 3boxeshrms.com (platform + tenant DBs) -> Usage -> identify the exceeded quota (compute hours / data transfer / storage) -> upgrade the plan (Launch or higher). Service restores IMMEDIATELY after the upgrade — no redeploy needed.
@@ -4439,7 +4439,7 @@ Task: "i had upgraded the neon plan pls check now and update me."
 
 Work Log:
 - User upgraded the LIVE Neon plan. Re-ran scripts/task96-probe-500.mjs (credentials fixed: LIVE tenant admin is hr@gmail.com per Task 92/93 scripts; admin@marqaitechgroup.com is demo-era).
-- LIVE tenant (marqaitechgroup.3boxeshrms.com): login 200 + 19/19 APIs 200 (context, dashboard, employees, attendance, leaves, leave-requests, payroll, companies, departments, designations, branches, holidays, notifications, tickets, attendance report, my-profile, announcements, settings, collaboration-settings).
+- LIVE tenant (tenant-site.3boxeshrms.com): login 200 + 19/19 APIs 200 (context, dashboard, employees, attendance, leaves, leave-requests, payroll, companies, departments, designations, branches, holidays, notifications, tickets, attendance report, my-profile, announcements, settings, collaboration-settings).
 - LIVE super admin (3boxeshrms.com): login 200 + 20/20 core APIs 200 (dashboard unscoped+scoped, tenants, subscriptions, tickets, companies, audit-logs, change-requests, packages, trial-requests, purchase-transactions, tenant-usage, storage-quotas, sso-providers, domain, collab-features, ai-settings, ediscovery, rbac; feature-flags 400 = query-param validation, not a server fault). No 5xx anywhere.
 - Change-control trail completed as promised: change request "Task 96 — outage mitigation: biometric-sync cron 1,440/day -> 288/day" registered via POST /api/super-admin/change-requests (id cmv7tjq1o000a06l859aeos5x), approval email SENT to mahesh@marqaitech.com, approved in-app (super-admin-link authority per policy), marked implemented with deploy commit 6ac5fe59. Trail: 3 requests, 0 pending, 3 implemented.
 - Scripts added: task96-probe-500.mjs (500-hunt probe), task96-check-deploy-status.mjs (commit-status verifier), task96-register-change-request.mjs (workflow registration).
@@ -4622,12 +4622,12 @@ Task: "can you give me login details to check for mobile app" — recover Task 1
 Work Log:
 - LOCAL/REMOTE DIVERGENCE FOUND: local was a3a57def (Task 100-b) while origin/main = 2c1cbf8f (Task 101 — Flutter app per MAAN designs, 53MB universal APK in public/downloads/, login-page download buttons, /api/mobile-app/apk route fix, CI workflow source). Fast-forwarded local to 2c1cbf8f.
 - SIGN-IN SCREEN DEFAULTS CONFIRMED (hrms_app/lib/screens/auth/signin_screen.dart): demo-fill button inserts admin@acme-global.com / MarqAI@2026; hint text shows the same.
-- LIVE VERIFICATION (scripts/task102-verify-mobile-logins.mjs + curl): demo tenant admin admin@acme-global.com/MarqAI@2026 @ nexus-hrms-demo.vercel.app = 200 role=tenant_admin; superadmin superadmin@3boxeshrms.com/MarqAI@2026 = 200 on BOTH demo + 3boxeshrms.com; LIVE tenant admin hr@gmail.com/MarqAI@2026 = 200 at marqaitechgroup.3boxeshrms.com (apex returns 401 for tenant admins — subdomain required). seed-demo accounts tenantadmin@/hr.tcg@ = 401 on demo DB (not present in current demo seed).
+- LIVE VERIFICATION (scripts/task102-verify-mobile-logins.mjs + curl): demo tenant admin admin@acme-global.com/MarqAI@2026 @ nexus-hrms-demo.vercel.app = 200 role=tenant_admin; superadmin superadmin@3boxeshrms.com/MarqAI@2026 = 200 on BOTH demo + 3boxeshrms.com; LIVE tenant admin hr@gmail.com/MarqAI@2026 = 200 at tenant-site.3boxeshrms.com (apex returns 401 for tenant admins — subdomain required). seed-demo accounts tenantadmin@/hr.tcg@ = 401 on demo DB (not present in current demo seed).
 - APK SERVING RE-VERIFIED: /downloads/3boxes-hrms-mobile.apk = HTTP 200 ~53MB on both live + demo; /downloads/ landing 200 both.
 - TOOLING NOTE: an `rg -rn` flag misuse (-r = replace) had corrupted earlier grep DISPLAYS ("admin@"→"n", "Download"→"n") — files themselves are intact; re-verified with correct flags.
 
 Stage Summary:
-- Mobile app + download section are LIVE on both Vercel links (Task 101 shipped). Verified login set delivered to user: demo workspace (app default) = admin@acme-global.com / MarqAI@2026 (tenant admin) + superadmin@3boxeshrms.com / MarqAI@2026 (super admin); LIVE workspace = superadmin@3boxeshrms.com / MarqAI@2026 @ 3boxeshrms.com, hr@gmail.com / MarqAI@2026 @ marqaitechgroup.3boxeshrms.com. iOS IPA still pending the one-time CI workflow paste (docs/github-ci.yml.txt → .github/workflows/mobile-ci.yml) or any-Mac flutter build ipa.
+- Mobile app + download section are LIVE on both Vercel links (Task 101 shipped). Verified login set delivered to user: demo workspace (app default) = admin@acme-global.com / MarqAI@2026 (tenant admin) + superadmin@3boxeshrms.com / MarqAI@2026 (super admin); LIVE workspace = superadmin@3boxeshrms.com / MarqAI@2026 @ 3boxeshrms.com, hr@gmail.com / MarqAI@2026 @ tenant-site.3boxeshrms.com. iOS IPA still pending the one-time CI workflow paste (docs/github-ci.yml.txt → .github/workflows/mobile-ci.yml) or any-Mac flutter build ipa.
 
 ---
 Task ID: 103
@@ -4684,16 +4684,16 @@ Stage Summary:
 ---
 Task ID: 106
 Agent: Super Z (main)
-Task: "i tried to download the apk from tenant link - marqaitechgroup.3boxeshrms.com and installed. once i try to login using the tenant admin email id and password it is throwing error pls check and update me" — fix tenant-admin login in the mobile app.
+Task: "i tried to download the apk from tenant link - tenant-site.3boxeshrms.com and installed. once i try to login using the tenant admin email id and password it is throwing error pls check and update me" — fix tenant-admin login in the mobile app.
 
 Work Log:
-- SERVER NOT AT FAULT (re-verified): POST /api/auth/login hr@gmail.com/MarqAI@2026 @ marqaitechgroup.3boxeshrms.com = 200 tenant_admin (Vardhani Reddy); apex = 403 MAIN_DOMAIN_SUPER_ADMIN_ONLY but WITH suggestedUrl=https://marqaitechgroup.3boxeshrms.com/login — the platform already knows where a tenant user belongs.
-- ROOT CAUSES (app-side, compounding): (1) Workspace field hidden behind "Workspace settings" and default workspace = DEMO (nexus-hrms-demo.vercel.app) -> hr@gmail.com queried against demo DB -> 401; (2) "Use live workspace" button filled the APEX which rejects tenant admins (403); (3) no https:// scheme normalization (bare "marqaitechgroup.3boxeshrms.com" broke Uri.parse); (4) workspace URL NEVER PERSISTED — StorageService had no workspace key, so even a successful tenant login reset to demo on next launch (stored tenant token + wrong server = broken session).
+- SERVER NOT AT FAULT (re-verified): POST /api/auth/login hr@gmail.com/MarqAI@2026 @ tenant-site.3boxeshrms.com = 200 tenant_admin (Vardhani Reddy); apex = 403 MAIN_DOMAIN_SUPER_ADMIN_ONLY but WITH suggestedUrl=https://tenant-site.3boxeshrms.com/login — the platform already knows where a tenant user belongs.
+- ROOT CAUSES (app-side, compounding): (1) Workspace field hidden behind "Workspace settings" and default workspace = DEMO (nexus-hrms-demo.vercel.app) -> hr@gmail.com queried against demo DB -> 401; (2) "Use live workspace" button filled the APEX which rejects tenant admins (403); (3) no https:// scheme normalization (bare "tenant-site.3boxeshrms.com" broke Uri.parse); (4) workspace URL NEVER PERSISTED — StorageService had no workspace key, so even a successful tenant login reset to demo on next launch (stored tenant token + wrong server = broken session).
 - FIX — ApiService.login is now a workspace ladder: try configured workspace -> on failure fall back to live apex (validates super admins directly; returns suggestedUrl for tenant users) -> auto-retry at the suggested tenant subdomain; the workspace that finally authenticates is PERSISTED via ApiConfig.setBaseUrl (write-through to StorageService 'workspace_url'). Handles: tenant admin w/ default demo workspace (demo 403 -> apex 403+suggested -> subdomain 200), super admin at demo/apex (200 direct), wrong password (clean 401 "Invalid email, employee ID, or password" surfaced). AuthException carries the server message; sign-in error box now shows it instead of generic text.
 - ApiConfig: normalizeWorkspaceUrl() (adds https://, expands bare subdomain fragment to *.3boxeshrms.com), restoreFromStorage() called in main() BEFORE token use; StorageService workspace_url + clearAll includes it. SignInScreen: input normalized on submit, hint "yourcompany.3boxeshrms.com — or leave as-is" + "auto-detected" label, live button renamed "Use live platform (super admin)".
 - END-TO-END LADDER VERIFIED via curl exactly as the app executes it: demo 403 ("You do not have access to this organization") -> apex 403+suggestedUrl -> marqaitechgroup 200 tenant_admin. Regressions: admin@acme-global.com@demo 200, superadmin@demo 200, superadmin@apex 200.
 - BUILD: version 1.0.4+5, flutter analyze 0 errors (58 pre-existing infos/warnings), arm64 release APK 21.0MB (disk war round 5: gradle caches 9.3.1/transforms/jars freed, /tmp/my-project purged, npm cache cycles; hit 100% twice). aapt verified INSIDE APK: versionCode 5, INTERNET + ACCESS_FINE/COARSE_LOCATION, label '3 Boxes HRMS'.
-- DEPLOY: commit 10a78b63 pushed -> LIVE git auto-deploy; demo CLI deploy (nexus-hrms-demo-n2jz3c1ai) Ready — npm ECOMPROMISED/enospc fights required installing vercel@64.5.0 into /home/z/node_modules (note: npx cache clean broke the old flow). VERIFIED new APK (content-length 20,972,118) = HTTP 200 on 3boxeshrms.com AND marqaitechgroup.3boxeshrms.com AND nexus-hrms-demo.vercel.app.
+- DEPLOY: commit 10a78b63 pushed -> LIVE git auto-deploy; demo CLI deploy (nexus-hrms-demo-n2jz3c1ai) Ready — npm ECOMPROMISED/enospc fights required installing vercel@64.5.0 into /home/z/node_modules (note: npx cache clean broke the old flow). VERIFIED new APK (content-length 20,972,118) = HTTP 200 on 3boxeshrms.com AND tenant-site.3boxeshrms.com AND nexus-hrms-demo.vercel.app.
 - GOVERNANCE: change request cmvch0vhh000108l7ho1qs27z registered + approval email to mahesh@marqaitech.com + approved + implemented in-app (trail 11 requests, 0 pending). Note: response shape is {request:{id}} — task106-governance.mjs extraction fixed accordingly.
 
 Stage Summary:
@@ -4705,7 +4705,7 @@ Agent: Super Z (main)
 Task: "after installing the new apk... after loggin in all errors iam not abel to see the admin photo or name and also when i click the employee management is not loading properly and throwing errors and same way in other moduels too. pls check and make it more robust in teh integration to the web application properly. once doen update it in vercel now"
 
 Work Log:
-- LOGIN FIX (Task 106) CONFIRMED WORKING — failures were all POST-login data loading. Probed every endpoint the app calls with the hr@gmail.com token at marqaitechgroup.3boxeshrms.com.
+- LOGIN FIX (Task 106) CONFIRMED WORKING — failures were all POST-login data loading. Probed every endpoint the app calls with the hr@gmail.com token at tenant-site.3boxeshrms.com.
 - SERVER ROOT CAUSE 1 — /api/dashboard was BROKEN SINCE SHIP: imported '@/lib/db' (platform/main DB) directly — the ONLY route of 534 not using getDb(req) tenant scoping — AND referenced nonexistent Prisma models/fields (db.leave -> LeaveRequest is the model, db.job -> jobPosting, joiningDate -> dateOfJoining on Employee). Always threw into the catch => zeros + dataScope 'self' on EVERY environment. Nobody noticed: the web dashboard page doesn't call /api/dashboard (only the mobile home did). REWRITTEN: getDb(req), correct models, Promise.allSettled per metric (one failing count degrades to fallback, never blanks the card), real dataScope in payload, error logs name the failed metric. LIVE VERIFIED: {totalEmployees:9, dataScope:'all'} (was 0/'self'); demo: 59 employees, 6 open positions, 35 pending approvals (was all 0).
 - SERVER ROOT CAUSE 2 — /api/attendance/my-summary 404 for tenant_admin BY DESIGN (resolveCompanyScope returns ownEmployeeId=null for scope 'all'), even though hr@gmail.com HAS a linked active Employee row (Vardhani Reddy MARQ001). FIXED: scope-'all' admins get a best-effort employee lookup by userId; 404 only when genuinely unlinked. LIVE VERIFIED: 200 + employee identity + month 2026-10 (workingDays 11, present 6). This unblocks GPS punch identity + leave self-application + attendance card for tenant admins/HR.
 - APP ROOT CAUSE 3 — EmployeeModel assigned LIVE's nested OBJECTS (branch {id,name}, reportingManager {id,firstName,lastName}) straight into String? => TypeError => whole list error state. FIXED with tolerant _s() coercion (Map -> name/title/firstName/code/email), employeeCode falls back to employeeId (LIVE 'MARQ011'), joinDate falls back to dateOfJoining, email/avatar fall back to nested user. AttendanceModel: nested employee {firstName,lastName} name resolution, workHours/notes field names, numeric-safe text coercion. LeaveModel: totalDays (LIVE) for daysCount.
@@ -4713,7 +4713,7 @@ Work Log:
 - PHOTO/NAME — MaanAvatar widget (lib/widgets/maan_avatar.dart) renders avatars from every shape the APIs emit: data:image/jpeg;base64 URIs (LIVE /api/auth/me + login payload), relative /api/... paths (prefixed with the persisted workspace base), absolute URLs, with initials fallback. Wired into the Home header (photo now sits beside the greeting + name) and Profile (real photo replaces initials box). Verified LIVE login payload includes avatar data-URI.
 - TOOLCHAIN: sandbox reset (new rootfs) => FULL rebuild: Temurin JDK 17.0.20.1, Flutter 3.47.7 stable (git clone), cmdline-tools 12.0 + platform-tools + android-36 + build-tools 36 + NDK 28.2.13676358 + cmake 3.22.1. DISK WAR 6 (9.9GB): node_modules 1.4G + playwright 613M + puppeteer 601M + gradle transform-corruption wipe + NDK ABI trim (deleted riscv64/i686/x86_64/armv7 sysroot+clang libs, android-35) + abiFilters arm64-v8a added to app defaultConfig AND jni plugin's pub-cache build.gradle (app-level abiFilters do NOT propagate to plugin externalNativeBuild — jni built armeabi-v7a and failed on the trimmed NDK until patched). scripts/task107-flutter-env.sh (new JDK path).
 - BUILD: analyze 0 errors (61 infos/warnings pre-existing style); APK v1.0.5+6 20.8MB arm64; aapt verified versionCode 6, INTERNET + location permissions, label '3 Boxes HRMS'.
-- DEPLOY: commit d3b5fe0e pushed (LIVE git auto-deploy), demo CLI deploy Ready; APK 200 content-length 20,758,981 on 3boxeshrms.com + marqaitechgroup.3boxeshrms.com + nexus-hrms-demo.vercel.app; demo regression: admin login 200, dashboard real numbers, employees list OK.
+- DEPLOY: commit d3b5fe0e pushed (LIVE git auto-deploy), demo CLI deploy Ready; APK 200 content-length 20,758,981 on 3boxeshrms.com + tenant-site.3boxeshrms.com + nexus-hrms-demo.vercel.app; demo regression: admin login 200, dashboard real numbers, employees list OK.
 - GOVERNANCE: change request cmve340lg000207l8z9sorlno registered + approval email (mahesh@marqaitech.com) + approved + implemented (trail 12 requests, 0 open).
 
 Stage Summary:
@@ -4733,7 +4733,7 @@ Work Log:
 - my-summary: exposes remotePermissions {wfhPreApproved, mobileCheckInEnabled, webCheckInEnabled}.
 - WEB UI: new admin page /attendance/remote-access (Remote Check-In) — policy explainer, summary chips, search, per-employee 3 toggles with optimistic save; nav entry under Attendance → Configuration (FiWifi). Attendance page: punch calls send method:'web'; when my-summary says webCheckInEnabled=false the Check In/Out/Break buttons are replaced by an amber "requires WFH pre-approval — use the office biometric device" notice (server still enforces).
 - FLUTTER: punch() sends method:'mobile'; attendance home reads my-summary remotePermissions — when mobile not enabled the punch card shows a WFH pre-approval banner instead of Check In/Out buttons; version 1.0.6+7.
-- DEPLOY: commits ad4e9039 → f9e20239 (designation.title fix) → 1ff514ca (runtime ensure) pushed → LIVE git auto-deploy; demo CLI deploys (Ready). APK v1.0.6+7 (20,759,073 bytes, versionCode 7, aapt-verified permissions/label) = HTTP 200 on 3boxeshrms.com + marqaitechgroup.3boxeshrms.com + nexus-hrms-demo.vercel.app; /attendance/remote-access 200 on all three.
+- DEPLOY: commits ad4e9039 → f9e20239 (designation.title fix) → 1ff514ca (runtime ensure) pushed → LIVE git auto-deploy; demo CLI deploys (Ready). APK v1.0.6+7 (20,759,073 bytes, versionCode 7, aapt-verified permissions/label) = HTTP 200 on 3boxeshrms.com + tenant-site.3boxeshrms.com + nexus-hrms-demo.vercel.app; /attendance/remote-access 200 on all three.
 - VERIFIED (curl matrix): LIVE — mobile punch w/o permission 403, spoof 400, breakin w/o permission 403, remote-permissions 200 (9 employees, flags false), geofence row visible. DEMO — enable→authorized outside-radius punch 200 with "[Remote WFH] 2640m outside (500m radius)" note, pin-identical checkout 200 with [GeoAudit] note, breakin authorized 200, disable→punch 403 again; my-summary flags correct. Disk war 7 (npm ENOSPC during install; freed .bun/.agent-browser/.npm-global + gradle caches; node_modules installed with --omit=optional).
 - GOVERNANCE: change request cmve68ozi000408l897j5jgif registered + approved + implemented (trail 13 requests, 0 pending).
 
@@ -4750,7 +4750,7 @@ Work Log:
 - ADDED THIS SESSION: tenant-link protection in PATCH /api/tenants/[id] — slug changes rejected outright for everyone (403 TENANT_LINK_LOCKED), custom-domain changes rejected for tenant_admins (they could previously rebrand their own workspace URL), super-admin domain changes allowed but broadcast to ALL super admins + tenant admins (Notification + email) and audited; GOVERNANCE.md §2/§3 updated with the tenant-link row + enforcement bullet.
 - GOVERNANCE FLOW EXECUTED AS POLICY: CR cmvepck5u000007l515bmwdxj registered (register script scripts/task109-governance.mjs) + approval email to mahesh@marqaitech.com + approved in-app BEFORE push; commits carry (CR:cmvepck5u000007l515bmwdxj); demo deploy ran THROUGH scripts/deploy-release.sh which verified the approved CR then auto-marked it implemented with deploy commit 3b79e3d7. Guard negative tests: fake CR → "DEPLOY BLOCKED", missing password → refuses. Trail: 14 requests, 0 pending.
 - TOOLCHAIN REBUILD 8 (sandbox reset wiped Flutter+Android+JDK): Temurin JDK 17.0.20.1, Flutter 3.47.7 (shallow clone), cmdline-tools 12, platform-tools, android-36, build-tools 36.0.0, NDK 28.2.13676358 + cmake 3.22.1. Disk war 8 (100% twice during gradle): trimmed NDK (non-arm64 clang runtime libs, riscv64/i686/x86_64/armv7 sysroots, liblldb, simpleperf, shader-tools), wiped gradle caches 9.3.1/jars/journal + npm _cacache + web node_modules, org.gradle.caching=false + 2G jvmargs cap. jni-1.1.0 plugin patched (pub-cache build.gradle defaultConfig ndk abiFilters += ["arm64-v8a"] — Groovy list literal, NOT listOf(); top-level ndk{} block throws "Could not find method ndk()").
-- APK v1.0.7+8: analyze 0 errors (62 pre-existing infos), aapt-verified versionCode 8 / versionName 1.0.7 / label '3 Boxes HRMS' / INTERNET + FINE+COARSE location; 20,759,073 bytes committed and served from ALL THREE hosts (3boxeshrms.com, marqaitechgroup.3boxeshrms.com, nexus-hrms-demo.vercel.app — all HTTP 200 content-length match).
+- APK v1.0.7+8: analyze 0 errors (62 pre-existing infos), aapt-verified versionCode 8 / versionName 1.0.7 / label '3 Boxes HRMS' / INTERNET + FINE+COARSE location; 20,759,073 bytes committed and served from ALL THREE hosts (3boxeshrms.com, tenant-site.3boxeshrms.com, nexus-hrms-demo.vercel.app — all HTTP 200 content-length match).
 - DEPLOY: 4f10f68d (code) + 3b79e3d7 (APK) pushed → LIVE git auto-deploy verified serving new code (remote-permissions rows include holidayWeekendPunchEnabled); demo CLI deploy via guard Ready.
 - VERIFIED (scripts/task109-verify*.mjs, curl matrix): DEMO — remote-permissions 59 employees all 4 flags; weekend punch w/o anything → 403 REMOTE_CHECKIN_NOT_ENABLED (WFH gate first); Sunday punch with mobile enabled w/o request → 403 HOLIDAY_WORK_APPROVAL_REQUIRED ("raise a Holiday / Weekend Work request…biometric punches are always recorded"); HOLIDAY_WORK request → admin approve L1 → L2 → status approved → punch 200 + checkout 200; settings bypass holidayWeekendPunchEnabled=true → punch 200 WITHOUT request (toggles restored after); exact-pin punch → [GeoAudit] note + admin Notification "Suspicious punch detected … exact (0.00 m)" + email via sendEmail (same proven path as leave/CR mails); tenant-admin domain change → 403 TENANT_LINK_LOCKED; super-admin slug change → 403 TENANT_LINK_LOCKED. LIVE (read-only) — remote-permissions 9 employees + flag present, my-summary remotePermissions {wfh,mobile,web,holiday} all false (fail-closed defaults), auth/me name Vardhani Reddy + 205KB avatar, dashboard/employees/leaves/payroll/attendance all 200.
 - TASK 107 RE-CHECK: all server payloads the app consumes (login user.name + data-URI avatar, auth/me, dashboard, employees, leaves, payroll, my-summary) are healthy on LIVE tenant; residual user-visible breakage is the OLD INSTALLED APK — user must install v1.0.7+8 (or ≥1.0.5) from any 3Boxes link.
@@ -4814,11 +4814,11 @@ Work Log:
 - APK v1.1.0+11 (21,044,456 B arm64): aapt2-verified versionCode 11 / versionName 1.1.0 / INTERNET+NETWORK_STATE+FINE+COARSE_LOCATION / label '3 Boxes HRMS'; same permanent signing key as v1.0.9 → upgrades OVER v1.0.9 without uninstall. Published to public/downloads/ (versioned + always-latest alias), README + index.html + web login install steps updated ("installs over v1.0.9, no uninstall; uninstall only from v1.0.8-or-older").
 - VERSION SYNC 1.1.0(11): pubspec.yaml + app_info.dart + constants.dart + src/lib/app-version.ts (versioned apkUrl).
 - GOVERNANCE: CR cmvfer0kv000t08jn0b7dqrjl registered + approved + implemented (python script hit 401 mid-run; curl fallback worked — CR posted with title, approved with implementationNotes). Trail: 12 requests, 0 pending.
-- DEPLOY: commit 23bf6b8a pushed → LIVE git auto-deploy verified (poll 5: app-version 1.1.0 11). VERIFIED 200/21,044,456 B on 3boxeshrms.com + marqaitechgroup.3boxeshrms.com for versioned URL, alias, /api/mobile-app/apk, app-version. Demo CLI: vercel CLI reinstalled to /home/z/vercel-cli (old /home/z/node_modules was a symlink into deleted .npm-global), project re-linked (prj_yOsBojQSP3GdgKEE8rFQVjrDKxqh), --prod deploy Ready; demo verified 200 v1.1.0 on app-version + both APK URLs. Post-deploy tenant spot-check: login + me/employees/leaves/attendance/payroll all 200.
+- DEPLOY: commit 23bf6b8a pushed → LIVE git auto-deploy verified (poll 5: app-version 1.1.0 11). VERIFIED 200/21,044,456 B on 3boxeshrms.com + tenant-site.3boxeshrms.com for versioned URL, alias, /api/mobile-app/apk, app-version. Demo CLI: vercel CLI reinstalled to /home/z/vercel-cli (old /home/z/node_modules was a symlink into deleted .npm-global), project re-linked (prj_yOsBojQSP3GdgKEE8rFQVjrDKxqh), --prod deploy Ready; demo verified 200 v1.1.0 on app-version + both APK URLs. Post-deploy tenant spot-check: login + me/employees/leaves/attendance/payroll all 200.
 
 Stage Summary:
 - v1.1.0(11) fixes THE root cause of "errors in all modules": no more HTML-page "logins", no more tokenless sessions; workspaces self-heal; connection check now tells the truth. APK live on ALL hosts (LIVE tenant link, apex, demo); web login page download = v1.1.0, installs over v1.0.9 without uninstall.
-- USER ACTION: open the web login page (3boxeshrms.com or marqaitechgroup.3boxeshrms.com) → Download for Android → install v1.1.0 over the current app → sign in normally (no workspace typing needed) → all modules should load; Connection check (Settings or sign-in footer) should show every line green.
+- USER ACTION: open the web login page (3boxeshrms.com or tenant-site.3boxeshrms.com) → Download for Android → install v1.1.0 over the current app → sign in normally (no workspace typing needed) → all modules should load; Connection check (Settings or sign-in footer) should show every line green.
 
 ---
 Task ID: 112
@@ -4862,7 +4862,7 @@ Work Log:
 - DEPLOY: commit a57a2df6 pushed → LIVE git auto-deploy; demo via CR-guard CLI. VERIFY (scripts/task113-verify.mjs): 27/27 PASS on demo + LIVE tenant + apex — version 1.3.0(13) + notes on all hosts, versioned+alias APK 200 (21,768,367 bytes ×2 on each host), login page keeps "Download for Android" and has NO PWA-install strings, DIRECTORY SCOPING PROVEN ON LIVE DATA: employee.demo sees 6 rows (own + department — was 1/self), manager.demo 2 (team), demo admin 20 (all), LIVE hr@ 10 (all); my-balance 200; punch route alive.
 
 Stage Summary:
-- v1.3.0(13) LIVE on marqaitechgroup.3boxeshrms.com + 3boxeshrms.com + nexus-hrms-demo.vercel.app. Directory is now role-scoped exactly as requested; every photo-less record shows a polished colored initials avatar (users change photos themselves via My Profile → Image Change); Leave Request shows real balances; My Attendance has the Office/Out Side mode + location bar + spoofing protection; Payroll shows run cards; fingerprint login ships end-to-end. User action: install v1.3.0 from the web login page (no uninstall needed) — profile photos per-record can be re-uploaded by each user in one tap.
+- v1.3.0(13) LIVE on tenant-site.3boxeshrms.com + 3boxeshrms.com + nexus-hrms-demo.vercel.app. Directory is now role-scoped exactly as requested; every photo-less record shows a polished colored initials avatar (users change photos themselves via My Profile → Image Change); Leave Request shows real balances; My Attendance has the Office/Out Side mode + location bar + spoofing protection; Payroll shows run cards; fingerprint login ships end-to-end. User action: install v1.3.0 from the web login page (no uninstall needed) — profile photos per-record can be re-uploaded by each user in one tap.
 
 ---
 Task ID: 114
@@ -4878,7 +4878,7 @@ Work Log:
 - TOOLCHAIN: sandbox reset wiped it again — rebuilt via scripts/task113-install-toolchain.sh (JDK17/cmdline-tools/platform-36/build-tools-36/cmake/Flutter 3.47.7); build via scripts/task114-build-apk.sh (chunked, resumable, GRADLE_USER_HOME=/tmp/my-project/gradle-home). DISK WAR: build filled disk to 100% (19MB free, ENOSPC killed npm install); freed gradle caches + build intermediates + npm cache (chunked rm — background rm gets reaped by sandbox, foreground chunks work); vercel CLI installed to /home/z/node_modules.
 - GOVERNANCE: CR cmvggsn1w000408lffq1ld8d7 registered + approved + implemented via scripts/deploy-release.sh demo (trail closed).
 - DEPLOY: commit 5a1f1573 pushed → LIVE git auto-deploy (3-boxes-hrms). DEMO: first deploy-release.sh run recreated the STRAY "my-project" project (prj_yu8TQw7UZuGXnFQnHW7tk7Hqa0in) because .vercel/project.json was missing from the sandbox snapshot — re-linked .vercel to nexus-hrms-demo (prj_yOsBojQSP3GdgKEE8rFQVjrDKxqh), redeployed (nexus-hrms-demo-iesrp3urn), deleted the stray via REST API (204).
-- VERIFY: /api/public/app-version = 1.4.0(14) on 3boxeshrms.com + marqaitechgroup.3boxeshrms.com + nexus-hrms-demo.vercel.app; versioned + alias APK = HTTP 200 21,900,791 bytes on ALL THREE hosts; web /login keeps "Download for Android" → v1.4.0 APK, no PWA-install UI (only standard mobile-web-app-capable meta tags); LIVE tenant /api/projects 200 (1 real user-created project visible); demo detail + tasks endpoints 200 with real rows (HR Portal Rollout access=manager canViewFinancials=true; Insurance Core Migration 3 tasks w/ priorities/statuses).
+- VERIFY: /api/public/app-version = 1.4.0(14) on 3boxeshrms.com + tenant-site.3boxeshrms.com + nexus-hrms-demo.vercel.app; versioned + alias APK = HTTP 200 21,900,791 bytes on ALL THREE hosts; web /login keeps "Download for Android" → v1.4.0 APK, no PWA-install UI (only standard mobile-web-app-capable meta tags); LIVE tenant /api/projects 200 (1 real user-created project visible); demo detail + tasks endpoints 200 with real rows (HR Portal Rollout access=manager canViewFinancials=true; Insurance Core Migration 3 tasks w/ priorities/statuses).
 
 Stage Summary:
 - Project Management is now a full first-class mobile module at v1.4.0(14): the phone renders the SAME projects the web app shows (same endpoints, same role scoping, same financials gating), supports task status moves (dependency-gated server-side), and admins/managers can create projects + tasks that appear instantly on web too. All three hosts serve the new APK; installs over v1.3.0 with no uninstall. User action: download v1.4.0 from the web login page and open Modules → Projects.
@@ -4957,7 +4957,7 @@ Work Log:
 - TOOLCHAIN REBUILT (sandbox reset wiped /home/z/flutter, android-sdk, JDK): scripts/task113-install-toolchain.sh (Temurin 17.0.13, cmdline-tools, platform-36, build-tools-36, cmake 3.22.1, Flutter 3.47.7) + sdkmanager ndk;28.2.13676358 (pinned in build.gradle). DISK WAR: 9.9GB sandbox hit 100% three times mid-build (gradle dist pre-download, transforms regrow, node_modules 1.4G purge, old APKs v1.4.2/v1.5.0 deleted, engine artifacts trimmed to android-arm64-release + common, git gc, /home/z/.bun 1.5G + playwright/puppeteer caches 1.2G freed) → BUILD SUCCESSFUL on the retry after ~2.7G freed.
 - BUILD: flutter build apk --release --target-platform android-arm64 → 22.0MB; aapt2-verified INSIDE the APK: versionCode 19, versionName 1.5.2, INTERNET + ACCESS_FINE/COARSE_LOCATION + USE_BIOMETRIC, applicationId com.threeboxes.hrms_app (permanent key — upgrades cleanly over v1.5.1, no uninstall).
 - DEPLOY: commit d7785f9c pushed to origin/main → LIVE git-integration auto-deploy; demo CLI deploy required the usual .vercel re-link (link had drifted to the stray auto-created "my-project" project again → vercel link --project nexus-hrms-demo → redeploy Ready in 2m).
-- VERIFIED: /api/public/app-version returns 1.5.2/19 + v1.5.2 apkUrl on 3boxeshrms.com, marqaitechgroup.3boxeshrms.com AND nexus-hrms-demo.vercel.app; APK v1.5.2 = HTTP 200 22,032,939 bytes on all three + unversioned alias 200; post-deploy sweep (scripts/task119-post-deploy-verify.mjs): LIVE tenant + demo + super-admin logins 200, LIVE chat rooms 3 with preview, LIVE directory 10, LIVE projects 2, login pages show v1.5.2. Note: /diagnostics 404s uniformly on ALL hosts and the route doesn't exist in the repo — not a regression of this change (over-eager sweep line).
+- VERIFIED: /api/public/app-version returns 1.5.2/19 + v1.5.2 apkUrl on 3boxeshrms.com, tenant-site.3boxeshrms.com AND nexus-hrms-demo.vercel.app; APK v1.5.2 = HTTP 200 22,032,939 bytes on all three + unversioned alias 200; post-deploy sweep (scripts/task119-post-deploy-verify.mjs): LIVE tenant + demo + super-admin logins 200, LIVE chat rooms 3 with preview, LIVE directory 10, LIVE projects 2, login pages show v1.5.2. Note: /diagnostics 404s uniformly on ALL hosts and the route doesn't exist in the repo — not a regression of this change (over-eager sweep line).
 - GOVERNANCE: change request cmvhlqm4q000208jmtx067yav registered + approved + implemented in-app (trail 29 requests, 0 pending).
 
 Stage Summary:
@@ -4975,7 +4975,7 @@ Work Log:
 - BUILD WAR (lessons re-confirmed): nohup AND setsid background processes reaped between tool calls (3 dead attempts: log empty / killed mid-gradle); running gradle WITHOUT GRADLE_USER_HOME=/tmp/my-project/gradle-home fills /home/z to 100% (transforms in ~/.gradle) — freed twice (rm hrms_app/build + ~/.gradle/caches, foreground chunks; du -sh times out on this fs, don't bother measuring); gradle auto-picks system java-21 JRE (no compiler) unless JAVA_HOME=/home/z/jdk-17.0.13+11 is exported in EVERY chunk; rsync hrms_app → /tmp/my-project/hrms_app (PolarFS, gradle-home 1.9G warm cache SURVIVED the sandbox reset) + flutter pub get there (missing .dart_tool broke compileFlutterBuildRelease first time); then chunked foreground ./gradlew assembleRelease -Ptarget-platform=android-arm64 … -x lintVital{Release,AnalyzeRelease,ReportRelease} --build-cache — graph advanced across ~6 chunks to a complete APK.
 - Artifact: app-release.apk 22,032,971 B; aapt2 → versionCode 20, versionName 1.5.3, package com.threeboxes.hrms_app; apksigner cert SHA-256 590a456e…3749c = permanent release key (upgrades over v1.5.2, NO uninstall). Copied to public/downloads/3boxes-hrms-mobile-v1.5.3.apk + refreshed 3boxes-hrms-mobile.apk alias.
 - GOVERNANCE: CR cmvi2x1sz000008jttthqxrmh registered + approved in-app BEFORE push (scripts/task120-governance.mjs; 30 requests, 0 pending). Commits: 9ed70bc5 (Task 120, 27 files +964/−31, carries CR id) + d634e81f (housekeeping: stale upload/ design mockups removed, ~160k lines, unreferenced). Pushed origin main → LIVE git auto-deploy.
-- POST-DEPLOY VERIFY: /api/public/app-version → 1.5.3/20 on marqaitechgroup.3boxeshrms.com, 3boxeshrms.com apex AND nexus-hrms-demo.vercel.app; APK v1.5.3 URL HTTP 200 (22,032,971 B) on tenant + apex; CR marked implemented (scripts/task120-implement-cr.mjs) with deploy commit d634e81f.
+- POST-DEPLOY VERIFY: /api/public/app-version → 1.5.3/20 on tenant-site.3boxeshrms.com, 3boxeshrms.com apex AND nexus-hrms-demo.vercel.app; APK v1.5.3 URL HTTP 200 (22,032,971 B) on tenant + apex; CR marked implemented (scripts/task120-implement-cr.mjs) with deploy commit d634e81f.
 
 Stage Summary:
 - v1.5.3 (20) is LIVE on all three hosts. Group chats are no longer frozen at creation: person-add button inside any group thread opens the role-scoped picker; server rejects separated employees + duplicates with per-employee skip reasons surfaced in the sheet. Terminated/resigned/inactive employees are filtered server-side (?excludeInactive=true) AND client-side in every Leave/Projects/Chat people surface (Attendance mobile is self-service — no picker; the Employees module intentionally still shows separated staff for HR). 60/60 tests; permanent-key APK verified; governance trail clean (30 requests, 0 pending). User should install v1.5.3 (20) from the web login page — direct upgrade over v1.5.2.
@@ -5055,7 +5055,7 @@ Work Log:
 - TESTS: hrms_app/test/task124_pf_esi_exemption_test.dart (8 contract groups) written for the next flutter run; sandbox reset wiped the Flutter SDK/JDK/android-sdk so the suite could not execute this task — equivalent 23/23 node source-contract checks (scripts/task124-contract-check.mjs) all pass; tsc clean on all changed files (full-repo tsc has pre-existing unrelated errors in seed scripts/stores).
 - GOVERNANCE: CR cmvj77juo000107kzofl2i065 registered + approved BEFORE push (34 requests, 0 pending), marked implemented after E2E (task124-implement-cr.mjs). Commit 44f1624b → git push origin main → Vercel production READY (dpl_CaT3ubkLHcAGTQpMi3xQf2gLzDBB).
 - PRODUCTION E2E (scripts/task124-production-run.mjs, tenant hr@gmail.com): marqai-setup 200 → PF OFF/ESI OFF persisted, vardhani salary 102000 → 100200, stale "Gross ₹1,02,000" structure auto-removed; process {backfill, force} 200 → 49 payslips recomputed Feb→Oct 2026; payslips API: 49 rows, rows with PF≠0 or ESI≠0 = 0 — ZERO PF/ESI on every payslip; September full-month nets match the solver table exactly (vardhani joiner/LOP months correctly prorated by attendance: Jul 10/31d, Oct 28.5/31d).
-- HOSTS: app-version 1.5.6/23 + APK HTTP 200 + /payroll/payslips 200 on marqaitechgroup.3boxeshrms.com, 3boxeshrms.com, nexus-hrms-demo.vercel.app.
+- HOSTS: app-version 1.5.6/23 + APK HTTP 200 + /payroll/payslips 200 on tenant-site.3boxeshrms.com, 3boxeshrms.com, nexus-hrms-demo.vercel.app.
 - GOTCHAS: payslips API rows carry pf/esi as numbers — always verify with Number(r.pf) !== 0 (older rows are already overwritten by force); marqai-setup is safe to re-run — it is idempotent and now self-heals settings + structures + stale cleanup; flutter SDK reinstall needed before the NEXT APK build (mobile code unchanged here so not needed).
 
 Stage Summary:
@@ -5458,7 +5458,7 @@ Work Log:
 - (3) ORG CHART FULL VIEW: new gradient "Full View" button next to the Organization Tree heading opens a fixed inset-0 z-[100] fullscreen dialog — gradient header (title, filter status, visible-employee count, Expand all / Collapse all / Close), fully scrollable body rendering the SAME interactive TreeNode tree (search highlight, selection, expand/collapse state shared with the inline chart), footer hint, Esc closes, body scroll locked while open, loading/empty states mirrored. Added FiMaximize2/FiX imports + fullViewOpen state + visibleCount memo (shared count).
 - (4) EMPLOYEE DASHBOARD HERO ROW: rebalanced to equal thirds hero(4)+Leave Details(4)+Leave Summary(4); Leave Details pie resized (w-40, radii 44/64); Leave Summary violet card enriched with a 2x2 stat grid (Total Allocation, Days Used, Remaining, NEW Pending Requests chip) + NEW Upcoming Approved Leave context row (type + date range from real /api/leave data, or "No upcoming approved leave") + Apply Leave — heights now line up with the hero card. Added pendingLeaveCount + nextApprovedLeave memos.
 - Verification: tsc --noEmit vs git-stash baseline — identical error set pre-push (4 pre-existing employees/page.tsx errors, 0 new); after rebasing onto the parallel-pushed 343027c4 (Atconic web login + mobile onboarding/native login + My Profile unification — the stopped task's session shipped it as v1.7.1(35)) the repo is FULLY tsc-clean; eslint on the 4 touched files identical to baseline (51 pre-existing, 0 new); full local next build impossible in the 4GB container (OOM, no sudo/swap) — Vercel remote build is the gate.
-- Governance: CR cmvo3si96000008l57i72sewy registered + approved BEFORE push (scripts/task154-governance.mjs); rebased onto origin/main (remote had the parallel Task-154 login commit) and pushed commit 0c89dc4a; task154-poll-deploy.cjs → both Vercel projects success; task154-postdeploy-verify.cjs 17/17 PASS (hosts up v1.7.1(35), all 4 routes 200 on demo + marqai, leave/employees APIs 200, logins OK, CR approved); real-browser walkthrough on marqaitechgroup.3boxeshrms.com (agent-browser, mahesh@marqaitech.com admin): /home + /dashboard show the colourful gradient banner; /dashboard shows the equal-thirds hero/leave row with the new Pending Requests + Upcoming Approved Leave rows; /employees shows the straight one-row filter bar; /org-chart Full View button opens the fullscreen popup with the 13-employee tree and Esc closes it. CR implemented with deployCommit 0c89dc4a (scripts/task154-implement-cr.mjs).
+- Governance: CR cmvo3si96000008l57i72sewy registered + approved BEFORE push (scripts/task154-governance.mjs); rebased onto origin/main (remote had the parallel Task-154 login commit) and pushed commit 0c89dc4a; task154-poll-deploy.cjs → both Vercel projects success; task154-postdeploy-verify.cjs 17/17 PASS (hosts up v1.7.1(35), all 4 routes 200 on demo + marqai, leave/employees APIs 200, logins OK, CR approved); real-browser walkthrough on tenant-site.3boxeshrms.com (agent-browser, mahesh@marqaitech.com admin): /home + /dashboard show the colourful gradient banner; /dashboard shows the equal-thirds hero/leave row with the new Pending Requests + Upcoming Approved Leave rows; /employees shows the straight one-row filter bar; /org-chart Full View button opens the fullscreen popup with the 13-employee tree and Esc closes it. CR implemented with deployCommit 0c89dc4a (scripts/task154-implement-cr.mjs).
 
 Stage Summary:
 - LIVE on both Vercel projects (demo + production tenant host) as of commit 0c89dc4a: colourful gradient heading banner on /home + /dashboard, straight employee-list filter bar, org chart Full View fullscreen popup, employee dashboard hero/leave row aligned in equal thirds with extra Leave Summary details.
@@ -5654,7 +5654,7 @@ Work Log:
 - WEB: src/lib/app-version.ts restructured to dual releases — NATIVE_APP_RELEASE (1.9.0/37, /downloads/3boxes-hrms-native-v1.9.0.apk) + SHELL_APP_RELEASE (1.8.1/37, /downloads/3boxes-hrms-mobile-v1.8.1.apk) with back-compatible APP_RELEASE = native (its top-level fields keep feeding the native app's in-app updater). /api/public/app-version now returns {…native-defaults, native:{host-absolute}, shell:{host-absolute}}. Web login page: the "Get the Mobile App" card now downloads the NATIVE APK, and a SEPARATE sky-tinted "Lite App (WebView)" card downloads the shell APK; the install-guide expander offers Native APK / Lite APK / iOS buttons and step-by-step "pick an edition — either installs right over the other" instructions. /downloads centre page lists both editions with descriptions; README.txt updated. app_info.dart's updater fallback now targets the NATIVE alias (3boxes-hrms-native.apk) because the shared 3boxes-hrms-mobile.apk alias serves the Lite build.
 - ARTIFACTS (sandbox rebuilt from zero — /home/z had nothing): toolchain re-provisioned via scripts/task156-setup-toolchain.sh (Flutter 3.47.8 streamed with .git intact, Temurin JDK 17, cmdline-tools + platform-tools + android-34/35/36 + build-tools 36.0.0, Debian cross-binutils 2.44-3 aarch64/armhf extracted via dpkg -x (no root), stub NDK 28.2.13676358 with arch-dispatching llvm-strip/llvm-objcopy shims). Build war solved in sequence: (a) gradlew is gitignored → gradle 9.3.1/9.1.0 dists downloaded directly; (b) share_plus demanded android-34 → platform installed; (c) Flutter 3.47.8's forceNdkDownload adds a synthetic CMake externalNativeBuild on direct-gradle runs → bypassed by passing -Pflutter.androidSdkRoot/-Pflutter.installedNdkVersions/-Pflutter.sdkManagerPath + ndkVersion=28.2.13676358 pinned in the BUILD WORKSPACE app gradle (skips the synthetic build entirely, no cmake/NDK download); (d) two OOM kills on the 3.9GB sandbox → single-JVM no-daemon gradle (-Xmx1024m, kotlin in-process, daemon 320m); (e) first 364MB APK → shim's "-o out in" arg parsing took the OUTPUT as the input → shim rewritten to readelf EVERY existing file arg (AArch64/ARM dispatch, private libbfd via LD_LIBRARY_PATH) → 61.2MB properly stripped; (f) ARM32 "Machine: ARM" uppercase missed by *Arm* pattern → *ARM* added. Final artifacts verified: badging versionCode 37 / 3 ABIs, apksigner cert = permanent key, zip OK.
 - QA: tsc --noEmit 1851 errors < 1899 baseline (0 new); errors in touched files: 0. flutter analyze clean on all touched Dart files after one const-fix. LIVE E2E (scripts/task156-postdeploy-verify.cjs): 43/43 PASS.
-- DEPLOY: pushed 52f4cab3 (after clean rebase over parallel c526b2a4); Vercel dpl_5EKc6tXYpwoAzPUeKGWBh6ABxTUG READY in ~2min. Verified on 3-boxes-hrms.vercel.app, 3-boxes-hrms-marqaitech1.vercel.app and marqaitechgroup.3boxeshrms.com: login page carries both download cards, app-version API reports native 1.9.0 (37) + shell 1.8.1 (37) with host-absolute URLs, all four APK URLs serve byte-exact sizes (61,237,627 / 50,414,413) with application/vnd.android.package-archive, downloads centre lists both editions.
+- DEPLOY: pushed 52f4cab3 (after clean rebase over parallel c526b2a4); Vercel dpl_5EKc6tXYpwoAzPUeKGWBh6ABxTUG READY in ~2min. Verified on 3-boxes-hrms.vercel.app, 3-boxes-hrms-marqaitech1.vercel.app and tenant-site.3boxeshrms.com: login page carries both download cards, app-version API reports native 1.9.0 (37) + shell 1.8.1 (37) with host-absolute URLs, all four APK URLs serve byte-exact sizes (61,237,627 / 50,414,413) with application/vnd.android.package-archive, downloads centre lists both editions.
 
 Stage Summary:
 - LIVE on all three domains: the PhonePe-style violet AI dock now ships in the NATIVE Android app (v1.9.0, 37) with a real native AI chat on the same endpoint as the web bot; the Lite WebView-shell app (v1.8.1, 37) stays the live-web mirror. Both editions are downloadable — from the web login page (native card + separate Lite card), from the /downloads centre, and from INSIDE the Android app (Settings → Download an app edition; Check for updates installs directly). Both APKs install over each other (same id + cert + versionCode 37), so users can switch editions at will.
@@ -5677,7 +5677,7 @@ Work Log:
   2. TENANT tenant_marqaitechgroup."User" SET role='tenant_admin' WHERE email='madhuri@marqaitech.com' → 1 row updated (employee → tenant_admin).
   3. TENANT tenant_marqaitechgroup."Employee" SET "reportingManagerId"='cmth8qib3000404jrtjbsjbgf' (Madhuri's employee id) WHERE email='manoj@marqaitech.com' → 1 row updated (was cmrmrwc0eir6899070e89fd62db/Vardhani).
 - JOIN VERIFY: SELECT e.employeeId, e.firstName, e.email, m.firstName AS mgr_first, m.lastName AS mgr_last, m.email AS mgr_email FROM Employee e LEFT JOIN Employee m ON m.id=e.reportingManagerId WHERE e.email='manoj@marqaitech.com' → returned: EMP-MTPL-010 | Manoj | manoj@marqaitech.com | Madhuri | N | madhuri@marqaitech.com. ✅ Confirmed Manoj now reports to Madhuri.
-- DB-only change — no source code touched, so NO Vercel redeploy is required. The live app on marqaitechgroup.3boxeshrms.com reads these tables directly on next request. (Will still run Agent Browser end-to-end verification per the post-launch rule.)
+- DB-only change — no source code touched, so NO Vercel redeploy is required. The live app on tenant-site.3boxeshrms.com reads these tables directly on next request. (Will still run Agent Browser end-to-end verification per the post-launch rule.)
 - Committed the 3 helper scripts (find-madhuri-manoj.py, inspect-tenant-madhuri-manoj.py, inspect-tenant-user-table.py, apply-madhuri-tenant-admin-and-manager.py) for audit/reproducibility and pushed to main.
 
 Stage Summary:

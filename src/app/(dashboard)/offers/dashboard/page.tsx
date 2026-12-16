@@ -37,7 +37,7 @@ interface Offer {
 const STATUS_BADGE: Record<string, { cls: string; icon: string; label: string }> = {
   draft: { cls: 'bg-slate-100 text-slate-600 border border-slate-200', icon: '✎', label: 'Draft' },
   pending_approval: { cls: 'bg-amber-50 text-amber-700 border border-amber-200', icon: '⏳', label: 'Pending Approval' },
-  approved: { cls: 'bg-blue-50 text-blue-700 border border-blue-200', icon: '✔', label: 'Approved' },
+  approved: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✔', label: 'Approved' },
   sent: { cls: 'bg-violet-50 text-violet-700 border border-violet-200', icon: '📨', label: 'Sent' },
   accepted: { cls: 'bg-green-50 text-green-700 border border-green-200', icon: '✓', label: 'Accepted' },
   rejected: { cls: 'bg-red-50 text-red-700 border border-red-200', icon: '✕', label: 'Declined' },
@@ -204,7 +204,7 @@ export default function OfferDashboardPage() {
   const pipeline = [
     { label: 'DRAFT', count: stats.draft.length, color: 'text-slate-500' },
     { label: 'IN APPROVAL', count: stats.pending.length, color: 'text-amber-600' },
-    { label: 'APPROVED', count: stats.approved.length, color: 'text-blue-600' },
+    { label: 'APPROVED', count: stats.approved.length, color: 'text-green-600' },
     { label: 'SENT', count: stats.awaiting.length, color: 'text-violet-600' },
     { label: 'ACCEPTED', count: stats.accepted.length, color: 'text-green-700' },
   ];
@@ -374,7 +374,7 @@ export default function OfferDashboardPage() {
                       <div className="flex items-center gap-1.5 flex-wrap">
                         {o.status === 'draft' && <Link href={`/offers/create?edit=${o.id}`} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 inline-flex items-center gap-1"><FiEdit2 className="w-3 h-3" /> Continue Draft</Link>}
                         {o.status === 'approved' && <button onClick={() => sendOffer(o.id)} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 inline-flex items-center gap-1"><FiSend className="w-3 h-3" /> Send Offer</button>}
-                        {o.status === 'accepted' && <ConvertCandidateButton offerId={o.id} defaultJoiningDate={o.joiningDate} defaultProbationDays={o.probationPeriod} className="h-[26px] px-2.5 rounded-md bg-teal-600 text-white text-[10.5px] font-bold hover:bg-teal-700 inline-flex items-center gap-1" label="Start Onboarding" />}
+                        {o.status === 'accepted' && <ConvertCandidateButton offerId={o.id} defaultJoiningDate={o.joiningDate} defaultProbationDays={o.probationPeriod} className="h-[26px] px-2.5 rounded-md bg-green-600 text-white text-[10.5px] font-bold hover:bg-green-700 inline-flex items-center gap-1" label="Start Onboarding" />}
                         {o.status !== 'draft' && <Link href={`/offers/${o.id}`} className="h-[26px] px-2.5 rounded-md border border-slate-200 text-slate-600 text-[10.5px] font-bold hover:bg-slate-50 inline-flex items-center gap-1" title="Open offer detail"><FiEye className="w-3 h-3" /> View</Link>}
                         {o.status === 'sent' && <button onClick={() => withdraw(o.id)} className="h-[26px] px-2.5 rounded-md border border-red-200 text-red-600 text-[10.5px] font-bold hover:bg-red-50 inline-flex items-center gap-1"><FiXCircle className="w-3 h-3" /> Withdraw</button>}
                       </div>

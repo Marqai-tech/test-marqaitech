@@ -220,7 +220,7 @@ export async function POST(request: Request) {
 
     // Build the reset link (use the request's origin so the link works on the
     // deployment the user is currently on — demo or LIVE tenant)
-    const origin = request.headers.get('origin') || `https://${request.headers.get('host') || 'marqaitechgroup.3boxeshrms.com'}`;
+    const origin = request.headers.get('origin') || `https://${request.headers.get('host') || '3boxeshrms.com'}`;
     const resetLink = `${origin}/reset-password?token=${rawToken}&email=${encodeURIComponent(email)}`;
 
     // Resolve the tenant name + branding (REQ 5) for the email body
