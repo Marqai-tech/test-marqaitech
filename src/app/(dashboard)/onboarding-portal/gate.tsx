@@ -147,7 +147,31 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
         const ls = String(data.lifecycleStatus || 'pending_joining');
         setLifecycleKey(ls);
         setLifecycleLabel(LIFECYCLE_LABELS[ls] || ls);
+
+        // BUG-12/14: Check the portal access setting from Employee Settings.
+        // If 'immediate' mode is configured, allow access as soon as the employee
+        // has a lifecycle status that isn't 'draft' or 'pending_joining' (i.e.,
+        // after the invitation is sent / account is activated).
+        // If 'after_approval' mode (default), require lifecycleStatus === 'active'.
+        let portalAccessType = 'after_approval';
+        try {
+          const settingsRes = await fetch(apiUrl('/api/employees/settings-config'), {
+            headers: getAuthHeaders(),
+            cache: 'no-store',
+          });
+          if (settingsRes.ok) {
+            const settingsData = await settingsRes.json();
+            const portalSettings = settingsData.settings?.employee_portal_access;
+            if (portalSettings?.portalAccessType) {
+              portalAccessType = portalSettings.portalAccessType;
+            }
+          }
+        } catch { /* use default */ }
+
         if (ACTIVE_STATUSES.has(ls)) {
+          setStatus('active');
+        } else if (portalAccessType === 'immediate' && ls !== 'draft' && ls !== 'pending_joining' && ls !== 'exited') {
+          // Immediate access mode — allow after invitation is sent
           setStatus('active');
         } else if (ls === 'exited') {
           // Exited employees are blocked too — they should see a "your account

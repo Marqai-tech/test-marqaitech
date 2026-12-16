@@ -33,6 +33,13 @@ interface SettingsState {
   selfService: { section: string; view: boolean; edit: boolean; requiresApproval: boolean; proofRequired: boolean }[];
   notifications: { event: string; description: string; enabled: boolean }[];
   privacy: { field: string; visibleTo: string; maskInExports: boolean }[];
+  // BUG-12/13: Portal Access Settings
+  portalAccessType: 'immediate' | 'after_approval';
+  profileCompletionDeadline: boolean;
+  invitationLinkValidity: number;
+  firstTimePasswordReset: boolean;
+  hrApprovalWorkflow: boolean;
+  employeeNotificationSettings: boolean;
 }
 
 const INIT_SETTINGS: SettingsState = {
@@ -78,6 +85,13 @@ const INIT_SETTINGS: SettingsState = {
     { field: 'PAN / Aadhaar', visibleTo: 'Self & HR', maskInExports: true },
     { field: 'Home Address', visibleTo: 'HR only', maskInExports: true },
   ],
+  // BUG-12/13: Portal Access Settings defaults
+  portalAccessType: 'after_approval',
+  profileCompletionDeadline: true,
+  invitationLinkValidity: 7,
+  firstTimePasswordReset: true,
+  hrApprovalWorkflow: true,
+  employeeNotificationSettings: true,
 };
 
 export default function SettingsPage() {
@@ -104,6 +118,9 @@ export default function SettingsPage() {
           }
           if (s.employee_self_service) {
             setSettings(prev => ({ ...prev, selfService: s.employee_self_service }));
+          }
+          if (s.employee_portal_access) {
+            setSettings(prev => ({ ...prev, ...s.employee_portal_access }));
           }
           if (s.employee_notifications) {
             setSettings(prev => ({ ...prev, notifications: s.employee_notifications }));
@@ -158,6 +175,14 @@ export default function SettingsPage() {
         { key: 'employee_id_series', value: settings.idSeries, category: 'employee' },
         { key: 'employee_id_format', value: idFormatConfig, category: 'employee' },
         { key: 'employee_self_service', value: settings.selfService, category: 'employee' },
+        { key: 'employee_portal_access', value: {
+          portalAccessType: settings.portalAccessType,
+          profileCompletionDeadline: settings.profileCompletionDeadline,
+          invitationLinkValidity: settings.invitationLinkValidity,
+          firstTimePasswordReset: settings.firstTimePasswordReset,
+          hrApprovalWorkflow: settings.hrApprovalWorkflow,
+          employeeNotificationSettings: settings.employeeNotificationSettings,
+        }, category: 'employee' },
         { key: 'employee_notifications', value: settings.notifications, category: 'employee' },
         { key: 'employee_privacy', value: settings.privacy, category: 'employee' },
       ];
@@ -185,7 +210,7 @@ export default function SettingsPage() {
     <div className="content-in">
       <PageHeader icon="settings" title="Employee Settings"
         sub="Module-wide rules for IDs, self-service, notifications and privacy" />
-      <Tabs tabs={['General', 'Employee ID', 'Self Service', 'Notifications', 'Privacy']} value={tab} onChange={setTab} />
+      <Tabs tabs={['General', 'Employee ID', 'Self Service', 'Portal Access', 'Notifications', 'Privacy']} value={tab} onChange={setTab} />
       <Card>
         {tab === 'General' && <>
           <Section title="Defaults"><Grid cols={3}>
@@ -242,6 +267,108 @@ export default function SettingsPage() {
             ]}
               rows={settings.selfService.map(s => [s.section, s.view, s.edit, s.requiresApproval, s.proofRequired])}
             />
+          </Section>
+        )}
+        {/* BUG-12/13: Portal Access Settings */}
+        {tab === 'Portal Access' && (
+          <Section title="Employee Self-Service Portal Access Settings" sub="Control when employees get access to the full ESS portal">
+            <div style={{ marginBottom: 20 }}>
+              <div className="strong sm" style={{ marginBottom: 12, textTransform: 'uppercase', letterSpacing: '.06em', color: '#64748b' }}>Select Portal Access Type</div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                {/* Option 1 — Immediate Access */}
+                <div
+                  onClick={() => setSettings(p => ({ ...p, portalAccessType: 'immediate' }))}
+                  style={{
+                    cursor: 'pointer',
+                    padding: '20px 22px',
+                    borderRadius: 12,
+                    border: settings.portalAccessType === 'immediate' ? '2px solid #3b82f6' : '1px solid #e2e8f0',
+                    background: settings.portalAccessType === 'immediate' ? '#eff6ff' : '#fff',
+                    transition: 'all 0.15s',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                    <span style={{
+                      width: 18, height: 18, borderRadius: '50%',
+                      border: settings.portalAccessType === 'immediate' ? '5px solid #3b82f6' : '2px solid #cbd5e1',
+                      display: 'inline-block',
+                    }} />
+                    <b style={{ fontSize: 15 }}>Option 1 — Immediate Access</b>
+                  </div>
+                  <p className="muted sm" style={{ margin: 0, lineHeight: 1.5 }}>
+                    Employee can access the full Employee Self-Service Portal immediately after account activation.
+                  </p>
+                </div>
+                {/* Option 2 — Access After HR Approval */}
+                <div
+                  onClick={() => setSettings(p => ({ ...p, portalAccessType: 'after_approval' }))}
+                  style={{
+                    cursor: 'pointer',
+                    padding: '20px 22px',
+                    borderRadius: 12,
+                    border: settings.portalAccessType === 'after_approval' ? '2px solid #3b82f6' : '1px solid #e2e8f0',
+                    background: settings.portalAccessType === 'after_approval' ? '#eff6ff' : '#fff',
+                    transition: 'all 0.15s',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                    <span style={{
+                      width: 18, height: 18, borderRadius: '50%',
+                      border: settings.portalAccessType === 'after_approval' ? '5px solid #3b82f6' : '2px solid #cbd5e1',
+                      display: 'inline-block',
+                    }} />
+                    <b style={{ fontSize: 15 }}>Option 2 — Access After HR Approval</b>
+                  </div>
+                  <p className="muted sm" style={{ margin: 0, lineHeight: 1.5 }}>
+                    Employee can complete onboarding details first. HR approval is required before full portal access is enabled.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Additional configuration */}
+            <div className="strong sm" style={{ marginBottom: 12, textTransform: 'uppercase', letterSpacing: '.06em', color: '#64748b' }}>Additional Configuration</div>
+            <Toggle
+              on={settings.profileCompletionDeadline}
+              label="Enable employee profile completion deadline"
+              sub="Set a deadline for employees to complete their onboarding profile"
+              onChange={() => setSettings(p => ({ ...p, profileCompletionDeadline: !p.profileCompletionDeadline }))}
+            />
+            <Field label="Invitation Link Validity (days)" hint="How long the onboarding link stays valid">
+              <Input
+                type="number"
+                value={String(settings.invitationLinkValidity)}
+                onChange={(e: any) => setSettings(p => ({ ...p, invitationLinkValidity: parseInt(e.target.value) || 7 }))}
+              />
+            </Field>
+            <Toggle
+              on={settings.firstTimePasswordReset}
+              label="Configure first-time password reset"
+              sub="Force employees to change their temporary password on first login"
+              onChange={() => setSettings(p => ({ ...p, firstTimePasswordReset: !p.firstTimePasswordReset }))}
+            />
+            <Toggle
+              on={settings.hrApprovalWorkflow}
+              label="Enable HR approval workflow"
+              sub="Require HR to review and approve submitted information before full portal access"
+              onChange={() => setSettings(p => ({ ...p, hrApprovalWorkflow: !p.hrApprovalWorkflow }))}
+            />
+            <Toggle
+              on={settings.employeeNotificationSettings}
+              label="Configure employee notification settings"
+              sub="Send notifications to employees at each stage of the onboarding process"
+              onChange={() => setSettings(p => ({ ...p, employeeNotificationSettings: !p.employeeNotificationSettings }))}
+            />
+
+            {/* Workflow explanation */}
+            <div style={{ marginTop: 20, padding: '16px 18px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10 }}>
+              <div className="strong sm" style={{ marginBottom: 10, color: '#475569' }}>Onboarding Workflow</div>
+              <div className="muted sm" style={{ lineHeight: 1.8 }}>
+                {settings.portalAccessType === 'immediate'
+                  ? 'HR creates employee → System generates credentials → Invitation email sent → Employee logs in → Full portal access enabled immediately'
+                  : 'HR creates employee → System generates credentials → Invitation email sent → Employee logs in → Employee completes onboarding → HR verifies information → Full portal access enabled'}
+              </div>
+            </div>
           </Section>
         )}
         {tab === 'Notifications' && (

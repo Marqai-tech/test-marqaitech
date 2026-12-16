@@ -641,31 +641,63 @@ export default function AddEmployeePage() {
         </div>
       </div>
 
-      {/* Invitation preview */}
+      {/* Invitation preview — BUG-11: show credentials */}
       <Modal open={preview} onClose={() => setPreview(false)} w={600} title="Invitation email preview" sub={`To ${f.email || 'personal email'}`}
         footer={<Btn variant="primary" onClick={() => setPreview(false)}>Close</Btn>}>
         <div className="mail-prev">
-          <div className="mail-top"><span>To</span><b>{f.email || 'personal email'}</b><span>Cc</span><span>{mgrName}</span><span>Subject</span><b>Welcome to {companyName || 'Marqaitech'}, {f.first || 'there'} — complete your onboarding profile</b></div>
+          <div className="mail-top"><span>To</span><b>{f.email || 'personal email'}</b><span>Cc</span><span>{mgrName}</span><span>Subject</span><b>Welcome to {companyName || 'Marqaitech'}, {f.first || 'there'} — Your Login Credentials</b></div>
           <div className="mail-hero"><h2>Welcome aboard, {f.first || 'there'}</h2><p>You join {f.dept || 'the team'} as {f.desig || 'a new member'}{f.doj ? ` on ${new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}` : ''}.</p></div>
           <div className="mail-body">
-            Your employee record has been created. Sign in to the Employee Self-Service portal and fill in your personal, address, bank, emergency, statutory and experience details, then upload your documents.
+            Your employee record has been created. Sign in to the Employee Self-Service portal and complete your onboarding profile.
             <dl className="cred">
               <div><dt>Employee ID</dt><dd>{empId || 'Generated on save'}</dd></div>
               <div><dt>Username</dt><dd>{f.email || '—'}</dd></div>
-              <div><dt>Activation link</dt><dd>Valid for 72 hours · set your own password</dd></div>
+              <div><dt>Password</dt><dd style={{ fontFamily: 'monospace', background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' }}>•••••••• (generated on send)</dd></div>
+              <div><dt>Onboarding Link</dt><dd>Valid for 7 days · secure token</dd></div>
+              <div><dt>Login URL</dt><dd>{typeof window !== 'undefined' ? `${window.location.origin}/login` : '/login'}</dd></div>
               <div><dt>Complete by</dt><dd>{f.dueDays}</dd></div>
             </dl>
+            <div style={{ marginTop: 12, padding: '10px 14px', background: '#fef3c7', border: '1px solid #f59e0b', borderRadius: 8, fontSize: 12, color: '#92400e' }}>
+              <strong>Important:</strong> Please change your password after first login for security.
+            </div>
           </div>
         </div>
       </Modal>
 
-      {/* Success */}
-      <Modal open={!!done} onClose={() => setDone(null)} w={560} title="Employee created" sub={done && `${done.name} · ${done.id}`}
+      {/* Success — BUG-09/10/11: show credentials + email status */}
+      <Modal open={!!done} onClose={() => setDone(null)} w={620} title="Employee created" sub={done && `${done.name} · ${done.id}`}
         footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
         {done && <div className="send-prog">
           {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${plan.filter((p: any) => p[1] === 'Required').length} sections required`]].map(([l, ic, s], i) =>
             <div key={l} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} /></div>)}
-          {done.invitation?.onboardingLink && <div style={{ marginTop: 16, padding: '12px 14px', background: '#f0f7ff', border: '1px solid #bfdbfe', borderRadius: 8 }}>
+
+          {/* BUG-09: Show generated credentials */}
+          {done.invitation?.username && done.invitation?.password && (
+            <div style={{ marginTop: 16, padding: '14px 16px', background: '#f0fdf4', border: '1px solid #10b981', borderRadius: 8 }}>
+              <div className="strong sm" style={{ marginBottom: 10, color: '#065f46' }}>Login Credentials Generated</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: 13 }}>
+                <span className="muted">Username:</span><span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{done.invitation.username}</span>
+                <span className="muted">Password:</span><span style={{ fontFamily: 'monospace', fontWeight: 700, background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' }}>{done.invitation.password}</span>
+              </div>
+              <div className="muted xs" style={{ marginTop: 8 }}>⚠️ Share these securely with the employee. They will be prompted to change the password on first login.</div>
+            </div>
+          )}
+
+          {/* BUG-10: Show email delivery status */}
+          {done.invitation && (
+            <div style={{ marginTop: 8, padding: '10px 14px', background: done.invitation.emailSent ? '#f0fdf4' : '#fef2f2', border: `1px solid ${done.invitation.emailSent ? '#10b981' : '#ef4444'}`, borderRadius: 8 }}>
+              <div className="row g8" style={{ alignItems: 'center' }}>
+                <Icon name={done.invitation.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation.emailSent ? '#16a34a' : '#ef4444' }} />
+                <span className="sm strong">
+                  {done.invitation.emailSent ? 'Invitation email delivered to personal email' : 'Email delivery failed'}
+                </span>
+              </div>
+              {done.invitation.emailError && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitation.emailError}</div>}
+            </div>
+          )}
+
+          {/* Onboarding link */}
+          {done.invitation?.onboardingLink && <div style={{ marginTop: 12, padding: '12px 14px', background: '#f0f7ff', border: '1px solid #bfdbfe', borderRadius: 8 }}>
             <div className="strong sm" style={{ marginBottom: 6, color: '#1e40af' }}>Onboarding Invitation Link</div>
             <div className="muted xs" style={{ marginBottom: 8 }}>Share this secure link with the employee (expires in 7 days):</div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>

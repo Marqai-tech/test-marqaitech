@@ -1561,16 +1561,80 @@ export async function POST(request: Request) {
 
       // ─── §4.4 — Send onboarding invitation if requested ───
       // The Add Employee form sends `sendInvitation` = 'now' | 'schedule' | 'later'.
-      // When 'now', we immediately create a secure expiring token invitation.
-      // When 'schedule', the invitation is created but marked to be sent later
-      //   (the form's inviteDate is recorded — a cron job would pick it up).
-      // When 'later' or not set, no invitation is sent (HR can send it later
-      //   from the Onboarding Tracker or Login Credentials page).
+      // When 'now': generate login credentials (username + temp password), create
+      //   a User account, send the invitation email to the personal email, and
+      //   create a secure expiring token for the onboarding portal.
+      // When 'schedule': same but the email is queued for later (cron picks it up).
+      // When 'later' or not set: no invitation is sent.
       const sendInvitation = String(body.sendInvitation || body.invite || 'later').toLowerCase();
-      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date } | null = null;
+      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string } | null = null;
       if ((sendInvitation === 'now' || sendInvitation === 'schedule') && isAuthed && decodedUserId) {
         try {
           const { createInvitation, transitionLifecycle, writeAuditLog } = await import('@/lib/employee-lifecycle');
+          const { hashPasswordFast } = await import('@/lib/auth');
+
+          // ─── BUG-09: Generate secure login credentials ───
+          // Generate a strong temporary password
+          const generateRandomPassword = (length = 12): string => {
+            const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            const lower = 'abcdefghijklmnopqrstuvwxyz';
+            const digits = '0123456789';
+            const special = '!@#$%&*';
+            const all = upper + lower + digits + special;
+            let pwd = '';
+            pwd += upper[Math.floor(Math.random() * upper.length)];
+            pwd += lower[Math.floor(Math.random() * lower.length)];
+            pwd += digits[Math.floor(Math.random() * digits.length)];
+            pwd += special[Math.floor(Math.random() * special.length)];
+            for (let i = pwd.length; i < length; i++) {
+              pwd += all[Math.floor(Math.random() * all.length)];
+            }
+            return pwd.split('').sort(() => Math.random() - 0.5).join('');
+          };
+
+          // Username = personal email (or official email if no personal email)
+          const username = personalEmail || email || '';
+          const tempPassword = generateRandomPassword();
+          const hashedPwd = await hashPasswordFast(tempPassword);
+
+          // ─── Create or update User account ───
+          let userAccount: { id: string } | null = null;
+          try {
+            // Check if user already exists with this email
+            const existingUser = await db.user.findUnique({ where: { email: username } });
+            if (existingUser) {
+              // Update password + reactivate
+              await db.user.update({
+                where: { id: existingUser.id },
+                data: { password: hashedPwd, status: 'active' },
+              });
+              userAccount = existingUser;
+            } else {
+              // Create new user
+              const newUser = await db.user.create({
+                data: {
+                  email: username,
+                  password: hashedPwd,
+                  name: `${firstName} ${lastName}`,
+                  role: role || 'employee',
+                  tenantId: auth?.tenantId || null,
+                  status: 'active',
+                },
+              });
+              userAccount = newUser;
+            }
+            // Link user to employee
+            if (userAccount) {
+              await db.employee.update({
+                where: { id: employee.id },
+                data: { userId: userAccount.id },
+              }).catch(() => { /* non-fatal */ });
+            }
+          } catch (userErr) {
+            console.error('[Employees POST] Failed to create user account (non-fatal):', userErr);
+          }
+
+          // ─── Create secure invitation token ───
           const { token, expiresAt } = await createInvitation(db, employee.id, {
             sentById: decodedUserId,
             sentByName: decodedEmail || null,
@@ -1586,7 +1650,7 @@ export async function POST(request: Request) {
             data: { status: invStatus, sentAt, deliveryStatus: sendInvitation === 'now' ? 'queued' : null },
           });
 
-          // Update employee credentialsStatus for back-compat
+          // Update employee credentialsStatus
           await db.employee.update({
             where: { id: employee.id },
             data: {
@@ -1605,12 +1669,100 @@ export async function POST(request: Request) {
             });
           } catch { /* non-fatal — employee might already be in invitation_sent */ }
 
+          // ─── BUG-10: Send the actual invitation email ───
+          let emailSent = false;
+          let emailError: string | undefined;
+          if (sendInvitation === 'now') {
+            try {
+              const origin = new URL(request.url).origin;
+              const loginUrl = `${origin}/login`;
+              const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
+              const tenantName = auth?.tenantId || (companyName || '3Boxes HRMS');
+
+              const emailHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f0fdf4;font-family:'Segoe UI',Tahoma,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f0fdf4;padding:32px 0;">
+<tr><td align="center">
+<table width="560" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,0.08);">
+<tr><td style="background:linear-gradient(135deg,#065f46 0%,#10b981 100%);padding:32px;text-align:center;">
+<h1 style="margin:0;color:#fff;font-size:24px;">Welcome to ${tenantName} HRMS</h1>
+</td></tr>
+<tr><td style="padding:28px;">
+<p style="font-size:16px;color:#065f46;font-weight:700;">Dear ${firstName} ${lastName},</p>
+<p style="font-size:14px;color:#334155;line-height:1.6;">Your employee record has been created. Please use the credentials below to log in to the Employee Self-Service portal and complete your onboarding profile.</p>
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#ecfdf5;border:1px solid #10b981;border-radius:10px;margin:16px 0;">
+<tr><td style="padding:16px 20px;">
+<p style="margin:0 0 10px;font-size:11px;font-weight:700;color:#065f46;text-transform:uppercase;letter-spacing:1px;">Your Login Credentials</p>
+<table cellpadding="0" cellspacing="0" width="100%">
+<tr><td style="padding:4px 0;font-size:13px;color:#64748b;width:100px;text-align:right;padding-right:12px;">Employee ID:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${employee.employeeId}</td></tr>
+<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Username:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${username}</td></tr>
+<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Password:</td><td style="padding:4px 0;"><span style="font-size:14px;color:#0f172a;font-weight:700;font-family:monospace;background:#d1fae5;padding:3px 10px;border-radius:6px;border:1px solid #10b981;">${tempPassword}</span></td></tr>
+</table>
+</td></tr>
+</table>
+<p style="font-size:13px;color:#64748b;margin:16px 0 8px;"><strong>Onboarding Link (valid for 7 days):</strong></p>
+<p style="font-size:13px;"><a href="${onboardingLink}" style="color:#10b981;word-break:break-all;">${onboardingLink}</a></p>
+<p style="font-size:13px;color:#64748b;margin:12px 0 8px;"><strong>Login URL:</strong></p>
+<p style="font-size:13px;"><a href="${loginUrl}" style="color:#10b981;">${loginUrl}</a></p>
+<div style="margin-top:20px;padding:12px 16px;background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;">
+<p style="margin:0;font-size:12px;color:#92400e;"><strong>Important:</strong> Please change your password after first login for security.</p>
+</div>
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body></html>`;
+
+              // Try to send via the email service
+              try {
+                const { sendEmail } = await import('@/lib/email');
+                const result = await sendEmail({
+                  to: personalEmail || email,
+                  subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                  html: emailHtml,
+                });
+                emailSent = result.success;
+                if (!result.success) {
+                  emailError = 'Email service failed to deliver';
+                }
+              } catch (emailSvcErr) {
+                console.warn('[Employees POST] sendEmail failed, trying sendTenantEmail:', emailSvcErr);
+                try {
+                  const { sendTenantEmail } = await import('@/lib/notification-channels');
+                  const result = await sendTenantEmail(db, auth?.tenantId || '', {
+                    to: personalEmail || email,
+                    subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                    html: emailHtml,
+                  });
+                  emailSent = result.success;
+                  if (!result.success) {
+                    emailError = result.error || 'Email delivery failed';
+                  }
+                } catch (altErr) {
+                  console.error('[Employees POST] All email methods failed:', altErr);
+                  emailError = 'Email delivery failed — credentials generated but email not sent';
+                }
+              }
+
+              // Update invitation delivery status
+              await db.employeeInvitation.update({
+                where: { token },
+                data: {
+                  deliveryStatus: emailSent ? 'delivered' : 'failed',
+                  deliveryError: emailError || null,
+                },
+              }).catch(() => { /* non-fatal */ });
+            } catch (emailErr) {
+              console.error('[Employees POST] Email sending failed:', emailErr);
+              emailError = 'Email sending failed';
+            }
+          }
+
           // Audit log
           await writeAuditLog(db, {
             userId: decodedUserId,
             action: 'EMPLOYEE_INVITATION_SENT',
             module: 'employees',
-            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${personalEmail || email}`,
+            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${personalEmail || email}${emailSent ? ' (email delivered)' : emailError ? ` (email failed: ${emailError})` : ''}`,
             targetEmployeeId: employee.id,
             reason: `Expires at ${expiresAt.toISOString()}`,
           });
@@ -1620,6 +1772,10 @@ export async function POST(request: Request) {
             token,
             onboardingLink: `${origin}/onboarding-portal?token=${token}`,
             expiresAt,
+            username,
+            password: tempPassword,
+            emailSent,
+            emailError,
           };
         } catch (invErr) {
           console.error('[Employees POST] Failed to send invitation (non-fatal):', invErr);

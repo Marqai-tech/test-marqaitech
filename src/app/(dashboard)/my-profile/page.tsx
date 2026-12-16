@@ -135,6 +135,7 @@ export default function MyProfilePage() {
         {tab === 'Assets' && <AssetsTab me={me} />}
       </div>
     </div>
+    </EssAccessGate>
   );
 }
 
@@ -190,7 +191,6 @@ function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
         </div>
       </div>
     </div>
-    </EssAccessGate>
   );
 }
 
