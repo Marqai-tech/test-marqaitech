@@ -62,14 +62,9 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   // still narrowed by per-item roles + the self-service path allowlist, and
   // every API scopes rows server-side.
   onboarding: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'it_admin', 'finance'],
-  // Onboarding 2 — new-hire operations after the preboarding handoff.
-  // HR Admin tier manages; HR read-only roles (hr_admin/company_hr_admin/
-  // hrhead) view; IT Admin works their own asset queue. In-module write
-  // actions are narrowed further server-side per route.
-  'onboarding-2': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'it_admin'],
   // New Onboarding — standalone module (continuation after preboarding).
-  // HR/admin tier manage the journey; managers see their joiners. Kept fully
-  // separate from the legacy onboarding / onboarding-2 modules.
+  // HR/admin tier manage the journey; managers see their joiners. (The old
+  // Onboarding 2 module was retired from the module registry.)
   'new-onboarding': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'],
   attendance: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   leave: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
@@ -224,7 +219,6 @@ export const TENANT_MODULE_WHITELIST: Record<string, string[]> = {
     // Talent
     'recruitment',
     'onboarding',
-    'onboarding-2',
     'new-onboarding',
     'preboarding',
     'appraisal',
@@ -329,16 +323,8 @@ export function isNavSectionEnabled(role: string, tenantSlug: string, moduleKey:
     return enabledModules.has('hr-letters') ||
       ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager', 'recruiter'].includes(role);
   }
-  // Onboarding 2 shipped after most tenants were provisioned — mirror the
-  // hr-letters fallback so the section is visible for its supported roles
-  // when the tenant has no explicit module override.
-  if (moduleKey === 'onboarding-2') {
-    if (!enabledModules) return true;
-    return enabledModules.has('onboarding-2') ||
-      ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'it_admin'].includes(role);
-  }
   // New Onboarding shipped after tenants were provisioned — mirror the
-  // onboarding-2 fallback so the module card is visible for its supported
+  // hr-letters fallback so the module card is visible for its supported
   // roles even without an explicit tenant module override.
   if (moduleKey === 'new-onboarding') {
     if (!enabledModules) return true;

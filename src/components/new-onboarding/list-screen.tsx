@@ -2,28 +2,33 @@
 
 /**
  * NEW ONBOARDING module — Screen: Employee Onboarding list (design image 2).
- * Breadcrumb + date scope, 7 stat cards, the 10-control filter panel,
- * sortable 13-column table with completion bars / status pills, pagination
- * and the full row Actions menu (View Profile, Assign Mentor, Assign Tasks,
- * Assign Buddy, Update Status, Extend Due Date, Send Reminder, View
- * Timeline, Close Onboarding) — every action writes through
- * /api/new-onboarding/actions and refreshes live data.
+ *
+ * Renders inside the app's dashboard shell. Breadcrumb + date scope, 7 stat
+ * cards, the filter panel (search, department — options from the Company
+ * module, job title — options from Requisition creation, reporting manager
+ * — scoped to the selected department, joining-date range and the four
+ * status filters), sortable 13-column table with completion bars / status
+ * pills, pagination and the full row Actions menu. Every filter applies
+ * server-side via /api/new-onboarding/employees; every action writes
+ * through /api/new-onboarding/actions and refreshes live data. The company
+ * itself comes from the global CompanySwitcher (fixed in the header), so
+ * there is no company dropdown here.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 import {
   FiSearch, FiCalendar, FiChevronDown, FiChevronLeft, FiChevronRight,
   FiEye, FiUserPlus, FiClipboard, FiRefreshCw, FiUsers, FiSend, FiClock, FiXCircle,
   FiHome, FiChevronRight as FiChevRight, FiFilter, FiSettings, FiShield, FiCheckCircle, FiFileText, FiMonitor, FiAlertTriangle,
 } from 'react-icons/fi';
 import { GraduationCap } from 'lucide-react';
-import { ModulePageFrame, TitleIcon } from './shell';
-import { StatCard, StatusPill, CompletionBar } from './bits';
+import { StatCard, StatusPill, CompletionBar, TitleIcon, getAuthHeaders } from './bits';
 
 type Employee = {
   id: string; onboardingId: string; employeeCode: string; name: string; email: string | null;
-  company: string; department: string; designation: string; joiningDate: string;
+  company: string; department: string; designation: string; jobTitle: string; joiningDate: string;
   reportingManager: string; buddyMentor: string | null; completion: number;
   pendingTasks: number; overdueTasks: number; status: string; statusLabel: string;
   offerStatus: string; documentStatus: string; verificationStatus: string;
@@ -36,13 +41,20 @@ type ListPayload = {
     totalOnboardings: number; avgOnboardingDays: number | null; tasksPending: number;
     documentsPending: number; itSetupPending: number; trainingPending: number; overdueTasks: number;
   };
-  facets: { companies: string[]; departments: string[]; jobTitles: string[]; managers: string[] };
+  facets: { departments: string[]; jobTitles: string[]; managers: string[] };
+};
+
+type FiltersPayload = {
+  departments: string[];
+  jobTitles: string[];
+  managers: string[];
+  employees: Array<{ id: string; name: string; employeeCode: string }>;
 };
 
 type DetailPayload = {
   employee: Employee & {
     pipelineStage: string; assetsAllocated: number; policyAcknowledged: boolean;
-    trainingCompleted: number; lastReminderAt: string | null;
+    trainingCompleted: number; lastReminderAt: string | null; mentorName: string | null;
   };
   tasks: Array<{ id: string; title: string; category: string; status: string; dueDate: string; completedAt: string | null; overdue: boolean }>;
   timeline: Array<{ id: string; action: string; detail: string | null; actor: string; createdAt: string }>;
@@ -76,6 +88,13 @@ const COLUMNS: Array<{ key: string; label: string; className?: string }> = [
 
 const DATE_PRESETS = ['Last 7 Days', 'Last 30 Days', 'Last 90 Days', 'All Time'];
 
+const STATUS_FILTERS = [
+  { key: 'offerStatus', label: 'Offer Status', icon: <FiSettings className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: [['accepted', 'Accepted'], ['pending', 'Pending'], ['sent', 'Sent']] },
+  { key: 'documentStatus', label: 'Document Status', icon: <FiFileText className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: [['pending', 'Pending'], ['submitted', 'Submitted'], ['verified', 'Verified']] },
+  { key: 'verificationStatus', label: 'Verification Status', icon: <FiShield className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: [['pending', 'Pending'], ['in_progress', 'In Progress'], ['verified', 'Verified']] },
+  { key: 'completionStatus', label: 'Completion Status', icon: <FiCheckCircle className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: [['not_started', 'Not Started'], ['in_progress', 'In Progress'], ['completed', 'Completed']] },
+] as const;
+
 // Default task due date (7 days out) — computed once at module load, not during render.
 const DEFAULT_TASK_DUE = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
 
@@ -87,6 +106,7 @@ export function NewOnboardingList() {
   const router = useRouter();
   const sp = useSearchParams();
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const scopeQuery = useCompanyContextStore(s => s.scopeQuery);
 
   const [data, setData] = useState<ListPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -95,10 +115,13 @@ export function NewOnboardingList() {
   const [sortDir, setSortDir] = useState(sp.get('sortDir') || 'asc');
   const [datePreset, setDatePreset] = useState<string | null>(null);
 
+  // dropdown option pools — live from /api/new-onboarding/filters
+  const [options, setOptions] = useState<FiltersPayload | null>(null);
+
   // draft filters (applied on "Apply")
   const [draft, setDraft] = useState({
     q: sp.get('q') || '',
-    company: '', department: sp.get('department') || '', jobTitle: '', manager: '',
+    department: sp.get('department') || '', jobTitle: sp.get('jobTitle') || '', manager: '',
     dateFrom: '', dateTo: '',
     offerStatus: sp.get('offerStatus') || '', documentStatus: sp.get('documentStatus') || '',
     verificationStatus: sp.get('verificationStatus') || '', completionStatus: sp.get('completionStatus') || '',
@@ -121,7 +144,6 @@ export function NewOnboardingList() {
   const queryString = useMemo(() => {
     const params = new URLSearchParams();
     if (applied.q) params.set('q', applied.q);
-    if (applied.company) params.set('company', applied.company);
     if (applied.department) params.set('department', applied.department);
     if (applied.jobTitle) params.set('jobTitle', applied.jobTitle);
     if (applied.manager) params.set('manager', applied.manager);
@@ -140,7 +162,11 @@ export function NewOnboardingList() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/new-onboarding/employees?${queryString}`, { cache: 'no-store' });
+      const sq = scopeQuery();
+      const res = await fetch(`/api/new-onboarding/employees?${queryString}${sq ? `&${sq}` : ''}`, {
+        headers: getAuthHeaders(),
+        cache: 'no-store',
+      });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || 'Failed to load onboarding list');
       setData(payload);
@@ -149,9 +175,36 @@ export function NewOnboardingList() {
     } finally {
       setLoading(false);
     }
-  }, [queryString]);
+  }, [queryString, scopeQuery]);
+
+  // dropdown options (departments / job titles / managers / assign targets)
+  const loadOptions = useCallback(async (department: string) => {
+    try {
+      const sq = scopeQuery();
+      const params = new URLSearchParams();
+      if (department) params.set('department', department);
+      if (sq) params.set('companyId', new URLSearchParams(sq).get('companyId') || '');
+      const res = await fetch(`/api/new-onboarding/filters?${params.toString()}`, {
+        headers: getAuthHeaders(),
+        cache: 'no-store',
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(payload.error || 'Failed to load filter options');
+      setOptions(prev => (prev ? { ...prev, managers: payload.managers } : payload));
+    } catch {
+      /* options are non-critical — the panel still works with list facets */
+    }
+  }, [scopeQuery]);
 
   useEffect(() => { const t = setTimeout(() => { void load(); }, 0); return () => clearTimeout(t); }, [load]);
+  useEffect(() => { const t = setTimeout(() => { void loadOptions(''); }, 0); return () => clearTimeout(t); }, [loadOptions]);
+
+  // department changed → refresh the manager options (managers are scoped
+  // to the selected department) and clear a stale manager selection
+  const onDepartmentChange = (department: string) => {
+    setDraft(d => ({ ...d, department, manager: '' }));
+    void loadOptions(department);
+  };
 
   const applyFilters = () => {
     setApplied({ ...draft });
@@ -161,7 +214,7 @@ export function NewOnboardingList() {
 
   const clearFilters = () => {
     const empty = {
-      q: '', company: '', department: '', jobTitle: '', manager: '',
+      q: '', department: '', jobTitle: '', manager: '',
       dateFrom: '', dateTo: '', offerStatus: '', documentStatus: '', verificationStatus: '', completionStatus: '',
     };
     setDraft(empty);
@@ -180,7 +233,6 @@ export function NewOnboardingList() {
       const from = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
       setDraft(d => ({ ...d, dateFrom: from, dateTo: new Date().toISOString().slice(0, 10) }));
     }
-    setPage(1);
   };
 
   const toggleSort = (key: string) => {
@@ -195,7 +247,7 @@ export function NewOnboardingList() {
     try {
       const res = await fetch('/api/new-onboarding/actions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify(body),
       });
       const payload = await res.json();
@@ -222,15 +274,19 @@ export function NewOnboardingList() {
     };
   }, [data]);
 
+  const departments = options?.departments || data?.facets.departments || [];
+  const jobTitles = options?.jobTitles || data?.facets.jobTitles || [];
+  const managers = options?.managers || data?.facets.managers || [];
+
   return (
-    <ModulePageFrame className="space-y-4">
+    <div className="space-y-4">
       {/* ── Breadcrumb + date scope ── */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[12px] font-medium">
           <FiHome className="h-3.5 w-3.5 text-[#0E9F6E]" />
-          <button type="button" onClick={() => router.push('/new-onboarding')} className="text-[#0E9F6E] hover:underline">Home</button>
+          <button type="button" onClick={() => router.push('/home')} className="text-[#0E9F6E] hover:underline">Home</button>
           <FiChevRight className="h-3 w-3 text-slate-300" />
-          <span className="text-[#0E9F6E]">Onboarding</span>
+          <button type="button" onClick={() => router.push('/new-onboarding')} className="text-[#0E9F6E] hover:underline">Onboarding</button>
           <FiChevRight className="h-3 w-3 text-slate-300" />
           <span className="font-bold text-[#12293E]">Employee Onboarding</span>
         </nav>
@@ -270,12 +326,13 @@ export function NewOnboardingList() {
 
       {/* ── Filter panel ── */}
       <section className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-4 shadow-[0_1px_3px_rgba(15,42,60,0.05)]">
-        <div className="grid gap-3 lg:grid-cols-6">
-          <div className="lg:col-span-2">
-            <label className="mb-1 block text-[10px] font-medium text-slate-400">Search</label>
+        <div className="grid gap-3 lg:grid-cols-12">
+          <div className="lg:col-span-3">
+            <label htmlFor="no-search" className="mb-1 block text-[10px] font-medium text-slate-400">Search</label>
             <div className="relative">
               <FiSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
+                id="no-search"
                 value={draft.q}
                 onChange={e => setDraft(d => ({ ...d, q: e.target.value }))}
                 onKeyDown={e => { if (e.key === 'Enter') applyFilters(); }}
@@ -284,70 +341,96 @@ export function NewOnboardingList() {
               />
             </div>
           </div>
-          {([
-            { key: 'company', label: 'Company', icon: <FiHome className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: data?.facets.companies || [], placeholder: 'All Companies' },
-            { key: 'department', label: 'Department', icon: <FiUsers className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: data?.facets.departments || [], placeholder: 'All Departments' },
-            { key: 'jobTitle', label: 'Job Title', icon: <FiClipboard className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: data?.facets.jobTitles || [], placeholder: 'All Job Titles' },
-            { key: 'manager', label: 'Reporting Manager', icon: <FiUsers className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: data?.facets.managers || [], placeholder: 'All Managers' },
-          ] as const).map(f => (
-            <div key={f.key}>
-              <label className="mb-1 block text-[10px] font-medium text-slate-400">{f.label}</label>
-              <div className="relative">
-                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2">{f.icon}</span>
-                <select
-                  value={draft[f.key]}
-                  onChange={e => setDraft(d => ({ ...d, [f.key]: e.target.value }))}
-                  className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
-                >
-                  <option value="">{f.placeholder}</option>
-                  {f.options.map(o => <option key={o} value={o}>{o}</option>)}
-                </select>
-                <FiChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="mt-3 grid gap-3 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]">
-          <div>
-            <label className="mb-1 block text-[10px] font-medium text-slate-400">Joining Date</label>
+          <div className="lg:col-span-2">
+            <label htmlFor="no-dept" className="mb-1 block text-[10px] font-medium text-slate-400">Department</label>
             <div className="relative">
-              <FiCalendar className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
+              <FiUsers className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
               <select
-                value={draft.dateFrom ? (datePreset || 'custom') : ''}
-                onChange={e => {
-                  const v = e.target.value;
-                  if (v === '' || v === 'All Time') { setDraft(d => ({ ...d, dateFrom: '', dateTo: '' })); if (v === 'All Time') setDatePreset('All Time'); else setDatePreset(null); }
-                  else { setPreset(v); }
-                }}
-                className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981]"
+                id="no-dept"
+                value={draft.department}
+                onChange={e => onDepartmentChange(e.target.value)}
+                className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
               >
-                <option value="">Select Date Range</option>
-                <option value="Last 7 Days">Last 7 Days</option>
-                <option value="Last 30 Days">Last 30 Days</option>
-                <option value="Last 90 Days">Last 90 Days</option>
-                <option value="All Time">All Time</option>
+                <option value="">All Departments</option>
+                {departments.map(o => <option key={o} value={o}>{o}</option>)}
               </select>
               <FiChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             </div>
           </div>
-          {([
-            { key: 'offerStatus', label: 'Offer Status', placeholder: 'All Status', icon: <FiSettings className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: ['accepted', 'pending', 'sent'] },
-            { key: 'documentStatus', label: 'Document Status', placeholder: 'All Status', icon: <FiFileText className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: ['pending', 'submitted', 'verified'] },
-            { key: 'verificationStatus', label: 'Verification Status', placeholder: 'All Status', icon: <FiShield className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: ['pending', 'in_progress', 'verified'] },
-            { key: 'completionStatus', label: 'Completion Status', placeholder: 'All Status', icon: <FiCheckCircle className="h-3.5 w-3.5 text-[#0E9F6E]" />, options: ['in_progress', 'awaiting_manager', 'awaiting_integration', 'completed', 'on_hold'] },
-          ] as const).map(f => (
+          <div className="lg:col-span-2">
+            <label htmlFor="no-title" className="mb-1 block text-[10px] font-medium text-slate-400">Job Title</label>
+            <div className="relative">
+              <FiClipboard className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
+              <select
+                id="no-title"
+                value={draft.jobTitle}
+                onChange={e => setDraft(d => ({ ...d, jobTitle: e.target.value }))}
+                className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
+              >
+                <option value="">All Job Titles</option>
+                {jobTitles.map(o => <option key={o} value={o}>{o}</option>)}
+              </select>
+              <FiChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            </div>
+          </div>
+          <div className="lg:col-span-2">
+            <label htmlFor="no-mgr" className="mb-1 block text-[10px] font-medium text-slate-400">Reporting Manager</label>
+            <div className="relative">
+              <FiUsers className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
+              <select
+                id="no-mgr"
+                value={draft.manager}
+                onChange={e => setDraft(d => ({ ...d, manager: e.target.value }))}
+                className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
+              >
+                <option value="">{draft.department ? 'All Department Managers' : 'All Managers'}</option>
+                {managers.map(o => <option key={o} value={o}>{o}</option>)}
+              </select>
+              <FiChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            </div>
+          </div>
+          <div className="lg:col-span-3">
+            <label className="mb-1 block text-[10px] font-medium text-slate-400">Joining Date</label>
+            <div className="flex items-center gap-1.5">
+              <div className="relative min-w-0 flex-1">
+                <FiCalendar className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
+                <input
+                  type="date"
+                  aria-label="Joining date from"
+                  value={draft.dateFrom}
+                  onChange={e => setDraft(d => ({ ...d, dateFrom: e.target.value }))}
+                  className="h-10 w-full min-w-0 rounded-lg border border-slate-200 bg-white pl-8 pr-1.5 text-[11px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981]"
+                />
+              </div>
+              <span className="shrink-0 text-[10px] font-bold text-slate-400">→</span>
+              <div className="relative min-w-0 flex-1">
+                <FiCalendar className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
+                <input
+                  type="date"
+                  aria-label="Joining date to"
+                  value={draft.dateTo}
+                  onChange={e => setDraft(d => ({ ...d, dateTo: e.target.value }))}
+                  className="h-10 w-full min-w-0 rounded-lg border border-slate-200 bg-white pl-8 pr-1.5 text-[11px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981]"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3 grid gap-3 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]">
+          {STATUS_FILTERS.map(f => (
             <div key={f.key}>
-              <label className="mb-1 block text-[10px] font-medium text-slate-400">{f.label}</label>
+              <label htmlFor={`no-${f.key}`} className="mb-1 block text-[10px] font-medium text-slate-400">{f.label}</label>
               <div className="relative">
                 <FiFilter className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#0E9F6E]" />
                 <select
+                  id={`no-${f.key}`}
                   value={draft[f.key]}
                   onChange={e => setDraft(d => ({ ...d, [f.key]: e.target.value }))}
                   className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-9 pr-8 text-[12px] font-semibold text-slate-700 outline-none transition focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
                 >
-                  <option value="">{f.placeholder}</option>
-                  {f.options.map(o => <option key={o} value={o}>{o.replace(/_/g, ' ')}</option>)}
+                  <option value="">All Status</option>
+                  {f.options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
                 <FiChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               </div>
@@ -430,24 +513,24 @@ export function NewOnboardingList() {
         <div className="overflow-x-auto">
           <table className="w-full table-fixed border-collapse text-left">
             <colgroup>
-              <col style={{ width: '7.1%' }} />
-              <col style={{ width: '5.9%' }} />
-              <col style={{ width: '7.7%' }} />
-              <col style={{ width: '6.5%' }} />
-              <col style={{ width: '9.4%' }} />
-              <col style={{ width: '7.1%' }} />
-              <col style={{ width: '7.4%' }} />
-              <col style={{ width: '7.4%' }} />
-              <col style={{ width: '7.8%' }} />
-              <col style={{ width: '6.8%' }} />
+              <col style={{ width: '8%' }} />
+              <col style={{ width: '5.8%' }} />
+              <col style={{ width: '7.6%' }} />
+              <col style={{ width: '6.3%' }} />
+              <col style={{ width: '9%' }} />
               <col style={{ width: '7%' }} />
-              <col style={{ width: '11.8%' }} />
-              <col style={{ width: '8.1%' }} />
+              <col style={{ width: '7.3%' }} />
+              <col style={{ width: '7.3%' }} />
+              <col style={{ width: '7.6%' }} />
+              <col style={{ width: '6.6%' }} />
+              <col style={{ width: '6.8%' }} />
+              <col style={{ width: '12.7%' }} />
+              <col style={{ width: '8%' }} />
             </colgroup>
             <thead>
               <tr className="bg-slate-50">
                 {COLUMNS.map(col => (
-                  <th key={col.key} className={`whitespace-nowrap border-b border-slate-200 px-3 py-2.5 text-[10.5px] font-bold uppercase tracking-wide text-slate-500 ${col.className || ''}`}>
+                  <th key={col.key} className={`whitespace-nowrap border-b border-slate-200 px-1.5 py-2.5 text-[10px] font-bold uppercase tracking-tight text-slate-500 ${col.className || ''}`}>
                     {col.key === 'actions' ? (
                       <span className="inline-flex items-center gap-1">Actions <FiChevronDown className="h-3 w-3" /></span>
                     ) : (
@@ -478,16 +561,16 @@ export function NewOnboardingList() {
               ) : (
                 data.employees.map(emp => (
                   <tr key={emp.id} className="border-b border-slate-100 transition hover:bg-emerald-50/30">
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-semibold text-[#12293E]">{emp.onboardingId}</td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600">{emp.employeeCode}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-semibold text-[#12293E]" title={emp.onboardingId}>{emp.onboardingId}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={emp.employeeCode}>{emp.employeeCode}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2" title={emp.name}>
                       <span className="text-[11px] text-[#12293E]">{emp.name}</span>
                     </td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600">{emp.department}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={emp.department}>{emp.department}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={emp.designation}>{emp.designation}</td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600">{fmtDate(emp.joiningDate)}</td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600">{emp.reportingManager}</td>
-                    <td className="whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600">{emp.buddyMentor || '—'}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={fmtDate(emp.joiningDate)}>{fmtDate(emp.joiningDate)}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={emp.reportingManager}>{emp.reportingManager}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-normal text-slate-600" title={emp.buddyMentor || undefined}>{emp.buddyMentor || '—'}</td>
                     <td className="whitespace-nowrap px-2 py-2"><CompletionBar value={emp.completion} /></td>
                     <td className="whitespace-nowrap px-2 py-2 text-center text-[11px] font-semibold text-slate-600">{emp.pendingTasks}</td>
                     <td className="whitespace-nowrap px-2 py-2 text-center text-[11px] font-semibold text-slate-600">
@@ -544,6 +627,7 @@ export function NewOnboardingList() {
           busy={busy}
           onClose={() => setModal(null)}
           runAction={runAction}
+          employees={options?.employees || []}
         />
       )}
 
@@ -551,22 +635,23 @@ export function NewOnboardingList() {
       <span className="sr-only" aria-live="polite">
         {`${statusCounts.inProgress} in progress, ${statusCounts.completed} completed on this page`}
       </span>
-    </ModulePageFrame>
+    </div>
   );
 }
 
 // ═══════════════ Modals ═══════════════
 
 function ListModals({
-  modal, busy, onClose, runAction,
+  modal, busy, onClose, runAction, employees,
 }: {
   modal: NonNullable<ModalState>;
   busy: boolean;
   onClose: () => void;
   runAction: (body: Record<string, unknown>) => Promise<void>;
+  employees: Array<{ id: string; name: string; employeeCode: string }>;
 }) {
   const [detail, setDetail] = useState<DetailPayload | null>(null);
-  const [name, setName] = useState(modal.type === 'assign' ? (modal.employee.buddyMentor || '') : '');
+  const [pick, setPick] = useState('');
   const [taskTitle, setTaskTitle] = useState('');
   const [taskCategory, setTaskCategory] = useState('document');
   const [taskDue, setTaskDue] = useState(DEFAULT_TASK_DUE);
@@ -576,7 +661,7 @@ function ListModals({
   useEffect(() => {
     if (modal.type === 'profile' || modal.type === 'timeline') {
       let cancelled = false;
-      fetch(`/api/new-onboarding/employees/${modal.employee.id}`, { cache: 'no-store' })
+      fetch(`/api/new-onboarding/employees/${modal.employee.id}`, { headers: getAuthHeaders(), cache: 'no-store' })
         .then(r => r.json())
         .then(p => { if (!cancelled) setDetail(p); })
         .catch(() => toast.error('Could not load record'));
@@ -600,21 +685,32 @@ function ListModals({
           {modal.type === 'assign' && (
             <div className="space-y-3.5">
               <p className="text-[12.5px] text-slate-500">
-                Assign a {modal.kind === 'mentor' ? 'mentor' : 'buddy'} to <span className="font-semibold text-[#12293E]">{modal.employee.name}</span> ({modal.employee.onboardingId})
+                Assign a {modal.kind === 'mentor' ? 'mentor' : 'Day-1 buddy'} to <span className="font-semibold text-[#12293E]">{modal.employee.name}</span> ({modal.employee.onboardingId})
               </p>
               <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-500">Name</label>
-                <input
-                  value={name}
-                  onChange={e => setName(e.target.value)}
-                  placeholder={`e.g. ${modal.employee.reportingManager}`}
-                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] outline-none focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
-                />
+                <label htmlFor="no-assign-pick" className="mb-1 block text-[11px] font-semibold text-slate-500">
+                  {modal.kind === 'mentor' ? 'Mentor (employee)' : 'Buddy (employee)'}
+                </label>
+                <select
+                  id="no-assign-pick"
+                  value={pick}
+                  onChange={e => setPick(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] font-semibold text-slate-700 outline-none focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/15"
+                >
+                  <option value="">Select an employee…</option>
+                  {employees.map(o => (
+                    <option key={o.id} value={o.id}>{o.name} ({o.employeeCode})</option>
+                  ))}
+                </select>
               </div>
               <button
                 type="button"
-                disabled={busy || !name.trim()}
-                onClick={() => void runAction({ action: modal.kind === 'mentor' ? 'assign_mentor' : 'assign_buddy', employeeId: modal.employee.id, name: name.trim() })}
+                disabled={busy || !pick}
+                onClick={() => void runAction({
+                  action: modal.kind === 'mentor' ? 'assign_mentor' : 'assign_buddy',
+                  employeeId: modal.employee.id,
+                  [modal.kind === 'mentor' ? 'mentorEmployeeId' : 'buddyEmployeeId']: pick,
+                })}
                 className="h-10 w-full rounded-lg bg-gradient-to-r from-[#0E9F6E] to-[#10B981] text-[13px] font-semibold text-white shadow-md shadow-emerald-600/25 transition hover:brightness-105 disabled:opacity-50"
               >
                 {busy ? 'Saving…' : `Assign ${modal.kind === 'mentor' ? 'Mentor' : 'Buddy'}`}
@@ -627,8 +723,9 @@ function ListModals({
                 Assign an onboarding task to <span className="font-semibold text-[#12293E]">{modal.employee.name}</span>
               </p>
               <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-500">Task title</label>
+                <label htmlFor="no-task-title" className="mb-1 block text-[11px] font-semibold text-slate-500">Task title</label>
                 <input
+                  id="no-task-title"
                   value={taskTitle}
                   onChange={e => setTaskTitle(e.target.value)}
                   placeholder="e.g. Submit PAN card"
@@ -637,18 +734,19 @@ function ListModals({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1 block text-[11px] font-semibold text-slate-500">Category</label>
-                  <select value={taskCategory} onChange={e => setTaskCategory(e.target.value)} className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] outline-none focus:border-[#10B981]">
+                  <label htmlFor="no-task-cat" className="mb-1 block text-[11px] font-semibold text-slate-500">Category</label>
+                  <select id="no-task-cat" value={taskCategory} onChange={e => setTaskCategory(e.target.value)} className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] outline-none focus:border-[#10B981]">
                     <option value="document">Document</option>
                     <option value="training">Training</option>
                     <option value="policy">Policy</option>
                     <option value="it_setup">IT Setup</option>
+                    <option value="assets">Assets</option>
                     <option value="other">Other</option>
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-semibold text-slate-500">Due date</label>
-                  <input type="date" value={taskDue} onChange={e => setTaskDue(e.target.value)} className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] outline-none focus:border-[#10B981]" />
+                  <label htmlFor="no-task-due" className="mb-1 block text-[11px] font-semibold text-slate-500">Due date</label>
+                  <input id="no-task-due" type="date" value={taskDue} onChange={e => setTaskDue(e.target.value)} className="h-10 w-full rounded-lg border border-slate-200 px-3 text-[13px] outline-none focus:border-[#10B981]" />
                 </div>
               </div>
               <button
@@ -796,7 +894,8 @@ function ProfileBody({ detail }: { detail: DetailPayload | null }) {
         {row('Company', e.company)}
         {row('Date of Joining', fmtDate(e.joiningDate))}
         {row('Reporting Manager', e.reportingManager)}
-        {row('Buddy/Mentor', e.buddyMentor)}
+        {row('Buddy', e.buddyMentor)}
+        {row('Mentor', e.mentorName)}
         {row('Completion', `${e.completion}%`)}
         {row('Offer Status', e.offerStatus)}
         {row('Document Status', e.documentStatus)}
@@ -837,8 +936,10 @@ function TimelineBody({ detail }: { detail: DetailPayload | null }) {
         <div key={ev.id} className="relative pb-4">
           <span className="absolute -left-[18px] top-1 h-3 w-3 rounded-full border-2 border-white bg-[#10B981] shadow" />
           <div className="text-[12.5px] font-bold text-[#12293E]">{ev.action}</div>
-          {ev.detail && <div className="mt-0.5 text-[11.5px] text-slate-500">{ev.detail}</div>}
-          <div className="mt-0.5 text-[10.5px] font-medium text-slate-400">{ev.actor} · {new Date(ev.createdAt).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+          {ev.detail && <div className="text-[11.5px] text-slate-500">{ev.detail}</div>}
+          <div className="mt-0.5 text-[10.5px] font-medium text-slate-400">
+            {ev.actor} · {new Date(ev.createdAt).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+          </div>
         </div>
       ))}
     </div>

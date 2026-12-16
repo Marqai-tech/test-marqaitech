@@ -4,8 +4,28 @@
  * NEW ONBOARDING module — shared visual widgets built to match the approved
  * dashboard designs: SVG donuts, vertical bar chart, weekly line chart,
  * stacked pipeline bar, stat cards, dark-header section cards, status pills.
+ * Also exports the session-auth fetch headers (same per-tab token storage
+ * convention as every other module) and the title icon tile.
  */
 import type { ReactNode } from 'react';
+import { FiUsers, FiGrid, FiUser, FiCheckSquare, FiFileText } from 'react-icons/fi';
+
+/** Auth headers for the module's API calls (Bearer token from session storage). */
+export function getAuthHeaders(): HeadersInit {
+  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+}
+
+/** Small green icon tile used beside page titles. */
+export function TitleIcon({ icon }: { icon: 'people' | 'grid' | 'user' | 'check' | 'file' }) {
+  const map = { people: FiUsers, grid: FiGrid, user: FiUser, check: FiCheckSquare, file: FiFileText };
+  const IconC = map[icon];
+  return (
+    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#0E9F6E] to-[#10B981] text-white shadow-md shadow-emerald-600/25">
+      <IconC className="h-5 w-5" />
+    </div>
+  );
+}
 
 // ─── Stat card (dashboard + list screens) ───
 export function StatCard({

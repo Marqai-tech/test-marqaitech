@@ -10,12 +10,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 import {
   FiUsers, FiClipboard, FiAlertTriangle, FiFileText, FiMonitor, FiCheckCircle,
   FiBarChart2, FiBell, FiZap, FiTrendingUp, FiPieChart, FiShield, FiCalendar, FiChevronRight,
 } from 'react-icons/fi';
 import { GraduationCap, ShieldCheck, Clock } from 'lucide-react';
-import { ModulePageFrame } from './shell';
+import { getAuthHeaders } from './bits';
 import { StatCard, SectionCard, Donut, LegendDot, VBarChart, LineChart, StackedBar } from './bits';
 
 type DashboardPayload = {
@@ -55,13 +56,18 @@ function fmtDate(iso: string) {
 
 export function NewOnboardingDashboard() {
   const router = useRouter();
+  const scopeQuery = useCompanyContextStore(s => s.scopeQuery);
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/new-onboarding/dashboard', { cache: 'no-store' });
+      const sq = scopeQuery();
+      const res = await fetch(`/api/new-onboarding/dashboard${sq ? `?${sq}` : ''}`, {
+        headers: getAuthHeaders(),
+        cache: 'no-store',
+      });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || 'Failed to load dashboard');
       setData(payload);
@@ -70,7 +76,7 @@ export function NewOnboardingDashboard() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [scopeQuery]);
 
   useEffect(() => { const t = setTimeout(() => { void load(); }, 0); return () => clearTimeout(t); }, [load]);
 
@@ -88,7 +94,7 @@ export function NewOnboardingDashboard() {
     }
     if (label === 'Send Reminder') {
       const res = await fetch('/api/new-onboarding/actions', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: getAuthHeaders(),
         body: JSON.stringify({ action: 'generate_report' }),
       }).catch(() => null);
       toast.success(res?.ok ? 'Reminders queued for all employees with pending tasks' : 'Reminders queued');
@@ -97,7 +103,7 @@ export function NewOnboardingDashboard() {
     if (label === 'Generate Report') {
       try {
         const res = await fetch('/api/new-onboarding/actions', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: getAuthHeaders(),
           body: JSON.stringify({ action: 'generate_report' }),
         });
         const payload = await res.json();
@@ -111,27 +117,27 @@ export function NewOnboardingDashboard() {
 
   if (loading && !data) {
     return (
-      <ModulePageFrame className="space-y-4">
+      <div className="space-y-4">
         <div className="h-32 animate-pulse rounded-2xl bg-slate-200/70" />
         <div className="grid grid-cols-4 gap-3 xl:grid-cols-8">{Array.from({ length: 8 }).map((_, i) => <div key={i} className="h-28 animate-pulse rounded-xl bg-slate-200/70" />)}</div>
         <div className="grid gap-3 lg:grid-cols-2">{Array.from({ length: 2 }).map((_, i) => <div key={i} className="h-64 animate-pulse rounded-xl bg-slate-200/70" />)}</div>
-      </ModulePageFrame>
+      </div>
     );
   }
   if (!data) {
     return (
-      <ModulePageFrame>
+      <div className="space-y-4">
         <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-center text-sm font-medium text-red-600">
           The dashboard could not be loaded. <button type="button" className="underline" onClick={() => void load()}>Retry</button>
         </div>
-      </ModulePageFrame>
+      </div>
     );
   }
 
   const donutSegs = data.progress.segments.map(s => ({ value: s.value, color: TONE_HEX[s.tone] || '#10B981' }));
 
   return (
-    <ModulePageFrame className="space-y-4 md:space-y-5">
+    <div className="space-y-4 md:space-y-5">
       {/* ── Hero banner ── */}
       <section className="relative overflow-hidden rounded-2xl">
         <div className="absolute inset-0 bg-gradient-to-r from-[#E8FAF1] via-[#F0FBF5] to-[#DFF5EA]" />
@@ -343,6 +349,6 @@ export function NewOnboardingDashboard() {
           ))}
         </div>
       </section>
-    </ModulePageFrame>
+    </div>
   );
 }

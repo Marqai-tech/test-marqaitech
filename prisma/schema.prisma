@@ -10127,6 +10127,18 @@ model NewOnboardingEmployee {
   joiningDate       DateTime
   reportingManager  String
   buddyMentor       String?
+  // ─── Live pipeline wiring (recruitment → preboarding → onboarding) ───
+  // PreboardingCandidate (status='joined') this onboarding record was
+  // auto-created from — the join key of the pipeline. Null only on legacy
+  // static rows (which the sync removes).
+  preboardingCandidateId String? @unique
+  // Canonical Employee.id of the joined hire.
+  employeeRecordId       String?
+  // Department.id the employee belongs to (name mirror kept in `department`).
+  departmentId           String?
+  // Mentor (separate from the Day-1 buddy) — canonical Employee.id + name.
+  mentorEmployeeId       String?
+  mentorName             String?
   // 0-100
   completion        Int      @default(0)
   pendingTasks      Int      @default(0)
@@ -10171,6 +10183,9 @@ model NewOnboardingTask {
   status      String   @default("pending")
   dueDate     DateTime
   completedAt DateTime?
+  // Canonical OnboardingTask.id this task mirrors (created by the
+  // preboarding -> joined cascade). Null for module-assigned custom tasks.
+  sourceTaskId String? @unique
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

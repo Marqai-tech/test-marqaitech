@@ -629,24 +629,7 @@ export const navSections: NavSection[] = [
     ],
   },
 
-  // ─── 9c. ONBOARDING 2 MODULE (new-hire operations after the preboarding
-  // handoff — assets, manager & buddy, policies, BGV cases) ───
-  {
-    key: 'onboarding-2',
-    label: 'Onboarding 2',
-    sectionIcon: FiUserCheck,
-    sectionColor: C.onboarding,
-    description: 'New-hire operations after the preboarding handoff',
-    items: [
-      { label: 'Onboarding 2 Dashboard', href: '/onboarding-2', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
-      { label: 'Assets & IT', href: '/onboarding-2/assets', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
-      { label: 'Manager & Buddy', href: '/onboarding-2/manager-buddy', icon: <FiHeart className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
-      { label: 'Policies', href: '/onboarding-2/policies', icon: <FiCheckCircle className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
-      { label: 'BGV Cases', href: '/onboarding-2/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding-2', isNew: true },
-    ],
-  },
-
-  // ─── 9d. NEW ONBOARDING MODULE (standalone — continuation after the
+  // ─── 9c. NEW ONBOARDING MODULE (standalone — continuation after the
   // preboarding handoff. Employees who finish preboarding start their
   // onboarding journey here. Completely separate from the legacy
   // Onboarding / Onboarding 2 modules per the owner's directive.) ───
@@ -658,10 +641,7 @@ export const navSections: NavSection[] = [
     description: 'Onboarding journey after preboarding completion',
     items: [
       { label: 'Onboarding Dashboard', href: '/new-onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
-      { label: 'Employee Onboarding', href: '/new-onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
-      { label: 'Candidates', href: '/new-onboarding/candidates', icon: <FiUser className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
-      { label: 'Onboarding Tasks', href: '/new-onboarding/tasks', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
-      { label: 'Onboarding Reports', href: '/new-onboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
+      { label: 'Onboarding List', href: '/new-onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'new-onboarding', isNew: true },
     ],
   },
 
@@ -1142,7 +1122,7 @@ export const MODULE_GROUPS: ModuleGroup[] = [
     groupLabel: 'Talent',
     groupDescription: 'Recruitment, onboarding, preboarding, vendor mgmt & learning',
     groupIcon: FiUserPlus,
-    sections: navSections.filter(s => ['recruitment', 'onboarding', 'onboarding-2', 'new-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
+    sections: navSections.filter(s => ['recruitment', 'onboarding', 'new-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
   },
   {
     groupLabel: 'Operations',
