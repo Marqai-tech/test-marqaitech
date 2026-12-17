@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import {
   FiUpload,
   FiDownload,
@@ -9,12 +9,14 @@ import {
   FiXCircle,
   FiAlertCircle,
   FiUsers,
-  FiBriefcase,
   FiUserCheck,
   FiGlobe,
-  FiCalendar,
-  FiDollarSign,
   FiX,
+  FiEye,
+  FiRefreshCw,
+  FiHome,
+  FiBriefcase,
+  FiDatabase,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
@@ -33,9 +35,40 @@ interface ImportError {
 interface ImportResult {
   success: number;
   failed: number;
+  created?: number;
+  updated?: number;
   errors: ImportError[];
   total: number;
   module: string;
+  companyName?: string | null;
+}
+
+interface ImportCompany {
+  id: string;
+  name: string;
+  code: string | null;
+  status: string;
+  employeeCount: number;
+  isPrimary: boolean;
+}
+
+interface ReviewRow {
+  row: number;
+  status: 'new' | 'update' | 'error';
+  fields: Record<string, string>;
+  company: { id: string; name: string; matchedFrom: 'row' | 'selected' } | null;
+  companyRaw: string | null;
+  dbMatch: { department: string | null; designation: string | null; existingName: string | null };
+  messages: string[];
+}
+
+interface PreviewResult {
+  module: string;
+  total: number;
+  companyId: string;
+  companyName: string;
+  summary: { new: number; update: number; error: number };
+  rows: ReviewRow[];
 }
 
 /* ──────────────────────────────────────────────
@@ -51,6 +84,14 @@ const modules = [
   // The Bulk Import page now lives at /employees/bulk-import (Employee module)
   // so only employee-related entities are listed here.
 ];
+
+// Columns shown in the review table, per module (keys map into ReviewRow.fields)
+const REVIEW_COLUMNS: Record<string, string[]> = {
+  employees: ['Employee ID', 'Name', 'Email', 'Department', 'Designation'],
+  departments: ['Name', 'Code'],
+  designations: ['Title', 'Department', 'Grade'],
+  branches: ['Name', 'Code', 'City'],
+};
 
 /* ──────────────────────────────────────────────
    Auth Helper
@@ -72,7 +113,43 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  /* ── Company scope (default = the logged-in admin's own company; ALL their
+        companies when the employee record is mapped to several) ── */
+  const [companies, setCompanies] = useState<ImportCompany[]>([]);
+  const [companiesLoading, setCompaniesLoading] = useState(true);
+  const [companySource, setCompanySource] = useState<'employee' | 'tenant'>('tenant');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>('');
+
+  /* ── Review step (DB-backed preview before writing anything) ── */
+  const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [showAllRows, setShowAllRows] = useState(false);
+
   const currentModule = modules.find(m => m.key === selectedModule) || modules[0];
+  const selectedCompany = companies.find(c => c.id === selectedCompanyId) || null;
+
+  /* ── Load companies for the logged-in admin ── */
+  const loadCompanies = useCallback(async () => {
+    setCompaniesLoading(true);
+    try {
+      const response = await fetch('/api/import/companies', { headers: getAuthHeaders() });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Failed to load companies');
+      const list: ImportCompany[] = data.companies || [];
+      setCompanies(list);
+      setCompanySource(data.source || 'tenant');
+      setSelectedCompanyId(data.defaultCompanyId || list[0]?.id || '');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to load companies';
+      toast.error(message);
+    } finally {
+      setCompaniesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCompanies();
+  }, [loadCompanies]);
 
   /* ── File Validation ── */
   const validateAndSetFile = (f: File) => {
@@ -84,6 +161,7 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
     }
     setFile(f);
     setImportResult(null);
+    setPreview(null);
   };
 
   /* ── Drag & Drop Handlers ── */
@@ -119,6 +197,7 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
   const removeFile = () => {
     setFile(null);
     setImportResult(null);
+    setPreview(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -152,10 +231,56 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
     }
   };
 
-  /* ── Upload & Import ── */
+  /* ── REVIEW: validate every row against the DB before importing ── */
+  const handleReview = async () => {
+    if (!file) {
+      toast.error('Please select a file first');
+      return;
+    }
+    if (!selectedCompanyId) {
+      toast.error('Please select a company first');
+      return;
+    }
+    setReviewing(true);
+    setPreview(null);
+    setImportResult(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('module', selectedModule);
+      formData.append('companyId', selectedCompanyId);
+
+      const response = await fetch('/api/import/preview', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Failed to review import file');
+
+      setPreview(data);
+      setShowAllRows(false);
+      if (data.summary?.error > 0) {
+        toast(`Review complete: ${data.summary.error} row(s) will be skipped — check the details below`, { icon: '⚠️' });
+      } else {
+        toast.success(`Review complete: ${data.summary.new} new, ${data.summary.update} update(s)`);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to review import file';
+      toast.error(message);
+    } finally {
+      setReviewing(false);
+    }
+  };
+
+  /* ── CONFIRM: upload & import into the selected company ── */
   const handleUpload = async () => {
     if (!file) {
       toast.error('Please select a file first');
+      return;
+    }
+    if (!selectedCompanyId) {
+      toast.error('Please select a company first');
       return;
     }
     setUploading(true);
@@ -164,6 +289,7 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
       const formData = new FormData();
       formData.append('file', file);
       formData.append('module', selectedModule);
+      formData.append('companyId', selectedCompanyId);
 
       const headers = getAuthHeaders();
       const response = await fetch('/api/import/bulk', {
@@ -179,14 +305,18 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
       }
 
       setImportResult(data);
+      setPreview(null);
 
       if (data.failed === 0) {
-        toast.success(`Successfully imported ${data.success} ${currentModule.label.toLowerCase()} records`);
+        toast.success(`Successfully imported ${data.success} ${currentModule.label.toLowerCase()} records into ${data.companyName || 'the company'}`);
       } else if (data.success > 0) {
         toast(`Partially imported: ${data.success} succeeded, ${data.failed} failed`, { icon: '⚠️' });
       } else {
         toast.error(`Import failed: all ${data.failed} records had errors`);
       }
+
+      // Refresh company employee counts after import
+      loadCompanies();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Import failed';
       toast.error(message);
@@ -196,6 +326,8 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
   };
 
   /* ── Render ── */
+  const reviewColumns = REVIEW_COLUMNS[selectedModule] || Object.keys(preview?.rows[0]?.fields || {});
+
   return (
     <div className="space-y-4">
       {/* Module Selector */}
@@ -219,6 +351,7 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
                   setSelectedModule(mod.key);
                   setFile(null);
                   setImportResult(null);
+                  setPreview(null);
                   if (fileInputRef.current) fileInputRef.current.value = '';
                 }}
                 className={`flex flex-col items-center gap-1.5 p-3 rounded-lg border transition-all text-center ${
@@ -238,6 +371,64 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
           {currentModule && (
             <div className="mt-3 p-3 rounded-lg bg-slate-50 border border-thb-border/30">
               <p className="text-xs text-thb-text-muted">{currentModule.description}</p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Company Selector — defaults to the logged-in admin's own company;
+          when the admin belongs to multiple companies all of them are listed */}
+      <div className="thb-card">
+        <div className="p-6">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-500">
+              <FiHome className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-thb-text-primary">Import Into Company</h3>
+              <p className="text-xs text-thb-text-muted">
+                {companiesLoading
+                  ? 'Resolving your companies…'
+                  : companySource === 'employee'
+                    ? companies.length > 1
+                      ? 'You belong to multiple companies — pick one below'
+                      : 'Defaulted to your own company'
+                    : 'All companies in your organisation'}
+              </p>
+            </div>
+            {selectedCompany?.isPrimary && (
+              <span className="ml-auto thb-badge text-emerald-600 bg-emerald-50 border-emerald-200/60 shrink-0">Your company</span>
+            )}
+          </div>
+
+          {companiesLoading ? (
+            <div className="h-9 rounded-lg bg-slate-100 animate-pulse" />
+          ) : companies.length === 0 ? (
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200/60 text-xs text-amber-600">
+              No companies found for your account. Create a company first — the Company Master is empty.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <select
+                value={selectedCompanyId}
+                onChange={(e) => {
+                  setSelectedCompanyId(e.target.value);
+                  setPreview(null);
+                }}
+                className="w-full sm:max-w-md px-3 py-2 rounded-lg border border-thb-border/60 bg-white text-sm text-thb-text-primary focus:outline-none focus:ring-2 focus:ring-green-500/30 focus:border-green-400"
+              >
+                {companies.map(c => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}{c.code ? ` (${c.code})` : ''} — {c.employeeCount} employee{c.employeeCount === 1 ? '' : 's'}{c.isPrimary ? ' ★' : ''}
+                  </option>
+                ))}
+              </select>
+              {selectedCompany && (
+                <p className="text-xs text-thb-text-muted flex items-center gap-1.5">
+                  <FiDatabase className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  Rows without a company column are imported into <span className="font-medium text-thb-text-primary">{selectedCompany.name}</span>; a “companyName” column is matched against the Company Master.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -328,8 +519,21 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
             </button>
 
             <button
+              onClick={handleReview}
+              disabled={reviewing || !file || !selectedCompanyId}
+              className="flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg border border-emerald-500 text-emerald-600 text-sm font-medium hover:bg-emerald-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {reviewing ? (
+                <div className="animate-spin w-4 h-4 border-2 border-emerald-500 border-t-transparent rounded-full" />
+              ) : (
+                <FiEye className="w-4 h-4" />
+              )}
+              {reviewing ? 'Reviewing…' : 'Review Import'}
+            </button>
+
+            <button
               onClick={handleUpload}
-              disabled={uploading || !file}
+              disabled={uploading || !file || !selectedCompanyId}
               className="flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-green-500 text-white text-sm font-medium hover:bg-green-600 shadow-sm shadow-green-500/25 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {uploading ? (
@@ -337,11 +541,151 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
               ) : (
                 <FiUpload className="w-4 h-4" />
               )}
-              {uploading ? 'Importing...' : 'Upload & Import'}
+              {uploading ? 'Importing...' : 'Import Now'}
             </button>
           </div>
         </div>
       </div>
+
+      {/* ── Review (DB-backed preview, read-only) ── */}
+      {preview && (
+        <div className="thb-card">
+          <div className="p-6">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-500">
+                <FiDatabase className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-thb-text-primary">Review Before Import</h3>
+                <p className="text-xs text-thb-text-muted">
+                  {preview.total} row(s) checked against the database for {selectedCompany?.name || preview.companyName}
+                </p>
+              </div>
+              <button
+                onClick={handleReview}
+                disabled={reviewing}
+                className="ml-auto flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-thb-border/50 text-xs font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors disabled:opacity-50"
+              >
+                <FiRefreshCw className={`w-3.5 h-3.5 ${reviewing ? 'animate-spin' : ''}`} />
+                Refresh review
+              </button>
+            </div>
+
+            {/* Summary chips */}
+            <div className="grid grid-cols-3 gap-3 mb-4">
+              <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200/50 text-center">
+                <p className="text-lg font-bold text-emerald-600">{preview.summary.new}</p>
+                <p className="text-xs text-emerald-600/70">New records</p>
+              </div>
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200/50 text-center">
+                <p className="text-lg font-bold text-amber-600">{preview.summary.update}</p>
+                <p className="text-xs text-amber-600/70">Updates existing</p>
+              </div>
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200/50 text-center">
+                <p className="text-lg font-bold text-red-600">{preview.summary.error}</p>
+                <p className="text-xs text-red-600/70">Will be skipped</p>
+              </div>
+            </div>
+
+            {/* Review table */}
+            <div className="overflow-x-auto border border-thb-border/40 rounded-lg scrollbar-thin">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="bg-slate-50 text-thb-text-muted">
+                    <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Row</th>
+                    {reviewColumns.map(col => (
+                      <th key={col} className="px-3 py-2 text-left font-semibold whitespace-nowrap">{col}</th>
+                    ))}
+                    <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Company (matched)</th>
+                    <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">In DB</th>
+                    <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Status</th>
+                    <th className="px-3 py-2 text-left font-semibold">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-thb-border/30">
+                  {(showAllRows ? preview.rows : preview.rows.slice(0, 25)).map(r => (
+                    <tr key={r.row} className="align-top">
+                      <td className="px-3 py-2 text-thb-text-muted whitespace-nowrap">{r.row}</td>
+                      {reviewColumns.map(col => (
+                        <td key={col} className="px-3 py-2 text-thb-text-primary whitespace-nowrap">{r.fields[col] || '—'}</td>
+                      ))}
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {r.company ? (
+                          <span className={`inline-flex items-center gap-1 ${r.company.matchedFrom === 'row' ? 'text-blue-600' : 'text-thb-text-secondary'}`}>
+                            {r.company.name}
+                            {r.company.matchedFrom === 'row' && (
+                              <span className="thb-badge text-blue-600 bg-blue-50 border-blue-200/50">master</span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-red-500">{r.companyRaw || '—'}</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-thb-text-secondary">
+                        {r.dbMatch.existingName ? (
+                          <span className="text-amber-600" title="Existing record found">{r.dbMatch.existingName}</span>
+                        ) : r.status === 'new' ? (
+                          <span className="text-thb-text-muted">not found</span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {r.status === 'new' && (
+                          <span className="thb-badge text-emerald-600 bg-emerald-50 border-emerald-200/50">New</span>
+                        )}
+                        {r.status === 'update' && (
+                          <span className="thb-badge text-amber-600 bg-amber-50 border-amber-200/50">Update</span>
+                        )}
+                        {r.status === 'error' && (
+                          <span className="thb-badge text-red-600 bg-red-50 border-red-200/50">Error</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 max-w-xs">
+                        <div className="space-y-0.5">
+                          {r.messages.map((m, idx) => (
+                            <p key={idx} className={r.status === 'error' ? 'text-red-500' : 'text-thb-text-muted'}>{m}</p>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {preview.rows.length > 25 && (
+              <button
+                onClick={() => setShowAllRows(v => !v)}
+                className="mt-3 text-xs font-medium text-emerald-600 hover:text-emerald-700"
+              >
+                {showAllRows ? 'Show fewer rows' : `Show all ${preview.rows.length} rows`}
+              </button>
+            )}
+
+            {/* Confirm bar */}
+            <div className="flex flex-col sm:flex-row items-center gap-3 mt-4 p-3 rounded-lg bg-slate-50 border border-thb-border/30">
+              <p className="text-xs text-thb-text-muted flex-1">
+                {preview.summary.error > 0
+                  ? `${preview.summary.error} row(s) will be skipped at import time; the remaining ${preview.total - preview.summary.error} will be processed into ${selectedCompany?.name}.`
+                  : `All ${preview.total} row(s) look valid and will be imported into ${selectedCompany?.name}.`}
+              </p>
+              <button
+                onClick={handleUpload}
+                disabled={uploading || preview.total === preview.summary.error}
+                className="flex items-center justify-center gap-2 px-5 py-2 rounded-lg bg-green-500 text-white text-sm font-medium hover:bg-green-600 shadow-sm shadow-green-500/25 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+              >
+                {uploading ? (
+                  <div className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
+                ) : (
+                  <FiCheckCircle className="w-4 h-4" />
+                )}
+                {uploading ? 'Importing...' : 'Confirm & Import'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Import Results */}
       {importResult && (
@@ -367,12 +711,13 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
                 <h3 className="text-sm font-semibold text-thb-text-primary">Import Results</h3>
                 <p className="text-xs text-thb-text-muted">
                   {importResult.total} total records processed for {modules.find(m => m.key === importResult.module)?.label || importResult.module}
+                  {importResult.companyName ? ` — imported into ${importResult.companyName}` : ''}
                 </p>
               </div>
             </div>
 
             {/* Stats Cards */}
-            <div className="grid grid-cols-3 gap-3 mb-4">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-3 mb-4">
               <div className="p-3 rounded-lg bg-slate-50 border border-thb-border/30 text-center">
                 <p className="text-lg font-bold text-thb-text-primary">{importResult.total}</p>
                 <p className="text-xs text-thb-text-muted">Total</p>
@@ -385,6 +730,12 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
                 <p className="text-lg font-bold text-red-600">{importResult.failed}</p>
                 <p className="text-xs text-red-600/70">Failed</p>
               </div>
+              {typeof importResult.updated === 'number' && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200/50 text-center">
+                  <p className="text-lg font-bold text-amber-600">{importResult.updated}</p>
+                  <p className="text-xs text-amber-600/70">Updated existing</p>
+                </div>
+              )}
             </div>
 
             {/* Error List */}
@@ -414,7 +765,7 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
               <div className="flex items-center gap-2 p-3 rounded-lg bg-emerald-50 border border-emerald-200/50">
                 <FiCheckCircle className="w-4 h-4 text-emerald-500 shrink-0" />
                 <p className="text-xs text-emerald-600 font-medium">
-                  All {importResult.success} records imported successfully!
+                  All {importResult.success} records imported successfully{importResult.companyName ? ` into ${importResult.companyName}` : ''}!
                 </p>
               </div>
             )}
