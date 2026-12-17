@@ -90,23 +90,30 @@ jobs:
             echo "DEPLOY_URL=$DEPLOY_URL" >> "$GITHUB_ENV"
           fi
 
-      - name: Confirm deployment is READY (API poll, max ~12 min)
+      - name: Confirm deployment is READY (API poll, max ~33 min)
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: team_TW4RKmbMp92Sv8rgixJZyPFc
           VERCEL_PROJECT_ID: prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ
         run: |
           set -uo pipefail
-          for i in $(seq 1 48); do
-            sleep 15
-            RESP=$(curl -sS --max-time 30 -H "Authorization: Bearer $VERCEL_TOKEN" \
-              "https://api.vercel.com/v13/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_ORG_ID&limit=20&target=production" 2>/dev/null || echo '{}')
-            # Match THIS run's deployment by its URL; fall back to the newest
-            # production deployment. The previous grep-based extraction died on
-            # CLI deploys (no githubCommitSha field) under pipefail — the
-            # python parsing below is failure-tolerant instead (bad JSON or
-            # empty input prints UNKNOWN and never kills the step).
-            STATE=$(printf '%s' "$RESP" | python3 -c "import json,sys; deps=(json.load(sys.stdin) or {}).get('deployments') or []; target='${DEPLOY_URL:-}'.strip(); path=target.split('//')[-1] if target else ''; m=[d for d in deps if path and (d.get('url','')==path or d.get('url','')==target)]; c=(m or deps or [{}])[0]; print(c.get('readyState') or 'UNKNOWN')" 2>/dev/null || echo UNKNOWN)
+          # Poll THIS run's deployment via `vercel inspect` — the CLI carries
+          # the same auth the deploy step already proved works in this job
+          # (raw /v13/deployments list calls returned unparseable payloads in
+          # earlier runs). Builds have queued up to ~22 min lately, so poll
+          # 100 x 20s (~33 min). Failure-tolerant: any parse/auth hiccup
+          # prints UNKNOWN and keeps polling instead of killing the step.
+          for i in $(seq 1 100); do
+            sleep 20
+            if [ -n "${DEPLOY_URL:-}" ]; then
+              STATE=$(vercel inspect "$DEPLOY_URL" --token "$VERCEL_TOKEN" --json 2>/dev/null \
+                | python3 -c "import json,sys; print((json.load(sys.stdin) or {}).get('readyState') or 'UNKNOWN')" 2>/dev/null \
+                || echo UNKNOWN)
+            else
+              STATE=$(vercel ls --token "$VERCEL_TOKEN" --json 2>/dev/null \
+                | python3 -c "import json,sys; deps=(json.load(sys.stdin) or []); print((deps[0].get('readyState') if deps else None) or 'UNKNOWN')" 2>/dev/null \
+                || echo UNKNOWN)
+            fi
             echo "poll $i: ${DEPLOY_URL:-<no-url>} -> ${STATE:-UNKNOWN}"
             case "$STATE" in
               READY) echo "=== PRODUCTION DEPLOYMENT READY ==="; exit 0 ;;
