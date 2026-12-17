@@ -18,6 +18,52 @@ let lastSyncPromise: Promise<void> | null = null;
 const SYNC_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 const SYNC_STATEMENTS: string[] = [
+  // ─── Employee Module new UI (Dec 2026): EmployeeCustomField extra columns ───
+  `ALTER TABLE "EmployeeCustomField" ADD COLUMN IF NOT EXISTS "profileSection" TEXT NOT NULL DEFAULT 'personal'`,
+  `ALTER TABLE "EmployeeCustomField" ADD COLUMN IF NOT EXISTS "requiredAtCreation" BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE "EmployeeCustomField" ADD COLUMN IF NOT EXISTS "employeeCanEdit" BOOLEAN NOT NULL DEFAULT true`,
+  `ALTER TABLE "EmployeeCustomField" ADD COLUMN IF NOT EXISTS "helpText" TEXT`,
+
+  // ─── Employee Module new UI (Dec 2026): EmployeeModuleSetting table ───
+  `CREATE TABLE IF NOT EXISTS "EmployeeModuleSetting" (
+    "id" TEXT NOT NULL,
+    "tenantId" TEXT NOT NULL,
+    "section" TEXT NOT NULL,
+    "value" TEXT NOT NULL,
+    "updatedById" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeModuleSetting_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeModuleSetting_tenantId_section_key" ON "EmployeeModuleSetting"("tenantId", "section")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeModuleSetting_tenantId_idx" ON "EmployeeModuleSetting"("tenantId")`,
+
+  // ─── Employee Module new UI (Dec 2026): EmployeeCodeSeries table ───
+  `CREATE TABLE IF NOT EXISTS "EmployeeCodeSeries" (
+    "id" TEXT NOT NULL,
+    "tenantId" TEXT NOT NULL,
+    "name" TEXT NOT NULL,
+    "prefix" TEXT NOT NULL DEFAULT 'EMP',
+    "suffix" TEXT,
+    "startNumber" INTEGER NOT NULL DEFAULT 1,
+    "digits" INTEGER NOT NULL DEFAULT 4,
+    "separator" TEXT NOT NULL DEFAULT '-',
+    "includeDepartmentCode" BOOLEAN NOT NULL DEFAULT false,
+    "appliesTo" TEXT NOT NULL DEFAULT 'All employees',
+    "scope" TEXT NOT NULL DEFAULT 'Per company',
+    "resetPolicy" TEXT NOT NULL DEFAULT 'Never',
+    "allowManual" BOOLEAN NOT NULL DEFAULT false,
+    "lastIssuedNumber" INTEGER NOT NULL DEFAULT 0,
+    "lastIssuedCode" TEXT,
+    "isActive" BOOLEAN NOT NULL DEFAULT true,
+    "sortOrder" INTEGER NOT NULL DEFAULT 0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "EmployeeCodeSeries_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "EmployeeCodeSeries_tenantId_name_key" ON "EmployeeCodeSeries"("tenantId", "name")`,
+  `CREATE INDEX IF NOT EXISTS "EmployeeCodeSeries_tenantId_idx" ON "EmployeeCodeSeries"("tenantId")`,
+
   // ─── Tenant: new SRS columns (REQ-GL-01/03/06, REQ-SA-02) ───
   `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'en'`,
   `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "baseCurrency" TEXT NOT NULL DEFAULT 'INR'`,

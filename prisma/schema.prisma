@@ -5328,6 +5328,16 @@ model EmployeeCustomField {
   isVisibleToManager Boolean @default(false)
   isVisibleToPeer     Boolean @default(false)
   displayOrder  Int      @default(0)
+  // New Employee Settings UI (Dec 2026)
+  // Profile section the field appears in: Personal | Contact | Job | Statutory | Bank | Education
+  profileSection     String  @default("personal")
+  // HR must fill it on the Add Employee form
+  requiredAtCreation Boolean @default(false)
+  // Employee can edit it via self-service
+  employeeCanEdit    Boolean @default(true)
+  // Help text shown below the field
+  helpText           String?
+
 
   // Who configured it (audit)
   createdById   String?
@@ -10468,4 +10478,44 @@ model EmployeeMasterItem {
   updatedAt DateTime @updatedAt
 
   @@index([type, companyId])
+}
+
+// Employee Module Configuration + Settings store (new UI, Dec 2026)
+model EmployeeModuleSetting {
+  id          String   @id @default(cuid())
+  tenantId    String
+  section     String
+  value       String   // JSON payload
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([tenantId, section])
+  @@index([tenantId])
+}
+
+// Employee ID series shown in "Existing Series" (Employee Code settings).
+model EmployeeCodeSeries {
+  id                    String   @id @default(cuid())
+  tenantId              String
+  name                  String
+  prefix                String   @default("EMP")
+  suffix                String?
+  startNumber           Int      @default(1)
+  digits                Int      @default(4)
+  separator             String   @default("-")
+  includeDepartmentCode Boolean  @default(false)
+  appliesTo             String   @default("All employees")
+  scope                 String   @default("Per company")
+  resetPolicy           String   @default("Never")
+  allowManual           Boolean  @default(false)
+  lastIssuedNumber      Int      @default(0)
+  lastIssuedCode        String?
+  isActive              Boolean  @default(true)
+  sortOrder             Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
 }
