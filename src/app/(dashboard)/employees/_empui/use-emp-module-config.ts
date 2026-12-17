@@ -40,7 +40,7 @@ export function useEmpModuleConfig() {
       const data: ConfigPayload = await res.json()
       const secs = { ...data.sections }
       // Pick a sensible default department for the code preview once
-      const ec = secs.employee_code as EmployeeCodeSection
+      let ec = secs.employee_code as EmployeeCodeSection
       if (!ec.dept && data.departments.length) {
         ec = { ...ec, dept: (data.departments.find(d => d.code) || data.departments[0]).name }
         secs.employee_code = ec

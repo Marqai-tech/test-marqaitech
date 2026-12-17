@@ -211,7 +211,7 @@ export const ACCESS_MODS = [
 ] as const
 
 export interface AccessPermissionsSection {
-  matrix: number[][] // [roleIndex][moduleIndex][actionIndex] — 1 allowed, 0 denied, -1 n/a
+  matrix: number[][][] // [roleIndex][moduleIndex][actionIndex] — 1 allowed, 0 denied, -1 n/a
   hrExecScope: string
   managerScope: string
   directoryShows: string
@@ -219,7 +219,7 @@ export interface AccessPermissionsSection {
   logSalaryViews: boolean
 }
 
-function seedMatrix(): number[][] {
+function seedMatrix(): number[][][] {
   const seed = (r: number) =>
     ACCESS_MODS.map((_, i) =>
       ACCESS_ACTS.map((_, j) =>

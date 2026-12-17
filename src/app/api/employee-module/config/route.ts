@@ -97,13 +97,28 @@ export async function GET(request: NextRequest) {
     }).catch(() => []);
 
     // ── Companies (Map Company table) ──
-    const companies = await db.company.findMany({
+    const companiesRaw = await db.company.findMany({
       select: {
         id: true, name: true, code: true, status: true,
-        _count: { select: { branches: true, employees: true } },
+        _count: { select: { branches: true } },
       },
       orderBy: { name: 'asc' },
     }).catch(() => []);
+
+    // Employee head-count per company. Employee.companyId is a scalar
+    // FK (no declared back-relation on Company), so count via groupBy
+    // and merge into each company row as _count.employees for the UI.
+    const empCounts = await db.employee.groupBy({
+      by: ['companyId'],
+      _count: { _all: true },
+    }).catch(() => [] as { companyId: string | null; _count: { _all: number } }[]);
+    const empByCompany = new Map<string, number>(
+      empCounts.filter(e => !!e.companyId).map(e => [e.companyId as string, e._count._all])
+    );
+    const companies = companiesRaw.map(c => ({
+      ...c,
+      _count: { ...c._count, employees: empByCompany.get(c.id) || 0 },
+    }));
 
     return NextResponse.json({
       sections,
