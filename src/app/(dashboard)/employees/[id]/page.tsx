@@ -299,13 +299,21 @@ export default function EmployeeDetailPage() {
             fields={[
               ['Employee ID', emp.employeeId || '—', 'lock'],
               ['Date of Joining', fmtDate(emp.dateOfJoining), 'lock'],
-              ['Employment Type', emp.employmentType || 'Full-time', 'hr'],
+              // FIX: read the schema field employeeType (not employmentType) and
+              // humanize the stored snake_case value (e.g. 'full_time' → 'Full-time')
+              ['Employment Type', emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—', 'hr'],
               ['Employment Status', emp.employeeStatus || emp.status || 'active', 'hr'],
               ['Department', dept, 'hr'],
+              ['Sub Department', emp.subDept || '—', 'hr'],
               ['Designation', desig, 'hr'],
               ['Branch / Location', branch, 'hr'],
+              ['Plant', emp.plant || '—', 'hr'],
+              ['Posting At', emp.posting || '—', 'hr'],
               ['Reporting Manager', mgr, 'hr'],
               ['Grade / Level', emp.grade || emp.level || '—'],
+              ['Skill Level', emp.skill || '—'],
+              ['Cost Centre', emp.costCenter || '—'],
+              ['Shift', emp.shift || '—'],
               ['Notice Period (days)', emp.noticePeriodDays || '30'],
               ['Login Role', role, 'hr'],
               ['Is Management', emp.isManagement ? 'Yes' : 'No'],

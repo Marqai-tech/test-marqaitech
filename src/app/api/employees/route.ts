@@ -754,6 +754,12 @@ export async function POST(request: Request) {
     let isAuthed = false;
     let decodedUserId: string | undefined;
     let decodedEmail: string | undefined;
+    // FIX (login bug): capture tenantId + role from the JWT so the employee's
+    // User account can be created with a VALID tenantId. Previously `auth`
+    // was referenced but never declared → ReferenceError at runtime → user
+    // account creation silently failed → employee could never log in.
+    let decodedTenantId: string | undefined;
+    let decodedRole: string | undefined;
 
     const token = getTokenFromHeaders(request);
     if (token) {
@@ -763,6 +769,8 @@ export async function POST(request: Request) {
           isAuthed = true;
           decodedUserId = decoded.userId as string;
           decodedEmail = (decoded.email as string) || undefined;
+          decodedTenantId = (decoded.tenantId as string) || undefined;
+          decodedRole = (decoded.role as string) || undefined;
           const userRole = (decoded.role as string) || 'employee';
           const scope = getDataScope(userRole);
           if (scope === 'self') {
@@ -897,7 +905,7 @@ export async function POST(request: Request) {
           employmentType: (body as any).employeeType || (body as any).employmentType || null,
           departmentName: departmentName || null,
           companyName: companyName || null,
-          tenantId: auth?.tenantId || null,
+          tenantId: decodedTenantId || null,
           manualId: null,
         });
       } catch (e) {
@@ -936,6 +944,56 @@ export async function POST(request: Request) {
         }
       } catch { /* non-fatal — leavePolicyRule table may not exist */ }
     }
+
+    // ─── FIX (details not stored): form field-name → schema field mappings ───
+    // The Add Employee form sends several fields under different names than
+    // the Employee schema expects. Normalize them so the details ARE stored.
+
+    // 1) employmentType (form) → employeeType (schema). Without this mapping
+    //    every employee silently fell back to the 'full_time' default.
+    if ((body as any).employmentType && !(body as any).employeeType) {
+      (body as any).employeeType = String((body as any).employmentType)
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_'); // "Part-time" → "part_time", "Full time" → "full_time"
+    }
+
+    // 2) costCentre (form) → costCenter (schema column, stored via raw SQL)
+    if ((body as any).costCentre && !(body as any).costCenter) {
+      (body as any).costCenter = (body as any).costCentre;
+    }
+
+    // 3) subDepartment (form) → subDepartment column (if it exists in the DB,
+    //    stored via the raw-SQL extra map). Normalize the spelling too.
+    if ((body as any).subDepartment && !(body as any).subDept) {
+      (body as any).subDept = (body as any).subDepartment;
+    }
+
+    // 4) reportingManager (form sends a NAME) → reportingManagerId (schema).
+    //    Resolve the selected manager name to their Employee.id.
+    const reportingManagerName = (body as any).reportingManager;
+    if (reportingManagerName && !(body as any).reportingManagerId) {
+      try {
+        const mgrName = String(reportingManagerName).split(' · ')[0].trim();
+        const [mgrFirst, ...mgrRest] = mgrName.split(' ');
+        const mgrLast = mgrRest.join(' ').trim();
+        const mgr = await db.employee.findFirst({
+          where: {
+            OR: [
+              ...(mgrFirst && mgrLast ? [{ firstName: mgrFirst, lastName: mgrLast }] : []),
+              ...(mgrFirst && !mgrLast ? [{ firstName: mgrFirst }] : []),
+            ],
+          },
+          select: { id: true },
+        });
+        if (mgr) {
+          (body as any).reportingManagerId = mgr.id;
+        }
+      } catch { /* non-fatal */ }
+    }
+
+    // 5) shift (form sends the shift NAME) → keep as-is (raw-SQL stores it in
+    //    the Employee.shift text column).
 
     // ─── BUG-22: Resolve approval workflow name ───
     // The form sends the workflow name — store it as-is in the audit log.
@@ -1382,7 +1440,11 @@ export async function POST(request: Request) {
           ['joiningBonus', body.joiningBonus],
           ['retentionBonus', body.retentionBonus],
           ['variablePayPercentage', body.variablePayPercentage],
-          ['passportExpiry', body.passportExpiry],
+          ['subDept', body.subDept],
+          ['grade', body.grade],
+          ['skill', body.skill],
+          ['plant', body.plant],
+          ['posting', body.posting],
         ];
         for (const [col, val] of extraMap) {
           if (val !== undefined && val !== '') {
@@ -1590,6 +1652,7 @@ export async function POST(request: Request) {
       // When 'later' or not set: no invitation is sent.
       const sendInvitation = String(body.sendInvitation || body.invite || 'later').toLowerCase();
       let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string } | null = null;
+      let invitationError: string | null = null;
       if ((sendInvitation === 'now' || sendInvitation === 'schedule') && isAuthed && decodedUserId) {
         try {
           const { createInvitation, transitionLifecycle, writeAuditLog } = await import('@/lib/employee-lifecycle');
@@ -1620,8 +1683,26 @@ export async function POST(request: Request) {
           const hashedPwd = await hashPasswordFast(tempPassword);
 
           // ─── Create or update User account ───
+          // FIX (login bug): `auth` was referenced here but NEVER declared →
+          // ReferenceError at runtime → caught as "non-fatal" → the User account
+          // was never created → the employee could NEVER log in with the
+          // credentials shown to HR. Use the decoded JWT values instead.
           let userAccount: { id: string } | null = null;
+          let userCreateError: string | null = null;
           try {
+            // Resolve a tenantId that EXISTS in this DB. The User.tenantId FK
+            // references the Tenant table in the SAME database — passing the
+            // JWT tenantId blindly can violate the FK when the value belongs
+            // to the platform DB. Verify first, fall back to null (nullable).
+            let userTenantId: string | null = decodedTenantId || null;
+            if (userTenantId) {
+              const tenantRow = await db.tenant.findUnique({
+                where: { id: userTenantId },
+                select: { id: true },
+              }).catch(() => null);
+              if (!tenantRow) userTenantId = null;
+            }
+
             // Check if user already exists with this email
             const existingUser = await db.user.findUnique({ where: { email: username } });
             if (existingUser) {
@@ -1632,14 +1713,15 @@ export async function POST(request: Request) {
               });
               userAccount = existingUser;
             } else {
-              // Create new user
+              // Create new user — role comes from the form's "Employee Role"
+              // selection (destructued from body); default to 'employee'.
               const newUser = await db.user.create({
                 data: {
                   email: username,
                   password: hashedPwd,
                   name: `${firstName} ${lastName}`,
                   role: role || 'employee',
-                  tenantId: auth?.tenantId || null,
+                  tenantId: userTenantId,
                   status: 'active',
                 },
               });
@@ -1653,7 +1735,15 @@ export async function POST(request: Request) {
               }).catch(() => { /* non-fatal */ });
             }
           } catch (userErr) {
-            console.error('[Employees POST] Failed to create user account (non-fatal):', userErr);
+            console.error('[Employees POST] Failed to create user account:', userErr);
+            userCreateError = (userErr as Error)?.message || 'User account creation failed';
+          }
+
+          // If the User account could not be created, DO NOT pretend the
+          // credentials work. Fail the invitation with a clear reason so HR
+          // sees an actionable error instead of unusable credentials.
+          if (!userAccount) {
+            throw new Error(`Login account could not be created: ${userCreateError || 'unknown error'} — the employee record was saved, but login credentials were NOT generated.`);
           }
 
           // ─── Create secure invitation token ───
@@ -1699,7 +1789,7 @@ export async function POST(request: Request) {
               const origin = new URL(request.url).origin;
               const loginUrl = `${origin}/login`;
               const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
-              const tenantName = auth?.tenantId || (companyName || '3Boxes HRMS');
+              const tenantName = companyName || '3Boxes HRMS';
 
               const emailHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f0fdf4;font-family:'Segoe UI',Tahoma,sans-serif;">
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#f0fdf4;padding:32px 0;">
@@ -1744,13 +1834,32 @@ export async function POST(request: Request) {
                 });
                 emailSent = result.success;
                 if (!result.success) {
-                  emailError = 'Email service failed to deliver';
+                  // Surface the REAL provider error so HR can act on it
+                  // (e.g. "verify your Resend domain", "invalid API key").
+                  emailError = result.error || 'Email service failed to deliver';
+                  if ((result as any).sandboxWarning) {
+                    emailError += ' — ' + (result as any).sandboxWarning;
+                  }
+                  console.warn('[Employees POST] sendEmail failed:', emailError);
+                  // Fallback: try the tenant-branded channel as a second attempt
+                  try {
+                    const { sendTenantEmail } = await import('@/lib/notification-channels');
+                    const alt = await sendTenantEmail(db, decodedTenantId || '', {
+                      to: personalEmail || email,
+                      subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                      html: emailHtml,
+                    });
+                    if (alt.success) {
+                      emailSent = true;
+                      emailError = undefined;
+                    }
+                  } catch { /* keep the primary error */ }
                 }
               } catch (emailSvcErr) {
-                console.warn('[Employees POST] sendEmail failed, trying sendTenantEmail:', emailSvcErr);
+                console.warn('[Employees POST] sendEmail threw, trying sendTenantEmail:', emailSvcErr);
                 try {
                   const { sendTenantEmail } = await import('@/lib/notification-channels');
-                  const result = await sendTenantEmail(db, auth?.tenantId || '', {
+                  const result = await sendTenantEmail(db, decodedTenantId || '', {
                     to: personalEmail || email,
                     subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
                     html: emailHtml,
@@ -1761,7 +1870,7 @@ export async function POST(request: Request) {
                   }
                 } catch (altErr) {
                   console.error('[Employees POST] All email methods failed:', altErr);
-                  emailError = 'Email delivery failed — credentials generated but email not sent';
+                  emailError = 'Email delivery failed — credentials generated but email not sent. Check RESEND_API_KEY / verify the sending domain in Resend.';
                 }
               }
 
@@ -1800,7 +1909,8 @@ export async function POST(request: Request) {
             emailError,
           };
         } catch (invErr) {
-          console.error('[Employees POST] Failed to send invitation (non-fatal):', invErr);
+          console.error('[Employees POST] Failed to send invitation:', invErr);
+          invitationError = (invErr as Error)?.message || 'Invitation / credential generation failed';
         }
       }
 
@@ -1815,13 +1925,16 @@ export async function POST(request: Request) {
               ? (invitationResult.emailSent
                 ? 'Employee created and invitation email sent'
                 : invitationResult.emailError
-                ? 'Employee created — email delivery failed (credentials generated)'
+                ? 'Employee created — email delivery failed (credentials generated, use Resend or copy the onboarding link)'
                 : 'Employee created and invitation sent')
               : sendInvitation === 'schedule'
               ? 'Employee created, invitation scheduled'
               : 'Employee created',
           } : {
-            message: 'Employee created',
+            message: invitationError
+              ? `Employee record saved — but: ${invitationError}`
+              : 'Employee created',
+            invitationError: invitationError || undefined,
           }),
         },
         { status: 201, headers: corsHeaders() }

@@ -19,6 +19,8 @@ export const EXTRA_PROFILE_KEYS = [
   'interests',
   // Bug 6/8: Skills + Achievements stored as JSON strings
   'skillsJson', 'achievementsJson',
+  // ─── Add Employee form fields (raw columns, fetched on the profile page) ───
+  'subDept', 'grade', 'skill', 'plant', 'posting',
 ] as const;
 
 const EMPLOYEE_WRITE_COLUMNS: { name: string; ddl: string }[] = [
@@ -102,6 +104,15 @@ const EMPLOYEE_WRITE_COLUMNS: { name: string; ddl: string }[] = [
   { name: 'salaryStructureId', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "salaryStructureId" TEXT` },
   { name: 'isManagement', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "isManagement" BOOLEAN NOT NULL DEFAULT false` },
   { name: 'credentialsStatus', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "credentialsStatus" TEXT DEFAULT 'not_invited'` },
+  // ─── Add Employee form extra fields (stored via raw-SQL extra map) ───
+  // Without these columns the single extra-columns UPDATE statement fails
+  // (one missing column aborts the whole UPDATE), which silently dropped
+  // middleName/salutation/etc. as well. Ensure they exist up front.
+  { name: 'subDept', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "subDept" TEXT` },
+  { name: 'grade', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "grade" TEXT` },
+  { name: 'skill', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "skill" TEXT` },
+  { name: 'plant', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "plant" TEXT` },
+  { name: 'posting', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "posting" TEXT` },
   { name: 'credentialsInvitedAt', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "credentialsInvitedAt" TIMESTAMP(3)` },
   { name: 'credentialsInvitedBy', ddl: `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "credentialsInvitedBy" TEXT` },
   // Bug 6/8: Skills + Achievements JSON columns
