@@ -7,6 +7,30 @@ import { safeAuditLog } from '@/lib/audit-safe';
 
 export { OPTIONS };
 
+/* Validates a GeoJSON polygon Feature drawn on the map (same rules as POST):
+ * closed outer ring, ≥4 [lng,lat] positions, coordinates in range. */
+function validPolygon(body: Record<string, unknown>): { polygon: unknown } | { error: string } {
+  const raw = body.polygon as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object') return { error: 'Invalid polygon payload' };
+  const geo = (raw.type === 'Feature' ? raw.geometry : raw) as Record<string, unknown> | undefined;
+  if (!geo || geo.type !== 'Polygon' || !Array.isArray(geo.coordinates) || (geo.coordinates as unknown[]).length < 1) {
+    return { error: 'Invalid polygon — must be GeoJSON {type:"Polygon", coordinates:[[[lng,lat],…]]}' };
+  }
+  const outer = (geo.coordinates as [number, number][][])[0];
+  if (!Array.isArray(outer) || outer.length < 4) return { error: 'Polygon needs at least 4 boundary points (a closed triangle)' };
+  for (const pt of outer) {
+    if (!Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(Number(pt[0])) || !Number.isFinite(Number(pt[1]))
+      || Number(pt[0]) < -180 || Number(pt[0]) > 180 || Number(pt[1]) < -90 || Number(pt[1]) > 90) {
+      return { error: 'Polygon coordinates must be [lng, lat] pairs within range' };
+    }
+  }
+  const first = outer[0], last = outer[outer.length - 1];
+  if (Number(first[0]) !== Number(last[0]) || Number(first[1]) !== Number(last[1])) {
+    return { error: 'Polygon ring is not closed (first point must equal last)' };
+  }
+  return { polygon: { type: 'Feature', geometry: { type: 'Polygon', coordinates: geo.coordinates }, properties: { name: String(body.name || '') } } };
+}
+
 export async function PATCH(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -37,6 +61,16 @@ export async function PATCH(
       data.radiusMeters = r;
     }
     if (body.isActive !== undefined) data.isActive = Boolean(body.isActive);
+    /* Map-drawn area fence: replace the stored shape with the new GeoJSON. */
+    if (body.polygon !== undefined) {
+      if (body.polygon === null) {
+        data.polygon = { type: 'Circle', center: [Number(body.centerLat ?? data.centerLat ?? 0), Number(body.centerLng ?? data.centerLng ?? 0)], radius: Number(body.radiusMeters ?? data.radiusMeters ?? 200) } as never;
+      } else {
+        const check = validPolygon(body);
+        if ('error' in check) return fail(check.error, 422);
+        data.polygon = check.polygon as never;
+      }
+    }
 
     const updated = await db.geofence.update({ where: { id }, data });
     await safeAuditLog(db, {

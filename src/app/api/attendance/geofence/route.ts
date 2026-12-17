@@ -25,15 +25,44 @@ function cleanFenceData(body: Record<string, unknown>) {
   if (centerLat < -90 || centerLat > 90 || centerLng < -180 || centerLng > 180) return { error: 'Center point is out of range' as const };
   const radiusMeters = Number(body.radiusMeters);
   if (!Number.isFinite(radiusMeters) || radiusMeters < 20 || radiusMeters > 50000) return { error: 'Radius must be between 20 m and 50 km' as const };
-  // Circle fences: polygon optional (kept for backward compat with the old writer).
-  const polygon = body.polygon && Array.isArray(body.polygon) && (body.polygon as unknown[]).length >= 3
-    ? (body.polygon as object)
-    : null;
+
+  /* Polygon fences drawn on the map arrive as a GeoJSON Feature
+   * {type:'Feature', geometry:{type:'Polygon', coordinates:[[[lng,lat],…]…]}}.
+   * Validated strictly: closed ring, ≥4 positions, real [lng,lat] pairs —
+   * stored as standard GeoJSON so it exports cleanly to any database/GIS. */
+  let polygon: unknown = null;
+  const raw = body.polygon as Record<string, unknown> | undefined;
+  if (raw && typeof raw === 'object') {
+    const geo = (raw.type === 'Feature' ? raw.geometry : raw) as Record<string, unknown> | undefined;
+    if (!geo || geo.type !== 'Polygon' || !Array.isArray(geo.coordinates) || geo.coordinates.length < 1) {
+      return { error: 'Invalid polygon — must be GeoJSON {type:"Polygon", coordinates:[[[lng,lat],…]]}' as const };
+    }
+    const rings = geo.coordinates as [number, number][][];
+    const outer = rings[0];
+    if (!Array.isArray(outer) || outer.length < 4) {
+      return { error: 'Polygon needs at least 4 boundary points (a closed triangle)' as const };
+    }
+    for (const pt of outer) {
+      if (!Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(Number(pt[0])) || !Number.isFinite(Number(pt[1]))
+        || Number(pt[0]) < -180 || Number(pt[0]) > 180 || Number(pt[1]) < -90 || Number(pt[1]) > 90) {
+        return { error: 'Polygon coordinates must be [lng, lat] pairs within range' as const };
+      }
+    }
+    const first = outer[0], last = outer[outer.length - 1];
+    if (Number(first[0]) !== Number(last[0]) || Number(first[1]) !== Number(last[1])) {
+      return { error: 'Polygon ring is not closed (first point must equal last)' as const };
+    }
+    polygon = { type: 'Feature', geometry: { type: 'Polygon', coordinates: rings }, properties: { name } };
+  }
+  if (!polygon) {
+    /* Circle fence marker (kept for backward compat with the old writer). */
+    polygon = { type: 'Circle', center: [centerLat, centerLng], radius: radiusMeters };
+  }
   return {
     data: {
       name,
       branchId: (body.branchId as string) || null,
-      polygon: (polygon ?? { type: 'Circle', center: [centerLat, centerLng], radius: radiusMeters }) as never,
+      polygon: polygon as never,
       centerLat,
       centerLng,
       radiusMeters,

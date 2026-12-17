@@ -5,22 +5,28 @@
  *
  * The dynamic fence source for WEB + SELFIE punches. Every web/selfie punch:
  *   - captures GPS live at punch time,
- *   - is validated against the fences configured here (inside the radius →
- *     punch recorded; outside → rejected with the distance),
+ *   - is validated against the fences configured here (circle radius or the
+ *     drawn polygon area, checked server-side with Turf.js) — inside → punch
+ *     recorded; outside → rejected with the distance,
  *   - no fence configured at all → punches are rejected until one is added.
  *
- * UI: a visual canvas-style editor (the fence circle is drawn to scale on a
- * lat/lng grid) + list of fences with create / edit / activate / delete.
+ * UI: a real map editor (Leaflet + OpenFreeMap tiles + Nominatim search —
+ * ₹0, no API keys) + list of fences with create / edit / activate / delete.
+ * Clicking the map fills the latitude/longitude fields directly; the radius
+ * slider redraws the circle live; "Draw area" traces a polygon fence saved
+ * as standard GeoJSON [lng, lat].
+ *
  * LIVES at /attendance/geo-fencing. API: /api/attendance/geofence.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   FiMapPin, FiPlus, FiCheck, FiX, FiEdit2, FiTrash2, FiRefreshCw,
-  FiShield, FiInfo, FiCrosshair, FiCircle, FiAlertTriangle,
+  FiShield, FiInfo, FiCrosshair, FiAlertTriangle, FiHexagon,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { getToken } from '@/lib/token-storage';
+import FenceMapEditor from './FenceMapEditorLazy';
 
 type Fence = {
   id: string;
@@ -29,6 +35,7 @@ type Fence = {
   centerLng: number;
   radiusMeters: number;
   isActive: boolean;
+  polygon?: unknown;
   branch?: { name?: string; city?: string } | null;
   updatedAt?: string;
 };
@@ -38,7 +45,45 @@ function authHeaders(): Record<string, string> {
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
 }
 
-const DEG = 111320; // meters per degree of latitude (for scale drawing)
+/* GeoJSON helpers — a stored fence polygon may be a Feature (drawn on the map)
+ * or the legacy {type:'Circle', center:[lat,lng], radius} marker. */
+function fencePolygonRing(f: Fence): [number, number][][] | null {
+  try {
+    const p = f.polygon as Record<string, unknown> | null | undefined;
+    if (!p || typeof p !== 'object') return null;
+    const geo = (p.type === 'Feature' ? p.geometry : p) as Record<string, unknown> | null;
+    if (!geo || geo.type !== 'Polygon' || !Array.isArray(geo.coordinates)) return null;
+    return geo.coordinates as [number, number][][];
+  } catch { return null; }
+}
+/* polygon centroid (lng,lat) — for saving a drawn area as centerLat/centerLng */
+function ringCentroid(ring: [number, number][]): [number, number] {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x1, y1] = ring[i];
+    const [x2, y2] = ring[(i + 1) % ring.length];
+    const cross = x1 * y2 - x2 * y1;
+    a += cross; cx += (x1 + x2) * cross; cy += (y1 + y2) * cross;
+  }
+  if (Math.abs(a) < 1e-12) { // degenerate → average
+    const sx = ring.reduce((s, p) => s + p[0], 0), sy = ring.reduce((s, p) => s + p[1], 0);
+    return [sx / ring.length, sy / ring.length];
+  }
+  a *= 0.5;
+  return [cx / (6 * a), cy / (6 * a)];
+}
+/* max distance (m) from centroid to a ring vertex → inscribed-ish radius */
+function ringRadiusMeters(ring: [number, number][], center: [number, number]): number {
+  const R = 6371000, toRad = (d: number) => d * Math.PI / 180;
+  const [clng, clat] = center;
+  let max = 0;
+  ring.forEach(([lng, lat]) => {
+    const dLat = toRad(lat - clat), dLng = toRad(lng - clng);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(clat)) * Math.cos(toRad(lat)) * Math.sin(dLng / 2) ** 2;
+    max = Math.max(max, 2 * R * Math.asin(Math.sqrt(a)));
+  });
+  return Math.round(max);
+}
 
 export default function GeoFencingPage() {
   const [fences, setFences] = useState<Fence[]>([]);
@@ -49,6 +94,7 @@ export default function GeoFencingPage() {
   const [editing, setEditing] = useState<Fence | null>(null);            // null = closed, 'new' handled via mode
   const [mode, setMode] = useState<'closed' | 'new' | 'edit'>('closed');
   const [form, setForm] = useState({ name: '', centerLat: '', centerLng: '', radiusMeters: '200' });
+  const [drawnPolygon, setDrawnPolygon] = useState<[number, number][][] | null>(null); // [[ [lng,lat], ... ]] when the user traced an area
   const [locating, setLocating] = useState(false);
 
   const load = useCallback(async () => {
@@ -73,6 +119,7 @@ export default function GeoFencingPage() {
   const openNew = () => {
     setMode('new'); setEditing(null);
     setForm({ name: '', centerLat: '', centerLng: '', radiusMeters: '200' });
+    setDrawnPolygon(null);
   };
   const openEdit = (f: Fence) => {
     setMode('edit'); setEditing(f);
@@ -82,8 +129,11 @@ export default function GeoFencingPage() {
       centerLng: String(f.centerLng),
       radiusMeters: String(f.radiusMeters),
     });
+    /* an area fence re-opens with its traced shape loaded for re-drawing */
+    const ring = fencePolygonRing(f);
+    setDrawnPolygon(ring && ring.length >= 3 ? ring : null);
   };
-  const closeEditor = () => { setMode('closed'); setEditing(null); };
+  const closeEditor = () => { setMode('closed'); setEditing(null); setDrawnPolygon(null); };
 
   /* "use my current location" — fills the center with the admin's GPS */
   const useMyLocation = async () => {
@@ -107,15 +157,24 @@ export default function GeoFencingPage() {
     const lng = Number(form.centerLng);
     const radius = Number(form.radiusMeters);
     if (!name) { toast.error('Give the fence a name (e.g. "Bangalore HQ")'); return; }
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) { toast.error('Set a valid center — use "Use my location" at the office center or type coordinates'); return; }
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) { toast.error('Set a valid center — click the map to drop the pin, or use "Use my location"'); return; }
     if (!Number.isFinite(radius) || radius < 20 || radius > 50000) { toast.error('Radius must be between 20 m and 50,000 m'); return; }
 
     setBusy('save');
     try {
+      const body: Record<string, unknown> = { name, centerLat: lat, centerLng: lng, radiusMeters: radius };
+      if (drawnPolygon && drawnPolygon.length >= 3) {
+        /* standard GeoJSON Polygon, coordinates as [lng, lat] (closed ring) */
+        body.polygon = {
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: drawnPolygon },
+          properties: { name },
+        };
+      }
       const res = await fetch(mode === 'edit' && editing ? `/api/attendance/geofence/${editing.id}` : '/api/attendance/geofence', {
         method: mode === 'edit' && editing ? 'PATCH' : 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ name, centerLat: lat, centerLng: lng, radiusMeters: radius }),
+        body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { toast.error(String(data.error || 'Save failed').slice(0, 160)); return; }
@@ -157,54 +216,6 @@ export default function GeoFencingPage() {
 
   const activeCount = fences.filter(f => f.isActive).length;
 
-  /* ── mini scale-map: draws the fences on a lat/lng canvas, auto-fit ── */
-  const mapRef = useRef<HTMLCanvasElement | null>(null);
-  useEffect(() => {
-    const cv = mapRef.current;
-    if (!cv || fences.length === 0) return;
-    const ctx = cv.getContext('2d');
-    if (!ctx) return;
-    const W = cv.width, H = cv.height;
-    ctx.clearRect(0, 0, W, H);
-
-    const pts = fences.flatMap(f => [
-      { lat: f.centerLat + f.radiusMeters / DEG, lng: f.centerLng + f.radiusMeters / (DEG * Math.cos(f.centerLat * Math.PI / 180)) },
-      { lat: f.centerLat - f.radiusMeters / DEG, lng: f.centerLng - f.radiusMeters / (DEG * Math.cos(f.centerLat * Math.PI / 180)) },
-    ]);
-    const minLat = Math.min(...pts.map(p => p.lat)), maxLat = Math.max(...pts.map(p => p.lat));
-    const minLng = Math.min(...pts.map(p => p.lng)), maxLng = Math.max(...pts.map(p => p.lng));
-    const spanLat = Math.max(maxLat - minLat, 1e-4), spanLng = Math.max(maxLng - minLng, 1e-4);
-    const pad = 0.12;
-    const X = (lng: number) => ((lng - minLng) / spanLng) * (W * (1 - 2 * pad)) + W * pad;
-    const Y = (lat: number) => H - (((lat - minLat) / spanLat) * (H * (1 - 2 * pad)) + H * pad);
-
-    // grid
-    ctx.strokeStyle = 'rgba(148,163,184,.25)'; ctx.lineWidth = 1;
-    for (let i = 0; i <= 6; i++) {
-      ctx.beginPath(); ctx.moveTo((W / 6) * i, 0); ctx.lineTo((W / 6) * i, H); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, (H / 6) * i); ctx.lineTo(W, (H / 6) * i); ctx.stroke();
-    }
-    // fences
-    fences.forEach((f, i) => {
-      const cx = X(f.centerLng), cy = Y(f.centerLat);
-      const rDeg = f.radiusMeters / (DEG * Math.cos(f.centerLat * Math.PI / 180));
-      const rx = (rDeg / spanLng) * W * (1 - 2 * pad);
-      const ry = (f.radiusMeters / DEG / spanLat) * H * (1 - 2 * pad);
-      const hue = f.isActive ? 145 : 25; // green active / orange paused
-      ctx.beginPath(); ctx.ellipse(cx, cy, Math.max(rx, 2), Math.max(ry, 2), 0, 0, Math.PI * 2);
-      ctx.fillStyle = `hsla(${hue}, 80%, 45%, .12)`;
-      ctx.fill();
-      ctx.strokeStyle = `hsla(${hue}, 70%, 40%, .8)`;
-      ctx.lineWidth = 2; ctx.setLineDash(f.isActive ? [] : [6, 5]); ctx.stroke(); ctx.setLineDash([]);
-      // center pin
-      ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-      ctx.fillStyle = `hsl(${hue}, 70%, 38%)`; ctx.fill();
-      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 11px system-ui';
-      ctx.fillText(f.name, cx + 8, cy - 8);
-      void i;
-    });
-  }, [fences]);
-
   return (
     <div className="space-y-4">
 
@@ -239,7 +250,7 @@ export default function GeoFencingPage() {
           <div className="flex-1 min-w-[240px]">
             <b className="block text-[13px] text-thb-text-primary">Geo Fencing must be configured before punches are recorded</b>
             <span className="block text-[11.5px] text-thb-text-muted mt-0.5">
-              Until an active fence exists, every web / selfie punch is rejected with "Geo Fencing is not configured yet". Create your office fence below — set the center at the office location and the radius that covers it.
+              Until an active fence exists, every web / selfie punch is rejected with "Geo Fencing is not configured yet". Create your office fence below — search the office address, click the map to pin the center, then fix the radius and save.
             </span>
           </div>
           <button onClick={openNew}
@@ -250,6 +261,32 @@ export default function GeoFencingPage() {
         </div>
       )}
 
+      {/* ═══ FENCE MAP (Leaflet + OpenFreeMap) — always visible, admin-only ═══ */}
+      <div className="thb-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-thb-border flex items-center gap-2 flex-wrap">
+          <FiCrosshair className="w-4 h-4 text-teal-600" />
+          <h3 className="text-sm font-bold text-thb-text-primary m-0">Fence map</h3>
+          <span className="text-[11px] text-thb-text-muted ml-auto">
+            Leaflet + OpenFreeMap + Nominatim · ₹0, no API keys · fences drawn live from the database
+          </span>
+        </div>
+        <div className="p-4">
+          <FenceMapEditor
+            fences={fences}
+            form={form}
+            setForm={setForm}
+            editingId={mode === 'edit' && editing ? editing.id : null}
+            editorOpen={mode !== 'closed'}
+            initialPolygon={drawnPolygon}
+            onMapClick={() => {
+              /* map click → the lat/lng fields just filled; clear any traced area */
+              setDrawnPolygon(null);
+            }}
+            onPolygonChange={ring => setDrawnPolygon(ring)}
+          />
+        </div>
+      </div>
+
       {/* ═══ EDITOR ═══ */}
       {mode !== 'closed' && (
         <div className="thb-card overflow-hidden" style={{ borderColor: 'rgba(13,148,136,.4)', boxShadow: '0 8px 28px rgba(13,148,136,.15)' }}>
@@ -259,7 +296,9 @@ export default function GeoFencingPage() {
             </span>
             <div className="flex-1 min-w-[180px]">
               <h3 className="text-sm font-bold text-thb-text-primary m-0">{mode === 'new' ? 'New office fence' : `Edit fence — ${editing?.name || ''}`}</h3>
-              <p className="text-[11.5px] text-thb-text-muted m-0 mt-0.5">Web &amp; selfie punches are accepted only inside this circle</p>
+              <p className="text-[11.5px] text-thb-text-muted m-0 mt-0.5">
+                {drawnPolygon ? 'Area fence — trace the office boundary on the map above (Draw area mode)' : 'Click the map above to drop the center — the coordinates fill in here automatically'}
+              </p>
             </div>
             <button onClick={closeEditor} className="w-8 h-8 grid place-items-center rounded-[10px] border border-thb-border text-thb-text-muted hover:border-red-200 hover:text-red-500 transition-colors">
               <FiX className="w-4 h-4" />
@@ -317,83 +356,52 @@ export default function GeoFencingPage() {
               </div>
             </div>
 
-            {/* live preview circle */}
+            {/* live summary */}
             <div className="rounded-2xl border border-thb-border bg-slate-50 p-4 grid place-items-center">
               <div className="text-center">
                 <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold text-thb-text-muted uppercase tracking-wide mb-2">
-                  <FiCircle className="w-3 h-3" /> Live preview
+                  {drawnPolygon ? <FiHexagon className="w-3 h-3" /> : <FiMapPin className="w-3 h-3" />} {drawnPolygon ? 'Area fence' : 'Live preview'}
                 </span>
-                <svg viewBox="0 0 160 160" className="w-full max-w-[200px]">
-                  <defs>
-                    <radialGradient id="fenceGrad" cx="50%" cy="50%">
-                      <stop offset="0%" stopColor="#0d9488" stopOpacity=".15" />
-                      <stop offset="100%" stopColor="#0d9488" stopOpacity=".02" />
-                    </radialGradient>
-                  </defs>
-                  <circle cx="80" cy="80" r="62" fill="url(#fenceGrad)" stroke="#0d9488" strokeWidth="2" />
-                  <circle cx="80" cy="80" r="4" fill="#0d9488" />
-                  <line x1="80" y1="80" x2="142" y2="80" stroke="#0d9488" strokeDasharray="4 3" strokeWidth="1.5" />
-                  <text x="100" y="75" fontSize="9" fill="#0f766e" fontWeight="bold">r = {Number.isFinite(Number(form.radiusMeters)) ? Number(form.radiusMeters).toLocaleString('en-IN') : '—'} m</text>
-                  <text x="80" y="150" fontSize="9" fill="#64748b" textAnchor="middle">
-                    {form.centerLat && form.centerLng ? `${Number(form.centerLat).toFixed(4)}, ${Number(form.centerLng).toFixed(4)}` : 'center'}
-                  </text>
-                </svg>
-                <p className="text-[10.5px] text-thb-text-muted mt-1.5 m-0 leading-relaxed">
-                  Punches are accepted only inside the green circle.
-                </p>
+                <div className="text-center">
+                  <div className="text-[13px] font-mono font-bold text-teal-700">
+                    {form.centerLat && form.centerLng ? `${Number(form.centerLat).toFixed(4)}, ${Number(form.centerLng).toFixed(4)}` : '—, —'}
+                  </div>
+                  <div className="text-[11px] text-thb-text-muted mt-1">
+                    {drawnPolygon
+                      ? `${drawnPolygon[0].length} boundary points · GeoJSON [lng, lat]`
+                      : `r = ${Number.isFinite(Number(form.radiusMeters)) ? Number(form.radiusMeters).toLocaleString('en-IN') : '—'} m`}
+                  </div>
+                  <div className="text-[10.5px] text-thb-text-muted mt-2.5 leading-relaxed border-t border-slate-200 pt-2.5">
+                    Punches are accepted only inside the {drawnPolygon ? 'traced area' : 'circle'} — checked server-side with Turf.js.
+                  </div>
+                </div>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* ═══ FENCE MAP + LIST ═══ */}
-      <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-4">
-        {/* scale map */}
-        <div className="thb-card overflow-hidden">
-          <div className="px-5 py-4 border-b border-thb-border flex items-center gap-2">
-            <FiCrosshair className="w-4 h-4 text-teal-600" />
-            <h3 className="text-sm font-bold text-thb-text-primary m-0">Fence map</h3>
-            <span className="text-[11px] text-thb-text-muted ml-auto">auto-scaled to fit all fences</span>
+      {/* ═══ FENCE LIST ═══ */}
+      <div className="thb-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-thb-border flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FiShield className="w-4 h-4 text-teal-600" />
+            <h3 className="text-sm font-bold text-thb-text-primary m-0">Fences</h3>
           </div>
-          <div className="p-4">
-            {fences.length ? (
-              <canvas ref={mapRef} width={560} height={340} className="w-full rounded-xl border border-thb-border bg-white" />
-            ) : (
-              <div className="h-[200px] grid place-items-center text-center rounded-xl border border-dashed border-thb-border bg-slate-50">
-                <div>
-                  <FiMapPin className="w-6 h-6 mx-auto text-thb-text-muted/50 mb-1.5" />
-                  <b className="block text-[12.5px] text-thb-text-muted">No fences yet</b>
-                  <span className="text-[11px] text-thb-text-muted/80">Create the office fence to draw it here</span>
-                </div>
-              </div>
-            )}
-            <p className="text-[10.5px] text-thb-text-muted mt-2.5 mb-0 flex items-start gap-1.5">
-              <FiInfo className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              The nearest active fence decides every punch: inside its radius → recorded with GPS + selfie; outside → rejected with the distance.
-            </p>
-          </div>
+          <button onClick={load} className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1.5 text-[11.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-teal-200 transition-colors">
+            <FiRefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
         </div>
-
-        {/* fence list */}
-        <div className="thb-card overflow-hidden">
-          <div className="px-5 py-4 border-b border-thb-border flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <FiShield className="w-4 h-4 text-teal-600" />
-              <h3 className="text-sm font-bold text-thb-text-primary m-0">Fences</h3>
-            </div>
-            <button onClick={load} className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1.5 text-[11.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-teal-200 transition-colors">
-              <FiRefreshCw className="w-3.5 h-3.5" /> Refresh
-            </button>
-          </div>
-          {loading ? (
-            <div className="p-8 text-center text-sm text-thb-text-muted">Loading fences…</div>
-          ) : fences.length ? (
-            <div className="divide-y divide-slate-100">
-              {fences.map(f => (
+        {loading ? (
+          <div className="p-8 text-center text-sm text-thb-text-muted">Loading fences…</div>
+        ) : fences.length ? (
+          <div className="divide-y divide-slate-100">
+            {fences.map(f => {
+              const ring = fencePolygonRing(f);
+              return (
                 <div key={f.id} className={`px-5 py-3.5 flex items-center gap-3 flex-wrap ${busy === f.id ? 'opacity-60' : ''} ${f.isActive ? '' : 'bg-slate-50/70'}`}>
                   <span className={`w-9 h-9 rounded-[11px] grid place-items-center shrink-0 ${f.isActive ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-400'}`}>
-                    <FiMapPin className="w-4 h-4" />
+                    {ring ? <FiHexagon className="w-4 h-4" /> : <FiMapPin className="w-4 h-4" />}
                   </span>
                   <div className="flex-1 min-w-[160px]">
                     <b className="block text-[13px] text-thb-text-primary flex items-center gap-2">
@@ -401,9 +409,12 @@ export default function GeoFencingPage() {
                       <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${f.isActive ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-slate-100 text-slate-500 border border-slate-200'}`}>
                         {f.isActive ? 'ACTIVE' : 'PAUSED'}
                       </span>
+                      {ring && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-100">AREA</span>}
                     </b>
                     <span className="block text-[11px] text-thb-text-muted font-mono mt-0.5">
-                      {f.centerLat.toFixed(4)}, {f.centerLng.toFixed(4)} · r={f.radiusMeters.toLocaleString('en-IN')}m
+                      {ring
+                        ? `${f.centerLat.toFixed(4)}, ${f.centerLng.toFixed(4)} · ${ring[0].length} boundary pts`
+                        : `${f.centerLat.toFixed(4)}, ${f.centerLng.toFixed(4)} · r=${f.radiusMeters.toLocaleString('en-IN')}m`}
                     </span>
                   </div>
                   <div className="flex gap-1.5">
@@ -421,21 +432,21 @@ export default function GeoFencingPage() {
                     </button>
                   </div>
                 </div>
-              ))}
-            </div>
-          ) : (
-            <div className="p-10 text-center">
-              <FiMapPin className="w-6 h-6 mx-auto text-thb-text-muted/50 mb-2" />
-              <b className="block text-[13px] text-thb-text-muted">No fences configured</b>
-              <span className="block text-[11.5px] text-thb-text-muted/80 mt-0.5">Add the office fence to start validating web &amp; selfie punches.</span>
-              <button onClick={openNew}
-                className="mt-3 inline-flex items-center gap-1.5 text-white rounded-xl px-4 py-2 text-[12px] font-bold shadow-md hover:scale-[1.02] active:scale-95 transition-all"
-                style={{ background: 'linear-gradient(135deg,#0d9488,#0891b2)', boxShadow: '0 6px 16px rgba(13,148,136,.35)' }}>
-                <FiPlus className="w-3.5 h-3.5" /> New fence
-              </button>
-            </div>
-          )}
-        </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="p-10 text-center">
+            <FiMapPin className="w-6 h-6 mx-auto text-thb-text-muted/50 mb-2" />
+            <b className="block text-[13px] text-thb-text-muted">No fences configured</b>
+            <span className="block text-[11.5px] text-thb-text-muted/80 mt-0.5">Add the office fence to start validating web &amp; selfie punches.</span>
+            <button onClick={openNew}
+              className="mt-3 inline-flex items-center gap-1.5 text-white rounded-xl px-4 py-2 text-[12px] font-bold shadow-md hover:scale-[1.02] active:scale-95 transition-all"
+              style={{ background: 'linear-gradient(135deg,#0d9488,#0891b2)', boxShadow: '0 6px 16px rgba(13,148,136,.35)' }}>
+              <FiPlus className="w-3.5 h-3.5" /> New fence
+            </button>
+          </div>
+        )}
       </div>
 
       {/* how it works */}
@@ -444,7 +455,7 @@ export default function GeoFencingPage() {
         <div className="flex-1 min-w-[280px]">
           <b className="block text-[13px] text-thb-text-primary">How Geo Fencing applies to punches</b>
           <span className="block text-[11.5px] text-thb-text-muted mt-1 leading-relaxed">
-            Every web &amp; selfie punch asks for location access, reads the employee's GPS and stores it with the punch. The employee must be inside an active fence's radius for the punch to be recorded — outside it, they get a warning with the distance and nothing is stored. If no active fence exists, punches are rejected until the admin configures one here. WFH-pre-approved employees keep their authorized remote path with an audit note.
+            Every web &amp; selfie punch asks for location access, reads the employee's GPS and stores it with the punch. The employee must be inside an active fence (circle radius or the traced area, validated server-side with Turf.js) for the punch to be recorded — outside it, they get a warning with the distance and nothing is stored. If no active fence exists, punches are rejected until the admin configures one here. WFH-pre-approved employees keep their authorized remote path with an audit note.
           </span>
         </div>
       </div>

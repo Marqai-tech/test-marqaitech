@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
+import { booleanPointInPolygon } from '@turf/turf';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { resolveCompanyScope } from '@/lib/companyScope';
@@ -150,12 +151,25 @@ async function resolvePunchGeofences(db: any, _tenantId: string | null) {
   // until an admin creates one from Configuration → Geo Fencing.
   const configured = await db.geofence.findMany({
     where: { isActive: true },
-    select: { name: true, centerLat: true, centerLng: true, radiusMeters: true },
+    select: { name: true, centerLat: true, centerLng: true, radiusMeters: true, polygon: true },
   }).catch(() => []);
   // Guard against degenerate seed rows (a 0,0 fence matches nobody in India
   // and only confuses the radius math) — a fence at null-island is not a fence.
   return configured.filter((f: { centerLat: number; centerLng: number }) =>
     Number(f.centerLat) !== 0 || Number(f.centerLng) !== 0);
+}
+
+/* A stored fence's GeoJSON polygon ring (drawn on the map as [lng, lat]) —
+ * null for classic circle fences ({type:'Circle', …}). */
+function fencePolygonRing(polygon: unknown): [number, number][][] | null {
+  try {
+    if (!polygon || typeof polygon !== 'object') return null;
+    const p = polygon as Record<string, unknown>;
+    const geo = (p.type === 'Feature' ? p.geometry : p) as Record<string, unknown> | null;
+    if (!geo || geo.type !== 'Polygon' || !Array.isArray(geo.coordinates)) return null;
+    const rings = geo.coordinates as [number, number][][];
+    return rings.length >= 1 && rings[0].length >= 4 ? rings : null;
+  } catch { return null; }
 }
 
 /** ALTER TABLE helper — adds the Task 57 columns to Attendance if missing */
@@ -528,12 +542,27 @@ export async function POST(request: NextRequest) {
           { status: 409, headers: corsHeaders() },
         );
       }
-      const distances = geofences.map((geofence: { centerLat: number; centerLng: number; radiusMeters: number }) => ({
-        distance: haversineMeters(gpsLat!, gpsLng!, Number(geofence.centerLat), Number(geofence.centerLng)),
-        radius: Number(geofence.radiusMeters),
-      }));
-      const nearest = distances.reduce((a, b) => (a.distance <= b.distance ? a : b));
-      const inside = nearest.distance <= nearest.radius;
+      /* Per-fence check: area fences (polygon drawn on the map) are validated
+       * with Turf.js booleanPointInPolygon; circle fences keep the classic
+       * haversine-distance-vs-radius check. The nearest failing fence wins the
+       * rejection message. */
+      const ring0 = (p: unknown) => fencePolygonRing(p);
+      type F = { name: string; centerLat: number; centerLng: number; radiusMeters: number; polygon: unknown };
+      const checks = geofences.map((geofence: F) => {
+        const rings = ring0(geofence.polygon);
+        if (rings) {
+          /* Turf.js point-in-polygon — the employee's GPS as a GeoJSON point [lng, lat] */
+          const inside = booleanPointInPolygon([gpsLng!, gpsLat!], { type: 'Polygon', coordinates: rings });
+          const d = haversineMeters(gpsLat!, gpsLng!, Number(geofence.centerLat), Number(geofence.centerLng));
+          return { kind: 'polygon' as const, inside, distance: d, radius: Number(geofence.radiusMeters), name: geofence.name };
+        }
+        const distance = haversineMeters(gpsLat!, gpsLng!, Number(geofence.centerLat), Number(geofence.centerLng));
+        const radius = Number(geofence.radiusMeters);
+        return { kind: 'circle' as const, inside: distance <= radius, distance, radius, name: geofence.name };
+      });
+      const anyInside = checks.some(c => c.inside);
+      const nearest = checks.reduce((a, b) => (a.distance <= b.distance ? a : b));
+      const inside = anyInside;
       if (!inside) {
         // Selfie/Web Punch geofence rule: the punch is taken ONLY if the
         // employee is within the radius of the fence configured. Outside
@@ -545,7 +574,9 @@ export async function POST(request: NextRequest) {
         if (!remoteAllowed) {
           return NextResponse.json(
             {
-              error: `You are ${Math.round(nearest.distance)}m outside the office geofence (${nearest.radius}m allowed radius). Move inside the office area to punch — attendance was NOT recorded.`,
+              error: nearest.kind === 'polygon'
+                ? `You are outside the office geofence area "${nearest.name}" (~${Math.round(nearest.distance)}m from its center). Move inside the office area to punch — attendance was NOT recorded.`
+                : `You are ${Math.round(nearest.distance)}m outside the office geofence (${nearest.radius}m allowed radius). Move inside the office area to punch — attendance was NOT recorded.`,
               code: 'OUTSIDE_GEOFENCE',
               distance: Math.round(nearest.distance),
               allowedRadius: nearest.radius,
@@ -554,7 +585,7 @@ export async function POST(request: NextRequest) {
           );
         }
         geofenceAuditNote = `[Remote WFH] Punch recorded ${Math.round(nearest.distance)}m outside the office geofence (${nearest.radius}m radius) — authorized remote check-in.`;
-      } else if (nearest.distance < 1) {
+      } else if (nearest.kind === 'circle' && nearest.distance < 1) {
         // Physically implausible for real GPS: consumer devices carry 3-30m
         // jitter, so a coordinate IDENTICAL to the fence center (two punches
         // from different employees matching the pin to 6 decimals, accuracy
