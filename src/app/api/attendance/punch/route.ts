@@ -12,6 +12,8 @@ import { detectAndAlertSuspiciousPunch } from '@/lib/suspicious-punch';
 import { ensureEmployeeRemoteColumns } from '@/lib/employee-remote-columns';
 import { canonicalAttendanceDate, findAttendanceForLocalDay } from '@/lib/attendance-day';
 import { attendanceDayKeyOf, dayKeyToIstStart, parseDeviceTimestamp } from '@/lib/timezone-utils';
+import { ensureSelfieEnrollmentSchema } from '@/lib/selfie-enrollment-schema';
+import { compareSelfieToEnrollment, validateSelfieDataUrl, MATCH_MAX_DISTANCE } from '@/lib/selfie-face-match';
 
 /**
  * POST /api/attendance/punch
@@ -241,6 +243,12 @@ export async function POST(request: NextRequest) {
 
     const body = await request.json();
     let { employeeId, action, date, localTime, utcTimestamp, gps, notes, mode } = body;
+    // Selfie Punch: face-verification verdict (filled when a selfie image was
+    // sent with the punch and matched the enrolled reference) + the validated
+    // selfie image (≤1MB data URL) to store on the PunchEvent. Declared up
+    // front — the selfie gate below runs before the geofence section.
+    let selfieVerdict: { match: boolean; distance: number } | null = null;
+    let selfieImageToStore: string | null = null;
 
     if (!employeeId || !action || !date || (!localTime && !utcTimestamp)) {
       return NextResponse.json(
@@ -339,6 +347,47 @@ export async function POST(request: NextRequest) {
           { status: 422, headers: corsHeaders() },
         );
       }
+
+      // ─── Selfie Punch: face verification against the enrolled reference ───
+      // When a selfie image is sent, it is compared against the employee's
+      // APPROVED 270° enrollment (front/left/right "test selfie" from the
+      // initial setup). No approved enrollment → selfie punches are not
+      // allowed (the employee must train first). Mismatch → warning, punch
+      // NOT taken. Match → punch proceeds with the verdict stored.
+      if (body.selfieData && typeof body.selfieData === 'string' && body.selfieData.startsWith('data:image/')) {
+        await ensureSelfieEnrollmentSchema(db);
+        const selfieCheck = validateSelfieDataUrl(body.selfieData);
+        if (!selfieCheck.ok) {
+          return NextResponse.json({ error: selfieCheck.error, code: 'SELFIE_INVALID' }, { status: 422, headers: corsHeaders() });
+        }
+        const enrollment = await db.selfieEnrollment.findFirst({
+          where: { employeeId, status: 'approved' },
+          orderBy: { createdAt: 'desc' },
+          select: { frontImage: true, leftImage: true, rightImage: true },
+        }).catch(() => null);
+        if (!enrollment) {
+          return NextResponse.json(
+            {
+              error: 'Your face training is not approved yet — complete the 270° selfie setup on the Selfie Punch screen and wait for admin approval before punching.',
+              code: 'SELFIE_NOT_ENROLLED',
+            },
+            { status: 403, headers: corsHeaders() },
+          );
+        }
+        const verdict = await compareSelfieToEnrollment(body.selfieData, enrollment);
+        if (!verdict.match) {
+          return NextResponse.json(
+            {
+              error: `Selfie verification failed — the captured selfie does not match your enrolled face (distance ${verdict.distance.toFixed(2)}, threshold ${MATCH_MAX_DISTANCE}). Punch NOT recorded. Retake the selfie in good light or contact your admin.`,
+              code: 'SELFIE_MISMATCH',
+              distance: verdict.distance,
+            },
+            { status: 422, headers: corsHeaders() },
+          );
+        }
+        selfieVerdict = { match: true, distance: verdict.distance };
+        selfieImageToStore = selfieCheck.value;
+      }
     }
     // ─── Task 109: HOLIDAY / WEEKEND PUNCH GATE ───
     // Business rule: working on a holiday or a weekend requires prior
@@ -428,10 +477,10 @@ export async function POST(request: NextRequest) {
     if (action === 'entry') {
       const eventId = `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       await db.$executeRawUnsafe(
-        `INSERT INTO "PunchEvent" ("id", "employeeId", "type", "date", "timestamp", "gpsLat", "gpsLng", "gpsAccuracy", "gpsLabel", "method", "notes", "createdAt") VALUES ($1,$2,'entry',$3,$4,$5,$6,$7,$8,$9,$10,NOW())`,
-        eventId, employeeId, dateObj, timestamp, gpsLat, gpsLng, gpsAccuracy, gpsLabel, method, notes || null,
+        `INSERT INTO "PunchEvent" ("id", "employeeId", "type", "date", "timestamp", "gpsLat", "gpsLng", "gpsAccuracy", "gpsLabel", "method", "notes", "selfieData", "selfieMatch", "selfieDistance", "createdAt") VALUES ($1,$2,'entry',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())`,
+        eventId, employeeId, dateObj, timestamp, gpsLat, gpsLng, gpsAccuracy, gpsLabel, method, notes || null, selfieImageToStore, selfieVerdict ? selfieVerdict.match : null, selfieVerdict ? selfieVerdict.distance : null,
       );
-      return NextResponse.json({ ok: true, event: { id: eventId, type: 'entry', timestamp }, message: 'Entry punch recorded.' }, { headers: corsHeaders() });
+      return NextResponse.json({ ok: true, event: { id: eventId, type: 'entry', timestamp, selfieMatch: selfieVerdict?.match ?? null }, message: 'Entry punch recorded.' }, { headers: corsHeaders() });
     }
     if (action === 'breakin' && localMinutes !== null && localMinutes < 13 * 60 + 30) {
       return NextResponse.json({ error: 'Break-In is available from 1:30 PM onward.' }, { status: 400, headers: corsHeaders() });
@@ -483,6 +532,24 @@ export async function POST(request: NextRequest) {
       const nearest = distances.reduce((a, b) => (a.distance <= b.distance ? a : b));
       const inside = nearest.distance <= nearest.radius;
       if (!inside) {
+        // Selfie/Web Punch geofence rule: the punch is taken ONLY if the
+        // employee is within the radius of the fence configured. Outside
+        // the fence → WARNING + the punch is NOT recorded. (Only an
+        // approved WFH/OD employee may punch outside — the wfhPreApproved /
+        // holidayWeekendPunch flags below.)
+        const remoteAllowed = (employee as Record<string, unknown>).wfhPreApproved === true
+          || (employee as Record<string, unknown>).holidayWeekendPunchEnabled === true;
+        if (!remoteAllowed) {
+          return NextResponse.json(
+            {
+              error: `You are ${Math.round(nearest.distance)}m outside the office geofence (${nearest.radius}m allowed radius). Move inside the office area to punch — attendance was NOT recorded.`,
+              code: 'OUTSIDE_GEOFENCE',
+              distance: Math.round(nearest.distance),
+              allowedRadius: nearest.radius,
+            },
+            { status: 403, headers: corsHeaders() },
+          );
+        }
         geofenceAuditNote = `[Remote WFH] Punch recorded ${Math.round(nearest.distance)}m outside the office geofence (${nearest.radius}m radius) — authorized remote check-in.`;
       } else if (nearest.distance < 1) {
         // Physically implausible for real GPS: consumer devices carry 3-30m
@@ -757,8 +824,8 @@ export async function POST(request: NextRequest) {
         selfieLevel !== 'none' ? `selfie:${selfieLevel}${hasSelfie ? ':captured' : ''}` : null,
       ].filter(Boolean).join(' · ') || null;
       await db.$executeRawUnsafe(
-        `INSERT INTO "PunchEvent" ("id", "employeeId", "type", "date", "timestamp", "gpsLat", "gpsLng", "gpsAccuracy", "gpsLabel", "method", "notes", "createdAt")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
+        `INSERT INTO "PunchEvent" ("id", "employeeId", "type", "date", "timestamp", "gpsLat", "gpsLng", "gpsAccuracy", "gpsLabel", "method", "notes", "selfieData", "selfieMatch", "selfieDistance", "createdAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
         eventId,
         employeeId,
         action,
@@ -770,8 +837,11 @@ export async function POST(request: NextRequest) {
         gpsLabel,
         method,
         eventNotes,
+        selfieImageToStore,
+        selfieVerdict ? selfieVerdict.match : null,
+        selfieVerdict ? selfieVerdict.distance : null,
       );
-      punchEvent = { id: eventId, type: action, timestamp, gpsLat, gpsLng, method, selfieRequired: selfieLevel, selfieCaptured: hasSelfie };
+      punchEvent = { id: eventId, type: action, timestamp, gpsLat, gpsLng, method, selfieRequired: selfieLevel, selfieCaptured: hasSelfie, selfieMatch: selfieVerdict ? selfieVerdict.match : null, selfieDistance: selfieVerdict ? selfieVerdict.distance : null };
     } catch (e) {
       console.warn('[punch] PunchEvent insert failed (non-fatal):', (e as Error).message);
     }

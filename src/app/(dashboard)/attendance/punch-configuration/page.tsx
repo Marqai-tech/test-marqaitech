@@ -76,6 +76,19 @@ type PermRow = {
 
 type Device = { id: string; name?: string; ipAddress?: string; serialNumber?: string; vendor?: string; isActive?: boolean; lastSyncAt?: string | null; branch?: { name?: string } | null };
 
+type EnrollmentRow = {
+  id: string;
+  employeeId: string;
+  status: string;
+  createdAt: string;
+  gpsLat?: number | null;
+  gpsLng?: number | null;
+  frontImage: string;
+  leftImage: string;
+  rightImage: string;
+  employee?: { employeeId?: string; firstName?: string; lastName?: string; email?: string; department?: { name?: string } | null } | null;
+};
+
 function authHeaders(): Record<string, string> {
   const token = typeof window !== 'undefined' ? getToken() : null;
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
@@ -171,12 +184,19 @@ export default function PunchConfigurationPage() {
   const [resetting, setResetting] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
+  /* ── Selfie Punch enrollments awaiting approval ── */
+  // The employee's 270° face training (front/left/right) — the admin
+  // approves it to unlock selfie punch validation for that employee.
+  const [enrollments, setEnrollments] = useState<EnrollmentRow[]>([]);
+  const [enrollBusy, setEnrollBusy] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [cfgRes, permRes, devRes] = await Promise.all([
+      const [cfgRes, permRes, devRes, enrollRes] = await Promise.all([
         fetch('/api/attendance/punch-config', { headers: authHeaders() }),
         fetch('/api/attendance/remote-permissions', { headers: authHeaders() }),
         fetch('/api/attendance/biometric/devices', { headers: authHeaders() }),
+        fetch('/api/attendance/selfie-enrollment?pending=1', { headers: authHeaders() }),
       ]);
       if (cfgRes.ok) {
         const data = await cfgRes.json();
@@ -189,6 +209,10 @@ export default function PunchConfigurationPage() {
       if (devRes.ok) {
         const data = await devRes.json();
         setDevices((data.devices || []).slice(0, 20));
+      }
+      if (enrollRes.ok) {
+        const data = await enrollRes.json();
+        setEnrollments((data.pending || []).slice(0, 10));
       }
     } catch { /* defaults are fine */ }
     setLoaded(true);
@@ -319,6 +343,57 @@ export default function PunchConfigurationPage() {
       toast.error('Update failed');
     } finally {
       setPermBusy(null);
+    }
+  };
+
+  /* ── Selfie enrollment approvals (admin POV) ── */
+  // Approve → selfie punch validation unlocks for that employee.
+  // Reject → the employee sees the reason on their Selfie Punch screen and
+  // can retrain the 270° views.
+  const reviewEnrollment = async (row: EnrollmentRow, action: 'approve' | 'reject') => {
+    if (action === 'reject' && typeof window !== 'undefined') {
+      const reason = window.prompt('Reason the employee will see (they can retrain after this):', 'Face views unclear — please retake in good light.');
+      if (reason === null) return; // cancelled
+      if (!reason.trim()) { toast.error('A reject reason is required'); return; }
+      setEnrollBusy(row.id);
+      try {
+        const res = await fetch('/api/attendance/selfie-enrollment', {
+          method: 'PATCH',
+          headers: authHeaders(),
+          body: JSON.stringify({ id: row.id, action, rejectReason: reason.trim() }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          toast.error(String(data.error || 'Reject failed').slice(0, 130));
+        } else {
+          toast.success(`Rejected — ${row.employee?.firstName || 'employee'} can retrain`);
+        }
+      } catch {
+        toast.error('Reject failed');
+      } finally {
+        setEnrollBusy(null);
+        load();
+      }
+      return;
+    }
+    setEnrollBusy(row.id);
+    try {
+      const res = await fetch('/api/attendance/selfie-enrollment', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ id: row.id, action }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        toast.error(String(data.error || 'Approve failed').slice(0, 130));
+      } else {
+        toast.success(`Approved — selfie punch unlocked for ${row.employee?.firstName || 'the employee'}`);
+      }
+    } catch {
+      toast.error('Approve failed');
+    } finally {
+      setEnrollBusy(null);
+      load();
     }
   };
 
@@ -545,6 +620,72 @@ export default function PunchConfigurationPage() {
             Employees still need the QR punch permission below — enable it per employee in the matrix.
           </p>
         </PunchCard>
+      </div>
+
+      {/* ═══ SELFIE PUNCH ENROLLMENT APPROVALS ═══ */}
+      <div className="thb-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-thb-border flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <FiCamera className="w-4 h-4 text-violet-500" />
+              <h3 className="text-sm font-bold text-thb-text-primary m-0">Selfie punch — face training approvals</h3>
+              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${enrollments.length ? 'bg-amber-50 text-amber-700 border border-amber-100' : 'bg-emerald-50 text-emerald-700 border border-emerald-100'}`}>
+                {enrollments.length ? `${enrollments.length} awaiting approval` : 'All done'}
+              </span>
+            </div>
+            <p className="text-xs text-thb-text-muted mt-0.5 mb-0">
+              Employees train the software with a 270° face view (front · left · right). Approve the training to unlock selfie punch validation — every punch selfie is then compared against it.
+            </p>
+          </div>
+        </div>
+        {enrollments.length ? (
+          <div className="p-5 space-y-3">
+            {enrollments.map(en => {
+              const name = `${en.employee?.firstName || ''} ${en.employee?.lastName || ''}`.trim() || 'Employee';
+              return (
+                <div key={en.id} className={`rounded-[12px] border border-thb-border p-3.5 flex gap-3 flex-wrap ${enrollBusy === en.id ? 'opacity-60' : ''}`}
+                  style={{ background: 'linear-gradient(90deg,#faf5ff,white)' }}>
+                  {/* the three 270° views */}
+                  <div className="grid grid-cols-3 gap-2 w-full sm:w-[300px]">
+                    {([['front', en.frontImage], ['left', en.leftImage], ['right', en.rightImage]] as const).map(([view, img]) => (
+                      <div key={view} className="rounded-[9px] border border-thb-border overflow-hidden bg-slate-50">
+                        <img src={img} alt={`${name} ${view} view`} className="w-full h-[76px] object-cover" />
+                        <div className="px-1.5 py-1 text-[9px] font-extrabold uppercase tracking-wider text-thb-text-muted text-center bg-white border-t border-thb-border">{view}</div>
+                      </div>
+                    ))}
+                  </div>
+                  {/* meta + actions */}
+                  <div className="flex-1 min-w-[220px] flex flex-col">
+                    <b className="text-[13px] text-thb-text-primary">{name} <span className="font-normal text-thb-text-muted">· {en.employee?.employeeId || en.employee?.email || ''}</span></b>
+                    <span className="text-[11px] text-thb-text-muted mt-0.5">
+                      {en.employee?.department?.name || 'No department'} · submitted {new Date(en.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                    </span>
+                    <span className="text-[10.5px] text-thb-text-muted mt-1 flex items-center gap-1.5">
+                      <FiMapPin className="w-3 h-3" />
+                      {en.gpsLat != null && en.gpsLng != null ? `Enrolled at ${Number(en.gpsLat).toFixed(4)}, ${Number(en.gpsLng).toFixed(4)}` : 'No GPS on the training'}
+                    </span>
+                    <div className="flex gap-2 mt-auto pt-3 flex-wrap">
+                      <button onClick={() => reviewEnrollment(en, 'approve')} disabled={enrollBusy === en.id}
+                        className="inline-flex items-center gap-1.5 text-white rounded-[10px] px-4 py-2 text-[12px] font-bold shadow-md hover:brightness-105 disabled:opacity-50 transition-all"
+                        style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
+                        <FiCheck className="w-3.5 h-3.5" /> Approve &amp; unlock selfie punch
+                      </button>
+                      <button onClick={() => reviewEnrollment(en, 'reject')} disabled={enrollBusy === en.id}
+                        className="inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2 text-[12px] font-bold border border-red-200 bg-white text-red-600 hover:bg-red-50 disabled:opacity-50 transition-colors">
+                        <FiX className="w-3.5 h-3.5" /> Reject with reason
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="text-center py-8 text-sm text-thb-text-muted">
+            <FiCamera className="inline w-5 h-5 mr-1.5 mb-1 text-thb-text-muted/60" />
+            No face training awaiting approval. Employees submit their 270° training from the Selfie Punch screen.
+          </div>
+        )}
       </div>
 
       {/* ═══ EMPLOYEE PUNCH-TYPE LIST ═══ */}

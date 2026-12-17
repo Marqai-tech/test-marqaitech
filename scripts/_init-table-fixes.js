@@ -53,6 +53,31 @@ module.exports = [
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "biometricPunchEnabled" BOOLEAN NOT NULL DEFAULT true`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "qrPunchEnabled" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "selfieRequired" TEXT NOT NULL DEFAULT 'none'`,
+  // Selfie Punch: the PunchEvent selfie proof (captured image ≤1MB + the
+  // face-match verdict) and the SelfieEnrollment table (the employee's
+  // 270° face training: front/left/right → admin approval).
+  `ALTER TABLE "PunchEvent" ADD COLUMN IF NOT EXISTS "selfieData" TEXT`,
+  `ALTER TABLE "PunchEvent" ADD COLUMN IF NOT EXISTS "selfieMatch" BOOLEAN`,
+  `ALTER TABLE "PunchEvent" ADD COLUMN IF NOT EXISTS "selfieDistance" DOUBLE PRECISION`,
+  `CREATE TABLE IF NOT EXISTS "SelfieEnrollment" (
+    "id" TEXT NOT NULL,
+    "employeeId" TEXT NOT NULL,
+    "frontImage" TEXT NOT NULL,
+    "leftImage" TEXT NOT NULL,
+    "rightImage" TEXT NOT NULL,
+    "gpsLat" DOUBLE PRECISION,
+    "gpsLng" DOUBLE PRECISION,
+    "gpsAccuracy" DOUBLE PRECISION,
+    "status" TEXT NOT NULL DEFAULT 'pending',
+    "reviewedBy" TEXT,
+    "reviewedAt" TIMESTAMP(3),
+    "rejectReason" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+    CONSTRAINT "SelfieEnrollment_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "SelfieEnrollment_employeeId_idx" ON "SelfieEnrollment"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "SelfieEnrollment_status_idx" ON "SelfieEnrollment"("status")`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankName" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankAccountNo" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "bankIfscCode" TEXT`,

@@ -587,6 +587,7 @@ model Employee {
   leaveLedgerEntries LeaveLedger[]
   attendance        Attendance[]
   punchEvents       PunchEvent[]  // Task 57: per-event punch activity log (check-in/out/break-in/out + GPS)
+  selfieEnrollments SelfieEnrollment[] // Selfie Punch: 270° face training (front/left/right → admin approval)
   payrolls          Payroll[]
   documents         Document[]
   updateRequests    EmployeeUpdateRequest[]
@@ -1490,6 +1491,12 @@ model PunchEvent {
   notes        String?
   // Reference to the device that pushed the event (for biometric sources)
   deviceId     String?
+  // Selfie Punch: the captured selfie (data-URL image, capped at 1MB) stored
+  // with the punch so the tenant admin can see exactly what was captured —
+  // and the verification verdict against the enrolled reference selfie.
+  selfieData    String?
+  selfieMatch   Boolean?
+  selfieDistance Float?
 
   createdAt DateTime @default(now())
 
@@ -1497,6 +1504,41 @@ model PunchEvent {
   @@index([date])
   @@index([type])
   @@index([employeeId, timestamp])
+}
+
+// Selfie Punch enrollment — the employee's reference "test selfie".
+// The employee trains the system ONCE by capturing a 270° face view
+// (front / left / right) on the Selfie Punch screen; after the tenant
+// admin approves the enrollment, every selfie punch is validated by
+// comparing the captured selfie against these stored reference views.
+model SelfieEnrollment {
+  id          String @id @default(cuid())
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  // 270° face training: three camera-captured views (data-URL images, each
+  // capped at 1MB — no upload option, camera only).
+  frontImage  String
+  leftImage   String
+  rightImage  String
+
+  // Employee-declared enrollment GPS (where the training happened) — shown
+  // to the admin on the approval card.
+  gpsLat      Float?
+  gpsLng      Float?
+  gpsAccuracy Float?
+
+  // 'pending' → admin approval → 'approved' | 'rejected'
+  status      String @default("pending")
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  rejectReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([employeeId])
+  @@index([status])
 }
 
 // ============ PAYROLL ============

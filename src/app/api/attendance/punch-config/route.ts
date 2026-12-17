@@ -176,7 +176,7 @@ export async function PATCH(request: Request) {
     }
 
     await safeAuditLog(db, {
-      userId: user.id,
+      userId: user.userId || user.id,
       action: 'PUNCH_CONFIGURATION_UPDATED',
       module: 'attendance',
       details: `Punch configuration master settings changed: ${Object.entries(applied).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')}`,

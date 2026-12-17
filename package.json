@@ -48,6 +48,7 @@
     "google-auth-library": "^11.4.0",
     "googleapis": "^191.0.0",
     "image-size": "^2.3.0",
+    "jimp": "^0.22.12",
     "jose": "^6.2.3",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.8",

@@ -197,8 +197,8 @@ export async function POST(request: Request) {
   }
 
   // 3. Punch type + time
-  const punchType = String(body.punchType || '').trim();
-  if (!['check_in', 'check_out'].includes(punchType)) {
+  const declaredType = String(body.punchType || '').trim();
+  if (!['check_in', 'check_out'].includes(declaredType)) {
     return fail('punchType must be "check_in" or "check_out"');
   }
   // Task 162: IST-aware device timestamp parsing. Devices frequently push
@@ -207,6 +207,30 @@ export async function POST(request: Request) {
   // late/shift validation, wrong business day.
   const punchTime = body.punchTime ? (parseDeviceTimestamp(body.punchTime) || new Date()) : new Date();
   if (isNaN(punchTime.getTime())) return fail('Invalid punchTime');
+
+  // 4. Biometric first/last rule: the FIRST punch of the day is always the
+  // login (check-in) and the LAST punch of the day is always the logout
+  // (check-out) — regardless of what the device declares. A punch is "last"
+  // when the employee has no check-out yet; it overwrites checkOut so a
+  // later device punch moves the logout forward. Everything in between is
+  // ignored for the Attendance columns (kept on BiometricPunch as evidence).
+  const dayStart = localDayStartFor(punchTime, 'Asia/Kolkata');
+  const existingForDay = await db.attendance.findUnique({
+    where: { employeeId_date: { employeeId: employee.id, date: dayStart } },
+  }).catch(() => null);
+  const dayHasCheckIn = Boolean(existingForDay?.checkIn);
+  const dayHasCheckOut = Boolean(existingForDay?.checkOut);
+  let punchType: 'check_in' | 'check_out';
+  if (!dayHasCheckIn) {
+    punchType = 'check_in'; // first punch of the day = login
+  } else if (!dayHasCheckOut) {
+    punchType = 'check_out'; // next punch = logout (last so far)
+  } else {
+    // Day already has both: a new punch EXTENDS the logout (last punch is
+    // always the logout) unless it is earlier than the existing check-in
+    // (an overnight employee's very first punch lands before midnight).
+    punchType = punchTime < (existingForDay?.checkIn as Date) ? 'check_in' : 'check_out';
+  }
 
   // 4. AI thresholds
   const thresholds = await resolveThresholds();
@@ -280,11 +304,7 @@ export async function POST(request: Request) {
   // Office sync pipeline) instead of the server-local midnight, so punches
   // land on the correct local day regardless of the runtime timezone and a
   // single business day can no longer split into two attendance rows.
-  const dayStart = localDayStartFor(punchTime, 'Asia/Kolkata');
-
-  const existing = await db.attendance.findUnique({
-    where: { employeeId_date: { employeeId: employee.id, date: dayStart } },
-  });
+  const existing = existingForDay;
 
   let attendanceId: string | null = null;
   try {

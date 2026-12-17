@@ -152,7 +152,9 @@ export async function GET(request: NextRequest) {
     const [events, attRows] = await Promise.all([
       db.$queryRawUnsafe(
         `SELECT e."id", e."employeeId", e."type", e."date", e."timestamp", e."gpsLat", e."gpsLng",
-                e."gpsAccuracy", e."gpsLabel", e."method", e."notes", e."deviceId", e."createdAt"
+                e."gpsAccuracy", e."gpsLabel", e."method", e."notes", e."deviceId", e."createdAt",
+                e."selfieMatch", e."selfieDistance",
+                CASE WHEN e."selfieData" IS NULL THEN NULL ELSE 'yes' END AS "selfieCaptured"
          FROM "PunchEvent" e
          WHERE e."employeeId" = ANY($1::text[])
            AND e."timestamp" >= $2

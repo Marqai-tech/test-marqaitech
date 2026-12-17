@@ -19,11 +19,11 @@
  * /api/holidays, /api/leave/balance.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FiClock, FiHome, FiShield, FiGift, FiRefreshCw, FiCamera, FiCalendar,
   FiChevronRight, FiInbox, FiWatch, FiLogIn,
-  FiAward,
+  FiAward, FiX, FiMapPin,
 } from 'react-icons/fi';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
@@ -218,13 +218,68 @@ export default function MyAttendanceDashboardPage() {
 
   const firstName = user?.name?.split(' ')[0] || user?.email?.split('@')[0] || 'there';
 
+  /* Web Punch (employee POV): "Punch in" when not yet punched today,
+   * "Punch out" after the login punch. The button first captures the
+   * browser geolocation (asked on click), and — when the admin has made the
+   * selfie mandatory — opens the selfie modal so the employee captures a
+   * live selfie too. The punch endpoint validates the geofence radius and
+   * (with a selfie) the enrolled face, then stores GPS + selfie + time. */
+  const [punchBusy, setPunchBusy] = useState(false);
+  const [selfieModal, setSelfieModal] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const pendingGpsRef = useRef<{ lat: number; lng: number; accuracy: number | null } | null>(null);
+
+  const getPosition = (): Promise<{ lat: number; lng: number; accuracy: number | null } | null> =>
+    new Promise(resolve => {
+      if (!navigator.geolocation) return resolve(null);
+      navigator.geolocation.getCurrentPosition(
+        pos => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy ?? null }),
+        () => resolve(null), // denied → API's own "location required" error surfaces
+        { enableHighAccuracy: true, timeout: 12000 },
+      );
+    });
+
   const punchIn = async () => {
     const empId = user?.employee?.id;
     if (!empId) {
       toast.error('Punch needs your employee record — reload or contact HR');
       return;
     }
+    if (punchBusy) return;
+    setPunchBusy(true);
     try {
+      // 1. location access — captured along with the punch
+      const gps = await getPosition();
+      pendingGpsRef.current = gps;
+      // 2. is the selfie mandatory for me? (admin's Punch Configuration)
+      let mandatory = false;
+      try {
+        const permRes = await fetch('/api/attendance/remote-permissions?me=1', { headers: authHeaders() });
+        if (permRes.ok) {
+          const data = await permRes.json();
+          mandatory = String(data.employee?.selfieRequired || 'none') === 'mandatory';
+        }
+      } catch { /* non-fatal */ }
+      if (mandatory) {
+        // open the selfie modal — the punch continues after the capture
+        setSelfieModal(true);
+        setPunchBusy(false);
+        return;
+      }
+      await submitPunch(null);
+    } finally {
+      setPunchBusy(false);
+    }
+  };
+
+  const submitPunch = async (selfieData: string | null) => {
+    const empId = user?.employee?.id;
+    if (!empId) return;
+    setPunchBusy(true);
+    try {
+      const gps = pendingGpsRef.current;
       const res = await fetch('/api/attendance/punch', {
         method: 'POST',
         headers: authHeaders(),
@@ -234,20 +289,82 @@ export default function MyAttendanceDashboardPage() {
           date: today,
           localTime: now.toTimeString().slice(0, 5),
           method: 'web',
+          // Geo-fence validation: the punch is taken only inside the fence radius
+          gps: gps ? { lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy ?? undefined } : undefined,
+          // Selfie Punch (mandatory level): live selfie captured in the modal
+          selfieData: selfieData || undefined,
+          selfieVerified: Boolean(selfieData),
+          notes: selfieData ? 'Selfie punch' : undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        // Remote/web punch is gated by webCheckInEnabled — surface the API's
-        // own guidance (prototype: "If a check fails → Pending manager approval").
-        toast.error(data.error ? String(data.error).slice(0, 160) : 'Punch failed — use the office biometric device or contact your administrator');
-        return;
+        // Remote/web punch is gated by webCheckInEnabled / geofence /
+        // selfie rules — surface the API's own guidance (prototype: "If a
+        // check fails → Pending manager approval").
+        toast.error(data.error ? String(data.error).slice(0, 200) : 'Punch failed — use the office biometric device or contact your administrator');
+        return false;
       }
       toast.success(todayRow?.checkIn ? 'Punched out' : 'Punched in');
       load();
+      return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Punch failed');
+      return false;
+    } finally {
+      setPunchBusy(false);
     }
+  };
+
+  /* selfie modal camera */
+  const [camState, setCamState] = useState<'idle' | 'starting' | 'on' | 'denied' | 'unavailable'>('idle');
+  const [camShot, setCamShot] = useState<string | null>(null);
+
+  const startModalCam = async () => {
+    setCamState('starting');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 } });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => null);
+      }
+      setCamState('on');
+    } catch (e) {
+      const name = (e as DOMException)?.name || '';
+      setCamState(name === 'NotAllowedError' ? 'denied' : 'unavailable');
+    }
+  };
+
+  const stopModalCam = () => {
+    if (streamRef.current) { streamRef.current.getTracks().forEach(tr => tr.stop()); streamRef.current = null; }
+    setCamState('idle');
+  };
+
+  const captureModalShot = () => {
+    if (camState !== 'on' || !videoRef.current || !canvasRef.current) return;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    setCamShot(canvas.toDataURL('image/jpeg', 0.85));
+    stopModalCam();
+  };
+
+  const confirmSelfiePunch = async () => {
+    if (!camShot) { toast.error('Capture the selfie first'); return; }
+    setSelfieModal(false);
+    const ok = await submitPunch(camShot);
+    if (ok) { setCamShot(null); }
+  };
+
+  const closeSelfieModal = () => {
+    stopModalCam();
+    setSelfieModal(false);
+    setCamShot(null);
   };
 
   const fmtDay = (d: string) => `${+d.slice(8)} ${MONTHS[+d.slice(5, 7) - 1]} ${d.slice(0, 4)}`;
@@ -328,11 +445,11 @@ export default function MyAttendanceDashboardPage() {
             ))}
           </div>
           <div className="flex gap-2 flex-wrap">
-            <button onClick={punchIn}
-              className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 transition-all"
+            <button onClick={punchIn} disabled={punchBusy}
+              className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 transition-all disabled:opacity-60"
               style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
               {todayRow?.checkIn ? <FiLogIn className="w-4 h-4 rotate-180" /> : <FiLogIn className="w-4 h-4" />}
-              {todayRow?.checkIn ? 'Punch out' : 'Punch in'}
+              {punchBusy ? 'Checking location…' : todayRow?.checkIn ? 'Punch out' : 'Punch in'}
             </button>
             <Link href="/attendance/selfie-punch"
               className="inline-flex items-center gap-2 rounded-[11px] px-4 py-3 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors">
@@ -556,6 +673,81 @@ export default function MyAttendanceDashboardPage() {
           <Link href="/leave" className="text-xs font-semibold text-emerald-700 hover:underline mt-3 inline-block">Leave details →</Link>
         </div>
       </div>
+
+      {/* ═══ MANDATORY SELFIE MODAL (admin made the selfie mandatory) ═══ */}
+      {selfieModal && (
+        <div className="fixed inset-0 z-50 grid place-items-center p-4" style={{ background: 'rgba(15,23,42,.55)', backdropFilter: 'blur(3px)' }}>
+          <div className="thb-card w-full max-w-[420px] p-5" style={{ boxShadow: '0 20px 60px rgba(0,0,0,.35)' }}>
+            <div className="flex items-center gap-3">
+              <span className="w-10 h-10 rounded-[12px] grid place-items-center text-white shrink-0" style={{ background: 'linear-gradient(135deg,#7c3aed,#a855f7)' }}>
+                <FiCamera className="w-5 h-5" />
+              </span>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-sm font-bold text-thb-text-primary m-0">Selfie required for this punch</h3>
+                <p className="text-[11.5px] text-thb-text-muted mt-0.5 mb-0">Your admin has made the selfie mandatory — capture a live selfie to finish punching. Camera only, no upload.</p>
+              </div>
+              <button onClick={closeSelfieModal} aria-label="Close" className="w-8 h-8 grid place-items-center rounded-[10px] border border-thb-border text-thb-text-muted hover:border-red-200 hover:text-red-500 transition-colors">
+                <FiX className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="relative rounded-xl overflow-hidden border border-thb-border bg-slate-900 aspect-video my-3 grid place-items-center">
+              <video ref={videoRef} playsInline muted className={`absolute inset-0 w-full h-full object-cover ${camState === 'on' ? '' : 'opacity-0'}`} />
+              {camShot && <img src={camShot} alt="Selfie capture" className="absolute inset-0 w-full h-full object-cover" />}
+              {camState !== 'on' && !camShot && (
+                <div className="text-center px-6 relative z-10">
+                  <FiCamera className="w-8 h-8 mx-auto text-slate-500 mb-2" />
+                  <b className="block text-white text-[12.5px]">{camState === 'denied' ? 'Camera access blocked' : 'Camera is off'}</b>
+                  <span className="text-[11px] text-slate-400">Click "Start camera" to capture your selfie</span>
+                </div>
+              )}
+              {camState === 'on' && (
+                <>
+                  <div className="absolute top-2 left-2 inline-flex items-center gap-1.5 text-[10.5px] font-bold px-2 py-1 rounded-full bg-black/60 text-white">
+                    <i className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" /> LIVE
+                  </div>
+                  <div className="absolute inset-0 pointer-events-none grid place-items-center">
+                    <div className="w-[42%] h-[70%] rounded-[50%] border-2 border-white/60 border-dashed" />
+                  </div>
+                </>
+              )}
+            </div>
+            <canvas ref={canvasRef} className="hidden" />
+
+            <div className="flex gap-2 flex-wrap justify-end">
+              {camShot ? (
+                <>
+                  <button onClick={() => setCamShot(null)}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2.5 text-[12.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-violet-200 transition-colors">
+                    Retake
+                  </button>
+                  <button onClick={confirmSelfiePunch} disabled={punchBusy}
+                    className="inline-flex items-center gap-2 text-white rounded-[10px] px-5 py-2.5 text-[12.5px] font-bold shadow-md hover:brightness-105 disabled:opacity-50 transition-all"
+                    style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
+                    {punchBusy ? 'Punching…' : 'Confirm & punch'}
+                  </button>
+                </>
+              ) : camState === 'on' ? (
+                <button onClick={captureModalShot}
+                  className="inline-flex items-center gap-2 text-white rounded-[10px] px-5 py-2.5 text-[12.5px] font-bold shadow-md hover:brightness-105 transition-all"
+                  style={{ background: 'linear-gradient(135deg,#7c3aed,#a855f7)' }}>
+                  <FiCamera className="w-4 h-4" /> Capture selfie
+                </button>
+              ) : (
+                <button onClick={startModalCam}
+                  className="inline-flex items-center gap-2 text-white rounded-[10px] px-5 py-2.5 text-[12.5px] font-bold shadow-md hover:brightness-105 transition-all"
+                  style={{ background: 'linear-gradient(135deg,#3b5bdb,#7c3aed)' }}>
+                  <FiCamera className="w-4 h-4" /> {camState === 'denied' ? 'Try again' : 'Start camera'}
+                </button>
+              )}
+            </div>
+            <p className="text-[10.5px] text-thb-text-muted mt-3 mb-0 flex items-start gap-1.5">
+              <FiMapPin className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              Your GPS position was captured with this punch and validated against the office geofence.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
