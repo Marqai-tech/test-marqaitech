@@ -131,6 +131,11 @@ export async function GET(request: Request) {
           }
 
           if (tenantDb) {
+            // Same self-heal for tenant DBs — userSelectCore below selects
+            // profileCompleted, and a missing column would fail the lookup.
+            await tenantDb.$queryRawUnsafe(
+              'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+            ).catch(() => null);
             const tenantUser = await tenantDb.user.findUnique({
               where: { id: userId },
               select: userSelectCore,

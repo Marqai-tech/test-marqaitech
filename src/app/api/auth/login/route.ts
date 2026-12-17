@@ -23,6 +23,14 @@ export async function POST(request: Request) {
   // This ensures login works for both platform users (super_admin) AND
   // tenant-specific users (like demo users in tenant_demo DB).
   const platformDb = getPlatformDb();
+  // Self-heal the profile-completion gate column BEFORE any user select —
+  // userSelect below requests profileCompleted explicitly, and a DB where
+  // the column is missing would otherwise 500 every login attempt.
+  // schema-sync.js adds it at build time; this is the same belt-and-braces
+  // pattern the /api/auth/me route uses for isInterviewer/profileCompleted.
+  await platformDb.$queryRawUnsafe(
+    'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+  ).catch(() => null);
   try {
     const body = await request.json();
     const { email: rawEmail, employeeId: rawEmployeeId, rememberMe } = body;
@@ -172,6 +180,11 @@ export async function POST(request: Request) {
     if (tenantSlug) {
       try {
         const tenantDbForLogin = await getDbForTenant(tenantSlug);
+        // Same self-heal for tenant DBs — the tenant path selects
+        // profileCompleted too (see userSelect above).
+        await tenantDbForLogin.$queryRawUnsafe(
+          'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+        ).catch(() => null);
         // Task 62: support login by employee ID OR email. If the user typed
         // something that doesn't look like an email (no '@'), we resolve via
         // the Employee table — find the Employee by employeeId, then load the
