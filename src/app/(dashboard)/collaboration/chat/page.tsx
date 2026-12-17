@@ -388,7 +388,7 @@ export default function ChatPage() {
   const fetchRooms = useCallback(async () => {
     setLoadingRooms(true);
     try {
-      const r = await fetch('/api/collaboration/chat/rooms', { headers: getAuthHeaders() });
+      const r = await fetch(`/api/collaboration/chat/rooms${scopeQuery() ? `?${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
       setRooms(d.rooms || []);
@@ -486,7 +486,7 @@ export default function ChatPage() {
     setLoadingMessages(true);
     setNextCursor(null);
     try {
-      const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100`, { headers: getAuthHeaders() });
+      const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100${scopeQuery() ? `&${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
       // Stale-response guard: a slow response for a previously selected room
@@ -514,7 +514,7 @@ export default function ChatPage() {
     const prevTop = scrollEl?.scrollTop || 0;
     setLoadingOlder(true);
     try {
-      const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100&cursor=${encodeURIComponent(nextCursor)}`, { headers: getAuthHeaders() });
+      const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100&cursor=${encodeURIComponent(nextCursor)}${scopeQuery() ? `&${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
       if (selectedRoomRef.current?.id !== roomId) return;
@@ -705,7 +705,7 @@ export default function ChatPage() {
       // One rooms refresh; the server also broadcasts room:members-updated so
       // other members' lists update instantly.
       await fetchRooms();
-      const refreshed = await fetch('/api/collaboration/chat/rooms', { headers: getAuthHeaders() });
+      const refreshed = await fetch(`/api/collaboration/chat/rooms${scopeQuery() ? `?${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
       if (refreshed.ok) {
         const jd = await refreshed.json();
         const again = (jd.rooms || []).find((x: ChatRoom) => x.id === selectedRoom.id);

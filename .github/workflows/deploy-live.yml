@@ -80,7 +80,15 @@ jobs:
           # Deploy the checked-out tree (clean == pushed commit).
           # .vercelignore trims non-runtime folders; vercel.json carries the
           # build command (prisma generate + schema syncs + next build).
-          vercel deploy --prod --yes --token "$VERCEL_TOKEN"
+          vercel deploy --prod --yes --token "$VERCEL_TOKEN" | tee /tmp/deploy-out.txt
+
+          # Publish the deployment URL for the poll step. CLI deploys carry no
+          # githubCommitSha, so the poll must match the deployment by URL.
+          DEPLOY_URL=$(tail -n 1 /tmp/deploy-out.txt | tr -d ' \r\n' || true)
+          echo "Captured deployment URL: ${DEPLOY_URL:-<none>}"
+          if [ -n "${DEPLOY_URL:-}" ]; then
+            echo "DEPLOY_URL=$DEPLOY_URL" >> "$GITHUB_ENV"
+          fi
 
       - name: Confirm deployment is READY (API poll, max ~12 min)
         env:
@@ -91,15 +99,18 @@ jobs:
           set -uo pipefail
           for i in $(seq 1 48); do
             sleep 15
-            ST=$(curl -sS --max-time 30 -H "Authorization: Bearer $VERCEL_TOKEN" \
-              "https://api.vercel.com/v13/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_ORG_ID&limit=1&target=production" \
-              || echo '{}')
-            LINE=$(echo "$ST" | grep -oE '"readyState":"[A-Z_]+"' | head -1 | cut -d'"' -f4)
-            SHA=$(echo "$ST" | grep -oE '"githubCommitSha":"[a-f0-9]+"' | head -1 | cut -d'"' -f4)
-            echo "poll $i: ${SHA:0:9} ${LINE:-no-deployment-yet}"
-            case "$LINE" in
-              *READY) echo "=== PRODUCTION DEPLOYMENT READY ==="; exit 0 ;;
-              *ERROR|*CANCELED) echo "::error::Production deployment $LINE"; exit 1 ;;
+            RESP=$(curl -sS --max-time 30 -H "Authorization: Bearer $VERCEL_TOKEN" \
+              "https://api.vercel.com/v13/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_ORG_ID&limit=20&target=production" 2>/dev/null || echo '{}')
+            # Match THIS run's deployment by its URL; fall back to the newest
+            # production deployment. The previous grep-based extraction died on
+            # CLI deploys (no githubCommitSha field) under pipefail — the
+            # python parsing below is failure-tolerant instead (bad JSON or
+            # empty input prints UNKNOWN and never kills the step).
+            STATE=$(printf '%s' "$RESP" | python3 -c "import json,sys; deps=(json.load(sys.stdin) or {}).get('deployments') or []; target='${DEPLOY_URL:-}'.strip(); path=target.split('//')[-1] if target else ''; m=[d for d in deps if path and (d.get('url','')==path or d.get('url','')==target)]; c=(m or deps or [{}])[0]; print(c.get('readyState') or 'UNKNOWN')" 2>/dev/null || echo UNKNOWN)
+            echo "poll $i: ${DEPLOY_URL:-<no-url>} -> ${STATE:-UNKNOWN}"
+            case "$STATE" in
+              READY) echo "=== PRODUCTION DEPLOYMENT READY ==="; exit 0 ;;
+              ERROR|CANCELED) echo "::error::Production deployment $STATE"; exit 1 ;;
             esac
           done
           echo "::error::Timed out waiting for production deployment"

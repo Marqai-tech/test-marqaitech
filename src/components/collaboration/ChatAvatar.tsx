@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
+import { getToken as getStoredToken } from '@/lib/token-storage';
 
 /* ── Gradient + initials fallback (same palette the chat page already uses) ── */
 const AVATAR_GRADIENTS = [
@@ -25,8 +26,21 @@ function initialsOf(name: string): string {
   return ini || '?';
 }
 
+/**
+ * Resolve the viewer's per-tab JWT for <img> photo URLs.
+ *
+ * Uses the canonical token-storage getter (per-tab sessionStorage plus the
+ * remember-me real-localStorage backup) so photos keep rendering in fresh
+ * tabs and restored sessions; falls back to a raw localStorage probe for
+ * module graphs that loaded before the storage shim was installed.
+ */
 function readToken(): string {
-  return typeof window !== 'undefined' ? localStorage.getItem('tb_token') || '' : '';
+  if (typeof window === 'undefined') return '';
+  try {
+    return getStoredToken() || window.localStorage.getItem('tb_token') || '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -37,11 +51,13 @@ function readToken(): string {
  *      preview), external http(s) URL, or a path that already carries a
  *      token (legacy employees-list API / pre-resolved call avatar) → used
  *      as-is.
- *   2. employeeId known and a photo exists → canonical authorized URL
- *      `/api/employees/<id>/photo?token=<viewer's JWT>&v=<version>` — the
- *      viewer's OWN token is appended at render time, so a photo URL stays
- *      valid even when it arrived through a socket broadcast from another
- *      user, and `v` busts the private cache whenever the photo changes.
+ *   2. employeeId known and a photo exists → the server-provided authorized
+ *      path with the viewer's OWN token appended at render time (server
+ *      tenant/company scope params are PRESERVED — dropping them made the
+ *      photo endpoint resolve the platform DB on non-test hosts and 404).
+ *      A photo URL stays valid even when it arrived through a socket
+ *      broadcast from another user, and `v` busts the private cache
+ *      whenever the photo changes.
  *   3. A tokenless path without an employeeId → viewer token appended to it.
  *   4. Nothing usable → null (the caller renders the initials fallback).
  */
@@ -57,12 +73,12 @@ export function chatAvatarSrc(
   if (value.includes('token=')) return v ? `${value}${value.includes('?') ? '&' : '?'}v=${v}` : value;
   const token = readToken();
   if (!token) return null;
-  if (employeeId && value) {
-    const qs = new URLSearchParams({ token, ...(v ? { v } : {}) });
-    return `/api/employees/${employeeId}/photo?${qs.toString()}`;
-  }
   if (!value) return null;
-  return `${value}${value.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}${v ? `&v=${v}` : ''}`;
+  // Append the viewer's token to the server-provided path AS-IS, keeping any
+  // tenantId/companyId scope params the API baked in (the photo endpoint's
+  // tenant resolution needs them outside the test platform).
+  const sep = value.includes('?') ? '&' : '?';
+  return `${value}${sep}token=${encodeURIComponent(token)}${v ? `&v=${encodeURIComponent(v)}` : ''}`;
 }
 
 interface ChatAvatarProps {
