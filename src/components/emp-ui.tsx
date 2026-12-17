@@ -90,9 +90,9 @@ const IP: Record<string, string> = {
   link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71|M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
   camera: 'M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z|M12 9a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
 };
-export function Icon({ name, size = 16, stroke = 1.8, style, className }: any) {
+export function Icon({ name, size = 16, stroke = 1.8, style, className, ...p }: any) {
   const d = (IP[name] || IP.file).split('|');
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" style={style} className={className}>{d.map((p: string, i: number) => <path key={i} d={p} />)}</svg>;
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" style={style} className={className} {...p}>{d.map((p: string, i: number) => <path key={i} d={p} />)}</svg>;
 }
 
 // ─── Primitives ───
@@ -111,12 +111,14 @@ export function Card({ title, sub, actions, children, pad = true, className = ''
 export function Field({ label, req, hint, span = 1, children }: any) { return <label className="field" style={{ gridColumn: `span ${span}` }}><span className="lbl">{label}{req && <em>*</em>}</span>{children}{hint && <span className="hint">{hint}</span>}</label>; }
 export const Input = (p: any) => <input className="inp" {...p} />;
 export const Textarea = (p: any) => <textarea className="inp" rows={p.rows || 3} {...p} />;
-export function Select({ options = [], placeholder = 'Select', ...p }: any) { return <div className="sel"><select className="inp" defaultValue={p.defaultValue ?? ''} {...p}><option value="" disabled>{placeholder}</option>{options.map((o: string) => <option key={o} value={o}>{o}</option>)}</select><Icon name="down" size={14} /></div>; }
+// Controlled when `value` is passed; otherwise uncontrolled (defaultValue).
+export function Select({ options = [], placeholder = 'Select', ...p }: any) { const controlled = p.value !== undefined && p.value !== null; return <div className="sel"><select className="inp" {...(controlled ? {} : { defaultValue: p.defaultValue ?? '' })} {...p}><option value="" disabled>{placeholder}</option>{options.map((o: string) => <option key={o} value={o}>{o}</option>)}</select><Icon name="down" size={14} /></div>; }
 export function Grid({ cols = 3, children, gap = 16 }: any) { return <div className="fgrid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0,1fr))`, gap }}>{children}</div>; }
 export function Section({ title, sub, children, right }: any) { return <div className="fsec"><div className="fsec-h"><div><h4>{title}</h4>{sub && <p>{sub}</p>}</div>{right}</div>{children}</div>; }
 export function Toggle({ on: init = false, label, sub }: any) { const [on, set] = useState(init); return <div className="tgl-row" onClick={() => set(!on)}><div><div className="tgl-l">{label}</div>{sub && <div className="tgl-s">{sub}</div>}</div><span className={`tgl ${on ? 'on' : ''}`}><i /></span></div>; }
-export function Check({ label, def = false }: any) { const [on, set] = useState(def); return <span className="chk" onClick={() => set(!on)}><span className={`cbx ${on ? 'on' : ''}`}>{on && <Icon name="check" size={11} stroke={3} />}</span>{label}</span>; }
-export function Radio({ options, def, onChange }: any) { const [v, set] = useState(def ?? options[0]); const choose = (o: string) => { set(o); if (onChange) onChange(o); }; return <div className="radios">{options.map((o: string) => <span key={o} className={`rad ${v === o ? 'on' : ''}`} onClick={() => choose(o)}><i />{o}</span>)}</div>; }
+// Controlled when `on` is passed (report via onChange); otherwise self-contained.
+export function Check({ label, def = false, on, onChange }: any) { const [internal, setInternal] = useState(def); const isOn = on !== undefined ? on : internal; return <span className="chk" onClick={(e: any) => { e.stopPropagation(); if (on === undefined) setInternal(!internal); if (onChange) onChange(!isOn); }}><span className={`cbx ${isOn ? 'on' : ''}`}>{isOn && <Icon name="check" size={11} stroke={3} />}</span>{label}</span>; }
+export function Radio({ options, def, value, onChange }: any) { const [v, set] = useState(def ?? options[0]); const cur = value !== undefined ? value : v; const choose = (o: string) => { set(o); if (onChange) onChange(o); }; return <div className="radios">{options.map((o: string) => <span key={o} className={`rad ${cur === o ? 'on' : ''}`} onClick={() => choose(o)}><i />{o}</span>)}</div>; }
 export function Tabs({ tabs, value, onChange }: any) { return <div className="tabs">{tabs.map((t: any) => { const [k, n] = Array.isArray(t) ? t : [t]; return <button key={k} className={value === k ? 'on' : ''} onClick={() => onChange(k)}>{k}{n != null && <span>{n}</span>}</button>; })}</div>; }
 export function CountUp({ to, dur = 900 }: any) { const [v, set] = useState(0); useEffect(() => { let s: any = null, raf: any; const f = (t: number) => { if (s == null) s = t; const p = Math.min(1, (t - s) / dur); set(Math.round(to * (1 - Math.pow(1 - p, 3)))); if (p < 1) raf = requestAnimationFrame(f); }; raf = requestAnimationFrame(f); return () => cancelAnimationFrame(raf); }, [to]); return <>{v.toLocaleString('en-IN')}</>; }
 export function Stat({ label, value, tone = 'gray', sub }: any) { const num = typeof value === 'number' ? value : (/^\d+$/.test(String(value)) ? +value : null); return <div className={`stat st-${tone}`}><span>{label}</span><b>{num != null ? <CountUp to={num} /> : value}</b>{sub && <small>{sub}</small>}</div>; }

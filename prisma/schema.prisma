@@ -10395,3 +10395,35 @@ model NewOnboardingAssetEvent {
 
   @@index([allocationId])
 }
+
+// ─── Employee Configuration masters (Employee Module reference UI) ───
+// DB-backed master data for /employees/configuration tabs that have no
+// dedicated model: Grades, Employment Types, Custom Fields, Exit Reasons.
+// Previously these lived in the EmployeeSetting JSON blob — now real rows.
+model EmployeeMasterItem {
+  id        String   @id @default(cuid())
+  // grade | employment_type | custom_field | exit_reason
+  type      String
+  // null = tenant-wide (global) rows; otherwise scoped to a company
+  companyId String?
+  name      String
+  code      String?
+  // dynamic 3rd column: CTC range (grades), benefits flag (emp types),
+  // category (exit reasons), field type (custom fields)
+  extra     String?
+  // custom fields: Personal | Contact | Job | Compensation | Bank
+  section   String?
+  // custom fields: comma-separated dropdown options
+  options   String?
+  mandatory Boolean  @default(false)
+  // reference UI: Cost Center select (CC-100 Corporate, CC-200 Engineering…)
+  costCenter String?
+  // reference UI: Description textarea (span 3)
+  description String?
+  status    String   @default("active")
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([type, companyId])
+}

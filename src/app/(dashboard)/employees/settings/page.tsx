@@ -1,8 +1,8 @@
 'use client';
 import { useState, useEffect, useCallback } from 'react';
 import {
-  Icon, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Toggle, Check, Radio, Tabs, Table, toast,
+  Icon, Btn, PageHeader, Card, Field, Input, Select,
+  Grid, Section, Radio, Table, Check, Tabs, toast,
   getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
@@ -50,6 +50,7 @@ const DEFAULTS = {
 };
 
 type Settings = typeof DEFAULTS;
+type Series = (typeof DEFAULTS.employeeId.series)[number];
 
 function ToggleRow({ label, sub, on, onChange }: any) {
   return (
@@ -60,6 +61,16 @@ function ToggleRow({ label, sub, on, onChange }: any) {
   );
 }
 
+// Next ID preview: lastIssued number + 1, padded to the starting-number width
+function nextIdPreview(s: Partial<Series>): string {
+  const start = String(s.startingNumber || '0001');
+  const width = start.replace(/\D/g, '').length || 4;
+  let next = parseInt(start.replace(/\D/g, '') || '1', 10);
+  const m = /(\d+)\s*$/.exec(s.lastIssued || '');
+  if (m) next = parseInt(m[1], 10) + 1;
+  return `${s.prefix || ''}${String(next).padStart(width, '0')}${s.suffix || ''}`;
+}
+
 export default function EmployeeSettingsPage() {
   const [tab, setTab] = useState('General');
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
@@ -67,16 +78,19 @@ export default function EmployeeSettingsPage() {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
 
+  // Employee ID series editor state
+  const [seriesForm, setSeriesForm] = useState<Series | null>(null);
+  const [seriesEditIdx, setSeriesEditIdx] = useState<number>(-1);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch(apiUrl('/api/employee-settings'), { headers: getAuthHeaders() });
       const json = await res.json().catch(() => ({}));
       if (res.ok && json.settings) {
-        // Merge with defaults so new keys always exist
         setSettings({
           general: { ...DEFAULTS.general, ...(json.settings.general || {}) },
-          employeeId: json.settings.employeeId || DEFAULTS.employeeId,
+          employeeId: { series: (json.settings.employeeId?.series || DEFAULTS.employeeId.series) },
           selfService: json.settings.selfService || DEFAULTS.selfService,
           notifications: json.settings.notifications || DEFAULTS.notifications,
           privacy: json.settings.privacy || DEFAULTS.privacy,
@@ -88,6 +102,8 @@ export default function EmployeeSettingsPage() {
 
   useEffect(() => { load(); }, [load]);
 
+  const touch = () => setDirty(true);
+
   const set = (path: string, value: any) => {
     setSettings(prev => {
       const next = { ...prev } as any;
@@ -97,29 +113,49 @@ export default function EmployeeSettingsPage() {
       obj[parts[parts.length - 1]] = value;
       return next;
     });
-    setDirty(true);
+    touch();
   };
 
   const setSsRow = (idx: number, key: string, value: any) => {
-    setSettings(prev => {
-      const ss = prev.selfService.map((r, i) => i === idx ? { ...r, [key]: value } : r);
-      return { ...prev, selfService: ss };
-    });
-    setDirty(true);
+    setSettings(prev => ({ ...prev, selfService: prev.selfService.map((r, i) => i === idx ? { ...r, [key]: value } : r) }));
+    touch();
   };
   const setNRow = (idx: number, value: boolean) => {
-    setSettings(prev => {
-      const ns = prev.notifications.map((r, i) => i === idx ? { ...r, enabled: value } : r);
-      return { ...prev, notifications: ns };
-    });
-    setDirty(true);
+    setSettings(prev => ({ ...prev, notifications: prev.notifications.map((r, i) => i === idx ? { ...r, enabled: value } : r) }));
+    touch();
   };
   const setPRow = (idx: number, key: string, value: any) => {
+    setSettings(prev => ({ ...prev, privacy: prev.privacy.map((r, i) => i === idx ? { ...r, [key]: value } : r) }));
+    touch();
+  };
+
+  // Series CRUD (applies to state; persisted with Save Settings)
+  const openNewSeries = () => {
+    setSeriesEditIdx(-1);
+    setSeriesForm({ name: '', prefix: '', startingNumber: '0001', suffix: '', appliesTo: 'All employees', lastIssued: '', allowManualOverride: false });
+  };
+  const openEditSeries = (idx: number) => {
+    setSeriesEditIdx(idx);
+    setSeriesForm({ ...settings.employeeId.series[idx] });
+  };
+  const applySeries = () => {
+    if (!seriesForm) return;
+    if (!seriesForm.name || !seriesForm.prefix) { toast('Series Name and Prefix are required', 'red'); return; }
     setSettings(prev => {
-      const ps = prev.privacy.map((r, i) => i === idx ? { ...r, [key]: value } : r);
-      return { ...prev, privacy: ps };
+      const list = [...prev.employeeId.series];
+      if (seriesEditIdx >= 0) list[seriesEditIdx] = seriesForm;
+      else list.push(seriesForm);
+      return { ...prev, employeeId: { series: list } };
     });
-    setDirty(true);
+    touch();
+    toast(seriesEditIdx >= 0 ? 'Series updated — click Save Settings to apply' : 'Series added — click Save Settings to apply');
+    setSeriesForm(null); setSeriesEditIdx(-1);
+  };
+  const deleteSeries = (idx: number) => {
+    if (!window.confirm(`Delete series "${settings.employeeId.series[idx].name}"?`)) return;
+    setSettings(prev => ({ ...prev, employeeId: { series: prev.employeeId.series.filter((_, i) => i !== idx) } }));
+    touch();
+    toast('Series removed — click Save Settings to apply', 'blue');
   };
 
   const save = async () => {
@@ -162,7 +198,7 @@ export default function EmployeeSettingsPage() {
         {tab === 'General' && <>
           <Section title="Defaults"><Grid cols={3}>
             <Field label="Default Probation Period" req>
-              <Select options={['3 months', '6 months', 'None']} defaultValue={g.defaultProbationPeriod} onChange={(e: any) => set('general.defaultProbationPeriod', e.target.value)} />
+              <Select options={['3 months', '6 months', 'None']} value={g.defaultProbationPeriod} onChange={(e: any) => set('general.defaultProbationPeriod', e.target.value)} />
             </Field>
             <Field label="Default Notice Period (days)" req>
               <Input type="number" value={g.defaultNoticePeriodDays} onChange={(e: any) => set('general.defaultNoticePeriodDays', +e.target.value)} />
@@ -174,10 +210,10 @@ export default function EmployeeSettingsPage() {
               <Input type="number" value={g.retirementAge} onChange={(e: any) => set('general.retirementAge', +e.target.value)} />
             </Field>
             <Field label="Date Format">
-              <Select options={['DD MMM YYYY', 'DD/MM/YYYY', 'MM/DD/YYYY']} defaultValue={g.dateFormat} onChange={(e: any) => set('general.dateFormat', e.target.value)} />
+              <Select options={['DD MMM YYYY', 'DD/MM/YYYY', 'MM/DD/YYYY']} value={g.dateFormat} onChange={(e: any) => set('general.dateFormat', e.target.value)} />
             </Field>
             <Field label="Name Display">
-              <Select options={['First Last', 'Last, First', 'Display name']} defaultValue={g.nameDisplay} onChange={(e: any) => set('general.nameDisplay', e.target.value)} />
+              <Select options={['First Last', 'Last, First', 'Display name']} value={g.nameDisplay} onChange={(e: any) => set('general.nameDisplay', e.target.value)} />
             </Field>
           </Grid></Section>
           <Section title="Behaviour">
@@ -189,32 +225,53 @@ export default function EmployeeSettingsPage() {
         </>}
 
         {tab === 'Employee ID' && <>
-          <Section title="ID Series" right={<Btn small icon="plus" onClick={() => toast('Add Series — coming soon', 'blue')}>Add Series</Btn>}><Grid cols={4}>
-            <Field label="Series Name" req><Input defaultValue="Default" /></Field>
-            <Field label="Prefix" req><Input defaultValue="MQ-" /></Field>
-            <Field label="Starting Number" req><Input defaultValue="0001" /></Field>
-            <Field label="Suffix"><Input /></Field>
-            <Field label="Applies To"><Select options={['All employees', 'Full-time', 'Contract', 'Intern']} defaultValue="All employees" /></Field>
-            <Field label="Next ID" hint="Preview"><Input value="MQ-0049" readOnly className="inp ro" /></Field>
-            <Field label="Allow Manual Override"><Radio options={['No', 'Yes']} /></Field>
-          </Grid></Section>
+          <Section title="ID Series" right={<Btn small icon="plus" onClick={openNewSeries}>Add Series</Btn>}>
+            {seriesForm ? (
+              <Grid cols={4}>
+                <Field label="Series Name" req><Input value={seriesForm.name} onChange={(e: any) => setSeriesForm({ ...seriesForm, name: e.target.value })} /></Field>
+                <Field label="Prefix" req><Input value={seriesForm.prefix} onChange={(e: any) => setSeriesForm({ ...seriesForm, prefix: e.target.value.toUpperCase() })} /></Field>
+                <Field label="Starting Number" req><Input value={seriesForm.startingNumber} onChange={(e: any) => setSeriesForm({ ...seriesForm, startingNumber: e.target.value.replace(/\D/g, '') })} /></Field>
+                <Field label="Suffix"><Input value={seriesForm.suffix} onChange={(e: any) => setSeriesForm({ ...seriesForm, suffix: e.target.value })} /></Field>
+                <Field label="Applies To"><Select options={['All employees', 'Full-time', 'Contract', 'Intern']} value={seriesForm.appliesTo} onChange={(e: any) => setSeriesForm({ ...seriesForm, appliesTo: e.target.value })} /></Field>
+                <Field label="Next ID" hint="Preview"><Input value={nextIdPreview(seriesForm)} readOnly className="inp ro" /></Field>
+                <Field label="Allow Manual Override"><Radio options={['No', 'Yes']} value={seriesForm.allowManualOverride ? 'Yes' : 'No'} onChange={(v: string) => setSeriesForm({ ...seriesForm, allowManualOverride: v === 'Yes' })} /></Field>
+                <Field label=" " hint="&nbsp;">
+                  <div className="row g8">
+                    <Btn small variant="primary" icon="check" onClick={applySeries}>{seriesEditIdx >= 0 ? 'Update Series' : 'Add'}</Btn>
+                    <Btn small onClick={() => { setSeriesForm(null); setSeriesEditIdx(-1); }}>Cancel</Btn>
+                  </div>
+                </Field>
+              </Grid>
+            ) : (
+              <p className="muted sm" style={{ margin: 0, padding: '6px 0 14px' }}>
+                Manage the employee-ID numbering series below. Changes are saved with <b>Save Settings</b>.
+              </p>
+            )}
+          </Section>
           <Table cols={[
-            { k: 0, h: 'Series' },
-            { k: 1, h: 'Format', r: (r: any) => <span className="mono">{r[1]}</span> },
-            { k: 2, h: 'Applies To' },
-            { k: 3, h: 'Last Issued', r: (r: any) => <span className="mono">{r[3]}</span> },
-          ]} rows={settings.employeeId.series.map((s: any) => [s.name, `${s.prefix}####${s.suffix}`, s.appliesTo, s.lastIssued])} />
+            { k: 'name', h: 'Series', r: (r: any) => <b>{r.name}</b> },
+            { k: 'fmt', h: 'Format', r: (r: any) => <span className="mono">{`${r.prefix}####${r.suffix || ''}`}</span> },
+            { k: 'appliesTo', h: 'Applies To' },
+            { k: 'lastIssued', h: 'Last Issued', r: (r: any) => <span className="mono">{r.lastIssued || '—'}</span> },
+            { k: 'next', h: 'Next ID', r: (r: any) => <span className="mono">{nextIdPreview(r)}</span> },
+            { k: 'x', h: '', align: 'right' as const, r: (r: any) => (
+              <div className="row g6 jr">
+                <Icon name="edit" size={14} style={{ cursor: 'pointer' }} onClick={() => openEditSeries(settings.employeeId.series.indexOf(r))} />
+                <Icon name="trash" size={14} style={{ cursor: 'pointer', color: '#ef4444' }} onClick={() => deleteSeries(settings.employeeId.series.indexOf(r))} />
+              </div>
+            )},
+          ]} rows={settings.employeeId.series} />
         </>}
 
         {tab === 'Self Service' && (
           <Section title="What employees can edit" sub="Changes go to Update Requests for approval unless marked direct">
             <Table cols={[
-              { k: 0, h: 'Section', r: (r: any) => <b>{r[0]}</b> },
-              { k: 1, h: 'View', r: (r: any) => <Check def={r[1]} /> },
-              { k: 2, h: 'Edit', r: (r: any) => <Check def={r[2]} /> },
-              { k: 3, h: 'Requires Approval', r: (r: any) => <Check def={r[3]} /> },
-              { k: 4, h: 'Proof Required', r: (r: any) => <Check def={r[4]} /> },
-            ]} rows={settings.selfService.map((r: any) => [r.section, r.view, r.edit, r.requiresApproval, r.proofRequired])} />
+              { k: 'section', h: 'Section', r: (r: any) => <b>{r.section}</b> },
+              { k: 'view', h: 'View', r: (r: any) => <Check on={r.view} onChange={(v: boolean) => setSsRow(settings.selfService.indexOf(r), 'view', v)} /> },
+              { k: 'edit', h: 'Edit', r: (r: any) => <Check on={r.edit} onChange={(v: boolean) => setSsRow(settings.selfService.indexOf(r), 'edit', v)} /> },
+              { k: 'approval', h: 'Requires Approval', r: (r: any) => <Check on={r.requiresApproval} onChange={(v: boolean) => setSsRow(settings.selfService.indexOf(r), 'requiresApproval', v)} /> },
+              { k: 'proof', h: 'Proof Required', r: (r: any) => <Check on={r.proofRequired} onChange={(v: boolean) => setSsRow(settings.selfService.indexOf(r), 'proofRequired', v)} /> },
+            ]} rows={settings.selfService} />
           </Section>
         )}
 
@@ -229,15 +286,15 @@ export default function EmployeeSettingsPage() {
         {tab === 'Privacy' && (
           <Section title="Field visibility">
             <Table cols={[
-              { k: 0, h: 'Field', r: (r: any) => <b>{r[0]}</b> },
-              { k: 1, h: 'Visible To', r: (r: any) => <Select options={['Everyone', 'Managers & HR', 'HR only', 'Self & HR']} defaultValue={r[1]} /> },
-              { k: 2, h: 'Mask in Exports', r: (r: any) => <Check def={r[2]} /> },
-            ]} rows={settings.privacy.map((r: any) => [r.field, r.visibleTo, r.maskInExports])} />
+              { k: 'field', h: 'Field', r: (r: any) => <b>{r.field}</b> },
+              { k: 'visibleTo', h: 'Visible To', r: (r: any) => <Select options={['Everyone', 'Managers & HR', 'HR only', 'Self & HR']} value={r.visibleTo} onChange={(e: any) => setPRow(settings.privacy.indexOf(r), 'visibleTo', e.target.value)} /> },
+              { k: 'mask', h: 'Mask in Exports', r: (r: any) => <Check on={r.maskInExports} onChange={(v: boolean) => setPRow(settings.privacy.indexOf(r), 'maskInExports', v)} /> },
+            ]} rows={settings.privacy} />
           </Section>
         )}
 
         <div className="ffoot">
-          <span className="muted xs">{dirty ? 'Unsaved changes' : 'Changes apply to all new records immediately'}</span>
+          <span className="muted xs">{dirty ? 'Unsaved changes — click Save Settings to apply' : 'Changes apply to all new records immediately'}</span>
           <div className="row g8">
             <Btn onClick={reset}>Reset</Btn>
             <Btn variant="primary" icon="check" disabled={saving} onClick={save}>
