@@ -64,16 +64,17 @@ export async function GET(request: NextRequest) {
       roomsWithMemberDetails.map(async (room) => {
         const myMembership = room.members.find((m) => m.userId === employee.id);
         const lastReadAt = myMembership?.lastReadAt;
-        const unreadCount = lastReadAt
-          ? await db.chatMessage.count({
-              where: {
-                roomId: room.id,
-                createdAt: { gt: lastReadAt },
-                senderId: { not: employee.id },
-                isDeleted: false,
-              },
-            })
-          : room._count.messages;
+        // When lastReadAt is null (never opened), count every non-deleted
+        // message from others — NOT _count.messages, which includes the
+        // user's own messages and deleted ones and overstated the badge.
+        const unreadCount = await db.chatMessage.count({
+          where: {
+            roomId: room.id,
+            ...(lastReadAt ? { createdAt: { gt: lastReadAt } } : {}),
+            senderId: { not: employee.id },
+            isDeleted: false,
+          },
+        });
         return { ...room, unreadCount };
       })
     );

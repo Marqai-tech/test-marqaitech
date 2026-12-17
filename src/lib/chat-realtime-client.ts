@@ -68,6 +68,12 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
   const { user } = useAuthStore();
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  // Chat identity (Employee.id). Sent in the socket handshake so the realtime
+  // service keys presence / notifications / calls by Employee.id even for
+  // tokens issued before the employeeId JWT claim was added.
+  const myEmployeeId = user?.employee?.id || undefined;
+  const employeeIdRef = useRef<string | undefined>(myEmployeeId);
+  useEffect(() => { employeeIdRef.current = myEmployeeId; }, [myEmployeeId]);
 
   useEffect(() => {
     const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
@@ -94,12 +100,14 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     }
 
     const socket = io(socketUrl, {
-      auth: { token },
+      auth: { token, employeeId: employeeIdRef.current },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
-      reconnectionAttempts: 5, // Don't retry forever in production
+      // Keep retrying for the life of the tab. A hard cap of 5 meant the
+      // socket stayed permanently dead after any brief network blip.
+      reconnectionAttempts: Infinity,
     });
     socketRef.current = socket;
 
@@ -218,7 +226,10 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [user?.id]);
+    // Reconnect when the chat identity (Employee.id) becomes available — the
+    // employee profile can arrive after the user id, and the handshake needs
+    // it so the server keys presence/notifications/calls by Employee.id.
+  }, [user?.id, myEmployeeId]);
 
   const joinRoom = useCallback((roomId: string) => {
     socketRef.current?.emit('room:join', roomId);

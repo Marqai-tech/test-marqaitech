@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { scanContentForPII } from '@/lib/dlp';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { truncateSafely } from '@/lib/text-utils';
 
 /**
  * GET /api/collaboration/chat/rooms/[id]/messages?cursor=<iso>&limit=50
@@ -58,15 +59,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
     // ─── Create read receipts for all messages not yet read by this user ───
     // This enables Teams-style "Seen" indicators for the sender.
+    // (single createMany + skipDuplicates instead of one upsert per message —
+    // the old loop issued up to 100 sequential round-trips on every fetch)
+    let messageIds: string[] = [];
     try {
-      const messageIds = items.map((m) => m.id);
-      // Bulk upsert read receipts (skip duplicates)
-      for (const msgId of messageIds) {
-        await db.chatMessageRead.upsert({
-          where: { messageId_userId: { messageId: msgId, userId: employee.id } },
-          update: {},
-          create: { messageId: msgId, userId: employee.id },
-        }).catch(() => null);
+      messageIds = items.map((m) => m.id);
+      if (messageIds.length > 0) {
+        await db.chatMessageRead.createMany({
+          data: messageIds.map((msgId) => ({ messageId: msgId, userId: employee.id })),
+          skipDuplicates: true,
+        });
       }
 
       // Broadcast message:read to the room so senders see "Seen" in real-time
@@ -83,9 +85,32 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       }).catch(() => null);
     } catch { /* best-effort */ }
 
+    // ─── Hydrate persisted reactions + read receipts so they survive a page
+    // refresh (previously they only existed in socket-event state and
+    // disappeared every time the page reloaded) ───
+    let reactionsByMessage: Record<string, Array<{ emoji: string; userId: string }>> = {};
+    let readByMessage: Record<string, string[]> = {};
+    try {
+      const roomIdMessages = items.map((m) => m.id);
+      const [reactionRows, readRows] = await Promise.all([
+        db.chatMessageReaction.findMany({ where: { messageId: { in: roomIdMessages } } }),
+        db.chatMessageRead.findMany({ where: { messageId: { in: roomIdMessages } } }),
+      ]);
+      reactionsByMessage = reactionRows.reduce((acc, r) => {
+        (acc[r.messageId] ||= []).push({ emoji: r.emoji, userId: r.userId });
+        return acc;
+      }, {} as Record<string, Array<{ emoji: string; userId: string }>>);
+      readByMessage = readRows.reduce((acc, r) => {
+        (acc[r.messageId] ||= []).push(r.userId);
+        return acc;
+      }, {} as Record<string, string[]>);
+    } catch { /* best-effort — hydration is additive */ }
+
     return NextResponse.json({
       messages: items.reverse(), // Return in chronological order
       nextCursor,
+      reactionsByMessage,
+      readByMessage,
     });
   } catch (error) {
     console.error('GET chat messages error:', error);
@@ -303,7 +328,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       });
       const recipientIds = members.map((m) => m.userId);
       const senderName = `${employee.firstName} ${employee.lastName}`.trim();
-      const messagePreview = messageBody.length > 80 ? messageBody.substring(0, 80) + '…' : messageBody;
+      const messagePreview = truncateSafely(messageBody, 80);
 
       const broadcastUrl = process.env.CHAT_REALTIME_URL;
       const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';

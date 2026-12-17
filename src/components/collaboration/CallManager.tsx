@@ -38,6 +38,9 @@ interface CallModalProps {
 export function CallModal({ callState, onEnd, localStream, remoteStream, onToggleMute, onToggleVideo, onAccept, onReject }: CallModalProps) {
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
+  // Audio output element — WITHOUT this, audio-only calls connect but neither
+  // side hears anything (the remote MediaStream was never attached to anything).
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const { user } = useAuthStore();
 
   useEffect(() => {
@@ -50,6 +53,12 @@ export function CallModal({ callState, onEnd, localStream, remoteStream, onToggl
     if (remoteVideoRef.current && remoteStream) {
       remoteVideoRef.current.srcObject = remoteStream;
     }
+    // Attach the remote stream to the audio element too (audio calls, and
+    // audio track of video calls).
+    if (remoteAudioRef.current && remoteStream) {
+      remoteAudioRef.current.srcObject = remoteStream;
+      remoteAudioRef.current.play().catch(() => { /* autoplay may need a gesture */ });
+    }
   }, [remoteStream]);
 
   if (callState.status === 'idle') return null;
@@ -58,6 +67,9 @@ export function CallModal({ callState, onEnd, localStream, remoteStream, onToggl
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80">
+      {/* Audio output — plays the remote stream for audio calls AND the audio
+          track of video calls. Hidden, no controls. */}
+      <audio ref={remoteAudioRef} autoPlay className="hidden" />
       <div className="relative flex h-full w-full flex-col items-center justify-center">
         {/* Remote video (full screen for video calls) */}
         {callState.callType === 'video' && callState.status === 'connected' && (
@@ -195,6 +207,9 @@ export function useCall() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  // ICE candidates that arrive before the peer connection exists or before
+  // the remote description is applied. Flushed by handleCallOffer/handleCallAnswer.
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const localStreamRef = useRef<MediaStream | null>(null);
   const callStateRef = useRef(callState);
   callStateRef.current = callState;
@@ -240,6 +255,12 @@ export function useCall() {
   const handleCallOffer = useCallback(async (data: { callId: string; sdp: RTCSessionDescriptionInit }) => {
     const pc = createPeerConnection();
     await pc.setRemoteDescription(data.sdp);
+    // Flush any ICE candidates that arrived before the remote description was
+    // set — they were queued by handleCallIce and would otherwise be dropped.
+    for (const candidate of pendingIceRef.current) {
+      try { await pc.addIceCandidate(candidate); } catch { /* ignore */ }
+    }
+    pendingIceRef.current = [];
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     // Send answer via custom event
@@ -264,16 +285,32 @@ export function useCall() {
   const handleCallAnswer = useCallback(async (data: { callId: string; sdp: RTCSessionDescriptionInit }) => {
     if (pcRef.current) {
       await pcRef.current.setRemoteDescription(data.sdp);
+      // Flush ICE candidates that arrived before the answer was applied.
+      for (const candidate of pendingIceRef.current) {
+        try { await pcRef.current.addIceCandidate(candidate); } catch { /* ignore */ }
+      }
+      pendingIceRef.current = [];
     }
   }, []);
 
-  // Handle ICE candidate from remote
+  // Handle ICE candidate from remote. Candidates can arrive BEFORE the peer
+  // connection exists or before the remote description is set (caller starts
+  // gathering as soon as its PC exists; the callee's PC is only created when
+  // the offer arrives). Buffer them instead of silently dropping.
   const handleCallIce = useCallback(async (data: { callId: string; candidate: RTCIceCandidateInit }) => {
-    if (pcRef.current && data.candidate) {
-      try {
-        await pcRef.current.addIceCandidate(data.candidate);
-      } catch { /* ignore */ }
+    if (!data.candidate) return;
+    const pc = pcRef.current;
+    if (!pc) {
+      pendingIceRef.current.push(data.candidate);
+      return;
     }
+    if (!pc.remoteDescription || pc.remoteDescription.type === undefined) {
+      pendingIceRef.current.push(data.candidate);
+      return;
+    }
+    try {
+      await pc.addIceCandidate(data.candidate);
+    } catch { /* ignore invalid candidates */ }
   }, []);
 
   // Use the real-time hook for signaling
@@ -407,6 +444,7 @@ export function useCall() {
       pcRef.current.close();
       pcRef.current = null;
     }
+    pendingIceRef.current = [];
     setLocalStream(null);
     setRemoteStream(null);
     setCallState({

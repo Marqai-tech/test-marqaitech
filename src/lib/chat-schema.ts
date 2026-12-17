@@ -1,6 +1,6 @@
 /**
- * Chat schema helper — proactively ensures the ChatRoom and ChatRoomMember
- * columns that the chat routes reference exist on the TENANT database.
+ * Chat schema helper — proactively ensures the chat-related columns that the
+ * chat routes reference exist on the TENANT database.
  *
  * WHY THIS EXISTS:
  *   The runtime withSchemaSync() wrapper is REACTIVE — it only heals the
@@ -8,12 +8,15 @@
  *   withSchemaSync(() => Promise.resolve()) is a no-op because the inner
  *   function never throws. Meanwhile, the build-time tenant-schema-sync.js
  *   may not have run for every tenant DB, so columns like isHidden /
- *   hiddenAt / deletedAt / deletedBy can be missing on tenant DBs even
- *   though they exist in schema.prisma and the platform DB.
+ *   hiddenAt / deletedAt / deletedBy / ChatMessage.deletedAt can be missing
+ *   on tenant DBs even though they exist in schema.prisma and the platform DB.
  *
- *   This helper runs the 4 ALTER TABLE statements directly on the tenant
+ *   This helper runs idempotent ALTER TABLE statements directly on the tenant
  *   DB via $executeRawUnsafe, proactively, at the top of each chat route.
- *   It's idempotent (IF NOT EXISTS) and cached for 5 minutes per process.
+ *
+ *   The success cache is PER DATABASE CLIENT (WeakMap keyed on the PrismaClient
+ *   instance), so a second tenant DB routed through the same process is still
+ *   healed correctly instead of being skipped for up to 5 minutes.
  */
 
 const CHAT_COLUMN_STATEMENTS: string[] = [
@@ -21,8 +24,18 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `ALTER TABLE "ChatRoom" ADD COLUMN IF NOT EXISTS "deletedBy" TEXT`,
   `ALTER TABLE "ChatRoomMember" ADD COLUMN IF NOT EXISTS "isHidden" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "ChatRoomMember" ADD COLUMN IF NOT EXISTS "hiddenAt" TIMESTAMP(3)`,
+  `ALTER TABLE "ChatRoomMember" ADD COLUMN IF NOT EXISTS "lastReadAt" TIMESTAMP(3)`,
   `ALTER TABLE "ChatRoom" ADD COLUMN IF NOT EXISTS "aiAgentEnabled" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "lastSeenAt" TIMESTAMP(3)`,
+  // ChatMessage soft-delete + edit columns — required by PATCH/DELETE message
+  // routes. Missing columns here caused "column does not exist" → HTTP 500 on
+  // message deletion/edit for tenant DBs provisioned before these columns
+  // were added to schema.prisma.
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "isDeleted" BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "deletedAt" TIMESTAMP(3)`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "isEdited" BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "editedAt" TIMESTAMP(3)`,
+  `CREATE INDEX IF NOT EXISTS "ChatMessage_roomId_createdAt_idx" ON "ChatMessage"("roomId", "createdAt")`,
   // ChatBlock table — for block/unblock feature
   `CREATE TABLE IF NOT EXISTS "ChatBlock" (
     "id" TEXT NOT NULL,
@@ -59,21 +72,27 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS "ChatMessageReaction_userId_idx" ON "ChatMessageReaction"("userId")`,
 ];
 
-let lastChatSyncAt = 0;
+/**
+ * Per-database-client success cache. Each tenant DB has its own PrismaClient
+ * instance, so keying on the object guarantees we never skip healing a
+ * different tenant DB because another one was healed recently.
+ */
+const healedClients = new WeakMap<object, number>();
 const CHAT_SYNC_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
  * Ensures the chat schema columns exist on the given database connection.
- * Safe to call on every request — cached for 5 minutes per process.
+ * Safe to call on every request — cached per DB client for 5 minutes.
  *
  * @param db - The PrismaClient from getDb(request) (tenant DB)
  */
 export async function ensureChatSchema(db: {
   $executeRawUnsafe: (query: string) => Promise<unknown>;
 }): Promise<void> {
-  // Cache: only run once per 5 minutes per process
-  if (Date.now() - lastChatSyncAt < CHAT_SYNC_TTL_MS) return;
+  const cachedAt = healedClients.get(db);
+  if (cachedAt !== undefined && Date.now() - cachedAt < CHAT_SYNC_TTL_MS) return;
 
+  let allOk = true;
   for (const stmt of CHAT_COLUMN_STATEMENTS) {
     try {
       await db.$executeRawUnsafe(stmt);
@@ -81,10 +100,13 @@ export async function ensureChatSchema(db: {
       const msg = err && (err as Error).message ? (err as Error).message : String(err);
       // "already exists" / "duplicate" is expected and fine
       if (!/already exists|duplicate/i.test(msg)) {
+        allOk = false;
         console.warn('[ensureChatSchema] Statement failed (non-fatal):', msg.substring(0, 140));
       }
     }
   }
 
-  lastChatSyncAt = Date.now();
+  // Only cache success — a partially failed DB will be retried on the next
+  // request instead of staying broken for 5 minutes.
+  if (allOk) healedClients.set(db, Date.now());
 }

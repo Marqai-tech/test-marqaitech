@@ -43,12 +43,15 @@ const onlineUsers = new Map<string, Set<string>>();
 // Track active calls: callId → { callerId, calleeId, status, callType }
 const activeCalls = new Map<string, { callerId: string; calleeId: string; status: string; callType: string }>();
 
-async function verifyToken(token: string): Promise<UserAuth | null> {
+async function verifyToken(token: string, handshakeEmployeeId?: string): Promise<UserAuth | null> {
   try {
     const { payload } = await jwtVerify(token, secretKey);
     return {
       userId: payload.userId as string,
-      employeeId: (payload.employeeId as string) || (payload.userId as string),
+      // Identity priority: JWT employeeId claim (new tokens) → handshake-
+      // declared employeeId (covers tokens issued before the claim existed)
+      // → User.id fallback (legacy).
+      employeeId: (payload.employeeId as string) || handshakeEmployeeId || (payload.userId as string),
       role: (payload.role as string) || 'employee',
       tenantId: payload.tenantId as string | undefined,
     };
@@ -151,11 +154,12 @@ const io = new Server(httpServer, {
 
 // ─── Auth middleware ───
 io.use(async (socket: Socket, next) => {
-  const token = (socket.handshake.auth as { token?: string })?.token;
+  const handshakeAuth = (socket.handshake.auth ?? {}) as { token?: string; employeeId?: string };
+  const token = handshakeAuth?.token;
   if (!token) {
     return next(new Error('No token provided'));
   }
-  const auth = await verifyToken(token);
+  const auth = await verifyToken(token, handshakeAuth.employeeId);
   if (!auth) {
     return next(new Error('Invalid token'));
   }

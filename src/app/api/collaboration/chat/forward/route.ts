@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { truncateSafely } from '@/lib/text-utils';
 
 /**
  * POST /api/collaboration/chat/forward
@@ -38,7 +39,9 @@ export async function POST(request: NextRequest) {
     const forwarder = await db.employee.findFirst({ where: { userId: decoded.userId } });
     if (!forwarder) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
 
-    // Fetch the original message
+    // Fetch the original message — the caller must be a member of the room
+    // the message lives in (prevents forwarding messages from rooms they
+    // cannot see).
     const original = await db.chatMessage.findUnique({
       where: { id: messageId },
       include: {
@@ -47,6 +50,12 @@ export async function POST(request: NextRequest) {
     });
     if (!original || original.isDeleted) {
       return NextResponse.json({ error: 'Original message not found' }, { status: 404 });
+    }
+    const sourceMembership = await db.chatRoomMember.findUnique({
+      where: { roomId_userId: { roomId: original.roomId, userId: forwarder.id } },
+    });
+    if (!sourceMembership) {
+      return NextResponse.json({ error: 'You are not a member of the original conversation' }, { status: 403 });
     }
 
     // Build the forwarded body with attribution
@@ -62,6 +71,20 @@ export async function POST(request: NextRequest) {
       try {
         if (recipientId === forwarder.id) {
           errors.push({ recipientId, error: 'Cannot forward to yourself' });
+          continue;
+        }
+
+        // Block enforcement — consistent with the direct-message send path.
+        const blockRow = await db.chatBlock.findFirst({
+          where: {
+            OR: [
+              { blockerId: recipientId, blockedId: forwarder.id },
+              { blockerId: forwarder.id, blockedId: recipientId },
+            ],
+          },
+        });
+        if (blockRow) {
+          errors.push({ recipientId, error: 'Blocked' });
           continue;
         }
 
@@ -122,7 +145,7 @@ export async function POST(request: NextRequest) {
           const broadcastUrl = process.env.CHAT_REALTIME_URL;
           const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
           const senderName = `${forwarder.firstName} ${forwarder.lastName}`.trim();
-          const messagePreview = forwardedBody.length > 80 ? forwardedBody.substring(0, 80) + '…' : forwardedBody;
+          const messagePreview = truncateSafely(forwardedBody, 80);
 
           // Broadcast message:new to the room
           if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {

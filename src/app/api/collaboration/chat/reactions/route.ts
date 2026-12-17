@@ -37,9 +37,9 @@ export async function POST(request: NextRequest) {
 
       // Broadcast removal via real-time service
       try {
-        const broadcastUrl = process.env.CHAT_REALTIME_URL || 'http://localhost:3003';
+        const broadcastUrl = process.env.CHAT_REALTIME_URL;
         const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
-        await fetch(`${broadcastUrl}/broadcast`, {
+        if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-internal-secret': broadcastSecret },
           body: JSON.stringify({
@@ -59,9 +59,9 @@ export async function POST(request: NextRequest) {
 
       // Broadcast addition via real-time service
       try {
-        const broadcastUrl = process.env.CHAT_REALTIME_URL || 'http://localhost:3003';
+        const broadcastUrl = process.env.CHAT_REALTIME_URL;
         const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
-        await fetch(`${broadcastUrl}/broadcast`, {
+        if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-internal-secret': broadcastSecret },
           body: JSON.stringify({

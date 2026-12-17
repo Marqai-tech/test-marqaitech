@@ -254,8 +254,15 @@ export default function ChatPage() {
   const selectedRoomRef = useRef<ChatRoom | null>(null);
   selectedRoomRef.current = selectedRoom;
   const myEmployeeId = user?.employee?.id || user?.id || '';
+  const myEmployeeIdRef = useRef(myEmployeeId);
+  useEffect(() => { myEmployeeIdRef.current = myEmployeeId; }, [myEmployeeId]);
+  // Scroll container of the message stream (used to keep the viewport
+  // anchored when older history is prepended).
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   // fetchRooms ref so the socket callbacks always call the latest version
   const fetchRoomsRef = useRef<() => Promise<void>>(async () => {});
+  const roomsRef = useRef<ChatRoom[]>([]);
+  useEffect(() => { roomsRef.current = rooms; }, [rooms]);
 
   const realtime = useChatRealtime({
     onMessageNew: (message) => {
@@ -368,7 +375,7 @@ export default function ChatPage() {
     setLoadingEmployees(true);
     try {
       const sq = scopeQuery();
-      const r = await fetch(`/api/employees?limit=50&excludeInactive=true&search=${encodeURIComponent(search)}${sq ? `&${sq}` : ''}`, { headers: getAuthHeaders() });
+      const r = await fetch(`/api/employees?limit=100&excludeInactive=true&search=${encodeURIComponent(search)}${sq ? `&${sq}` : ''}`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
       setEmployees(d.employees || []);
@@ -403,39 +410,133 @@ export default function ChatPage() {
   }, [perm.canCreateGroup, newChatType]);
 
   // ─── Fetch Messages for Selected Room ──────────
+  // Cursor-paginated: the newest page loads first; older history is fetched
+  // on demand via loadOlderMessages (fixes "history only shows the last few
+  // days", which was caused by fetching a single newest-100 page forever).
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  const hydrateHistory = useCallback((data: { reactionsByMessage?: Record<string, Array<{ emoji: string; userId: string }>>; readByMessage?: Record<string, string[]> }) => {
+    // Reactions: merge server state with any socket events already received.
+    if (data.reactionsByMessage && Object.keys(data.reactionsByMessage).length > 0) {
+      setMessageReactions(prev => {
+        const next = new Map(prev);
+        for (const [msgId, reactions] of Object.entries(data.reactionsByMessage!)) {
+          const existing = next.get(msgId) || [];
+          const merged = [...existing];
+          for (const r of reactions) {
+            if (!merged.some(x => x.emoji === r.emoji && x.userId === r.userId)) merged.push(r);
+          }
+          next.set(msgId, merged);
+        }
+        return next;
+      });
+    }
+    // Read receipts: mark messages that someone OTHER than me has read.
+    if (data.readByMessage && Object.keys(data.readByMessage).length > 0) {
+      setReadMessageIds(prev => {
+        const next = new Set(prev);
+        for (const [msgId, readers] of Object.entries(data.readByMessage!)) {
+          if (readers.some(uid => uid !== myEmployeeIdRef.current)) next.add(msgId);
+        }
+        return next;
+      });
+    }
+  }, []);
+
   const fetchMessages = useCallback(async (roomId: string) => {
     setLoadingMessages(true);
+    setNextCursor(null);
     try {
       const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
+      // Stale-response guard: a slow response for a previously selected room
+      // must never overwrite the current room's messages (bug: inconsistent
+      // history when switching rooms quickly).
+      if (selectedRoomRef.current?.id !== roomId) return;
       setMessages(d.messages || []);
+      setNextCursor(d.nextCursor || null);
+      hydrateHistory(d);
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to load messages');
+      if (selectedRoomRef.current?.id === roomId) {
+        toast.error(e instanceof Error ? e.message : 'Failed to load messages');
+      }
     } finally {
-      setLoadingMessages(false);
+      if (selectedRoomRef.current?.id === roomId) setLoadingMessages(false);
     }
-  }, []);
+  }, [hydrateHistory]);
+
+  // Load one older page of history (prepend, dedupe).
+  const loadOlderMessages = useCallback(async () => {
+    const roomId = selectedRoomRef.current?.id;
+    if (!roomId || !nextCursor || loadingOlder) return;
+    const scrollEl = scrollContainerRef.current;
+    const prevHeight = scrollEl?.scrollHeight || 0;
+    const prevTop = scrollEl?.scrollTop || 0;
+    setLoadingOlder(true);
+    try {
+      const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100&cursor=${encodeURIComponent(nextCursor)}`, { headers: getAuthHeaders() });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Failed');
+      if (selectedRoomRef.current?.id !== roomId) return;
+      const older = d.messages || [];
+      setMessages(prev => {
+        const existing = new Set(prev.map(m => m.id));
+        return [...older.filter((m: ChatMessage) => !existing.has(m.id)), ...prev];
+      });
+      setNextCursor(d.nextCursor || null);
+      hydrateHistory(d);
+      // Keep the viewport anchored on the message the user was reading.
+      requestAnimationFrame(() => {
+        if (!scrollEl) return;
+        scrollEl.scrollTop = scrollEl.scrollHeight - prevHeight + prevTop;
+      });
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : 'Failed to load older messages');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [nextCursor, loadingOlder, hydrateHistory]);
 
   useEffect(() => {
-    if (selectedRoom) fetchMessages(selectedRoom.id);
-  }, [selectedRoom, fetchMessages]);
+    if (selectedRoom) {
+      // The messages GET bumps lastReadAt server-side — refresh rooms AFTER it
+      // completes so the unread badge clears immediately instead of waiting
+      // for the 20s poll.
+      fetchMessages(selectedRoom.id).then(() => fetchRooms());
+    }
+  }, [selectedRoom, fetchMessages, fetchRooms]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
   // ─── Task 121: deep-link support — /collaboration/chat?room=<id> ────
+  // Also restores the last open conversation after a page refresh so history
+  // stays consistent (bug: refresh dropped the selected room entirely).
   useEffect(() => {
     if (loadingRooms || selectedRoom) return;
-    const roomId = new URLSearchParams(window.location.search).get('room');
+    const urlRoomId = new URLSearchParams(window.location.search).get('room');
+    const savedRoomId = typeof window !== 'undefined' ? sessionStorage.getItem('chat_selected_room') : null;
+    const roomId = urlRoomId || savedRoomId;
     if (!roomId) return;
     const target = rooms.find(r => r.id === roomId);
     if (target) {
       setSelectedRoom(target);
-      window.history.replaceState({}, '', window.location.pathname);
+      if (urlRoomId) window.history.replaceState({}, '', window.location.pathname);
+    } else if (savedRoomId) {
+      // Room no longer exists / not a member anymore — stop trying to restore.
+      sessionStorage.removeItem('chat_selected_room');
     }
   }, [rooms, loadingRooms, selectedRoom]);
+
+  // Persist the open conversation id so a refresh re-opens it.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (selectedRoom) sessionStorage.setItem('chat_selected_room', selectedRoom.id);
+    else sessionStorage.removeItem('chat_selected_room');
+  }, [selectedRoom]);
 
   // ─── Task 121: pick + read a file as a base64 data URL ──────────────
   const handleFilesPicked = (fileList: FileList | null) => {
@@ -455,6 +556,26 @@ export default function ChatPage() {
       reader.readAsDataURL(f);
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // Emoji insertion at the caret (bug: emojis were always appended to the
+  // end of the message, ignoring where the user was typing).
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const insertEmojiAtCursor = (emoji: string) => {
+    const el = composerInputRef.current;
+    if (!el) {
+      setNewMessage(prev => prev + emoji);
+      return;
+    }
+    const start = el.selectionStart ?? newMessage.length;
+    const end = el.selectionEnd ?? newMessage.length;
+    const next = newMessage.slice(0, start) + emoji + newMessage.slice(end);
+    setNewMessage(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const caret = start + emoji.length;
+      el.setSelectionRange(caret, caret);
+    });
   };
 
   // ─── Send Message ──────────────────────────────
@@ -543,6 +664,8 @@ export default function ChatPage() {
       toast.success(`${d.added ?? addMemberIds.length} member(s) added${skippedNote}`);
       setShowAddMembersModal(false);
       setAddMemberIds([]);
+      // One rooms refresh; the server also broadcasts room:members-updated so
+      // other members' lists update instantly.
       await fetchRooms();
       const refreshed = await fetch('/api/collaboration/chat/rooms', { headers: getAuthHeaders() });
       if (refreshed.ok) {
@@ -676,7 +799,18 @@ export default function ChatPage() {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
-      toast.success(`Message forwarded to ${d.forwarded} recipient(s)`);
+      // Surface per-recipient failures instead of reporting a silent
+      // "0 forwarded" (text/image forwards looked broken because of this).
+      const errs = Array.isArray(d.errors) ? d.errors : [];
+      if (errs.length > 0) {
+        for (const err of errs.slice(0, 3)) {
+          toast.error(`1 recipient failed: ${err.error || 'unknown error'}`);
+        }
+        if (errs.length > 3) toast.error(`+${errs.length - 3} more recipient(s) failed`);
+      }
+      if ((d.forwarded ?? 0) > 0) {
+        toast.success(`Message forwarded to ${d.forwarded} recipient(s)${errs.length ? ` · ${errs.length} failed` : ''}`);
+      }
       setShowForwardModal(false);
       setForwardMessageId(null);
       setForwardRecipients([]);
@@ -822,22 +956,36 @@ export default function ChatPage() {
   };
 
   // ─── Message Search ────────────────────────────
-  const handleMessageSearch = useCallback(async (q: string) => {
+  // Message search — debounced (300ms) and guarded against out-of-order
+  // responses; errors surface instead of silently rendering "no results".
+  const searchRequestIdRef = useRef(0);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleMessageSearch = useCallback((q: string) => {
     setMessageSearchQuery(q);
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     if (q.trim().length < 1) {
       setMessageSearchResults([]);
+      setSearchingMessages(false);
       return;
     }
     setSearchingMessages(true);
-    try {
-      const r = await fetch(`/api/collaboration/chat/search?q=${encodeURIComponent(q)}&limit=20`, { headers: getAuthHeaders() });
-      const d = await r.json();
-      if (r.ok) setMessageSearchResults(d.results || []);
-    } catch {
-      /* ignore */
-    } finally {
-      setSearchingMessages(false);
-    }
+    searchTimerRef.current = setTimeout(async () => {
+      const requestId = ++searchRequestIdRef.current;
+      try {
+        const r = await fetch(`/api/collaboration/chat/search?q=${encodeURIComponent(q)}&limit=20`, { headers: getAuthHeaders() });
+        const d = await r.json();
+        if (requestId !== searchRequestIdRef.current) return; // stale response
+        if (!r.ok) throw new Error(d.error || 'Search failed');
+        setMessageSearchResults(d.results || []);
+      } catch (e: unknown) {
+        if (requestId === searchRequestIdRef.current) {
+          toast.error(e instanceof Error ? e.message : 'Message search failed');
+          setMessageSearchResults([]);
+        }
+      } finally {
+        if (requestId === searchRequestIdRef.current) setSearchingMessages(false);
+      }
+    }, 300);
   }, []);
 
   // ─── Polling: refresh rooms every 20s ──
@@ -882,17 +1030,18 @@ export default function ChatPage() {
   // For group chats: any other member's lastReadAt >= message.createdAt
   const isMessageRead = (msg: ChatMessage): boolean => {
     if (!selectedRoom) return false;
-    const msgTime = new Date(msg.createdAt).getTime();
+    // Derived from PERSISTED read receipts (hydrated from the messages GET
+    // response and kept live by socket message:read events). A message is
+    // "seen" when any other member has a ChatMessageRead receipt for it.
+    if (readMessageIds.has(msg.id)) return true;
+    // Own messages that are older than the other member's lastSeenAt are
+    // best-effort considered read too (presence proxy).
     const otherMembers = selectedRoom.members.filter(m => m.userId !== myEmployeeId);
-    // We don't have lastReadAt on the member object from the rooms list, but
-    // the messages GET route updates lastReadAt when fetching. So if the other
-    // member has opened the chat since this message, it's read.
-    // For now, use a simpler heuristic: if the room has been viewed (messages
-    // were fetched), the latest message is read. For older messages, check if
-    // the other member is online (best-effort).
-    // A proper implementation would include lastReadAt on each member — but
-    // since we only have it for the current user, we use online presence as a proxy.
-    return false; // Default: show as delivered (double gray tick), not read
+    for (const m of otherMembers) {
+      const seenAt = lastSeenMap.get(m.userId);
+      if (seenAt && new Date(msg.createdAt).getTime() <= new Date(seenAt).getTime()) return true;
+    }
+    return false; // Delivered (double gray tick), not yet seen
   };
 
   // ─── Track online users (from real-time presence) ──
@@ -917,8 +1066,17 @@ export default function ChatPage() {
     if (chatFilter === 'groups' && !isGroupish(r.roomType)) return false;
     if (chatFilter === 'direct' && r.roomType !== 'direct') return false;
     if (!roomSearch) return true;
+    const q = roomSearch.toLowerCase();
+    // Match the conversation name OR any member's name/email, so a colleague
+    // can be found even inside a group they are a member of.
     const name = getRoomName(r).toLowerCase();
-    return name.includes(roomSearch.toLowerCase());
+    if (name.includes(q)) return true;
+    return r.members.some(m => {
+      const emp = m.employee;
+      if (!emp) return false;
+      const full = `${emp.firstName} ${emp.lastName}`.toLowerCase();
+      return full.includes(q) || (emp.email || '').toLowerCase().includes(q);
+    });
   });
 
   // ─── Build the message stream — Jobie bubble style ──
@@ -1152,10 +1310,24 @@ export default function ChatPage() {
                       key={r.messageId}
                       onClick={() => {
                         const room = rooms.find(rm => rm.id === r.roomId);
-                        if (room) setSelectedRoom(room);
-                        setShowMessageSearch(false);
-                        setMessageSearchQuery('');
-                        setMessageSearchResults([]);
+                        if (room) {
+                          setSelectedRoom(room);
+                          setShowMessageSearch(false);
+                          setMessageSearchQuery('');
+                          setMessageSearchResults([]);
+                        } else {
+                          // The room exists (server returned it) but isn't in
+                          // the loaded list yet — refresh and inform the user
+                          // instead of doing nothing.
+                          toast('Opening conversation…');
+                          fetchRoomsRef.current().then(() => {
+                            const fresh = roomsRef.current.find(rm => rm.id === r.roomId);
+                            if (fresh) setSelectedRoom(fresh);
+                            setShowMessageSearch(false);
+                            setMessageSearchQuery('');
+                            setMessageSearchResults([]);
+                          });
+                        }
                       }}
                       className="flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors hover:bg-[#F5F6FA]"
                     >
@@ -1310,7 +1482,7 @@ export default function ChatPage() {
                             <button type="button" role="menuitem" className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#374151] hover:bg-[#F5F6FA]" onClick={e => { e.stopPropagation(); setOpenListMenu(null); }}>
                               <TbArchive className="h-3.5 w-3.5 text-[#6E7079]" /> Archive Chat
                             </button>
-                            {isGroupish(room.roomType) && (perm.canEditGroup || room.createdBy === user?.id) && (
+                            {isGroupish(room.roomType) && (perm.canEditGroup || room.createdBy === myEmployeeId) && (
                               <button
                                 type="button"
                                 role="menuitem"
@@ -1433,7 +1605,7 @@ export default function ChatPage() {
                       );
                     })()
                   ) : (
-                    (perm.canEditGroup || selectedRoom?.createdBy === user?.id) ? (
+                    (perm.canEditGroup || selectedRoom?.createdBy === myEmployeeId) ? (
                       <button
                         onClick={() => { setAddMemberIds([]); setShowAddMembersModal(true); fetchEmployees(); }}
                         className="text-left text-xs text-[#6E7079] transition-colors hover:text-[#5B3FD4]"
@@ -1558,7 +1730,7 @@ export default function ChatPage() {
                       )}
                     </div>
                   )}
-                  {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === user?.id) && (
+                  {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === myEmployeeId) && (
                     <button
                       type="button"
                       onClick={() => { setAddMemberIds([]); setShowAddMembersModal(true); fetchEmployees(); }}
@@ -1568,7 +1740,7 @@ export default function ChatPage() {
                       <TbUserPlus className="h-5 w-5" />
                     </button>
                   )}
-                  <button type="button" className="rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4]" title="Search in conversation">
+                  <button type="button" onClick={() => setShowMessageSearch(v => !v)} className="rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4]" title="Search in conversation">
                     <TbSearch className="h-4 w-4" />
                   </button>
                   <div className="relative">
@@ -1594,7 +1766,7 @@ export default function ChatPage() {
                           }}>
                             <TbUser className="h-3.5 w-3.5 text-[#6E7079]" /> View Profile
                           </button>
-                          {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === user?.id) && (
+                          {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === myEmployeeId) && (
                             <button
                               type="button"
                               role="menuitem"
@@ -1604,7 +1776,7 @@ export default function ChatPage() {
                               <TbUserPlus className="h-3.5 w-3.5 text-[#5B3FD4]" /> Add Members
                             </button>
                           )}
-                          {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === user?.id) && (
+                          {isGroupish(selectedRoom.roomType) && (perm.canEditGroup || selectedRoom.createdBy === myEmployeeId) && (
                             <button type="button" role="menuitem" className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#374151] hover:bg-[#F5F6FA]" onClick={openRename}>
                               <TbEdit className="h-3.5 w-3.5 text-[#5B3FD4]" /> Rename Chat
                             </button>
@@ -1662,7 +1834,7 @@ export default function ChatPage() {
               </header>
 
               {/* Messages */}
-              <div className={`flex-1 space-y-4 overflow-y-auto bg-white px-5 py-4 ${SLIM_SCROLLBAR}`}>
+              <div ref={scrollContainerRef} className={`flex-1 space-y-4 overflow-y-auto bg-white px-5 py-4 ${SLIM_SCROLLBAR}`}>
                 {loadingMessages ? (
                   <div className="flex h-full items-center justify-center">
                     <TbRefresh className="h-5 w-5 animate-spin text-[#5B3FD4]" />
@@ -1675,7 +1847,24 @@ export default function ChatPage() {
                     <p className="text-sm font-medium text-[#374151]">No messages yet. Say hello!</p>
                   </div>
                 ) : (
-                  messageRows
+                  <>
+                    {/* Load older history — cursor pagination (bug: history was
+                        capped at the newest 100 messages / "last 5 days") */}
+                    {nextCursor && (
+                      <div className="flex justify-center py-1">
+                        <button
+                          type="button"
+                          onClick={loadOlderMessages}
+                          disabled={loadingOlder}
+                          className="flex items-center gap-1.5 rounded-full border border-[#EEEFF4] bg-[#F9FAFB] px-4 py-1.5 text-xs font-medium text-[#5B3FD4] transition-colors hover:bg-[#EDE9FB] disabled:opacity-60"
+                        >
+                          {loadingOlder ? <TbRefresh className="h-3.5 w-3.5 animate-spin" /> : <TbChevronDown className="h-3.5 w-3.5 rotate-180" />}
+                          {loadingOlder ? 'Loading older messages…' : 'Load older messages'}
+                        </button>
+                      </div>
+                    )}
+                    {messageRows}
+                  </>
                 )}
                 {/* Typing indicator */}
                 {typingUsers.size > 0 && (
@@ -1752,7 +1941,7 @@ export default function ChatPage() {
                         <div className="absolute bottom-full left-0 z-40 mb-2 w-64 rounded-lg border border-[#EEEFF4] bg-white p-2 shadow-lg">
                           <div className="grid grid-cols-8 gap-1">
                             {EMOJI_PICKS.map(em => (
-                              <button key={em} type="button" onClick={() => { setNewMessage(prev => prev + em); setShowEmoji(false); }} className="rounded-lg p-1 text-lg transition-colors hover:bg-[#E9E9EE]" title={`Insert ${em}`}>
+                              <button key={em} type="button" onClick={() => insertEmojiAtCursor(em)} className="rounded-lg p-1 text-lg transition-colors hover:bg-[#E9E9EE]" title={`Insert ${em}`}>
                                 {em}
                               </button>
                             ))}
@@ -1763,6 +1952,7 @@ export default function ChatPage() {
                   </div>
                   {/* Text input — textarea for Shift+Enter new line support */}
                   <textarea
+                    ref={composerInputRef}
                     value={newMessage}
                     onChange={e => {
                       setNewMessage(e.target.value);
@@ -1998,7 +2188,7 @@ export default function ChatPage() {
             <div className="max-h-48 overflow-y-auto rounded-lg border border-[#EEEFF4]">
               {loadingEmployees ? (
                 <div className="p-4 text-center text-xs text-[#9CA3AF]">Loading...</div>
-              ) : employees.filter(e => e.id !== user?.id).map(emp => (
+              ) : employees.filter(e => e.id !== myEmployeeId).map(emp => (
                 <button
                   key={emp.id}
                   onClick={() => {
@@ -2078,9 +2268,9 @@ export default function ChatPage() {
             <div className="max-h-48 overflow-y-auto rounded-lg border border-[#EEEFF4]">
               {loadingEmployees ? (
                 <div className="p-4 text-center text-xs text-[#9CA3AF]">Loading...</div>
-              ) : employees.filter(e => e.id !== user?.id && !selectedRoom.members.some(m => m.userId === e.id)).length === 0 ? (
+              ) : employees.filter(e => e.id !== myEmployeeId && !selectedRoom.members.some(m => m.userId === e.id)).length === 0 ? (
                 <div className="p-4 text-center text-xs text-[#9CA3AF]">Everyone here is already in this chat</div>
-              ) : employees.filter(e => e.id !== user?.id && !selectedRoom.members.some(m => m.userId === e.id)).map(emp => (
+              ) : employees.filter(e => e.id !== myEmployeeId && !selectedRoom.members.some(m => m.userId === e.id)).map(emp => (
                 <button
                   key={emp.id}
                   onClick={() => setAddMemberIds(prev => prev.includes(emp.id) ? prev.filter(m => m !== emp.id) : [...prev, emp.id])}
@@ -2188,9 +2378,9 @@ export default function ChatPage() {
             <div className="max-h-48 overflow-y-auto rounded-lg border border-[#EEEFF4]">
               {loadingEmployees ? (
                 <div className="p-4 text-center text-xs text-[#9CA3AF]">Loading...</div>
-              ) : employees.filter(e => e.id !== user?.id).length === 0 ? (
+              ) : employees.filter(e => e.id !== myEmployeeId).length === 0 ? (
                 <div className="p-4 text-center text-xs text-[#9CA3AF]">No employees found</div>
-              ) : employees.filter(e => e.id !== user?.id).map(emp => (
+              ) : employees.filter(e => e.id !== myEmployeeId).map(emp => (
                 <button
                   key={emp.id}
                   onClick={() => setForwardRecipients(prev => prev.includes(emp.id) ? prev.filter(r => r !== emp.id) : [...prev, emp.id])}

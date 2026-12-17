@@ -176,6 +176,31 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           },
         });
       } catch {}
+
+      // Notify ALL members (including the newly added) so their chat list and
+      // member panels refresh instantly instead of waiting for the next poll.
+      try {
+        const broadcastUrl = process.env.CHAT_REALTIME_URL;
+        const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
+        if (broadcastUrl) {
+          const membersNow = await db.chatRoomMember.findMany({ where: { roomId: id }, select: { userId: true } });
+          await fetch(`${broadcastUrl}/broadcast`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-internal-secret': broadcastSecret },
+            body: JSON.stringify({
+              event: 'room:members-updated',
+              roomId: id,
+              payload: {
+                roomId: id,
+                roomName: room.name,
+                memberCount: membersNow.length,
+                addedMemberIds: toAdd,
+                addedBy: requester.id,
+              },
+            }),
+          }).catch(() => null);
+        }
+      } catch { /* best-effort */ }
     }
 
     const members = await db.chatRoomMember.findMany({ where: { roomId: id }, orderBy: { joinedAt: 'asc' } });
@@ -188,6 +213,109 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
   } catch (error) {
     console.error('POST chat room members error:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
+}
+
+/**
+ * DELETE /api/collaboration/chat/rooms/[id]/members?memberId=<employeeId>
+ * Removes a member from a GROUP chat. Allowed for the room creator, chat
+ * managers (HR/tenant admins), or the member removing themselves (leave).
+ * The room creator cannot be removed by anyone else. Direct rooms are not
+ * supported (use the hide/delete-room flow instead).
+ */
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const db = await getDb(request);
+  const platformDb = getPlatformDb();
+  try {
+    await ensureChatSchema(db);
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401 });
+
+    const { id } = await params;
+    const { searchParams } = new URL(request.url);
+    const memberId = (searchParams.get('memberId') || '').trim();
+    if (!memberId) {
+      return NextResponse.json({ error: 'memberId query parameter is required' }, { status: 400 });
+    }
+
+    const requester = await db.employee.findFirst({ where: { userId: decoded.userId } });
+    if (!requester) return NextResponse.json({ error: 'Employee profile not found' }, { status: 404 });
+
+    const room = await db.chatRoom.findFirst({ where: { id, isActive: true } });
+    if (!room) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+    if (room.roomType === 'direct') {
+      return NextResponse.json({ error: 'Members cannot be removed from direct chats' }, { status: 400 });
+    }
+
+    const ctx = await getChatContext(request, db, platformDb, decoded, requester.id);
+    const isCreator = room.createdBy === requester.id;
+    const isSelf = memberId === requester.id;
+    if (!ctx.permissions.canEditGroup && !isCreator && !isSelf) {
+      return NextResponse.json(
+        { error: 'Only the chat creator or HR/tenant admins can remove members from this chat' },
+        { status: 403 },
+      );
+    }
+    // Nobody but the creator themself can remove the creator.
+    if (memberId === room.createdBy && !isSelf) {
+      return NextResponse.json({ error: 'The group creator cannot be removed' }, { status: 403 });
+    }
+
+    const membership = await db.chatRoomMember.findUnique({
+      where: { roomId_userId: { roomId: id, userId: memberId } },
+    });
+    if (!membership) {
+      return NextResponse.json({ error: 'That employee is not a member of this chat' }, { status: 404 });
+    }
+
+    await db.chatRoomMember.delete({ where: { id: membership.id } });
+    await db.chatRoom.update({ where: { id }, data: { updatedAt: new Date() } }).catch(() => null);
+    try {
+      await db.auditLog.create({
+        data: {
+          userId: decoded.userId,
+          action: 'CHAT_ROOM_REMOVE_MEMBER',
+          module: 'collaboration',
+          details: `Removed member ${memberId} from chat room ${id}${room.name ? ` (${room.name})` : ''}${isSelf ? ' (left)' : ''}`,
+        },
+      });
+    } catch {}
+
+    // Notify remaining members + the removed member so their lists refresh.
+    try {
+      const broadcastUrl = process.env.CHAT_REALTIME_URL;
+      const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
+      if (broadcastUrl) {
+        const remaining = await db.chatRoomMember.findMany({ where: { roomId: id }, select: { userId: true } });
+        await fetch(`${broadcastUrl}/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-internal-secret': broadcastSecret },
+          body: JSON.stringify({
+            event: 'room:members-updated',
+            roomId: id,
+            payload: {
+              roomId: id,
+              roomName: room.name,
+              memberCount: remaining.length,
+              removedMemberId: memberId,
+              removedBy: requester.id,
+            },
+          }),
+        }).catch(() => null);
+      }
+    } catch { /* best-effort */ }
+
+    const members = await db.chatRoomMember.findMany({ where: { roomId: id }, orderBy: { joinedAt: 'asc' } });
+    return NextResponse.json({
+      room: { id: room.id, name: room.name, roomType: room.roomType, memberCount: members.length },
+      removed: memberId,
+      self: isSelf,
+    });
+  } catch (error) {
+    console.error('DELETE chat room members error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

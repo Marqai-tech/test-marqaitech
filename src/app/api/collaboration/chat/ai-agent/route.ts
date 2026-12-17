@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { truncateSafely } from '@/lib/text-utils';
 
 /**
  * POST /api/collaboration/chat/ai-agent
@@ -181,7 +182,7 @@ export async function POST(request: NextRequest) {
             senderId: aiEmployee.id,
             senderName: 'AI Agent',
             senderAvatar: null,
-            messagePreview: aiResponse.length > 80 ? aiResponse.substring(0, 80) + '…' : aiResponse,
+            messagePreview: truncateSafely(aiResponse, 80),
           },
         }),
       }).catch(() => null);

@@ -386,12 +386,16 @@ export async function POST(request: Request) {
     // user was invited within the last 7 days, skip self-healing and surface
     // a clear error pointing them at the invite email (or admin re-invite).
     let recentlyInvited = false;
-    let linkedEmp: { credentialsInvitedAt?: Date | null; credentialsStatus?: string | null } | null = null;
+    // employeeId is included in the JWT so the realtime (socket) service can
+    // key presence/notifications/calls by the chat identity (Employee.id).
+    // Extra JWT claims are ignored by every existing verifyToken consumer,
+    // so this is backwards-compatible.
+    let linkedEmp: { id?: string; credentialsInvitedAt?: Date | null; credentialsStatus?: string | null } | null = null;
     if (user.role !== 'super_admin') {
       try {
         linkedEmp = await db.employee.findFirst({
           where: { userId: user.id },
-          select: { credentialsInvitedAt: true, credentialsStatus: true },
+          select: { id: true, credentialsInvitedAt: true, credentialsStatus: true },
         });
         if (linkedEmp?.credentialsStatus === 'invited' && linkedEmp.credentialsInvitedAt) {
           const invitedAt = new Date(linkedEmp.credentialsInvitedAt).getTime();
@@ -643,6 +647,7 @@ export async function POST(request: Request) {
         email: user.email,
         role: user.role,
         tenantId: user.tenantId,
+        employeeId: linkedEmp?.id,
       },
       persistSession ? REMEMBER_TOKEN_TTL : SESSION_TOKEN_TTL,
     );

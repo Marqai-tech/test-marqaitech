@@ -86,12 +86,24 @@ export async function POST(request: Request) {
       );
     }
 
+    // Include the target user's Employee.id (chat identity) in the token so
+    // the realtime service keys presence/notifications/calls correctly.
+    let targetEmployeeId: string | undefined;
+    try {
+      const targetEmp = await db.employee.findFirst({
+        where: { userId: targetUser.id },
+        select: { id: true },
+      });
+      targetEmployeeId = targetEmp?.id;
+    } catch { /* best effort — token still valid without the claim */ }
+
     // Create a new token for the target user
     const newToken = await createToken({
       userId: targetUser.id,
       email: targetUser.email,
       role: targetUser.role,
       tenantId: targetUser.tenantId,
+      employeeId: targetEmployeeId,
     });
 
     return NextResponse.json({
