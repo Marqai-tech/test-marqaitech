@@ -14,7 +14,9 @@ import {
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
+import { useChatAvatarStore } from '@/store/chatAvatarStore';
 import { CallModal, useCall } from '@/components/collaboration/CallManager';
+import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
 function getAuthHeaders() {
@@ -47,7 +49,7 @@ interface ChatRoom {
   members: Array<{
     userId: string;
     role: string;
-    employee?: { id: string; firstName: string; lastName: string; avatar?: string | null; email: string; status?: string; lastSeenAt?: string | null } | null;
+    employee?: { id: string; firstName: string; lastName: string; avatar?: string | null; photoVersion?: string | null; email: string; status?: string; lastSeenAt?: string | null } | null;
   }>;
   messages: Array<{ id: string; body: string; createdAt: string; senderId: string }>;
   lastMessageAt: string | null;
@@ -65,7 +67,7 @@ interface ChatMessage {
   dlpStatus?: string;
   detectedActions?: string | null;
   attachments?: string | null;
-  sender: { id: string; firstName: string; lastName: string; avatar?: string | null; email: string };
+  sender: { id: string; firstName: string; lastName: string; avatar?: string | null; photoVersion?: string | null; email: string };
 }
 
 // Task 121 — attachment metadata (base64 data URL carried in ChatMessage.attachments JSON)
@@ -178,6 +180,9 @@ export default function ChatPage() {
 
   const [rooms, setRooms] = useState<ChatRoom[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
+  // Profile-photo cache-busting registry — socket `avatar:update` events and
+  // local uploads land here; every <ChatAvatar> instance reacts instantly.
+  const bumpAvatarVersion = useChatAvatarStore((s) => s.bump);
   const [selectedRoom, setSelectedRoom] = useState<ChatRoom | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [newMessage, setNewMessage] = useState('');
@@ -222,6 +227,7 @@ export default function ChatPage() {
   const [messageSearchResults, setMessageSearchResults] = useState<Array<{
     messageId: string; roomId: string; roomName: string | null; roomType: string | null;
     body: string; createdAt: string; senderName: string | null; senderAvatar: string | null;
+    senderPhotoVersion?: string | null;
   }>>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
   // Typing indicator state
@@ -237,7 +243,7 @@ export default function ChatPage() {
   const [replyToMessage, setReplyToMessage] = useState<ChatMessage | null>(null);
   // View profile modal
   const [showProfileModal, setShowProfileModal] = useState(false);
-  const [profileEmployee, setProfileEmployee] = useState<{ id: string; firstName: string; lastName: string; avatar?: string | null; email: string; status?: string; lastSeenAt?: string | null } | null>(null);
+  const [profileEmployee, setProfileEmployee] = useState<{ id: string; firstName: string; lastName: string; avatar?: string | null; photoVersion?: string | null; email: string; status?: string; lastSeenAt?: string | null } | null>(null);
   // Reactions — messageId → Array<{ emoji, userId }>
   const [messageReactions, setMessageReactions] = useState<Map<string, Array<{ emoji: string; userId: string }>>>(new Map());
   // Notification sound toggle
@@ -282,15 +288,38 @@ export default function ChatPage() {
       // Don't notify for own messages
       if (notification.senderId === myEmployeeId) return;
 
-      // Show a toast notification with sender name + message preview
-      toast(`${notification.senderName}: ${notification.messagePreview}`, {
-        duration: 4000,
-        icon: '💬',
-        position: 'top-right',
-      });
+      // Teams-style toast with the sender's real HRMS profile photo
+      const senderName = notification.senderName || 'New message';
+      toast.custom((t) => (
+        <button
+          type="button"
+          onClick={() => toast.dismiss(t.id)}
+          className={`flex w-full max-w-sm items-center gap-3 rounded-xl border border-[#EDEBE9] bg-white px-4 py-3 text-left shadow-lg transition-all ${t.visible ? 'opacity-100' : 'opacity-0'}`}
+          aria-label={`New message from ${senderName}`}
+        >
+          <ChatAvatar
+            employeeId={notification.senderId}
+            photo={notification.senderAvatar}
+            photoVersion={notification.senderPhotoVersion}
+            name={senderName}
+            className="h-10 w-10 rounded-full"
+            initialsClassName="text-sm"
+            seed={notification.senderId}
+          />
+          <span className="min-w-0">
+            <span className="block truncate text-sm font-semibold text-[#1B1D21]">{senderName}</span>
+            <span className="block truncate text-xs text-[#6E7079]">{notification.messagePreview}</span>
+          </span>
+        </button>
+      ), { duration: 4000, position: 'top-right' });
 
       // Refresh rooms to update unread badge
       fetchRoomsRef.current();
+    },
+    // An employee's profile photo changed (self upload, HR approval, removal) —
+    // record the new cache-busting version so every avatar refetches instantly.
+    onAvatarUpdate: ({ employeeId, photoVersion }) => {
+      bumpAvatarVersion(employeeId, photoVersion || '');
     },
     onUserOnline: (employeeId) => {
       setOnlineUsers(prev => { const next = new Set(prev); next.add(employeeId); return next; });
@@ -363,12 +392,21 @@ export default function ChatPage() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
       setRooms(d.rooms || []);
+      // Sync profile-photo cache-busting versions delivered with the payload
+      // so contact list / members / bubbles always show the current photo.
+      for (const room of (d.rooms || []) as ChatRoom[]) {
+        for (const m of room.members || []) {
+          if (m.userId && m.employee?.photoVersion !== undefined) {
+            bumpAvatarVersion(m.userId, m.employee.photoVersion || '');
+          }
+        }
+      }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Failed to load chat rooms');
     } finally {
       setLoadingRooms(false);
     }
-  }, []);
+  }, [bumpAvatarVersion]);
 
   // ─── Fetch Employees for New Chat / Add Members ─
   const fetchEmployees = useCallback(async (search = '') => {
@@ -946,6 +984,7 @@ export default function ChatPage() {
         firstName: msgSender.firstName,
         lastName: msgSender.lastName,
         avatar: msgSender.avatar,
+        photoVersion: msgSender.photoVersion,
         email: msgSender.email,
         status: undefined,
         lastSeenAt: lastSeenMap.get(employeeId) || null,
@@ -1186,15 +1225,19 @@ export default function ChatPage() {
               <button type="button" title="Forward" className="rounded-md p-1.5 text-[#6E7079] hover:bg-[#E9E9EE] hover:text-[#5B3FD4]" onClick={() => { setForwardMessageId(msg.id); setForwardRecipients([]); setShowForwardModal(true); fetchEmployees(); }}><TbMailForward className="h-4 w-4" /></button>
             </div>
           )}
-          {/* Avatar — clickable to view profile */}
+          {/* Avatar — clickable to view profile. Shows the sender's real
+              HRMS profile photo (or initials when none uploaded); outgoing
+              messages keep the clean no-photo layout. */}
           <div className="cursor-pointer" onClick={() => handleViewProfile(msg.senderId)}>
-          {msg.sender.avatar ? (
-            <img src={msg.sender.avatar} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover" />
-          ) : (
-            <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(msg.senderId)} text-xs font-bold text-white`}>
-              {initialsOf(`${msg.sender.firstName} ${msg.sender.lastName}`)}
-            </div>
-          )}
+            <ChatAvatar
+              employeeId={msg.senderId}
+              photo={msg.sender?.avatar}
+              photoVersion={msg.sender?.photoVersion}
+              name={`${msg.sender.firstName} ${msg.sender.lastName}`.trim()}
+              className="h-9 w-9 rounded-full"
+              initialsClassName="text-xs"
+              seed={msg.senderId}
+            />
           </div>
           {/* Gray bubble */}
           <div className="flex max-w-[75%] flex-col items-start">
@@ -1331,9 +1374,20 @@ export default function ChatPage() {
                       }}
                       className="flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors hover:bg-[#F5F6FA]"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-[#5B3FD4]">{r.senderName || 'Unknown'}</span>
-                        <span className="text-[10px] text-[#9CA3AF]">{formatListTime(r.createdAt)}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <ChatAvatar
+                            employeeId={r.senderId}
+                            photo={r.senderAvatar}
+                            photoVersion={r.senderPhotoVersion}
+                            name={r.senderName || 'Unknown'}
+                            className="h-5 w-5 rounded-full"
+                            initialsClassName="text-[8px]"
+                            seed={r.senderId}
+                          />
+                          <span className="truncate text-xs font-semibold text-[#5B3FD4]">{r.senderName || 'Unknown'}</span>
+                        </span>
+                        <span className="shrink-0 text-[10px] text-[#9CA3AF]">{formatListTime(r.createdAt)}</span>
                       </div>
                       <p className="truncate text-xs text-[#374151]">{r.body}</p>
                       <span className="text-[10px] text-[#9CA3AF]">{r.roomName || 'Direct chat'}</span>
@@ -1357,6 +1411,57 @@ export default function ChatPage() {
               />
             </div>
           </div>
+
+          {/* Active now — online colleagues with their real profile photos.
+              Derived from rooms the user belongs to; click to view profile. */}
+          {(() => {
+            const seen = new Set<string>();
+            const onlineMembers: Array<{ userId: string; name: string; avatar?: string | null; photoVersion?: string | null }> = [];
+            for (const room of rooms) {
+              for (const m of room.members || []) {
+                if (m.userId === myEmployeeId || seen.has(m.userId) || !onlineUsers.has(m.userId)) continue;
+                seen.add(m.userId);
+                onlineMembers.push({
+                  userId: m.userId,
+                  name: m.employee ? `${m.employee.firstName} ${m.employee.lastName}`.trim() : 'Unknown',
+                  avatar: m.employee?.avatar,
+                  photoVersion: m.employee?.photoVersion,
+                });
+              }
+            }
+            if (onlineMembers.length === 0) return null;
+            return (
+              <div className="px-4 pb-1">
+                <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#8A8A98]">
+                  Active now ({onlineMembers.length})
+                </p>
+                <div className="flex flex-wrap gap-2" role="list" aria-label="Online colleagues">
+                  {onlineMembers.slice(0, 12).map(m => (
+                    <button
+                      key={m.userId}
+                      type="button"
+                      role="listitem"
+                      title={m.name}
+                      aria-label={`${m.name} — online`}
+                      className="rounded-full transition-transform hover:scale-110"
+                      onClick={() => handleViewProfile(m.userId)}
+                    >
+                      <ChatAvatar
+                        employeeId={m.userId}
+                        photo={m.avatar}
+                        photoVersion={m.photoVersion}
+                        name={m.name}
+                        className="h-9 w-9 rounded-full"
+                        initialsClassName="text-xs"
+                        seed={m.userId}
+                        online
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Room list */}
           <div className={`flex-1 overflow-y-auto px-2 pb-2 ${SLIM_SCROLLBAR}`}>
@@ -1411,18 +1516,29 @@ export default function ChatPage() {
                     {isDirect ? (
                       <>
                         <div className="cursor-pointer" onClick={(e) => { e.stopPropagation(); const other = room.members.find(m => m.userId !== myEmployeeId); if (other) handleViewProfile(other.userId); }}>
-                        {(() => {
-                          const other = room.members.find(m => m.userId !== myEmployeeId);
-                          const avatarUrl = other?.employee?.avatar;
-                          if (avatarUrl) {
-                            return <img src={avatarUrl} alt={getRoomName(room)} className="h-12 w-12 rounded-2xl object-cover shadow-sm" />;
-                          }
-                          return (
-                            <div className={`flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br ${pickGrad(room.id)} text-sm font-bold text-white shadow-sm`}>
-                              {initialsOf(getRoomName(room))}
-                            </div>
-                          );
-                        })()}
+                          {(() => {
+                            const other = room.members.find(m => m.userId !== myEmployeeId);
+                            const hasPhoto = !!other?.employee?.avatar;
+                            if (hasPhoto || other) {
+                              return (
+                                <ChatAvatar
+                                  employeeId={other?.userId}
+                                  photo={other?.employee?.avatar}
+                                  photoVersion={other?.employee?.photoVersion}
+                                  name={other?.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : getRoomName(room)}
+                                  className="h-12 w-12 rounded-2xl"
+                                  initialsClassName="text-sm"
+                                  seed={room.id}
+                                  title={getRoomName(room)}
+                                />
+                              );
+                            }
+                            return (
+                              <div className={`flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br ${pickGrad(room.id)} text-sm font-bold text-white shadow-sm`}>
+                                {initialsOf(getRoomName(room))}
+                              </div>
+                            );
+                          })()}
                         </div>
                         {/* Online/offline presence dot — real status from socket.io */}
                         {(() => {
@@ -1560,9 +1676,20 @@ export default function ChatPage() {
                   <div className="relative shrink-0 cursor-pointer" onClick={() => { const other = getOtherMember(selectedRoom); if (other) handleViewProfile(other.userId); }}>
                     {(() => {
                       const other = getOtherMember(selectedRoom);
-                      const avatarUrl = other?.employee?.avatar;
-                      if (avatarUrl) {
-                        return <img src={avatarUrl} alt={getRoomName(selectedRoom)} className="h-11 w-11 rounded-xl object-cover shadow-sm" />;
+                      const hasPhoto = !!other?.employee?.avatar;
+                      if (hasPhoto || other) {
+                        return (
+                          <ChatAvatar
+                            employeeId={other?.userId}
+                            photo={other?.employee?.avatar}
+                            photoVersion={other?.employee?.photoVersion}
+                            name={other?.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : getRoomName(selectedRoom)}
+                            className="h-11 w-11 rounded-xl"
+                            initialsClassName="text-xs"
+                            seed={selectedRoom.id}
+                            title={getRoomName(selectedRoom)}
+                          />
+                        );
                       }
                       return (
                         <div className={`flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br ${pickGrad(selectedRoom.id)} text-xs font-bold text-white shadow-sm`}>
@@ -1652,7 +1779,7 @@ export default function ChatPage() {
                                   const myName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}` : 'Caller');
                                   const myAvatar = user?.avatar || user?.employee?.avatar || null;
                                   const calleeName = other.employee ? `${other.employee.firstName} ${other.employee.lastName}` : 'Unknown';
-                                  const calleeAvatar = other.employee?.avatar || null;
+                                  const calleeAvatar = chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId);
                                   call.initiateCall(other.userId, 'audio', myName, myAvatar, calleeName, calleeAvatar);
                                 }
                               }}
@@ -1672,7 +1799,7 @@ export default function ChatPage() {
                                   const myName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}` : 'Caller');
                                   const myAvatar = user?.avatar || user?.employee?.avatar || null;
                                   const calleeName = other.employee ? `${other.employee.firstName} ${other.employee.lastName}` : 'Unknown';
-                                  const calleeAvatar = other.employee?.avatar || null;
+                                  const calleeAvatar = chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId);
                                   call.initiateCall(other.userId, 'video', myName, myAvatar, calleeName, calleeAvatar);
                                 }
                               }}
@@ -2081,13 +2208,15 @@ export default function ChatPage() {
                     return (
                       <div key={m.userId} className="flex cursor-pointer items-center gap-2 rounded-lg p-1 hover:bg-[#F5F6FA]" onClick={() => handleViewProfile(m.userId)}>
                         <div className="relative shrink-0">
-                          {m.employee?.avatar ? (
-                            <img src={m.employee.avatar} alt="" className="h-8 w-8 rounded-full object-cover" />
-                          ) : (
-                            <div className={`flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(m.userId)} text-[10px] font-bold text-white`}>
-                              {initialsOf(m.employee ? `${m.employee.firstName} ${m.employee.lastName}` : '?')}
-                            </div>
-                          )}
+                          <ChatAvatar
+                            employeeId={m.userId}
+                            photo={m.employee?.avatar}
+                            photoVersion={m.employee?.photoVersion}
+                            name={m.employee ? `${m.employee.firstName} ${m.employee.lastName}`.trim() : '?'}
+                            className="h-8 w-8 rounded-full"
+                            initialsClassName="text-[10px]"
+                            seed={m.userId}
+                          />
                           <span className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border border-white ${isOnline ? 'bg-[#1FC16B]' : 'bg-[#9CA3AF]'}`} />
                         </div>
                         <div className="min-w-0 flex-1">
@@ -2202,9 +2331,14 @@ export default function ChatPage() {
                     newChatMembers.includes(emp.id) ? 'bg-[#EDE9FB]' : ''
                   }`}
                 >
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] text-[10px] font-bold text-white">
-                    {emp.firstName[0]}{emp.lastName[0]}
-                  </div>
+                  <ChatAvatar
+                    employeeId={emp.id}
+                    photo={emp.avatar}
+                    name={`${emp.firstName} ${emp.lastName}`.trim()}
+                    className="h-7 w-7 rounded-full"
+                    initialsClassName="text-[10px]"
+                    seed={emp.id}
+                  />
                   <div className="min-w-0">
                     <p className="truncate font-medium text-[#1B1D21]">{emp.firstName} {emp.lastName}</p>
                     <p className="text-[10px] text-[#9CA3AF]">{emp.department?.name || 'No Dept'}</p>
@@ -2278,9 +2412,14 @@ export default function ChatPage() {
                     addMemberIds.includes(emp.id) ? 'bg-[#EDE9FB]' : ''
                   }`}
                 >
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] text-[10px] font-bold text-white">
-                    {emp.firstName[0]}{emp.lastName[0]}
-                  </div>
+                  <ChatAvatar
+                    employeeId={emp.id}
+                    photo={emp.avatar}
+                    name={`${emp.firstName} ${emp.lastName}`.trim()}
+                    className="h-7 w-7 rounded-full"
+                    initialsClassName="text-[10px]"
+                    seed={emp.id}
+                  />
                   <div className="min-w-0">
                     <p className="truncate font-medium text-[#1B1D21]">{emp.firstName} {emp.lastName}</p>
                     <p className="text-[10px] text-[#9CA3AF]">{emp.department?.name || 'No Dept'}</p>
@@ -2388,9 +2527,14 @@ export default function ChatPage() {
                     forwardRecipients.includes(emp.id) ? 'bg-[#EDE9FB]' : ''
                   }`}
                 >
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] text-[10px] font-bold text-white">
-                    {emp.firstName[0]}{emp.lastName[0]}
-                  </div>
+                  <ChatAvatar
+                    employeeId={emp.id}
+                    photo={emp.avatar}
+                    name={`${emp.firstName} ${emp.lastName}`.trim()}
+                    className="h-7 w-7 rounded-full"
+                    initialsClassName="text-[10px]"
+                    seed={emp.id}
+                  />
                   <div className="min-w-0">
                     <p className="truncate font-medium text-[#1B1D21]">{emp.firstName} {emp.lastName}</p>
                     <p className="text-[10px] text-[#9CA3AF]">{emp.department?.name || 'No Dept'}</p>
@@ -2436,22 +2580,26 @@ export default function ChatPage() {
             {/* Avatar — square box with + upload button for own profile */}
             <div className="mb-4 flex justify-center">
               <div className="relative">
-                {profileEmployee.avatar ? (
-                  <img src={profileEmployee.avatar} alt="" className="h-28 w-28 rounded-2xl object-cover shadow-lg" />
-                ) : (
-                  <div className="flex h-28 w-28 items-center justify-center rounded-2xl bg-gradient-to-br from-[#5B3FD4] to-[#4C35B8] text-3xl font-bold text-white shadow-lg">
-                    {initialsOf(`${profileEmployee.firstName} ${profileEmployee.lastName}`)}
-                  </div>
-                )}
+                <ChatAvatar
+                  employeeId={profileEmployee.id}
+                  photo={profileEmployee.avatar}
+                  photoVersion={profileEmployee.photoVersion}
+                  name={`${profileEmployee.firstName} ${profileEmployee.lastName}`.trim()}
+                  className="h-28 w-28 rounded-2xl"
+                  initialsClassName="text-3xl"
+                  seed={profileEmployee.id}
+                />
                 {/* Upload button — square box with + icon, only for own profile */}
                 {profileEmployee.id === myEmployeeId && (
                   <label className="absolute -bottom-2 -right-2 flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-lg ring-2 ring-white transition-all hover:bg-[#4C35B8] hover:scale-110" title="Upload profile photo">
                     <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
                     </svg>
-                    <input type="file" accept="image/*" className="hidden" onChange={async (e) => {
+                    <input type="file" accept="image/jpeg,image/jpg,image/png,image/webp" className="hidden" onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
+                      const okType = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.type.toLowerCase());
+                      if (!okType) { toast.error('Please upload a JPG, PNG or WebP image'); return; }
                       if (file.size > 5 * 1024 * 1024) { toast.error('Image must be under 5MB'); return; }
                       const loadingToast = toast.loading('Uploading photo...');
                       const reader = new FileReader();
@@ -2477,6 +2625,9 @@ export default function ChatPage() {
                           // Update the profile modal immediately with the new photo
                           // (even if pending — the user sees their own upload)
                           setProfileEmployee(prev => prev ? { ...prev, avatar: dataUrl } : prev);
+                          // Force every avatar of ours across the chat (lists,
+                          // bubbles, header) to refetch with a fresh version.
+                          bumpAvatarVersion(myEmployeeId, `self-${Date.now()}`);
                           fetchRooms();
                         } catch {
                           toast.error('Failed to upload photo', { id: loadingToast });

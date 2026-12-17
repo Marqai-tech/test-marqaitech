@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 
 /**
  * GET /api/collaboration/chat/search?q=<query>&limit=20
@@ -55,17 +56,21 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    const results = messages.map((m) => ({
-      messageId: m.id,
-      roomId: m.roomId,
-      roomName: m.room?.name || null,
-      roomType: m.room?.roomType || null,
-      body: m.body,
-      createdAt: m.createdAt,
-      senderId: m.senderId,
-      senderName: m.sender ? `${m.sender.firstName} ${m.sender.lastName}`.trim() : null,
-      senderAvatar: m.sender?.avatar || null,
-    }));
+    const results = messages.map((m) => {
+      const senderRef = avatarRef(m.sender?.avatar, m.sender?.id || m.senderId, request.url);
+      return {
+        messageId: m.id,
+        roomId: m.roomId,
+        roomName: m.room?.name || null,
+        roomType: m.room?.roomType || null,
+        body: m.body,
+        createdAt: m.createdAt,
+        senderId: m.senderId,
+        senderName: m.sender ? `${m.sender.firstName} ${m.sender.lastName}`.trim() : null,
+        senderAvatar: senderRef.url,
+        senderPhotoVersion: senderRef.version,
+      };
+    });
 
     return NextResponse.json({ results });
   } catch (error) {

@@ -5,6 +5,7 @@ import { isLiveMode, isDemoMode } from '@/lib/site-mode';
 import { getHiddenSlugsForRequest } from '@/lib/tenant-filter';
 import { getMeCached, setMeCached, ME_CACHE_MS } from '@/lib/me-response-cache';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
+import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 
 function corsHeaders() {
@@ -642,6 +643,11 @@ export async function PATCH(request: Request) {
           if (Object.keys(empUpdate).length > 0) {
             await db.employee.update({ where: { id: emp.id }, data: empUpdate });
             employeeUpdated = true;
+            // Profile photo changed — tell every open chat session so all
+            // avatars (lists, bubbles, members, notifications) swap instantly.
+            if (empUpdate.avatar !== undefined) {
+              broadcastAvatarUpdate(emp.id, empUpdate.avatar);
+            }
           }
           if (photoPending) {
             const cur = await (db as any).$queryRawUnsafe(

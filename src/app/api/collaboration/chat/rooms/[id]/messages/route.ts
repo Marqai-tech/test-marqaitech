@@ -4,6 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { scanContentForPII } from '@/lib/dlp';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { truncateSafely } from '@/lib/text-utils';
+import { avatarRef, withAvatarRef } from '@/lib/chat-avatar';
 
 /**
  * GET /api/collaboration/chat/rooms/[id]/messages?cursor=<iso>&limit=50
@@ -46,6 +47,17 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         },
       },
     });
+
+    // Payload-safe sender photos — authorized path + cache-busting version,
+    // never the raw base64 blob (works identically for 1:1 and group chats).
+    for (const m of messages) {
+      const senderRef = withAvatarRef(m.sender, request.url);
+      if (senderRef) m.sender = senderRef;
+      for (const reply of m.replies) {
+        const replyRef = withAvatarRef(reply.sender, request.url);
+        if (replyRef) reply.sender = replyRef;
+      }
+    }
 
     const hasMore = messages.length > limit;
     const items = hasMore ? messages.slice(0, limit) : messages;
@@ -333,7 +345,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const broadcastUrl = process.env.CHAT_REALTIME_URL;
       const broadcastSecret = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
 
-      // Broadcast message:new to the room
+      // Broadcast message:new to the room — sender photo is a tokenless
+      // authorized path so every recipient's browser appends its own token.
       if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
         method: 'POST',
         headers: {
@@ -349,7 +362,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             senderId: employee.id,
             body: message.body,
             createdAt: message.createdAt,
-            sender: message.sender,
+            sender: withAvatarRef(message.sender, request.url),
             attachments: message.attachments,
             isEdited: false,
             isDeleted: false,
@@ -359,6 +372,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
       // Broadcast notification:new to each recipient (not the sender)
       if (recipientIds.length > 0) {
+        const senderPhotoRef = avatarRef(employee.avatar, employee.id, request.url);
         if (broadcastUrl) await fetch(`${broadcastUrl}/broadcast`, {
           method: 'POST',
           headers: {
@@ -372,7 +386,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               roomId: id,
               senderId: employee.id,
               senderName,
-              senderAvatar: employee.avatar || null,
+              senderAvatar: senderPhotoRef.url,
+              senderPhotoVersion: senderPhotoRef.version,
               messagePreview,
             },
           }),
@@ -406,7 +421,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // AI agent trigger is best-effort
     }
 
-    return NextResponse.json({ message }, { status: 201 });
+    const safeMessage = { ...message, sender: withAvatarRef(message.sender, request.url) };
+    return NextResponse.json({ message: safeMessage }, { status: 201 });
   } catch (error) {
     console.error('POST chat messages error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

@@ -20,9 +20,16 @@ interface RealtimeNotification {
   roomId: string;
   senderId: string;
   senderName: string;
+  /** Payload-safe photo reference (authorized path / external URL) — viewers append their own token. */
   senderAvatar?: string | null;
+  senderPhotoVersion?: string | null;
   messagePreview: string;
   unreadCount: number;
+}
+
+interface AvatarUpdateEvent {
+  employeeId: string;
+  photoVersion?: string;
 }
 
 interface UseChatRealtimeOptions {
@@ -35,6 +42,9 @@ interface UseChatRealtimeOptions {
   onMessageRead?: (data: { roomId: string; readerId: string; messageIds: string[] }) => void;
   onReactionAdd?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   onReactionRemove?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
+  // Profile photo sync — fired when any employee's picture changes so every
+  // mounted avatar (list, bubbles, members, notifications) refetches instantly.
+  onAvatarUpdate?: (data: AvatarUpdateEvent) => void;
   // Call events
   onCallIncoming?: (data: { callId: string; callerId: string; callerName: string; callerAvatar: string | null; callType: 'audio' | 'video' }) => void;
   onCallAccepted?: (data: { callId: string }) => void;
@@ -186,6 +196,13 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
 
     socket.on('reaction:remove', (data: { roomId: string; messageId: string; emoji: string; userId: string }) => {
       optionsRef.current.onReactionRemove?.(data);
+    });
+
+    // ─── Profile photo sync ───
+    socket.on('avatar:update', (data: AvatarUpdateEvent) => {
+      if (data && typeof data.employeeId === 'string') {
+        optionsRef.current.onAvatarUpdate?.(data);
+      }
     });
 
     // ─── Call events ───

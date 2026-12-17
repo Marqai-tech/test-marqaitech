@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getChatContext } from '@/lib/chat-permissions';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 
 /**
  * GET /api/collaboration/chat/rooms/[id]/members
@@ -44,7 +45,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       where: { id: { in: employeeIds } },
       select: { id: true, firstName: true, lastName: true, email: true, avatar: true, status: true },
     });
-    const byId = new Map(employees.map((e) => [e.id, e]));
+    const byId = new Map(employees.map((e) => {
+      const ref = avatarRef(e.avatar, e.id, request.url);
+      return [e.id, { ...e, avatar: ref.url, photoVersion: ref.version }];
+    }));
 
     return NextResponse.json({
       members: members.map((m) => {
@@ -59,6 +63,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           lastName: e?.lastName ?? null,
           email: e?.email ?? null,
           avatar: e?.avatar ?? null,
+          photoVersion: e?.photoVersion ?? '',
           status: e?.status ?? null,
         };
       }),

@@ -7,6 +7,7 @@ import {
 } from 'react-icons/tb';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
+import { chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
 interface CallState {
@@ -94,14 +95,22 @@ export function CallModal({ callState, onEnd, localStream, remoteStream, onToggl
 
         {/* Call info */}
         <div className="z-10 flex flex-col items-center gap-4">
-          {/* Avatar */}
-          {callState.callerAvatar ? (
-            <img src={callState.callerAvatar} alt="" className="h-24 w-24 rounded-full object-cover shadow-2xl" />
-          ) : (
-            <div className="flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] text-white shadow-2xl">
-              <TbUser className="h-12 w-12" />
-            </div>
-          )}
+          {/* Avatar — resolve authorized photo paths (viewer's own token) and
+            show the real HRMS profile photo; icon fallback when none */}
+          {(() => {
+            const avatarSrc = chatAvatarSrc(callState.callerAvatar, callState.callerId || undefined);
+            if (avatarSrc) {
+              return (
+                // eslint-disable-next-line @next/next/no-img-element -- same-origin authorized photo endpoint
+                <img src={avatarSrc} alt="" className="h-24 w-24 rounded-full object-cover shadow-2xl" />
+              );
+            }
+            return (
+              <div className="flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] text-white shadow-2xl">
+                <TbUser className="h-12 w-12" />
+              </div>
+            );
+          })()}
 
           {/* Name + Status */}
           <div className="text-center">
@@ -386,7 +395,7 @@ export function useCall() {
       setCallState({
         status: 'calling',
         callId,
-        callerId: user?.id || null,
+        callerId: user?.employee?.id || user?.id || null,
         // Show the CALLEE's name (the person you're calling), not your own name
         callerName: calleeName || 'Calling...',
         callerAvatar: calleeAvatar || null,

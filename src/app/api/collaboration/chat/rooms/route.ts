@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getChatContext } from '@/lib/chat-permissions';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 
 /**
  * GET /api/collaboration/chat/rooms
@@ -48,7 +49,14 @@ export async function GET(request: NextRequest) {
       where: { id: { in: Array.from(allMemberIds) } },
       select: { id: true, firstName: true, lastName: true, avatar: true, email: true, status: true, lastSeenAt: true },
     });
-    const memberById = new Map(memberEmployees.map((e) => [e.id, e]));
+    // Payload-safe photo references: base64 blobs are replaced with the
+    // authorized photo path + a cache-busting content signature, so every
+    // surface (contact list, bubbles, members, search, notifications) renders
+    // the employee's real HRMS profile photo without shipping megabytes.
+    const memberById = new Map(memberEmployees.map((e) => {
+      const ref = avatarRef(e.avatar, e.id, request.url);
+      return [e.id, { ...e, avatar: ref.url, photoVersion: ref.version }];
+    }));
 
     // Attach employee details to each member
     const roomsWithMemberDetails = rooms.map((room) => ({

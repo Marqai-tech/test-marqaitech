@@ -6,6 +6,7 @@ import { sendEmail } from '@/lib/email-sender';
 import { invalidateMeCacheForUser } from '@/lib/me-response-cache';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
+import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
 import type { PrismaClient } from '@prisma/client';
@@ -776,6 +777,12 @@ export async function PUT(
 
       await ensureEmployeeProfileColumns(db);
       await saveEmployeeProfileExtras(db, actualId, body as Record<string, unknown>);
+      // Photo removal (avatar === null) is a direct write — broadcast so open
+      // chat sessions drop the old picture without a refresh. New uploads go
+      // through avatarPending and broadcast when approved instead.
+      if (avatar === null) {
+        broadcastAvatarUpdate(actualId, null);
+      }
       // Bug 10 fix: apply isManagement via raw SQL so a missing column doesn't
       // fail the entire PUT.
       if (isManagement !== undefined) {

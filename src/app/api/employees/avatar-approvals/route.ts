@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
+import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 
 function corsHeaders() {
   return {
@@ -109,6 +110,9 @@ export async function POST(request: NextRequest) {
         `UPDATE "Employee" SET "avatar" = "avatarPending", "avatarPending" = NULL, "avatarPendingAt" = NULL, "updatedAt" = NOW() WHERE "id" = $1`,
         employeeId,
       );
+      // The approved photo is now the employee's chat identity — broadcast so
+      // every open chat session swaps the avatar without a refresh.
+      broadcastAvatarUpdate(employeeId, String(emp.avatarPending || ''));
     } else {
       await db.$executeRawUnsafe(
         `UPDATE "Employee" SET "avatarPending" = NULL, "avatarPendingAt" = NULL, "updatedAt" = NOW() WHERE "id" = $1`,

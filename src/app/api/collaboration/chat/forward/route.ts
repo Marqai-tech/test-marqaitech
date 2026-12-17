@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { truncateSafely } from '@/lib/text-utils';
+import { avatarRef, withAvatarRef } from '@/lib/chat-avatar';
 
 /**
  * POST /api/collaboration/chat/forward
@@ -160,7 +161,7 @@ export async function POST(request: NextRequest) {
                 senderId: forwarder.id,
                 body: newMsg.body,
                 createdAt: newMsg.createdAt,
-                sender: newMsg.sender,
+                sender: withAvatarRef(newMsg.sender, request.url),
                 attachments: newMsg.attachments,
                 isEdited: false,
                 isDeleted: false,
@@ -179,7 +180,7 @@ export async function POST(request: NextRequest) {
                 roomId: room.id,
                 senderId: forwarder.id,
                 senderName,
-                senderAvatar: forwarder.avatar || null,
+                senderAvatar: avatarRef(forwarder.avatar, forwarder.id, request.url).url,
                 messagePreview,
               },
             }),
