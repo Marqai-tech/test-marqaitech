@@ -8,6 +8,7 @@ import {
   mergeSection,
   type SectionKey,
 } from '@/lib/employee-module-defaults';
+import { bustEmpRulesCache } from '@/lib/employee-module-rules';
 
 /**
  * Employee Module — Configuration & Settings API (new UI, Dec 2026).
@@ -163,6 +164,11 @@ export async function PUT(request: NextRequest) {
       if (!SECTION_KEYS.includes(section as SectionKey)) {
         return NextResponse.json({ error: `Unknown section: ${section}` }, { status: 400, headers: corsHeaders() });
       }
+      // Shape guard: every section payload must be a JSON object/structure,
+      // not a scalar — protects the stored rules from malformed saves.
+      if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
+        return NextResponse.json({ error: `Section "${section}" must be saved as an object` }, { status: 400, headers: corsHeaders() });
+      }
       const payload = JSON.stringify(value ?? null);
       await db.employeeModuleSetting.upsert({
         where: { tenantId_section: { tenantId, section } },
@@ -203,6 +209,9 @@ export async function PUT(request: NextRequest) {
         details: `Employee module settings updated: ${updates.map(u => u.section).join(', ')}`,
       },
     }).catch(() => null);
+
+    // Rules are enforced from these rows — drop the cached copy immediately.
+    bustEmpRulesCache(tenantId);
 
     return NextResponse.json({ success: true, sections: updates.map(u => u.section) }, { headers: corsHeaders() });
   } catch (error) {

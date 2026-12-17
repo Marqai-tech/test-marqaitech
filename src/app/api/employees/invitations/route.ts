@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { createInvitation, writeAuditLog, INVITATION_DEFAULT_EXPIRY_DAYS } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
 
 // §4.4 — HR sends an onboarding invitation (creates a secure expiring token)
 export async function POST(request: Request) {
@@ -31,6 +32,19 @@ export async function POST(request: Request) {
     const db = await getDb(request);
     await ensureSchemaSynced();
 
+    // ─── Employee Module rules (Invite settings — DB-backed) ───
+    // Expiry comes from the Invite screen (Settings → Invite → expiryDays)
+    // unless the caller explicitly overrides it.
+    const tenantId = (auth as { tenantId?: string }).tenantId || null;
+    if (tenantId) {
+      const rules = await getEmpModuleRules(db as any, tenantId);
+      const deny = empDenyReason(rules, String(auth.role ?? ''), 'Employee Profile', 'Create');
+      if (deny) return NextResponse.json({ error: deny }, { status: 403 });
+    }
+    const inviteExpiry = expiryDays
+      || (tenantId ? (await getEmpModuleRules(db as any, tenantId)).invite.expiryDays : 0)
+      || INVITATION_DEFAULT_EXPIRY_DAYS;
+
     const employee = await db.employee.findUnique({
       where: { id: employeeId },
       select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, lifecycleStatus: true },
@@ -42,7 +56,7 @@ export async function POST(request: Request) {
     const { token, expiresAt } = await createInvitation(db, employeeId, {
       sentById: auth.userId,
       sentByName: actorName || auth.email || null,
-      expiryDays: expiryDays || INVITATION_DEFAULT_EXPIRY_DAYS,
+      expiryDays: inviteExpiry,
       emailTarget: emailTarget || employee.personalEmail || employee.email || undefined,
     });
 

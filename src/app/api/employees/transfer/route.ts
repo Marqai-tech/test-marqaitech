@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
+import { getEmpModuleRules, empDenyReason, nextEmployeeCode } from '@/lib/employee-module-rules';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 
@@ -208,6 +209,14 @@ export async function POST(request: Request) {
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+
+    // ─── Employee Module rules — Access matrix: "Transfer" → Create ───
+    const rulesTenantId = (decoded as any).tenantId || null;
+    if (rulesTenantId) {
+      const rules = await getEmpModuleRules(db as any, rulesTenantId);
+      const deny = empDenyReason(rules, String(decoded.role ?? ''), 'Transfer', 'Create');
+      if (deny) return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
+    }
 
     const body = await request.json();
     const configuredTransfer = await loadEmployeeSetting(db as Record<string, any>, request, 'employee_transfer_config', {
@@ -528,6 +537,31 @@ export async function PATCH(request: Request) {
         }
       } catch (empErr) {
         console.error('[Transfer PATCH] Employee update failed (both Prisma + RAW SQL):', empErr);
+      }
+
+      // ─── Employee Code settings — regenerate the code on transfer ───
+      // When Employee Code settings has "regenerateOnTransfer" enabled and the
+      // department changed, re-issue the code from the active series.
+      if (employeeUpdateOk && transfer.toDepartmentId && String(transfer.toDepartmentId) !== String(transfer.fromDepartmentId || '')) {
+        try {
+          const rules = await getEmpModuleRules(db as any, String((decoded as any).tenantId || 'shared'));
+          if (rules.employeeCode.regenerateOnTransfer) {
+            const dep = await db.department.findUnique({ where: { id: transfer.toDepartmentId }, select: { code: true, name: true } }).catch(() => null);
+            const deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+            const gen = await nextEmployeeCode(db as any, String((decoded as any).tenantId || 'shared'), {
+              employmentType: null,
+              departmentCode: deptCode,
+              manualId: null,
+            });
+            if (gen?.code) {
+              await db.employee.update({ where: { id: transfer.employeeId }, data: { employeeId: gen.code } }).catch(() => null);
+              await db.$executeRawUnsafe(`UPDATE "EmployeeCompanyMapping" SET "employeeCode"=$1 WHERE "employeeId"=$2 AND "isPrimary"=true`, gen.code, transfer.employeeId).catch(() => null);
+              console.log(`[Transfer PATCH] employee code regenerated: ${gen.code} (series: ${gen.seriesName})`);
+            }
+          }
+        } catch (regenErr) {
+          console.warn('[Transfer PATCH] code regeneration skipped:', regenErr);
+        }
       }
 
       // Mark Transfer status='approved' + audit log. Done in a transaction

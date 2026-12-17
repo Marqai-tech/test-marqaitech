@@ -6,6 +6,7 @@ import {
   getAuthHeaders, apiUrl, useCompanyOptions,
 } from '@/components/emp-ui';
 import './emp-styles.css';
+import { useEmpAccess } from './_empui/use-emp-access';
 
 /* ────────────────────────────────────────────────────────────────────────────
  * Task 9 — §14 HR Admin Employee Management page
@@ -236,6 +237,11 @@ function safeJson<T>(p: Promise<Response>): Promise<T> {
 export default function EmployeeListPage() {
   const router = useRouter();
   const { departments, branches, designations } = useCompanyOptions();
+  // Access & Permissions matrix (Employee Configuration → Access & Permissions)
+  const empAccess = useEmpAccess();
+  const canProfileCreate = empAccess.can('Employee Profile', 'Create');
+  const canProfileExport = empAccess.can('Employee Profile', 'Export');
+  const canBulkOps = empAccess.can('Bulk Operations', 'Create');
 
   const [raw, setRaw] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -369,15 +375,21 @@ export default function EmployeeListPage() {
         sub="Onboard, verify and activate employees across every lifecycle stage (§14)"
         actions={
           <>
-            <Btn icon="download" onClick={() => toast('Export started', 'blue')}>
-              Export
-            </Btn>
-            <Btn icon="upload" onClick={() => router.push('/employees/bulk-import')}>
-              Import
-            </Btn>
-            <Btn variant="primary" icon="userPlus" onClick={() => router.push('/employees/add')}>
-              Add Employee
-            </Btn>
+            {canProfileExport && (
+              <Btn icon="download" onClick={() => toast('Export started', 'blue')}>
+                Export
+              </Btn>
+            )}
+            {canBulkOps && (
+              <Btn icon="upload" onClick={() => router.push('/employees/bulk-import')}>
+                Import
+              </Btn>
+            )}
+            {canProfileCreate && (
+              <Btn variant="primary" icon="userPlus" onClick={() => router.push('/employees/add')}>
+                Add Employee
+              </Btn>
+            )}
           </>
         }
       />

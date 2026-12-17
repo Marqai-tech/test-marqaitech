@@ -12,6 +12,14 @@ import { ensureEmployeeWriteColumns } from '@/lib/employee-profile-columns';
 import { computeExperienceYearsFromRows } from '@/lib/employee-experience';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
 import { loadEmployeeSetting } from '@/lib/employee-config';
+import {
+  getEmpModuleRules,
+  empDenyReason,
+  nextEmployeeCode,
+  missingRequiredAtCreation,
+  missingMapCompanyLevels,
+  probationForType,
+} from '@/lib/employee-module-rules';
 
 function generateRandomPassword(length = 12): string {
   const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -895,9 +903,84 @@ export async function POST(request: Request) {
         console.warn(`[employees POST] Designation fallback resolution failed:`, (e as Error)?.message);
       }
     }
-    // Auto-generate employeeId if not provided — §4.2 uses the configurable
-    // Employee ID format from src/lib/employee-id-format.ts (falls back to MARQ-001)
+    // ─── Employee Module rules (Configuration & Settings — DB-backed) ───
+    // Load every rule saved on /employees/configuration + /employees/settings
+    // (access matrix, code format, profile fields, probation, map company …)
+    // and enforce the ones that gate employee creation.
+    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    if (isAuthed && decodedTenantId) {
+      try {
+        empRules = await getEmpModuleRules(db as any, decodedTenantId);
+      } catch (rulesErr) {
+        console.warn('[Employees POST] employee-module rules load failed:', rulesErr);
+      }
+    }
+
+    // 1) Access & Permissions matrix — "Employee Profile" → Create
+    if (empRules && isAuthed) {
+      const deny = empDenyReason(empRules, decodedRole, 'Employee Profile', 'Create');
+      if (deny) {
+        return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
+      }
+    }
+
+    // 2) Map Company — mandatory org levels (Company / Branch / Department …)
+    if (empRules && isAuthed) {
+      const missingLevels = missingMapCompanyLevels(empRules.mapCompany, {
+        companyId: resolvedCompanyId,
+        branchId: resolvedBranchId,
+        departmentId: finalDepartmentId,
+      });
+      if (missingLevels.length) {
+        return NextResponse.json(
+          { error: `Missing mandatory organization level(s) per Map Company settings: ${missingLevels.join(', ')}` },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+    }
+
+    // 3) Profile Fields — required at creation (At Creation (HR) + required)
+    if (empRules && isAuthed) {
+      const missingFields = missingRequiredAtCreation(empRules.profileFields, body as Record<string, any>);
+      if (missingFields.length) {
+        return NextResponse.json(
+          { error: `Missing required fields per Profile Fields settings: ${missingFields.join(', ')}` },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+    }
+
+    // Auto-generate employeeId if not provided — the NEW code series tables
+    // (EmployeeCodeSeries, saved from the Employee Code settings screen) are
+    // authoritative; the legacy §4.2 generator is the fallback.
     let resolvedEmployeeId = (body as any).employeeId;
+    if (!resolvedEmployeeId) {
+      // 4) Employee Code settings — generate from the active series
+      if (empRules && decodedTenantId) {
+        try {
+          // The series composer uses the department CODE (e.g. "SD"), not its name.
+          let deptCode: string | null = null;
+          if (finalDepartmentId) {
+            const dep = await (db as any).department.findUnique({ where: { id: finalDepartmentId }, select: { code: true, name: true } }).catch(() => null);
+            deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+          }
+          const gen = await nextEmployeeCode(db as any, decodedTenantId, {
+            employmentType: (body as any).employeeType || (body as any).employmentType || null,
+            departmentCode: deptCode,
+            manualId: (body as any).employeeCodeManual || null,
+          });
+          if (gen?.code) {
+            resolvedEmployeeId = gen.code;
+            console.log(`[Employees POST] code from series "${gen.seriesName}": ${gen.code}`);
+          }
+        } catch (codeErr) {
+          return NextResponse.json(
+            { error: (codeErr as Error)?.message || 'Employee code generation failed' },
+            { status: 400, headers: corsHeaders() }
+          );
+        }
+      }
+    }
     if (!resolvedEmployeeId) {
       try {
         const { generateEmployeeId } = await import('@/lib/employee-id-format');
@@ -926,6 +1009,26 @@ export async function POST(request: Request) {
     (body as any).designationId = finalDesignationId || resolvedDesignationId;
     (body as any).branchId = resolvedBranchId;
     (body as any).companyId = resolvedCompanyId;
+
+    // 5) Probation & Notice settings — apply the type-specific defaults
+    //    (probation status + notice period) when the form did not provide them.
+    if (empRules && isAuthed) {
+      const empType = (body as any).employeeType || (body as any).employmentType || null;
+      const noticeRow = probationForType(empRules.probationNotice, empType);
+      if (noticeRow) {
+        if ((body as any).noticePeriodDays === undefined && noticeRow.noticeAfter > 0) {
+          (body as any).noticePeriodDays = noticeRow.noticeAfter;
+        }
+        if ((body as any).employeeStatus === undefined || (body as any).employeeStatus === null || (body as any).employeeStatus === '') {
+          const internish = /intern|trainee/i.test(String(empType || ''));
+          if (empRules.probationNotice.probEnabled && noticeRow.probationMonths > 0 && !internish) {
+            (body as any).employeeStatus = 'probation';
+          } else {
+            (body as any).employeeStatus = 'confirmed';
+          }
+        }
+      }
+    }
 
     // ─── BUG-18: Resolve leave policy name to ID ───
     // The form sends the leave policy name as `leavePolicy`, but the Employee

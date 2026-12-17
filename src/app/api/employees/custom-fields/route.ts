@@ -1,6 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
+
+/** Employee Module access matrix: custom-field CRUD = "Settings" → Edit. */
+async function guardSettingsEdit(db: Record<string, any>, role: string | null | undefined, tenantId: string | null): Promise<string | null> {
+  try {
+    const rules = await getEmpModuleRules(db, tenantId);
+    return empDenyReason(rules, role, 'Settings', 'Edit');
+  } catch { return null; }
+}
 import { withSchemaSync } from '@/lib/schema-sync';
 
 /**
@@ -58,6 +67,9 @@ export async function POST(request: NextRequest) {
     if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(decoded.role)) {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 });
     }
+
+    const gErr = await guardSettingsEdit(db as any, decoded.role, (decoded as any).tenantId || null);
+    if (gErr) return NextResponse.json({ error: gErr }, { status: 403 });
 
     const body = await request.json();
     const { scope = 'global', countryCode, companyId, label, key, fieldType, options, isRequired, isVisibleToManager, isVisibleToPeer, displayOrder,
@@ -122,6 +134,9 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 });
     }
 
+    const gErr = await guardSettingsEdit(db as any, decoded.role, (decoded as any).tenantId || null);
+    if (gErr) return NextResponse.json({ error: gErr }, { status: 403 });
+
     const body = await request.json();
     const { id } = body;
     if (!id) return NextResponse.json({ error: 'id is required' }, { status: 400 });
@@ -172,6 +187,9 @@ export async function DELETE(request: NextRequest) {
     if (!['super_admin', 'tenant_admin', 'admin'].includes(decoded.role)) {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 });
     }
+
+    const gErr = await guardSettingsEdit(db as any, decoded.role, (decoded as any).tenantId || null);
+    if (gErr) return NextResponse.json({ error: gErr }, { status: 403 });
 
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');

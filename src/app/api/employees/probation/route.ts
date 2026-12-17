@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
 
 function corsHeaders() {
   return {
@@ -76,6 +77,8 @@ export async function GET(request: Request) {
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // Employee Module rules - access matrix: "Probation" → View
+    try { const pr = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null); const d = empDenyReason(pr, String(decoded.role ?? ''), 'Probation', 'View'); if (d) return NextResponse.json({ error: d }, { status: 403, headers: corsHeaders() }); } catch {}
 
     const { searchParams } = new URL(request.url);
     const page = parseInt(searchParams.get('page') || '1');
@@ -269,6 +272,8 @@ export async function POST(request: Request) {
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // Employee Module rules - access matrix: "Probation" → Edit
+    try { const pr = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null); const d = empDenyReason(pr, String(decoded.role ?? ''), 'Probation', 'Edit'); if (d) return NextResponse.json({ error: d }, { status: 403, headers: corsHeaders() }); } catch {}
 
     const body = await request.json();
     const {

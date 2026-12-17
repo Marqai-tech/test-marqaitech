@@ -26,6 +26,7 @@ import {
   LoginCredSettings, InviteSettings, BulkOpsSettings, MapCompanySettings, CustomFieldSettings,
 } from '../_empui/sections-settings'
 import { useEmpModuleConfig } from '../_empui/use-emp-module-config'
+import { useEmpAccess } from '../_empui/use-emp-access'
 
 const TAB_KEY = 'emp_set_tab'
 
@@ -61,6 +62,9 @@ const SECTION_OF: Record<string, string | null> = {
 export default function EmployeeSettingsPage() {
   const { user } = useAuthStore()
   const isAdmin = canAccessEmployeeSettings(user?.role)
+  // Access & Permissions matrix (Employee Configuration) — "Settings" → View
+  const access = useEmpAccess()
+  const settingsAllowed = access.can('Settings', 'View')
 
   const cfg = useEmpModuleConfig()
   const [cur, setCur] = useState<string>(() =>
@@ -81,10 +85,10 @@ export default function EmployeeSettingsPage() {
   }), [cfg.sections, cfg.upd, cfg.departments, cfg.series, cfg.setSeries, cfg.customFields, cfg.setCustomFields])
 
   /* ── access gate ── */
-  if (!isAdmin) {
+  if (!isAdmin || !settingsAllowed) {
     return (
       <div className="py-16 text-center text-sm text-thb-text-muted">
-        You do not have access to Employee Settings.
+        You do not have access to Employee Settings (denied by Access &amp; Permissions).
       </div>
     )
   }

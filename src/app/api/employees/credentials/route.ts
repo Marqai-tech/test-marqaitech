@@ -3,6 +3,12 @@ import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { hashPassword, hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getDataScope, canAccessEmployeeSettings } from '@/lib/roleAccess';
 import { isServerLiveSite } from '@/lib/tenant-filter';
+import {
+  getEmpModuleRules,
+  empDenyReason,
+  checkPasswordPolicy,
+  generatePolicyPassword,
+} from '@/lib/employee-module-rules';
 
 // Vercel serverless function timeout: Hobby=10s, Pro=60s. Set to 60s so
 // bulk credential generation (which hashes many bcrypt passwords) doesn't
@@ -514,6 +520,26 @@ export async function POST(request: Request) {
     }
     if (!admin) return NextResponse.json({ error: 'Admin not found' }, { status: 404, headers: corsHeaders() });
 
+    // ─── Employee Module rules (Configuration & Settings — DB-backed) ───
+    // Access matrix ("Settings" → Edit) + Login & Security password policy
+    // govern every credential creation/reset done here.
+    const rulesTenantId: string | null = ((admin as any).tenantId as string) || ((decoded as any).tenantId as string) || null;
+    let loginSecurity: import('@/lib/employee-module-defaults').LoginSecuritySection | undefined;
+    if (rulesTenantId) {
+      const rules = await getEmpModuleRules(db as any, rulesTenantId);
+      loginSecurity = rules.loginSecurity;
+      const deny = empDenyReason(rules, String(decoded.role ?? ''), 'Settings', 'Edit');
+      if (deny) return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
+      // A custom password must satisfy the configured policy; auto-generated
+      // passwords are produced to satisfy it (see generatePolicyPassword).
+      if (password) {
+        const policyErr = checkPasswordPolicy(rules.loginSecurity, String(password));
+        if (policyErr) {
+          return NextResponse.json({ error: policyErr }, { status: 400, headers: corsHeaders() });
+        }
+      }
+    }
+
     // Build where clause — same approach as GET (matching /api/employees)
     const where: Record<string, unknown> = {};
     if (mode !== 'all' && employeeIds) {
@@ -552,7 +578,7 @@ export async function POST(request: Request) {
 
     for (const emp of batch) {
       try {
-        const pwd = password || generateRandomPassword();
+        const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
         const hashedPwd = await hashPasswordFast(pwd);
 
         if (emp.userId) {
@@ -687,7 +713,7 @@ export async function POST(request: Request) {
           try {
             const existingUser = await db.user.findUnique({ where: { email: emp.email } });
             if (existingUser) {
-              const pwd = password || generateRandomPassword();
+              const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
               const hashedPwd = await hashPasswordFast(pwd);
               await db.user.update({
                 where: { id: existingUser.id },
@@ -846,6 +872,23 @@ export async function PUT(request: Request) {
     const body = await request.json();
     const { employeeId, email, password, action } = body;
 
+    // ─── Employee Module rules (Login & Security — DB-backed) ───
+    // Password resets through PUT follow the same Login & Security policy
+    // and the "Settings" → Edit access matrix as the POST flow.
+    let loginSecurity: import('@/lib/employee-module-defaults').LoginSecuritySection | undefined;
+    try {
+      const putRules = await getEmpModuleRules(db as any, (decoded as any).tenantId || null);
+      loginSecurity = putRules.loginSecurity;
+      const putDeny = empDenyReason(putRules, String(decoded.role ?? ''), 'Settings', 'Edit');
+      if (putDeny) return NextResponse.json({ error: putDeny }, { status: 403, headers: corsHeaders() });
+      if (action === 'reset_password' && password) {
+        const putPolicyErr = checkPasswordPolicy(putRules.loginSecurity, String(password));
+        if (putPolicyErr) return NextResponse.json({ error: putPolicyErr }, { status: 400, headers: corsHeaders() });
+      }
+    } catch (putRulesErr) {
+      console.warn('[credentials PUT] rules check failed (non-fatal):', putRulesErr);
+    }
+
     if (!employeeId) {
       return NextResponse.json({ error: 'employeeId is required' }, { status: 400, headers: corsHeaders() });
     }
@@ -882,7 +925,7 @@ export async function PUT(request: Request) {
     }
 
     if (action === 'reset_password') {
-      const pwd = password || generateRandomPassword();
+      const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
       const hashedPwd = await hashPasswordFast(pwd);
 
       if (employee.userId) {

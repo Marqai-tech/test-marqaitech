@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { withSchemaSync } from '@/lib/schema-sync';
+import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
 
 /**
  * Employee Code Series — update / delete a single series by id.
@@ -36,6 +37,12 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     const db = await getDb(request);
     await withSchemaSync(() => Promise.resolve());
+    // Employee Module rules - access matrix: "Settings" → Edit
+    try {
+      const g = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
+      const gd = empDenyReason(g, String(decoded.role ?? ''), 'Settings', 'Edit');
+      if (gd) return NextResponse.json({ error: gd }, { status: 403, headers: corsHeaders() });
+    } catch {}
     const tenantId = (decoded.tenantId as string) || 'shared';
     const { id } = await params;
 
@@ -91,6 +98,12 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
 
     const db = await getDb(request);
     await withSchemaSync(() => Promise.resolve());
+    // Employee Module rules - access matrix: "Settings" → Edit
+    try {
+      const g = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
+      const gd = empDenyReason(g, String(decoded.role ?? ''), 'Settings', 'Edit');
+      if (gd) return NextResponse.json({ error: gd }, { status: 403, headers: corsHeaders() });
+    } catch {}
     const tenantId = (decoded.tenantId as string) || 'shared';
     const { id } = await params;
 

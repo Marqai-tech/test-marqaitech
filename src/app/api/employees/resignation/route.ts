@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
+import { getEmpModuleRules, empDenyReason, probationForType } from '@/lib/employee-module-rules';
 
 function corsHeaders() {
   return {
@@ -217,6 +218,25 @@ export async function POST(request: Request) {
         { error: 'Employee ID is required. Please ensure your user account is linked to an employee record.' },
         { status: 400, headers: corsHeaders() }
       );
+    }
+
+    // ─── Employee Module rules (Probation & Notice settings — DB-backed) ───
+    // Access matrix: "Resignation / Exit" → Create; notice period defaults
+    // come from the type-specific rows configured on Probation & Notice.
+    try {
+      const resTenantId = String((decoded as any).tenantId ?? '');
+      if (resTenantId) {
+        const resRules = await getEmpModuleRules(db as any, resTenantId);
+        const resDeny = empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
+        if (resDeny) return NextResponse.json({ error: resDeny }, { status: 403, headers: corsHeaders() });
+        if (!noticePeriodDays) {
+          const resEmp = await db.employee.findUnique({ where: { id: employeeId }, select: { employeeType: true } }).catch(() => null);
+          const noticeRow = probationForType(resRules.probationNotice, resEmp?.employeeType);
+          if (noticeRow && noticeRow.noticeAfter > 0) noticePeriodDays = noticeRow.noticeAfter;
+        }
+      }
+    } catch (resRulesErr) {
+      console.warn('[Resignation POST] employee-module rules check failed (non-fatal):', resRulesErr);
     }
 
     // ─── Task 65: Server-side Last Working Date validation ───

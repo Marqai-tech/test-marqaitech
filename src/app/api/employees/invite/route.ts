@@ -4,6 +4,7 @@ import { hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getDataScope } from '@/lib/roleAccess';
 import { sendTenantEmail } from '@/lib/notification-channels';
 import { getTenantBranding } from '@/lib/tenant-branding';
+import { getEmpModuleRules, empDenyReason, generatePolicyPassword } from '@/lib/employee-module-rules';
 
 // Vercel serverless function timeout safeguard (see credentials route for details).
 export const maxDuration = 60;
@@ -19,6 +20,16 @@ function corsHeaders() {
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
+}
+
+/** Password policy check (mirrors employee-module-rules for this route). */
+function checkPasswordPolicyLocal(sec: import('@/lib/employee-module-defaults').LoginSecuritySection | undefined, password: string): string | null {
+  if (!sec) return null
+  if (password.length < (sec.minLen || 8)) return `Password must be at least ${sec.minLen || 8} characters (Login & Security settings)`
+  const hasUpper = /[A-Z]/.test(password), hasLower = /[a-z]/.test(password), hasNumber = /[0-9]/.test(password), hasSpecial = /[^A-Za-z0-9]/.test(password)
+  const checks: Record<string, boolean> = { 'Uppercase': hasUpper, 'Lowercase': hasLower, 'Number': hasNumber, 'Digit': hasNumber, 'Special character': hasSpecial, 'Special char': hasSpecial }
+  for (const n of (sec.mustContain || [])) if (!((checks[n] ?? true))) return `Password must contain ${n.toLowerCase()} (Login & Security settings)`
+  return null
 }
 
 /** Generate a strong random password */
@@ -231,6 +242,23 @@ export async function POST(request: Request) {
     });
     if (!admin) return NextResponse.json({ error: 'Admin not found' }, { status: 404, headers: corsHeaders() });
 
+    // ─── Employee Module rules (Invite + Login & Security settings — DB-backed) ───
+    // Access matrix: "Employee Profile" → Create; auto passwords follow the
+    // Login & Security password policy; custom passwords are validated.
+    let inviteLoginSecurity: import('@/lib/employee-module-defaults').LoginSecuritySection | undefined;
+    try {
+      const rules = await getEmpModuleRules(db as any, String((admin as any).tenantId ?? '') || null);
+      inviteLoginSecurity = rules.loginSecurity;
+      const deny = empDenyReason(rules, String(decoded.role ?? ''), 'Employee Profile', 'Create');
+      if (deny) return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
+      if (body.password) {
+        const pErr = checkPasswordPolicyLocal(inviteLoginSecurity, String(body.password));
+        if (pErr) return NextResponse.json({ error: pErr }, { status: 400, headers: corsHeaders() });
+      }
+    } catch (rulesErr) {
+      console.warn('[invite POST] rules check failed (non-fatal):', rulesErr);
+    }
+
     // Build where clause — SAME approach as /api/employees (using getDataScope)
     const scope = getDataScope(admin.role);
     const where: Record<string, unknown> = {};
@@ -299,7 +327,7 @@ export async function POST(request: Request) {
         let pwd = '';
 
         if (generateNewPassword || !userAccount) {
-          pwd = generateRandomPassword();
+          pwd = inviteLoginSecurity ? generatePolicyPassword(inviteLoginSecurity) : generateRandomPassword();
           const hashedPwd = await hashPasswordFast(pwd);
 
           if (userAccount) {

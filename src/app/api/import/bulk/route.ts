@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
+import { getEmpModuleRules, bulkImportGuard } from '@/lib/employee-module-rules';
 
 function corsHeaders() {
   return {
@@ -499,6 +500,38 @@ export async function POST(req: NextRequest) {
 
     if (rows.length === 0) {
       return NextResponse.json({ error: 'Excel file is empty' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // ─── Employee Module rules (Bulk Operations settings — DB-backed) ───
+    // The Bulk Import toggle, per-op row limit, file types and duplicate
+    // handling configured on Settings → Bulk Operations are enforced here.
+    try {
+      const rules = await getEmpModuleRules(db as any, tenantId);
+      const guardErr = bulkImportGuard(rules.bulkOperations, rows.length, fileName.slice(fileName.lastIndexOf('.')));
+      if (guardErr) {
+        return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+      }
+      // duplicateHandling: "Reject entire file" pre-scans for existing records
+      // and aborts before touching the DB rows; "Skip duplicate rows" (default)
+      // keeps the per-row skip behaviour below.
+      if (/reject/i.test(rules.bulkOperations.duplicateHandling || '') && importModule === 'employees') {
+        const matchOn = /email/i.test(rules.bulkOperations.matchOn || '') ? 'email' : 'employeeId';
+        const identifiers = rows
+          .map(r => String((r as Record<string, unknown>)[matchOn] ?? '').trim())
+          .filter(Boolean);
+        if (identifiers.length) {
+          const dupFilter = matchOn === 'email' ? { email: { in: identifiers } } : { employeeId: { in: identifiers } };
+          const existing = await db.employee.findMany({ where: dupFilter, select: { [matchOn === 'email' ? 'email' : 'employeeId']: true }, take: identifiers.length + 1 });
+          if (existing.length) {
+            return NextResponse.json(
+              { error: `Duplicate handling is "${rules.bulkOperations.duplicateHandling}": ${existing.length} row(s) already exist by ${matchOn}. Import aborted.` },
+              { status: 409, headers: corsHeaders() }
+            );
+          }
+        }
+      }
+    } catch (rulesErr) {
+      console.warn('[bulk-import] employee-module rules check failed (non-fatal):', rulesErr);
     }
 
     // ── Resolve default companyId for the tenant ──
