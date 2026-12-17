@@ -354,6 +354,9 @@ export const navSections: NavSection[] = [
       // "Punch Configuration", "Geofences" and "Biometric Devices" menus —
       // all of that configuration now lives inside this single screen.
       { label: 'Punch Configuration', href: '/attendance/punch-configuration', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+      // Geo Fencing — the office fence(s) every web/selfie punch is validated
+      // against. No fence configured → web/selfie punches are not recorded.
+      { label: 'Geo Fencing', href: '/attendance/geo-fencing', icon: <FiMapPin className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       { label: 'Muster Roll', href: '/attendance/muster-roll', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'attendance', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
 
       // ── Settings (admin only) ──

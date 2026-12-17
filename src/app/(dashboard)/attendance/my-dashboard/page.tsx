@@ -288,6 +288,7 @@ export default function MyAttendanceDashboardPage() {
           action: todayRow?.checkIn ? 'checkout' : 'checkin',
           date: today,
           localTime: now.toTimeString().slice(0, 5),
+          utcTimestamp: new Date().toISOString(),
           method: 'web',
           // Geo-fence validation: the punch is taken only inside the fence radius
           gps: gps ? { lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy ?? undefined } : undefined,
@@ -444,15 +445,18 @@ export default function MyAttendanceDashboardPage() {
               </div>
             ))}
           </div>
-          <div className="flex gap-2 flex-wrap">
+          <div className="flex gap-2 flex-wrap items-center">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1.5 rounded-full bg-slate-50 text-thb-text-secondary border border-thb-border">
+              <FiMapPin className="w-3.5 h-3.5 text-emerald-500" /> GPS + Geo Fence validated at punch
+            </span>
             <button onClick={punchIn} disabled={punchBusy}
-              className="inline-flex items-center gap-2 text-white rounded-[11px] px-[18px] py-3 text-[13.5px] font-bold shadow-md hover:brightness-105 transition-all disabled:opacity-60"
-              style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 4px 12px rgba(22,163,74,.35)' }}>
-              {todayRow?.checkIn ? <FiLogIn className="w-4 h-4 rotate-180" /> : <FiLogIn className="w-4 h-4" />}
+              className="inline-flex items-center gap-2 text-white rounded-2xl px-6 py-3.5 text-[14px] font-extrabold shadow-lg hover:scale-[1.02] active:scale-95 transition-all disabled:opacity-60"
+              style={{ background: 'linear-gradient(135deg,#22c55e,#16a34a)', boxShadow: '0 8px 20px rgba(22,163,74,.4)' }}>
+              {todayRow?.checkIn ? <FiLogIn className="w-4.5 h-4.5 rotate-180" /> : <FiLogIn className="w-4.5 h-4.5" />}
               {punchBusy ? 'Checking location…' : todayRow?.checkIn ? 'Punch out' : 'Punch in'}
             </button>
             <Link href="/attendance/selfie-punch"
-              className="inline-flex items-center gap-2 rounded-[11px] px-4 py-3 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors">
+              className="inline-flex items-center gap-2 rounded-2xl px-4 py-3.5 text-[13.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors">
               <FiCamera className="w-4 h-4" /> Selfie punch
             </Link>
           </div>

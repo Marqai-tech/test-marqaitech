@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
-import { getDb, getPlatformDb } from '@/lib/tenant-db';
+import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { resolveCompanyScope } from '@/lib/companyScope';
 import { safeAuditLog } from '@/lib/audit-safe';
@@ -141,24 +141,21 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
   return 2 * earthRadius * Math.asin(Math.sqrt(a));
 }
 
-async function resolvePunchGeofences(db: any, tenantId: string | null) {
+async function resolvePunchGeofences(db: any, _tenantId: string | null) {
+  // Geo Fencing Configuration is the ONLY source of punch fences now. The
+  // former hardcoded office-pin fallback (scoped by tenant slug) silently
+  // validated punches against a location nobody configured — web punches
+  // were "passing geofencing" without any fence ever being set up. No
+  // fence configured → the punch endpoint rejects with GEOFENCE_NOT_CONFIGURED
+  // until an admin creates one from Configuration → Geo Fencing.
   const configured = await db.geofence.findMany({
     where: { isActive: true },
     select: { name: true, centerLat: true, centerLng: true, radiusMeters: true },
   }).catch(() => []);
-  if (configured.length > 0) return configured;
-
-  // Fallback for the configured office location. It is scoped by tenant slug
-  // so local QA and production use the same office pin without changing DB data.
-  if (tenantId) {
-    const tenant = await getPlatformDb().tenant.findUnique({
-      where: { id: tenantId }, select: { slug: true },
-    }).catch(() => null);
-    if (tenant?.slug === 'test-tenant' || tenant?.slug === 'marqaitechgroup') {
-      return [{ name: tenant.slug === 'test-tenant' ? 'QA Test Tenant office' : 'MarqAI Tech office', centerLat: 13.098275, centerLng: 77.585622, radiusMeters: 200 }];
-    }
-  }
-  return [];
+  // Guard against degenerate seed rows (a 0,0 fence matches nobody in India
+  // and only confuses the radius math) — a fence at null-island is not a fence.
+  return configured.filter((f: { centerLat: number; centerLng: number }) =>
+    Number(f.centerLat) !== 0 || Number(f.centerLng) !== 0);
 }
 
 /** ALTER TABLE helper — adds the Task 57 columns to Attendance if missing */
@@ -520,8 +517,14 @@ export async function POST(request: NextRequest) {
       }
       const geofences = await resolvePunchGeofences(db, scope.tenantId || null);
       if (geofences.length === 0) {
+        // Geo Fencing must be configured BEFORE any web/selfie punch is
+        // accepted — the punch is NOT recorded until the admin creates a
+        // fence in Configuration → Geo Fencing.
         return NextResponse.json(
-          { error: 'Office location is not configured for this tenant. Please contact your administrator.' },
+          {
+            error: 'Geo Fencing is not configured yet — your admin must set up the office fence (Configuration → Geo Fencing) before web / selfie punches can be recorded. Attendance was NOT recorded.',
+            code: 'GEOFENCE_NOT_CONFIGURED',
+          },
           { status: 409, headers: corsHeaders() },
         );
       }
