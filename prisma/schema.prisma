@@ -411,6 +411,13 @@ model User {
   // members; flagged users get the "My Interviews" sidebar tab only
   // (recruitment module itself stays locked for them).
   isInterviewer Boolean @default(false)
+  // Profile completion gate: bulk-imported accounts start FALSE so their first
+  // login lands on the "Complete your profile" screen instead of the full HRMS.
+  // Default TRUE so every pre-existing / normally-created account is unaffected
+  // (no mass lockout); only bulk import explicitly sets false on new accounts.
+  // After completion, module access follows the role-based rules stored in
+  // EmployeeModuleSetting (Employees → Configuration/Settings).
+  profileCompleted Boolean @default(true)
   lastLogin  DateTime?
   lastLogout DateTime?
 

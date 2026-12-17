@@ -140,6 +140,7 @@ export async function POST(request: Request) {
       avatar: true,
       tenantId: true,
       isInterviewer: true,
+      profileCompleted: true,
     };
 
     const tenantSelect = {
@@ -660,6 +661,7 @@ export async function POST(request: Request) {
       name: user.name,
       role: user.role,
       tenantId: user.tenantId as string | null,
+      profileCompleted: user.profileCompleted !== false,
     };
     const authDb = db;
     const postLoginDataDb = dataDb;
@@ -846,6 +848,7 @@ export async function POST(request: Request) {
           email: user.email,
           role: user.role,
           isInterviewer: (user as any)?.isInterviewer === true,
+          profileCompleted: (user as any)?.profileCompleted !== false,
           tenantId: safeTenantId,
           avatar: loginAvatar,
           tenant: safeTenant,

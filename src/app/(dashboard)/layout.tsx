@@ -224,6 +224,25 @@ export default function DashboardLayout({
     }
   }, [user, pathname, router, isLoading]);
 
+  // ─── Profile completion gate (bulk import onboarding) ───
+  // Accounts created by the Employees Bulk Import start with
+  // User.profileCompleted = false. Until the employee completes their profile
+  // on /complete-profile, EVERY dashboard route is locked: the sidebar,
+  // header and module chrome are replaced by a redirect to that screen.
+  // After completion the gate releases and module access follows the
+  // role-based rules configured under Employees → Settings (DB-backed),
+  // like for any other account. Admin-tier roles are never gated.
+  const PROFILE_GATE_ALLOWED_PREFIX = '/complete-profile';
+  const isAdminTierRole = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'].includes(user?.role || '');
+  const profileGateActive = !!user && user.profileCompleted === false && !isAdminTierRole;
+  useEffect(() => {
+    if (isLoading || !user || !pathname) return;
+    if (!profileGateActive) return;
+    const onGateScreen = pathname === PROFILE_GATE_ALLOWED_PREFIX || pathname.startsWith(PROFILE_GATE_ALLOWED_PREFIX + '/');
+    if (onGateScreen) return;
+    router.replace(PROFILE_GATE_ALLOWED_PREFIX);
+  }, [profileGateActive, user, pathname, isLoading, router]);
+
   // ─── Req-5: direct-URL guard for Recruitment tabs ───
   // Hiding a sidebar link is not sufficient: entering a restricted tab URL
   // directly must be denied too. The same tab matcher drives the sidebar and
@@ -353,6 +372,40 @@ export default function DashboardLayout({
   }
 
   if (!isAuthenticated) return null;
+
+  // ─── Profile completion gate (render side) ───
+  // While the gate is active the whole dashboard shell (sidebar, header,
+  // footer, AI assistant) is replaced: on /complete-profile the page renders
+  // chrome-less, on any other route we show a brief redirecting panel while
+  // the effect above sends the employee to the completion screen.
+  if (profileGateActive) {
+    const onGateScreen =
+      pathname === PROFILE_GATE_ALLOWED_PREFIX || pathname.startsWith(PROFILE_GATE_ALLOWED_PREFIX + '/');
+    if (onGateScreen) {
+      return <>{children}</>;
+    }
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-thb-background px-4">
+        <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white shadow-lg p-8 text-center">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+            <FiUser className="h-7 w-7" />
+          </span>
+          <h1 className="mt-4 text-xl font-bold text-slate-900">Complete your profile to continue</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            Your account was created by your HR team. Fill in your personal details to activate your
+            access — modules unlock according to your role and the company settings right after.
+          </p>
+          <button
+            type="button"
+            onClick={() => router.replace(PROFILE_GATE_ALLOWED_PREFIX)}
+            className="mt-6 inline-flex items-center justify-center rounded-lg bg-green-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-green-700"
+          >
+            Complete my profile
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // ─── Req-5: direct-URL denial for restricted Recruitment tabs ───
   // A restricted tab renders an explicit Access Restricted panel (never a

@@ -17,6 +17,7 @@ import {
   FiHome,
   FiBriefcase,
   FiDatabase,
+  FiKey,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
@@ -32,12 +33,24 @@ interface ImportError {
   message: string;
 }
 
+interface ImportCredentialRow {
+  row: number;
+  employeeId: string;
+  name: string;
+  email: string;
+  role: string;
+  password: string;
+  emailSent: boolean;
+  emailError?: string;
+}
+
 interface ImportResult {
   success: number;
   failed: number;
   created?: number;
   updated?: number;
   errors: ImportError[];
+  credentials?: ImportCredentialRow[];
   total: number;
   module: string;
   companyName?: string | null;
@@ -737,6 +750,55 @@ export default function BulkImportTab({ module: initialModule = 'employees' }: B
                 </div>
               )}
             </div>
+
+            {/* Login credentials created by this import */}
+            {importResult.credentials && importResult.credentials.length > 0 && (
+              <div>
+                <div className="flex items-center gap-2 mb-2 flex-wrap">
+                  <FiKey className="w-4 h-4 text-indigo-500" />
+                  <h4 className="text-xs font-semibold text-thb-text-primary">New Login Accounts</h4>
+                  <span className="thb-badge text-indigo-600 bg-indigo-50 border-indigo-200/50">
+                    {importResult.credentials.length} account{importResult.credentials.length !== 1 ? 's' : ''}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    First login opens the Complete-Profile screen; access per role follows Employees → Settings.
+                  </span>
+                </div>
+                <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1 scrollbar-thin">
+                  {importResult.credentials.map((c, idx) => (
+                    <div key={idx} className="p-2.5 rounded-lg bg-indigo-50/50 border border-indigo-100/60 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-medium text-slate-700">
+                          {c.name || c.email} <span className="text-slate-400">· Row {c.row} · role: {c.role}</span>
+                        </span>
+                        <span className={`thb-badge ${c.emailSent ? 'text-emerald-600 bg-emerald-50 border-emerald-200/50' : 'text-amber-600 bg-amber-50 border-amber-200/50'}`}>
+                          {c.emailSent ? 'Welcome email sent' : 'Email NOT delivered'}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex items-center gap-3 flex-wrap text-slate-600">
+                        <span>Email: <b className="text-slate-800">{c.email}</b></span>
+                        <span>Temp password: <b className="text-slate-800 font-mono">{c.password}</b></span>
+                        <button
+                          type="button"
+                          className="text-indigo-600 underline underline-offset-2 hover:text-indigo-700"
+                          onClick={() => {
+                            try {
+                              navigator.clipboard.writeText(`Email: ${c.email}\nPassword: ${c.password}`);
+                              alert('Credentials copied to clipboard');
+                            } catch { /* clipboard unavailable */ }
+                          }}
+                        >
+                          copy
+                        </button>
+                      </div>
+                      {!c.emailSent && c.emailError && (
+                        <div className="mt-1 text-[11px] text-amber-600">{c.emailError}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Error List */}
             {importResult.errors && importResult.errors.length > 0 && (

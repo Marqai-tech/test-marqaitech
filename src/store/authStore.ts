@@ -98,6 +98,11 @@ interface UserInfo {
   role: string;
   // Interviewer toggle (HR/Admin-set): shows the "My Interviews" sidebar tab
   isInterviewer?: boolean;
+  // Profile completion gate (bulk import onboarding): false = the account was
+  // created by bulk import and the employee has not completed their profile
+  // yet — the dashboard layout then locks every route except /complete-profile.
+  // undefined/true = completed (all pre-existing and normally created accounts).
+  profileCompleted?: boolean;
   avatar?: string | null;
   tenantId?: string;
   tenant?: TenantInfo;

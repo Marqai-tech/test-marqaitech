@@ -188,6 +188,19 @@ interface ImportCtx {
   tenantId: string;
   defaultCompanyId: string;
   companyMaster: MasterCompany[];
+  /** Request origin — used to build the login link in welcome emails. */
+  origin: string;
+}
+
+interface ImportCredentials {
+  row: number;
+  employeeId: string;
+  name: string;
+  email: string;
+  role: string;
+  password: string;
+  emailSent: boolean;
+  emailError?: string;
 }
 
 // Company Master matching — same algorithm as the review step
@@ -502,7 +515,10 @@ async function processSalaryStructureRow(
 // Upsert helpers keep re-imports safe: an existing record (matched by the
 // same natural keys the review step uses) is UPDATED instead of duplicated.
 
-async function upsertEmployee(ctx: ImportCtx, data: Record<string, unknown>): Promise<{ created: boolean }> {
+async function upsertEmployee(
+  ctx: ImportCtx,
+  data: Record<string, unknown>,
+): Promise<{ created: boolean; credentials?: Omit<ImportCredentials, 'row'> }> {
   const db = ctx.db;
   const employeeId = data.employeeId as string;
   const existing = await db.employee.findUnique({ where: { employeeId } });
@@ -525,27 +541,119 @@ async function upsertEmployee(ctx: ImportCtx, data: Record<string, unknown>): Pr
   }
 
   // ── Link / update the User login account (non-critical on failure) ──
+  let credentials: Omit<ImportCredentials, 'row'> | undefined;
   try {
     const empEmail = data.email as string;
     const existingUser = await db.user.findUnique({ where: { email: empEmail } });
+
+    // ── Role resolution (FIX: the old code wrote the raw sheet text into
+    // User.role and matched a Role by NAME across the whole DB, so a "Role"
+    // cell like "Admin" handed the new login full admin permissions).
+    // Now: normalize ("HR Admin" → hr_admin) and match by exact ROLE KEY only,
+    // scoped to this tenant — anything else stays a plain self-service
+    // 'employee', which the Employees → Settings access rules then govern.
+    const wantedKey = empRole.trim().toLowerCase().replace(/\s+/g, '_');
+    const roleRecord = await db.role.findFirst({
+      where: {
+        key: wantedKey,
+        OR: [{ tenantId: ctx.tenantId }, { tenantId: null }],
+      },
+    });
+    const resolvedRoleKey = roleRecord?.key || 'employee';
+
     let userIdForEmployee: string;
     if (existingUser) {
-      await db.user.update({ where: { id: existingUser.id }, data: { role: empRole } });
+      // Existing login account: NEVER escalate its role from a sheet cell —
+      // role changes belong to the Roles & Permissions UI.
       userIdForEmployee = existingUser.id;
     } else {
-      const randomPassword = Math.random().toString(36).slice(-8) + Math.random().toString(36).slice(-8).toUpperCase() + '!1';
+      // New login account: starts with profileCompleted=false so the FIRST
+      // login lands on the "Complete your profile" screen instead of the
+      // full HRMS. After completion, access follows the role-based rules
+      // stored in EmployeeModuleSetting (Employees → Settings).
+      const randomPassword =
+        Math.random().toString(36).slice(-7) +
+        Math.random().toString(36).slice(-3).toUpperCase() +
+        '!1A';
       const hashedPwd = await hashPassword(randomPassword);
       const newUser = await db.user.create({
         data: {
           email: empEmail,
           name: `${data.firstName as string} ${data.lastName as string}`,
-          role: empRole,
+          role: resolvedRoleKey,
           tenantId: ctx.tenantId,
           password: hashedPwd,
           status: 'active',
+          profileCompleted: false,
         },
       });
       userIdForEmployee = newUser.id;
+
+      // Welcome email with the login credentials (mirrors POST /api/employees:
+      // Resend/SMTP first, tenant SMTP fallback; failure never blocks the
+      // import — the credentials are returned to the importing admin either way).
+      const firstName = String(data.firstName || '');
+      const loginUrl = `${ctx.origin}/login`;
+      const emailHtml = `
+<div style="font-family:Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+  <div style="background:linear-gradient(135deg,#059669,#0d9488);padding:24px 28px;">
+    <h1 style="color:#fff;font-size:20px;margin:0;">Welcome aboard, ${firstName}!</h1>
+    <p style="color:#d1fae5;font-size:13px;margin:6px 0 0;">Your employee account is ready — log in and complete your profile to get started.</p>
+  </div>
+  <div style="padding:24px 28px;color:#334155;">
+    <p style="font-size:14px;line-height:1.6;margin:0 0 16px;">Your employee record has been created. Use the credentials below to log in to the Employee Self-Service portal. On your first login you will be asked to complete your profile — afterwards your access follows your role and the company settings.</p>
+    <table style="width:100%;border-collapse:collapse;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr><td style="padding:10px 14px;font-size:13px;color:#64748b;">Login email</td><td style="padding:10px 14px;font-size:13px;font-weight:700;color:#0f172a;">${empEmail}</td></tr>
+      <tr><td style="padding:10px 14px;font-size:13px;color:#64748b;">Temporary password</td><td style="padding:10px 14px;font-size:13px;font-weight:700;color:#0f172a;font-family:monospace;">${randomPassword}</td></tr>
+    </table>
+    <p style="margin:18px 0 0;"><a href="${loginUrl}" style="display:inline-block;background:#059669;color:#fff;text-decoration:none;font-size:14px;font-weight:700;padding:11px 22px;border-radius:8px;">Log in to HRMS</a></p>
+    <p style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px 14px;margin:18px 0 0;"><strong>Important:</strong> Please change your password after your first login for security.</p>
+  </div>
+</div>`;
+
+      let emailSent = false;
+      let emailError: string | undefined;
+      try {
+        const { sendEmail } = await import('@/lib/email');
+        const res = await sendEmail({
+          to: empEmail,
+          subject: 'Welcome to 3Boxes HRMS — Your Login Credentials',
+          html: emailHtml,
+        });
+        emailSent = res.success;
+        if (!res.success) emailError = res.error;
+      } catch (primaryErr) {
+        console.warn('[Bulk Import] sendEmail threw, trying sendTenantEmail:', primaryErr);
+      }
+      if (!emailSent) {
+        try {
+          const { sendTenantEmail } = await import('@/lib/notification-channels');
+          const res = await sendTenantEmail(db, ctx.tenantId, {
+            to: empEmail,
+            subject: 'Welcome to 3Boxes HRMS — Your Login Credentials',
+            html: emailHtml,
+          });
+          if (res?.success) {
+            emailSent = true;
+            emailError = undefined;
+          } else {
+            emailError = res?.error || emailError || 'Email delivery failed';
+          }
+        } catch (altErr) {
+          console.error('[Bulk Import] tenant email fallback failed:', altErr);
+          emailError = emailError || (altErr instanceof Error ? altErr.message : 'Email delivery failed');
+        }
+      }
+
+      credentials = {
+        employeeId,
+        name: `${data.firstName as string} ${data.lastName as string}`,
+        email: empEmail,
+        role: resolvedRoleKey,
+        password: randomPassword,
+        emailSent,
+        ...(emailError ? { emailError } : {}),
+      };
     }
     await db.employee.update({ where: { id: emp.id }, data: { userId: userIdForEmployee } });
 
@@ -571,11 +679,12 @@ async function upsertEmployee(ctx: ImportCtx, data: Record<string, unknown>): Pr
       }
     }
 
-    // Create UserRoleAssignment
-    const roleRecord = await db.role.findFirst({
-      where: { OR: [{ key: empRole }, { name: { equals: empRole, mode: 'insensitive' } }] },
-    });
-    if (roleRecord) {
+    // Create UserRoleAssignment from the SAME tenant-scoped, key-matched role
+    // resolved above (the old code matched by name across ALL tenants here).
+    // NEW accounts only: for an existing login the sheet's role cell must not
+    // add an extra role assignment either — that would escalate permissions
+    // additively. Role changes belong to the Roles & Permissions UI.
+    if (roleRecord && !existingUser) {
       const existingAssignment = await db.userRoleAssignment.findFirst({
         where: { userId: userIdForEmployee, roleId: roleRecord.id, companyId: (cleanedData.companyId as string) || null },
       });
@@ -589,7 +698,7 @@ async function upsertEmployee(ctx: ImportCtx, data: Record<string, unknown>): Pr
     console.error('[Bulk Import] Failed to sync User account (non-critical):', userErr);
   }
 
-  return { created };
+  return { created, credentials };
 }
 
 async function upsertDepartment(ctx: ImportCtx, data: Record<string, unknown>): Promise<{ created: boolean }> {
@@ -780,7 +889,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const ctx: ImportCtx = { db, tenantId, defaultCompanyId: companyId as string, companyMaster };
+    const ctx: ImportCtx = { db, tenantId, defaultCompanyId: companyId as string, companyMaster, origin: new URL(req.url).origin };
 
     // ── Process rows ──
     const columnDefs = MODULE_COLUMNS[importModule];
@@ -789,6 +898,7 @@ export async function POST(req: NextRequest) {
     let updatedCount = 0;
     let failed = 0;
     const errors: Array<{ row: number; message: string }> = [];
+    const credentials: ImportCredentials[] = [];
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -856,6 +966,15 @@ export async function POST(req: NextRequest) {
             const res = await upsertEmployee(ctx, result.data);
             createdCount += res.created ? 1 : 0;
             updatedCount += res.created ? 0 : 1;
+            if (res.credentials) {
+              credentials.push({ row: rowIndex, ...res.credentials });
+              if (!res.credentials.emailSent) {
+                errors.push({
+                  row: rowIndex,
+                  message: `Welcome email could NOT be delivered to ${res.credentials.email} (${res.credentials.emailError || 'provider error'}) — the generated credentials still work; hand them over manually.`,
+                });
+              }
+            }
             break;
           }
           case 'departments': {
@@ -908,6 +1027,10 @@ export async function POST(req: NextRequest) {
         created: createdCount,
         updated: updatedCount,
         errors,
+        // New login accounts created by this import (profile completion gate
+        // applies to them) — the importing admin gets the credentials so they
+        // can hand them over even when the welcome email did not deliver.
+        credentials,
         total: rows.length,
         module: importModule,
         companyId,

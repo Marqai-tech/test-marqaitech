@@ -66,12 +66,20 @@ export async function GET(request: Request) {
       'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "isInterviewer" BOOLEAN NOT NULL DEFAULT false'
     ).catch(() => null);
 
+    // Profile completion gate (bulk import onboarding): self-heal the column the
+    // same way as isInterviewer above. DEFAULT true keeps every pre-existing
+    // account unlocked; only bulk-imported accounts start with false.
+    await platformDb.$queryRawUnsafe(
+      'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+    ).catch(() => null);
+
     const userSelectCore = {
       id: true,
       name: true,
       email: true,
       role: true,
       isInterviewer: true,
+      profileCompleted: true,
       avatar: true,
       status: true,
       lastLogin: true,
@@ -517,6 +525,7 @@ export async function GET(request: Request) {
         email: user.email,
         role: user.role,
         isInterviewer: user.isInterviewer === true,
+        profileCompleted: user.profileCompleted !== false,
         avatar: profileAvatar,
         status: user.status,
         tenantId: safeTenantId,
