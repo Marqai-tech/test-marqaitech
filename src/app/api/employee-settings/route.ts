@@ -148,7 +148,10 @@ export async function PUT(request: Request) {
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body) {
+      return NextResponse.json({ error: 'Request body must be valid JSON: { settings: {...} }' }, { status: 400, headers: corsHeaders() });
+    }
     const settings = body.settings;
     if (!settings || typeof settings !== 'object') {
       return NextResponse.json({ error: 'settings object is required' }, { status: 400, headers: corsHeaders() });
