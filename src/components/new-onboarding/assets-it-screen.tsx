@@ -562,7 +562,7 @@ function OverviewTab({ board, loading, onRefresh, scopeQuery }: {
       {/* table */}
       <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_3px_rgba(15,42,60,0.06)]">
         <div className="overflow-x-auto">
-          <table className="w-full table-fixed border-collapse text-left">
+          <table className="w-full min-w-[1240px] table-fixed border-collapse text-left">
             <colgroup>
               <col style={{ width: '3%' }} />
               {cols.map(c => <col key={c.key} style={{ width: c.w }} />)}
@@ -579,7 +579,7 @@ function OverviewTab({ board, loading, onRefresh, scopeQuery }: {
                   />
                 </th>
                 {cols.map(c => (
-                  <th key={c.key} className={`whitespace-nowrap border-b border-slate-200 px-1.5 py-2.5 text-[10px] font-bold uppercase tracking-tight text-slate-500 ${c.key === 'actions' ? 'text-right' : ''}`}>
+                  <th key={c.key} title={c.label} className={`border-b border-slate-200 px-1.5 py-2.5 text-[10px] font-bold uppercase leading-tight tracking-tight text-slate-500 ${c.key === 'actions' ? 'text-right' : ''}`}>
                     {c.label}
                   </th>
                 ))}
@@ -626,10 +626,10 @@ function OverviewTab({ board, loading, onRefresh, scopeQuery }: {
                       </td>
                       <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-medium text-slate-600" title={row.assetName}>{row.assetName}</td>
                       <td className="whitespace-nowrap px-2 py-2"><MiniPill label={row.category.charAt(0).toUpperCase() + row.category.slice(1)} cls={CATEGORY[row.category] || TONE.slate} /></td>
-                      <td className="whitespace-nowrap px-2 py-2 text-[11px] font-semibold text-[#12293E]">{row.assetTag}</td>
+                      <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] font-semibold text-[#12293E]" title={row.assetTag}>{row.assetTag}</td>
                       <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] text-slate-600" title={row.serialNumber || undefined}>{row.serialNumber || '—'}</td>
-                      <td className="whitespace-nowrap px-2 py-2 text-[11px] text-slate-600">{fmtDate(row.assignedDate)}</td>
-                      <td className="whitespace-nowrap px-2 py-2 text-[11px] text-slate-600">{row.issuedBy || '—'}</td>
+                      <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] text-slate-600">{fmtDate(row.assignedDate)}</td>
+                      <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] text-slate-600" title={row.issuedBy || undefined}>{row.issuedBy || '—'}</td>
                       <td className="whitespace-nowrap px-2 py-2"><MiniPill label={(CONDITION[row.assetCondition] || { label: row.assetCondition }).label} cls={(CONDITION[row.assetCondition] || { cls: TONE.slate }).cls} /></td>
                       <td className="overflow-hidden text-ellipsis whitespace-nowrap px-2 py-2 text-[11px] text-slate-500" title={row.accessories || undefined}>{row.accessories || '-'}</td>
                       <td className="whitespace-nowrap px-2 py-2">
@@ -1202,28 +1202,28 @@ function ProvisioningTab({ board, loading, onRefresh, scopeQuery, prefillEmploye
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full table-fixed border-collapse text-left">
+          <table className="w-full min-w-[1560px] table-fixed border-collapse text-left">
             <colgroup>
               <col style={{ width: '6%' }} />
-              <col style={{ width: '5.5%' }} />
-              <col style={{ width: '7%' }} />
-              <col style={{ width: '5.5%' }} />
-              <col style={{ width: '6.5%' }} />
-              <col style={{ width: '7%' }} />
+              <col style={{ width: '6%' }} />
               <col style={{ width: '8%' }} />
               <col style={{ width: '6%' }} />
-              <col style={{ width: '7%' }} />
               <col style={{ width: '6.5%' }} />
-              <col style={{ width: '4%' }} />
-              <col style={{ width: '5.5%' }} />
+              <col style={{ width: '7%' }} />
+              <col style={{ width: '9%' }} />
+              <col style={{ width: '7%' }} />
+              <col style={{ width: '7.5%' }} />
+              <col style={{ width: '7.5%' }} />
+              <col style={{ width: '4.5%' }} />
               <col style={{ width: '6%' }} />
+              <col style={{ width: '6.5%' }} />
               <col style={{ width: '6.5%' }} />
               <col style={{ width: '6%' }} />
             </colgroup>
             <thead>
               <tr className="bg-slate-50">
                 {cols.map(c => (
-                  <th key={c.key} className="whitespace-nowrap border-b border-slate-200 px-1.5 py-2.5 text-[9.5px] font-bold uppercase tracking-tight text-slate-500">
+                  <th key={c.key} title={c.label} className="border-b border-slate-200 px-1.5 py-2.5 text-[9.5px] font-bold uppercase leading-tight tracking-tight text-slate-500">
                     {c.label}
                   </th>
                 ))}
@@ -1246,8 +1246,8 @@ function ProvisioningTab({ board, loading, onRefresh, scopeQuery, prefillEmploye
               ) : (
                 rows.map(row => (
                   <tr key={row.id} className="border-b border-slate-100 transition hover:bg-emerald-50/30">
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]">{row.requestId}</td>
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{row.employeeCode}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]" title={row.requestId}>{row.requestId}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.employeeCode}>{row.employeeCode}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]" title={row.employeeName}>{row.employeeName}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.company}>{row.company}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.department}>{row.department}</td>
@@ -1259,9 +1259,9 @@ function ProvisioningTab({ board, loading, onRefresh, scopeQuery, prefillEmploye
                     <td className="whitespace-nowrap px-1.5 py-2 text-center">
                       {row.vpnAccess ? <FiCheckCircle className="mx-auto h-4 w-4 text-emerald-500" /> : <FiXCircle className="mx-auto h-4 w-4 text-red-400" />}
                     </td>
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{row.deviceRequirement || '—'}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.deviceRequirement || undefined}>{row.deviceRequirement || '—'}</td>
                     <td className="whitespace-nowrap px-1.5 py-2"><MiniPill label={(PROV_STATUS[row.status] || { label: row.status }).label} cls={(PROV_STATUS[row.status] || { cls: TONE.slate }).cls} dot /></td>
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{fmtDate(row.requestDate)}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{fmtDate(row.requestDate)}</td>
                     <td className="whitespace-nowrap px-1.5 py-2 text-right">
                       <RowMenu
                         items={[
@@ -1788,26 +1788,26 @@ function AllocationTab({ board, loading, onRefresh, scopeQuery, prefillEmployee 
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full table-fixed border-collapse text-left">
+          <table className="w-full min-w-[1380px] table-fixed border-collapse text-left">
             <colgroup>
+              <col style={{ width: '6.5%' }} />
+              <col style={{ width: '10.5%' }} />
               <col style={{ width: '7%' }} />
-              <col style={{ width: '12%' }} />
-              <col style={{ width: '7.5%' }} />
-              <col style={{ width: '8.5%' }} />
               <col style={{ width: '8%' }} />
-              <col style={{ width: '7%' }} />
-              <col style={{ width: '8.5%' }} />
+              <col style={{ width: '8%' }} />
+              <col style={{ width: '6.5%' }} />
+              <col style={{ width: '9.5%' }} />
+              <col style={{ width: '8%' }} />
+              <col style={{ width: '7.5%' }} />
+              <col style={{ width: '7.5%' }} />
               <col style={{ width: '7.5%' }} />
               <col style={{ width: '7%' }} />
               <col style={{ width: '7.5%' }} />
-              <col style={{ width: '7.5%' }} />
-              <col style={{ width: '6%' }} />
-              <col style={{ width: '7%' }} />
             </colgroup>
             <thead>
               <tr className="bg-slate-50">
                 {cols.map(c => (
-                  <th key={c.key} className="whitespace-nowrap border-b border-slate-200 px-1.5 py-2.5 text-[9.5px] font-bold uppercase tracking-tight text-slate-500">
+                  <th key={c.key} title={c.label} className="border-b border-slate-200 px-1.5 py-2.5 text-[9.5px] font-bold uppercase leading-tight tracking-tight text-slate-500">
                     {c.label}
                   </th>
                 ))}
@@ -1830,14 +1830,14 @@ function AllocationTab({ board, loading, onRefresh, scopeQuery, prefillEmployee 
               ) : (
                 rows.map(row => (
                   <tr key={row.id} className="border-b border-slate-100 transition hover:bg-emerald-50/30">
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]">{row.assetTag}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]" title={row.assetTag}>{row.assetTag}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] font-medium text-slate-600" title={row.assetName}>{row.assetName}</td>
                     <td className="whitespace-nowrap px-1.5 py-2"><MiniPill label={row.category.charAt(0).toUpperCase() + row.category.slice(1)} cls={CATEGORY[row.category] || TONE.slate} /></td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.serialNumber || undefined}>{row.serialNumber || '—'}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={[row.brand, row.model].filter(Boolean).join(' / ') || undefined}>{[row.brand, row.model].filter(Boolean).join(' / ') || '—'}</td>
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{row.employeeCode}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600" title={row.employeeCode}>{row.employeeCode}</td>
                     <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] font-semibold text-[#12293E]" title={row.employeeName}>{row.employeeName}</td>
-                    <td className="whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{fmtDate(row.assignedDate)}</td>
+                    <td className="overflow-hidden text-ellipsis whitespace-nowrap px-1.5 py-2 text-[11px] text-slate-600">{fmtDate(row.assignedDate)}</td>
                     <td className="whitespace-nowrap px-1.5 py-2"><MiniPill label={(CONDITION[row.assetCondition] || { label: row.assetCondition }).label} cls={(CONDITION[row.assetCondition] || { cls: TONE.slate }).cls} /></td>
                     <td className="whitespace-nowrap px-1.5 py-2">
                       {row.itVerified ? (
