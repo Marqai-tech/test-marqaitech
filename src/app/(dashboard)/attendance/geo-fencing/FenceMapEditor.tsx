@@ -74,6 +74,19 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
   const [results, setResults] = useState<Array<{ label: string; lat: number; lng: number }>>([]);
   const [tilesOk, setTilesOk] = useState(true);
 
+  /* Live refs: the map's click handler is registered ONCE (at mount), so it
+   * must read the CURRENT editor state through refs — capturing the props
+   * directly in the closure would freeze them at first-render values and
+   * silently ignore every click (stale-closure bug). */
+  const editorOpenRef = useRef(editorOpen);
+  const drawModeRef = useRef(drawMode);
+  const setFormRef = useRef(setForm);
+  const onMapClickRef = useRef(onMapClick);
+  editorOpenRef.current = editorOpen;
+  drawModeRef.current = drawMode;
+  setFormRef.current = setForm;
+  onMapClickRef.current = onMapClick;
+
   /* preload an existing area fence's ring for re-editing ([lng,lat] ring → [lat,lng] vertices) */
   useEffect(() => {
     if (editorOpen && initialPolygon && initialPolygon.length >= 3) {
@@ -137,14 +150,14 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
     tileLayerRef.current = tiles;
     fenceLayerRef.current = L.layerGroup().addTo(map);
     map.on('click', (e: L.LeafletMouseEvent) => {
-      if (!editorOpen) return; // the map is inert while the editor is closed (view-only)
+      if (!editorOpenRef.current) return; // the map is inert while the editor is closed (view-only)
       const { lat, lng } = e.latlng;
-      if (drawMode === 'polygon') {
+      if (drawModeRef.current === 'polygon') {
         setVertices(v => [...v, [lat, lng] as [number, number]]);
       } else {
         /* THE core requirement: clicking the map fills the lat/lng form fields */
-        setForm(f => ({ ...f, centerLat: lat.toFixed(6), centerLng: lng.toFixed(6) }));
-        onMapClick?.(lat, lng);
+        setFormRef.current(f => ({ ...f, centerLat: lat.toFixed(6), centerLng: lng.toFixed(6) }));
+        onMapClickRef.current?.(lat, lng);
       }
     });
     mapRef.current = map;
