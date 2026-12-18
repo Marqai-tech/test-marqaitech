@@ -95,7 +95,7 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
    * (feedback loop: state resets, ring re-closed with a duplicate point). */
   const lastLoadedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (editorOpen && initialPolygon && initialPolygon.length >= 3) {
+    if (editorOpen && initialPolygon && initialPolygon[0] && initialPolygon[0].length >= 4) {
       const key = JSON.stringify(initialPolygon);
       if (key !== lastLoadedRef.current) {
         lastLoadedRef.current = key;

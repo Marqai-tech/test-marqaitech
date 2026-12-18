@@ -131,7 +131,7 @@ export default function GeoFencingPage() {
     });
     /* an area fence re-opens with its traced shape loaded for re-drawing */
     const ring = fencePolygonRing(f);
-    setDrawnPolygon(ring && ring.length >= 3 ? ring : null);
+    setDrawnPolygon(ring && ring[0] && ring[0].length >= 4 ? ring : null);
   };
   const closeEditor = () => { setMode('closed'); setEditing(null); setDrawnPolygon(null); };
 
@@ -156,7 +156,8 @@ export default function GeoFencingPage() {
     const lat = Number(form.centerLat);
     const lng = Number(form.centerLng);
     const radius = Number(form.radiusMeters);
-    const isAreaFence = drawnPolygon && drawnPolygon.length >= 3;
+    /* drawnPolygon = [[ [lng,lat], … ]] — ONE ring; count its POINTS */
+    const isAreaFence = !!drawnPolygon && drawnPolygon[0].length >= 4;
     if (!name) { toast.error('Give the fence a name (e.g. "Bangalore HQ")'); return; }
     /* circle fences REQUIRE a center; area fences get theirs auto-derived
      * from the traced vertices (centroid) — the field may be empty while
@@ -168,7 +169,7 @@ export default function GeoFencingPage() {
     setBusy('save');
     try {
       const body: Record<string, unknown> = { name, centerLat: lat, centerLng: lng, radiusMeters: radius };
-      if (drawnPolygon && drawnPolygon.length >= 3) {
+      if (drawnPolygon && drawnPolygon[0].length >= 4) {
         /* standard GeoJSON Polygon, coordinates as [lng, lat] (closed ring) */
         body.polygon = {
           type: 'Feature',
