@@ -87,7 +87,12 @@ export async function GET(request: NextRequest) {
       })
     );
 
-    return NextResponse.json({ rooms: roomsWithUnread });
+    // viewerId — the server-derived chat identity of the caller. The client
+    // uses this (instead of guessing from /api/auth/me) to decide which side
+    // of the thread a message belongs to, so own messages always align right
+    // and everyone else's align left even if the employee record failed to
+    // hydrate in the auth payload.
+    return NextResponse.json({ viewerId: employee.id, rooms: roomsWithUnread });
   } catch (error) {
     console.error('GET chat rooms error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

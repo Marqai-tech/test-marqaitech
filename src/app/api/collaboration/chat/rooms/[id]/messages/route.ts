@@ -102,6 +102,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     // disappeared every time the page reloaded) ───
     let reactionsByMessage: Record<string, Array<{ emoji: string; userId: string }>> = {};
     let readByMessage: Record<string, string[]> = {};
+    let readAtByMessage: Record<string, Record<string, string>> = {};
     try {
       const roomIdMessages = items.map((m) => m.id);
       const [reactionRows, readRows] = await Promise.all([
@@ -116,6 +117,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         (acc[r.messageId] ||= []).push(r.userId);
         return acc;
       }, {} as Record<string, string[]>);
+      // Per-reader timestamps power the double-click "message info" popup
+      // (Seen at …, Read by you at …) with real persisted data.
+      readAtByMessage = readRows.reduce((acc, r) => {
+        (acc[r.messageId] ||= {})[r.userId] = r.readAt.toISOString();
+        return acc;
+      }, {} as Record<string, Record<string, string>>);
     } catch { /* best-effort — hydration is additive */ }
 
     return NextResponse.json({
@@ -123,6 +130,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       nextCursor,
       reactionsByMessage,
       readByMessage,
+      readAtByMessage,
+      // viewerId — server-derived chat identity of the caller. The client uses
+      // it to decide bubble sides (own → right, others → left) and read
+      // receipts, so a missing employee record in /api/auth/me can never
+      // flip every message to the wrong side of the thread.
+      viewerId: employee.id,
     });
   } catch (error) {
     console.error('GET chat messages error:', error);

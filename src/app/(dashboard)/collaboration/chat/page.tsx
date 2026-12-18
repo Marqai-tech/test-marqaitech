@@ -239,6 +239,10 @@ export default function ChatPage() {
   const [lastSeenMap, setLastSeenMap] = useState<Map<string, string>>(new Map());
   // Read receipts — set of message IDs that have been read by the other person
   const [readMessageIds, setReadMessageIds] = useState<Set<string>>(new Set());
+  // Read receipt timestamps — messageId → { readerId → ISO time } (double-click message info)
+  const [readAtByMessage, setReadAtByMessage] = useState<Record<string, Record<string, string>>>({});
+  // Double-click "Message info" popup (delivery / seen receipts)
+  const [msgInfoFor, setMsgInfoFor] = useState<ChatMessage | null>(null);
   // Reply to message
   const [replyToMessage, setReplyToMessage] = useState<ChatMessage | null>(null);
   // View profile modal
@@ -259,7 +263,13 @@ export default function ChatPage() {
   // Track which room is currently open + the user's employee ID for real-time updates
   const selectedRoomRef = useRef<ChatRoom | null>(null);
   selectedRoomRef.current = selectedRoom;
-  const myEmployeeId = user?.employee?.id || user?.id || '';
+  // Chat identity — prefer the server-derived viewerId returned by the chat
+  // APIs (resolved from the JWT's employee record, so it is authoritative).
+  // Falling back to user.employee.id, then user.id. Without this, a missing
+  // employee record in /api/auth/me made EVERY message classify as
+  // "received" — own messages rendered on the left instead of the right.
+  const [chatViewerId, setChatViewerId] = useState('');
+  const myEmployeeId = chatViewerId || user?.employee?.id || user?.id || '';
   const myEmployeeIdRef = useRef(myEmployeeId);
   useEffect(() => { myEmployeeIdRef.current = myEmployeeId; }, [myEmployeeId]);
   // Scroll container of the message stream (used to keep the viewport
@@ -391,6 +401,9 @@ export default function ChatPage() {
       const r = await fetch(`/api/collaboration/chat/rooms${scopeQuery() ? `?${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed');
+      // Server-derived chat identity — keeps bubble sides + receipts correct
+      // even when /api/auth/me failed to hydrate the employee record.
+      if (d.viewerId) setChatViewerId(d.viewerId);
       setRooms(d.rooms || []);
       // Sync profile-photo cache-busting versions delivered with the payload
       // so contact list / members / bubbles always show the current photo.
@@ -454,7 +467,7 @@ export default function ChatPage() {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
-  const hydrateHistory = useCallback((data: { reactionsByMessage?: Record<string, Array<{ emoji: string; userId: string }>>; readByMessage?: Record<string, string[]> }) => {
+  const hydrateHistory = useCallback((data: { reactionsByMessage?: Record<string, Array<{ emoji: string; userId: string }>>; readByMessage?: Record<string, string[]>; readAtByMessage?: Record<string, Record<string, string>> }) => {
     // Reactions: merge server state with any socket events already received.
     if (data.reactionsByMessage && Object.keys(data.reactionsByMessage).length > 0) {
       setMessageReactions(prev => {
@@ -480,6 +493,10 @@ export default function ChatPage() {
         return next;
       });
     }
+    // Read receipt timestamps — power the double-click "Message info" popup
+    if (data.readAtByMessage && Object.keys(data.readAtByMessage).length > 0) {
+      setReadAtByMessage(prev => ({ ...prev, ...data.readAtByMessage! }));
+    }
   }, []);
 
   const fetchMessages = useCallback(async (roomId: string) => {
@@ -493,6 +510,7 @@ export default function ChatPage() {
       // must never overwrite the current room's messages (bug: inconsistent
       // history when switching rooms quickly).
       if (selectedRoomRef.current?.id !== roomId) return;
+      if (d.viewerId) setChatViewerId(d.viewerId);
       setMessages(d.messages || []);
       setNextCursor(d.nextCursor || null);
       hydrateHistory(d);
@@ -519,6 +537,7 @@ export default function ChatPage() {
       if (!r.ok) throw new Error(d.error || 'Failed');
       if (selectedRoomRef.current?.id !== roomId) return;
       const older = d.messages || [];
+      if (d.viewerId) setChatViewerId(d.viewerId);
       setMessages(prev => {
         const existing = new Set(prev.map(m => m.id));
         return [...older.filter((m: ChatMessage) => !existing.has(m.id)), ...prev];
@@ -1064,17 +1083,13 @@ export default function ChatPage() {
     return room.members.find(m => m.userId !== myEmployeeId) || null;
   };
 
-  // ─── Check if my message was read by the other member ──
-  // For direct chats: the other member's lastReadAt >= message.createdAt
-  // For group chats: any other member's lastReadAt >= message.createdAt
+  // ─── Was my message seen by the other member? ───
+  // PERSISTED receipts first (hydrated from the messages GET response and
+  // kept live by socket message:read events), then a best-effort presence
+  // proxy: the other member's lastSeenAt >= message.createdAt.
   const isMessageRead = (msg: ChatMessage): boolean => {
-    if (!selectedRoom) return false;
-    // Derived from PERSISTED read receipts (hydrated from the messages GET
-    // response and kept live by socket message:read events). A message is
-    // "seen" when any other member has a ChatMessageRead receipt for it.
     if (readMessageIds.has(msg.id)) return true;
-    // Own messages that are older than the other member's lastSeenAt are
-    // best-effort considered read too (presence proxy).
+    if (!selectedRoom) return false;
     const otherMembers = selectedRoom.members.filter(m => m.userId !== myEmployeeId);
     for (const m of otherMembers) {
       const seenAt = lastSeenMap.get(m.userId);
@@ -1151,8 +1166,12 @@ export default function ChatPage() {
                 <button type="button" title="Delete" className="rounded-md p-1.5 text-[#6E7079] hover:bg-[#FDE7E9] hover:text-red-600" onClick={() => handleDeleteMessage(msg.id)}><TbTrash className="h-4 w-4" /></button>
               </div>
             )}
-            {/* Purple bubble */}
-            <div className="rounded-[10px] bg-[#5B3FD4] px-4 py-2.5 text-sm text-white shadow-sm">
+            {/* Purple bubble — double-click opens the message info popup */}
+            <div
+              className="cursor-pointer rounded-[10px] bg-[#5B3FD4] px-4 py-2.5 text-sm text-white shadow-sm"
+              onDoubleClick={() => setMsgInfoFor(msg)}
+              title="Double-click for message info"
+            >
               {atts.length > 0 && (
                 <div className="mb-1.5 space-y-1">
                   {atts.map((a, i) => (
@@ -1182,12 +1201,14 @@ export default function ChatPage() {
                 {formatTime(msg.createdAt)}
                 {msg.isEdited && <span className="italic">edited</span>}
                 {(() => {
-                  const isRead = readMessageIds.has(msg.id);
-                  if (isRead) return <TbChecks className="h-3 w-3 text-[#5B3FD4]" title="Seen" />;
-                  const otherMember = selectedRoom ? getOtherMember(selectedRoom) : null;
-                  const isOtherOnline = otherMember ? onlineUsers.has(otherMember.userId) : false;
-                  if (isOtherOnline) return <TbChecks className="h-3 w-3 text-[#8A8A98]" title="Delivered" />;
-                  return <TbCheck className="h-3 w-3 text-[#8A8A98]" title="Sent" />;
+                  // WhatsApp-style receipts: every rendered own message has
+                  // already reached the server → Delivered (double gray
+                  // tick). It turns BLUE as soon as any other member's read
+                  // receipt exists (persisted receipt, socket event, or
+                  // last-seen presence fallback).
+                  const isRead = readMessageIds.has(msg.id) || isMessageRead(msg);
+                  if (isRead) return <TbChecks className="h-3.5 w-3.5 text-[#38BDF8]" title="Seen" />;
+                  return <TbChecks className="h-3.5 w-3.5 text-[#8A8A98]" title="Delivered" />;
                 })()}
                 {msg.dlpStatus === 'flagged' && <TbAlertCircle className="h-3 w-3 text-amber-500" title="Flagged by DLP" />}
               </div>
@@ -1243,7 +1264,12 @@ export default function ChatPage() {
           <div className="flex max-w-[75%] flex-col items-start">
             {/* Sender name */}
             <p className="mb-0.5 text-xs font-semibold text-[#5B3FD4]">{msg.sender.firstName} {msg.sender.lastName}</p>
-            <div className="rounded-[10px] bg-[#E9E9EE] px-4 py-2.5 text-sm text-[#1A1A1A] shadow-sm">
+            {/* Double-click also confirms the read receipt for the sender */}
+            <div
+              className="cursor-pointer rounded-[10px] bg-[#E9E9EE] px-4 py-2.5 text-sm text-[#1A1A1A] shadow-sm"
+              onDoubleClick={() => setMsgInfoFor(msg)}
+              title="Double-click for message info"
+            >
               {atts.length > 0 && (
                 <div className="mb-1.5 space-y-1">
                   {atts.map((a, i) => (
@@ -2473,6 +2499,87 @@ export default function ChatPage() {
       )}
 
       {/* ─── Forward Message Modal ─── */}
+      {/* Double-click "Message info" popup — delivery + blue seen ticks */}
+      {msgInfoFor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => setMsgInfoFor(null)}>
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl" onClick={e => e.stopPropagation()} role="dialog" aria-label="Message info">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[#1B1D21]">Message info</h3>
+              <button onClick={() => setMsgInfoFor(null)} className="text-[#6E7079] hover:text-[#1B1D21]" aria-label="Close message info">
+                <TbX className="h-5 w-5" />
+              </button>
+            </div>
+            {/* Body preview */}
+            <div className={`mb-4 rounded-xl px-3 py-2.5 text-sm ${msgInfoFor.senderId === myEmployeeId ? 'bg-[#5B3FD4] text-white' : 'bg-[#E9E9EE] text-[#1A1A1A]'}`}>
+              <p className="line-clamp-4 whitespace-pre-wrap break-words">{msgInfoFor.body}</p>
+            </div>
+            {(() => {
+              const isOwnMsg = msgInfoFor.senderId === myEmployeeId;
+              const readers = readAtByMessage[msgInfoFor.id] || {};
+              const otherReaders = Object.entries(readers).filter(([uid]) => uid !== myEmployeeId);
+              const sentAt = formatTime(msgInfoFor.createdAt);
+              if (isOwnMsg) {
+                const seen = readMessageIds.has(msgInfoFor.id) || isMessageRead(msgInfoFor);
+                return (
+                  <div className="space-y-2.5 text-sm">
+                    <div className="flex items-center justify-between rounded-lg bg-[#F5F6FA] px-3 py-2">
+                      <span className="flex items-center gap-2 text-[#6E7079]"><TbCheck className="h-4 w-4 text-[#8A8A98]" /> Sent</span>
+                      <span className="text-xs text-[#8A8A98]">{sentAt}</span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg bg-[#F5F6FA] px-3 py-2">
+                      <span className="flex items-center gap-2 text-[#6E7079]"><TbChecks className="h-4 w-4 text-[#8A8A98]" /> Delivered</span>
+                      <span className="text-xs text-[#8A8A98]">{sentAt}</span>
+                    </div>
+                    {isGroupish(selectedRoom?.roomType || 'direct') && otherReaders.length > 0 ? (
+                      <div className="rounded-lg bg-[#EAF6FE] px-3 py-2">
+                        <p className="mb-1.5 flex items-center gap-2 text-xs font-medium text-[#0369A1]"><TbChecks className="h-4 w-4 text-[#38BDF8]" /> Seen by</p>
+                        <ul className="space-y-1">
+                          {otherReaders.map(([uid, at]) => {
+                            const m = selectedRoom?.members.find(mm => mm.userId === uid);
+                            return (
+                              <li key={uid} className="flex items-center justify-between text-xs text-[#1B1D21]">
+                                <span>{m?.employee ? `${m.employee.firstName} ${m.employee.lastName}`.trim() : 'Member'}</span>
+                                <span className="text-[#8A8A98]">{formatTime(at)}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ) : (
+                      <div className={`flex items-center justify-between rounded-lg px-3 py-2 ${seen ? 'bg-[#EAF6FE]' : 'bg-[#F5F6FA]'}`}>
+                        <span className={`flex items-center gap-2 ${seen ? 'font-medium text-[#0369A1]' : 'text-[#6E7079]'}`}>
+                          <TbChecks className={`h-4 w-4 ${seen ? 'text-[#38BDF8]' : 'text-[#8A8A98]'}`} /> {seen ? 'Seen' : 'Not yet seen'}
+                        </span>
+                        <span className="text-xs text-[#8A8A98]">{seen && otherReaders.length > 0 ? formatTime(otherReaders[0][1]) : (seen ? sentAt : '—')}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+              // Received message — sender + when I read it
+              const myReadAt = readers[myEmployeeId];
+              return (
+                <div className="space-y-2.5 text-sm">
+                  <div className="flex items-center justify-between rounded-lg bg-[#F5F6FA] px-3 py-2">
+                    <span className="text-[#6E7079]">From</span>
+                    <span className="text-xs font-medium text-[#1B1D21]">{msgInfoFor.sender?.firstName} {msgInfoFor.sender?.lastName}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[#F5F6FA] px-3 py-2">
+                    <span className="text-[#6E7079]">Received</span>
+                    <span className="text-xs text-[#8A8A98]">{sentAt}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[#EAF6FE] px-3 py-2">
+                    <span className="flex items-center gap-2 text-[#0369A1]"><TbChecks className="h-4 w-4 text-[#38BDF8]" /> Read by you</span>
+                    <span className="text-xs text-[#8A8A98]">{myReadAt ? formatTime(myReadAt) : 'Just now'}</span>
+                  </div>
+                </div>
+              );
+            })()}
+            <p className="mt-4 text-center text-[11px] text-[#9CA3AF]">Tip: double-click any message to see its delivery status</p>
+          </div>
+        </div>
+      )}
+
       {showForwardModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
