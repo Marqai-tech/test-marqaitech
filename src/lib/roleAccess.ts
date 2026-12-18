@@ -557,6 +557,10 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
   // must allow that screen too, otherwise it bounces them straight back to
   // /my-profile and the completion form is never reachable.
   if (path === '/complete-profile' || path.startsWith('/complete-profile/')) return true;
+  // BUG_340/BUG_352: the design-matched onboarding WIZARD is where invited
+  // joiners fill their details — self-service users must reach it (note:
+  // '/onboarding' is a denied prefix below, so the exact allow comes first).
+  if (path === '/onboarding-portal' || path.startsWith('/onboarding-portal/')) return true;
   // BRD §9.6 — employee self-service onboarding (own checklist only; the API
   // scopes rows server-side to the caller's own employee record).
   if (path === '/onboarding/my') return true;

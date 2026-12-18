@@ -155,6 +155,13 @@ export interface ProbationNoticeSection {
   extDuration: string
   reviewReminder: number
   confirmBy: string
+  /**
+   * How the Confirmation Date is set on the Add Employee form (bug sheet
+   * issue 2): 'auto' — the system calculates it from the configured
+   * probation period (locked field); 'manual' — the field stays editable so
+   * HR can enter the confirmation date.
+   */
+  confirmationMode: 'auto' | 'manual'
   noAction: string
   reviewFormRequired: boolean
   autoLetter: boolean
@@ -173,6 +180,7 @@ export const DEFAULT_PROBATION_NOTICE: ProbationNoticeSection = {
   extDuration: '3 months',
   reviewReminder: 15,
   confirmBy: 'Manager + HR',
+  confirmationMode: 'auto',
   noAction: 'Escalate to HR head',
   reviewFormRequired: true,
   autoLetter: true,

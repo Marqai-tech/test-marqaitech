@@ -296,8 +296,9 @@ export function useHolidayCalendars() {
           if (x.type) calSet.add(x.type);
           if (x.region) calSet.add(`India — ${x.region}`);
         });
-        const arr = Array.from(calSet);
-        setHolidays(arr.length > 0 ? arr : ['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']);
+        // Bug sheet issue 9 — no dummy fallback: when no calendars are
+        // configured the dropdown stays empty and the form shows a hint.
+        setHolidays(Array.from(calSet));
       })
       .catch(() => {});
   }, []);
@@ -427,33 +428,33 @@ export function useCompanyInfo() {
   }, []);
   return { companyName, companyId, tenantId };
 }
-const FALLBACK_ROLES: { key: string; label: string }[] = [
-  { key: 'employee', label: 'Employee — self-service access' },
-  { key: 'manager', label: 'Manager — team operations & approvals' },
-  { key: 'recruiter', label: 'Recruiter — talent acquisition' },
-  { key: 'hr_admin', label: 'HR Admin — full HR operations' },
-  { key: 'finance_admin', label: 'Finance Admin — payroll & accounts' },
-  { key: 'admin', label: 'Admin — full company access' },
-  { key: 'ceo', label: 'CEO / Management' },
-  { key: 'tenant_admin', label: 'Tenant Admin — full tenant access' },
-];
 export function useRoles() {
-  const [roles, setRoles] = useState<{ key: string; label: string }[]>(FALLBACK_ROLES);
+  // Bug sheet issue 4 — the Employee Role dropdown must show ONLY the roles
+  // configured under Tenant Management (RBAC Role table). No hardcoded
+  // fallback: until the fetch resolves (or when the tenant has no roles yet)
+  // the list stays empty and the form shows an explicit empty-state hint
+  // instead of dummy roles.
+  const [roles, setRoles] = useState<{ key: string; name: string; label: string; description?: string }[]>([]);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
-    fetch(apiUrl('/api/rbac/roles?limit=50'), { headers: getAuthHeaders() })
+    fetch(apiUrl('/api/rbac/roles?limit=100'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
         const list = d.roles || d.data || [];
         if (Array.isArray(list) && list.length > 0) {
-          const mapped = list.map((r: any) => ({
-            key: r.key || r.name || r.id || '',
-            label: r.label ? `${r.label}` : (r.description ? `${r.key || r.name} — ${r.description.slice(0, 60)}` : r.key || r.name || ''),
-          })).filter((r: any) => r.key);
+          const mapped = list
+            .filter((r: any) => (r.key || r.name) && String(r.status || 'active').toLowerCase() !== 'inactive')
+            .map((r: any) => {
+              const key = String(r.key || r.name || '');
+              const name = String(r.name || r.key || '');
+              const desc = r.description ? String(r.description).slice(0, 60) : '';
+              return { key, name, label: desc ? `${name} — ${desc}` : name, description: r.description || '' };
+            })
+            .filter((r: any) => r.key);
           if (mapped.length > 0) setRoles(mapped);
         }
       })
-      .catch(() => { /* keep fallback */ })
+      .catch(() => { /* stay empty — no dummy roles */ })
       .finally(() => setLoading(false));
   }, []);
   return { roles, loading };

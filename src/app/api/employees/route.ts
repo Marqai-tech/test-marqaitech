@@ -89,6 +89,22 @@ export async function GET(request: Request) {
     const rawLimit = parseInt(searchParams.get('limit') || '20');
     const exportMode = searchParams.get('export') === '1';
     const includeStats = searchParams.get('includeStats') === '1';
+
+    // Bug sheet issue 6 — opportunistically flush scheduled invitations whose
+    // date has passed (fire-and-forget, never blocks the list response). The
+    // pre-check is one cheap indexed COUNT; the sweep only runs when an
+    // invitation is actually due.
+    try {
+      const dueCount = await db.employeeInvitation.count({
+        where: { status: 'pending', scheduledFor: { not: null, lte: new Date() }, scheduledPwdEnc: { not: null } },
+      }).catch(() => 0);
+      if (dueCount > 0) {
+        const { processScheduledInvitations } = await import('@/lib/scheduled-invitations');
+        void processScheduledInvitations(db).catch((e) =>
+          console.warn('[Employees GET] scheduled invitation sweep failed (non-fatal):', e)
+        );
+      }
+    } catch { /* non-fatal */ }
     const limit = exportMode
       ? Math.min(Math.max(rawLimit || 20, 1), 500)
       : Math.min(Math.max(rawLimit || 20, 1), 100);
@@ -1079,6 +1095,21 @@ export async function POST(request: Request) {
       } catch { /* non-fatal — leavePolicyRule table may not exist */ }
     }
 
+    // ─── Bug sheet issue 9 — resolve the attendance policy name to its ID ───
+    // Same pattern as the leave policy above: the form sends the policy NAME
+    // (plus the ID when available); the Employee schema stores
+    // `attendancePolicyId`. Resolving here guarantees the selected policy is
+    // really assigned to the employee record.
+    if (!(body as any).attendancePolicyId && (body as any).attendancePolicy) {
+      try {
+        const apolicy = await (db as any).attendancePolicyRule?.findFirst?.({
+          where: { name: (body as any).attendancePolicy },
+          select: { id: true },
+        });
+        if (apolicy?.id) (body as any).attendancePolicyId = apolicy.id;
+      } catch { /* non-fatal — attendancePolicyRule table may not exist */ }
+    }
+
     // ─── FIX (details not stored): form field-name → schema field mappings ───
     // The Add Employee form sends several fields under different names than
     // the Employee schema expects. Normalize them so the details ARE stored.
@@ -1782,20 +1813,26 @@ export async function POST(request: Request) {
       // When 'now': generate login credentials (username + temp password), create
       //   a User account, send the invitation email to the personal email, and
       //   create a secure expiring token for the onboarding portal.
-      // When 'schedule': same but the email is queued for later (cron picks it up).
+      // When 'schedule': credentials are created but the EMAIL is queued —
+      //   /api/cron/scheduled-invitations sends it on the HR-selected date.
       // When 'later' or not set: no invitation is sent.
+      //
+      // Bug sheet issue 6 — the HR's explicit radio choice is the source of
+      // truth. An immediate invitation is sent ONLY when HR selected
+      // "Send now"; settings-driven auto-sends ("Invite mode: Auto",
+      // "Send credentials on employee creation") no longer upgrade a
+      // "Don't send yet" / "Schedule" choice into an immediate email.
       const sendInvitationRaw = String(body.sendInvitation || body.invite || 'later').toLowerCase();
-      // ── BUG_339: Settings > Invite → mode "Auto" sends the onboarding invite
-      // automatically as soon as HR saves the employee (HR's "Don't send yet"
-      // no longer suppresses it; an explicit schedule stays scheduled).
-      // ── BUG_338: Settings > Login Credentials → "Send credentials: On employee
-      // creation" delivers the credentials email even when HR chose
-      // "Don't send yet" — the settings are the source of truth.
-      const inviteModeAuto = (empRules as any)?.invite?.mode === 'Auto';
-      const credOnCreation = (empRules as any)?.loginCredentials?.sendWhen === 'On employee creation';
       let sendInvitation = sendInvitationRaw;
-      if (inviteModeAuto && sendInvitationRaw === 'later') sendInvitation = 'now';
-      else if (sendInvitationRaw === 'later' && credOnCreation) sendInvitation = 'now';
+      // Scheduled date from the form ("Send On" datetime-local).
+      const rawInviteDate = body.inviteDate || body.scheduleAt || null;
+      const scheduledAtDate = rawInviteDate ? new Date(String(rawInviteDate)) : null;
+      const hasValidSchedule = !!(scheduledAtDate && !isNaN(scheduledAtDate.getTime()) && scheduledAtDate.getTime() > Date.now() - 60000);
+      if (sendInvitation === 'schedule' && !hasValidSchedule) {
+        // "Schedule" without a usable date would silently never send —
+        // degrade to "Don't send yet" so HR sees the real state.
+        sendInvitation = 'later';
+      }
       // ── BUG_338: temporary password validity from Login Credentials settings
       // ("24 hours" / "48 hours" / "7 days") — the invite/credentials link must
       // not outlive the configured temp password window.
@@ -1924,13 +1961,37 @@ export async function POST(request: Request) {
             emailTarget: personalEmail || email || undefined,
           });
 
-          // Mark invitation as sent (if 'now') or pending (if 'schedule')
-          const invStatus = sendInvitation === 'now' ? 'sent' : 'pending';
-          const sentAt = sendInvitation === 'now' ? new Date() : null;
-          await db.employeeInvitation.update({
-            where: { token },
-            data: { status: invStatus, sentAt, deliveryStatus: sendInvitation === 'now' ? 'queued' : null },
-          });
+          // Bug sheet issue 6 — mark the invitation according to the exact
+          // radio the HR selected:
+          //   'now'      → sent immediately (email goes out below)
+          //   'schedule' → queued with scheduledFor + encrypted temp password;
+          //                /api/cron/scheduled-invitations emails it on the
+          //                chosen date, then wipes the password column
+          //   'later'    → pending only; nothing is emailed
+          if (sendInvitation === 'schedule' && scheduledAtDate) {
+            const { encryptForInvitation } = await import('@/lib/invitation-email');
+            // The onboarding link must still be alive AFTER the scheduled send:
+            // expiry = scheduled date + the configured credential window.
+            const schedExpires = new Date(scheduledAtDate.getTime() + credentialExpiryDays * 86400000);
+            await db.employeeInvitation.update({
+              where: { token },
+              data: {
+                status: 'pending',
+                sentAt: null,
+                deliveryStatus: null,
+                scheduledFor: scheduledAtDate,
+                scheduledPwdEnc: encryptForInvitation(tempPassword),
+                expiresAt: schedExpires > expiresAt ? schedExpires : expiresAt,
+              },
+            });
+          } else {
+            const invStatus = sendInvitation === 'now' ? 'sent' : 'pending';
+            const sentAt = sendInvitation === 'now' ? new Date() : null;
+            await db.employeeInvitation.update({
+              where: { token },
+              data: { status: invStatus, sentAt, deliveryStatus: sendInvitation === 'now' ? 'queued' : null },
+            });
+          }
 
           // Update employee credentialsStatus
           await db.employee.update({
@@ -1961,45 +2022,27 @@ export async function POST(request: Request) {
               const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
               const tenantName = companyName || '3Boxes HRMS';
 
-              const emailHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f0fdf4;font-family:'Segoe UI',Tahoma,sans-serif;">
-<table width="100%" cellpadding="0" cellspacing="0" style="background:#f0fdf4;padding:32px 0;">
-<tr><td align="center">
-<table width="560" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,0.08);">
-<tr><td style="background:linear-gradient(135deg,#065f46 0%,#10b981 100%);padding:32px;text-align:center;">
-<h1 style="margin:0;color:#fff;font-size:24px;">Welcome to ${tenantName} HRMS</h1>
-</td></tr>
-<tr><td style="padding:28px;">
-<p style="font-size:16px;color:#065f46;font-weight:700;">Dear ${firstName} ${lastName},</p>
-<p style="font-size:14px;color:#334155;line-height:1.6;">Your employee record has been created. Please use the credentials below to log in to the Employee Self-Service portal and complete your onboarding profile.</p>
-<table width="100%" cellpadding="0" cellspacing="0" style="background:#ecfdf5;border:1px solid #10b981;border-radius:10px;margin:16px 0;">
-<tr><td style="padding:16px 20px;">
-<p style="margin:0 0 10px;font-size:11px;font-weight:700;color:#065f46;text-transform:uppercase;letter-spacing:1px;">Your Login Credentials</p>
-<table cellpadding="0" cellspacing="0" width="100%">
-<tr><td style="padding:4px 0;font-size:13px;color:#64748b;width:100px;text-align:right;padding-right:12px;">Employee ID:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${employee.employeeId}</td></tr>
-<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Username:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${username}</td></tr>
-<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Password:</td><td style="padding:4px 0;"><span style="font-size:14px;color:#0f172a;font-weight:700;font-family:monospace;background:#d1fae5;padding:3px 10px;border-radius:6px;border:1px solid #10b981;">${tempPassword}</span></td></tr>
-</table>
-</td></tr>
-</table>
-<p style="font-size:13px;color:#64748b;margin:16px 0 8px;"><strong>Onboarding Link (valid for ${credentialExpiryDays} day${credentialExpiryDays === 1 ? '' : 's'}${tempValidityHours ? ` · temporary password valid ${(empRules as any)?.loginCredentials?.tempValidity}` : ''}):</strong></p>
-<p style="font-size:13px;"><a href="${onboardingLink}" style="color:#10b981;word-break:break-all;">${onboardingLink}</a></p>
-<p style="font-size:13px;color:#64748b;margin:12px 0 8px;"><strong>Login URL:</strong></p>
-<p style="font-size:13px;"><a href="${loginUrl}" style="color:#10b981;">${loginUrl}</a></p>
-<div style="margin-top:20px;padding:12px 16px;background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;">
-<p style="margin:0;font-size:12px;color:#92400e;"><strong>Important:</strong> Please change your password after first login for security.</p>
-</div>
-</td></tr>
-</table>
-</td></tr>
-</table>
-</body></html>`;
+              const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
+              const emailHtml = buildInvitationEmailHtml({
+                tenantName,
+                firstName,
+                lastName,
+                employeeId: employee.employeeId,
+                username,
+                tempPassword,
+                onboardingLink,
+                loginUrl,
+                credentialExpiryDays,
+                tempValidity: (empRules as any)?.loginCredentials?.tempValidity || null,
+              });
+              const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
 
               // Try to send via the email service
               try {
                 const { sendEmail } = await import('@/lib/email');
                 const result = await sendEmail({
                   to: personalEmail || email,
-                  subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                  subject: inviteSubject,
                   html: emailHtml,
                 });
                 emailSent = result.success;
@@ -2016,7 +2059,7 @@ export async function POST(request: Request) {
                     const { sendTenantEmail } = await import('@/lib/notification-channels');
                     const alt = await sendTenantEmail(db, decodedTenantId || '', {
                       to: personalEmail || email,
-                      subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                      subject: inviteSubject,
                       html: emailHtml,
                     });
                     if (alt.success) {
@@ -2031,7 +2074,7 @@ export async function POST(request: Request) {
                   const { sendTenantEmail } = await import('@/lib/notification-channels');
                   const result = await sendTenantEmail(db, decodedTenantId || '', {
                     to: personalEmail || email,
-                    subject: `Welcome to ${tenantName} HRMS — Your Login Credentials`,
+                    subject: inviteSubject,
                     html: emailHtml,
                   });
                   emailSent = result.success;
@@ -2084,6 +2127,17 @@ export async function POST(request: Request) {
         }
       }
 
+      // Bug sheet issue 6 — opportunistically flush any scheduled invitations
+      // that have become due (e.g. HR picked "Schedule" earlier, the date has
+      // now passed, and the daily cron hasn't run yet). Fire-and-forget: the
+      // response must never wait on it.
+      try {
+        const { processScheduledInvitations } = await import('@/lib/scheduled-invitations');
+        void processScheduledInvitations(db).catch((e) =>
+          console.warn('[Employees POST] scheduled invitation sweep failed (non-fatal):', e)
+        );
+      } catch { /* non-fatal */ }
+
       return NextResponse.json(
         {
           employee,
@@ -2098,7 +2152,7 @@ export async function POST(request: Request) {
                 ? 'Employee created — email delivery failed (credentials generated, use Resend or copy the onboarding link)'
                 : 'Employee created and invitation sent')
               : sendInvitation === 'schedule'
-              ? 'Employee created, invitation scheduled'
+              ? `Employee created, invitation scheduled for ${scheduledAtDate ? scheduledAtDate.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'the selected date'}`
               : 'Employee created',
           } : {
             message: invitationError

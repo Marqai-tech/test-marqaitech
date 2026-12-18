@@ -356,6 +356,10 @@ export function ProbationNoticeCfg({ ctx }: { ctx: SectionCtx }) {
           <Field label="Extension Duration" req><Select options={['1 month', '2 months', '3 months']} value={d.extDuration} onChange={e => u('extDuration', e.target.value)} /></Field>
           <Field label="Review Reminder (days before end)" req><Input type="number" value={d.reviewReminder} onChange={e => u('reviewReminder', +e.target.value)} /></Field>
           <Field label="Confirmation Done By" req><Select options={['Reporting Manager', 'Manager + HR', 'HR only']} value={d.confirmBy} onChange={e => u('confirmBy', e.target.value)} /></Field>
+          {/* Bug sheet issue 2 — Confirmation Date configuration: 'auto' locks the
+              Add Employee form's Confirmation Date (calculated from the probation
+              period); 'manual' keeps it editable so HR enters the date. */}
+          <Field label="Confirmation Date Mode" req><Select options={['Automatic (from probation period)', 'Manual (HR enters date)']} value={d.confirmationMode === 'manual' ? 'Manual (HR enters date)' : 'Automatic (from probation period)'} onChange={e => u('confirmationMode', e.target.value.startsWith('Manual') ? 'manual' : 'auto')} /></Field>
           <Field label="If No Action Taken"><Select options={['Auto-confirm on end date', 'Keep in probation', 'Escalate to HR head']} value={d.noAction} onChange={e => u('noAction', e.target.value)} /></Field>
         </Grid>
         <div className="fsec" style={{ marginTop: 18 }}>

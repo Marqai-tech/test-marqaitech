@@ -3157,6 +3157,16 @@ async function main() {
     // ─── Employee.reportingManagerId self-FK (solid-line manager relation) ───
     // Index for fast reportee lookups
     `CREATE INDEX IF NOT EXISTS "Employee_reportingManagerId_idx" ON "Employee"("reportingManagerId")`,
+
+    // ─── EmployeeInvitation: scheduled invitations (bug sheet issue 6) ───
+    // When HR picks "Schedule" the invite email must go out on the chosen
+    // date, not immediately. The columns hold the queue date and the AES-
+    // encrypted temporary password (wiped once the email is sent). Tenant
+    // DBs are covered by scripts/tenant-schema-sync.js (schema-driven).
+    `ALTER TABLE "EmployeeInvitation" ADD COLUMN IF NOT EXISTS "scheduledFor" TIMESTAMP(3)`,
+    `ALTER TABLE "EmployeeInvitation" ADD COLUMN IF NOT EXISTS "scheduledPwdEnc" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "EmployeeInvitation_status_idx" ON "EmployeeInvitation"("status")`,
+    `CREATE INDEX IF NOT EXISTS "EmployeeInvitation_scheduledFor_idx" ON "EmployeeInvitation"("scheduledFor")`,
   ];
 
   let applied = 0;

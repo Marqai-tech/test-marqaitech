@@ -4468,6 +4468,8 @@ module.exports = [
   "acceptedAt" TIMESTAMP(3),
   "sentById" TEXT,
   "sentByName" TEXT,
+  "scheduledFor" TIMESTAMP(3),
+  "scheduledPwdEnc" TEXT,
   "deliveryStatus" TEXT,
   "deliveryError" TEXT,
   "inviteCount" INTEGER NOT NULL DEFAULT 0,

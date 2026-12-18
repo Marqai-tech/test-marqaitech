@@ -10157,6 +10157,14 @@ model EmployeeInvitation {
   acceptedAt   DateTime?
   sentById     String?
   sentByName   String?
+  // Bug sheet issue 6 — scheduled invitations: when HR picks "Schedule" and
+  // a future date, the invitation is NOT emailed immediately. It is queued
+  // here and the scheduler sends it once scheduledFor has passed.
+  scheduledFor DateTime?
+  // Temporary password for a scheduled invitation, AES-encrypted at rest and
+  // wiped as soon as the scheduled email goes out (the invite email must
+  // carry the credentials, so the sender needs the plaintext at send time).
+  scheduledPwdEnc String?
   deliveryStatus String?  // queued | delivered | bounced | failed
   deliveryError  String?
   inviteCount  Int @default(0)  // increments on each resend

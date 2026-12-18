@@ -7,7 +7,7 @@ import {
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
-  useDesignationsByDepartment, useApprovalWorkflows, apiUrl,
+  useDesignationsByDepartment, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -29,28 +29,32 @@ const SKILLS = ['Unskilled', 'Semi-skilled', 'Skilled', 'Highly skilled'];
 const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staffing Pvt Ltd', 'CTR-003 · Shree Labour Contractors'];
 
 type FormState = Record<string, any>;
+// Bug sheet: no dummy/hardcoded defaults for values that come from the
+// company's own configuration modules (policies, shifts, holiday calendars,
+// roles). They start empty and are populated from live configuration; the
+// Notice Period and Confirmation Date follow Settings → Probation & Notice.
 const INIT: FormState = {
   salutation: '', first: '', middle: '', last: '', suffix: '', alias: '',
   email: '', mobile: '', doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
   mgr: '', branch: '', entity: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
-  contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '180',
+  contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '',
   punch: true, transport: '', bus: false, pickup: '', stay: false, qtr: '', room: '', entry: '', exit: '',
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
   salaryCalc: true, currency: 'INR — Indian Rupee', payMode: 'Bank Transfer',
-  pfOn: true, esiOn: false, ggci: '', edli: '', gmc: '', gpa: '', salaryEmail: '',
+  pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '', salaryEmail: '',
   workEmail: '',
-  role: 'Employee', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
-  leave: 'Standard Leave 2026', attendance: 'Office — Biometric', shift: 'General (9:30–18:30)',
-  holiday: 'India — Telangana', workflow: 'Default onboarding (Manager → HR)',
+  role: '', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
+  leave: '', attendance: '', shift: '', holiday: '',
   assets: ['Laptop', 'ID & Access card'],
   idMode: 'auto', manualId: '', idReason: '',
-  apprModules: ['Leave', 'Attendance', 'Onboarding', 'Confirmation'],
-  appr2: '', appr3: '', itMgr: '', finMgr: '', mgmt: '', hrHead: '', admin: '', hrTa: '',
+  confirmDate: '',
 };
 
 // BUG-04/BUG-05: Sub Department, Plant, and Posting At are now OPTIONAL
-const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'entity', 'grade', 'skill'];
+// Bug sheet issue 4: Employee Role is mandatory — it must come from the
+// tenant-configured roles (Tenant Management), never a dummy default.
+const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'entity', 'grade', 'skill', 'role'];
 
 // ESS plan: what the employee fills based on type + branch
 // (fallback until Settings > Invite loads — names follow the redesigned
@@ -96,7 +100,6 @@ export default function AddEmployeePage() {
   const [tried, setTried] = useState(false);
   const [showOpt, setShowOpt] = useState(true);
   const [showCfg, setShowCfg] = useState(false);
-  const [showAppr, setShowAppr] = useState(false);
   const [preview, setPreview] = useState(false);
   const [done, setDone] = useState<any>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -149,10 +152,86 @@ export default function AddEmployeePage() {
   const vendors = useVendors();
   const subDeptOptions = useSubDepartments(f.dept, deptObjs);
   const desigOptions = useDesignationsByDepartment(f.dept, deptObjs, desigObjs);
-  const approvalWorkflows = useApprovalWorkflows();
   const { managers, employees: existingEmployees } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
-  const { roles } = useRoles();
+  const { roles, loading: rolesLoading } = useRoles();
+
+  // ─── Bug sheet issues 1 + 2: Notice Period & Confirmation Date follow the
+  // company's own configuration (Employee Configuration → Probation & Notice)
+  // — never a hardcoded default. Client-side mirror of probationForType()
+  // from src/lib/employee-module-rules.ts. ───
+  const probNoticeCfg = empCfg?.sections?.probation_notice || null;
+  const noticeRowForType = useMemo(() => {
+    const rows: any[] = Array.isArray(probNoticeCfg?.noticeRows) ? probNoticeCfg.noticeRows : [];
+    if (!rows.length) return null;
+    const v = String(f.type || '').toLowerCase();
+    const label = v.includes('contract') || v === 'contractor' ? 'Contract'
+      : (v.includes('intern') || v.includes('trainee')) ? 'Intern'
+        : v.includes('part') ? 'Part-time' : 'Full-time';
+    return rows.find(r => String(r.type || '').toLowerCase() === label.toLowerCase()) || rows[0];
+  }, [probNoticeCfg, f.type]);
+
+  // Probation months used for the auto confirmation date — the configured
+  // per-type probation months when set, else the default probation months.
+  const cfgProbMonths = useMemo(() => {
+    const m = Number(noticeRowForType?.probationMonths);
+    if (m > 0) return m;
+    const dm = Number(probNoticeCfg?.months);
+    return dm > 0 ? dm : null;
+  }, [noticeRowForType, probNoticeCfg]);
+
+  // Issue 2: 'auto' → confirmation date is calculated and locked;
+  // 'manual' → the field stays editable so HR can enter the date.
+  const confirmMode: 'auto' | 'manual' = probNoticeCfg?.confirmationMode === 'manual' ? 'manual' : 'auto';
+
+  // Auto confirmation date = date of joining + configured probation months.
+  const autoConfirmDate = useMemo(() => {
+    if (!f.doj || !cfgProbMonths) return '';
+    const d = new Date(f.doj);
+    if (isNaN(d.getTime())) return '';
+    d.setMonth(d.getMonth() + cfgProbMonths);
+    return d.toISOString().split('T')[0];
+  }, [f.doj, cfgProbMonths]);
+
+  // Issue 1: Notice Period auto-populated from the configured row —
+  // days during probation vs days after confirmation, by employment type.
+  const noticeLabel = useMemo(() => {
+    if (!noticeRowForType) return '';
+    const dur = `${noticeRowForType.noticeAfter} days after confirmation`;
+    const inp = Number(noticeRowForType.noticeInProbation) > 0 ? `${noticeRowForType.noticeInProbation} days during probation` : '';
+    return inp ? `${inp} · ${dur}` : dur;
+  }, [noticeRowForType]);
+
+  const fmtConfDate = (iso: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+
+  // Probation Period options — anchored on the configured probation months
+  // (90/180/270/360 days for 3/6/9/12 months) instead of a fixed list.
+  const probDayOptions = useMemo(() => {
+    const opts = new Set<string>(['90', '180', '270', '360']);
+    if (cfgProbMonths) opts.add(String(cfgProbMonths * 30));
+    return Array.from(opts).sort((a, b) => Number(a) - Number(b));
+  }, [cfgProbMonths]);
+
+  // Default the Probation Period to the configured months for the selected
+  // employment type (only while HR hasn't picked one).
+  useEffect(() => {
+    if (!cfgProbMonths) return;
+    const days = String(cfgProbMonths * 30);
+    setF(s => (s.type && !s.probDays ? { ...s, probDays: days } : s));
+  }, [cfgProbMonths, f.type]);
+
+  // Issue 8 — ESI Number: digits only, max 17 characters (the ESIC IP number
+  // length), with a visible validation message when the length is exceeded
+  // or a non-digit character is entered.
+  const esiRaw = String(f.esiNumber || '');
+  const esiDigits = esiRaw.replace(/\D/g, '');
+  const esiTooLong = esiDigits.length > 17;
+  const esiHasNonDigits = esiRaw.length > 0 && esiDigits.length !== esiRaw.length;
+  const esiInvalid = esiTooLong || esiHasNonDigits;
 
   const set = (k: string) => (v: any) => setF(s => ({
     ...s,
@@ -304,12 +383,20 @@ export default function AddEmployeePage() {
         grade: f.grade,
         skill: f.skill,
         isHOD: f.hod,
+        // Bug sheet issue 1 — Notice Period from Employee Configuration
+        // (Settings → Probation & Notice), per employment type.
+        noticePeriodDays: noticeRowForType ? Number(noticeRowForType.noticeAfter) || undefined : undefined,
         // Contract / tenure
         contractor: f.contractor,
         contractStartDate: f.contractStart,
         contractEndDate: f.contractEnd,
         traineeEndDate: f.traineeEnd,
-        probationDays: parseInt(f.probDays) || 180,
+        probationDays: parseInt(f.probDays) || undefined,
+        // Bug sheet issue 2 — Confirmation Date follows the configured mode:
+        // 'auto' → calculated from the configured probation period (locked);
+        // 'manual' → the date HR entered. Sent as probationEndDate so the
+        // auto-created probation review lands on the right date.
+        probationEndDate: confirmMode === 'auto' ? (autoConfirmDate || undefined) : (f.confirmDate || undefined),
         // Facilities
         punchApplicable: f.punch,
         transportMode: f.transport,
@@ -330,34 +417,36 @@ export default function AddEmployeePage() {
         paymentMode: f.payMode,
         pfApplicable: f.pfOn,
         esiApplicable: f.esiOn,
+        // Bug sheet issue 8 — ESI Number: digits only, max 17 digits.
+        esiNumber: esiDigits || undefined,
         ggciNumber: f.ggci,
         edliNumber: f.edli,
         groupMediclaimNo: f.gmc,
         groupPersonalAccidentNo: f.gpa,
         salaryEmail: f.salaryEmail,
-        // Access
-        role: f.role.toLowerCase().replace(/ /g, '_'),
+        // Access — the role KEY from the tenant-configured roles (bug sheet
+        // issue 4): the backend stores it on the User account as-is.
+        role: f.role || undefined,
         essLoginAccess: f.login,
         sendInvitation: f.invite,
         inviteDate: f.inviteDate,
         profileCompletionDue: f.dueDays,
-        // Policies
-        leavePolicy: f.leave,
-        attendancePolicy: f.attendance,
-        shift: f.shift,
-        holidayCalendar: f.holiday,
-        approvalWorkflow: f.workflow,
+        // Policies — the ID is sent so the policy is really assigned to the
+        // employee record (bug sheet issue 9); names are kept for the audit
+        // trail and server-side fallback resolution.
+        leavePolicy: f.leave || undefined,
+        leavePolicyId: (leavePolicies.find(p => p.name === f.leave) || {}).id || undefined,
+        attendancePolicy: f.attendance || undefined,
+        attendancePolicyId: (attendancePolicies.find(p => p.name === f.attendance) || {}).id || undefined,
+        shift: f.shift || undefined,
+        holidayCalendar: f.holiday || undefined,
+        // Bug sheet issue 10 — the Approval Workflow field was removed from
+        // Policies & Assignments; policy assignment happens directly, without
+        // an approval workflow step.
         assets: f.assets,
-        // Approvers
-        approverModules: f.apprModules,
-        approver2: f.appr2,
-        approver3: f.appr3,
-        hrHead: f.hrHead,
-        itManager: f.itMgr,
-        financeManager: f.finMgr,
-        management: f.mgmt,
-        admin: f.admin,
-        hrTa: f.hrTa,
+        // Bug sheet issue 3 — Approver Configuration removed from the Add
+        // Employee form; each module manages its own approvers in its own
+        // configuration module.
         // Profile photo — saved directly with the new record
         avatar: avatar || null,
         // Status
@@ -534,11 +623,31 @@ export default function AddEmployeePage() {
               {['Trainee', 'Apprentice', 'Intern'].includes(f.type) && (
                 <Field label="Trainee / Training End Date" req hint="365 days from DOJ (editable)"><input type="date" className="inp" value={f.traineeEnd} onChange={ev('traineeEnd')} /></Field>
               )}
+              {/* Bug sheet issue 1 — Notice Period is auto-populated from the
+                  company's own configuration (Employee Configuration →
+                  Probation & Notice) based on the selected employment type.
+                  No hardcoded notice period. */}
+              {f.type && noticeLabel && (
+                <Field label="Notice Period" hint="Auto-filled from Employee Configuration → Probation & Notice">
+                  <div className="locked"><Icon name="hourglass" size={13} /><span>{noticeLabel}</span></div>
+                </Field>
+              )}
               {/* BUG-19: Probation type also gets probation period fields */}
               {['Permanent', 'Probation', 'Part-time', 'Trainee'].includes(f.type) && (
                 <>
-                  <Field label="Probation Period" hint="Starts from date of joining"><DD value={f.probDays} onChange={set('probDays')} options={['90', '180', '365']} /></Field>
-                  <Field label="Confirmation Date" hint="Auto-calculated"><div className="locked"><Icon name="calendar" size={13} /><span>{f.doj && f.probDays ? new Date(new Date(f.doj).getTime() + parseInt(f.probDays) * 86400000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Needs date of joining'}</span></div></Field>
+                  <Field label="Probation Period" hint="Starts from date of joining"><DD value={f.probDays} onChange={set('probDays')} options={probDayOptions} /></Field>
+                  {/* Bug sheet issue 2 — Confirmation Date follows the configured
+                      mode: automatic calculation from the configured probation
+                      period (locked), or manual entry (editable by HR). */}
+                  {confirmMode === 'manual' ? (
+                    <Field label="Confirmation Date" hint="Manual mode — enter the confirmation date">
+                      <input type="date" className="inp" value={f.confirmDate} onChange={ev('confirmDate')} />
+                    </Field>
+                  ) : (
+                    <Field label="Confirmation Date" hint={`Auto-calculated · DOJ + ${cfgProbMonths || '—'} months (configured probation)`}>
+                      <div className="locked"><Icon name="calendar" size={13} /><span>{autoConfirmDate ? fmtConfDate(autoConfirmDate) : (f.doj ? 'Needs configured probation period' : 'Needs date of joining')}</span></div>
+                    </Field>
+                  )}
                 </>
               )}
             </Grid>
@@ -636,7 +745,10 @@ export default function AddEmployeePage() {
               <TglF label="Stay in Company" value={f.stay} onChange={set('stay')} on="Yes — quarters" />
               <Field label="Quarter Category" req={f.stay}><DD value={f.qtr} onChange={set('qtr')} options={['Type A — Family', 'Type B — Single', 'Hostel / Dorm']} disabled={!f.stay} /></Field>
               <Field label="Room Number" req={f.stay}><input className="inp" value={f.room} onChange={ev('room')} maxLength={6} disabled={!f.stay} /></Field>
-              <Field label="Entry / Exit Date" req={f.stay}><div className="row g6"><input type="date" className="inp" value={f.entry} onChange={ev('entry')} disabled={!f.stay} /><input type="date" className="inp" value={f.exit} onChange={ev('exit')} disabled={!f.stay} /></div></Field>
+              {/* Bug sheet issue 7 — both Entry and Exit date pickers are
+                  functional: no disabled lock, valid dates selectable. */}
+              <Field label="Entry Date" req={f.stay}><input type="date" className="inp" value={f.entry} onChange={ev('entry')} /></Field>
+              <Field label="Exit Date" req={f.stay}><input type="date" className="inp" value={f.exit} onChange={ev('exit')} /></Field>
               <TglF label="Canteen Free" value={f.canteenFree === 'Yes'} onChange={(v: boolean) => set('canteenFree')(v ? 'Yes' : 'No')} on="Yes — free" off="No — chargeable" />
               <Field label="Afternoon Rate (₹)"><input type="number" className="inp" value={f.afternoonRate} onChange={ev('afternoonRate')} disabled={f.canteenFree === 'Yes'} /></Field>
               <Field label="Evening Rate (₹)"><input type="number" className="inp" value={f.eveningRate} onChange={ev('eveningRate')} disabled={f.canteenFree === 'Yes'} /></Field>
@@ -654,7 +766,22 @@ export default function AddEmployeePage() {
               <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
               <Field label="PF Number" hint="Generated from plant PF sub code"><div className="locked"><Icon name="lock" size={13} /><span>{f.plant ? `TS/HYD/0045821/000/####` : 'Select plant'}</span></div></Field>
               <TglF label="ESI Applicable" value={f.esiOn} onChange={set('esiOn')} on="Yes" hint="Gross ≤ ₹21,000" />
-              <Field label="ESI Number" hint="If new — HR registers on ESIC"><input className="inp" placeholder="17-digit IP number" disabled={!f.esiOn} /></Field>
+              {/* Bug sheet issue 8 — ESI Number accepts digits only, never more
+                  than 17, with a validation message when exceeded. */}
+              <Field label="ESI Number" hint="If new — HR registers on ESIC · 17-digit IP number">
+                <input
+                  className={`inp ${esiInvalid ? 'err' : ''}`}
+                  placeholder="17-digit IP number"
+                  inputMode="numeric"
+                  value={f.esiNumber}
+                  disabled={!f.esiOn}
+                  maxLength={17}
+                  onChange={(e) => set('esiNumber')(e.target.value.replace(/\D/g, '').slice(0, 17))}
+                />
+                {esiTooLong && <span className="ferr"><Icon name="alert" size={11} />ESI number cannot exceed 17 digits</span>}
+                {!esiTooLong && esiHasNonDigits && <span className="ferr"><Icon name="alert" size={11} />ESI number accepts digits only</span>}
+                {f.esiOn && esiDigits.length === 17 && !esiInvalid && <span className="fok"><Icon name="check" size={11} stroke={3} />Valid 17-digit ESI IP number</span>}
+              </Field>
               <Field label="GGCI Number"><input className="inp" value={f.ggci} onChange={ev('ggci')} placeholder="Group gratuity" /></Field>
               <Field label="EDLI Number"><input className="inp" value={f.edli} onChange={ev('edli')} /></Field>
               <Field label="Group Mediclaim No."><input className="inp" value={f.gmc} onChange={ev('gmc')} /></Field>
@@ -662,35 +789,29 @@ export default function AddEmployeePage() {
             </Grid>
           </Card>
 
-          {/* 7. Approver Configuration */}
-          <Card title={<><span className="ae-n">7</span>Approver Configuration</>} sub="Who approves this employee's requests, per module"
-            actions={<Btn small variant="ghost" icon={showAppr ? 'down' : 'right'} onClick={() => setShowAppr(!showAppr)}>{showAppr ? 'Hide' : 'Edit approvers'}</Btn>}>
-            <div className="appr-flow">
-              {[['Approver 1', mgrName], ['Approver 2', f.appr2 ? f.appr2.split(' · ')[0] : 'Dept head'], ['HR Head', f.hrHead ? f.hrHead.split(' · ')[0] : 'HR Head']].map(([l, v], i, a) => (
-                <React.Fragment key={l}><div><span>{l}</span><b>{v}</b></div>{i < a.length - 1 && <Icon name="right" size={13} />}</React.Fragment>
-              ))}
-              <span className="muted xs" style={{ marginLeft: 'auto' }}>Applies to: {f.apprModules.join(', ') || 'none'}</span>
-            </div>
-            {showAppr && <div className="mt16"><Grid cols={3}>
-              <Field label="Modules" span={3}><Chips options={['Leave', 'Attendance', 'Onboarding', 'Confirmation', 'Transfer', 'Claims', 'Exit']} value={f.apprModules} onChange={set('apprModules')} /></Field>
-              <Field label="Approver 1" hint="Always the reporting manager"><div className="locked"><Icon name="lock" size={13} /><span>{mgrName}</span></div></Field>
-              <Field label="Approver 2" hint="Department head"><DD value={f.appr2} onChange={set('appr2')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
-              <Field label="HR Head"><DD value={f.hrHead} onChange={set('hrHead')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
-              <Field label="IT Manager" hint="Assets & access"><DD value={f.itMgr} onChange={set('itMgr')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
-              <Field label="Finance Manager" hint="Payroll & claims"><DD value={f.finMgr} onChange={set('finMgr')} options={managers.length ? managers : []} placeholder="Default from policy" /></Field>
-            </Grid></div>}
-          </Card>
+          {/* Bug sheet issue 3 — the Approver Configuration section was removed
+              completely from Employee Management. Each module manages its own
+              approval requirements and approver settings inside its own
+              configuration module; there is no common approver dependency here. */}
 
-          {/* 4. Access & Invitation */}
-          <Card title={<><span className="ae-n">4</span>Access & Invitation</>} sub="Login and welcome email to the personal email ID">
+          {/* 7. Access & Invitation — renumbered 4 → 7 now that Approver
+              Configuration is removed (bug sheet issues 3 + 5) */}
+          <Card title={<><span className="ae-n">7</span>Access & Invitation</>} sub="Login and welcome email to the personal email ID">
             <Grid cols={3}>
-              <Field label="Employee Role" req hint="Admin controls permissions">
+              <Field label="Employee Role" req hint="Roles configured in Tenant Management">
                 <div className="sel">
-                  <select className="inp" value={f.role} onChange={ev('role')}>
-                    {roles.map((r: any) => <option key={r.key} value={r.label}>{r.label}</option>)}
+                  <select className={`inp ${bad('role') ? 'err' : ''}`} value={f.role} onChange={ev('role')}>
+                    <option value="" disabled>{rolesLoading ? 'Loading roles…' : 'Select role'}</option>
+                    {/* Bug sheet issue 4 — only the roles configured under
+                        Tenant Management (RBAC Role table) are listed. */}
+                    {roles.map((r: any) => <option key={r.key} value={r.key}>{r.label || r.name}</option>)}
                   </select>
                   <Icon name="down" size={14} />
                 </div>
+                {!rolesLoading && roles.length === 0 && (
+                  <span className="ferr"><Icon name="alert" size={11} />No roles configured yet — create them in Tenant Management (RBAC Roles), then they appear here.</span>
+                )}
+                <Err show={bad('role')}>Required</Err>
               </Field>
               <Field label="Profile Completion Due" hint="Reminders sent until submitted">
                 <DD value={f.dueDays} onChange={set('dueDays')} options={['3 days before joining', '7 days before joining', 'On joining day', 'Within 7 days of joining']} />
@@ -698,31 +819,44 @@ export default function AddEmployeePage() {
               <Field label="ESS Login Access">
                 <div className="tgl-inline" onClick={() => set('login')(!f.login)}><span className={`tgl ${f.login ? 'on' : ''}`}><i /></span>{f.login ? 'Enabled on creation' : 'Disabled'}</div>
               </Field>
-              <Field label="Send Invitation" span={2}>
+              {/* Bug sheet issue 6 — the invitation follows the selected radio
+                  exactly: "Send now" sends immediately; "Schedule" sends on the
+                  chosen date (server sweeps due invitations); "Don't send yet"
+                  sends nothing. No automatic immediate send. */}
+              <Field label="Send Invitation" span={2} hint={f.invite === 'now' ? 'Email goes out immediately on save' : f.invite === 'schedule' ? 'Email goes out on the selected date' : 'No invitation email will be sent'}>
                 <div className="radios">{[['now', 'Send now'], ['schedule', 'Schedule'], ['later', "Don't send yet"]].map(([k, l]) =>
                   <span key={k} className={`rad ${f.invite === k ? 'on' : ''}`} onClick={() => set('invite')(k)}><i />{l}</span>)}</div>
               </Field>
               {f.invite === 'schedule'
-                ? <Field label="Send On"><input type="datetime-local" className="inp" value={f.inviteDate} onChange={ev('inviteDate')} /></Field>
+                ? <Field label="Send On" hint={f.inviteDate ? `Scheduled for ${new Date(f.inviteDate).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}` : 'Pick the exact date & time to send'}>
+                  <input type="datetime-local" className="inp" value={f.inviteDate} onChange={ev('inviteDate')} />
+                </Field>
                 : <Field label="Invitation Email"><Btn icon="eye" onClick={() => setPreview(true)}>Preview email</Btn></Field>}
             </Grid>
           </Card>
 
-          {/* Policies & Assignments */}
-          <Card title={<><span className="ae-n o"><Icon name="settings" size={12} /></span>Policies & Assignments</>} sub="Defaulted from employee type & location — HR can change now or later"
+          {/* Policies & Assignments — bug sheet issues 9 + 10: every dropdown
+              fetches the policies actually configured in its own module (Leave
+              → /api/leave-policy-rules, Attendance → /api/attendance-policy-rules,
+              Shifts → /api/shifts, Holidays → /api/holidays). No dummy/default
+              policies. The Approval Workflow requirement is removed — selecting
+              a policy assigns it to the employee directly. */}
+          <Card title={<><span className="ae-n o"><Icon name="settings" size={12} /></span>Policies & Assignments</>} sub="Policies created in each module — assignment happens directly, no approval workflow"
             actions={<Btn small variant="ghost" icon={showCfg ? 'down' : 'right'} onClick={() => setShowCfg(!showCfg)}>{showCfg ? 'Hide' : 'Review defaults'}</Btn>}>
             {showCfg ? <Grid cols={3}>
-              {/* BUG-07: Leave Policy loads dynamically from the Leave module */}
-              <Field label="Leave Policy" hint={leavePolicies.length ? `${leavePolicies.length} policies available` : 'Loading policies…'}>
-                <DD value={f.leave} onChange={set('leave')} options={leavePolicies.length ? leavePolicies.map(p => p.name) : ['Standard Leave 2026', 'Intern Leave', 'Contract Leave']} placeholder="Select leave policy" />
+              <Field label="Leave Policy" hint={leavePolicies.length ? `${leavePolicies.length} policies from the Leave module` : 'No leave policies configured — create one in Leave → Configuration'}>
+                <DD value={f.leave} onChange={set('leave')} options={leavePolicies.map(p => p.name)} placeholder={leavePolicies.length ? 'Select leave policy' : 'No leave policies configured'} />
               </Field>
-              <Field label="Attendance Policy"><DD value={f.attendance} onChange={set('attendance')} options={attendancePolicies.length > 0 ? attendancePolicies.map(p => p.name) : ['Office — Biometric', 'Hybrid — Geo-fence', 'Remote — Web Check-in']} placeholder="Select attendance policy" /></Field>
-              <Field label="Shift"><DD value={f.shift} onChange={set('shift')} options={shifts.length > 0 ? shifts.map(s => s.name) : ['General (9:30–18:30)', 'Morning (6:00–15:00)', 'Night (21:00–6:00)', 'Flexible']} placeholder="Select shift" /></Field>
-              <Field label="Holiday Calendar"><DD value={f.holiday} onChange={set('holiday')} options={holidayCalendars.length > 0 ? holidayCalendars : ['India — Telangana', 'India — Karnataka', 'India — Maharashtra', 'India — Tamil Nadu', 'UAE']} placeholder="Select holiday calendar" /></Field>
-              {/* BUG-22: Approval Workflow is now dynamic from the workflow-config API */}
-              <Field label="Approval Workflow" span={2} hint={approvalWorkflows.length ? `${approvalWorkflows.length} workflows configured` : 'Configure in Approval Workflows'}>
-                <DD value={f.workflow} onChange={set('workflow')} options={approvalWorkflows.length > 0 ? approvalWorkflows.map(w => `${w.name} (${w.tierCount} level${w.tierCount > 1 ? 's' : ''})`) : ['Default onboarding (Manager → HR)', 'HR only', 'Manager → HR → Dept Head']} placeholder="Select approval workflow" />
+              <Field label="Attendance Policy" hint={attendancePolicies.length ? `${attendancePolicies.length} policies from the Attendance module` : 'No attendance policies configured — create one in Attendance → Policies'}>
+                <DD value={f.attendance} onChange={set('attendance')} options={attendancePolicies.map(p => p.name)} placeholder={attendancePolicies.length ? 'Select attendance policy' : 'No attendance policies configured'} />
               </Field>
+              <Field label="Shift" hint={shifts.length ? `${shifts.length} shifts configured` : 'No shifts configured — create one in Attendance → Shifts'}>
+                <DD value={f.shift} onChange={set('shift')} options={shifts.map(s => s.name)} placeholder={shifts.length ? 'Select shift' : 'No shifts configured'} />
+              </Field>
+              <Field label="Holiday Calendar" hint={holidayCalendars.length ? `${holidayCalendars.length} calendars configured` : 'No holiday calendars configured — create one in Attendance → Holidays'}>
+                <DD value={f.holiday} onChange={set('holiday')} options={holidayCalendars} placeholder={holidayCalendars.length ? 'Select holiday calendar' : 'No holiday calendars configured'} />
+              </Field>
+              {/* Bug sheet issue 3 + 10 — no approval workflow dependency here. */}
               {/* BUG-08: Dynamic Asset Allocation — HR can add custom asset types */}
               <Field label="Asset Allocation" span={3} hint="Click assets to allocate · type below to add a new asset type">
                 <Chips options={assetOptions} value={f.assets} onChange={set('assets')} />
@@ -758,7 +892,7 @@ export default function AddEmployeePage() {
                 </div>
               </Field>
             </Grid> : <div className="cfg-sum">
-              {[['Leave', f.leave], ['Attendance', f.attendance], ['Shift', f.shift], ['Workflow', f.workflow.split(' (')[0]], ['Assets', f.assets.length ? f.assets.join(', ') : 'None']].map(([k, v]) => <span key={k}><em>{k}</em>{v}</span>)}
+              {[['Leave', f.leave || '—'], ['Attendance', f.attendance || '—'], ['Shift', f.shift || '—'], ['Holiday', f.holiday || '—'], ['Assets', f.assets.length ? f.assets.join(', ') : 'None']].map(([k, v]) => <span key={k}><em>{k}</em>{v}</span>)}
             </div>}
           </Card>
 
@@ -804,7 +938,7 @@ export default function AddEmployeePage() {
           </Card>
           <Card title="Who fills what" sub="Segregated as per the design document">
             <ul className="own-list">
-              {['Name, salutation, alias', 'Personal email & mobile', 'Plant, branch, posting', 'Type, sub type, dept, sub dept', 'Designation, grade, skill, HOD', 'Contract / trainee / probation dates', 'Payroll, PF / ESI / GGCI / EDLI / GMC / GPA', 'Approvers'].map(x => <li key={x}><Icon name="briefcase" size={12} />{x}</li>)}
+              {['Name, salutation, alias', 'Personal email & mobile', 'Plant, branch, posting', 'Type, sub type, dept, sub dept', 'Designation, grade, skill, HOD', 'Contract / trainee / probation dates', 'Payroll, PF / ESI / GGCI / EDLI / GMC / GPA', 'Notice & confirmation dates (from configuration)'].map(x => <li key={x}><Icon name="briefcase" size={12} />{x}</li>)}
             </ul>
             <div className="muted xs" style={{ marginTop: 8, fontWeight: 600 }}>Employee fills in ESS:</div>
             <ul className="own-list">

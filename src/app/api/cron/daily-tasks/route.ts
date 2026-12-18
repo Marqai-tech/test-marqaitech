@@ -38,6 +38,10 @@ const TASKS: ReadonlyArray<{ name: string; path: string }> = [
   // BRD Figure 1.2 — onboarding task reminders + Day 7/30/60/90 milestone
   // template self-heal (previously never scheduled).
   { name: 'onboarding-reminders', path: '/api/cron/onboarding-reminders' },
+  // Bug sheet issue 6 — invitations HR scheduled for a specific date must be
+  // emailed on that date. The sweep is also flushed opportunistically after
+  // every employee create / list load; this daily run is the guarantee.
+  { name: 'scheduled-invitations', path: '/api/cron/scheduled-invitations' },
 ];
 
 function cors() {
