@@ -326,53 +326,61 @@ async function main() {
     });
     itemIds[name] = it.id;
   }
-  // department standard trainings — every real department gets induction + security
-  const DEPT_STD: Array<[string, string[]]> = [
-    ['Software Development', ['Company Induction Guide', 'Information Security Basics', 'Code of Conduct Essentials']],
-    ['Quality Assurance', ['Company Induction Guide', 'Information Security Basics', 'Code of Conduct Essentials']],
-    ['Sales/Marketing', ['Company Induction Guide', 'Information Security Basics']],
-    ['UI/UX Design', ['Company Induction Guide', 'Code of Conduct Essentials']],
-    ['Finance', ['Company Induction Guide', 'Information Security Basics', 'Code of Conduct Essentials']],
-    ['Human Resource', ['Company Induction Guide', 'Code of Conduct Essentials']],
-    ['Customer Support', ['Company Induction Guide', 'Information Security Basics']],
-    ['Operations', ['Company Induction Guide', 'Code of Conduct Essentials']],
-    ['Management', ['Company Induction Guide']],
-  ];
-  for (const [dept, items] of DEPT_STD) {
-    if (!deptId(dept)) continue;
+  // department standard trainings — pattern-matched against the LIVE
+  // department list so the module works on any tenant's master data
+  // (Tech Globe "Software Development" or TechCorp "Engineering" alike).
+  const matches = (name: string, patterns: string[]) => patterns.some(p => name.toLowerCase().includes(p));
+  const engLike = (name: string) => matches(name, ['software', 'engineer', 'development', 'technology', 'it ']);
+  const qaLike = (name: string) => matches(name, ['quality', 'qa', 'test']);
+  const salesLike = (name: string) => matches(name, ['sales', 'marketing', 'business']);
+  const designLike = (name: string) => matches(name, ['design', 'ux', 'ui']);
+  const finLike = (name: string) => matches(name, ['finance', 'account']);
+  const hrLike = (name: string) => matches(name, ['human resource', 'people', 'hr']);
+  const supportLike = (name: string) => matches(name, ['support', 'customer', 'success', 'client']);
+  const opsLike = (name: string) => matches(name, ['operation', 'admin', 'logistic']);
+
+  for (const d of depts) {
+    const items = ['Company Induction Guide'];
+    if (engLike(d.name) || qaLike(d.name) || opsLike(d.name) || finLike(d.name) || supportLike(d.name)) {
+      items.push('Information Security Basics');
+    }
+    if (!salesLike(d.name) && !supportLike(d.name) && !opsLike(d.name)) {
+      items.push('Code of Conduct Essentials');
+    }
     for (const it of items) {
-      await prisma.gODeptTraining.create({ data: { departmentId: deptId(dept)!, departmentName: dept, trainingItemId: itemIds[it] } });
+      await prisma.gODeptTraining.create({ data: { departmentId: d.id, departmentName: d.name, trainingItemId: itemIds[it] } });
     }
   }
-  // roles + role-specific trainings (the layered model: department → role → trainings)
-  const ROLES: Array<[string, Array<[string, string[]] | string>]> = [
-    ['Software Development', [
+
+  // roles + role-specific trainings — the layered model: department → role →
+  // trainings. Roles are attached by department-kind so any tenant gets the
+  // Junior/Senior structure (e.g. Engineering → Junior/ Senior Developer).
+  const rolePlanFor = (name: string): Array<[string, string[]]> => {
+    if (engLike(name)) return [
       ['Junior Developer', ['Dev Environment Setup', 'Codebase & Git Workflow']],
       ['Senior Developer', ['Architecture Deep-Dive', 'Code Review & Mentoring']],
-    ]],
-    ['Quality Assurance', [
+    ];
+    if (qaLike(name)) return [
       ['Junior QA Engineer', ['QA Automation Foundations', 'Test Case Design']],
       ['Senior QA Engineer', ['QA Automation Foundations', 'Test Strategy & Automation Pipelines']],
-    ]],
-    ['Sales/Marketing', [
+    ];
+    if (salesLike(name)) return [
       ['Sales Development Rep', ['CRM for Sales Reps', 'Sales Methodology (MEDDICC)']],
       ['Account Executive', ['Sales Methodology (MEDDICC)', 'Advanced Negotiation']],
-    ]],
-    ['UI/UX Design', [
+    ];
+    if (designLike(name)) return [
       ['Junior Designer', ['Design System Walkthrough']],
       ['Senior Designer', ['Design System Walkthrough', 'Design Research Leadership']],
-    ]],
-    ['Finance', [['Payroll Specialist', ['Finance & SAP Basics']]]],
-    ['Human Resource', [['HR Business Partner', ['HRIS & People Processes']]]],
-    ['Customer Support', [['Support Specialist', ['Support Processes & Escalations']]]],
-    ['Operations', [['Operations Executive', ['Ops & Vendor Processes']]]],
-  ];
-  for (const [dept, roles] of ROLES) {
-    if (!deptId(dept)) continue;
-    for (const r of roles) {
-      if (typeof r === 'string') continue;
-      const [roleName, items] = r;
-      const role = await prisma.gODeptRole.create({ data: { departmentId: deptId(dept)!, roleName } });
+    ];
+    if (finLike(name)) return [['Payroll Specialist', ['Finance & SAP Basics']]];
+    if (hrLike(name)) return [['HR Business Partner', ['HRIS & People Processes']]];
+    if (supportLike(name)) return [['Support Specialist', ['Support Processes & Escalations']]];
+    if (opsLike(name)) return [['Operations Executive', ['Ops & Vendor Processes']]];
+    return [];
+  };
+  for (const d of depts) {
+    for (const [roleName, items] of rolePlanFor(d.name)) {
+      const role = await prisma.gODeptRole.create({ data: { departmentId: d.id, roleName } });
       for (const it of items) {
         await prisma.gODeptRoleTraining.create({ data: { roleId: role.id, trainingItemId: itemIds[it] } });
       }
