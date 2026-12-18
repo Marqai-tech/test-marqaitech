@@ -115,7 +115,14 @@ export default function ModulesPage() {
   const allFlat = filteredGroups.flatMap(g => g.sections);
 
   const handleModuleClick = (section: NavSection) => {
-    const items = section.items;
+    // Dividers are sub-section headers rendered inside the sidebar — their
+    // hrefs are in-page anchors ("#go-overview-divider"). Navigating to one
+    // does nothing, which made modules like Genspark Onboarding (whose first
+    // item is a divider) appear dead on click. Only real routes count here.
+    const linkItems = section.items.filter(
+      item => !item.isDivider && item.href && !item.href.startsWith('#')
+    );
+    const items = linkItems.length > 0 ? linkItems : section.items;
     // Task 162: self-service users land on the FIRST path they are actually
     // allowed to open (the layout redirects denied paths to /my-profile,
     // which made module cards feel broken for employees).
