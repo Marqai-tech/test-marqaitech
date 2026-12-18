@@ -6,7 +6,10 @@
  * Full rebuild per the Genspark "Employee Module" design
  * (set/emp-config.jsx): a settings shell with left nav (Profile /
  * Policies groups), Quick presets + the field matrix for Profile
- * Fields, and the Employee Code builder shared with Employee Settings.
+ * Fields.
+ *
+ * BUG_344: Employee Code is NOT configured here any more — Settings >
+ * Employee Code is the single place for the code format & series.
  *
  * Everything is DB-backed through /api/employee-module/config
  * (EmployeeModuleSetting + EmployeeCodeSeries + EmployeeCustomField).
@@ -20,7 +23,7 @@ import { canAccessEmployeeSettings } from '@/lib/roleAccess'
 import { SettingsShell, type ShellGroup } from '../_empui/emp-ui'
 import '../_empui/emp-ui.css'
 import {
-  EmpCodeSettings, ProfileFieldsCfg, ProbationNoticeCfg, AccessPermCfg,
+  ProfileFieldsCfg, ProbationNoticeCfg, AccessPermCfg,
   LoginSecurityCfg, OnbSepCfg, type SectionCtx,
 } from '../_empui/sections-config'
 import { CustomFieldDrawer } from '../_empui/sections-settings'
@@ -34,7 +37,7 @@ const GROUPS: ShellGroup[] = [
   {
     g: 'Profile',
     items: [
-      { k: 'code', l: 'Employee Code', s: 'Code format & series', ic: 'hash' },
+      // BUG_344: Employee Code removed — it belongs to Settings > Employee Code only.
       { k: 'fields', l: 'Profile Fields', s: 'Mandatory & when to fill', ic: 'fileCheck' },
     ],
   },
@@ -51,7 +54,6 @@ const GROUPS: ShellGroup[] = [
 
 /** nav key → settings section key in /api/employee-module/config */
 const SECTION_OF: Record<string, string> = {
-  code: 'employee_code',
   fields: 'profile_fields',
   prob: 'probation_notice',
   access: 'access_permissions',
@@ -67,9 +69,14 @@ export default function EmployeeConfigurationPage() {
   const settingsAllowed = access.can('Settings', 'View')
 
   const cfg = useEmpModuleConfig()
-  const [cur, setCur] = useState<string>(() =>
-    typeof window !== 'undefined' ? (localStorage.getItem(TAB_KEY) || 'fields') : 'fields'
-  )
+  // BUG_344: a stale localStorage tab (e.g. 'code' from before the Employee
+  // Code tab was removed here) must fall back to a nav item that still exists.
+  const validKeys = GROUPS.flatMap(g => g.items.map(i => i.k))
+  const [cur, setCur] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'fields'
+    const saved = localStorage.getItem(TAB_KEY) || 'fields'
+    return validKeys.includes(saved) ? saved : 'fields'
+  })
   const setTab = (k: string) => { setCur(k); localStorage.setItem(TAB_KEY, k) }
 
   const [cfOpen, setCfOpen] = useState(false)
@@ -119,7 +126,7 @@ export default function EmployeeConfigurationPage() {
   const sectionKey = SECTION_OF[cur] || 'profile_fields'
   const Body = () => {
     switch (cur) {
-      case 'code': return <EmpCodeSettings ctx={ctx} />
+      // BUG_344: 'code' case removed — Employee Code lives in Settings only.
       case 'fields': return <ProfileFieldsCfg ctx={ctx} onAddCustomField={() => { setCfEdit(null); setCfOpen(true) }} />
       case 'prob': return <ProbationNoticeCfg ctx={ctx} />
       case 'access': return <AccessPermCfg ctx={ctx} />

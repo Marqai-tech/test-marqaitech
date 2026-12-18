@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
@@ -102,6 +102,34 @@ export default function AddEmployeePage() {
   const [assetOptions, setAssetOptions] = useState<string[]>(ASSET_OPTS);
   const [newAsset, setNewAsset] = useState('');
 
+  // ─── Employee Settings (DB-backed) the Add Employee form must obey ───
+  // BUG_341/342: Employee Code settings (manual override + dept code inclusion),
+  // BUG_345: Settings > Invite — what the joiner fills,
+  // BUG_346: Login Credentials delivery channels for the mobile hint/mandate.
+  const [empCfg, setEmpCfg] = useState<any>(null);
+  useEffect(() => {
+    fetch(apiUrl('/api/employee-module/config'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { if (d?.sections) setEmpCfg(d); })
+      .catch(() => { /* keep defaults below */ });
+  }, []);
+  const codeCfg = empCfg?.sections?.employee_code;
+  const loginCfg = empCfg?.sections?.login_credentials;
+  const inviteCfg = empCfg?.sections?.invite;
+  const allowManualOverride = codeCfg ? codeCfg.manual !== false : true;
+  const includeDeptInCode = codeCfg ? !!codeCfg.incDept : true;
+  const deliveryChannels: string[] = Array.isArray(loginCfg?.channels) ? loginCfg.channels : [];
+  const mobileInviteOn = deliveryChannels.includes('SMS') || deliveryChannels.includes('WhatsApp');
+  const smsInviteOn = deliveryChannels.includes('SMS');
+  const inviteSections: string[] = Array.isArray(inviteCfg?.sections) ? inviteCfg.sections : [];
+  // BUG_341: with manual override OFF the manual entry option must not be
+  // reachable — force the form back to Auto (series) mode.
+  useEffect(() => {
+    if (codeCfg && codeCfg.manual === false) {
+      setF(s => (s.idMode === 'manual' ? { ...s, idMode: 'auto' } : s));
+    }
+  }, [codeCfg]);
+
   const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const leavePolicies = useLeavePolicies();
@@ -126,26 +154,42 @@ export default function AddEmployeePage() {
   const ev = (k: string) => (e: any) => set(k)(e.target.value);
 
   const emailFmt = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(f.email.trim());
-  const RK = REQ_KEYS;
+  // BUG_346: mobile becomes mandatory when SMS / WhatsApp delivery is enabled
+  // in Settings > Login Credentials.
+  const RK = useMemo(() => (mobileInviteOn ? [...REQ_KEYS, 'mobile'] : REQ_KEYS), [mobileInviteOn]);
   const missing = RK.filter(k => !String(f[k] || '').trim());
   const bad = (k: string) => tried && !String(f[k] || '').trim();
   const filled = RK.length - missing.length;
   const valid = !missing.length && emailFmt;
 
   const plan = essPlan(f);
+  // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
+  // sections HR ticked there are exactly what the joiner must fill. Fall back
+  // to the type/branch rules until the settings load.
+  const essCardRows: [string, string][] = inviteSections.length
+    ? inviteSections.map(s => [s, 'Required'] as [string, string])
+    : (plan as [string, string][]);
+  const essNotRequested = inviteCfg
+    ? ['Personal Details', 'Contact & Address', 'Bank Details', 'Statutory (PAN / UAN)', 'Education', 'Experience', 'Documents', 'Emergency Contact', 'Family / Nominee', 'Photo'].filter(s => !inviteSections.includes(s))
+    : [];
   const mgrName = f.mgr ? f.mgr.split(' · ')[0] : '—';
   const name = `${f.first || 'First'} ${f.last || 'Last'}`;
 
-  // Auto-generate employee ID
+  // Auto-generate employee ID — BUG_342: Department participates only when
+  // Settings > Employee Code has "Include Department Code" ON; with it OFF
+  // the code needs just company + employment type.
   const empId = useMemo(() => {
     if (f.idMode === 'manual') return f.manualId.trim().toUpperCase();
     // Auto-generate based on company code + dept code + running number
-    if (!f.entity || !f.type || !f.dept) return '';
+    if (!f.entity || !f.type || (includeDeptInCode && !f.dept)) return '';
     const coCode = (f.entity || 'MQ').slice(0, 2).toUpperCase();
-    const deptCode = (f.dept || 'EMP').slice(0, 2).toUpperCase();
     const ts = Date.now().toString().slice(-4);
-    return `${coCode}-${deptCode}-${ts}`;
-  }, [f.idMode, f.manualId, f.entity, f.type, f.dept]);
+    if (includeDeptInCode) {
+      const deptCode = (f.dept || 'EMP').slice(0, 2).toUpperCase();
+      return `${coCode}-${deptCode}-${ts}`;
+    }
+    return `${coCode}-${ts}`;
+  }, [f.idMode, f.manualId, f.entity, f.type, f.dept, includeDeptInCode]);
 
   const submit = async (mode: string) => {
     setTried(true);
@@ -343,7 +387,7 @@ export default function AddEmployeePage() {
                 {f.email && emailFmt && <span className="fok"><Icon name="check" size={11} stroke={3} />Valid · invitation will be sent here</span>}
                 {!f.email && <Err show={bad('email')}>Personal email is required to send the invite</Err>}
               </Field>
-              <Field label="Mobile Number" hint="Optional · SMS invite"><input className="inp" value={f.mobile} onChange={ev('mobile')} maxLength={10} placeholder="10 digits" /></Field>
+              <Field label="Mobile Number" req={mobileInviteOn} hint={smsInviteOn ? 'Optional · SMS invite' : mobileInviteOn ? 'Required · WhatsApp invite' : 'Optional'}><input className="inp" value={f.mobile} onChange={ev('mobile')} maxLength={10} placeholder="10 digits" /></Field>
             </Grid>
           </Card>
 
@@ -442,14 +486,15 @@ export default function AddEmployeePage() {
           </Card>
 
           {/* Employee ID */}
-          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub="Generated from the series for this company, employment type and department"
-            actions={<div className="radios">{[['auto', 'Auto (series)'], ['manual', 'Enter manually']].map(([k, l]) =>
+          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={includeDeptInCode ? 'Generated from the series for this company, employment type and department' : 'Generated from the series for this company and employment type (department code is OFF in Settings)'}
+            actions={<div className="radios">{(allowManualOverride ? [['auto', 'Auto (series)'], ['manual', 'Enter manually']] : [['auto', 'Auto (series)']]).map(([k, l]) =>
               <span key={k} className={`rad ${f.idMode === k ? 'on' : ''}`} onClick={() => set('idMode')(k)}><i />{l}</span>)}</div>}>
+            {!allowManualOverride && <div className="info-b" style={{ marginBottom: 12 }}><Icon name="lock" size={14} /><div>Manual entry is disabled — Settings &gt; Employee Code has "Allow manual override" OFF.</div></div>}
             {f.idMode === 'auto' && !empId ? (
               <div className="idg-wait">
                 <Icon name="info" size={15} />
                 <div><b>ID is generated once these are selected</b>
-                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ['Department', f.dept]].map(([l, v]) =>
+                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ...(includeDeptInCode ? [['Department', f.dept]] : [])].map(([l, v]) =>
                     <span key={l} className={v ? 'ok' : ''}><Icon name={v ? 'check' : 'clock'} size={11} stroke={2.6} />{l}</span>)}</div></div>
               </div>
             ) : f.idMode === 'manual' ? (
@@ -651,8 +696,11 @@ export default function AddEmployeePage() {
               <div className="bar"><i style={{ width: `${filled / RK.length * 100}%` }} /></div>
             </div>
           </Card>
-          <Card title="Employee completes in ESS" sub={f.type ? `Based on ${f.type}${f.branch ? ' · ' + f.branch : ''}` : 'Rules apply once type & location are set'}>
-            <div className="ess-plan">{plan.map(([s, r]: any) => <div key={s}><span>{s}</span><Badge tone={r === 'Required' ? 'green' : r === 'Optional' ? 'blue' : 'gray'}>{r}</Badge></div>)}</div>
+          <Card title="Employee completes in ESS" sub={inviteSections.length ? `From Settings > Invite — ${inviteSections.length} section${inviteSections.length === 1 ? '' : 's'} the joiner fills` : (f.type ? `Based on ${f.type}${f.branch ? ' · ' + f.branch : ''}` : 'Rules apply once type & location are set')}>
+            <div className="ess-plan">{essCardRows.map(([s, r]: any) => <div key={s}><span>{s}</span><Badge tone={r === 'Required' ? 'green' : r === 'Optional' ? 'blue' : 'gray'}>{r}</Badge></div>)}</div>
+            {inviteSections.length > 0 && essNotRequested.length > 0 && (
+              <div className="muted xs" style={{ marginTop: 10 }}>Not requested: {essNotRequested.join(', ')}</div>
+            )}
             <div className="info-b mt16"><Icon name="lock" size={15} /><div>Employee ID, joining date, department and reporting manager stay HR-controlled. The employee sees them read-only.</div></div>
           </Card>
           <Card title="Who fills what" sub="Segregated as per the design document">
@@ -694,7 +742,7 @@ export default function AddEmployeePage() {
       <Modal open={!!done} onClose={() => setDone(null)} w={620} title="Employee created" sub={done && `${done.name} · ${done.id}`}
         footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
         {done && <div className="send-prog">
-          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${plan.filter((p: any) => p[1] === 'Required').length} sections required`]].map(([l, ic, s], i) =>
+          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${essCardRows.filter((p: any) => p[1] === 'Required').length} sections required`]].map(([l, ic, s], i) =>
             <div key={l} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} /></div>)}
 
           {/* BUG-09: Show generated credentials */}

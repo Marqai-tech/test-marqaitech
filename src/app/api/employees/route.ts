@@ -1753,7 +1753,34 @@ export async function POST(request: Request) {
       //   create a secure expiring token for the onboarding portal.
       // When 'schedule': same but the email is queued for later (cron picks it up).
       // When 'later' or not set: no invitation is sent.
-      const sendInvitation = String(body.sendInvitation || body.invite || 'later').toLowerCase();
+      const sendInvitationRaw = String(body.sendInvitation || body.invite || 'later').toLowerCase();
+      // ── BUG_339: Settings > Invite → mode "Auto" sends the onboarding invite
+      // automatically as soon as HR saves the employee (HR's "Don't send yet"
+      // no longer suppresses it; an explicit schedule stays scheduled).
+      // ── BUG_338: Settings > Login Credentials → "Send credentials: On employee
+      // creation" delivers the credentials email even when HR chose
+      // "Don't send yet" — the settings are the source of truth.
+      const inviteModeAuto = (empRules as any)?.invite?.mode === 'Auto';
+      const credOnCreation = (empRules as any)?.loginCredentials?.sendWhen === 'On employee creation';
+      let sendInvitation = sendInvitationRaw;
+      if (inviteModeAuto && sendInvitationRaw === 'later') sendInvitation = 'now';
+      else if (sendInvitationRaw === 'later' && credOnCreation) sendInvitation = 'now';
+      // ── BUG_338: temporary password validity from Login Credentials settings
+      // ("24 hours" / "48 hours" / "7 days") — the invite/credentials link must
+      // not outlive the configured temp password window.
+      const validityHoursOf = (v: unknown): number | null => {
+        const m = String(v || '').match(/(\d+)\s*(hour|day)/i);
+        if (!m) return null;
+        const n = parseInt(m[1], 10);
+        return m[2].toLowerCase() === 'day' ? n * 24 : n;
+      };
+      const tempValidityHours = validityHoursOf((empRules as any)?.loginCredentials?.tempValidity);
+      const inviteExpiryDays =
+        Number((empRules as any)?.invite?.expiryDays) > 0 ? Number((empRules as any).invite.expiryDays) : 7;
+      const credentialExpiryDays =
+        tempValidityHours && tempValidityHours > 0
+          ? Math.max(1, Math.min(inviteExpiryDays, Math.ceil(tempValidityHours / 24)))
+          : inviteExpiryDays;
       let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string } | null = null;
       let invitationError: string | null = null;
       if ((sendInvitation === 'now' || sendInvitation === 'schedule') && isAuthed && decodedUserId) {
@@ -1826,6 +1853,11 @@ export async function POST(request: Request) {
                   role: role || 'employee',
                   tenantId: userTenantId,
                   status: 'active',
+                  // BUG_340: the employee has not filled their ESS details yet —
+                  // gate the first login to /complete-profile so they see the
+                  // sections to fill (personal, address, bank, documents …).
+                  // /api/profile/complete flips it back to true on submit.
+                  profileCompleted: false,
                 },
               });
               userAccount = newUser;
@@ -1853,7 +1885,7 @@ export async function POST(request: Request) {
           const { token, expiresAt } = await createInvitation(db, employee.id, {
             sentById: decodedUserId,
             sentByName: decodedEmail || null,
-            expiryDays: 7,
+            expiryDays: credentialExpiryDays,
             emailTarget: personalEmail || email || undefined,
           });
 
@@ -1914,7 +1946,7 @@ export async function POST(request: Request) {
 </table>
 </td></tr>
 </table>
-<p style="font-size:13px;color:#64748b;margin:16px 0 8px;"><strong>Onboarding Link (valid for 7 days):</strong></p>
+<p style="font-size:13px;color:#64748b;margin:16px 0 8px;"><strong>Onboarding Link (valid for ${credentialExpiryDays} day${credentialExpiryDays === 1 ? '' : 's'}${tempValidityHours ? ` · temporary password valid ${(empRules as any)?.loginCredentials?.tempValidity}` : ''}):</strong></p>
 <p style="font-size:13px;"><a href="${onboardingLink}" style="color:#10b981;word-break:break-all;">${onboardingLink}</a></p>
 <p style="font-size:13px;color:#64748b;margin:12px 0 8px;"><strong>Login URL:</strong></p>
 <p style="font-size:13px;"><a href="${loginUrl}" style="color:#10b981;">${loginUrl}</a></p>

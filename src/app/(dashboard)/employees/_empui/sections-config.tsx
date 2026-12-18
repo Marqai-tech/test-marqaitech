@@ -69,7 +69,16 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   const u = (k: keyof EmployeeCodeSection, v: any) => ctx.upd('employee_code', { ...c, [k]: v })
   const departments = ctx.departments
   const dcode = deptCodeOf(c.dept, departments)
-  const startN = Math.max(1, parseInt(c.start || '1', 10) || 1)
+  // BUG_343: the "Live preview · next code" must continue from the LAST ISSUED
+  // number of the active series (Existing Series shows e.g. Last Issued
+  // MQ-048 → the preview's next code must be MQ-049), not restart from the
+  // configured Starting Number.
+  const activeSeries: SeriesRow | undefined = ctx.series.find(s => s.isActive) || ctx.series[0]
+  const startN = Math.max(
+    parseInt(c.start || '1', 10) || 1,
+    (activeSeries?.lastIssuedNumber ?? 0) + 1,
+    1,
+  )
   const tooLong = String(c.start).length > c.digits
 
   const build = (n: number) => buildCode(c, c.dept, n, departments)

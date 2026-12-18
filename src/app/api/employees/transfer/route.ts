@@ -23,6 +23,9 @@ async function ensureTransferSchema(db: any) {
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "notificationHistory" JSONB`,
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "approvalHistory" JSONB`,
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "currentApprovalLevel" INTEGER NOT NULL DEFAULT 0`,
+    // Promotion with transfer — full promotion payload (grade, CTC, reason,
+    // letter/notification flags) stored on the request row.
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "promotionDetails" JSONB`,
     `CREATE INDEX IF NOT EXISTS "Transfer_employee_pending_idx" ON "Transfer"("employeeId", "status")`,
   ];
   for (const sql of statements) { try { await db.$executeRawUnsafe(sql); } catch { /* older databases are upgraded lazily */ } }
@@ -83,6 +86,7 @@ export async function GET(request: Request) {
         `CREATE TABLE IF NOT EXISTS "Transfer" ("id" TEXT NOT NULL, "employeeId" TEXT NOT NULL, "fromDepartmentId" TEXT, "toDepartmentId" TEXT, "fromDesignationId" TEXT, "toDesignationId" TEXT, "fromBranchId" TEXT, "toBranchId" TEXT, "transferDate" TIMESTAMP(3), "transferType" TEXT, "reason" TEXT, "reportingManagerId" TEXT, "comments" TEXT, "status" TEXT NOT NULL DEFAULT 'pending', "submittedById" TEXT, "approvedById" TEXT, "approvedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), CONSTRAINT "Transfer_pkey" PRIMARY KEY ("id"))`,
         `CREATE INDEX IF NOT EXISTS "Transfer_employeeId_idx" ON "Transfer"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Transfer_status_idx" ON "Transfer"("status")`,
+        `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "promotionDetails" JSONB`,
       ];
       for (const sql of syncStatements) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
@@ -173,6 +177,7 @@ export async function GET(request: Request) {
       approverId: r.approverId || r.approvedById || null,
       decisionDate: r.decisionDate || r.approvedAt || null,
       rejectionReason: r.rejectionReason || null,
+      promotionDetails: r.promotionDetails || null,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     }));
@@ -247,7 +252,16 @@ export async function POST(request: Request) {
       reason,
       reportingManager,
       comments,
+      promotionDetails,
     } = body;
+
+    // ─── Promotion with transfer ───
+    // A promotion submitted by HR is applied to the employee record right
+    // away (no approval queue): the Transfer row is stored as 'approved' and
+    // designation / department / branch / manager / grade / CTC are updated
+    // on the Employee record so every module reflects the promotion.
+    const isPromotion = String(transferType || body.type || '').trim() === 'Promotion with transfer';
+    const promotion = promotionDetails && typeof promotionDetails === 'object' ? promotionDetails : null;
 
     if (!employeeId) {
       return NextResponse.json(
@@ -255,22 +269,34 @@ export async function POST(request: Request) {
         { status: 400, headers: corsHeaders() }
       );
     }
-    if (!newDepartment) {
+    if (!isPromotion && !newDepartment) {
       return NextResponse.json(
         { error: 'New Department is required' },
         { status: 400, headers: corsHeaders() }
       );
     }
-    if (!reportingManager) {
+    if (!isPromotion && !reportingManager) {
       return NextResponse.json(
         { error: 'Please select a Reporting Manager before submitting the transfer request.' },
         { status: 400, headers: corsHeaders() }
       );
     }
+    if (isPromotion) {
+      const hasChange = !!(newDesignation || newDepartment || newLocation || reportingManager || promotion?.newGrade || promotion?.revisedCtc);
+      if (!hasChange) {
+        return NextResponse.json(
+          { error: 'Select at least one change for the promotion — designation, grade, department, branch, reporting manager or revised CTC.' },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+    }
     const employee = await db.employee.findUnique({ where: { id: employeeId }, select: { id: true, firstName: true, lastName: true, email: true, userId: true, reportingManagerId: true } });
     if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404, headers: corsHeaders() });
-    const manager = await db.employee.findUnique({ where: { id: reportingManager }, select: { id: true } }).catch(() => null);
-    if (!manager) return NextResponse.json({ error: 'Selected Reporting Manager is invalid.' }, { status: 400, headers: corsHeaders() });
+    let manager: { id: string } | null = null;
+    if (reportingManager) {
+      manager = await db.employee.findUnique({ where: { id: reportingManager }, select: { id: true } }).catch(() => null);
+      if (!manager) return NextResponse.json({ error: 'Selected Reporting Manager is invalid.' }, { status: 400, headers: corsHeaders() });
+    }
 
     // ─── Inline schema-sync for Transfer table ───
     try {
@@ -278,6 +304,7 @@ export async function POST(request: Request) {
         `CREATE TABLE IF NOT EXISTS "Transfer" ("id" TEXT NOT NULL, "employeeId" TEXT NOT NULL, "fromDepartmentId" TEXT, "toDepartmentId" TEXT, "fromDesignationId" TEXT, "toDesignationId" TEXT, "fromBranchId" TEXT, "toBranchId" TEXT, "transferDate" TIMESTAMP(3), "transferType" TEXT, "reason" TEXT, "reportingManagerId" TEXT, "comments" TEXT, "status" TEXT NOT NULL DEFAULT 'pending', "submittedById" TEXT, "approvedById" TEXT, "approvedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), CONSTRAINT "Transfer_pkey" PRIMARY KEY ("id"))`,
         `CREATE INDEX IF NOT EXISTS "Transfer_employeeId_idx" ON "Transfer"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Transfer_status_idx" ON "Transfer"("status")`,
+        `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "promotionDetails" JSONB`,
       ];
       for (const sql of syncStatements) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
@@ -292,21 +319,22 @@ export async function POST(request: Request) {
 
     const transferId = `trf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const submittedById = decoded.userId as string;
+    const now = new Date();
 
-    // Insert the transfer record
+    // Insert the transfer record — promotions are stored as 'approved'
+    // (applied by HR on submit); regular transfers stay 'pending'.
     try {
-      await db.$executeRawUnsafe(
-        `INSERT INTO "Transfer"
-           ("id", "employeeId", "fromDepartmentId", "toDepartmentId",
-            "fromDesignationId", "toDesignationId", "fromBranchId", "toBranchId",
-            "transferDate", "transferType", "reason", "reportingManagerId",
-            "comments", "status", "submittedById", "createdAt", "updatedAt")
-         VALUES
-           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', $14, NOW(), NOW())`,
+      const cols: string[] = [
+        '"id"', '"employeeId"', '"fromDepartmentId"', '"toDepartmentId"',
+        '"fromDesignationId"', '"toDesignationId"', '"fromBranchId"', '"toBranchId"',
+        '"transferDate"', '"transferType"', '"reason"', '"reportingManagerId"',
+        '"comments"', '"status"', '"submittedById"',
+      ];
+      const vals: unknown[] = [
         transferId,
         employeeId,
         currentDepartment || null,
-        newDepartment,
+        newDepartment || null,
         currentDesignation || null,
         newDesignation || null,
         currentLocation || null,
@@ -316,7 +344,21 @@ export async function POST(request: Request) {
         sanitizeMultiLineText(reason, 2000) || null,
         reportingManager || null,
         sanitizeMultiLineText(comments, 5000) || null,
+        isPromotion ? 'approved' : 'pending',
         submittedById,
+      ];
+      if (isPromotion) {
+        cols.push('"approvedById"', '"approverId"', '"approvedAt"', '"decisionDate"', '"currentApprovalLevel"', '"approvalHistory"', '"promotionDetails"');
+        vals.push(
+          submittedById, submittedById, now, now, 1,
+          JSON.stringify([{ action: 'approve', actorId: submittedById, role: String((decoded as any).role || ''), level: 0, decisionDate: now.toISOString(), note: 'Promotion with transfer — applied by HR on submission' }]),
+          JSON.stringify(promotion || {}),
+        );
+      }
+      const placeholders = vals.map((_, i) => `$${i + 1}`).join(', ');
+      await db.$executeRawUnsafe(
+        `INSERT INTO "Transfer" (${cols.join(', ')}, "createdAt", "updatedAt") VALUES (${placeholders}, NOW(), NOW())`,
+        ...vals,
       );
     } catch (insertErr) {
       console.error('[Transfer POST] insert failed:', insertErr);
@@ -324,6 +366,65 @@ export async function POST(request: Request) {
         { error: 'Failed to create transfer record', details: String(insertErr) },
         { status: 500, headers: corsHeaders() }
       );
+    }
+
+    // ─── Promotion: apply the new assignment to the employee record now ───
+    let employeeUpdateOk = false;
+    if (isPromotion) {
+      try {
+        const empData: Record<string, unknown> = {};
+        if (newDepartment) empData.departmentId = newDepartment;
+        if (newDesignation) empData.designationId = newDesignation;
+        if (newLocation) empData.branchId = newLocation;
+        if (reportingManager) empData.reportingManagerId = reportingManager;
+        if (promotion?.costCenter) empData.costCenter = String(promotion.costCenter);
+        const revisedCtc = parseFloat(promotion?.revisedCtc);
+        if (promotion?.applyCtc !== false && promotion?.salaryRevision === 'Yes' && !isNaN(revisedCtc) && revisedCtc > 0) {
+          empData.salary = revisedCtc;
+        }
+        try {
+          if (Object.keys(empData).length > 0) {
+            await db.employee.update({ where: { id: employeeId }, data: empData });
+          }
+          employeeUpdateOk = true;
+        } catch (prismaErr) {
+          console.warn('[Transfer POST] Prisma employee.update failed, trying RAW SQL fallback:', prismaErr instanceof Error ? prismaErr.message : prismaErr);
+          const sets: string[] = [];
+          const params: unknown[] = [];
+          let pIdx = 1;
+          const colsMap: Array<[string, unknown]> = [
+            ['departmentId', empData.departmentId],
+            ['designationId', empData.designationId],
+            ['branchId', empData.branchId],
+            ['reportingManagerId', empData.reportingManagerId],
+            ['costCenter', empData.costCenter],
+            ['salary', empData.salary],
+          ];
+          for (const [col, val] of colsMap) {
+            if (val !== null && val !== undefined) {
+              sets.push(`"${col}" = $${pIdx++}`);
+              params.push(val);
+            }
+          }
+          if (sets.length > 0) {
+            params.push(employeeId);
+            await db.$executeRawUnsafe(`UPDATE "Employee" SET ${sets.join(', ')}, "updatedAt" = NOW() WHERE "id" = $${pIdx}`, ...params);
+          }
+          employeeUpdateOk = true;
+        }
+        // Grade lives in a lazily-added raw column (not in the Prisma schema) —
+        // ensure it exists, then update it directly.
+        if (promotion?.newGrade) {
+          try {
+            await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "grade" TEXT`);
+            await db.$executeRawUnsafe(`UPDATE "Employee" SET "grade" = $1, "updatedAt" = NOW() WHERE "id" = $2`, String(promotion.newGrade), employeeId);
+          } catch (gradeErr) {
+            console.warn('[Transfer POST] grade update skipped:', gradeErr);
+          }
+        }
+      } catch (empErr) {
+        console.error('[Transfer POST] Promotion employee update failed:', empErr);
+      }
     }
 
     // Fetch the inserted row + employee info for the response
@@ -354,12 +455,16 @@ export async function POST(request: Request) {
         }).catch(() => []);
 
         const empName = transferRow ? `${transferRow.firstName || ''} ${transferRow.lastName || ''}`.trim() : 'an employee';
+        const adminTitle = isPromotion ? 'Promotion Applied' : 'New Transfer Request Submitted';
+        const adminMsg = isPromotion
+          ? `A promotion with transfer was applied for ${empName}. The employee record has been updated${promotion?.generateLetter ? ' and a promotion letter was requested' : ''}.`
+          : `A transfer request has been submitted for ${empName}. Please review and approve/reject.`;
         for (const admin of adminUsers) {
           const notif = await createNotification({
             tenantId,
             userId: admin.id,
-            title: 'New Transfer Request Submitted',
-            message: `A transfer request has been submitted for ${empName}. Please review and approve/reject.`,
+            title: adminTitle,
+            message: adminMsg,
             type: 'info',
             category: 'employee_lifecycle',
             link: '/employees/transfer',
@@ -367,10 +472,10 @@ export async function POST(request: Request) {
           if (admin.email && notif?.id) {
             try {
               const html = await buildBrandedEmailForTenant(tenantId, {
-                title: 'New Transfer Request Submitted',
-                bodyText: `A transfer request has been submitted for ${empName}. Please review it in Employee > Transfer.`,
+                title: adminTitle,
+                bodyText: isPromotion ? adminMsg : `A transfer request has been submitted for ${empName}. Please review it in Employee > Transfer.`,
               });
-              await sendNotificationEmail(db, tenantId, notif, admin.email, 'New Transfer Request Submitted', html);
+              await sendNotificationEmail(db, tenantId, notif, admin.email, adminTitle, html);
             } catch { /* non-fatal */ }
           }
         }
@@ -381,14 +486,16 @@ export async function POST(request: Request) {
 
     // Notify the employee's reporting manager if specified
     try {
-      if (reportingManager && configuredTransfer.notifyReportingManager) {
+      if (reportingManager && (isPromotion ? promotion?.notifyManager !== false : configuredTransfer.notifyReportingManager)) {
         const tenantId = (decoded as any).tenantId;
         if (tenantId) {
           await createNotification({
             tenantId,
             userId: reportingManager,
-            title: 'Transfer Request Requires Your Review',
-            message: `A transfer request has been submitted for an employee reporting to you. Please review.`,
+            title: isPromotion ? 'Promotion Applied for Your Reportee' : 'Transfer Request Requires Your Review',
+            message: isPromotion
+              ? `A promotion with transfer was applied for an employee reporting to you. Their record has been updated.`
+              : `A transfer request has been submitted for an employee reporting to you. Please review.`,
             type: 'info',
             category: 'employee_lifecycle',
             link: '/employees/transfer',
@@ -404,23 +511,37 @@ export async function POST(request: Request) {
       await db.auditLog.create({
         data: {
           userId: submittedById,
-          action: 'CREATE_TRANSFER_REQUEST',
+          action: isPromotion ? 'APPLY_PROMOTION_TRANSFER' : 'CREATE_TRANSFER_REQUEST',
           module: 'employees',
-          details: `Created transfer request for employee ${employeeId} → dept ${newDepartment}, desg ${newDesignation || 'N/A'}, branch ${newLocation || 'N/A'}`,
+          details: isPromotion
+            ? `Promotion with transfer applied for employee ${employeeId} → desg ${newDesignation || 'N/A'}, grade ${promotion?.newGrade || 'N/A'}, dept ${newDepartment || 'unchanged'}, branch ${newLocation || 'unchanged'}, revised CTC ${promotion?.revisedCtc || 'N/A'} (employee record updated: ${employeeUpdateOk})`
+            : `Created transfer request for employee ${employeeId} → dept ${newDepartment}, desg ${newDesignation || 'N/A'}, branch ${newLocation || 'N/A'}`,
         },
       });
     } catch { /* non-critical */ }
 
     if (employee.userId || employee.email) {
-      await notifyTransfer(db, String((decoded as any).tenantId || ''), employee.userId, employee.email,
-        'Transfer Request Submitted',
-        `Your transfer request for ${new Date(transferDate || new Date()).toLocaleDateString('en-IN')} was submitted and is pending approval.`).catch(() => {});
+      if (isPromotion) {
+        const promotedTo = promotion?.designationTitle || 'a new role';
+        const effTxt = new Date(transferDate || new Date()).toLocaleDateString('en-IN');
+        await notifyTransfer(db, String((decoded as any).tenantId || ''), employee.userId, employee.email,
+          'Promotion Applied',
+          `Congratulations! Your promotion to ${promotedTo} is effective ${effTxt}. Your employee record has been updated${promotion?.salaryRevision === 'Yes' && promotion?.revisedCtc ? ' with your revised CTC' : ''}.`).catch(() => {});
+      } else {
+        await notifyTransfer(db, String((decoded as any).tenantId || ''), employee.userId, employee.email,
+          'Transfer Request Submitted',
+          `Your transfer request for ${new Date(transferDate || new Date()).toLocaleDateString('en-IN')} was submitted and is pending approval.`).catch(() => {});
+      }
     }
 
     return NextResponse.json(
       {
         success: true,
-        message: 'Transfer request submitted successfully. HR/Admin has been notified for approval.',
+        message: isPromotion
+          ? (employeeUpdateOk
+            ? 'Promotion applied — employee record updated with the new details'
+            : 'Promotion recorded, but the employee record could not be updated. Please edit the employee manually or retry.')
+          : 'Transfer request submitted successfully. HR/Admin has been notified for approval.',
         transfer: {
           id: transferId,
           employeeId,
@@ -431,7 +552,8 @@ export async function POST(request: Request) {
           transferDate,
           transferType: transferType || configuredTransfer.defaultTransferType,
           reason: reason || '',
-          status: 'pending',
+          promotionDetails: promotion,
+          status: isPromotion ? 'approved' : 'pending',
           createdAt: new Date().toISOString(),
         },
       },
