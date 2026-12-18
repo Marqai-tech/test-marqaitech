@@ -1003,6 +1003,37 @@ export async function POST(request: Request) {
         }
       }
     }
+    // ─── Keep the code-series pointer in sync (2026-12-18) ───
+    // The Add Employee form previews the next code from the series and
+    // submits it. nextEmployeeCode (server generation) already advances
+    // lastIssuedNumber, but when the CLIENT supplies the series-formatted
+    // ID the pointer used to stay behind — so Employee Settings' live
+    // preview kept showing an already-issued code as "next". Whenever the
+    // resolved code belongs to one of the tenant's series, advance that
+    // series' pointer so it never falls behind the codes actually issued.
+    if (resolvedEmployeeId && decodedTenantId) {
+      try {
+        const seriesRows = await (db as any).employeeCodeSeries.findMany({
+          where: { tenantId: decodedTenantId },
+        }).catch(() => []);
+        for (const s of (seriesRows as any[]) || []) {
+          if (!s?.prefix || !String(resolvedEmployeeId).startsWith(s.prefix)) continue;
+          const sep = s.separator || '-';
+          const rest = String(resolvedEmployeeId).slice(s.prefix.length);
+          if (sep && !rest.startsWith(sep)) continue;
+          const m = rest.match(/(\d+)\s*$/);
+          if (!m) continue;
+          const num = parseInt(m[1], 10);
+          const cur = s.lastIssuedNumber || 0;
+          if (Number.isFinite(num) && num > cur) {
+            await (db as any).employeeCodeSeries.update({
+              where: { id: s.id },
+              data: { lastIssuedNumber: num, lastIssuedCode: resolvedEmployeeId },
+            }).catch(() => null);
+          }
+        }
+      } catch { /* non-fatal pointer sync */ }
+    }
     // Write resolved values back into body so the destructuring below picks them up
     (body as any).employeeId = resolvedEmployeeId;
     (body as any).departmentId = finalDepartmentId || resolvedDepartmentId;
