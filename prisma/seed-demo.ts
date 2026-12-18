@@ -413,12 +413,12 @@ async function main() {
 
   // ── 10. LEAVE TYPES ──
   const leaveTypes = await Promise.all([
-    prisma.leaveType.create({ data: { name: 'Casual Leave', code: 'CL', description: 'Casual leave for personal matters', defaultDays: 12, isPaid: true, carryForward: true, maxCarryForward: 3, status: 'active' } }),
-    prisma.leaveType.create({ data: { name: 'Sick Leave', code: 'SL', description: 'Sick leave for medical reasons', defaultDays: 10, isPaid: true, carryForward: false, status: 'active' } }),
-    prisma.leaveType.create({ data: { name: 'Earned Leave', code: 'EL', description: 'Earned/privilege leave', defaultDays: 15, isPaid: true, carryForward: true, maxCarryForward: 5, status: 'active' } }),
-    prisma.leaveType.create({ data: { name: 'Maternity Leave', code: 'ML', description: 'Maternity leave as per policy', defaultDays: 180, isPaid: true, carryForward: false, status: 'active' } }),
-    prisma.leaveType.create({ data: { name: 'Paternity Leave', code: 'PL', description: 'Paternity leave as per policy', defaultDays: 15, isPaid: true, carryForward: false, status: 'active' } }),
-    prisma.leaveType.create({ data: { name: 'Compensatory Off', code: 'CO', description: 'Compensatory off for working on holidays', defaultDays: 1, isPaid: true, carryForward: true, maxCarryForward: 2, status: 'active' } }),
+    prisma.leaveType.create({ data: { name: 'Casual Leave', code: 'CL', description: 'Casual leave for personal matters', defaultDays: 12, isPaid: true, carryForward: true, maxCarryForward: 3, status: 'active', companyId: tcg.id } }),
+    prisma.leaveType.create({ data: { name: 'Sick Leave', code: 'SL', description: 'Sick leave for medical reasons', defaultDays: 10, isPaid: true, carryForward: false, status: 'active', companyId: tcg.id } }),
+    prisma.leaveType.create({ data: { name: 'Earned Leave', code: 'EL', description: 'Earned/privilege leave', defaultDays: 15, isPaid: true, carryForward: true, maxCarryForward: 5, status: 'active', companyId: tcg.id } }),
+    prisma.leaveType.create({ data: { name: 'Maternity Leave', code: 'ML', description: 'Maternity leave as per policy', defaultDays: 180, isPaid: true, carryForward: false, status: 'active', companyId: tcg.id } }),
+    prisma.leaveType.create({ data: { name: 'Paternity Leave', code: 'PL', description: 'Paternity leave as per policy', defaultDays: 15, isPaid: true, carryForward: false, status: 'active', companyId: tcg.id } }),
+    prisma.leaveType.create({ data: { name: 'Compensatory Off', code: 'CO', description: 'Compensatory off for working on holidays', defaultDays: 1, isPaid: true, carryForward: true, maxCarryForward: 2, status: 'active', companyId: tcg.id } }),
   ]);
   console.log(`  ✓ Created ${leaveTypes.length} leave types`);
 

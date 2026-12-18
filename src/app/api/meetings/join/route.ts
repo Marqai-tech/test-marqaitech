@@ -8,6 +8,7 @@ import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
   absoluteAvatarUrl,
+  joinUrlForClient,
 } from '@/lib/mirotalk';
 
 /**
@@ -114,7 +115,9 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json({
-      joinUrl,
+      // Relative (/join?...) when the SFU is loopback (proxied by rewrites);
+      // absolute https URL in production where the SFU has a public host.
+      joinUrl: joinUrlForClient(joinUrl),
       room: targetRoom,
       presenter,
       name: fullName,

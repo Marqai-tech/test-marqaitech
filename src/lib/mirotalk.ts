@@ -1,3 +1,5 @@
+import { createHash } from 'crypto';
+
 /**
  * Server-side MiroTalk SFU client — self-hosted video meeting server
  * (miroslavpejic85/mirotalksfu, docker, port 3010, mediasoup UDP relay).
@@ -25,6 +27,18 @@
  */
 
 /* ─── Configuration ─── */
+
+/**
+ * Deterministic per-identity room password (non-empty, ≤ 36 chars) carried in
+ * the join JWT. The MiroTalk SFU requires a non-empty password inside the
+ * token (Validator.isValidPassword) and — with HOST_USERS_FROM_DB=true —
+ * re-validates the username against the HRMS /api/meetings/verify-user
+ * endpoint, so the password value itself is a format placeholder, not a
+ * shared credential.
+ */
+function roomPasswordFor(identity: string): string {
+  return createHash('sha256').update(`hrms-room:${identity}`).digest('hex').slice(0, 32);
+}
 
 export function mirotalkConfigured(): boolean {
   return Boolean(process.env.MIROTALK_URL && process.env.MIROTALK_API_KEY);
@@ -76,6 +90,8 @@ export interface MiroTalkJoinOptions {
 interface MiroTalkJoinResponse {
   status?: string;
   room?: string;
+  /** Upstream MiroTalk SFU (v2.x) REST API response field. */
+  join?: string;
   meetingURL?: string;
   joinURL?: string;
   url?: string;
@@ -89,7 +105,16 @@ interface MiroTalkJoinResponse {
  */
 export async function mintMiroTalkJoinUrl(opts: MiroTalkJoinOptions): Promise<string | null> {
   if (!mirotalkConfigured()) {
-    console.error('[mirotalk] MIROTALK_URL / MIROTALK_API_KEY are not configured');
+    const missing = [
+      ...(process.env.MIROTALK_URL ? [] : ['MIROTALK_URL']),
+      ...(process.env.MIROTALK_API_KEY ? [] : ['MIROTALK_API_KEY']),
+    ];
+    console.error(
+      `[MiroTalk] Video meeting server not configured — missing env var(s): ${missing.join(', ') || 'unknown'}. ` +
+        `Set MIROTALK_URL (e.g. http://localhost:3010 locally, https://sfu.your-domain.com in production) ` +
+        `and MIROTALK_API_KEY (must equal API_KEY_SECRET in mirotalk/.env) in the backend .env / Vercel Environment Variables, ` +
+        `then restart/redeploy.`,
+    );
     return null;
   }
 
@@ -104,14 +129,18 @@ export async function mintMiroTalkJoinUrl(opts: MiroTalkJoinOptions): Promise<st
     notify: 'true',
     token: {
       username: opts.email || opts.name || 'guest',
-      password: opts.roomPassword || '',
+      // Must be non-empty (SFU Validator.isValidPassword); identity is
+      // re-verified server-side via /api/meetings/verify-user.
+      password: opts.roomPassword || roomPasswordFor(opts.email || opts.name || 'guest'),
       presenter: Boolean(opts.presenter),
       expire: '2h',
     },
   };
 
+  const endpoint = `${mirotalkBase()}/api/v1/join`;
+
   try {
-    const res = await fetch(`${mirotalkBase()}/api/v1/join`, {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         authorization: process.env.MIROTALK_API_KEY as string,
@@ -122,16 +151,62 @@ export async function mintMiroTalkJoinUrl(opts: MiroTalkJoinOptions): Promise<st
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
-      console.error('[mirotalk] /api/v1/join returned HTTP', res.status);
+      const detail = (await res.text().catch(() => '')).slice(0, 300);
+      console.error(
+        `[MiroTalk] POST ${endpoint} rejected: HTTP ${res.status} ${res.statusText}.` +
+          (res.status === 401 || res.status === 403
+            ? ' This usually means MIROTALK_API_KEY does not match API_KEY_SECRET in mirotalk/.env.'
+            : res.status === 404
+              ? ' Is the MiroTalk SFU API path correct (/api/v1/join)?'
+              : '') +
+          ` Response: ${detail}`,
+      );
       return null;
     }
     const data = (await res.json()) as MiroTalkJoinResponse;
-    const joinUrl = data.meetingURL || data.joinURL || data.url || null;
-    if (!joinUrl) console.error('[mirotalk] /api/v1/join response had no meeting URL:', data.error || data.status);
+    const joinUrl = data.join || data.meetingURL || data.joinURL || data.url || null;
+    if (!joinUrl) {
+      console.error(
+        `[MiroTalk] /api/v1/join response had no meeting URL. Body keys: ${Object.keys(data).join(', ') || '(empty)'} —`,
+        data,
+      );
+    }
+    else console.info(`[MiroTalk] Join URL minted for room "${opts.room}" (presenter=${Boolean(opts.presenter)}).`);
     return joinUrl;
   } catch (err) {
-    console.error('[mirotalk] /api/v1/join request failed:', err);
+    const cause = (err as { cause?: { code?: string } })?.cause?.code;
+    const code = cause || (err as { code?: string }).code || 'NETWORK_ERROR';
+    console.error(
+      `[MiroTalk] Cannot reach the video meeting server: ${code} — POST ${endpoint} failed.` +
+        (code === 'ECONNREFUSED'
+          ? ' Is the MiroTalk SFU running on that URL? Locally start it with: cd mirotalk && docker compose up -d (or node app/src/Server.js from a source checkout).'
+          : '' ) +
+        ` Detail: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return null;
+  }
+}
+
+/**
+ * Convert a minted SFU join URL for CLIENT (browser) use.
+ *
+ * - Production (public SFU host, e.g. https://sfu.your-domain.com): return the
+ *   URL unchanged — the browser loads the meeting straight from the SFU.
+ * - Local dev / sandbox (MIROTALK_URL = http://localhost:3010): the browser
+ *   usually cannot reach the server-side loopback address, so return an
+ *   ORIGIN-RELATIVE URL (/join?...) that next.config.ts rewrites proxy to the
+ *   SFU. Same-origin iframes also avoid mixed-content blocking.
+ */
+export function joinUrlForClient(rawJoin: string): string {
+  try {
+    const base = mirotalkBase();
+    const baseHost = base ? new URL(base).hostname : '';
+    const isLoopback = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1'].includes(baseHost);
+    if (!isLoopback) return rawJoin;
+    const parsed = new URL(rawJoin);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return rawJoin;
   }
 }
 

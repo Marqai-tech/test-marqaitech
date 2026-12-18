@@ -582,13 +582,14 @@ async function main() {
   console.log('\n📋 Creating Leave Types...');
   const [casualLeave, sickLeave, paidLeave] = await Promise.all([
     prisma.leaveType.create({
-      data: { name: 'Casual Leave', code: 'CL', description: 'Casual leave for personal matters', defaultDays: 12, isPaid: true, carryForward: true, maxCarryForward: 3, status: 'active' },
+      // LeaveType became company-scoped — attach to the primary (TCG) company.
+      data: { name: 'Casual Leave', code: 'CL', description: 'Casual leave for personal matters', defaultDays: 12, isPaid: true, carryForward: true, maxCarryForward: 3, status: 'active', companyId: tcg.id },
     }),
     prisma.leaveType.create({
-      data: { name: 'Sick Leave', code: 'SL', description: 'Sick leave for medical reasons', defaultDays: 10, isPaid: true, carryForward: false, status: 'active' },
+      data: { name: 'Sick Leave', code: 'SL', description: 'Sick leave for medical reasons', defaultDays: 10, isPaid: true, carryForward: false, status: 'active', companyId: tcg.id },
     }),
     prisma.leaveType.create({
-      data: { name: 'Paid Leave', code: 'PL', description: 'Earned paid leave', defaultDays: 15, isPaid: true, carryForward: true, maxCarryForward: 5, status: 'active' },
+      data: { name: 'Paid Leave', code: 'PL', description: 'Earned paid leave', defaultDays: 15, isPaid: true, carryForward: true, maxCarryForward: 5, status: 'active', companyId: tcg.id },
     }),
   ]);
   console.log(`  ✓ Created 3 leave types`);

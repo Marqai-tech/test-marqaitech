@@ -9,6 +9,7 @@ import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
   mirotalkRoomBaseUrl,
+  joinUrlForClient,
 } from '@/lib/mirotalk';
 
 /**
@@ -176,7 +177,9 @@ export async function POST(request: NextRequest) {
         roomId,
         callType,
         status: call.status,
-        meetingUrl: callerJoinUrl,
+        // Relative (/join?...) when the SFU is loopback (proxied by rewrites);
+        // absolute https URL in production where the SFU has a public host.
+        meetingUrl: joinUrlForClient(callerJoinUrl),
         roomName,
         initiatorId: caller.id,
         calleeIds: reachableIds,

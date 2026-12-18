@@ -31,6 +31,22 @@ MIROTALK_API_KEY=mirotalksfu_default_secret
 `MIROTALK_API_KEY` must equal `API_KEY_SECRET` in `mirotalk/.env`.
 Restart the Next.js dev server after adding the variables.
 
+### 2b. Participant validation (required)
+
+This MiroTalk version re-validates every join token's username against an
+external user API — without the settings below each join fails with
+"Oops, Unauthorized". In `mirotalk/.env` set:
+
+```env
+HOST_USERS_FROM_DB=true
+USERS_API_ENDPOINT=http://localhost:3000/api/meetings/verify-user
+USERS_API_SECRET=<same value as API_KEY_SECRET>
+```
+
+The endpoint is provided by the HRMS backend (`POST /api/meetings/verify-user`
+— server-to-server, authenticated by the shared secret). In production point
+`USERS_API_ENDPOINT` at the public HRMS domain instead.
+
 ## 3. Production (VPS) checklist
 
 | Item | Value |
@@ -38,6 +54,9 @@ Restart the Next.js dev server after adding the variables.
 | Server ports | `3010/tcp` (HTTP API + meeting UI) and `40000-40100/udp` (WebRTC media) |
 | `ANNOUNCED_IP` | the VPS **public IPv4** (never `0.0.0.0`) |
 | `API_KEY_SECRET` | 32+ random characters; same value in HRMS `MIROTALK_API_KEY` |
+| `USERS_API_SECRET` | same value as `API_KEY_SECRET` |
+| `USERS_API_ENDPOINT` | `https://<your-hrms-domain>/api/meetings/verify-user` |
+| `HOST_USERS_FROM_DB` | `true` |
 | HTTPS | **Required.** The HRMS app is served over HTTPS on Vercel — browsers block `http://` iframes on HTTPS pages (mixed content). Terminate TLS in front of the SFU (Caddy, nginx + certbot, or a Cloudflare proxy) and set `MIROTALK_URL=https://sfu.your-domain.com` |
 
 Example Caddy reverse proxy (automatic HTTPS):
