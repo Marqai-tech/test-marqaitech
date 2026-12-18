@@ -114,6 +114,23 @@ export async function GET(request: Request) {
   });
   const employee = found ? found.employee : null;
 
+  // TEMP DIAGNOSTIC (BUG_340 live debug) — which DB handles were searched and
+  // what each says about the user/employee. Harmless extra data; remove later.
+  const _diag: Record<string, unknown> = { userId: user.id };
+  try {
+    const dbs: Array<[string, any]> = [['db', db], ['authDb', authDb], ['platform', getPlatformDb()]];
+    for (const [name, h] of dbs) {
+      if (!h) continue;
+      try {
+        const u = await h.$queryRawUnsafe('SELECT "id", "email", "profileCompleted" FROM "User" WHERE "id" = $1 LIMIT 1', user.id);
+        const e = await h.employee.findFirst({ where: { userId: user.id }, select: { id: true, employeeId: true } }).catch(() => ({ err: 'employee lookup failed' }));
+        _diag[name] = { user: u && (u as any[]).length ? (u as any[])[0] : null, employeeHit: e && (e as any).id ? true : false };
+      } catch (err: any) {
+        _diag[name] = { error: String(err).slice(0, 120) };
+      }
+    }
+  } catch { /* non-fatal */ }
+
   return NextResponse.json(
     {
       user: { id: user.id, name: user.name, email: user.email, role: user.role },
@@ -121,6 +138,7 @@ export async function GET(request: Request) {
       employee: employee
         ? { ...employee, dateOfBirth: employee.dateOfBirth ? String(employee.dateOfBirth).slice(0, 10) : null }
         : null,
+      _diag,
     },
     { headers: corsHeaders() }
   );
