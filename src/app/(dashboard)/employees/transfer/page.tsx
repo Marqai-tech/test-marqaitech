@@ -175,7 +175,10 @@ export default function TransferPage() {
         payload.promotionDetails = {
           effectiveDate: effDate,
           reason: pReason,
-          newGrade: pGrade || null,
+          // The Grade / Level row of the assignment grid feeds newAssign —
+          // read it from there (pGrade alone stayed empty and the promoted
+          // grade never reached the API).
+          newGrade: newAssign['Grade / Level'] || pGrade || null,
           currentGrade: curGrade || null,
           salaryRevision: pSalaryRev,
           currentCtc: curCtc != null ? Number(curCtc) : null,
