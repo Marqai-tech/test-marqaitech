@@ -142,7 +142,7 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
   return 2 * earthRadius * Math.asin(Math.sqrt(a));
 }
 
-async function resolvePunchGeofences(db: any, _tenantId: string | null) {
+async function resolvePunchGeofences(db: any, _tenantId: string | null, employeeId?: string | null) {
   // Geo Fencing Configuration is the ONLY source of punch fences now. The
   // former hardcoded office-pin fallback (scoped by tenant slug) silently
   // validated punches against a location nobody configured — web punches
@@ -151,8 +151,32 @@ async function resolvePunchGeofences(db: any, _tenantId: string | null) {
   // until an admin creates one from Configuration → Geo Fencing.
   const configured = await db.geofence.findMany({
     where: { isActive: true },
-    select: { name: true, centerLat: true, centerLng: true, radiusMeters: true, polygon: true },
+    select: { id: true, name: true, centerLat: true, centerLng: true, radiusMeters: true, polygon: true },
   }).catch(() => []);
+
+  /* Fence ASSIGNMENTS (Punch Configuration → Fence Matrix): once an employee
+   * has been assigned specific fences, ONLY those validate their punches
+   * (department / designation / grade scoping). No assignment → all active
+   * fences apply (the tenant-wide default, unchanged). */
+  if (employeeId) {
+    try {
+      const setting = await db.setting.findFirst({
+        where: { companyId: null, category: 'attendance', key: 'geofenceAssignments' },
+        select: { value: true },
+      });
+      if (setting?.value) {
+        const assignments = JSON.parse(setting.value) as Record<string, { fenceIds?: string[] }>;
+        const mine = assignments[employeeId]?.fenceIds;
+        if (Array.isArray(mine) && mine.length > 0) {
+          const allow = new Set(mine);
+          const filtered = configured.filter((f: { id?: string; centerLat: number; centerLng: number }) =>
+            f.id && allow.has(f.id));
+          if (filtered.length > 0) return filtered;
+        }
+      }
+    } catch { /* unassigned / malformed → fall through to all active fences */ }
+  }
+
   // Guard against degenerate seed rows (a 0,0 fence matches nobody in India
   // and only confuses the radius math) — a fence at null-island is not a fence.
   return configured.filter((f: { centerLat: number; centerLng: number }) =>
@@ -529,7 +553,7 @@ export async function POST(request: NextRequest) {
           { status: 400, headers: corsHeaders() },
         );
       }
-      const geofences = await resolvePunchGeofences(db, scope.tenantId || null);
+      const geofences = await resolvePunchGeofences(db, scope.tenantId || null, employeeId);
       if (geofences.length === 0) {
         // Geo Fencing must be configured BEFORE any web/selfie punch is
         // accepted — the punch is NOT recorded until the admin creates a

@@ -156,8 +156,13 @@ export default function GeoFencingPage() {
     const lat = Number(form.centerLat);
     const lng = Number(form.centerLng);
     const radius = Number(form.radiusMeters);
+    const isAreaFence = drawnPolygon && drawnPolygon.length >= 3;
     if (!name) { toast.error('Give the fence a name (e.g. "Bangalore HQ")'); return; }
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) { toast.error('Set a valid center — click the map to drop the pin, or use "Use my location"'); return; }
+    /* circle fences REQUIRE a center; area fences get theirs auto-derived
+     * from the traced vertices (centroid) — the field may be empty while
+     * drawing, so only enforce it for circles. */
+    if (!isAreaFence && (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0))) { toast.error('Set a valid center — click the map to drop the pin, or use "Use my location"'); return; }
+    if (isAreaFence && (!Number.isFinite(lat) || !Number.isFinite(lng))) { toast.error('Trace at least 3 vertices to define the area center'); return; }
     if (!Number.isFinite(radius) || radius < 20 || radius > 50000) { toast.error('Radius must be between 20 m and 50,000 m'); return; }
 
     setBusy('save');
@@ -278,10 +283,12 @@ export default function GeoFencingPage() {
             editingId={mode === 'edit' && editing ? editing.id : null}
             editorOpen={mode !== 'closed'}
             initialPolygon={drawnPolygon}
-            onMapClick={() => {
-              /* map click → the lat/lng fields just filled; clear any traced area */
-              setDrawnPolygon(null);
-            }}
+          onMapClick={() => {
+            /* circle-mode map click → the lat/lng fields just filled; clear
+             * any traced area (polygon clicks never reach here — they add
+             * vertices inside the editor instead) */
+            setDrawnPolygon(p => (p && p.length ? null : p));
+          }}
             onPolygonChange={ring => setDrawnPolygon(ring)}
           />
         </div>

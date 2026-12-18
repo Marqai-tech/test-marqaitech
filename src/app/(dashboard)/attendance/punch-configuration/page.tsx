@@ -190,6 +190,33 @@ export default function PunchConfigurationPage() {
   const [enrollments, setEnrollments] = useState<EnrollmentRow[]>([]);
   const [enrollBusy, setEnrollBusy] = useState<string | null>(null);
 
+  /* ── Fence Matrix (geofence assignments) state ── */
+  type FMatrixFence = { id: string; name: string; centerLat: number; centerLng: number; radiusMeters: number; polygon?: unknown };
+  const [fmFences, setFmFences] = useState<FMatrixFence[]>([]);
+  const [fmAssignments, setFmAssignments] = useState<Record<string, string[]>>({});
+  const [fmCounts, setFmCounts] = useState<Record<string, number>>({});
+  const [fmSearch, setFmSearch] = useState('');
+  const [fmBusy, setFmBusy] = useState<string | null>(null);
+  const [fmGroupBy, setFmGroupBy] = useState<'department' | 'designation' | 'grade'>('department');
+  const [fmGroupValue, setFmGroupValue] = useState('');
+  const [fmGroupFences, setFmGroupFences] = useState<Record<string, boolean>>({}); // fenceId → selected for group apply
+
+  const loadFenceMatrix = useCallback(async () => {
+    try {
+      const res = await fetch('/api/attendance/geofence-assignments', { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setFmFences(data.fences || []);
+        setFmAssignments(Object.fromEntries(
+          Object.entries(data.assignments || {}).map(([eid, a]) => [eid, (a as { fenceIds?: string[] }).fenceIds || []]),
+        ));
+        setFmCounts(data.fenceCounts || {});
+      }
+    } catch { /* the matrix section simply renders empty */ }
+  }, []);
+
+  useEffect(() => { if (loaded) loadFenceMatrix(); }, [loaded, loadFenceMatrix]);
+
   const load = useCallback(async () => {
     try {
       const [cfgRes, permRes, devRes, enrollRes] = await Promise.all([
@@ -425,6 +452,105 @@ export default function PunchConfigurationPage() {
     qr: perms.filter(p => p.qrPunchEnabled).length,
     selfie: perms.filter(p => p.selfieRequired === 'mandatory').length,
   }), [perms]);
+
+  /* ── Fence Matrix derived data ── */
+  /* departments / designations / grades on file → the group applicator options */
+  const fmGroups = useMemo(() => {
+    const by = { department: new Set<string>(), designation: new Set<string>(), grade: new Set<string>() };
+    perms.forEach(p => {
+      if (p.department) by.department.add(p.department);
+      if (p.designation) by.designation.add(p.designation);
+    });
+    // grade comes from the designation text (the dataset has no separate grade column)
+    perms.forEach(p => {
+      const g = (p.designation || '').match(/(L\d|[IVX]+)\s*(Senior|Lead|Principal|Manager|Executive|Trainee)?/i);
+      if (g) by.grade.add((p.designation || '').trim());
+    });
+    return {
+      department: [...by.department].sort(),
+      designation: [...by.designation].sort(),
+      grade: [...by.grade].sort(),
+    } as Record<string, string[]>;
+  }, [perms]);
+
+  const fmFilteredPerms = useMemo(() => {
+    const q = fmSearch.trim().toLowerCase();
+    const src = perms;
+    if (!q) return src.slice(0, 25);
+    return src.filter(p =>
+      `${p.firstName} ${p.lastName}`.toLowerCase().includes(q) ||
+      p.employeeId.toLowerCase().includes(q) ||
+      (p.department || '').toLowerCase().includes(q) ||
+      (p.designation || '').toLowerCase().includes(q) ||
+      p.email.toLowerCase().includes(q)).slice(0, 25);
+  }, [perms, fmSearch]);
+
+  const fmAssigned = perms.filter(p => (fmAssignments[p.id] || []).length > 0).length;
+
+  /* toggle one fence on one employee — optimistic, then persisted via PUT */
+  const fmToggle = async (empId: string, fenceId: string) => {
+    const current = fmAssignments[empId] || [];
+    const next = current.includes(fenceId) ? current.filter(f => f !== fenceId) : [...current, fenceId];
+    setFmAssignments(a => ({ ...a, [empId]: next }));
+    setFmBusy(`cell:${empId}:${fenceId}`);
+    try {
+      const res = await fetch('/api/attendance/geofence-assignments', {
+        method: 'PUT', headers: authHeaders(),
+        body: JSON.stringify({ employeeIds: [empId], fenceIds: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFmAssignments(a => ({ ...a, [empId]: current })); // revert
+        toast.error(String(data.error || 'Could not update the fence assignment').slice(0, 140));
+      } else {
+        toast.success(next.length === 0
+          ? `${(perms.find(p => p.id === empId)?.firstName || 'Employee')} now validates against ALL active fences`
+          : `${(perms.find(p => p.id === empId)?.firstName || 'Employee')} → ${next.length} fence${next.length > 1 ? 's' : ''}`);
+      }
+    } catch {
+      setFmAssignments(a => ({ ...a, [empId]: current }));
+      toast.error('Network error — fence assignment reverted');
+    } finally { setFmBusy(null); }
+  };
+
+  /* clear an employee's assignment → all active fences apply again */
+  const fmClearEmp = async (empId: string) => {
+    const current = fmAssignments[empId] || [];
+    if (current.length === 0) return;
+    setFmAssignments(a => ({ ...a, [empId]: [] }));
+    setFmBusy(`emp:${empId}`);
+    try {
+      const res = await fetch('/api/attendance/geofence-assignments', {
+        method: 'PUT', headers: authHeaders(),
+        body: JSON.stringify({ employeeIds: [empId], fenceIds: [] }),
+      });
+      if (!res.ok) { setFmAssignments(a => ({ ...a, [empId]: current })); toast.error('Could not clear the assignment'); }
+      else toast.success('Assignment cleared — all active fences apply');
+    } catch { setFmAssignments(a => ({ ...a, [empId]: current })); }
+    finally { setFmBusy(null); }
+  };
+
+  /* GROUP apply: assign the selected fences to EVERY employee in a
+   * department / designation / grade — the bulk path the user asked for */
+  const fmGroupApply = async () => {
+    const fenceIds = Object.entries(fmGroupFences).filter(([, on]) => on).map(([id]) => id);
+    if (!fmGroupValue) { toast.error('Pick a group value first (department / designation / grade)'); return; }
+    if (fenceIds.length === 0) { toast.error('Select at least one fence for the group'); return; }
+    setFmBusy('group');
+    try {
+      const res = await fetch('/api/attendance/geofence-assignments', {
+        method: 'PUT', headers: authHeaders(),
+        body: JSON.stringify({ groupBy: fmGroupBy, groupValue: fmGroupValue, fenceIds }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast.error(String(data.error || 'Group assignment failed').slice(0, 140)); return; }
+      toast.success(`Fences applied to ${data.appliedTo} employee(s) in ${fmGroupBy} "${fmGroupValue}"`);
+      setFmGroupFences({});
+      await loadFenceMatrix();
+    } catch { toast.error('Network error — group assignment failed'); }
+    finally { setFmBusy(null); }
+  };
+
 
   const role = (user?.role || 'tenant_admin').toLowerCase();
   const today = new Date();
@@ -771,7 +897,179 @@ export default function PunchConfigurationPage() {
         </div>
       </div>
 
-      {/* ═══ END ACTION BUTTONS ═══ */}
+      {/* ═══ FENCE MATRIX — who punches inside WHICH fence ═══ */}
+      <div className="thb-card overflow-hidden" style={{ borderColor: 'rgba(13,148,136,.35)', boxShadow: '0 8px 28px rgba(13,148,136,.12)' }}>
+        <div className="px-5 py-4 border-b border-thb-border flex items-center gap-3 flex-wrap"
+          style={{ background: 'linear-gradient(90deg,#f0fdfa,white)' }}>
+          <span className="w-10 h-10 rounded-[12px] grid place-items-center text-white shrink-0" style={{ background: 'linear-gradient(135deg,#0d9488,#0891b2)' }}>
+            <FiMapPin className="w-4.5 h-4.5" />
+          </span>
+          <div className="flex-1 min-w-[200px]">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm font-bold text-thb-text-primary m-0">Fence Matrix</h3>
+              <span className="text-[10px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-[6px] bg-teal-50 text-teal-700 border border-teal-100">Geo assignment</span>
+              <span className="text-[11px] text-thb-text-muted">
+                {fmAssigned > 0 ? `${fmAssigned} employee${fmAssigned > 1 ? 's' : ''} scoped` : 'unscoped — all active fences apply to everyone'}
+              </span>
+            </div>
+            <p className="text-[11.5px] text-thb-text-muted m-0 mt-0.5">Tick the fence(s) each employee must punch from — leave all empty and every active fence validates them (today&rsquo;s behavior). Create fences in <b>Configuration → Geo Fencing</b>.</p>
+          </div>
+          <button onClick={loadFenceMatrix} disabled={fmBusy === 'group'}
+            className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1.5 text-[11.5px] font-bold border border-teal-200 bg-white text-teal-700 hover:bg-teal-50 disabled:opacity-50">
+            <FiRefreshCw className={`w-3.5 h-3.5 ${fmBusy === 'group' ? 'animate-spin' : ''}`} /> Reload matrix
+          </button>
+        </div>
+
+        {fmFences.length === 0 ? (
+          <div className="p-8 text-center">
+            <FiMapPin className="w-6 h-6 mx-auto text-thb-text-muted/50 mb-2" />
+            <b className="block text-[13px] text-thb-text-muted">No active fences yet</b>
+            <span className="block text-[11.5px] text-thb-text-muted/80 mt-0.5">Create the office fence(s) in Configuration → Geo Fencing first; they appear here for assignment.</span>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-[300px_1fr]">
+            {/* ── left rail: fences + GROUP APPLICATOR ── */}
+            <div className="border-b lg:border-b-0 lg:border-r border-thb-border p-4 space-y-3.5 bg-slate-50/60">
+              <div className="text-[10.5px] font-extrabold uppercase tracking-wide text-thb-text-muted">Fences · coverage</div>
+              <div className="space-y-2">
+                {fmFences.map(f => {
+                  const isPoly = (() => { try { const p = f.polygon as Record<string, unknown> | undefined; const geo = p?.type === 'Feature' ? p?.geometry : p; return (geo as Record<string, unknown> | undefined)?.type === 'Polygon'; } catch { return false; } })();
+                  const n = fmCounts[f.id] || 0;
+                  return (
+                    <div key={f.id} className="rounded-xl border border-thb-border bg-white px-3 py-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-7 h-7 rounded-[9px] grid place-items-center shrink-0 ${isPoly ? 'bg-violet-50 text-violet-600' : 'bg-teal-50 text-teal-600'}`}>
+                          {isPoly ? <FiGrid className="w-3.5 h-3.5" /> : <FiMapPin className="w-3.5 h-3.5" />}
+                        </span>
+                        <b className="flex-1 min-w-0 text-[12.5px] text-thb-text-primary truncate">{f.name}</b>
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                        <span className="text-[10px] font-mono text-thb-text-muted">{f.centerLat.toFixed(3)}, {f.centerLng.toFixed(3)}{isPoly ? ' · area' : ` · r=${f.radiusMeters}m`}</span>
+                        <span className="ml-auto inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${n ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-slate-50 text-slate-400 border border-slate-200'}">
+                          <FiUserCheck className="w-2.5 h-2.5" /> {n} assigned
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* GROUP APPLICATOR — the creative bulk-assign tool */}
+              <div className="rounded-2xl border border-dashed border-teal-300 bg-white p-3.5 space-y-2.5" style={{ background: 'linear-gradient(140deg,#f0fdfa,#ffffff)' }}>
+                <div className="flex items-center gap-1.5">
+                  <FiAlertCircle className="w-3.5 h-3.5 text-teal-600" />
+                  <b className="text-[11.5px] text-thb-text-primary">Group applicator</b>
+                  <span className="text-[9.5px] text-thb-text-muted">bulk</span>
+                </div>
+                <p className="text-[10.5px] text-thb-text-muted leading-snug m-0">Assign a set of fences to an entire department, designation or grade in one shot.</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <select value={fmGroupBy} onChange={e => { setFmGroupBy(e.target.value as 'department' | 'designation' | 'grade'); setFmGroupValue(''); }}
+                    className="rounded-[9px] border border-thb-border bg-white px-2 py-1.5 text-[11.5px] font-semibold text-thb-text-primary outline-none focus:border-teal-300">
+                    <option value="department">Department</option>
+                    <option value="designation">Designation</option>
+                    <option value="grade">Grade</option>
+                  </select>
+                  <select value={fmGroupValue} onChange={e => setFmGroupValue(e.target.value)}
+                    className="rounded-[9px] border border-thb-border bg-white px-2 py-1.5 text-[11.5px] text-thb-text-primary outline-none focus:border-teal-300">
+                    <option value="">— pick {fmGroupBy} —</option>
+                    {(fmGroups[fmGroupBy] || []).map(g => <option key={g} value={g}>{g}</option>)}
+                  </select>
+                </div>
+                <div className="space-y-1.5 max-h-[130px] overflow-y-auto pr-0.5">
+                  {fmFences.map(f => (
+                    <label key={f.id} className="flex items-center gap-2 rounded-[9px] border border-thb-border bg-white px-2.5 py-1.5 cursor-pointer hover:border-teal-300">
+                      <input type="checkbox" checked={!!fmGroupFences[f.id]}
+                        onChange={e => setFmGroupFences(s => ({ ...s, [f.id]: e.target.checked }))}
+                        className="accent-teal-600 w-3.5 h-3.5" />
+                      <span className="text-[11px] font-semibold text-thb-text-primary truncate">{f.name}</span>
+                    </label>
+                  ))}
+                </div>
+                <button onClick={fmGroupApply} disabled={fmBusy === 'group' || !fmGroupValue}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-[10px] px-3 py-2 text-[11.5px] font-bold text-white shadow-sm hover:brightness-105 disabled:opacity-50 transition-all"
+                  style={{ background: 'linear-gradient(135deg,#0d9488,#0891b2)' }}>
+                  {fmBusy === 'group' ? 'Applying…' : <><FiCheck className="w-3.5 h-3.5" /> Apply to whole group</>}
+                </button>
+              </div>
+            </div>
+
+            {/* ── right: the employee × fence matrix ── */}
+            <div className="p-4">
+              <div className="flex items-center gap-2 mb-3 flex-wrap">
+                <div className="relative flex-1 min-w-[180px] max-w-[300px]">
+                  <FiSearch className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-thb-text-muted" />
+                  <input value={fmSearch} onChange={e => setFmSearch(e.target.value)}
+                    placeholder="Filter employees for the matrix…"
+                    className="w-full rounded-[10px] border border-thb-border bg-white pl-8 pr-3 py-2 text-[12px] outline-none focus:border-teal-300" />
+                </div>
+                <span className="text-[10.5px] text-thb-text-muted">showing {fmFilteredPerms.length} of {perms.length} · click cells to toggle · empty row = all fences</span>
+              </div>
+              <div className="overflow-x-auto rounded-xl border border-thb-border">
+                <table className="w-full text-left border-collapse" style={{ minWidth: 720 }}>
+                  <thead>
+                    <tr className="bg-slate-50">
+                      <th className="px-3 py-2.5 text-[10.5px] font-extrabold uppercase tracking-wide text-thb-text-muted border-b border-thb-border sticky left-0 bg-slate-50 z-10" style={{ minWidth: 210 }}>Employee</th>
+                      {fmFences.map(f => (
+                        <th key={f.id} className="px-2.5 py-2.5 text-[10px] font-bold text-thb-text-secondary border-b border-thb-border text-center" style={{ minWidth: 90 }}>
+                          <span className="block truncate max-w-[90px] mx-auto" title={f.name}>{f.name}</span>
+                        </th>
+                      ))}
+                      <th className="px-2.5 py-2.5 text-[10px] font-extrabold uppercase tracking-wide text-thb-text-muted border-b border-thb-border text-center" style={{ minWidth: 70 }}>All</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fmFilteredPerms.map((p, idx) => {
+                      const rowAssigned = fmAssignments[p.id] || [];
+                      return (
+                        <tr key={p.id} className={idx % 2 ? 'bg-slate-50/50' : 'bg-white'}>
+                          <td className="px-3 py-2 border-b border-slate-100 sticky left-0 z-10 bg-inherit">
+                            <b className="block text-[11.5px] text-thb-text-primary leading-tight">{p.firstName} {p.lastName}</b>
+                            <span className="block text-[9.5px] text-thb-text-muted font-mono">{p.employeeId} · {p.department || '—'}</span>
+                          </td>
+                          {fmFences.map(f => {
+                            const on = rowAssigned.includes(f.id);
+                            const cellBusy = fmBusy === `cell:${p.id}:${f.id}`;
+                            return (
+                              <td key={f.id} className="px-2.5 py-2 border-b border-slate-100 text-center">
+                                <button role="switch" aria-checked={on} aria-label={`${f.name} for ${p.firstName} ${p.lastName}`}
+                                  onClick={() => fmToggle(p.id, f.id)} disabled={cellBusy || fmBusy === 'group'}
+                                  className={`w-[30px] h-[30px] mx-auto rounded-[9px] grid place-items-center transition-all border ${on
+                                    ? 'bg-teal-500 border-teal-500 text-white shadow-sm hover:bg-teal-600'
+                                    : 'bg-white border-slate-200 text-slate-300 hover:border-teal-300 hover:text-teal-400'} ${cellBusy ? 'animate-pulse' : ''}`}>
+                                  {on ? <FiCheck className="w-3.5 h-3.5" /> : <FiX className="w-3 h-3 opacity-40" />}
+                                </button>
+                              </td>
+                            );
+                          })}
+                          <td className="px-2.5 py-2 border-b border-slate-100 text-center">
+                            <button onClick={() => fmClearEmp(p.id)} disabled={rowAssigned.length === 0 || fmBusy === `emp:${p.id}`}
+                              title="Clear assignment → all active fences apply"
+                              className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[9.5px] font-bold border transition-colors ${rowAssigned.length === 0
+                                ? 'bg-slate-50 text-slate-300 border-slate-200'
+                                : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'}`}>
+                              {rowAssigned.length === 0 ? <FiCheck className="w-2.5 h-2.5" /> : <FiX className="w-2.5 h-2.5" />}
+                              {rowAssigned.length === 0 ? 'auto' : `${rowAssigned.length} → clear`}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {fmFilteredPerms.length === 0 && (
+                      <tr><td colSpan={fmFences.length + 2} className="px-4 py-8 text-center text-[12px] text-thb-text-muted">No employee matches this filter.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-start gap-1.5 mt-2.5 text-[10.5px] text-thb-text-muted">
+                <FiInfo className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug">Green tick = the employee&rsquo;s punch validates against that fence only. <b>auto</b> (no ticks) = every active fence — the tenant default. Assignments apply to web &amp; selfie punches instantly; biometric punches stay device-bound.</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+
       <div className="thb-card px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-start gap-2 text-[11px] text-thb-text-muted">
           <FiInfo className="w-3.5 h-3.5 mt-0.5 shrink-0" />

@@ -23,6 +23,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import toast from 'react-hot-toast';
 import { FiCrosshair, FiSearch, FiCircle, FiHexagon, FiInfo, FiTrash2 } from 'react-icons/fi';
 
 export type MapFence = {
@@ -87,12 +88,22 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
   setFormRef.current = setForm;
   onMapClickRef.current = onMapClick;
 
-  /* preload an existing area fence's ring for re-editing ([lng,lat] ring → [lat,lng] vertices) */
+  /* preload an existing area fence's ring for re-editing ([lng,lat] ring → [lat,lng] vertices).
+   * ONLY on editor-open transitions — never while drawing. The traced ring
+   * flows back up via onPolygonChange → initialPolygon prop changes → if this
+   * effect ran on every prop change it would re-set vertices after EVERY click
+   * (feedback loop: state resets, ring re-closed with a duplicate point). */
+  const lastLoadedRef = useRef<string | null>(null);
   useEffect(() => {
     if (editorOpen && initialPolygon && initialPolygon.length >= 3) {
-      setVertices(initialPolygon[0].map(([lng, lat]) => [lat, lng] as [number, number]));
-      setDrawMode('polygon');
+      const key = JSON.stringify(initialPolygon);
+      if (key !== lastLoadedRef.current) {
+        lastLoadedRef.current = key;
+        setVertices(initialPolygon[0].map(([lng, lat]) => [lat, lng] as [number, number]));
+        setDrawMode('polygon');
+      }
     } else if (!editorOpen) {
+      lastLoadedRef.current = null;
       setVertices([]);
       setDrawMode('circle');
     }
@@ -114,6 +125,30 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vertices]);
+
+  /* polygon mode: auto-derive the fence CENTER from the traced vertices
+   * (area average) so the save payload always carries a valid center —
+   * the editor's lat/lng fields are only REQUIRED for circle fences.
+   * The radius becomes the max vertex distance (covers the whole shape). */
+  useEffect(() => {
+    if (drawMode !== 'polygon' || vertices.length < 3) return;
+    const n = vertices.length;
+    const cLat = vertices.reduce((s, v) => s + v[0], 0) / n;
+    const cLng = vertices.reduce((s, v) => s + v[1], 0) / n;
+    let maxM = 0;
+    vertices.forEach(([lat, lng]) => {
+      const dLat = (lat - cLat) * Math.PI / 180, dLng = (lng - cLng) * Math.PI / 180;
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(cLat * Math.PI / 180) * Math.cos(lat * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
+      maxM = Math.max(maxM, 2 * 6371000 * Math.asin(Math.sqrt(a)));
+    });
+    setFormRef.current(f => ({
+      ...f,
+      centerLat: cLat.toFixed(6),
+      centerLng: cLng.toFixed(6),
+      radiusMeters: String(Math.max(20, Math.round(maxM))),
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawMode, vertices]);
 
   /* helper — pull the outer [lng,lat] ring out of a stored fence's GeoJSON */
   const fenceRing = useCallback((f: MapFence): [number, number][] | null => {
@@ -285,23 +320,34 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lat, lng, radius, drawMode, editorOpen, vertices]);
 
-  /* ── 4. Nominatim address search (client-side, keyless) ── */
+  /* ── 4. Nominatim address search (via our /api/geo/search proxy —
+   * server-side UA per Nominatim policy, works behind office NATs) ── */
   const runSearch = async () => {
     const q = search.trim();
     if (!q) return;
     setSearching(true); setResults([]);
     try {
-      const res = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(q)}`,
-        { headers: { Accept: 'application/json' } },
-      );
-      if (!res.ok) throw new Error('search failed');
-      const data = await res.json() as Array<{ display_name: string; lat: string; lon: string }>;
-      setResults(data.slice(0, 5).map(r => ({ label: r.display_name, lat: Number(r.lat), lng: Number(r.lon) })));
-      if (data.length === 0) setResults([]);
-    } catch { setResults([]); }
+      const res = await fetch(`/api/geo/search?q=${encodeURIComponent(q)}&limit=5`);
+      const data = await res.json() as { results?: Array<{ label: string; lat: number; lng: number }>; error?: string };
+      setResults(data.results || []);
+      if (!data.results?.length) {
+        toast(data.error || `No address found for "${q}" — try a shorter query (e.g. "Koramangala Bengaluru") or click the map.`, { icon: '🗺️' });
+      }
+    } catch {
+      setResults([]);
+      toast('Address search failed — type coordinates or click the map instead.', { icon: '🗺️' });
+    }
     setSearching(false);
   };
+
+  /* search-as-you-type (debounced) — no Find-click needed */
+  useEffect(() => {
+    const q = search.trim();
+    if (q.length < 4) { setResults([]); return; }
+    const t = setTimeout(() => { runSearch(); }, 600);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search]);
   const gotoResult = (r: { label: string; lat: number; lng: number }, setCenter: boolean) => {
     mapRef.current?.flyTo([r.lat, r.lng], 16);
     setResults([]);
