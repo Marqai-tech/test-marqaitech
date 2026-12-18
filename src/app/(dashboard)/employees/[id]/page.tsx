@@ -1,13 +1,14 @@
 'use client';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Tabs, LockedInput, toast, getAuthHeaders, apiUrl,
-  useCompanyOptions, useEmployeeOptions, useRoles,
+  Grid, Section, LockedInput, ProfileAvatar, toast, getAuthHeaders, apiUrl,
+  useCompanyOptionsWithIds, useEmployeeOptions, useRoles,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
+import '../emp-me-styles.css';
 
 const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Statutory', 'Experience & Education', 'Documents', 'Assets'];
 
@@ -17,8 +18,14 @@ function fmtDate(d: any): string {
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
+function dayVal(d: any): string {
+  if (!d) return '';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return '';
+  return dt.toISOString().split('T')[0];
+}
 
-// Field-Value display component (from zip 9 FV)
+// Field-Value display component
 function FV({ label, value, kind, span, mask, mono, sub }: any) {
   const [show, setShow] = useState(false);
   const masked = mask;
@@ -37,7 +44,7 @@ function FV({ label, value, kind, span, mask, mono, sub }: any) {
   );
 }
 
-// Profile Section component (from zip 9 PS)
+// Profile Section component
 function PS({ icon, title, sub, onEdit, locked, cols = 2, children, fields }: any) {
   return (
     <div className="ps">
@@ -56,6 +63,36 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, children, fields }: an
   );
 }
 
+// Keys the Edit Employee form can save through PUT /api/employees/[id]
+const EDITABLE_KEYS = [
+  'firstName', 'middleName', 'lastName', 'dateOfBirth', 'gender', 'maritalStatus', 'nationality', 'bloodGroup',
+  'fatherName', 'motherName', 'spouseName', 'physicallyChallenged',
+  'employeeStatus', 'employeeType', 'dateOfJoining', 'departmentId', 'designationId', 'branchId',
+  'reportingManagerId', 'role', 'status', 'grade', 'skill', 'subDept', 'plant', 'posting', 'costCenter',
+  'noticePeriodDays', 'salary', 'salaryCurrency',
+  'personalEmail', 'phone', 'alternatePhone', 'address', 'city', 'state', 'zipCode', 'country',
+  'currentAddress', 'currentCity', 'currentState', 'currentZipCode',
+  'emergencyContactName', 'emergencyContactPhone', 'emergencyContactRelation',
+  'bankAccountHolderName', 'bankName', 'bankAccountType', 'bankAccountNo', 'bankIfscCode', 'upiId',
+  'panNumber', 'aadhaarNumber', 'taxId', 'uan', 'esiNumber', 'pfNominee', 'taxRegime',
+  'previousCompany', 'previousDesignation', 'previousEmploymentPeriod', 'totalExperience',
+  'highestQualification', 'specialization', 'institute', 'yearOfPassing', 'score',
+] as const;
+const DATE_KEYS = ['dateOfBirth', 'dateOfJoining'];
+
+// ID-based <select> for relations (department / designation / branch / manager)
+function IdSelect({ value, onChange, options, placeholder = 'Select' }: any) {
+  return (
+    <div className="sel">
+      <select className="inp" value={value || ''} onChange={(e: any) => onChange(e.target.value)}>
+        <option value="">{placeholder}</option>
+        {options.map((o: any) => <option key={o.id} value={o.id}>{o.label}</option>)}
+      </select>
+      <Icon name="down" size={14} />
+    </div>
+  );
+}
+
 export default function EmployeeDetailPage() {
   const params = useParams();
   const router = useRouter();
@@ -66,12 +103,13 @@ export default function EmployeeDetailPage() {
   const [emp, setEmp] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('Overview');
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const [editForm, setEditForm] = useState<Record<string, any>>({});
   const [saving, setSaving] = useState(false);
+  const [photoBusy, setPhotoBusy] = useState(false);
 
-  const { departments, branches, designations } = useCompanyOptions();
-  const { managers } = useEmployeeOptions();
+  const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
+  const { employees: allEmployees } = useEmployeeOptions();
   const { roles } = useRoles();
 
   const empId = params?.id as string;
@@ -90,26 +128,110 @@ export default function EmployeeDetailPage() {
 
   useEffect(() => { fetchEmp(); }, [fetchEmp]);
 
-  // Start inline edit for a section
-  const startEdit = (section: string) => {
+  // ─── Profile photo: upload parks in avatarPending, then the same
+  // admin/HR approves it immediately (audit trail kept, photo goes live
+  // in one action). Non-admin viewers never see the camera button.
+  const approvePendingPhoto = useCallback(async (employeeId: string) => {
+    try {
+      const ap = await fetch(apiUrl('/api/employees/avatar-approvals'), {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({ employeeId, action: 'approve', comment: 'Photo approved by HR/Admin' }),
+      });
+      return ap.ok;
+    } catch { return false; }
+  }, []);
+
+  const uploadPhoto = useCallback(async (dataUrl: string) => {
     if (!emp) return;
-    setEditing(section);
-    setEditForm({ ...emp });
+    setPhotoBusy(true);
+    try {
+      const res = await fetch(apiUrl(`/api/employees/${emp.id}`), {
+        method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ avatar: dataUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      if (canEdit) {
+        const ok = await approvePendingPhoto(emp.id);
+        if (ok) { toast('Profile photo updated'); fetchEmp(); return; }
+      }
+      toast('Photo submitted — visible once approved', 'blue');
+      fetchEmp();
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
+    finally { setPhotoBusy(false); }
+  }, [emp, canEdit, approvePendingPhoto, fetchEmp]);
+
+  const removePhoto = useCallback(async () => {
+    if (!emp) return;
+    setPhotoBusy(true);
+    try {
+      const res = await fetch(apiUrl(`/api/employees/${emp.id}`), {
+        method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ avatar: null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      toast('Photo removed');
+      fetchEmp();
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
+    finally { setPhotoBusy(false); }
+  }, [emp, fetchEmp]);
+
+  // ─── Edit: open the full editor with EVERY detail of the employee ───
+  const startEdit = () => {
+    if (!emp) return;
+    const form: Record<string, any> = {};
+    for (const k of EDITABLE_KEYS) {
+      const v = (emp as any)[k];
+      form[k] = DATE_KEYS.includes(k as any) ? dayVal(v) : (v ?? '');
+    }
+    // login role lives on the user record
+    form.role = emp.user?.role || 'employee';
+    setEditForm(form);
+    setEditing(true);
   };
-  const cancelEdit = () => { setEditing(null); setEditForm({}); };
+  const cancelEdit = () => { setEditing(false); setEditForm({}); };
+
+  // Only send what actually changed — avoids the employee-data lock 403 on
+  // untouched locked fields and keeps the audit log meaningful.
+  const buildPayload = useMemo(() => {
+    const out: Record<string, any> = {};
+    for (const k of EDITABLE_KEYS) {
+      let v = editForm[k];
+      if (v === undefined) continue;
+      const orig = (emp as any)?.[k];
+      if (DATE_KEYS.includes(k as any)) {
+        const a = v ? new Date(v).toISOString().split('T')[0] : '';
+        const b = orig ? new Date(orig).toISOString().split('T')[0] : '';
+        if (a !== b) out[k] = v ? new Date(v).toISOString() : null;
+        continue;
+      }
+      const na = v == null ? '' : String(v).trim();
+      const nb = orig == null ? '' : String(orig).trim();
+      if (na !== nb) out[k] = na === '' ? null : v;
+    }
+    const roleOrig = emp?.user?.role || 'employee';
+    if (String(editForm.role || 'employee') !== String(roleOrig)) out.role = editForm.role || 'employee';
+    return out;
+  }, [editForm, emp]);
+
   const saveEdit = async () => {
     if (!emp || !editing) return;
+    if (!String(editForm.firstName || '').trim() || !String(editForm.lastName || '').trim()) {
+      toast('First name and last name cannot be empty', 'red');
+      return;
+    }
+    const payload = buildPayload;
+    if (Object.keys(payload).length === 0) { toast('No changes to save', 'blue'); setEditing(false); return; }
     setSaving(true);
     try {
       const res = await fetch(apiUrl(`/api/employees/${emp.id}`), {
         method: 'PUT',
         headers: getAuthHeaders(),
-        body: JSON.stringify(editForm),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
-      toast('Employee updated successfully');
-      setEditing(null);
+      toast(`Employee updated · ${Object.keys(payload).length} field${Object.keys(payload).length > 1 ? 's' : ''} saved`);
+      setEditing(false);
       setEditForm({});
       fetchEmp(); // refresh
     } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
@@ -117,8 +239,8 @@ export default function EmployeeDetailPage() {
   };
 
   // Route employee self-service edit to update-requests
-  const handleEdit = (section: string) => {
-    if (canEdit) { startEdit(section); }
+  const handleEdit = () => {
+    if (canEdit) { startEdit(); }
     else { router.push(`/my-profile/update-requests?mode=new`); }
   };
 
@@ -145,51 +267,37 @@ export default function EmployeeDetailPage() {
   }
 
   const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'Employee';
-  const initials = fullName.split(' ').map(s => s[0]).slice(0, 2).join('').toUpperCase();
   const dept = emp.department?.name || emp.department || '—';
   const desig = emp.designation?.title || emp.designation || '—';
   const branch = emp.branch?.name || emp.branch || '—';
   const mgr = emp.reportingManager ? `${emp.reportingManager.firstName || ''} ${emp.reportingManager.lastName || ''}`.trim() : '—';
   const empStatus = emp.status === 'active' ? 'Active' : emp.status || 'Active';
   const role = emp.user?.role || 'employee';
+  const photo = emp.avatar || null;
 
-  // Editable field helper — when editing, show input; otherwise show value
-  const ef = (label: string, key: string, opts?: any) => {
-    const isEditing = editing !== null;
-    const value = isEditing ? (editForm[key] ?? emp[key] ?? '') : (emp[key] ?? '—');
-    if (isEditing && opts?.options) {
-      return [label, '', undefined, { ...(opts || {}), input: <Select options={opts.options} defaultValue={value} onChange={(e: any) => set(key, e.target.value)} /> }];
-    }
-    if (isEditing) {
-      return [label, '', undefined, { ...(opts || {}), input: <Input value={value} onChange={(e: any) => set(key, e.target.value)} type={opts?.type || 'text'} /> }];
-    }
-    return [label, value, opts?.locked ? 'lock' : (opts?.hr ? 'hr' : undefined), opts];
-  };
-
-  // Render a field — if editing, show the input; otherwise show the value
-  const renderField = (label: string, key: string, opts?: any) => {
-    const isEditing = editing !== null;
-    const value = isEditing ? (editForm[key] ?? emp[key] ?? '') : (emp[key] ?? '—');
-    if (isEditing) {
-      return (
-        <FV key={key} label={label} kind={opts?.locked ? 'lock' : undefined} span={opts?.span} mono={opts?.mono}>
-          {opts?.options
-            ? <Select options={opts.options} defaultValue={value} onChange={(e: any) => set(key, e.target.value)} />
-            : <Input value={value} onChange={(e: any) => set(key, e.target.value)} type={opts?.type || 'text'} />
-          }
-        </FV>
-      );
-    }
-    return <FV key={key} label={label} value={opts?.mask ? opts.mask : value} kind={opts?.locked ? 'lock' : (opts?.hr ? 'hr' : undefined)} span={opts?.span} mono={opts?.mono} mask={opts?.mask} sub={opts?.sub} />;
-  };
+  const deptOpts = (deptObjs || []).map((d: any) => ({ id: d.id, label: d.name }));
+  const desigOpts = (desigObjs || []).map((d: any) => ({ id: d.id, label: d.title }));
+  const branchOpts = (branchObjs || []).map((b: any) => ({ id: b.id, label: b.name }));
+  const mgrOpts = (allEmployees || []).map((e: any) => ({
+    id: e.id,
+    label: `${`${e.firstName || ''} ${e.lastName || ''}`.trim()}${e.employeeId ? ` · ${e.employeeId}` : ''}`,
+  })).filter((o: any) => o.label.trim() && o.label !== ' ·');
+  const changedCount = Object.keys(buildPayload).length;
 
   return (
     <div className="content-in">
-      {/* Profile header — matches zip 9 MyProfile */}
+      {/* Profile header */}
       <div className="pf-head">
-        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover updated')}><Icon name="camera" size={12} />Change cover</span></div>
+        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover image is decorative', 'blue')}><Icon name="camera" size={12} />Change cover</span></div>
         <div className="pf-body">
-          <div className="pf-av">{initials}<span className="cam" onClick={() => toast('Upload a new photo')}><Icon name="camera" size={14} /></span></div>
+          <ProfileAvatar
+            name={fullName}
+            photo={photo}
+            canEdit={canEdit}
+            uploading={photoBusy}
+            onUpload={uploadPhoto}
+            onRemove={removePhoto}
+          />
           <div className="pf-id">
             <h1>{fullName}<Badge tone="green">{empStatus}</Badge></h1>
             <p>{desig} · {dept}</p>
@@ -206,7 +314,7 @@ export default function EmployeeDetailPage() {
             <Btn icon="download" onClick={() => toast('Profile exported as PDF')}>Download</Btn>
             <Btn icon="list" onClick={() => router.push(`/employees/edit-log?employeeId=${emp.id}`)}>Edit Log</Btn>
             {canEdit ? (
-              <Btn variant="primary" icon="edit" onClick={() => editing ? saveEdit() : handleEdit('all')}>
+              <Btn variant="primary" icon="edit" onClick={() => editing ? saveEdit() : handleEdit()}>
                 {editing ? (saving ? 'Saving…' : 'Save Changes') : 'Edit Employee'}
               </Btn>
             ) : (
@@ -222,12 +330,137 @@ export default function EmployeeDetailPage() {
         </div>
       </div>
 
-      {tab !== 'Overview' && (
+      {tab !== 'Overview' && !editing && (
         <div className="pf-legend">
           <span><span className="lk"><Icon name="lock" size={12} /></span>Managed by HR</span>
           <span><span className="sh"><Icon name="shield" size={12} /></span>Change needs HR approval</span>
-          <span><span className="ok"><Icon name="edit" size={12} /></span>Edit opens inline editor</span>
+          <span><span className="ok"><Icon name="edit" size={12} /></span>Edit opens the full employee editor</span>
         </div>
+      )}
+
+      {/* ─── Full editor: opens for the header Edit Employee button and every
+           section Edit button — shows the ENTIRE employee record ─── */}
+      {editing && (
+        <Card className="edit-all-card" title="Edit Employee — All Details" sub={`Every field of ${fullName}'s record in one place · ${changedCount} change${changedCount === 1 ? '' : 's'} detected`}
+          actions={<>
+            <span className="muted xs">{changedCount ? `${changedCount} field${changedCount > 1 ? 's' : ''} changed` : 'No changes yet'}</span>
+            <Btn onClick={cancelEdit}>Cancel</Btn>
+            <Btn variant="primary" icon="check" disabled={saving || changedCount === 0} onClick={saveEdit}>{saving ? 'Saving…' : 'Save Changes'}</Btn>
+          </>}>
+          <div className="info-b" style={{ marginBottom: 14 }}><Icon name="info" size={15} />
+            <div>Only the fields you change are written. Employee ID, official email and Company stay locked — they are set when the record is created.</div>
+          </div>
+
+          <Section title="Personal Details">
+            <Grid cols={3}>
+              <Field label="First Name"><Input value={editForm.firstName || ''} onChange={(e: any) => set('firstName', e.target.value)} /></Field>
+              <Field label="Middle Name"><Input value={editForm.middleName || ''} onChange={(e: any) => set('middleName', e.target.value)} /></Field>
+              <Field label="Last Name"><Input value={editForm.lastName || ''} onChange={(e: any) => set('lastName', e.target.value)} /></Field>
+              <Field label="Date of Birth"><Input type="date" value={editForm.dateOfBirth || ''} onChange={(e: any) => set('dateOfBirth', e.target.value)} /></Field>
+              <Field label="Gender"><Select options={['Female', 'Male', 'Non-binary', 'Prefer not to say']} value={editForm.gender || ''} onChange={(e: any) => set('gender', e.target.value)} /></Field>
+              <Field label="Marital Status"><Select options={['Single', 'Married', 'Divorced', 'Widowed']} value={editForm.maritalStatus || ''} onChange={(e: any) => set('maritalStatus', e.target.value)} /></Field>
+              <Field label="Nationality"><Input value={editForm.nationality || ''} onChange={(e: any) => set('nationality', e.target.value)} /></Field>
+              <Field label="Blood Group"><Select options={['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-']} value={editForm.bloodGroup || ''} onChange={(e: any) => set('bloodGroup', e.target.value)} /></Field>
+              <Field label="Physically Challenged"><Select options={['No', 'Yes']} value={editForm.physicallyChallenged || ''} onChange={(e: any) => set('physicallyChallenged', e.target.value)} /></Field>
+              <Field label="Father's Name"><Input value={editForm.fatherName || ''} onChange={(e: any) => set('fatherName', e.target.value)} /></Field>
+              <Field label="Mother's Name"><Input value={editForm.motherName || ''} onChange={(e: any) => set('motherName', e.target.value)} /></Field>
+              <Field label="Spouse Name"><Input value={editForm.spouseName || ''} onChange={(e: any) => set('spouseName', e.target.value)} /></Field>
+            </Grid>
+          </Section>
+
+          <Section title="Job & Employment" sub="Department, designation, branch and manager changes notify the employee">
+            <Grid cols={3}>
+              <Field label="Employee ID"><LockedInput value={emp.employeeId || ''} hint="System-generated · not editable" /></Field>
+              <Field label="Official Email"><LockedInput value={emp.email || ''} hint="Set when the record was created" /></Field>
+              <Field label="Employment Status"><Select options={['active', 'probation', 'notice_period', 'inactive']} value={editForm.status || ''} onChange={(e: any) => set('status', e.target.value)} /></Field>
+              <Field label="Employee Status"><Select options={['confirmed', 'pending_joining', 'probation', 'extended_probation', 'notice_period', 'resigned', 'terminated', 'inactive']} value={editForm.employeeStatus || ''} onChange={(e: any) => set('employeeStatus', e.target.value)} /></Field>
+              <Field label="Employment Type"><Select options={['full_time', 'part_time', 'contract', 'casual', 'apprentice', 'intern', 'trainee', 'consultant']} value={editForm.employeeType || ''} onChange={(e: any) => set('employeeType', e.target.value)} /></Field>
+              <Field label="Date of Joining"><Input type="date" value={editForm.dateOfJoining || ''} onChange={(e: any) => set('dateOfJoining', e.target.value)} /></Field>
+              <Field label="Department"><IdSelect value={editForm.departmentId} onChange={(v: string) => set('departmentId', v)} options={deptOpts} /></Field>
+              <Field label="Designation"><IdSelect value={editForm.designationId} onChange={(v: string) => set('designationId', v)} options={desigOpts} /></Field>
+              <Field label="Branch / Location"><IdSelect value={editForm.branchId} onChange={(v: string) => set('branchId', v)} options={branchOpts} /></Field>
+              <Field label="Reporting Manager"><IdSelect value={editForm.reportingManagerId} onChange={(v: string) => set('reportingManagerId', v)} options={mgrOpts} placeholder="Select manager" /></Field>
+              <Field label="Login Role">
+                <div className="sel">
+                  <select className="inp" value={editForm.role || 'employee'} onChange={(e: any) => set('role', e.target.value)}>
+                    {(roles || []).map((r: any) => <option key={r.key} value={r.key}>{r.label}</option>)}
+                    <option value="employee">Employee</option>
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
+              <Field label="Notice Period (days)"><Input type="number" value={editForm.noticePeriodDays ?? ''} onChange={(e: any) => set('noticePeriodDays', e.target.value)} /></Field>
+              <Field label="Grade / Level"><Input value={editForm.grade || ''} onChange={(e: any) => set('grade', e.target.value)} /></Field>
+              <Field label="Skill Level"><Input value={editForm.skill || ''} onChange={(e: any) => set('skill', e.target.value)} /></Field>
+              <Field label="Sub Department"><Input value={editForm.subDept || ''} onChange={(e: any) => set('subDept', e.target.value)} /></Field>
+              <Field label="Plant"><Input value={editForm.plant || ''} onChange={(e: any) => set('plant', e.target.value)} /></Field>
+              <Field label="Posting At"><Input value={editForm.posting || ''} onChange={(e: any) => set('posting', e.target.value)} /></Field>
+              <Field label="Cost Centre"><Input value={editForm.costCenter || ''} onChange={(e: any) => set('costCenter', e.target.value)} /></Field>
+              <Field label="Salary (CTC)"><Input type="number" value={editForm.salary ?? ''} onChange={(e: any) => set('salary', e.target.value)} /></Field>
+              <Field label="Salary Currency"><Select options={['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD']} value={editForm.salaryCurrency || ''} onChange={(e: any) => set('salaryCurrency', e.target.value)} /></Field>
+            </Grid>
+          </Section>
+
+          <Section title="Contact & Address">
+            <Grid cols={3}>
+              <Field label="Personal Email"><Input value={editForm.personalEmail || ''} onChange={(e: any) => set('personalEmail', e.target.value)} /></Field>
+              <Field label="Mobile Number"><Input value={editForm.phone || ''} onChange={(e: any) => set('phone', e.target.value)} /></Field>
+              <Field label="Alternate Mobile"><Input value={editForm.alternatePhone || ''} onChange={(e: any) => set('alternatePhone', e.target.value)} /></Field>
+              <Field label="Current Address" span={2}><Input value={editForm.currentAddress || ''} onChange={(e: any) => set('currentAddress', e.target.value)} /></Field>
+              <Field label="City"><Input value={editForm.currentCity || ''} onChange={(e: any) => set('currentCity', e.target.value)} /></Field>
+              <Field label="State"><Input value={editForm.currentState || ''} onChange={(e: any) => set('currentState', e.target.value)} /></Field>
+              <Field label="PIN Code"><Input value={editForm.currentZipCode || ''} onChange={(e: any) => set('currentZipCode', e.target.value)} /></Field>
+              <Field label="Permanent Address" span={2}><Input value={editForm.address || ''} onChange={(e: any) => set('address', e.target.value)} /></Field>
+              <Field label="Permanent City"><Input value={editForm.city || ''} onChange={(e: any) => set('city', e.target.value)} /></Field>
+              <Field label="Permanent State"><Input value={editForm.state || ''} onChange={(e: any) => set('state', e.target.value)} /></Field>
+              <Field label="Permanent PIN Code"><Input value={editForm.zipCode || ''} onChange={(e: any) => set('zipCode', e.target.value)} /></Field>
+              <Field label="Country"><Input value={editForm.country || ''} onChange={(e: any) => set('country', e.target.value)} /></Field>
+              <Field label="Emergency Contact Name"><Input value={editForm.emergencyContactName || ''} onChange={(e: any) => set('emergencyContactName', e.target.value)} /></Field>
+              <Field label="Emergency Contact Phone"><Input value={editForm.emergencyContactPhone || ''} onChange={(e: any) => set('emergencyContactPhone', e.target.value)} /></Field>
+              <Field label="Emergency Contact Relation"><Input value={editForm.emergencyContactRelation || ''} onChange={(e: any) => set('emergencyContactRelation', e.target.value)} /></Field>
+            </Grid>
+          </Section>
+
+          <Section title="Bank & Statutory">
+            <Grid cols={3}>
+              <Field label="Account Holder Name"><Input value={editForm.bankAccountHolderName || ''} onChange={(e: any) => set('bankAccountHolderName', e.target.value)} /></Field>
+              <Field label="Bank Name"><Input value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)} /></Field>
+              <Field label="Account Type"><Select options={['Savings', 'Salary', 'Current']} value={editForm.bankAccountType || ''} onChange={(e: any) => set('bankAccountType', e.target.value)} /></Field>
+              <Field label="Account Number"><Input value={editForm.bankAccountNo || ''} onChange={(e: any) => set('bankAccountNo', e.target.value)} /></Field>
+              <Field label="IFSC Code"><Input value={editForm.bankIfscCode || ''} onChange={(e: any) => set('bankIfscCode', e.target.value.toUpperCase())} /></Field>
+              <Field label="UPI ID"><Input value={editForm.upiId || ''} onChange={(e: any) => set('upiId', e.target.value)} /></Field>
+              <Field label="PAN Number"><Input value={editForm.panNumber || ''} onChange={(e: any) => set('panNumber', e.target.value.toUpperCase())} /></Field>
+              <Field label="Aadhaar Number"><Input value={editForm.aadhaarNumber || ''} onChange={(e: any) => set('aadhaarNumber', e.target.value)} /></Field>
+              <Field label="Tax ID"><Input value={editForm.taxId || ''} onChange={(e: any) => set('taxId', e.target.value)} /></Field>
+              <Field label="UAN (PF)"><Input value={editForm.uan || ''} onChange={(e: any) => set('uan', e.target.value)} /></Field>
+              <Field label="ESI Number"><Input value={editForm.esiNumber || ''} onChange={(e: any) => set('esiNumber', e.target.value)} /></Field>
+              <Field label="PF Nominee"><Input value={editForm.pfNominee || ''} onChange={(e: any) => set('pfNominee', e.target.value)} /></Field>
+              <Field label="Tax Regime"><Select options={['New Regime', 'Old Regime']} value={editForm.taxRegime || ''} onChange={(e: any) => set('taxRegime', e.target.value)} /></Field>
+            </Grid>
+          </Section>
+
+          <Section title="Experience & Education">
+            <Grid cols={3}>
+              <Field label="Previous Company"><Input value={editForm.previousCompany || ''} onChange={(e: any) => set('previousCompany', e.target.value)} /></Field>
+              <Field label="Previous Designation"><Input value={editForm.previousDesignation || ''} onChange={(e: any) => set('previousDesignation', e.target.value)} /></Field>
+              <Field label="Previous Employment Period"><Input value={editForm.previousEmploymentPeriod || ''} onChange={(e: any) => set('previousEmploymentPeriod', e.target.value)} placeholder="e.g. 2019 – 2023" /></Field>
+              <Field label="Total Experience (yrs)"><Input value={editForm.totalExperience || ''} onChange={(e: any) => set('totalExperience', e.target.value)} /></Field>
+              <Field label="Highest Qualification"><Input value={editForm.highestQualification || ''} onChange={(e: any) => set('highestQualification', e.target.value)} /></Field>
+              <Field label="Specialization"><Input value={editForm.specialization || ''} onChange={(e: any) => set('specialization', e.target.value)} /></Field>
+              <Field label="Institute / University"><Input value={editForm.institute || ''} onChange={(e: any) => set('institute', e.target.value)} /></Field>
+              <Field label="Year of Passing"><Input value={editForm.yearOfPassing || ''} onChange={(e: any) => set('yearOfPassing', e.target.value)} /></Field>
+              <Field label="Score (% / CGPA)"><Input value={editForm.score || ''} onChange={(e: any) => set('score', e.target.value)} /></Field>
+            </Grid>
+          </Section>
+
+          <div className="ffoot">
+            <span className="muted xs">Direct edit by {canEdit ? 'admin/HR' : 'self-service'} · {changedCount ? `${changedCount} field${changedCount > 1 ? 's' : ''} will be saved` : 'no changes detected'}</span>
+            <div className="row g8">
+              <Btn onClick={cancelEdit}>Cancel</Btn>
+              <Btn variant="primary" icon="check" disabled={saving || changedCount === 0} onClick={saveEdit}>{saving ? 'Saving…' : 'Save Changes'}</Btn>
+            </div>
+          </div>
+        </Card>
       )}
 
       {/* ─── Overview tab ─── */}
@@ -254,112 +487,65 @@ export default function EmployeeDetailPage() {
 
       {/* ─── Personal tab ─── */}
       {tab === 'Personal' && (
-        <>
-          <PS icon="user" title="Personal Details" cols={2}
-            onEdit={() => handleEdit('personal')} locked={!canEdit}
-            fields={[
-              ['First Name', emp.firstName || '—', canEdit ? undefined : 'lock'],
-              ['Last Name', emp.lastName || '—', canEdit ? undefined : 'lock'],
-              ['Middle Name', emp.middleName || '—'],
-              ['Date of Birth', fmtDate(emp.dateOfBirth), canEdit ? 'hr' : 'lock'],
-              ['Gender', emp.gender || '—'],
-              ['Marital Status', emp.maritalStatus || '—', 'hr'],
-              ['Nationality', emp.nationality || '—', 'hr'],
-              ['Blood Group', emp.bloodGroup || '—'],
-              ['Father\'s Name', emp.fatherName || '—'],
-              ['Mother\'s Name', emp.motherName || '—'],
-              ['Spouse Name', emp.spouseName || '—'],
-              ['Physically Challenged', emp.physicallyChallenged || 'No'],
-            ].map((f: any, i: number) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
-          />
-          {editing === 'personal' && (
-            <Card title="Edit Personal Details" sub="Changes save directly to the employee record">
-              <Grid cols={2}>
-                <Field label="First Name"><Input value={editForm.firstName || ''} onChange={(e: any) => set('firstName', e.target.value)} /></Field>
-                <Field label="Last Name"><Input value={editForm.lastName || ''} onChange={(e: any) => set('lastName', e.target.value)} /></Field>
-                <Field label="Date of Birth"><Input type="date" value={editForm.dateOfBirth ? editForm.dateOfBirth.split('T')[0] : ''} onChange={(e: any) => set('dateOfBirth', e.target.value)} /></Field>
-                <Field label="Gender"><Select options={['Female', 'Male', 'Non-binary', 'Prefer not to say']} defaultValue={editForm.gender} onChange={(e: any) => set('gender', e.target.value)} /></Field>
-                <Field label="Marital Status"><Select options={['Single', 'Married', 'Divorced', 'Widowed']} defaultValue={editForm.maritalStatus} onChange={(e: any) => set('maritalStatus', e.target.value)} /></Field>
-                <Field label="Blood Group"><Select options={['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-']} defaultValue={editForm.bloodGroup} onChange={(e: any) => set('bloodGroup', e.target.value)} /></Field>
-              </Grid>
-              <div className="ffoot">
-                <span className="muted xs">Direct edit by {canEdit ? 'admin/HR' : 'self-service'}</span>
-                <div className="row g8"><Btn onClick={cancelEdit}>Cancel</Btn><Btn variant="primary" icon="check" disabled={saving} onClick={saveEdit}>{saving ? 'Saving…' : 'Save'}</Btn></div>
-              </div>
-            </Card>
-          )}
-        </>
+        <PS icon="user" title="Personal Details" cols={2}
+          onEdit={handleEdit} locked={!canEdit}
+          fields={[
+            ['First Name', emp.firstName || '—', canEdit ? undefined : 'lock'],
+            ['Last Name', emp.lastName || '—', canEdit ? undefined : 'lock'],
+            ['Middle Name', emp.middleName || '—'],
+            ['Date of Birth', fmtDate(emp.dateOfBirth), canEdit ? 'hr' : 'lock'],
+            ['Gender', emp.gender || '—'],
+            ['Marital Status', emp.maritalStatus || '—', 'hr'],
+            ['Nationality', emp.nationality || '—', 'hr'],
+            ['Blood Group', emp.bloodGroup || '—'],
+            ['Father\'s Name', emp.fatherName || '—'],
+            ['Mother\'s Name', emp.motherName || '—'],
+            ['Spouse Name', emp.spouseName || '—'],
+            ['Physically Challenged', emp.physicallyChallenged || 'No'],
+          ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+        />
       )}
 
       {/* ─── Job & Employment tab ─── */}
       {tab === 'Job & Employment' && (
-        <>
-          <PS icon="briefcase" title="Employment Details" cols={2}
-            onEdit={() => handleEdit('job')} locked={!canEdit}
-            fields={[
-              ['Employee ID', emp.employeeId || '—', 'lock'],
-              ['Date of Joining', fmtDate(emp.dateOfJoining), 'lock'],
-              // FIX: read the schema field employeeType (not employmentType) and
-              // humanize the stored snake_case value (e.g. 'full_time' → 'Full-time')
-              ['Employment Type', emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—', 'hr'],
-              ['Employment Status', emp.employeeStatus || emp.status || 'active', 'hr'],
-              ['Department', dept, 'hr'],
-              ['Sub Department', emp.subDept || '—', 'hr'],
-              ['Designation', desig, 'hr'],
-              ['Branch / Location', branch, 'hr'],
-              ['Plant', emp.plant || '—', 'hr'],
-              ['Posting At', emp.posting || '—', 'hr'],
-              ['Reporting Manager', mgr, 'hr'],
-              ['Grade / Level', emp.grade || emp.level || '—'],
-              ['Skill Level', emp.skill || '—'],
-              ['Cost Centre', emp.costCenter || '—'],
-              ['Shift', emp.shift || '—'],
-              ['Notice Period (days)', emp.noticePeriodDays || '30'],
-              ['Login Role', role, 'hr'],
-              ['Is Management', emp.isManagement ? 'Yes' : 'No'],
-            ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
-          />
-          {editing === 'job' && (
-            <Card title="Edit Employment Details">
-              <Grid cols={2}>
-                <Field label="Department"><Select options={departments} defaultValue={dept} onChange={(e: any) => set('department', e.target.value)} /></Field>
-                <Field label="Designation"><Select options={designations} defaultValue={desig} onChange={(e: any) => set('designation', e.target.value)} /></Field>
-                <Field label="Branch / Location"><Select options={branches} defaultValue={branch} onChange={(e: any) => set('branch', e.target.value)} /></Field>
-                <Field label="Reporting Manager"><Select options={managers} defaultValue={mgr} onChange={(e: any) => set('reportingManager', e.target.value)} /></Field>
-                <Field label="Login Role">
-                  <div className="sel">
-                    <select className="inp" value={editForm.role || role} onChange={(e: any) => set('role', e.target.value)}>
-                      {roles.map((r: any) => <option key={r.key} value={r.key}>{r.label}</option>)}
-                    </select>
-                    <Icon name="down" size={14} />
-                  </div>
-                </Field>
-                <Field label="Employment Status"><Select options={['active', 'probation', 'notice_period', 'inactive']} defaultValue={editForm.status || emp.status} onChange={(e: any) => set('status', e.target.value)} /></Field>
-                <Field label="Date of Joining"><Input type="date" value={editForm.dateOfJoining ? editForm.dateOfJoining.split('T')[0] : ''} onChange={(e: any) => set('dateOfJoining', e.target.value)} /></Field>
-                <Field label="Notice Period (days)"><Input type="number" value={editForm.noticePeriodDays || 30} onChange={(e: any) => set('noticePeriodDays', e.target.value)} /></Field>
-              </Grid>
-              <div className="ffoot">
-                <span className="muted xs">Changes to department, designation, branch, role and reporting manager trigger notifications</span>
-                <div className="row g8"><Btn onClick={cancelEdit}>Cancel</Btn><Btn variant="primary" icon="check" disabled={saving} onClick={saveEdit}>{saving ? 'Saving…' : 'Save'}</Btn></div>
-              </div>
-            </Card>
-          )}
-        </>
+        <PS icon="briefcase" title="Employment Details" cols={2}
+          onEdit={handleEdit} locked={!canEdit}
+          fields={[
+            ['Employee ID', emp.employeeId || '—', 'lock'],
+            ['Date of Joining', fmtDate(emp.dateOfJoining), 'lock'],
+            ['Employment Type', emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—', 'hr'],
+            ['Employment Status', emp.employeeStatus || emp.status || 'active', 'hr'],
+            ['Department', dept, 'hr'],
+            ['Sub Department', emp.subDept || '—', 'hr'],
+            ['Designation', desig, 'hr'],
+            ['Branch / Location', branch, 'hr'],
+            ['Plant', emp.plant || '—', 'hr'],
+            ['Posting At', emp.posting || '—', 'hr'],
+            ['Reporting Manager', mgr, 'hr'],
+            ['Grade / Level', emp.grade || emp.level || '—'],
+            ['Skill Level', emp.skill || '—'],
+            ['Cost Centre', emp.costCenter || '—'],
+            ['Shift', emp.shift || '—'],
+            ['Notice Period (days)', emp.noticePeriodDays || '30'],
+            ['Login Role', role, 'hr'],
+            ['Is Management', emp.isManagement ? 'Yes' : 'No'],
+          ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+        />
       )}
 
       {/* ─── Contact & Family tab ─── */}
       {tab === 'Contact & Family' && (
         <PS icon="phone" title="Contact & Address" cols={2}
-          onEdit={() => handleEdit('contact')} locked={!canEdit}
+          onEdit={handleEdit} locked={!canEdit}
           fields={[
             ['Official Email', emp.email || '—', 'lock'],
             ['Personal Email', emp.personalEmail || '—'],
             ['Mobile Number', emp.phone || '—'],
             ['Alternate Mobile', emp.alternatePhone || '—'],
-            ['Current Address', emp.address || '—'],
-            ['City', emp.city || '—'],
-            ['State', emp.state || '—'],
-            ['PIN Code', emp.zipCode || '—'],
+            ['Current Address', emp.currentAddress || emp.address || '—'],
+            ['City', emp.currentCity || emp.city || '—'],
+            ['State', emp.currentState || emp.state || '—'],
+            ['PIN Code', emp.currentZipCode || emp.zipCode || '—'],
             ['Country', emp.country || 'India'],
             ['Emergency Contact Name', emp.emergencyContactName || '—'],
             ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
@@ -372,7 +558,7 @@ export default function EmployeeDetailPage() {
       {tab === 'Bank & Statutory' && (
         <>
           <PS icon="briefcase" title="Bank Account" cols={2}
-            onEdit={() => handleEdit('bank')} locked={!canEdit}
+            onEdit={handleEdit} locked={!canEdit}
             fields={[
               ['Account Holder Name', emp.bankAccountHolderName || emp.firstName || '—', 'hr'],
               ['Bank Name', emp.bankName || '—', 'hr'],
@@ -383,39 +569,27 @@ export default function EmployeeDetailPage() {
             ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2], mask: f[3]?.mask })) as any}
           />
           <PS icon="file" title="Identity & Statutory" cols={2}
-            onEdit={() => handleEdit('statutory')} locked={!canEdit}
+            onEdit={handleEdit} locked={!canEdit}
             fields={[
               ['PAN Number', emp.panNumber || '—', 'hr'],
               ['Aadhaar Number', emp.aadhaarNumber || '—', 'hr', { mask: emp.aadhaarNumber ? 'XXXX XXXX ' + String(emp.aadhaarNumber).slice(-4) : undefined }],
-              ['UAN (PF)', emp.uan || '—'],
+              ['UAN (PF)', emp.uan || emp.pfUAN || '—'],
               ['ESI Number', emp.esiNumber || '—'],
               ['Tax Regime', emp.taxRegime || 'New Regime'],
               ['PF Nominee', emp.pfNominee || '—'],
             ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2], mask: f[3]?.mask })) as any}
           />
-          {editing === 'bank' && (
-            <Card title="Edit Bank Details">
-              <Grid cols={2}>
-                <Field label="Account Holder Name"><Input value={editForm.bankAccountHolderName || ''} onChange={(e: any) => set('bankAccountHolderName', e.target.value)} /></Field>
-                <Field label="Bank Name"><Select options={['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank', 'Kotak Mahindra']} defaultValue={editForm.bankName} onChange={(e: any) => set('bankName', e.target.value)} /></Field>
-                <Field label="Account Number"><Input value={editForm.bankAccountNo || ''} onChange={(e: any) => set('bankAccountNo', e.target.value)} /></Field>
-                <Field label="IFSC Code"><Input value={editForm.bankIfscCode || ''} onChange={(e: any) => set('bankIfscCode', e.target.value.toUpperCase())} /></Field>
-                <Field label="Account Type"><Select options={['Savings', 'Current', 'Salary']} defaultValue={editForm.bankAccountType} onChange={(e: any) => set('bankAccountType', e.target.value)} /></Field>
-              </Grid>
-              <div className="ffoot"><span className="muted xs">Bank changes require HR approval</span><div className="row g8"><Btn onClick={cancelEdit}>Cancel</Btn><Btn variant="primary" icon="check" disabled={saving} onClick={saveEdit}>{saving ? 'Saving…' : 'Save'}</Btn></div></div>
-            </Card>
-          )}
         </>
       )}
 
       {/* ─── Experience & Education tab ─── */}
       {tab === 'Experience & Education' && (
         <PS icon="clock" title="Experience & Education" cols={2}
-          onEdit={() => handleEdit('experience')} locked={!canEdit}
+          onEdit={handleEdit} locked={!canEdit}
           fields={[
-            ['Previous Company', emp.previousCompany || '—'],
-            ['Previous Designation', emp.previousDesignation || '—'],
-            ['Previous Employment Period', emp.previousEmploymentPeriod || '—'],
+            ['Previous Company', emp.previousCompany || emp.previousEmployer1 || '—'],
+            ['Previous Designation', emp.previousDesignation || emp.previousDesignation1 || '—'],
+            ['Previous Employment Period', emp.previousEmploymentPeriod || emp.previousDuration1 || '—'],
             ['Total Experience (yrs)', emp.totalExperience || '—'],
             ['Highest Qualification', emp.highestQualification || '—'],
             ['Specialization', emp.specialization || '—'],
@@ -430,22 +604,46 @@ export default function EmployeeDetailPage() {
       {/* ─── Documents tab ─── */}
       {tab === 'Documents' && (
         <Card title="Documents" sub="Uploaded documents for this employee">
-          <div className="empty-st">
-            <Icon name="file" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
-            <div>Document management will appear here.</div>
-            <div className="muted xs">Upload, view and manage employee documents.</div>
-          </div>
+          {(emp.documents && emp.documents.length > 0) ? (
+            <div className="dcards">
+              {(emp.documents as any[]).map((d: any) => (
+                <div key={d.id} className="dcard">
+                  <div className="dcard-t"><span className="dthumb file"><Icon name="file" size={16} /></span>
+                    <div><b>{d.name || d.type || 'Document'}</b><span>{fmtDate(d.createdAt || d.uploadedAt)}</span></div></div>
+                  <div className="dcard-f"><Badge tone="green">Uploaded</Badge></div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-st">
+              <Icon name="file" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
+              <div>No documents uploaded yet.</div>
+              <div className="muted xs">Documents uploaded by the employee in ESS appear here.</div>
+            </div>
+          )}
         </Card>
       )}
 
       {/* ─── Assets tab ─── */}
       {tab === 'Assets' && (
         <Card title="Assets" sub="Assets issued to this employee">
-          <div className="empty-st">
-            <Icon name="laptop" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
-            <div>No assets assigned yet.</div>
-            <div className="muted xs">Issue laptops, access cards, and other assets from the Assets module.</div>
-          </div>
+          {(emp.assetAssignments && emp.assetAssignments.length > 0) ? (
+            <div className="dcards">
+              {(emp.assetAssignments as any[]).map((a: any, i: number) => (
+                <div key={a.id || i} className="dcard">
+                  <div className="dcard-t"><span className="dthumb laptop"><Icon name="laptop" size={16} /></span>
+                    <div><b>{a.asset?.name || 'Asset'}</b><span>{a.asset?.assetId || a.asset?.category || '—'}</span></div></div>
+                  <div className="dcard-f"><Badge tone={a.status === 'returned' ? 'gray' : 'green'}>{a.status || 'Issued'}</Badge></div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-st">
+              <Icon name="laptop" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
+              <div>No assets assigned yet.</div>
+              <div className="muted xs">Issue laptops, access cards, and other assets from the Assets module.</div>
+            </div>
+          )}
         </Card>
       )}
     </div>

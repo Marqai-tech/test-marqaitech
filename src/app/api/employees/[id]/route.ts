@@ -593,6 +593,10 @@ export async function PUT(
         employeeStatus, employeeType, employeeId,
         isManagement,
         leavePolicyId, attendancePolicyId, travelPolicyId, salaryStructureId,
+        // Bug fix (2026-12-18): real Prisma Employee columns the detail-page
+        // editor edits but the PUT previously ignored — silently dropped on save.
+        fatherName, motherName, spouseName, physicallyChallenged, alternatePhone,
+        upiId, taxRegime, noticePeriodDays, costCenter,
       } = body;
 
       // Employee ID is system-controlled. It may be assigned during employee
@@ -652,6 +656,16 @@ export async function PUT(
       if (bloodGroup !== undefined) updateData.bloodGroup = bloodGroup;
       if (emergencyContactName !== undefined) updateData.emergencyContactName = emergencyContactName;
       if (emergencyContactPhone !== undefined) updateData.emergencyContactPhone = emergencyContactPhone;
+      // Bug fix (2026-12-18): the Edit Employee form edits these — persist them.
+      if (fatherName !== undefined) updateData.fatherName = fatherName || null;
+      if (motherName !== undefined) updateData.motherName = motherName || null;
+      if (spouseName !== undefined) updateData.spouseName = spouseName || null;
+      if (physicallyChallenged !== undefined) updateData.physicallyChallenged = physicallyChallenged || null;
+      if (alternatePhone !== undefined) updateData.alternatePhone = alternatePhone || null;
+      if (upiId !== undefined) updateData.upiId = upiId || null;
+      if (taxRegime !== undefined) updateData.taxRegime = taxRegime || null;
+      if (noticePeriodDays !== undefined) updateData.noticePeriodDays = noticePeriodDays === '' || noticePeriodDays == null ? null : parseInt(String(noticePeriodDays), 10) || null;
+      if (costCenter !== undefined) updateData.costCenter = costCenter || null;
       if (bankName !== undefined) updateData.bankName = bankName;
       if (bankAccountNo !== undefined) updateData.bankAccountNo = bankAccountNo;
       if (bankIfscCode !== undefined) updateData.bankIfscCode = bankIfscCode;

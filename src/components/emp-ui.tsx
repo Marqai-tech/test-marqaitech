@@ -1,5 +1,6 @@
 'use client';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { fileToProfilePhotoDataUrl } from '@/lib/profile-photo';
 
 // ─── Auth helpers ───
 export function getAuthHeaders(): Record<string, string> {
@@ -102,6 +103,50 @@ export function Avatar({ name, size = 30 }: any) {
   const c = AVC[s.charCodeAt(0) % AVC.length];
   return <span className="av" style={{ width: size, height: size, fontSize: size * 0.38, background: c + '1f', color: c }}>{ini}</span>;
 }
+// ─── Profile photo avatar with real upload (client-side compressed) ───
+// Renders the employee's photo when one exists, initials otherwise. The
+// camera badge opens a file picker, compresses the image (max 5MB source,
+// auto-resized JPEG data URL) and hands it to the caller via onUpload.
+export function ProfileAvatar({
+  name, photo, canEdit = true, uploading = false, onUpload, onRemove, className = '', style,
+}: any) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const n = (name || '?').trim();
+  const initials = n.split(/\s+/).map((x: string) => x[0]).slice(0, 2).join('').toUpperCase();
+  const working = busy || uploading;
+  const pick = () => { if (canEdit && !working) inputRef.current?.click(); };
+  const handleFile = async (e: any) => {
+    const file: File | undefined = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBusy(true);
+    try {
+      const res = await fileToProfilePhotoDataUrl(file);
+      if (!res.ok) { toast(res.error, 'red'); return; }
+      await onUpload(res.dataUrl);
+    } catch (err: any) {
+      toast(err?.message || 'Upload failed', 'red');
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className={`pf-av ${photo ? 'has-photo' : ''} ${className}`} style={style}>
+      {photo ? <img src={photo} alt={n} /> : <span>{initials}</span>}
+      {canEdit && (
+        <span className="cam" title={photo ? 'Change photo' : 'Upload photo'} onClick={pick}>
+          {working ? <span className="mini-spin" /> : <Icon name="camera" size={14} />}
+        </span>
+      )}
+      {canEdit && photo && onRemove && !working && (
+        <span className="rm" title="Remove photo" onClick={() => { if (confirm('Remove this photo?')) onRemove(); }}>
+          <Icon name="x" size={12} stroke={2.6} />
+        </span>
+      )}
+      <input ref={inputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handleFile} />
+    </div>
+  );
+}
+
 export function Badge({ tone = 'gray', children }: any) { return <span className={`badge b-${tone}`}>{children}</span>; }
 const ST: Record<string, string> = { Active: 'green', Probation: 'amber', 'Notice Period': 'red', Pending: 'amber', Approved: 'green', Rejected: 'red', Draft: 'gray', Completed: 'green', Scheduled: 'blue', 'In Review': 'blue', Extended: 'purple', Confirmed: 'green', Inactive: 'gray', applied: 'amber', approved: 'green', rejected: 'red', cancelled: 'gray', pending: 'amber' };
 export function Status({ s }: any) { return <Badge tone={ST[s] || 'gray'}>{s}</Badge>; }

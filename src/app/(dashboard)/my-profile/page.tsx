@@ -1,11 +1,12 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
   Grid, Section, Toggle, Check, Tabs, Stat, Table, EmpCell, SearchBox, Timeline,
-  LockedInput, Dropzone, Modal, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+  LockedInput, Dropzone, Modal, ProfileAvatar, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
 } from '@/components/emp-ui';
+import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
 import './portal-me-styles.css';
 import './portal-styles.css';
@@ -54,8 +55,13 @@ export default function MyProfilePage() {
   const [tab, setTab] = useState('Overview');
   const [me, setMe] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [pendingPreview, setPendingPreview] = useState<string | null>(null);
+  const { user } = useAuthStore();
+  const userRole = (user?.role || '').toLowerCase();
+  const canApprove = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'ceo'].includes(userRole);
 
-  useEffect(() => {
+  const loadMe = useCallback(() => {
     fetch(apiUrl('/api/employees?own=1&limit=1'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
@@ -66,6 +72,50 @@ export default function MyProfilePage() {
       })
       .catch(() => setLoading(false));
   }, []);
+
+  useEffect(() => { loadMe(); }, [loadMe]);
+
+  // ─── Profile photo: uploads park in avatarPending (HR approval flow).
+  // Admins/HR approve their own submission immediately so the change is
+  // visible right away; employees see the pending state until HR approves.
+  const uploadPhoto = async (dataUrl: string) => {
+    setPhotoBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/users/profile'), {
+        method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ avatar: dataUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      if (canApprove && me?.id) {
+        try {
+          const ap = await fetch(apiUrl('/api/employees/avatar-approvals'), {
+            method: 'POST', headers: getAuthHeaders(),
+            body: JSON.stringify({ employeeId: me.id, action: 'approve', comment: 'Photo approved by HR/Admin' }),
+          });
+          if (ap.ok) { toast('Profile photo updated'); setPendingPreview(null); loadMe(); return; }
+        } catch { /* fall through to pending state */ }
+      }
+      setPendingPreview(dataUrl);
+      toast(data.message || 'Photo submitted — visible to others once HR approves', 'blue');
+      loadMe();
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
+    finally { setPhotoBusy(false); }
+  };
+
+  const removePhoto = async () => {
+    setPhotoBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/users/profile'), {
+        method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ avatar: null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      toast('Photo removed');
+      setPendingPreview(null);
+      loadMe();
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
+    finally { setPhotoBusy(false); }
+  };
 
   if (loading) return <div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading profile…</div>;
   if (!me) return <div style={{ padding: 40, textAlign: 'center' }}>Unable to load your profile.</div>;
@@ -94,9 +144,21 @@ export default function MyProfilePage() {
     <div className="content-in">
       {/* Profile header */}
       <div className="pf-head">
-        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover updated')}><Icon name="camera" size={12} />Change cover</span></div>
+        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover image is decorative', 'blue')}><Icon name="camera" size={12} />Change cover</span></div>
         <div className="pf-body">
-          <div className="pf-av">{name.split(' ').map((s: string) => s[0]).slice(0, 2).join('').toUpperCase()}<span className="cam" onClick={() => toast('Upload a new photo')}><Icon name="camera" size={14} /></span></div>
+          <div style={{ position: 'relative' }}>
+            <ProfileAvatar
+              name={name}
+              photo={pendingPreview || me.avatar || null}
+              canEdit
+              uploading={photoBusy}
+              onUpload={uploadPhoto}
+              onRemove={removePhoto}
+            />
+            {pendingPreview && (
+              <span className="pend-chip"><Icon name="clock" size={11} />Pending HR approval</span>
+            )}
+          </div>
           <div className="pf-id">
             <h1>{name}<Badge tone="green">{status}</Badge></h1>
             <p>{desig} · {dept}</p>

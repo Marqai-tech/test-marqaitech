@@ -3,7 +3,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Radio, Check, Dropzone, LockedInput, Modal, toast,
+  Grid, Section, Radio, Check, Dropzone, LockedInput, Modal, ProfileAvatar, toast,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
@@ -106,12 +106,19 @@ export default function AddEmployeePage() {
   // BUG_341/342: Employee Code settings (manual override + dept code inclusion),
   // BUG_345: Settings > Invite — what the joiner fills,
   // BUG_346: Login Credentials delivery channels for the mobile hint/mandate.
+  // Employee profile photo — compressed client-side, stored on the employee
+  // record when the employee is created (no approval step for HR creation).
+  const [avatar, setAvatar] = useState<string | null>(null);
   const [empCfg, setEmpCfg] = useState<any>(null);
+  // Until the settings resolve, the Employee ID card shows a loading note
+  // instead of options that may contradict the tenant configuration.
+  const [cfgLoaded, setCfgLoaded] = useState(false);
   useEffect(() => {
     fetch(apiUrl('/api/employee-module/config'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => { if (d?.sections) setEmpCfg(d); })
-      .catch(() => { /* keep defaults below */ });
+      .catch(() => { /* keep defaults below */ })
+      .finally(() => setCfgLoaded(true));
   }, []);
   const codeCfg = empCfg?.sections?.employee_code;
   const loginCfg = empCfg?.sections?.login_credentials;
@@ -141,7 +148,7 @@ export default function AddEmployeePage() {
   const subDeptOptions = useSubDepartments(f.dept, deptObjs);
   const desigOptions = useDesignationsByDepartment(f.dept, deptObjs, desigObjs);
   const approvalWorkflows = useApprovalWorkflows();
-  const { managers } = useEmployeeOptions();
+  const { managers, employees: existingEmployees } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
   const { roles } = useRoles();
 
@@ -175,21 +182,77 @@ export default function AddEmployeePage() {
   const mgrName = f.mgr ? f.mgr.split(' · ')[0] : '—';
   const name = `${f.first || 'First'} ${f.last || 'Last'}`;
 
-  // Auto-generate employee ID — BUG_342: Department participates only when
-  // Settings > Employee Code has "Include Department Code" ON; with it OFF
-  // the code needs just company + employment type.
+  // ─── Employee ID preview — acts EXACTLY like the settings-defined series ───
+  // Client-side mirror of the server generator (nextEmployeeCode in
+  // src/lib/employee-module-rules.ts): pick the series for the employment
+  // type, continue the running number after the last issued code, compose
+  // prefix [+ department code] + padded number [+ suffix] with the series'
+  // separator, and catch up with codes employees already hold so a number is
+  // never previewed twice. Department participates only when the series has
+  // "Include Department Code" ON (BUG_342).
+  const seriesRows: any[] = Array.isArray(empCfg?.series) ? empCfg.series : [];
+  const matchedSeries = useMemo(() => {
+    if (!seriesRows.length) return null;
+    const label = String(f.type || '').toLowerCase();
+    const byType = seriesRows.find(s => {
+      const applies = String(s.appliesTo || '').toLowerCase();
+      return applies && applies !== 'all' && applies.split(',').map((x: string) => x.trim()).includes(label);
+    });
+    return byType || seriesRows.find((s: any) => /^default$/i.test(s.name || '')) || seriesRows[0];
+  }, [empCfg, f.type]);
+
+  const idDeptCode = useMemo(() => {
+    const s: any = matchedSeries;
+    if (!s || !s.includeDepartmentCode || !f.dept) return null;
+    const dep = (Array.isArray(empCfg?.departments) ? empCfg.departments : []).find((d: any) => d.name === f.dept);
+    return String(dep?.code || String(f.dept).slice(0, 3).toUpperCase()).slice(0, 4);
+  }, [matchedSeries, empCfg, f.dept]);
+
+  const idIssuedCodes = useMemo(() => {
+    const s: any = matchedSeries;
+    if (!s || !s.prefix) return [] as string[];
+    const esc = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const sep = esc(s.separator || '-');
+    let re: RegExp;
+    try { re = new RegExp('^' + esc(s.prefix) + (s.includeDepartmentCode ? '[A-Z0-9]{0,4}' + sep : sep) + '(\\d+)' + (s.suffix ? esc(s.suffix) : '') + '$'); } catch { return []; }
+    return (existingEmployees as any[])
+      .map((e: any) => String(e.employeeId || '').trim())
+      .filter((code: string) => re.test(code))
+      .sort();
+  }, [matchedSeries, existingEmployees]);
+
   const empId = useMemo(() => {
     if (f.idMode === 'manual') return f.manualId.trim().toUpperCase();
-    // Auto-generate based on company code + dept code + running number
-    if (!f.entity || !f.type || (includeDeptInCode && !f.dept)) return '';
-    const coCode = (f.entity || 'MQ').slice(0, 2).toUpperCase();
-    const ts = Date.now().toString().slice(-4);
-    if (includeDeptInCode) {
-      const deptCode = (f.dept || 'EMP').slice(0, 2).toUpperCase();
-      return `${coCode}-${deptCode}-${ts}`;
+    const s: any = matchedSeries;
+    if (!s) return ''; // settings not loaded yet → keep the "select inputs" state
+    if (!f.entity || !f.type || (s.includeDepartmentCode && !f.dept)) return '';
+    // Continue after the series' last issued number (BUG_343)
+    const floor = s.startNumber || 1;
+    let seq = (s.lastIssuedNumber != null && s.lastIssuedNumber >= floor) ? s.lastIssuedNumber + 1 : floor;
+    // Catch up with codes employees already hold (manual/legacy IDs included)
+    let maxIssued = 0;
+    for (const code of idIssuedCodes) {
+      const m = code.match(/(\d+)\s*$/);
+      if (m) { const n = parseInt(m[1], 10); if (Number.isFinite(n) && n > maxIssued) maxIssued = n; }
     }
-    return `${coCode}-${ts}`;
-  }, [f.idMode, f.manualId, f.entity, f.type, f.dept, includeDeptInCode]);
+    if (maxIssued >= seq) seq = maxIssued + 1;
+    // Compose prefix [+ dept code] + padded number [+ suffix]
+    const sep = s.separator || '-';
+    const parts: string[] = [];
+    if (s.prefix) parts.push(s.prefix);
+    if (s.includeDepartmentCode && idDeptCode) parts.push(String(idDeptCode).toUpperCase());
+    parts.push(String(seq).padStart(Math.max(1, s.digits || 4), '0'));
+    let code = parts.join(sep);
+    if (s.suffix) code += (code ? sep : '') + s.suffix;
+    return code;
+  }, [f.idMode, f.manualId, f.entity, f.type, f.dept, matchedSeries, idDeptCode, idIssuedCodes]);
+
+  // Hints: what the series continues from + the last few codes it issued.
+  const idFollowHint = useMemo(() => {
+    if (idIssuedCodes.length) return `Following: ${idIssuedCodes.slice(-3).join(', ')}`;
+    if (matchedSeries?.lastIssuedCode) return `Continues after the last issued code (${matchedSeries.lastIssuedCode})`;
+    return '';
+  }, [idIssuedCodes, matchedSeries]);
 
   const submit = async (mode: string) => {
     setTried(true);
@@ -293,6 +356,8 @@ export default function AddEmployeePage() {
         management: f.mgmt,
         admin: f.admin,
         hrTa: f.hrTa,
+        // Profile photo — saved directly with the new record
+        avatar: avatar || null,
         // Status
         employeeStatus: 'pending_joining',
         status: 'active',
@@ -318,6 +383,7 @@ export default function AddEmployeePage() {
         setF(INIT);
         setTried(false);
         setDone(null);
+        setAvatar(null);
         setSubmitting(false);
         // Show a brief confirmation that the previous employee was saved
         setTimeout(() => toast('Ready for next employee', 'blue'), 500);
@@ -342,7 +408,7 @@ export default function AddEmployeePage() {
     }
   };
 
-  const reset = () => { setF(INIT); setTried(false); setDone(null); };
+  const reset = () => { setF(INIT); setTried(false); setDone(null); setAvatar(null); };
 
   return (
     <div className="content-in">
@@ -364,6 +430,21 @@ export default function AddEmployeePage() {
         <div className="stack">
           {/* 1. Basic */}
           <Card title={<><span className="ae-n">1</span>Basic Information</>} sub="Used to identify the employee and send the onboarding invitation">
+            <div className="ae-photo-row">
+              <ProfileAvatar
+                name={`${f.first || ''} ${f.last || ''}`.trim() || 'New Employee'}
+                photo={avatar}
+                canEdit
+                onUpload={(d: string) => { setAvatar(d); toast('Photo attached — saved with the employee'); }}
+                onRemove={() => setAvatar(null)}
+                style={{ width: 84, height: 84, borderRadius: 22, fontSize: 26, borderWidth: 3 }}
+              />
+              <div className="ae-photo-meta">
+                <b>Employee photo</b>
+                <span className="muted xs">JPG / PNG / GIF up to 5MB — auto-compressed. Optional now; the employee can also upload it in ESS.</span>
+                {avatar && <Btn small variant="ghost" icon="trash" onClick={() => setAvatar(null)}>Remove photo</Btn>}
+              </div>
+            </div>
             <Grid cols={3}>
               <Field label="Salutation" req>
                 <DD value={f.salutation} onChange={set('salutation')} options={['Mr.', 'Ms.', 'Mrs.', 'Dr.']} err={bad('salutation')} />
@@ -485,16 +566,30 @@ export default function AddEmployeePage() {
             </Grid>
           </Card>
 
-          {/* Employee ID */}
-          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={includeDeptInCode ? 'Generated from the series for this company, employment type and department' : 'Generated from the series for this company and employment type (department code is OFF in Settings)'}
-            actions={<div className="radios">{(allowManualOverride ? [['auto', 'Auto (series)'], ['manual', 'Enter manually']] : [['auto', 'Auto (series)']]).map(([k, l]) =>
+          {/* Employee ID — 2026-12-18: the preview now follows the series
+              defined in Employee Settings (prefix, separator, digits, suffix,
+              department code, running number continuing the last issued),
+              mirroring the server-side generator exactly. While the settings
+              load the card shows a loading note instead of options that may
+              contradict the tenant configuration. */}
+          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={matchedSeries ? `Series: ${matchedSeries.name} — from Settings > Employee Code` : 'Generated from the series configured in Employee Settings'}
+            actions={!cfgLoaded ? <span className="muted xs"><span className="spin" style={{ display: 'inline-block', width: 11, height: 11, border: '2px solid #dbe7df', borderTopColor: '#16a34a', borderRadius: '50%', marginRight: 6 }} />Loading Employee Settings…</span>
+            : <div className="radios">{(allowManualOverride ? [['auto', 'Auto (series)'], ['manual', 'Enter manually']] : [['auto', 'Auto (series)']]).map(([k, l]) =>
               <span key={k} className={`rad ${f.idMode === k ? 'on' : ''}`} onClick={() => set('idMode')(k)}><i />{l}</span>)}</div>}>
+            {!cfgLoaded ? (
+              <div className="idg-wait">
+                <Icon name="refresh" size={15} />
+                <div><b>Reading the Employee ID rules from Settings…</b>
+                  <div className="muted xs" style={{ marginTop: 3 }}>The card will follow the series, manual-override and department rules defined in Employee Settings.</div></div>
+              </div>
+            ) : (
+              <>
             {!allowManualOverride && <div className="info-b" style={{ marginBottom: 12 }}><Icon name="lock" size={14} /><div>Manual entry is disabled — Settings &gt; Employee Code has "Allow manual override" OFF.</div></div>}
             {f.idMode === 'auto' && !empId ? (
               <div className="idg-wait">
                 <Icon name="info" size={15} />
                 <div><b>ID is generated once these are selected</b>
-                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ...(includeDeptInCode ? [['Department', f.dept]] : [])].map(([l, v]) =>
+                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ...(matchedSeries?.includeDepartmentCode ? [['Department', f.dept]] : [])].map(([l, v]) =>
                     <span key={l} className={v ? 'ok' : ''}><Icon name={v ? 'check' : 'clock'} size={11} stroke={2.6} />{l}</span>)}</div></div>
               </div>
             ) : f.idMode === 'manual' ? (
@@ -507,10 +602,12 @@ export default function AddEmployeePage() {
             ) : (
               <div className="idg">
                 <div className="idg-out">
-                  <span className="muted xs">Will be assigned on save</span>
+                  <span className="muted xs">Will be assigned on save{idFollowHint ? ` · ${idFollowHint}` : ''}</span>
                   <b className="mono">{empId}</b>
                 </div>
               </div>
+            )}
+              </>
             )}
           </Card>
 

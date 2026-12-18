@@ -21,6 +21,13 @@ export const EXTRA_PROFILE_KEYS = [
   'skillsJson', 'achievementsJson',
   // ─── Add Employee form fields (raw columns, fetched on the profile page) ───
   'subDept', 'grade', 'skill', 'plant', 'posting',
+  // ─── Bug fix (2026-12-18): fields shown on the employee detail page that
+  // had no storage columns — bank holder/type, UAN, PF nominee, previous
+  // company summary and education summary. ensureEmployeeProfileColumns()
+  // creates them on first write, so the Edit Employee form can save them.
+  'bankAccountHolderName', 'bankAccountType', 'uan', 'pfNominee',
+  'previousCompany', 'previousDesignation', 'previousEmploymentPeriod',
+  'highestQualification', 'specialization', 'institute', 'yearOfPassing', 'score',
 ] as const;
 
 const EMPLOYEE_WRITE_COLUMNS: { name: string; ddl: string }[] = [

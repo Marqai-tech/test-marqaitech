@@ -144,6 +144,12 @@ export default function UpdateRequestsPage() {
   const [comments, setComments] = useState('');
   const [effectiveFrom, setEffectiveFrom] = useState('');
   const [acting, setActing] = useState(false);
+  // ─── Photos tab: profile-photo approval queue (Task 163 follow-up — the
+  // notification Review_Link points to /employees/update-requests?tab=photos).
+  const [photoReqs, setPhotoReqs] = useState<any[]>([]);
+  const [photoMine, setPhotoMine] = useState<any>(null);
+  const [photoLoading, setPhotoLoading] = useState(false);
+  const [photoActing, setPhotoActing] = useState('');
 
   const fetchReqs = useCallback(() => {
     setLoading(true);
@@ -153,8 +159,42 @@ export default function UpdateRequestsPage() {
       .catch(() => setLoading(false));
   }, []);
 
+  const fetchPhotos = useCallback(() => {
+    setPhotoLoading(true);
+    fetch(apiUrl('/api/employees/avatar-approvals'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { setPhotoReqs(d.pending || []); setPhotoMine(d.mine || null); setPhotoLoading(false); })
+      .catch(() => setPhotoLoading(false));
+  }, []);
+
   useEffect(() => { fetchReqs(); }, [fetchReqs, refreshKey]);
   useEffect(() => { setDecision(''); setComments(''); setEffectiveFrom(''); }, [sel]);
+  // Open directly on the Photos tab when the link says so (e.g. the
+  // core_hr.profile.photo_submitted notification).
+  useEffect(() => {
+    try {
+      const q = new URLSearchParams(window.location.search);
+      if (q.get('tab') === 'photos') setTab('Photos');
+      if (q.get('mode') === 'new') setMode('new');
+    } catch { /* ignore */ }
+  }, []);
+  useEffect(() => { if (tab === 'Photos') fetchPhotos(); }, [tab, refreshKey, fetchPhotos]);
+
+  const reviewPhoto = async (employeeId: string, action: 'approve' | 'reject') => {
+    setPhotoActing(`${employeeId}:${action}`);
+    try {
+      const res = await fetch(apiUrl('/api/employees/avatar-approvals'), {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({ employeeId, action, comment: action === 'approve' ? 'Approved from photo queue' : 'Rejected from photo queue' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
+      toast(action === 'approve' ? 'Photo approved · now visible to everyone' : 'Photo rejected · employee notified');
+      fetchPhotos();
+      setRefreshKey(k => k + 1);
+    } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
+    finally { setPhotoActing(''); }
+  };
 
   const norm = useMemo(() => reqs.map((r: any) => {
     const empName = fmtName(r.employee || r);
@@ -235,8 +275,47 @@ export default function UpdateRequestsPage() {
         }} />
       ) : (
         <>
-          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Approved', counts.Approved], ['Rejected', counts.Rejected]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
-          {loading ? (
+          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Photos', photoReqs.length], ['Approved', counts.Approved], ['Rejected', counts.Rejected]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          {tab === 'Photos' ? (
+            photoLoading ? (
+              <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading photo approvals…</div></Card>
+            ) : (
+              <>
+                {photoMine && photoMine.pending && (
+                  <div className="info-b a mb12"><Icon name="clock" size={15} /><div><b>Your new photo is waiting for HR approval.</b> It is visible to you but not to others until approved.</div></div>
+                )}
+                {photoReqs.length === 0 ? (
+                  <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><Icon name="userCheck" size={26} style={{ opacity: 0.4, marginBottom: 8 }} /><div>No photos waiting for approval.</div><div style={{ fontSize: 11 }}>When an employee submits a new profile photo it appears here.</div></div></Card>
+                ) : (
+                  <div className="ph-approve-grid">
+                    {photoReqs.map((p: any) => (
+                      <Card key={p.employeeId} title={p.name || p.email || 'Employee'} sub={`${p.employeeCode || ''}${p.department ? ` · ${p.department}` : ''}${p.designation ? ` · ${p.designation}` : ''}`}
+                        actions={<Badge tone="amber">Pending</Badge>}>
+                        <div className="ph-cmp">
+                          <div className="ph-cmp-c">
+                            <span className="ph-lbl">Current</span>
+                            {p.currentAvatar
+                              ? <img src={p.currentAvatar.startsWith('data:') ? p.currentAvatar : apiUrl(`/api/employees/${p.employeeId}/photo`)} alt="current" />
+                              : <Avatar name={p.name} size={84} />}
+                          </div>
+                          <Icon name="right" size={18} style={{ color: '#94a3b8' }} />
+                          <div className="ph-cmp-c">
+                            <span className="ph-lbl">Submitted</span>
+                            <img src={p.pendingAvatar} alt="pending" />
+                          </div>
+                        </div>
+                        <div className="muted xs" style={{ marginBottom: 10 }}>Submitted {fmtDate(p.submittedAt)} · {p.email || '—'}</div>
+                        <div className="row g8">
+                          <Btn icon="x" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'reject')}>Reject</Btn>
+                          <Btn variant="primary" icon="check" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'approve')}>{photoActing === `${p.employeeId}:approve` ? 'Approving…' : 'Approve photo'}</Btn>
+                        </div>
+                      </Card>
+                    ))}
+                  </div>
+                )}
+              </>
+            )
+          ) : loading ? (
             <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading requests…</div></Card>
           ) : list.length === 0 ? (
             <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><Icon name="inbox" size={26} style={{ opacity: 0.4, marginBottom: 8 }} /><div>No update requests.</div><div style={{ fontSize: 11 }}>Employee-submitted profile changes will appear here.</div></div></Card>
