@@ -5,33 +5,37 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
+import {
+  mintMiroTalkJoinUrl,
+  mirotalkConfigured,
+  mirotalkRoomBaseUrl,
+} from '@/lib/mirotalk';
 
 /**
- * Jitsi Meet call signaling — REST, DB-authoritative.
+ * MiroTalk SFU call signaling — REST, DB-authoritative.
  *
  * POST /api/collaboration/chat/calls    — initiate a call (1:1 or group)
  * GET  /api/collaboration/chat/calls    — call history for a room (?roomId=&limit=)
  *
- * SECURITY (Phase 5):
+ * SECURITY:
  *   - Every request carries the tb_token JWT; identity is resolved from the
  *     token server-side (never trusted from the body).
  *   - The caller must be a member of the chat room; blocked pairs cannot call.
- *   - The Jitsi room name is generated server-side from crypto.randomBytes
- *     (unguessable). It is ONLY ever returned through these authenticated,
- *     membership-checked endpoints — joining the meeting itself therefore
- *     requires passing app-level authorization, not just guessing a URL.
- *     (Public meet.jit.si has no room auth — see JitsiCall.tsx notes.)
+ *   - The MiroTalk room name is generated server-side from crypto.randomBytes
+ *     (unguessable). CallLog stores the credential-free room base URL; every
+ *     participant's join URL — carrying a signed 2h token with presenter
+ *     flags — is minted ONLY through these authenticated, membership-checked
+ *     endpoints (initiate → caller URL, accept → callee URL).
  *   - Call state lives in CallLog/CallParticipant (Postgres). Nothing here
  *     depends on in-memory state, so signaling works across stateless Vercel
  *     function instances. The socket broadcast is best-effort instant ring;
  *     clients poll /calls/incoming as a fallback when no socket is available.
  */
 
-const JITSI_BASE = 'https://meet.jit.si';
 /** Ringing calls older than this are considered dead (no auto-answer). */
 export const RINGING_TTL_MS = 45_000;
 
-function generateJitsiRoomName(): string {
+function generateMiroTalkRoomName(): string {
   // 24 random bytes → 32 base64url chars ≈ 192 bits of entropy. Unpredictable,
   // URL-safe, and collision-free for any practical volume of calls.
   return `tb3x-${randomBytes(24).toString('base64url')}`;
@@ -51,6 +55,10 @@ export async function POST(request: NextRequest) {
     if (!roomId) return NextResponse.json({ error: 'roomId is required' }, { status: 400 });
     if (callType !== 'audio' && callType !== 'video') {
       return NextResponse.json({ error: 'callType must be audio or video' }, { status: 400 });
+    }
+
+    if (!mirotalkConfigured()) {
+      return NextResponse.json({ error: 'Video meetings server is not configured' }, { status: 503 });
     }
 
     const caller = await db.employee.findFirst({ where: { userId: decoded.userId as string } });
@@ -106,16 +114,35 @@ export async function POST(request: NextRequest) {
       data: { status: 'missed', endedAt: new Date() },
     }).catch(() => null);
 
-    const roomName = generateJitsiRoomName();
-    const meetingUrl = `${JITSI_BASE}/${roomName}`;
+    const roomName = generateMiroTalkRoomName();
+    // Credential-free base URL persisted on CallLog — per-participant tokens
+    // are minted fresh at initiate (below) and accept time.
+    const meetingBaseUrl = mirotalkRoomBaseUrl(roomName);
+
+    const callerName = `${caller.firstName} ${caller.lastName}`.trim() || 'Colleague';
+    const callerAvatar = avatarRef(caller.avatar, caller.id, request.url).url;
+
+    // Mint the CALLER's authenticated join URL (host/presenter of the call).
+    const callerJoinUrl = await mintMiroTalkJoinUrl({
+      room: roomName,
+      name: callerName,
+      avatar: callerAvatar,
+      email: caller.email || undefined,
+      presenter: true,
+      audio: true,
+      video: callType === 'video',
+    });
+    if (!callerJoinUrl) {
+      return NextResponse.json({ error: 'Video meeting server did not return a join URL' }, { status: 502 });
+    }
 
     const call = await db.callLog.create({
       data: {
         callType,
-        provider: 'jitsi_meet',
+        provider: 'mirotalksfu',
         initiatorId: caller.id,
         roomId,
-        meetingUrl,
+        meetingUrl: meetingBaseUrl,
         status: 'initiated',
         participants: {
           create: [
@@ -126,9 +153,6 @@ export async function POST(request: NextRequest) {
       },
       include: { participants: true },
     });
-
-    const callerName = `${caller.firstName} ${caller.lastName}`.trim() || 'Colleague';
-    const callerAvatar = avatarRef(caller.avatar, caller.id, request.url).url;
 
     // Best-effort instant ring — REST + polling remains the reliable path.
     broadcastCallEvent({
@@ -141,7 +165,7 @@ export async function POST(request: NextRequest) {
         callerAvatar,
         callType,
         roomId,
-        meetingUrl,
+        meetingUrl: meetingBaseUrl,
         createdAt: call.startedAt.toISOString(),
       },
     });
@@ -152,7 +176,7 @@ export async function POST(request: NextRequest) {
         roomId,
         callType,
         status: call.status,
-        meetingUrl,
+        meetingUrl: callerJoinUrl,
         roomName,
         initiatorId: caller.id,
         calleeIds: reachableIds,

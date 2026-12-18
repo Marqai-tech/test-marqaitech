@@ -5637,7 +5637,7 @@ model ChatMessageReaction {
 model CallLog {
   id            String   @id @default(cuid())
   callType      String   // audio | video
-  provider      String   @default("native_webrtc") // native_webrtc | zoom | teams | webex
+  provider      String   @default("native_webrtc") // native_webrtc | mirotalksfu | zoom | teams | webex
   initiatorId   String
   initiator     Employee @relation(fields: [initiatorId], references: [id], onDelete: Cascade)
   roomId        String?  // Optional link to a chat room

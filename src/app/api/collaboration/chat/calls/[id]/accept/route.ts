@@ -2,7 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
+import {
+  mintMiroTalkJoinUrl,
+  mirotalkConfigured,
+  roomNameFromMiroTalkUrl,
+} from '@/lib/mirotalk';
 
 /**
  * POST /api/collaboration/chat/calls/[id]/accept
@@ -12,9 +18,10 @@ import { broadcastCallEvent } from '@/lib/call-broadcast';
  *   - the employee must be a recorded participant of this call
  *   - the call must still be ringing (initiated) or — for group rooms —
  *     already answered so additional members can join
- * On success the call flips to `answered` and the response carries the Jitsi
- * meeting URL + display name so the callee joins the SAME room the caller is
- * in (room info comes from the DB — identical on every Vercel instance).
+ * On success the call flips to `answered` and the server mints the ACCEPTER's
+ * OWN MiroTalk join URL (room name from the DB + a signed 2h participant
+ * token) so they join the SAME room the caller is in — room info comes from
+ * the DB, identical on every Vercel instance; the token is per-participant.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(request);
@@ -60,6 +67,31 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       data: { joinedAt: now },
     });
 
+    // Mint THIS participant's authenticated MiroTalk join URL from the
+    // credential-free room base URL stored on the CallLog.
+    const roomName = roomNameFromMiroTalkUrl(call.meetingUrl);
+    if (!mirotalkConfigured() || !roomName) {
+      return NextResponse.json(
+        { error: 'This call is no longer joinable (meeting server misconfigured or legacy call)' },
+        { status: 409 },
+      );
+    }
+    const accepterName = `${accepter.firstName} ${accepter.lastName}`.trim() || 'Colleague';
+    const accepterAvatar = avatarRef(accepter.avatar, accepter.id, request.url).url;
+    const joinUrl = await mintMiroTalkJoinUrl({
+      room: roomName,
+      name: accepterName,
+      avatar: accepterAvatar,
+      email: accepter.email || undefined,
+      // The initiator is the call host; joiners are non-presenters.
+      presenter: false,
+      audio: true,
+      video: call.callType === 'video',
+    });
+    if (!joinUrl) {
+      return NextResponse.json({ error: 'Video meeting server did not return a join URL' }, { status: 502 });
+    }
+
     const otherIds = call.participants
       .map(p => p.userId)
       .filter(uid => uid !== accepter.id);
@@ -75,7 +107,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         id: call.id,
         status: 'answered',
         callType: call.callType,
-        meetingUrl: call.meetingUrl,
+        meetingUrl: joinUrl,
         roomId: call.roomId,
         initiatorId: call.initiatorId,
       },

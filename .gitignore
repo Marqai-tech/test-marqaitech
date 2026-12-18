@@ -65,3 +65,7 @@ download/
 /db/*.db
 /db/*.db-journal
 /db/*.sqlite*
+
+# env EXAMPLES are tracked (only real secrets are ignored)
+!.env.example
+!mirotalk/.env.example

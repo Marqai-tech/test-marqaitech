@@ -70,7 +70,7 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS "ChatMessageReaction_messageId_userId_emoji_key" ON "ChatMessageReaction"("messageId", "userId", "emoji")`,
   `CREATE INDEX IF NOT EXISTS "ChatMessageReaction_messageId_idx" ON "ChatMessageReaction"("messageId")`,
   `CREATE INDEX IF NOT EXISTS "ChatMessageReaction_userId_idx" ON "ChatMessageReaction"("userId")`,
-  // CallLog table — Jitsi Meet call history / ringing state (REQ-COL-05/06).
+  // CallLog table — MiroTalk SFU call history / ringing state (REQ-COL-05/06).
   // Call state MUST live in the DB (not in memory) so call signaling works
   // across stateless Vercel function instances and survives page refreshes.
   `CREATE TABLE IF NOT EXISTS "CallLog" (

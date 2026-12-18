@@ -15,7 +15,7 @@ import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
-import { useJitsiCall, JitsiCallOverlay, type JitsiIncomingEvent } from '@/components/collaboration/JitsiCall';
+import { useMiroCall, MiroCallOverlay, type MiroIncomingEvent } from '@/components/collaboration/MiroCall';
 import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
@@ -70,7 +70,7 @@ interface ChatMessage {
   sender: { id: string; firstName: string; lastName: string; avatar?: string | null; photoVersion?: string | null; email: string };
 }
 
-// Jitsi call history entry (from GET /api/collaboration/chat/calls)
+// MiroTalk SFU call history entry (from GET /api/collaboration/chat/calls)
 interface CallLogEntry {
   id: string;
   roomId: string;
@@ -271,13 +271,14 @@ export default function ChatPage() {
   const [rightPanelTab, setRightPanelTab] = useState<'Media' | 'Files' | 'Members'>('Members');
   const isGroupish = (t: string) => t !== 'direct';
 
-  // ─── Jitsi Meet audio/video calling (free — replaces WebRTC + Google Meet) ──
+  // ─── MiroTalk SFU audio/video calling (self-hosted video meetings) ──
   // Signaling is DB-backed REST (works across stateless Vercel instances);
   // socket events + polling only accelerate the ring. The hook drives the
-  // overlay UI + the Jitsi iframe and never trusts client-side room names.
+  // overlay UI + the MiroTalk iframe via authenticated join URLs minted
+  // server-side — client-side room names are never trusted.
   const fetchCallsRef = useRef<(roomId: string) => Promise<void>>(async () => {});
   const myDisplayName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}`.trim() : '') || 'Me';
-  const jitsi = useJitsiCall({
+  const miro = useMiroCall({
     displayName: myDisplayName,
     onFinalized: () => {
       // A call reached a terminal state — refresh the timeline call chips.
@@ -412,11 +413,11 @@ export default function ChatPage() {
         return next;
       });
     },
-    // ─── Jitsi call signaling — instant layer over the DB-backed REST APIs ──
-    onCallIncoming: (data) => jitsi.handleSocketIncoming(data as JitsiIncomingEvent),
-    onCallAccepted: (data) => jitsi.handleSocketAccepted(data),
-    onCallRejected: (data) => jitsi.handleSocketRejected(data),
-    onCallEnded: (data) => jitsi.handleSocketEnded(data),
+    // ─── MiroTalk call signaling — instant layer over the DB-backed REST APIs ──
+    onCallIncoming: (data) => miro.handleSocketIncoming(data as MiroIncomingEvent),
+    onCallAccepted: (data) => miro.handleSocketAccepted(data),
+    onCallRejected: (data) => miro.handleSocketRejected(data),
+    onCallEnded: (data) => miro.handleSocketEnded(data),
   });
 
   // Join the room via socket when a room is selected
@@ -588,7 +589,7 @@ export default function ChatPage() {
     }
   }, [nextCursor, loadingOlder, hydrateHistory]);
 
-  // ─── Call history chips (Jitsi calls rendered inside the timeline) ───
+  // ─── Call history chips (MiroTalk calls rendered inside the timeline) ───
   const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
   const fetchCalls = useCallback(async (roomId: string) => {
     try {
@@ -1180,7 +1181,7 @@ export default function ChatPage() {
   });
 
   // ─── Build the message stream — Jobie bubble style ──
-  // Chat messages and Jitsi calls share ONE timeline: call logs render as
+  // Chat messages and MiroTalk calls share ONE timeline: call logs render as
   // compact chips (missed / declined / ended + duration) in chronological
   // order, exactly like a missed-call notice in the conversation itself.
   const messageRows: ReactNode[] = [];
@@ -1872,7 +1873,7 @@ export default function ChatPage() {
                   )}
                 </div>
                 <div className="ml-auto flex items-center gap-2">
-                  {/* Jitsi Meet calls — direct: one-click audio/video buttons;
+                  {/* MiroTalk SFU calls — direct: one-click audio/video buttons;
                       groups: dropdown with group audio/video call */}
                   {selectedRoom.roomType === 'direct' && getOtherMember(selectedRoom) && (
                     <>
@@ -1881,7 +1882,7 @@ export default function ChatPage() {
                         onClick={() => {
                           const other = getOtherMember(selectedRoom);
                           if (!other) return;
-                          jitsi.startCall({
+                          miro.startCall({
                             roomId: selectedRoom.id,
                             callType: 'audio',
                             peerName: other.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : 'Unknown',
@@ -1900,7 +1901,7 @@ export default function ChatPage() {
                         onClick={() => {
                           const other = getOtherMember(selectedRoom);
                           if (!other) return;
-                          jitsi.startCall({
+                          miro.startCall({
                             roomId: selectedRoom.id,
                             callType: 'video',
                             peerName: other.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : 'Unknown',
@@ -1937,7 +1938,7 @@ export default function ChatPage() {
                               className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#1B1D21] hover:bg-[#F5F6FA]"
                               onClick={() => {
                                 setShowCallMenu(false);
-                                jitsi.startCall({ roomId: selectedRoom.id, callType: 'audio', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
+                                miro.startCall({ roomId: selectedRoom.id, callType: 'audio', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
                               }}
                             >
                               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#22C55E] text-white"><TbPhone className="h-4 w-4" /></span>
@@ -1949,7 +1950,7 @@ export default function ChatPage() {
                               className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#1B1D21] hover:bg-[#F5F6FA]"
                               onClick={() => {
                                 setShowCallMenu(false);
-                                jitsi.startCall({ roomId: selectedRoom.id, callType: 'video', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
+                                miro.startCall({ roomId: selectedRoom.id, callType: 'video', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
                               }}
                             >
                               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#5B3FD4] text-white"><TbVideo className="h-4 w-4" /></span>
@@ -2739,8 +2740,8 @@ export default function ChatPage() {
           </div>
         </div>
       )}
-      {/* ─── Jitsi Meet call overlay (audio / video / group) ─── */}
-      <JitsiCallOverlay controller={jitsi} />
+      {/* ─── MiroTalk SFU call overlay (audio / video / group) ─── */}
+      <MiroCallOverlay controller={miro} />
 
       {/* ─── View Profile Modal ─── */}
       {showProfileModal && profileEmployee && (

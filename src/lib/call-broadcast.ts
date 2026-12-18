@@ -12,7 +12,8 @@
  *   service), clients fall back to polling
  *   GET /api/collaboration/chat/calls/incoming, which reads ringing calls
  *   straight from the database. Either way both parties converge on the same
- *   call id + Jitsi room name served from the DB.
+ *   call id + MiroTalk room (served from the DB) and receive their own
+ *   authenticated join URLs.
  *
  * Reuses the exact same transport as chat message notifications
  * (CHAT_REALTIME_URL + x-internal-secret) — no new infrastructure.
