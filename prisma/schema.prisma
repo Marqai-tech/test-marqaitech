@@ -10530,3 +10530,350 @@ model EmployeeCodeSeries {
   @@unique([tenantId, name])
   @@index([tenantId])
 }
+
+// ============================================================
+// GENSPARK ONBOARDING MODULE (GO-*) — 14-screen onboarding module
+// ported 1:1 from the approved Genspark prototype, plus the
+// Configuration Settings suite (policy / template / training) from
+// the onboarding-configuration-suite.html pack. All screens are
+// DB-driven — no static data in the components.
+// ============================================================
+
+// Onboarding employee — one row per person in an onboarding plan
+// (feeds Dashboard, Employee list/profile, every workstream, reports).
+model GOEmployee {
+  id                    String   @id @default(cuid())
+  goId                  String   @unique // GO-2041
+  employeeRecordId      String?  // Employee.id (real HRMS record when linked)
+  preboardingCandidateId String? // PreboardingCandidate.id (continuation wiring)
+  name                  String
+  role                  String   // designation
+  department            String   // department display name
+  departmentId          String?  // Department.id (company module)
+  location              String
+  employmentType        String   @default("Full-time")
+  manager               String
+  buddy                 String   @default("—")
+  joinDate              DateTime
+  day                   Int      @default(1)   // days since joining
+  progress              Int      @default(0)
+  status                String   @default("On track") // On track | At risk | Overdue | Completing
+  pendingTasks          Int      @default(0)
+  overdueTasks          Int      @default(0)
+  // 7 workstream stage cells: done | progress | pending | overdue | scheduled
+  stageIt               String   @default("pending")
+  stageAsset            String   @default("pending")
+  stagePayroll          String   @default("pending")
+  stagePolicy           String   @default("pending")
+  stageTraining         String   @default("pending")
+  stageBuddy            String   @default("pending")
+  stageReview           String   @default("pending")
+  email                 String
+  template              String   @default("")
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([departmentId])
+  @@index([status])
+}
+
+// Onboarding task (activity tracker board/list + employee profile).
+model GOTask {
+  id           String   @id @default(cuid())
+  goTaskId     String   @unique // T-1201
+  employeeGoId String   // GOEmployee.goId
+  title        String
+  category     String   // IT | Asset | Payroll | Policy | Training | Buddy | Manager | Review
+  owner        String
+  dueDate      DateTime
+  status       String   @default("Not started") // Not started | In progress | Scheduled | Completed | Overdue
+  priority     String   @default("Medium")      // High | Medium | Low
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeGoId])
+  @@index([status])
+  @@index([category])
+}
+
+// Candidate ready for onboarding — synced from Preboarding
+// (Recruitment → Preboarding → Genspark Onboarding chain).
+model GOCandidate {
+  id                    String    @id @default(cuid())
+  goId                  String    @unique // CAN-881
+  preboardingCandidateId String?  @unique
+  name                  String
+  role                  String
+  department            String
+  departmentId          String?
+  location              String
+  employmentType        String    @default("Full-time")
+  offerDate             DateTime  @default(now())
+  joinDate              DateTime
+  bgv                   String    @default("In progress") // Cleared | In progress
+  docs                  String    @default("Pending")    // Complete | Pending | 2 pending
+  recruiter             String    @default("")
+  manager               String    @default("")
+  ctc                   String    @default("")
+  started               Boolean   @default(false)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([departmentId])
+}
+
+// IT account provisioning row (Assets & IT → IT tab).
+model GOITProvision {
+  id           String   @id @default(cuid())
+  employeeGoId String   @unique
+  emailStatus  String   @default("Pending")
+  ssoStatus    String   @default("Pending")
+  slackStatus  String   @default("Pending")
+  appsStatus   String   @default("Pending")
+  vpnStatus    String   @default("Pending")
+  applications String   @default("") // comma-separated role apps
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeGoId])
+}
+
+// Asset allocation row (Assets & IT → Assets tab).
+model GOAssetAllocation {
+  id           String   @id @default(cuid())
+  assetTag     String   // inventory Asset.assetTag when linked
+  assetId      String?  // inventory Asset.id
+  assetType    String   // Laptop | Access card | Mobile | Monitor | Headset | Other
+  assetDetails String
+  employeeGoId String
+  status       String   @default("Requested") // Requested | In transit | Allocated | Overdue | Returned
+  tracking     String   @default("—")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeGoId])
+  @@index([status])
+}
+
+// Payroll setup (pay group, components, bank, statutory).
+model GOPayrollSetup {
+  id            String   @id @default(cuid())
+  employeeGoId  String   @unique
+  payGroup      String   @default("IN-Monthly")
+  currency      String   @default("INR")
+  annualCtc     String   @default("0")
+  payFrequency  String   @default("Monthly")
+  effectiveFrom DateTime?
+  firstPayRun   String   @default("")
+  costCentre    String   @default("")
+  paymentMode   String   @default("Bank transfer")
+  status        String   @default("Not started") // Not started | In progress | Configured
+  componentsJson Json?   // [{component,type,amount}]
+  bankJson      Json?    // {holder, iban, bic, bank}
+  statutoryJson Json?    // [{item, value, status}]
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([employeeGoId])
+}
+
+// Policy library — sources: Leave Setup / Attendance Policy Rules /
+// custom (Policy Configuration tab) + onboarding acknowledgement pack.
+model GOPolicyItem {
+  id               String   @id @default(cuid())
+  name             String
+  version          String   @default("v1.0")
+  appliesTo        String   @default("All employees")
+  sourceModule     String   @default("HR") // Leave | Attendance | HR | Custom
+  inOnboardingPack Boolean  @default(true)
+  totalAck         Int      @default(0)
+  doneAck          Int      @default(0)
+  customFieldsJson Json?
+  status           String   @default("Active") // Active | Draft | Inactive
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([sourceModule])
+}
+
+// Policy acknowledgement per employee × policy (matrix + ack action).
+model GOPolicyAck {
+  id             String    @id @default(cuid())
+  employeeGoId   String
+  policyId       String
+  status         String    @default("pending") // pending | acknowledged | overdue
+  acknowledgedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([employeeGoId, policyId])
+  @@index([employeeGoId])
+}
+
+// Induction session (Training & Induction → Induction tab).
+model GOTrainingSession {
+  id        String   @id @default(cuid())
+  title     String
+  host      String
+  date      DateTime
+  time      String
+  location  String
+  enrolled  Int      @default(0)
+  capacity  Int      @default(20)
+  status    String   @default("Scheduled") // Scheduled | Completed
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+}
+
+// Training library item — created in Training & Induction Settings,
+// selected into templates, departments and roles.
+model GOTrainingItem {
+  id        String   @id @default(cuid())
+  name      String
+  category  String   @default("Induction") // Induction | Compliance | Role-specific | Safety | Company orientation
+  duration  String   @default("")
+  material  String?  // document name
+  videoUrl  String?
+  status    String   @default("Active") // Active | Inactive
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  deptTrainings   GODeptTraining[]
+  roleTrainings   GODeptRoleTraining[]
+  templateTrainings GOTemplateTraining[]
+
+  @@index([category])
+}
+
+// Department standard trainings (dept-wise assignment; departments are
+// fetched live from the company module — Department.id is real).
+model GODeptTraining {
+  id             String        @id @default(cuid())
+  departmentId   String        // Department.id
+  departmentName String
+  trainingItemId String
+  trainingItem   GOTrainingItem @relation(fields: [trainingItemId], references: [id], onDelete: Cascade)
+  createdAt      DateTime      @default(now())
+
+  @@unique([departmentId, trainingItemId])
+  @@index([departmentId])
+}
+
+// Role inside a department (e.g. Software Development → Junior
+// Developer / Senior Developer). Roles come from designations or are
+// added here — the settings tab manages them.
+model GODeptRole {
+  id           String             @id @default(cuid())
+  departmentId String
+  roleName     String
+  trainings    GODeptRoleTraining[]
+  createdAt    DateTime            @default(now())
+
+  @@unique([departmentId, roleName])
+  @@index([departmentId])
+}
+
+// Role-specific trainings (each role gets its own training set).
+model GODeptRoleTraining {
+  id             String        @id @default(cuid())
+  roleId         String
+  role           GODeptRole    @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  trainingItemId String
+  trainingItem   GOTrainingItem @relation(fields: [trainingItemId], references: [id], onDelete: Cascade)
+  createdAt      DateTime      @default(now())
+
+  @@unique([roleId, trainingItemId])
+  @@index([roleId])
+}
+
+// Onboarding template (Template Configuration wizard: name → policies
+// → trainings → save; auto-matched in Start Onboarding).
+model GOTemplate {
+  id             String              @id @default(cuid())
+  name           String
+  status         String              @default("Draft") // Draft | Published
+  durationDays   Int                 @default(90)
+  priority       Int                 @default(10)
+  company        String              @default("")
+  department     String              @default("Any")
+  departmentId   String?
+  designation    String              @default("")
+  employmentType String              @default("Full-time")
+  taskCount      Int                 @default(0)
+  activeCount    Int                 @default(0)
+  GOTemplatePolicy    GOTemplatePolicy[]
+  GOTemplateTraining  GOTemplateTraining[]
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  @@index([departmentId])
+}
+
+// Policies selected into a template (source: Leave/Attendance/custom).
+model GOTemplatePolicy {
+  id           String    @id @default(cuid())
+  templateId   String
+  template     GOTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  policyName   String
+  sourceModule String    @default("Leave")
+  createdAt    DateTime  @default(now())
+
+  @@index([templateId])
+}
+
+// Trainings selected into a template (template standard trainings).
+model GOTemplateTraining {
+  id             String        @id @default(cuid())
+  templateId     String
+  template       GOTemplate    @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  trainingItemId String
+  trainingItem   GOTrainingItem @relation(fields: [trainingItemId], references: [id], onDelete: Cascade)
+  createdAt      DateTime      @default(now())
+
+  @@unique([templateId, trainingItemId])
+  @@index([templateId])
+}
+
+// Buddy pool (Manager & Buddy screen).
+model GOBuddy {
+  id       String   @id @default(cuid())
+  name     String
+  title    String
+  capacity Int      @default(2)
+  current  Int      @default(0)
+  rating   Float    @default(4.8)
+  hue      Int      @default(258)
+  createdAt DateTime @default(now())
+
+  @@index([name])
+}
+
+// Follow-up review (7/15/30/60/90-day cadence).
+model GOReview {
+  id           String   @id @default(cuid())
+  employeeGoId String
+  reviewType   String   // 7-day pulse | 15-day check-in | 30-day review | 60-day review | 90-day probation review
+  reviewerType String   // HR | Manager | Employee self
+  reviewer     String
+  date         DateTime
+  status       String   @default("Scheduled") // Scheduled | Completed | Missed
+  notes        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([employeeGoId])
+  @@index([date])
+}
+
+// Recent activity feed (Assets & IT etc.) + generic audit trail.
+model GOActivityLog {
+  id        String   @id @default(cuid())
+  text      String
+  actor     String   @default("System")
+  tone      String   @default("ok") // ok | bad | warn | info
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}

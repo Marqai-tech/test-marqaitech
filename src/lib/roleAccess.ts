@@ -62,10 +62,11 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   // still narrowed by per-item roles + the self-service path allowlist, and
   // every API scopes rows server-side.
   onboarding: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'it_admin', 'finance'],
-  // New Onboarding — standalone module (continuation after preboarding).
-  // HR/admin tier manage the journey; managers see their joiners. (The old
-  // Onboarding 2 module was retired from the module registry.)
-  'new-onboarding': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'],
+
+  // GENSPARK ONBOARDING — 14-screen module ported 1:1 from the approved
+  // Genspark prototype + the configuration-suite settings tabs. Replaces
+  // the interim "New Onboarding" module in the registry (same access tier).
+  'genspark-onboarding': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'],
   attendance: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   leave: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   payroll: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
@@ -219,7 +220,7 @@ export const TENANT_MODULE_WHITELIST: Record<string, string[]> = {
     // Talent
     'recruitment',
     'onboarding',
-    'new-onboarding',
+    'genspark-onboarding',
     'preboarding',
     'appraisal',
     'learning',
@@ -323,12 +324,12 @@ export function isNavSectionEnabled(role: string, tenantSlug: string, moduleKey:
     return enabledModules.has('hr-letters') ||
       ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager', 'recruiter'].includes(role);
   }
-  // New Onboarding shipped after tenants were provisioned — mirror the
+  // Genspark Onboarding shipped after tenants were provisioned — mirror the
   // hr-letters fallback so the module card is visible for its supported
   // roles even without an explicit tenant module override.
-  if (moduleKey === 'new-onboarding') {
+  if (moduleKey === 'genspark-onboarding') {
     if (!enabledModules) return true;
-    return enabledModules.has('new-onboarding') ||
+    return enabledModules.has('genspark-onboarding') ||
       ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'].includes(role);
   }
   return enabledModules ? enabledModules.has(moduleKey) : isModuleEnabledForTenant(tenantSlug, moduleKey);
