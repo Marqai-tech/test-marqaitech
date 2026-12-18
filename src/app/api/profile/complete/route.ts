@@ -92,6 +92,11 @@ export async function GET(request: Request) {
     }
   } catch { /* column missing or DB unavailable — keep the resolved default */ }
 
+  // NOTE: the Employee model has companyId as a bare string (NO `company`
+  // relation in the Prisma schema). Asking for a nested company select makes
+  // the whole findFirst throw (Prisma: unknown field) and the lookup silently
+  // returned null — the joiner then saw an empty completion form. Only
+  // relations that exist (department, designation) are selected here.
   const found = await findEmployeeDbs([db, authDb, getPlatformDb()], user.id, {
     id: true,
     employeeId: true,
@@ -108,28 +113,17 @@ export async function GET(request: Request) {
     emergencyContactName: true,
     emergencyContactPhone: true,
     emergencyContactRelation: true,
-    company: { select: { name: true } },
+    companyId: true,
     department: { select: { name: true } },
     designation: { select: { title: true } },
   });
-  const employee = found ? found.employee : null;
-
-  // TEMP DIAGNOSTIC (BUG_340 live debug) — which DB handles were searched and
-  // what each says about the user/employee. Harmless extra data; remove later.
-  const _diag: Record<string, unknown> = { userId: user.id };
-  try {
-    const dbs: Array<[string, any]> = [['db', db], ['authDb', authDb], ['platform', getPlatformDb()]];
-    for (const [name, h] of dbs) {
-      if (!h) continue;
-      try {
-        const u = await h.$queryRawUnsafe('SELECT "id", "email", "profileCompleted" FROM "User" WHERE "id" = $1 LIMIT 1', user.id);
-        const e = await h.employee.findFirst({ where: { userId: user.id }, select: { id: true, employeeId: true } }).catch(() => ({ err: 'employee lookup failed' }));
-        _diag[name] = { user: u && (u as any[]).length ? (u as any[])[0] : null, employeeHit: e && (e as any).id ? true : false };
-      } catch (err: any) {
-        _diag[name] = { error: String(err).slice(0, 120) };
-      }
-    }
-  } catch { /* non-fatal */ }
+  let employee: any = found ? found.employee : null;
+  if (employee) {
+    const companyRow = employee.companyId
+      ? await (found as any).db.company.findUnique({ where: { id: employee.companyId }, select: { name: true } }).catch(() => null)
+      : null;
+    employee = { ...employee, company: companyRow };
+  }
 
   return NextResponse.json(
     {
@@ -138,7 +132,6 @@ export async function GET(request: Request) {
       employee: employee
         ? { ...employee, dateOfBirth: employee.dateOfBirth ? String(employee.dateOfBirth).slice(0, 10) : null }
         : null,
-      _diag,
     },
     { headers: corsHeaders() }
   );
