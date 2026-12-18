@@ -347,15 +347,24 @@ export async function POST(request: Request) {
         isPromotion ? 'approved' : 'pending',
         submittedById,
       ];
+      // JSONB columns need an explicit Postgres cast when the parameter is a
+      // plain JSON string (the PATCH endpoint uses the same $N::jsonb trick).
+      const jsonbParams = new Set<number>();
+      const pushParam = (v: unknown, jsonb = false) => {
+        if (jsonb) jsonbParams.add(vals.length + 1);
+        vals.push(v);
+      };
       if (isPromotion) {
         cols.push('"approvedById"', '"approverId"', '"approvedAt"', '"decisionDate"', '"currentApprovalLevel"', '"approvalHistory"', '"promotionDetails"');
-        vals.push(
-          submittedById, submittedById, now, now, 1,
-          JSON.stringify([{ action: 'approve', actorId: submittedById, role: String((decoded as any).role || ''), level: 0, decisionDate: now.toISOString(), note: 'Promotion with transfer — applied by HR on submission' }]),
-          JSON.stringify(promotion || {}),
-        );
+        pushParam(submittedById);
+        pushParam(submittedById);
+        pushParam(now);
+        pushParam(now);
+        pushParam(1);
+        pushParam(JSON.stringify([{ action: 'approve', actorId: submittedById, role: String((decoded as any).role || ''), level: 0, decisionDate: now.toISOString(), note: 'Promotion with transfer — applied by HR on submission' }]), true);
+        pushParam(JSON.stringify(promotion || {}), true);
       }
-      const placeholders = vals.map((_, i) => `$${i + 1}`).join(', ');
+      const placeholders = vals.map((_, i) => `$${i + 1}${jsonbParams.has(i + 1) ? '::jsonb' : ''}`).join(', ');
       await db.$executeRawUnsafe(
         `INSERT INTO "Transfer" (${cols.join(', ')}, "createdAt", "updatedAt") VALUES (${placeholders}, NOW(), NOW())`,
         ...vals,

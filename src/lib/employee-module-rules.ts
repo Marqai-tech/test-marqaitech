@@ -70,13 +70,48 @@ export function bustEmpRulesCache(tenantId?: string | null) {
   else cache.clear()
 }
 
+/**
+ * snake_case DB section key (EmployeeModuleSetting.section / SECTION_KEYS)
+ * → camelCase key on the EmpModuleRules object.
+ *
+ * BUG (live 18-Dec): the rules service previously spread SECTION_KEYS
+ * (snake_case: employee_code, access_permissions …) straight onto the rules
+ * object, but EVERY consumer reads camelCase (rules.employeeCode,
+ * rules.accessPermissions.matrix …). Result: rules.accessPermissions was
+ * undefined and `empCan` threw "Cannot read properties of undefined
+ * (reading 'matrix')" — every rules-guarded endpoint (transfer / employees
+ * create / credentials / invite / bulk import …) returned 500. Mapping the
+ * keys fixes all of them.
+ */
+const RULES_KEY_OF: Record<SectionKey, keyof EmpModuleRules> = {
+  employee_code: 'employeeCode',
+  profile_fields: 'profileFields',
+  probation_notice: 'probationNotice',
+  access_permissions: 'accessPermissions',
+  login_security: 'loginSecurity',
+  onboarding_separation: 'onboardingSeparation',
+  login_credentials: 'loginCredentials',
+  invite: 'invite',
+  bulk_operations: 'bulkOperations',
+  map_company: 'mapCompany',
+}
+
+/** The ten section defaults re-keyed onto the camelCase EmpModuleRules shape. */
+function defaultsAsRules(): EmpModuleRules {
+  const out = {} as EmpModuleRules
+  for (const key of SECTION_KEYS) {
+    ;(out as Record<string, unknown>)[RULES_KEY_OF[key]] = (SECTION_DEFAULTS as Record<string, unknown>)[key]
+  }
+  return out
+}
+
 /** Load every section for a tenant, merged over the defaults (cached). */
 export async function getEmpModuleRules(db: Db, tenantId?: string | null): Promise<EmpModuleRules> {
   const tid = tenantId || 'shared'
   const hit = cache.get(tid)
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.rules
 
-  const base: EmpModuleRules = SECTION_DEFAULTS as unknown as EmpModuleRules
+  const base: EmpModuleRules = defaultsAsRules()
   let rules: EmpModuleRules = { ...base }
   try {
     const rows = await db.employeeModuleSetting.findMany({ where: { tenantId: tid } })
@@ -86,7 +121,7 @@ export async function getEmpModuleRules(db: Db, tenantId?: string | null): Promi
     }
     rules = {} as EmpModuleRules
     for (const key of SECTION_KEYS) {
-      ;(rules as Record<string, unknown>)[key] = mergeSection(
+      ;(rules as Record<string, unknown>)[RULES_KEY_OF[key]] = mergeSection(
         SECTION_DEFAULTS[key as SectionKey],
         stored.get(key)
       )
