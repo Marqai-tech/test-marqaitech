@@ -21,12 +21,13 @@
 
 import { NextResponse } from 'next/server';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
+import { getPlatformDb } from '@/lib/tenant-db';
 
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Headers': 'Content-Type, Authorization',
   };
 }
 
@@ -53,6 +54,23 @@ async function ensureProfileCompletedColumn(...dbs: any[]) {
   }
 }
 
+/**
+ * BUG_340 (live): the joiner's Employee row can live in a different DB than
+ * the handle resolveAuthenticatedUser picks (platform vs tenant DBs). Search
+ * the employee across every DB handle we have and return the one that owns
+ * the row — null when none has it.
+ */
+async function findEmployeeDbs(handles: any[], userId: string, select: any) {
+  const seen = new Set<any>();
+  for (const h of handles) {
+    if (!h || seen.has(h)) continue;
+    seen.add(h);
+    const hit = await h.employee.findFirst({ where: { userId }, select }).catch(() => null);
+    if (hit) return { db: h, employee: hit };
+  }
+  return null;
+}
+
 export async function GET(request: Request) {
   const { user, db, authDb } = await resolveAuthenticatedUser(request);
   if (!user) {
@@ -61,34 +79,45 @@ export async function GET(request: Request) {
 
   await ensureProfileCompletedColumn(authDb, db);
 
-  const employee = await (db as any).employee.findFirst({
-    where: { userId: user.id },
-    select: {
-      id: true,
-      employeeId: true,
-      firstName: true,
-      lastName: true,
-      email: true,
-      phone: true,
-      alternatePhone: true,
-      personalEmail: true,
-      dateOfBirth: true,
-      gender: true,
-      bloodGroup: true,
-      address: true,
-      emergencyContactName: true,
-      emergencyContactPhone: true,
-      emergencyContactRelation: true,
-      company: { select: { name: true } },
-      department: { select: { name: true } },
-      designation: { select: { title: true } },
-    },
-  }).catch(() => null);
+  // resolveAuthenticatedUser's selects do not include profileCompleted, so it
+  // must be read explicitly from the DB that owns the User row (authDb).
+  let profileCompleted = (user as any).profileCompleted !== false;
+  try {
+    const rows = await (authDb as any).$queryRawUnsafe(
+      'SELECT "profileCompleted" FROM "User" WHERE "id" = $1 LIMIT 1',
+      user.id,
+    );
+    if (Array.isArray(rows) && rows.length > 0 && rows[0].profileCompleted !== undefined) {
+      profileCompleted = rows[0].profileCompleted !== false;
+    }
+  } catch { /* column missing or DB unavailable — keep the resolved default */ }
+
+  const found = await findEmployeeDbs([db, authDb, getPlatformDb()], user.id, {
+    id: true,
+    employeeId: true,
+    firstName: true,
+    lastName: true,
+    email: true,
+    phone: true,
+    alternatePhone: true,
+    personalEmail: true,
+    dateOfBirth: true,
+    gender: true,
+    bloodGroup: true,
+    address: true,
+    emergencyContactName: true,
+    emergencyContactPhone: true,
+    emergencyContactRelation: true,
+    company: { select: { name: true } },
+    department: { select: { name: true } },
+    designation: { select: { title: true } },
+  });
+  const employee = found ? found.employee : null;
 
   return NextResponse.json(
     {
       user: { id: user.id, name: user.name, email: user.email, role: user.role },
-      profileCompleted: (user as any).profileCompleted !== false,
+      profileCompleted,
       employee: employee
         ? { ...employee, dateOfBirth: employee.dateOfBirth ? String(employee.dateOfBirth).slice(0, 10) : null }
         : null,
@@ -190,12 +219,14 @@ export async function POST(request: Request) {
     );
   }
 
-  // Update the linked Employee record (data DB). Accounts without an employee
-  // row (rare) skip this step — the gate still releases so they are not trapped.
+  // Update the linked Employee record. The row may live in any of the DB
+  // handles (platform vs tenant) — search them all and update where it is.
+  // Accounts without an employee row (rare) skip this step — the gate still
+  // releases so they are not trapped.
   let employeeUpdated = false;
-  const linked = await (db as any).employee.findFirst({ where: { userId: user.id }, select: { id: true } });
+  const linked = await findEmployeeDbs([db, authDb, getPlatformDb()], user.id, { id: true });
   if (linked) {
-    await (db as any).employee.update({ where: { id: linked.id }, data }).catch(() => null);
+    await linked.db.employee.update({ where: { id: linked.employee.id }, data }).catch(() => null);
     employeeUpdated = true;
   }
 
