@@ -233,13 +233,18 @@ export default function DashboardLayout({
   // role-based rules configured under Employees → Settings (DB-backed),
   // like for any other account. Admin-tier roles are never gated.
   const PROFILE_GATE_ALLOWED_PREFIX = '/complete-profile';
+  // BUG_340/BUG_352: accounts created from Add Employee carry BOTH gates —
+  // profileCompleted=false (this gate) and a pending onboarding wizard. The
+  // wizard IS their profile-completion screen, so it must stay reachable.
+  const ONBOARDING_PORTAL_PREFIX = '/onboarding-portal';
   const isAdminTierRole = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'].includes(user?.role || '');
   const profileGateActive = !!user && user.profileCompleted === false && !isAdminTierRole;
   useEffect(() => {
     if (isLoading || !user || !pathname) return;
     if (!profileGateActive) return;
     const onGateScreen = pathname === PROFILE_GATE_ALLOWED_PREFIX || pathname.startsWith(PROFILE_GATE_ALLOWED_PREFIX + '/');
-    if (onGateScreen) return;
+    const onWizard = pathname === ONBOARDING_PORTAL_PREFIX || pathname.startsWith(ONBOARDING_PORTAL_PREFIX + '/');
+    if (onGateScreen || onWizard) return;
     router.replace(PROFILE_GATE_ALLOWED_PREFIX);
   }, [profileGateActive, user, pathname, isLoading, router]);
 

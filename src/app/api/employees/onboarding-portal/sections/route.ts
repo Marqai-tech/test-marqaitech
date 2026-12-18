@@ -10,6 +10,7 @@ import {
   type LifecycleStatus,
 } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
 
 // §5.2 — GET all profile sections for the authenticated employee (onboarding portal)
 export async function GET(request: Request) {
@@ -21,7 +22,10 @@ export async function GET(request: Request) {
 
     const db = await getDb(request);
 
-    // Find the employee record for this user
+    // Find the employee record for this user.
+    // "Set by HR" rail: the wizard's right column shows the HR-owned fields
+    // (employee code, joining date, department, designation, manager,
+    // location, employment type) exactly like the design mock.
     const employee = await db.employee.findFirst({
       where: { userId: auth.userId },
       select: {
@@ -34,6 +38,12 @@ export async function GET(request: Request) {
         lifecycleStatus: true,
         employeeStatus: true,
         status: true,
+        dateOfJoining: true,
+        employeeType: true,
+        department: { select: { id: true, name: true } },
+        designation: { select: { id: true, title: true } },
+        branch: { select: { id: true, name: true } },
+        reportingManager: { select: { id: true, firstName: true, lastName: true } },
       },
     });
 
@@ -71,6 +81,23 @@ export async function GET(request: Request) {
     const verifiedCount = sections.filter((s) => s.status === 'verified').length;
     const submittedCount = sections.filter((s) => s.status === 'submitted' || s.status === 'under_review' || s.status === 'verified').length;
 
+    // BUG_340/BUG_353: the joiner fills ONLY the sections HR selected in
+    // Settings > Invite > "What the joiner fills". The wizard hides the rest
+    // and the final submit only requires these.
+    let enabledSections: string[] = [];
+    try {
+      const tenantId = (auth as any).tenantId || '';
+      const inviteRow = tenantId
+        ? await db.employeeModuleSetting.findUnique({
+            where: { tenantId_section: { tenantId, section: 'invite' } },
+          }).catch(() => null)
+        : null;
+      const invite = inviteRow ? JSON.parse(inviteRow.value) : null;
+      enabledSections = portalSectionsFromInvite(invite);
+    } catch {
+      enabledSections = ['personal', 'address', 'bank', 'documents', 'emergency'];
+    }
+
     return NextResponse.json({
       employee: {
         id: employee.id,
@@ -80,8 +107,18 @@ export async function GET(request: Request) {
         email: employee.email,
         personalEmail: employee.personalEmail,
         lifecycleStatus: employee.lifecycleStatus || 'pending_joining',
+        // ── "Set by HR" rail (design right column) ──
+        dateOfJoining: employee.dateOfJoining || null,
+        department: employee.department?.name || null,
+        designation: employee.designation?.title || null,
+        managerName: employee.reportingManager
+          ? `${employee.reportingManager.firstName || ''} ${employee.reportingManager.lastName || ''}`.trim()
+          : null,
+        location: employee.branch?.name || null,
+        employmentType: employee.employeeType || null,
       },
       sections,
+      enabledSections,
       summary: {
         total: sections.length,
         notStarted: sections.filter((s) => s.status === 'not_started').length,

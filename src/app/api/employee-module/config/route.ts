@@ -6,6 +6,7 @@ import {
   SECTION_KEYS,
   SECTION_DEFAULTS,
   mergeSection,
+  normalizeInviteSections,
   type SectionKey,
 } from '@/lib/employee-module-defaults';
 import { bustEmpRulesCache } from '@/lib/employee-module-rules';
@@ -67,6 +68,28 @@ export async function GET(request: NextRequest) {
     const sections: Record<string, unknown> = {};
     for (const key of SECTION_KEYS) {
       sections[key] = mergeSection(SECTION_DEFAULTS[key as SectionKey], stored.get(key));
+    }
+    // BUG_353: normalise stored invite sections — legacy labels map to the
+    // redesigned wizard's section names so the chips and the onboarding
+    // portal always show the current list.
+    const inviteSec = sections.invite as { sections?: unknown } | undefined;
+    if (inviteSec) {
+      sections.invite = { ...inviteSec, sections: normalizeInviteSections(inviteSec.sections) };
+    }
+    // BUG_349/350/351: legacy stored values that are no longer offered snap
+    // back to the supported options on read (Mobile Number username,
+    // guessable Name+DOB password, SMS/WhatsApp/Print-slip channels).
+    const creds = sections.login_credentials as Record<string, unknown> | undefined;
+    if (creds) {
+      const fixed: Record<string, unknown> = { ...creds };
+      if (fixed.usernameFormat === 'Mobile Number') fixed.usernameFormat = 'Employee Code';
+      if (fixed.initialPassword === 'Pattern (Name + DOB)') fixed.initialPassword = 'Auto-generate random';
+      if (Array.isArray(fixed.channels)) {
+        fixed.channels = ['Email'];
+      } else {
+        fixed.channels = ['Email'];
+      }
+      sections.login_credentials = fixed;
     }
 
     // ── ID series (seed on first read) ──

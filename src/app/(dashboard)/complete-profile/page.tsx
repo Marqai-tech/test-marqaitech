@@ -88,6 +88,20 @@ export default function CompleteProfilePage() {
     let cancelled = false;
     (async () => {
       try {
+        // BUG_340: joiners invited from Add Employee complete their profile in
+        // the onboarding WIZARD (design screens), not this bulk-import form.
+        // If their lifecycle is still pending onboarding, hand them over.
+        try {
+          const st = await fetch('/api/employees/onboarding-portal/submit', { headers: getAuthHeaders(), cache: 'no-store' });
+          if (st.ok) {
+            const s = await st.json().catch(() => null);
+            const pending = ['pending_joining', 'invitation_sent', 'profile_in_progress', 'needs_correction', 'resubmitted'];
+            if (s?.lifecycleStatus && pending.includes(s.lifecycleStatus) && !cancelled) {
+              router.replace('/onboarding-portal');
+              return;
+            }
+          }
+        } catch { /* gate check is best-effort */ }
         const res = await fetch('/api/profile/complete', { headers: getAuthHeaders(), cache: 'no-store' });
         if (!res.ok) {
           if (!cancelled) setError('Could not load your profile. Please refresh the page.');

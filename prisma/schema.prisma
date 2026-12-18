@@ -418,6 +418,10 @@ model User {
   // After completion, module access follows the role-based rules stored in
   // EmployeeModuleSetting (Employees → Configuration/Settings).
   profileCompleted Boolean @default(true)
+  // BUG_352: when HR issues an auto-generated temporary password, the employee
+  // must set a new password at first login before the app is usable. Cleared
+  // by /api/auth/change-password.
+  mustChangePassword Boolean @default(false)
   lastLogin  DateTime?
   lastLogout DateTime?
 

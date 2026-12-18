@@ -103,6 +103,9 @@ interface UserInfo {
   // yet — the dashboard layout then locks every route except /complete-profile.
   // undefined/true = completed (all pre-existing and normally created accounts).
   profileCompleted?: boolean;
+  // BUG_352: set when the account still uses the HR-issued temporary
+  // password — the client must force a "set new password" screen first.
+  mustChangePassword?: boolean;
   avatar?: string | null;
   tenantId?: string;
   tenant?: TenantInfo;

@@ -3,9 +3,11 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { transitionLifecycle, writeAuditLog, PROFILE_SECTIONS } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
 
 // §5.4 — Employee submits the entire completed profile for HR verification.
-// All sections must have been individually submitted first.
+// All ENABLED sections must have been individually submitted first — the
+// joiner only fills what HR selected in Settings > Invite (BUG_340/BUG_353).
 export async function POST(request: Request) {
   try {
     const auth = await getAuthInfo(request);
@@ -24,19 +26,34 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
     }
 
-    // Check all 13 sections have been submitted at least once
+    // Required sections = what HR selected in Settings > Invite (falls back
+    // to the full list when the setting cannot be read).
+    let requiredKeys: string[] = PROFILE_SECTIONS.map((s) => s.key);
+    try {
+      const tenantId = (auth as any).tenantId || '';
+      const inviteRow = tenantId
+        ? await db.employeeModuleSetting.findUnique({
+            where: { tenantId_section: { tenantId, section: 'invite' } },
+          }).catch(() => null)
+        : null;
+      const invite = inviteRow ? JSON.parse(inviteRow.value) : null;
+      const enabled = portalSectionsFromInvite(invite);
+      if (Array.isArray(enabled) && enabled.length) requiredKeys = enabled;
+    } catch { /* fall back to the full section list */ }
+
+    // Check every required section has been submitted at least once
     const sections = await db.employeeProfileSection.findMany({
       where: { employeeId: employee.id },
       select: { sectionKey: true, status: true, submittedAt: true },
     });
 
     const submittedSections = sections.filter((s) => s.submittedAt !== null);
-    if (submittedSections.length < PROFILE_SECTIONS.length) {
-      const missingKeys = PROFILE_SECTIONS.map((s) => s.key).filter(
+    if (submittedSections.length < requiredKeys.length) {
+      const missingKeys = requiredKeys.filter(
         (k) => !submittedSections.some((s) => s.sectionKey === k)
       );
       return NextResponse.json({
-        error: `Please submit all ${PROFILE_SECTIONS.length} sections before submitting for verification`,
+        error: `Please submit all ${requiredKeys.length} required sections before submitting for verification`,
         missingSections: missingKeys,
       }, { status: 400 });
     }
@@ -161,11 +178,25 @@ export async function GET(request: Request) {
       // EmployeeProfileSection table might not exist — non-fatal
     }
 
+    // Enabled sections for the wizard (BUG_340/BUG_353) — best-effort.
+    let enabledSections: string[] = [];
+    try {
+      const tenantId = (auth as any).tenantId || '';
+      const inviteRow = tenantId
+        ? await db.employeeModuleSetting.findUnique({
+            where: { tenantId_section: { tenantId, section: 'invite' } },
+          }).catch(() => null)
+        : null;
+      const invite = inviteRow ? JSON.parse(inviteRow.value) : null;
+      enabledSections = portalSectionsFromInvite(invite);
+    } catch { enabledSections = []; }
+
     return NextResponse.json({
       employee,
       active,
       canAccessEss,
       sections: sections.map((s) => ({ sectionKey: s.sectionKey, status: s.status, remarks: s.remarks })),
+      enabledSections,
       lifecycleStatus,
     });
   } catch (err) {

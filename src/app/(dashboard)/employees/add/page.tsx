@@ -53,17 +53,19 @@ const INIT: FormState = {
 const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'entity', 'grade', 'skill'];
 
 // ESS plan: what the employee fills based on type + branch
+// (fallback until Settings > Invite loads — names follow the redesigned
+// onboarding wizard, BUG_353)
 function essPlan(f: FormState) {
   const intern = f.type === 'Intern' || f.type === 'Trainee';
   const consultant = f.type === 'Consultant';
   const overseas = f.branch && f.branch.toLowerCase().includes('dubai');
   return [
-    ['Personal & Additional', 'Required'], ['Address & Contact', 'Required'],
+    ['Personal', 'Required'], ['Address', 'Required'],
     ['Bank', f.payMode && f.payMode !== 'Bank Transfer' ? 'N/A' : 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
-    ['Family / Dependents', 'Required'], ['Nominees', consultant ? 'N/A' : 'Required'],
-    ['Statutory (PAN, Aadhaar, UAN)', consultant ? 'Optional' : 'Required'],
-    ['Overseas / Passport', overseas ? 'Required' : 'Optional'],
-    ['Experience & Education', intern ? 'Optional' : 'Required'],
+    ['Family', 'Required'], ['Nominees', consultant ? 'N/A' : 'Required'],
+    ['Statutory', consultant ? 'Optional' : 'Required'],
+    ['Overseas', overseas ? 'Required' : 'Optional'],
+    ['Experience', intern ? 'Optional' : 'Required'],
     ['Documents', 'Required'],
   ];
 }
@@ -172,12 +174,12 @@ export default function AddEmployeePage() {
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
   // sections HR ticked there are exactly what the joiner must fill. Fall back
-  // to the type/branch rules until the settings load.
+  // to the type/branch rules until the settings load. Overseas is optional.
   const essCardRows: [string, string][] = inviteSections.length
-    ? inviteSections.map(s => [s, 'Required'] as [string, string])
+    ? inviteSections.map(s => [s, s === 'Overseas' ? 'Optional' : 'Required'] as [string, string])
     : (plan as [string, string][]);
   const essNotRequested = inviteCfg
-    ? ['Personal Details', 'Contact & Address', 'Bank Details', 'Statutory (PAN / UAN)', 'Education', 'Experience', 'Documents', 'Emergency Contact', 'Family / Nominee', 'Photo'].filter(s => !inviteSections.includes(s))
+    ? ['Personal', 'Address', 'Bank', 'Emergency', 'Health', 'Family', 'Nominees', 'Statutory', 'Overseas', 'Experience', 'Documents'].filter(s => !inviteSections.includes(s))
     : [];
   const mgrName = f.mgr ? f.mgr.split(' · ')[0] : '—';
   const name = `${f.first || 'First'} ${f.last || 'Last'}`;

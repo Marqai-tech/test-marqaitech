@@ -73,6 +73,11 @@ export async function GET(request: Request) {
       'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
     ).catch(() => null);
 
+    // BUG_352: same self-heal for the mustChangePassword column.
+    await platformDb.$queryRawUnsafe(
+      'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false'
+    ).catch(() => null);
+
     const userSelectCore = {
       id: true,
       name: true,
@@ -80,6 +85,9 @@ export async function GET(request: Request) {
       role: true,
       isInterviewer: true,
       profileCompleted: true,
+      // BUG_352: forces the "set new password" screen for temporary-credential
+      // accounts until the employee changes the password.
+      mustChangePassword: true,
       avatar: true,
       status: true,
       lastLogin: true,
@@ -135,6 +143,10 @@ export async function GET(request: Request) {
             // profileCompleted, and a missing column would fail the lookup.
             await tenantDb.$queryRawUnsafe(
               'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+            ).catch(() => null);
+            // BUG_352: mustChangePassword is part of userSelectCore too.
+            await tenantDb.$queryRawUnsafe(
+              'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false'
             ).catch(() => null);
             const tenantUser = await tenantDb.user.findUnique({
               where: { id: userId },
@@ -531,6 +543,9 @@ export async function GET(request: Request) {
         role: user.role,
         isInterviewer: user.isInterviewer === true,
         profileCompleted: user.profileCompleted !== false,
+        // BUG_352: the dashboard layout uses this to force the "set a new
+        // password" screen before the joiner can use the app.
+        mustChangePassword: (user as any).mustChangePassword === true,
         avatar: profileAvatar,
         status: user.status,
         tenantId: safeTenantId,

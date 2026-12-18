@@ -76,6 +76,10 @@ export const PROFILE_SECTIONS: { key: string; name: string }[] = [
   { key: 'bank', name: 'Bank Details' },
   { key: 'emergency', name: 'Emergency Contact' },
   { key: 'health', name: 'Health' },
+  // BUG_353: Family and Nominees are separate sections (each with its own
+  // form in the onboarding wizard) — previously folded into Health.
+  { key: 'family', name: 'Family' },
+  { key: 'nominees', name: 'Nominees' },
   { key: 'statutory', name: 'Statutory' },
   { key: 'overseas', name: 'Overseas' },
   { key: 'experience', name: 'Experience' },

@@ -191,12 +191,20 @@ export default function LoginPage() {
     try {
       const success = await login(email, password, rememberMe);
       if (success) {
+        // BUG_352: a temporary HR-issued password must be replaced before the
+        // joiner can use the app — force the "set new password" screen first.
+        const { user } = useAuthStore.getState();
+        if (user?.mustChangePassword) {
+          try { sessionStorage.setItem('tb_temp_password', password); } catch { /* ignore */ }
+          toast.success('Please set a new password to secure your account');
+          router.push('/set-new-password');
+          return;
+        }
         toast.success('Welcome back! Redirecting...');
         // Redirect based on role:
         // Super admins land on the platform management dashboard in every environment.
         // Admin roles → /home (Admin Dashboard) · everyone else (employees,
         // managers, self-service) → /dashboard (Employee Dashboard) directly.
-        const { user } = useAuthStore.getState();
         if (user?.role === 'super_admin') {
           router.push('/super-admin');
         } else {

@@ -28,6 +28,9 @@ const CF_TYPES: Array<[string, string]> = [
 const cfTypeLabel = (t: string) => CF_TYPES.find(x => x[1] === t)?.[0] || t
 const CF_SECTIONS = ['Personal', 'Contact', 'Job', 'Statutory', 'Bank', 'Education']
 
+/* BUG_353: invite section choices match the redesigned onboarding wizard. */
+const INVITE_SECTION_CHOICES = ['Personal', 'Address', 'Bank', 'Emergency', 'Health', 'Family', 'Nominees', 'Statutory', 'Overseas', 'Experience', 'Documents']
+
 /* ════════════════ Add / Edit Custom Field drawer (shared) ════════════════ */
 export function CustomFieldDrawer({ open, onClose, edit, onSaved, onDeleted }: {
   open: boolean; onClose: () => void; edit: CustomFieldRow | null;
@@ -116,13 +119,23 @@ export function CustomFieldDrawer({ open, onClose, edit, onSaved, onDeleted }: {
 export function LoginCredSettings({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.login_credentials as LoginCredentialsSection
   const u = (k: keyof LoginCredentialsSection, v: any) => ctx.upd('login_credentials', { ...d, [k]: v })
-  const user = { 'Employee Code': 'MQ-SD-0049', 'Official Email': 'sneha.r@marqaitech.com', 'Mobile Number': '98480 12345' }[d.usernameFormat] as string
-  const pass = { 'Auto-generate random': 'k7#Qm2@Lx9', 'Pattern (Name + DOB)': 'Sneha@1404', 'HR sets manually': '••••••••' }[d.initialPassword] as string
+  // BUG_355: the preview username follows the configured Employee Code format
+  // and the next number of the active series (no hard-coded MQ-SD-0049).
+  const series = (ctx as any).series?.find((s: any) => s.isActive) || (ctx as any).series?.[0] || null
+  const codeCfg = ctx.sections.employee_code as Record<string, any> | undefined
+  const previewNum = series ? Math.max((series.lastIssuedNumber ?? 0) + 1, series.startNumber ?? 1) : 1
+  const previewCode = series
+    ? [series.prefix, ...(series.includeDepartmentCode ? [String(codeCfg?.dept || '').replace(/[^A-Za-z]/g, '').slice(0, 2).toUpperCase() || 'SD'] : []), String(previewNum).padStart(series.digits || 3, '0'), ...(series.suffix ? [series.suffix] : [])].filter(Boolean).join(series.separator || '-')
+    : 'MQ-001'
+  const user = { 'Employee Code': previewCode, 'Official Email': 'sneha.r@marqaitech.com' }[d.usernameFormat] as string
+  const pass = { 'Auto-generate random': 'k7#Qm2@Lx9', 'HR sets manually': '••••••••' }[d.initialPassword] as string
   return <div className="cols-2" style={{ gridTemplateColumns: 'minmax(0,1fr) 380px', alignItems: 'start' }}>
     <Card title="Login Credentials" sub="How usernames and first-time passwords are created">
-      <Field label="Username Format" req><Seg value={d.usernameFormat} set={v => u('usernameFormat', v)} options={['Employee Code', 'Official Email', 'Mobile Number']} /></Field>
+      {/* BUG_349: Mobile Number is not a valid username — removed from the options. */}
+      <Field label="Username Format" req><Seg value={d.usernameFormat} set={v => u('usernameFormat', v === 'Mobile Number' ? 'Employee Code' : v)} options={['Employee Code', 'Official Email']} /></Field>
       <div style={{ height: 16 }} />
-      <Field label="Initial Password" req><Seg value={d.initialPassword} set={v => u('initialPassword', v)} options={['Auto-generate random', 'Pattern (Name + DOB)', 'HR sets manually']} /></Field>
+      {/* BUG_350: "Pattern (Name + DOB)" is guessable — removed. */}
+      <Field label="Initial Password" req><Seg value={d.initialPassword} set={v => u('initialPassword', v === 'Pattern (Name + DOB)' ? 'Auto-generate random' : v)} options={['Auto-generate random', 'HR sets manually']} /></Field>
       <div className="fsec" style={{ marginTop: 18 }}>
         <Grid cols={2}>
           <Field label="Send Credentials" req><Select options={['On employee creation', 'On date of joining', 'After onboarding approved', 'Manually by HR']} value={d.sendWhen} onChange={e => u('sendWhen', e.target.value)} /></Field>
@@ -130,7 +143,8 @@ export function LoginCredSettings({ ctx }: { ctx: SectionCtx }) {
         </Grid>
         <div style={{ marginTop: 14 }}>
           <div className="lbl" style={{ marginBottom: 8 }}>Delivery Channel <em className="req">*</em></div>
-          <Chips options={['Email', 'SMS', 'WhatsApp', 'Print slip']} value={d.channels} set={v => u('channels', v)} />
+          {/* BUG_351: Email is the only delivery channel — SMS / WhatsApp / Print slip removed. */}
+          <Chips options={['Email']} value={['Email']} set={() => toast.success('Email is the only delivery channel')} />
         </div>
       </div>
       <div className="fsec">
@@ -173,11 +187,15 @@ export function InviteSettings({ ctx }: { ctx: SectionCtx }) {
           <div className="fsec-h">
             <div><h4>What the joiner fills <em className="req">*</em></h4><p>Selected sections appear in the onboarding view; HR verifies afterwards</p></div>
           </div>
-          <Chips options={['Personal Details', 'Contact & Address', 'Bank Details', 'Statutory (PAN / UAN)', 'Education', 'Experience', 'Documents', 'Emergency Contact', 'Family / Nominee', 'Photo']} value={d.sections} set={v => u('sections', v)} />
+          {/* BUG_353: sections match the redesigned onboarding wizard — Health
+              and Overseas are included; Family and Nominees are separate. */}
+          <Chips options={INVITE_SECTION_CHOICES} value={d.sections} set={v => u('sections', v)} />
         </div>
         <div className="fsec">
-          <SwRow label="Allow joiner to save & continue later" on={d.saveLater} set={v => u('saveLater', v)} />
-          <SwRow label="Require OTP verification to open link" on={d.requireOtp} set={v => u('requireOtp', v)} />
+          {/* BUG_354: save & continue later + OTP verification are always
+              applied — system behaviour, shown as locked rows, not toggles. */}
+          <SwRow label="Allow joiner to save & continue later" sub="Always on · progress is kept until the link expires" on lock />
+          <SwRow label="Require OTP verification to open link" sub="Always on · the joiner verifies the email address before the form opens" on lock />
           <SwRow label="HR can resend / revoke invite" on={d.hrResend} set={v => u('hrResend', v)} />
           <SwRow label="Notify HR when joiner submits" on={d.notifyHr} set={v => u('notifyHr', v)} />
         </div>

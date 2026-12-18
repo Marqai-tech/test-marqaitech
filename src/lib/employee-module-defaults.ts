@@ -370,11 +370,87 @@ export const DEFAULT_INVITE: InviteSection = {
   expiryDays: 7,
   reminders: 2,
   sentFrom: 'hr@marqaitech.com',
-  sections: ['Personal Details', 'Contact & Address', 'Bank Details', 'Documents', 'Emergency Contact'],
+  // BUG_353: sections match the redesigned onboarding wizard exactly —
+  // Personal, Address, Bank, Emergency, Health, Family, Nominees, Statutory,
+  // Overseas (optional), Experience, Documents. Health and Overseas were
+  // missing before; Family and Nominee now have dedicated sections.
+  sections: ['Personal', 'Address', 'Bank', 'Emergency', 'Documents'],
   saveLater: true,
   requireOtp: true,
   hrResend: true,
   notifyHr: true,
+}
+
+// ─── Invite sections → onboarding portal section keys ────────────────
+// BUG_340/BUG_353: the joiner fills ONLY the sections HR ticked in
+// Settings > Invite. Keys follow the onboarding wizard's PROFILE_SECTIONS;
+// legacy labels tenants saved before the redesign keep mapping so an old
+// stored config still opens the right sections.
+export const INVITE_SECTION_TO_PORTAL: Record<string, string[]> = {
+  // New labels
+  'Personal': ['personal'],
+  'Address': ['address'],
+  'Bank': ['bank'],
+  'Emergency': ['emergency'],
+  'Health': ['health'],
+  'Family': ['family'],
+  'Nominees': ['nominees'],
+  'Statutory': ['statutory'],
+  'Overseas': ['overseas'],
+  'Experience': ['experience'],
+  'Documents': ['documents'],
+  // Legacy labels (stored tenant configs before the redesign)
+  'Personal Details': ['personal'],
+  'Contact & Address': ['address'],
+  'Bank Details': ['bank'],
+  'Statutory (PAN / UAN)': ['statutory'],
+  'Education': ['experience'],
+  'Emergency Contact': ['emergency'],
+  'Family / Nominee': ['family', 'nominees'],
+  'Photo': ['personal'],
+}
+
+/** Portal section keys the joiner must fill, from the invite settings. */
+export function portalSectionsFromInvite(invite: { sections: string[] } | null | undefined): string[] {
+  const selected = (invite && Array.isArray(invite.sections) && invite.sections.length)
+    ? invite.sections
+    : DEFAULT_INVITE.sections
+  const out = new Set<string>()
+  for (const name of selected) {
+    for (const key of INVITE_SECTION_TO_PORTAL[name] || []) out.add(key)
+  }
+  return out.size ? [...out] : ['personal', 'address', 'bank', 'documents', 'emergency']
+}
+
+// Legacy → current invite-section labels. Applied on read so a stored
+// config saved before the redesign renders the current chips correctly.
+const INVITE_SECTION_RENAMES: Record<string, string> = {
+  'Personal Details': 'Personal',
+  'Contact & Address': 'Address',
+  'Bank Details': 'Bank',
+  'Emergency Contact': 'Emergency',
+  'Statutory (PAN / UAN)': 'Statutory',
+  'Education': 'Experience',
+  'Family / Nominee': 'Family', // Nominees is added alongside below
+}
+
+/** Normalise stored invite sections (legacy names → current names). */
+export function normalizeInviteSections(sections: unknown): string[] {
+  const legacy = ['Personal Details', 'Contact & Address', 'Bank Details', 'Statutory (PAN / UAN)', 'Education', 'Experience', 'Documents', 'Emergency Contact', 'Family / Nominee', 'Photo']
+  const raw: string[] = Array.isArray(sections) && sections.length
+    ? (sections as string[])
+    : ['Personal Details', 'Contact & Address', 'Bank Details', 'Documents', 'Emergency Contact'] // pre-redesign default
+  const isNew = raw.some(s => INVITE_SECTION_TO_PORTAL[s] && !legacy.includes(s))
+  if (isNew) return raw.filter(s => INVITE_SECTION_TO_PORTAL[s])
+  const out: string[] = []
+  for (const name of raw) {
+    if (name === 'Photo') continue // dropped from the section list (BUG_353: confirm)
+    const mapped = INVITE_SECTION_RENAMES[name] || name
+    if (!out.includes(mapped)) out.push(mapped)
+    // 'Family / Nominee' expands to both sections
+    if (name === 'Family / Nominee' && !out.includes('Nominees')) out.push('Nominees')
+  }
+  return out.length ? out : ['Personal', 'Address', 'Bank', 'Documents', 'Emergency']
 }
 
 // ─── Bulk Operations ──────────────────────────────────────────────────

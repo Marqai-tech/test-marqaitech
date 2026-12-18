@@ -124,7 +124,7 @@ export default function EmployeeConfigurationPage() {
   }
 
   const sectionKey = SECTION_OF[cur] || 'profile_fields'
-  const Body = () => {
+  const renderBody = () => {
     switch (cur) {
       // BUG_344: 'code' case removed — Employee Code lives in Settings only.
       case 'fields': return <ProfileFieldsCfg ctx={ctx} onAddCustomField={() => { setCfEdit(null); setCfOpen(true) }} />
@@ -150,7 +150,7 @@ export default function EmployeeConfigurationPage() {
         onSave={() => cfg.saveSection(sectionKey)}
         onReset={() => cfg.resetSection(sectionKey)}
       >
-        <Body />
+        {renderBody()}
 
         {/* shared Add Custom Field drawer (Profile Fields → Custom Field) */}
         <CustomFieldDrawer

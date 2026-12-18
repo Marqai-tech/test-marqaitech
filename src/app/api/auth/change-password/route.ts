@@ -158,20 +158,22 @@ export async function POST(request: Request) {
     }
 
     const newHash = await hashPassword(newPassword);
-    await db.user.update({ where: { id: userId }, data: { password: newHash } });
+    // BUG_352: a successful self-service change clears the "temporary
+    // password" flag so the app stops forcing the set-new-password screen.
+    await db.user.update({ where: { id: userId }, data: { password: newHash, mustChangePassword: false } });
 
     // ── Mirror sync (both directions, best-effort, never blocks the change) ──
     let mirrored = false;
     if (db !== platformDb) {
       // Home = tenant DB → refresh the platform mirror (id first, then email).
       const byId = await platformDb.user
-        .update({ where: { id: row.id }, data: { password: newHash } })
+        .update({ where: { id: row.id }, data: { password: newHash, mustChangePassword: false } })
         .catch(() => null);
       if (byId) {
         mirrored = true;
       } else {
         const byEmail = await platformDb.user
-          .update({ where: { email: row.email }, data: { password: newHash } })
+          .update({ where: { email: row.email }, data: { password: newHash, mustChangePassword: false } })
           .catch(() => null);
         mirrored = !!byEmail;
       }
@@ -184,13 +186,13 @@ export async function POST(request: Request) {
       try {
         const tenantDb = await getDbForTenantById(row.tenantId);
         const byId = await tenantDb.user
-          .update({ where: { id: row.id }, data: { password: newHash } })
+          .update({ where: { id: row.id }, data: { password: newHash, mustChangePassword: false } })
           .catch(() => null);
         if (byId) {
           mirrored = true;
         } else {
           const byEmail = await tenantDb.user
-            .update({ where: { email: row.email }, data: { password: newHash } })
+            .update({ where: { email: row.email }, data: { password: newHash, mustChangePassword: false } })
             .catch(() => null);
           mirrored = !!byEmail;
         }

@@ -31,6 +31,11 @@ export async function POST(request: Request) {
   await platformDb.$queryRawUnsafe(
     'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
   ).catch(() => null);
+  // BUG_352: same self-heal for the mustChangePassword column (temporary
+  // credentials flow — the client forces a password change on first login).
+  await platformDb.$queryRawUnsafe(
+    'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false'
+  ).catch(() => null);
   try {
     const body = await request.json();
     const { email: rawEmail, employeeId: rawEmployeeId, rememberMe } = body;
@@ -149,6 +154,9 @@ export async function POST(request: Request) {
       tenantId: true,
       isInterviewer: true,
       profileCompleted: true,
+      // BUG_352: the login response carries this so the client can force the
+      // "set new password" screen before the joiner uses the app.
+      mustChangePassword: true,
     };
 
     const tenantSelect = {
@@ -184,6 +192,10 @@ export async function POST(request: Request) {
         // profileCompleted too (see userSelect above).
         await tenantDbForLogin.$queryRawUnsafe(
           'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "profileCompleted" BOOLEAN NOT NULL DEFAULT true'
+        ).catch(() => null);
+        // BUG_352: mustChangePassword is selected on the tenant path as well.
+        await tenantDbForLogin.$queryRawUnsafe(
+          'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false'
         ).catch(() => null);
         // Task 62: support login by employee ID OR email. If the user typed
         // something that doesn't look like an email (no '@'), we resolve via
@@ -862,6 +874,9 @@ export async function POST(request: Request) {
           role: user.role,
           isInterviewer: (user as any)?.isInterviewer === true,
           profileCompleted: (user as any)?.profileCompleted !== false,
+          // BUG_352: the client forces a "set new password" screen before the
+          // app is usable when this flag is set (temporary credentials flow).
+          mustChangePassword: (user as any)?.mustChangePassword === true,
           tenantId: safeTenantId,
           avatar: loginAvatar,
           tenant: safeTenant,

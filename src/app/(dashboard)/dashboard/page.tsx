@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   FiCalendar, FiClock, FiFileText, FiHeadphones, FiUser, FiUsers,
@@ -171,6 +171,29 @@ export default function ESSDashboardPage() {
     if (userRole === 'super_admin') {
       router.replace(dashboardHrefForRole(userRole));
     }
+  }, [userRole, router]);
+
+  // BUG_340: a joiner whose onboarding is not finished lands on this
+  // dashboard after login but has nothing to do here — send them straight to
+  // the onboarding wizard so they fill the sections HR selected in
+  // Settings > Invite. Admin/HR roles are never redirected.
+  const onboardingCheckedRef = useRef(false);
+  useEffect(() => {
+    if (onboardingCheckedRef.current) return;
+    if (!userRole || ADMIN_DASHBOARD_ROLES.includes(userRole.toLowerCase())) return;
+    onboardingCheckedRef.current = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/employees/onboarding-portal/submit', { headers: getAuthHeaders(), cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!data?.lifecycleStatus) return;
+        const pending = ['pending_joining', 'invitation_sent', 'profile_in_progress', 'submitted_for_verification', 'verification_in_progress', 'needs_correction', 'resubmitted', 'pending_approval'];
+        if (pending.includes(data.lifecycleStatus)) {
+          router.replace('/onboarding-portal');
+        }
+      } catch { /* network hiccup — stay on the dashboard */ }
+    })();
   }, [userRole, router]);
 
   /* ----- state ----- */

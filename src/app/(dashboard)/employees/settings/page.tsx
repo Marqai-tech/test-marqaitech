@@ -113,7 +113,7 @@ export default function EmployeeSettingsPage() {
     )
   }
 
-  const Body = () => {
+  const renderBody = () => {
     switch (cur) {
       case 'code': return <EmpCodeSettings ctx={ctx} />
       case 'login': return <LoginCredSettings ctx={ctx} />
@@ -145,7 +145,7 @@ export default function EmployeeSettingsPage() {
         }
         onReset={() => sectionKey && cfg.resetSection(sectionKey)}
       >
-        <Body />
+        {renderBody()}
       </SettingsShell>
     </div>
   )

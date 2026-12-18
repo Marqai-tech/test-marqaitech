@@ -27,6 +27,7 @@ import {
   SECTION_KEYS,
   SECTION_DEFAULTS,
   mergeSection,
+  normalizeInviteSections,
   ACCESS_MODS,
   ACCESS_ACTS,
   type SectionKey,
@@ -121,10 +122,14 @@ export async function getEmpModuleRules(db: Db, tenantId?: string | null): Promi
     }
     rules = {} as EmpModuleRules
     for (const key of SECTION_KEYS) {
-      ;(rules as Record<string, unknown>)[RULES_KEY_OF[key]] = mergeSection(
-        SECTION_DEFAULTS[key as SectionKey],
-        stored.get(key)
-      )
+      const merged = mergeSection(SECTION_DEFAULTS[key as SectionKey], stored.get(key)) as unknown
+      // BUG_353: normalise invite section labels (legacy → current) so the
+      // invite email and any ESS-facing consumer list the current sections.
+      if (key === 'invite' && merged && typeof merged === 'object') {
+        const inviteObj = merged as Record<string, unknown>
+        inviteObj.sections = normalizeInviteSections(inviteObj.sections)
+      }
+      ;(rules as Record<string, unknown>)[RULES_KEY_OF[key]] = merged
     }
   } catch (e) {
     console.warn('[emp-rules] load failed, using defaults:', (e as Error)?.message)

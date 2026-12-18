@@ -1867,10 +1867,11 @@ export async function POST(request: Request) {
             // Check if user already exists with this email
             const existingUser = await db.user.findUnique({ where: { email: username } });
             if (existingUser) {
-              // Update password + reactivate
+              // Update password + reactivate. BUG_352: a temporary password
+              // must be changed at first login before the app is usable.
               await db.user.update({
                 where: { id: existingUser.id },
-                data: { password: hashedPwd, status: 'active' },
+                data: { password: hashedPwd, status: 'active', mustChangePassword: true },
               });
               userAccount = existingUser;
             } else {
@@ -1889,6 +1890,9 @@ export async function POST(request: Request) {
                   // sections to fill (personal, address, bank, documents …).
                   // /api/profile/complete flips it back to true on submit.
                   profileCompleted: false,
+                  // BUG_352: the password below is a temporary one — force a
+                  // change at first login before the joiner can use the app.
+                  mustChangePassword: true,
                 },
               });
               userAccount = newUser;
