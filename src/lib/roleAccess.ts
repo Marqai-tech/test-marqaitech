@@ -551,6 +551,11 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
   if (path === '/employees/approval-history' || path.startsWith('/employees/approval-history/')) return true;
   if (path === '/dashboards/employee' || path.startsWith('/dashboards/employee/')) return true;
   if (path === '/my-profile' || path.startsWith('/my-profile/')) return true;
+  // BUG_340: profile-completion gate — the dashboard layout locks an employee
+  // whose profile is not complete to /complete-profile. The self-service guard
+  // must allow that screen too, otherwise it bounces them straight back to
+  // /my-profile and the completion form is never reachable.
+  if (path === '/complete-profile' || path.startsWith('/complete-profile/')) return true;
   // BRD §9.6 — employee self-service onboarding (own checklist only; the API
   // scopes rows server-side to the caller's own employee record).
   if (path === '/onboarding/my') return true;
