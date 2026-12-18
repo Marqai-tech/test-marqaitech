@@ -47,8 +47,6 @@
     "dotenv": "^17.4.2",
     "embedded-postgres": "^19.0.0-beta.20",
     "franc": "^6.2.0",
-    "google-auth-library": "^11.4.0",
-    "googleapis": "^191.0.0",
     "image-size": "^2.3.0",
     "jimp": "^0.22.12",
     "jose": "^6.2.3",

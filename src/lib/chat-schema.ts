@@ -70,6 +70,46 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS "ChatMessageReaction_messageId_userId_emoji_key" ON "ChatMessageReaction"("messageId", "userId", "emoji")`,
   `CREATE INDEX IF NOT EXISTS "ChatMessageReaction_messageId_idx" ON "ChatMessageReaction"("messageId")`,
   `CREATE INDEX IF NOT EXISTS "ChatMessageReaction_userId_idx" ON "ChatMessageReaction"("userId")`,
+  // CallLog table — Jitsi Meet call history / ringing state (REQ-COL-05/06).
+  // Call state MUST live in the DB (not in memory) so call signaling works
+  // across stateless Vercel function instances and survives page refreshes.
+  `CREATE TABLE IF NOT EXISTS "CallLog" (
+    "id" TEXT NOT NULL,
+    "callType" TEXT NOT NULL,
+    "provider" TEXT NOT NULL DEFAULT 'native_webrtc',
+    "initiatorId" TEXT NOT NULL,
+    "roomId" TEXT,
+    "meetingUrl" TEXT,
+    "startedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "endedAt" TIMESTAMP(3),
+    "durationSec" INTEGER,
+    "status" TEXT NOT NULL DEFAULT 'initiated',
+    "consentForRecording" BOOLEAN NOT NULL DEFAULT false,
+    "transcriptUrl" TEXT,
+    "transcriptStatus" TEXT NOT NULL DEFAULT 'none',
+    "summaryText" TEXT,
+    "isE2EE" BOOLEAN NOT NULL DEFAULT false,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "CallLog_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "CallLog_initiatorId_idx" ON "CallLog"("initiatorId")`,
+  `CREATE INDEX IF NOT EXISTS "CallLog_roomId_idx" ON "CallLog"("roomId")`,
+  `CREATE INDEX IF NOT EXISTS "CallLog_startedAt_idx" ON "CallLog"("startedAt")`,
+  // CallParticipant table — who was invited/joined each call
+  `CREATE TABLE IF NOT EXISTS "CallParticipant" (
+    "id" TEXT NOT NULL,
+    "callId" TEXT NOT NULL,
+    "userId" TEXT NOT NULL,
+    "joinedAt" TIMESTAMP(3),
+    "leftAt" TIMESTAMP(3),
+    "connectionQuality" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "CallParticipant_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "CallParticipant_callId_userId_key" ON "CallParticipant"("callId", "userId")`,
+  `CREATE INDEX IF NOT EXISTS "CallParticipant_callId_idx" ON "CallParticipant"("callId")`,
 ];
 
 /**

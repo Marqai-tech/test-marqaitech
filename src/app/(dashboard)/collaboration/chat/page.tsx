@@ -9,13 +9,13 @@ import {
   TbChevronDown, TbChevronRight, TbHome, TbChecks, TbArrowLeft,
   TbPin, TbArchive, TbMailForward, TbVolumeOff, TbUser, TbEraser,
   TbMicrophone, TbMoodSmile, TbPaperclip, TbVideo, TbPhone, TbPhoto,
-  TbBan, TbRobot, TbCopy, TbEye, TbClock,
+  TbBan, TbRobot, TbCopy, TbEye, TbClock, TbPhoneIncoming, TbPhoneOutgoing,
 } from 'react-icons/tb';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
-import { CallModal, useCall } from '@/components/collaboration/CallManager';
+import { useJitsiCall, JitsiCallOverlay, type JitsiIncomingEvent } from '@/components/collaboration/JitsiCall';
 import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
@@ -68,6 +68,21 @@ interface ChatMessage {
   detectedActions?: string | null;
   attachments?: string | null;
   sender: { id: string; firstName: string; lastName: string; avatar?: string | null; photoVersion?: string | null; email: string };
+}
+
+// Jitsi call history entry (from GET /api/collaboration/chat/calls)
+interface CallLogEntry {
+  id: string;
+  roomId: string;
+  callType: 'audio' | 'video';
+  provider?: string;
+  status: string; // initiated | answered | rejected | missed | completed | failed
+  initiatorId: string;
+  initiator: { id: string; firstName: string; lastName: string; avatar: string | null } | null;
+  meetingUrl?: string;
+  startedAt: string;
+  endedAt: string | null;
+  durationSec: number | null;
 }
 
 // Task 121 — attachment metadata (base64 data URL carried in ChatMessage.attachments JSON)
@@ -256,8 +271,20 @@ export default function ChatPage() {
   const [rightPanelTab, setRightPanelTab] = useState<'Media' | 'Files' | 'Members'>('Members');
   const isGroupish = (t: string) => t !== 'direct';
 
-  // ─── WebRTC Audio/Video Calling ────────────────
-  const call = useCall();
+  // ─── Jitsi Meet audio/video calling (free — replaces WebRTC + Google Meet) ──
+  // Signaling is DB-backed REST (works across stateless Vercel instances);
+  // socket events + polling only accelerate the ring. The hook drives the
+  // overlay UI + the Jitsi iframe and never trusts client-side room names.
+  const fetchCallsRef = useRef<(roomId: string) => Promise<void>>(async () => {});
+  const myDisplayName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}`.trim() : '') || 'Me';
+  const jitsi = useJitsiCall({
+    displayName: myDisplayName,
+    onFinalized: () => {
+      // A call reached a terminal state — refresh the timeline call chips.
+      const roomId = selectedRoomRef.current?.id;
+      if (roomId) void fetchCallsRef.current(roomId);
+    },
+  });
 
   // ─── Real-time messaging via socket.io ─────────
   // Track which room is currently open + the user's employee ID for real-time updates
@@ -385,6 +412,11 @@ export default function ChatPage() {
         return next;
       });
     },
+    // ─── Jitsi call signaling — instant layer over the DB-backed REST APIs ──
+    onCallIncoming: (data) => jitsi.handleSocketIncoming(data as JitsiIncomingEvent),
+    onCallAccepted: (data) => jitsi.handleSocketAccepted(data),
+    onCallRejected: (data) => jitsi.handleSocketRejected(data),
+    onCallEnded: (data) => jitsi.handleSocketEnded(data),
   });
 
   // Join the room via socket when a room is selected
@@ -556,14 +588,28 @@ export default function ChatPage() {
     }
   }, [nextCursor, loadingOlder, hydrateHistory]);
 
+  // ─── Call history chips (Jitsi calls rendered inside the timeline) ───
+  const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
+  const fetchCalls = useCallback(async (roomId: string) => {
+    try {
+      const r = await fetch(`/api/collaboration/chat/calls?roomId=${encodeURIComponent(roomId)}&limit=40`, { headers: getAuthHeaders() });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (selectedRoomRef.current?.id !== roomId) return;
+      setCallLogs(d.calls || []);
+    } catch { /* chips are best-effort */ }
+  }, []);
+  useEffect(() => { fetchCallsRef.current = fetchCalls; }, [fetchCalls]);
+
   useEffect(() => {
     if (selectedRoom) {
       // The messages GET bumps lastReadAt server-side — refresh rooms AFTER it
       // completes so the unread badge clears immediately instead of waiting
       // for the 20s poll.
       fetchMessages(selectedRoom.id).then(() => fetchRooms());
+      fetchCalls(selectedRoom.id);
     }
-  }, [selectedRoom, fetchMessages, fetchRooms]);
+  }, [selectedRoom, fetchMessages, fetchRooms, fetchCalls]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1134,9 +1180,57 @@ export default function ChatPage() {
   });
 
   // ─── Build the message stream — Jobie bubble style ──
+  // Chat messages and Jitsi calls share ONE timeline: call logs render as
+  // compact chips (missed / declined / ended + duration) in chronological
+  // order, exactly like a missed-call notice in the conversation itself.
   const messageRows: ReactNode[] = [];
   let prevDayKey = '';
-  messages.forEach(msg => {
+  const timeline: Array<{ kind: 'message'; at: number; msg: ChatMessage } | { kind: 'call'; at: number; call: CallLogEntry }> = [
+    ...messages.map(msg => ({ kind: 'message' as const, at: new Date(msg.createdAt).getTime(), msg })),
+    ...callLogs.map(call => ({ kind: 'call' as const, at: new Date(call.startedAt).getTime(), call })),
+  ].sort((a, b) => a.at - b.at);
+  timeline.forEach(item => {
+    if (item.kind === 'call') {
+      const call = item.call;
+      const dayKey = new Date(call.startedAt).toDateString();
+      if (dayKey !== prevDayKey) {
+        prevDayKey = dayKey;
+        messageRows.push(
+          <div key={`sep-call-${call.id}`} className="mx-auto my-3 text-center text-xs text-[#8A8A98]">
+            {dayLabel(call.startedAt)}
+          </div>,
+        );
+      }
+      const isOutgoing = call.initiatorId === myEmployeeId;
+      const bad = call.status === 'missed' || call.status === 'rejected' || call.status === 'failed';
+      const inProgress = call.status === 'answered' || call.status === 'initiated';
+      const dur = call.durationSec || 0;
+      const durText = dur > 0
+        ? `${Math.floor(dur / 60) > 0 ? `${Math.floor(dur / 60)}m ` : ''}${dur % 60}s`
+        : '';
+      messageRows.push(
+        <div key={`call-${call.id}`} className="mx-auto my-1.5 flex w-fit max-w-[85%] items-center gap-2.5 rounded-xl border border-[#EEEFF4] bg-white px-3.5 py-2 shadow-sm">
+          <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${bad ? 'bg-red-50 text-red-500' : 'bg-[#EDE9FB] text-[#5B3FD4]'}`}>
+            {call.callType === 'video' ? <TbVideo className="h-4 w-4" /> : <TbPhone className="h-4 w-4" />}
+          </span>
+          <div className="min-w-0">
+            <p className="flex items-center gap-1.5 text-sm font-medium text-[#1B1D21]">
+              {isOutgoing ? <TbPhoneOutgoing className="h-3.5 w-3.5 shrink-0 text-[#5B3FD4]" /> : <TbPhoneIncoming className="h-3.5 w-3.5 shrink-0 text-[#5B3FD4]" />}
+              {call.callType === 'video' ? 'Video call' : 'Audio call'}
+              {call.initiator && (
+                <span className="truncate text-xs font-normal text-[#6E7079]">· {call.initiator.firstName} {call.initiator.lastName}</span>
+              )}
+            </p>
+            <p className={`text-xs ${bad ? 'text-red-500' : 'text-[#6E7079]'}`}>
+              {bad ? (call.status === 'missed' ? 'Missed' : call.status === 'rejected' ? 'Declined' : 'Failed') : inProgress ? 'In progress' : 'Ended'}
+              {durText ? ` · ${durText}` : ''} · {formatTime(call.startedAt)}
+            </p>
+          </div>
+        </div>,
+      );
+      return;
+    }
+    const msg = item.msg;
     const isOwn = msg.senderId === myEmployeeId;
     const atts = parseAttachments(msg.attachments);
     const dayKey = new Date(msg.createdAt).toDateString();
@@ -1778,14 +1872,58 @@ export default function ChatPage() {
                   )}
                 </div>
                 <div className="ml-auto flex items-center gap-2">
-                  {/* Single call button with dropdown for Audio / Video / Google Meet */}
-                  {selectedRoom.roomType === 'direct' && (
+                  {/* Jitsi Meet calls — direct: one-click audio/video buttons;
+                      groups: dropdown with group audio/video call */}
+                  {selectedRoom.roomType === 'direct' && getOtherMember(selectedRoom) && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const other = getOtherMember(selectedRoom);
+                          if (!other) return;
+                          jitsi.startCall({
+                            roomId: selectedRoom.id,
+                            callType: 'audio',
+                            peerName: other.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : 'Unknown',
+                            peerAvatar: chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId),
+                            peerId: other.userId,
+                          });
+                        }}
+                        className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8]"
+                        title="Start audio call"
+                        aria-label="Start audio call"
+                      >
+                        <TbPhone className="h-5 w-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const other = getOtherMember(selectedRoom);
+                          if (!other) return;
+                          jitsi.startCall({
+                            roomId: selectedRoom.id,
+                            callType: 'video',
+                            peerName: other.employee ? `${other.employee.firstName} ${other.employee.lastName}`.trim() : 'Unknown',
+                            peerAvatar: chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId),
+                            peerId: other.userId,
+                          });
+                        }}
+                        className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8]"
+                        title="Start video call"
+                        aria-label="Start video call"
+                      >
+                        <TbVideo className="h-5 w-5" />
+                      </button>
+                    </>
+                  )}
+                  {isGroupish(selectedRoom.roomType) && (
                     <div className="relative">
                       <button
                         type="button"
                         onClick={() => setShowCallMenu(v => !v)}
                         className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8]"
-                        title="Start a call"
+                        title="Start a group call"
+                        aria-label="Start a group call"
                       >
                         <TbVideo className="h-5 w-5" />
                       </button>
@@ -1793,90 +1931,29 @@ export default function ChatPage() {
                         <>
                           <div className="fixed inset-0 z-30" onClick={() => setShowCallMenu(false)} />
                           <div className="absolute right-0 top-11 z-40 w-56 rounded-xl border border-[#EEEFF4] bg-white py-1 shadow-lg" role="menu">
-                            {/* Audio Call (WebRTC) */}
                             <button
                               type="button"
                               role="menuitem"
                               className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#1B1D21] hover:bg-[#F5F6FA]"
                               onClick={() => {
                                 setShowCallMenu(false);
-                                const other = getOtherMember(selectedRoom);
-                                if (other) {
-                                  const myName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}` : 'Caller');
-                                  const myAvatar = user?.avatar || user?.employee?.avatar || null;
-                                  const calleeName = other.employee ? `${other.employee.firstName} ${other.employee.lastName}` : 'Unknown';
-                                  const calleeAvatar = chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId);
-                                  call.initiateCall(other.userId, 'audio', myName, myAvatar, calleeName, calleeAvatar);
-                                }
+                                jitsi.startCall({ roomId: selectedRoom.id, callType: 'audio', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
                               }}
                             >
                               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#22C55E] text-white"><TbPhone className="h-4 w-4" /></span>
-                              Audio Call
+                              Group audio call
                             </button>
-                            {/* Video Call (WebRTC) */}
                             <button
                               type="button"
                               role="menuitem"
                               className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#1B1D21] hover:bg-[#F5F6FA]"
                               onClick={() => {
                                 setShowCallMenu(false);
-                                const other = getOtherMember(selectedRoom);
-                                if (other) {
-                                  const myName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}` : 'Caller');
-                                  const myAvatar = user?.avatar || user?.employee?.avatar || null;
-                                  const calleeName = other.employee ? `${other.employee.firstName} ${other.employee.lastName}` : 'Unknown';
-                                  const calleeAvatar = chatAvatarSrc(other.employee?.avatar, other.employee?.id || other.userId);
-                                  call.initiateCall(other.userId, 'video', myName, myAvatar, calleeName, calleeAvatar);
-                                }
+                                jitsi.startCall({ roomId: selectedRoom.id, callType: 'video', peerName: getRoomName(selectedRoom) || 'Group call', peerAvatar: null });
                               }}
                             >
                               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#5B3FD4] text-white"><TbVideo className="h-4 w-4" /></span>
-                              Video Call
-                            </button>
-                            {/* Google Meet */}
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#1B1D21] hover:bg-[#F5F6FA]"
-                              onClick={async () => {
-                                setShowCallMenu(false);
-                                if (!selectedRoom) return;
-                                const loadingToast = toast.loading('Creating Google Meet...');
-                                try {
-                                  const r = await fetch('/api/collaboration/chat/google-meet/create', {
-                                    method: 'POST',
-                                    headers: getAuthHeaders(),
-                                    body: JSON.stringify({ roomId: selectedRoom.id }),
-                                  });
-                                  const d = await r.json();
-                                  if (!r.ok) {
-                                    if (d.code === 'NOT_CONNECTED' || d.code === 'RECONNECT_NEEDED') {
-                                      toast.error(d.code === 'NOT_CONNECTED' ? 'Company Google account not connected. An admin must connect it first.' : 'Google authorization expired. An admin must reconnect.', { id: loadingToast });
-                                      // If admin, open the connect flow
-                                      const adminRoles = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
-                                      if (adminRoles.includes(user?.role || '')) {
-                                        const connectRes = await fetch('/api/collaboration/chat/google-meet/connect', { headers: getAuthHeaders() });
-                                        const connectData = await connectRes.json();
-                                        if (connectData.authUrl) window.open(connectData.authUrl, '_blank');
-                                      }
-                                    } else {
-                                      throw new Error(d.error || 'Failed');
-                                    }
-                                  } else {
-                                    toast.success('Google Meet link sent in chat! Click the link to join.', { id: loadingToast });
-                                    fetchMessages(selectedRoom.id);
-                                    fetchRooms();
-                                  }
-                                } catch (e) {
-                                  toast.error(e instanceof Error ? e.message : 'Failed to create Google Meet', { id: loadingToast });
-                                }
-                              }}
-                            >
-                              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#4285F4] text-white">
-                                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>
-                              </span>
-                              Google Meet
-                              <span className="ml-auto text-[10px] text-[#9A9AB0]">Opens Meet</span>
+                              Group video call
                             </button>
                           </div>
                         </>
@@ -2662,17 +2739,8 @@ export default function ChatPage() {
           </div>
         </div>
       )}
-      {/* ─── Call Modal (WebRTC audio/video) ─── */}
-      <CallModal
-        callState={call.callState}
-        localStream={call.localStream}
-        remoteStream={call.remoteStream}
-        onEnd={call.endCall}
-        onToggleMute={call.toggleMute}
-        onToggleVideo={call.toggleVideo}
-        onAccept={call.acceptCall}
-        onReject={call.rejectCall}
-      />
+      {/* ─── Jitsi Meet call overlay (audio / video / group) ─── */}
+      <JitsiCallOverlay controller={jitsi} />
 
       {/* ─── View Profile Modal ─── */}
       {showProfileModal && profileEmployee && (
