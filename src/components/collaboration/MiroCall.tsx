@@ -368,13 +368,20 @@ export function useMiroCall(options: UseMiroCallOptions) {
     if (!entry) return;
     const { pc } = entry;
 
+    // Defensive: tolerate payloads persisted as JSON strings (older deploys
+    // double-encoded them in the Json column).
+    let payload = sig.payload;
+    if (typeof payload === 'string') {
+      try { payload = JSON.parse(payload); } catch { /* leave as-is */ }
+    }
+
     if (sig.kind === 'bye') {
       closePeer(sig.from);
       rebuildTiles();
       return;
     }
     if (sig.kind === 'media') {
-      const p = sig.payload as { micOn?: boolean; camOn?: boolean; screenOn?: boolean };
+      const p = payload as { micOn?: boolean; camOn?: boolean; screenOn?: boolean };
       entry.mediaState = {
         micOn: Boolean(p?.micOn),
         camOn: Boolean(p?.camOn),
@@ -384,7 +391,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       return;
     }
     if (sig.kind === 'sdp') {
-      const description = sig.payload as RTCSessionDescriptionInit;
+      const description = payload as RTCSessionDescriptionInit;
       try {
         const offerCollision = description.type === 'offer' && (entry.makingOffer || pc.signalingState !== 'stable');
         entry.ignoreOffer = !entry.polite && offerCollision;
@@ -399,7 +406,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     }
     if (sig.kind === 'ice') {
       try {
-        await pc.addIceCandidate(sig.payload as RTCIceCandidateInit);
+        await pc.addIceCandidate(payload as RTCIceCandidateInit);
       } catch {
         // Stray candidate outside negotiation — safe to drop; ICE restart recovers.
       }
