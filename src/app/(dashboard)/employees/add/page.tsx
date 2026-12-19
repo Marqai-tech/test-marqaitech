@@ -9,6 +9,9 @@ import {
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
   useDesignationsByDepartment, apiUrl,
 } from '@/components/emp-ui';
+// Company module parity — Grades derive from designation levels exactly like
+// the Company → Grades page (gradeCode/gradeName from useCompanyData).
+import { gradeCode, gradeName } from '@/components/company/useCompanyData';
 import '../emp-styles.css';
 
 // ─── Constants ───
@@ -21,12 +24,27 @@ const SUB_TYPES: Record<string, string[]> = {
   Contract: ['Employee', 'Apprentice', 'Worker', 'Trainee'], Casual: ['Worker'], Apprentice: ['Apprentice'],
   Trainee: ['Graduate Trainee', 'Diploma Trainee', 'ITI Trainee'], Intern: ['Intern'], Consultant: ['Consultant'],
 };
-const GRADES = ['L1 — Leadership', 'L2 — Manager', 'L3 — Senior', 'L4 — Associate', 'L5 — Entry / Intern'];
+// Grades no longer hardcoded — they are derived from the designations the
+// Company module returns (same derivation as Company → Grades: level ≤ 1 →
+// E1 Junior, 2 → E2 Mid, 3 → E3 Senior, ≥ 4 → M1 Manager).
 const COST_CENTRES = ['CC-100 Corporate', 'CC-200 Engineering', 'CC-300 Operations', 'CC-400 Quality', 'CC-500 People & HR'];
 const EMP_CATEGORIES = ['Staff', 'Management', 'Worker', 'Trainee'];
 const ASSET_OPTS = ['Laptop', 'ID & Access card', 'Mobile', 'SIM card', 'Headset', 'Monitor'];
 const SKILLS = ['Unskilled', 'Semi-skilled', 'Skilled', 'Highly skilled'];
 const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staffing Pvt Ltd', 'CTR-003 · Shree Labour Contractors'];
+
+// Client-side mirror of employmentTypeLabel() in
+// src/lib/employee-module-rules.ts — the SAME mapping the server uses when it
+// picks the Employee Code series for an employment type: Probation /
+// Permanent / Casual / Apprentice / Consultant follow the Full-time series,
+// Intern / Trainee the Intern series, Contract the Contractors series.
+function employmentTypeLabel(t?: string | null): string {
+  const v = String(t || '').toLowerCase().replace(/[\s_-]+/g, '_');
+  if (v.includes('contract') || v === 'contractor') return 'Contract';
+  if (v.includes('intern') || v.includes('trainee')) return 'Intern';
+  if (v.includes('part')) return 'Part-time';
+  return 'Full-time';
+}
 
 type FormState = Record<string, any>;
 // Bug sheet: no dummy/hardcoded defaults for values that come from the
@@ -156,6 +174,22 @@ export default function AddEmployeePage() {
   const { companyName } = useCompanyInfo();
   const { roles, loading: rolesLoading } = useRoles();
 
+  // ─── Company module parity (Company → Branches / Departments / Designations
+  // / Grades): the dropdowns below are fed ONLY by the same APIs those pages
+  // read — no hardcoded fallbacks. Grades derive from designation levels
+  // exactly like the Company → Grades page. ───
+  const gradeOptions = useMemo(() => {
+    const seen = new Map<string, number>();
+    desigObjs.forEach(d => {
+      const lvl = Number(d?.level) || 1;
+      const code = gradeCode(lvl);
+      if (!seen.has(code)) seen.set(code, lvl);
+    });
+    return Array.from(seen.entries())
+      .sort((a, b) => a[1] - b[1])
+      .map(([code, lvl]) => gradeName(lvl) || code);
+  }, [desigObjs]);
+
   // ─── Bug sheet issues 1 + 2: Notice Period & Confirmation Date follow the
   // company's own configuration (Employee Configuration → Probation & Notice)
   // — never a hardcoded default. Client-side mirror of probationForType()
@@ -272,9 +306,16 @@ export default function AddEmployeePage() {
   // never previewed twice. Department participates only when the series has
   // "Include Department Code" ON (BUG_342).
   const seriesRows: any[] = Array.isArray(empCfg?.series) ? empCfg.series : [];
+  // Series picker — EXACT client mirror of pickSeries() on the server
+  // (src/lib/employee-module-rules.ts): the employment type is normalised
+  // with employmentTypeLabel() first, so Probation/Permanent follow the
+  // Full-time series, Intern/Trainee the Intern series and Contract the
+  // Contractors series — whatever the admin assigned in
+  // /employees/settings → Employee Code. The generated ID the form previews
+  // is the one the server keeps.
   const matchedSeries = useMemo(() => {
     if (!seriesRows.length) return null;
-    const label = String(f.type || '').toLowerCase();
+    const label = employmentTypeLabel(f.type).toLowerCase();
     const byType = seriesRows.find(s => {
       const applies = String(s.appliesTo || '').toLowerCase();
       return applies && applies !== 'all' && applies.split(',').map((x: string) => x.trim()).includes(label);
@@ -578,20 +619,27 @@ export default function AddEmployeePage() {
                 <DD value={f.subType} onChange={set('subType')} options={SUB_TYPES[f.type] || []} disabled={!f.type} err={bad('subType')} />
                 <Err show={bad('subType')}>Required</Err>
               </Field>
-              <Field label="Department" req>
-                <DD value={f.dept} onChange={set('dept')} options={deptNames.length ? deptNames : ['Software Development', 'Quality Assurance', 'Operations', 'Human Resources', 'Finance', 'Management']} err={bad('dept')} placeholder="Select department" />
+              {/* Company module parity — departments come from the same API as
+                  Company → Departments; no hardcoded fallback. */}
+              <Field label="Department" req hint={deptNames.length ? undefined : 'No departments configured — add them in Company → Departments'}>
+                <DD value={f.dept} onChange={set('dept')} options={deptNames} err={bad('dept')} placeholder={deptNames.length ? 'Select department' : 'No departments configured'} />
                 <Err show={bad('dept')}>Required</Err>
               </Field>
               {/* Sub Department — now loaded from API (child departments) */}
               <Field label="Sub Department" hint="Optional · based on department">
                 <DD value={f.subDept} onChange={set('subDept')} options={subDeptOptions.length > 0 ? subDeptOptions : ['General']} disabled={!f.dept} placeholder="Select if applicable" />
               </Field>
-              <Field label="Designation" req hint={f.dept ? `Showing roles in ${f.dept}` : 'Select a department first'}>
-                <DD value={f.desig} onChange={set('desig')} options={desigOptions.length > 0 ? desigOptions : (desigNames.length ? desigNames : ['Senior Developer', 'QA Analyst', 'Operations Executive', 'HR Executive'])} disabled={!f.dept} err={bad('desig')} placeholder="Select designation" />
+              {/* Company module parity — designations come from the same API as
+                  Company → Designations, filtered to the selected department. */}
+              <Field label="Designation" req hint={!desigNames.length ? 'No designations configured — add them in Company → Designations' : (f.dept ? `Showing roles in ${f.dept}` : 'Select a department first')}>
+                <DD value={f.desig} onChange={set('desig')} options={desigOptions} disabled={!f.dept} err={bad('desig')} placeholder={desigOptions.length ? 'Select designation' : 'No designations configured'} />
                 <Err show={bad('desig')}>Required</Err>
               </Field>
-              <Field label="Grade" req>
-                <DD value={f.grade} onChange={set('grade')} options={GRADES} err={bad('grade')} placeholder="Select grade" />
+              {/* Company module parity — Grades derive from designation levels
+                  exactly like Company → Grades (E1 Junior / E2 Mid / E3 Senior /
+                  M1 Manager). No hardcoded grade list. */}
+              <Field label="Grade" req hint={gradeOptions.length ? 'From Company → Grades (designation levels)' : 'No grades yet — grades derive from designation levels in Company → Designations'}>
+                <DD value={f.grade} onChange={set('grade')} options={gradeOptions} err={bad('grade')} placeholder={gradeOptions.length ? 'Select grade' : 'No grades derived yet'} />
                 <Err show={bad('grade')}>Required</Err>
               </Field>
               <Field label="Skill" req>
@@ -660,12 +708,14 @@ export default function AddEmployeePage() {
               <Field label="Plant" hint="Optional · defaults to primary plant">
                 <DD value={f.plant} onChange={set('plant')} options={['Plant 1 — Hyderabad (Unit I)', 'Plant 2 — Pune (Unit II)']} placeholder="Select if applicable" />
               </Field>
-              <Field label="Company / Legal Entity" req hint={f.entity ? `ID prefix: ${f.entity.slice(0, 2).toUpperCase()}` : 'No default — HR must select'}>
-                <DD value={f.entity} onChange={set('entity')} options={companies.length > 0 ? companies.map(c => c.name) : (companyName ? [companyName, 'Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'] : ['Marqaitech Pvt Ltd', 'Marqaitech Global Services LLP'])} err={bad('entity')} placeholder="Select company" />
+              <Field label="Company / Legal Entity" req hint={!companies.length && !companyName ? 'No companies configured — add them in Company → Companies' : (f.entity ? `ID prefix: ${f.entity.slice(0, 2).toUpperCase()}` : 'No default — HR must select')}>
+                <DD value={f.entity} onChange={set('entity')} options={companies.map(c => c.name)} err={bad('entity')} placeholder={companies.length ? 'Select company' : 'No companies configured'} />
                 <Err show={bad('entity')}>Map the employee to a company</Err>
               </Field>
-              <Field label="Branch / Work Location" req>
-                <DD value={f.branch} onChange={set('branch')} options={branchNames.length ? branchNames : ['Hyderabad HQ', 'Bengaluru', 'Pune', 'Chennai', 'Remote', 'Dubai (Overseas)']} err={bad('branch')} placeholder="Select branch" />
+              {/* Company module parity — branches come from the same API as
+                  Company → Branches; no hardcoded fallback. */}
+              <Field label="Branch / Work Location" req hint={branchNames.length ? undefined : 'No branches configured — add them in Company → Branches'}>
+                <DD value={f.branch} onChange={set('branch')} options={branchNames} err={bad('branch')} placeholder={branchNames.length ? 'Select branch' : 'No branches configured'} />
                 <Err show={bad('branch')}>Required</Err>
               </Field>
               <Field label="Cost Centre" hint="Optional"><DD value={f.cc} onChange={set('cc')} options={COST_CENTRES} placeholder="Select if known" /></Field>
@@ -683,7 +733,7 @@ export default function AddEmployeePage() {
               mirroring the server-side generator exactly. While the settings
               load the card shows a loading note instead of options that may
               contradict the tenant configuration. */}
-          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={matchedSeries ? `Series: ${matchedSeries.name} — from Settings > Employee Code` : 'Generated from the series configured in Employee Settings'}
+          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={matchedSeries ? (f.type ? <>Series: {matchedSeries.name} — assigned to &ldquo;{employmentTypeLabel(f.type)}&rdquo; types in Settings &gt; Employee Code</> : `Series: ${matchedSeries.name} — from Settings > Employee Code`) : 'Generated from the series configured in Employee Settings'}
             actions={!cfgLoaded ? <span className="muted xs"><span className="spin" style={{ display: 'inline-block', width: 11, height: 11, border: '2px solid #dbe7df', borderTopColor: '#16a34a', borderRadius: '50%', marginRight: 6 }} />Loading Employee Settings…</span>
             : <div className="radios">{(allowManualOverride ? [['auto', 'Auto (series)'], ['manual', 'Enter manually']] : [['auto', 'Auto (series)']]).map(([k, l]) =>
               <span key={k} className={`rad ${f.idMode === k ? 'on' : ''}`} onClick={() => set('idMode')(k)}><i />{l}</span>)}</div>}>

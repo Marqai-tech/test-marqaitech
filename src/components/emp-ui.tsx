@@ -198,10 +198,15 @@ export function useCompanyOptions() {
 
 // BUG-01 fix: Hook that returns objects with id + name so the Add Employee
 // form can send UUIDs directly to the API instead of relying on name resolution.
+// Company module parity: this reads the SAME APIs the Company pages use
+// (Company → Branches / Departments / Designations). Designations are fetched
+// with noDedupe=1 so every department sees its complete designation list, and
+// the row keeps `level` (+ salary range) so the Add Employee form can derive
+// Grades exactly like the Company → Grades page does (E1/E2/E3/M1 by level).
 export function useCompanyOptionsWithIds() {
   const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
   const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
-  const [designations, setDesignations] = useState<{ id: string; title: string; departmentId?: string }[]>([]);
+  const [designations, setDesignations] = useState<{ id: string; title: string; departmentId?: string; level?: number; minSalary?: number | null; maxSalary?: number | null }[]>([]);
   useEffect(() => {
     const h = getAuthHeaders();
     fetch(apiUrl('/api/departments?limit=500'), { headers: h }).then(r => r.json()).then(d => {
@@ -212,9 +217,9 @@ export function useCompanyOptionsWithIds() {
       const list = d.data || d.branches || [];
       setBranches(list.map((x: any) => ({ id: x.id, name: x.name || x.title || '' })).filter((x: any) => x.name));
     }).catch(() => {});
-    fetch(apiUrl('/api/designations?limit=500'), { headers: h }).then(r => r.json()).then(d => {
+    fetch(apiUrl('/api/designations?limit=500&noDedupe=1'), { headers: h }).then(r => r.json()).then(d => {
       const list = d.data || d.designations || [];
-      setDesignations(list.map((x: any) => ({ id: x.id, title: x.title || x.name || '', departmentId: x.departmentId })).filter((x: any) => x.title));
+      setDesignations(list.map((x: any) => ({ id: x.id, title: x.title || x.name || '', departmentId: x.departmentId, level: x.level, minSalary: x.minSalary, maxSalary: x.maxSalary })).filter((x: any) => x.title));
     }).catch(() => {});
   }, []);
   return { departments, branches, designations };
@@ -370,12 +375,15 @@ export function useSubDepartments(departmentName: string, departments: { id: str
 export function useDesignationsByDepartment(departmentName: string, departments: { id: string; name: string }[], allDesignations: { id: string; title: string; departmentId?: string }[]) {
   const [filtered, setFiltered] = useState<string[]>([]);
   useEffect(() => {
+    // Designations are fetched with noDedupe=1 (complete lists per department),
+    // so de-duplicate titles before feeding a dropdown.
+    const uniq = (arr: string[]) => Array.from(new Set(arr));
     if (!departmentName) { setFiltered([]); return; }
     const dept = departments.find(d => d.name === departmentName);
-    if (!dept) { setFiltered(allDesignations.map(d => d.title)); return; }
+    if (!dept) { setFiltered(uniq(allDesignations.map(d => d.title))); return; }
     // Filter designations by the selected department's ID
     const matches = allDesignations.filter(d => d.departmentId === dept.id);
-    setFiltered(matches.length > 0 ? matches.map(d => d.title) : allDesignations.map(d => d.title));
+    setFiltered(matches.length > 0 ? uniq(matches.map(d => d.title)) : uniq(allDesignations.map(d => d.title)));
   }, [departmentName, departments, allDesignations]);
   return filtered;
 }
