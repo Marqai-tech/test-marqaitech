@@ -648,7 +648,9 @@ function OnboardingWizard({
       }
       if (key === 'address') {
         if (!seed.companyEmail) seed.companyEmail = emp.email || '';
-        if (!seed.mobile && emp.personalEmail) { /* keep empty; HR data lands below */ }
+        // "Same as permanent address" starts checked — persist the flag so the
+        // saved data and the validator always agree.
+        if (seed.sameAsPermanent === undefined) seed.sameAsPermanent = true;
       }
       return { ...prev, [key]: seed };
     });
@@ -905,6 +907,9 @@ function OnboardingWizard({
                     <Icon name="alert" size={15} />
                     <div>
                       <b>Some required fields are missing or invalid</b> — they are highlighted below.
+                      {Object.values(fieldErrors).length > 0 && (
+                        <div style={{ marginTop: 4 }}>{Object.values(fieldErrors).slice(0, 4).join(' · ')}</div>
+                      )}
                     </div>
                   </div>
                 )}

@@ -114,7 +114,7 @@ export async function GET(request: Request) {
           status: true,
           employeeStatus: true,
           department: { select: { name: true } },
-          designation: { select: { name: true } },
+          designation: { select: { title: true } },
           reportingManager: { select: { firstName: true, lastName: true, email: true } },
         },
       });
@@ -134,7 +134,7 @@ export async function GET(request: Request) {
             status: true,
             employeeStatus: true,
             department: { select: { name: true } },
-            designation: { select: { name: true } },
+            designation: { select: { title: true } },
             reportingManager: { select: { firstName: true, lastName: true, email: true } },
           },
         });

@@ -40,7 +40,9 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
       req('permCity', data.permCity);
       req('permState', data.permState);
       req('permCountry', data.permCountry);
-      if (data.sameAsPermanent !== true) {
+      // "Same as permanent" is CHECKED by default (undefined counts as same) —
+      // only require the present-address fields when it is explicitly false.
+      if (data.sameAsPermanent === false) {
         req('currAddress1', data.currAddress1);
         req('currPincode', data.currPincode);
         if (data.currPincode && !/^\d{6}$/.test(String(data.currPincode).trim())) e.currPincode = 'PIN must be 6 digits';
