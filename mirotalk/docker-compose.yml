@@ -1,0 +1,53 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  MiroTalk SFU — Docker Compose for 3Boxes HRMS video meetings
+#
+#  Start:   docker compose up -d
+#  Logs:    docker compose logs -f
+#  Restart after ANY .env change (ANNOUNCED_IP included):
+#           docker compose down && docker compose up -d
+#
+#  PORTS ARE NOT OPTIONAL:
+#    - 3010/tcp            → HTTP API + meeting UI (the part that "loads")
+#    - 40000-40100/udp     → mediasoup WebRTC MEDIA — this is what carries
+#                            the actual audio/video. If these are blocked or
+#                            unmapped, every call is stuck connecting with
+#                            ICE connection failed.
+#    - 40000-40100/tcp     → same range over TCP (fallback transports)
+#
+#  The range MUST match RTC_MIN_PORT / RTC_MAX_PORT in .env (both default
+#  40000-40100). If you change the range there, change it here too.
+# ═══════════════════════════════════════════════════════════════════════════
+
+services:
+  mirotalksfu:
+    image: miroslavpejic85/mirotalksfu:latest
+    container_name: mirotalksfu
+    env_file: .env
+    ports:
+      # Meeting UI + REST API (what the HRMS backend calls and what the iframe loads)
+      - "3010:3010/tcp"
+      # WebRTC media — UDP is the transport mediasoup actually uses
+      - "40000-40100:40000-40100/udp"
+      # WebRTC media over TCP (fallback when UDP is blocked by a middlebox)
+      - "40000-40100:40000-40100/tcp"
+    restart: unless-stopped
+    networks:
+      - mirotalksfu-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3010/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+# NOTE (advanced alternative): on a dedicated Linux host you may instead run
+# with `network_mode: host` (comment out `ports:` above and the `networks:`
+# blocks). Host networking removes the NAT layer entirely and is the most
+# bulletproof option for media, but it exposes the container directly on the
+# host. The bridge setup above works correctly as long as ANNOUNCED_IP in
+# .env is set to the HOST's reachable IP (LAN or public) — never the
+# container's internal 172.x.x.x address.
+
+networks:
+  mirotalksfu-network:
+    driver: bridge

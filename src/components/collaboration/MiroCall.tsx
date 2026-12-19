@@ -75,6 +75,10 @@ export interface MiroCallState {
   roomId: string | null;
   /** Shareable meeting code (native meetings module) — null for chat calls. */
   meetingCode: string | null;
+  /** Which engine serves this call: built-in mesh or the self-hosted SFU. */
+  provider: 'native_webrtc' | 'mirotalksfu';
+  /** MiroTalk mode: THIS participant's signed SFU join URL (iframe src). */
+  meetingUrl: string | null;
   callType: MiroCallType;
   /** true when THIS user started the call (vs receiving/joining it) */
   isInitiator: boolean;
@@ -98,6 +102,8 @@ export interface MiroIncomingEvent {
   callerAvatar: string | null;
   callType: 'audio' | 'video';
   roomId: string;
+  /** Which engine the caller's POST created (SFU minting is server-side). */
+  provider?: 'native_webrtc' | 'mirotalksfu';
   createdAt?: string;
 }
 
@@ -106,6 +112,8 @@ const IDLE_STATE: MiroCallState = {
   callId: null,
   roomId: null,
   meetingCode: null,
+  provider: 'native_webrtc',
+  meetingUrl: null,
   callType: 'audio',
   isInitiator: false,
   peerName: '',
@@ -183,6 +191,8 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const cursorRef = useRef<number>(0);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  /** MiroTalk calls: light status poll (no mesh signaling for SFU calls). */
+  const miroStatusPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringStartRef = useRef<number>(0);
   const outboxRef = useRef<Array<{ toUserId: string | null; kind: string; payload: unknown }>>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -196,6 +206,9 @@ export function useMiroCall(options: UseMiroCallOptions) {
   }, []);
   const clearRingPoll = useCallback(() => {
     if (ringPollRef.current) { clearInterval(ringPollRef.current); ringPollRef.current = null; }
+  }, []);
+  const clearMiroStatusPoll = useCallback(() => {
+    if (miroStatusPollRef.current) { clearInterval(miroStatusPollRef.current); miroStatusPollRef.current = null; }
   }, []);
 
   /* ─── Outgoing signaling (micro-batched) ─── */
@@ -430,6 +443,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const resetToIdle = useCallback((finalInfo?: { callId: string; status: string }) => {
     clearPoll();
     clearRingPoll();
+    clearMiroStatusPoll();
     const callId = finalInfo?.callId || stateRef.current.callId;
     const prevRoom = stateRef.current.roomId;
     const prevStatus = finalInfo?.status || 'ended';
@@ -456,7 +470,38 @@ export function useMiroCall(options: UseMiroCallOptions) {
     if (pendingCallId) {
       optionsRef.current.onFinalized?.({ callId: pendingCallId, roomId: prevRoom, status: prevStatus });
     }
-  }, [clearPoll, clearRingPoll, closePeer, flushOutbox, sendSignal]);
+  }, [clearPoll, clearRingPoll, clearMiroStatusPoll, closePeer, flushOutbox, sendSignal]);
+
+  /* ─── MiroTalk SFU calls: light status poll ───
+     The SFU room UI (iframe) owns media and controls, so there is no mesh
+     signal loop for these calls. This poll only tracks terminal states
+     (declined / no-answer / ended) from the authoritative CallLog row. */
+  const startMiroStatusPoll = useCallback(() => {
+    clearMiroStatusPoll();
+    miroStatusPollRef.current = setInterval(async () => {
+      const callId = stateRef.current.callId;
+      if (!callId || stateRef.current.provider !== 'mirotalksfu' || stateRef.current.status === 'idle') {
+        clearMiroStatusPoll();
+        return;
+      }
+      try {
+        const res = await fetch(`/api/collaboration/chat/calls/${callId}`, { headers: getAuthHeaders() });
+        if (!res.ok) return;
+        const data = await res.json() as { call?: { status?: string } };
+        const st = data.call?.status;
+        if (st === 'rejected') {
+          toast('Call declined');
+          resetToIdle({ callId, status: 'rejected' });
+        } else if (st === 'missed') {
+          toast('No answer');
+          resetToIdle({ callId, status: 'missed' });
+        } else if (st === 'completed' || st === 'failed' || st === 'ended') {
+          if (stateRef.current.status === 'connected' || stateRef.current.status === 'connecting') toast('Call ended');
+          resetToIdle({ callId, status: st });
+        }
+      } catch { /* transient — next tick retries */ }
+    }, 3000);
+  }, [clearMiroStatusPoll, resetToIdle]);
 
   /** Either side — hang up. */
   const endCall = useCallback(() => {
@@ -465,12 +510,13 @@ export function useMiroCall(options: UseMiroCallOptions) {
     if (!callId) {
       clearPoll();
       clearRingPoll();
+      clearMiroStatusPoll();
       setState(IDLE_STATE);
       return;
     }
     resetToIdle({ callId, status: 'ended' });
     finalizeOnServer(callId);
-  }, [clearPoll, clearRingPoll, finalizeOnServer, resetToIdle]);
+  }, [clearPoll, clearRingPoll, clearMiroStatusPoll, finalizeOnServer, resetToIdle]);
 
   /* ─── The one poll loop — signals + roster + authoritative status ─── */
   const startPolling = useCallback(() => {
@@ -578,7 +624,36 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to start the call');
-      const call = d.call as { id: string; callType: MiroCallType };
+      const call = d.call as {
+        id: string;
+        callType: MiroCallType;
+        provider?: 'native_webrtc' | 'mirotalksfu';
+        meetingUrl?: string | null;
+      };
+
+      /* ── MiroTalk SFU engine ──
+         Media and meeting controls live inside the SFU room UI (iframe) —
+         no local stream or mesh signaling on this side. The caller joins
+         immediately; the callee's ring runs in parallel and mounts their
+         own signed URL on accept. */
+      if (call.provider === 'mirotalksfu') {
+        if (!call.meetingUrl) {
+          toast.error('Video meeting server did not return a join URL');
+          finalizeOnServer(call.id);
+          resetToIdle({ callId: call.id, status: 'failed' });
+          return;
+        }
+        ringStartRef.current = Date.now();
+        setState(prev => ({
+          ...prev,
+          callId: call.id,
+          provider: 'mirotalksfu',
+          meetingUrl: call.meetingUrl || null,
+          status: 'connecting',
+        }));
+        startMiroStatusPoll();
+        return;
+      }
 
       const mediaOk = await acquireLocalStream(params.callType);
       if (!mediaOk) {
@@ -603,7 +678,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       toast.error(err instanceof Error ? err.message : 'Failed to start the call');
       setState(IDLE_STATE);
     }
-  }, [acquireLocalStream, finalizeOnServer, rebuildTiles, resetToIdle, startPolling]);
+  }, [acquireLocalStream, finalizeOnServer, rebuildTiles, resetToIdle, startMiroStatusPoll, startPolling]);
 
   /** Meetings module — join an existing room (by callId) without ringing. */
   const joinMeeting = useCallback(async (params: {
@@ -639,6 +714,21 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to join the meeting');
+
+      // Defensive: if this call row is ever served by the MiroTalk SFU, mount
+      // the meeting instead of starting mesh signaling.
+      if (d.call?.provider === 'mirotalksfu' && d.call?.meetingUrl) {
+        ringStartRef.current = 0;
+        setState(prev => ({
+          ...prev,
+          provider: 'mirotalksfu',
+          meetingUrl: d.call.meetingUrl || null,
+          status: 'connecting',
+        }));
+        startMiroStatusPoll();
+        return;
+      }
+
       ringStartRef.current = 0; // meetings don't time out
       cursorRef.current = 0;
       setState(prev => ({
@@ -653,13 +743,42 @@ export function useMiroCall(options: UseMiroCallOptions) {
       toast.error(err instanceof Error ? err.message : 'Failed to join the meeting');
       resetToIdle({ callId: params.callId, status: 'failed' });
     }
-  }, [acquireLocalStream, rebuildTiles, resetToIdle, startPolling]);
+  }, [acquireLocalStream, rebuildTiles, resetToIdle, startMiroStatusPoll, startPolling]);
 
   /** Callee side — accept a ringing call (media first, then the accept). */
   const acceptCall = useCallback(async () => {
     const current = stateRef.current;
     if (!current.callId || current.isInitiator) return;
     setState(prev => ({ ...prev, status: 'connecting' }));
+
+    /* ── MiroTalk SFU engine ──
+       The SFU room UI (iframe) requests camera/mic itself once mounted; the
+       accept response carries THIS user's signed join URL. */
+    if (current.provider === 'mirotalksfu') {
+      try {
+        const r = await fetch(`/api/collaboration/chat/calls/${current.callId}/accept`, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+          body: JSON.stringify({}),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Failed to accept');
+        const call = d.call as { meetingUrl?: string | null };
+        if (!call.meetingUrl) throw new Error('Video meeting server did not return a join URL');
+        ringStartRef.current = 0;
+        setState(prev => ({
+          ...prev,
+          provider: 'mirotalksfu',
+          meetingUrl: call.meetingUrl || null,
+          status: 'connecting',
+        }));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to accept the call');
+        resetToIdle({ callId: current.callId, status: 'failed' });
+      }
+      return;
+    }
+
     const mediaOk = await acquireLocalStream(current.callType);
     if (!mediaOk) {
       resetToIdle({ callId: current.callId, status: 'failed' });
@@ -813,6 +932,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       callId: data.callId,
       roomId: data.roomId || null,
       callType: data.callType === 'video' ? 'video' : 'audio',
+      provider: data.provider === 'mirotalksfu' ? 'mirotalksfu' : 'native_webrtc',
       isInitiator: false,
       peerName: data.callerName || 'Unknown',
       peerAvatar: data.callerAvatar || null,
@@ -882,6 +1002,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     const callId = stateRef.current.callId;
     clearPoll();
     clearRingPoll();
+    clearMiroStatusPoll();
     if (callId) {
       void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
         method: 'POST',
@@ -894,7 +1015,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     peersRef.current.clear();
     localStreamRef.current?.getTracks().forEach(t => t.stop());
     screenStreamRef.current?.getTracks().forEach(t => t.stop());
-  }, [clearPoll, clearRingPoll]);
+  }, [clearPoll, clearRingPoll, clearMiroStatusPoll]);
 
   return {
     state,
@@ -1058,7 +1179,11 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
           ? `${state.callType === 'video' ? 'Video' : 'Audio'} call · ${activeRemoteCount + 1} participant${activeRemoteCount > 0 ? 's' : ''}`
           : '';
 
-  const showGrid = (isConnecting || meetingActive) && state.participants.length > 0;
+  /* MiroTalk SFU mode — the meeting UI (tiles, mic/camera/share controls,
+     chat, reactions) lives inside the SFU's own interface, rendered in a
+     permission-granted iframe instead of the local mesh grid. */
+  const miroMode = state.provider === 'mirotalksfu' && Boolean(state.meetingUrl);
+  const showGrid = !miroMode && (isConnecting || meetingActive) && state.participants.length > 0;
 
   return (
     <div className="fixed inset-0 z-[100] flex flex-col bg-[#16131F]" role="dialog" aria-label={`${state.callType} call with ${state.peerName}`}>
@@ -1094,6 +1219,33 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
           </button>
         </div>
       </div>
+
+      {/* MiroTalk SFU meeting area — the SFU's own full meeting UI
+          (participant tiles, mic/camera/screen-share, chat, reactions)
+          renders inside the permission-granted iframe. */}
+      {miroMode && (isConnecting || meetingActive) && (
+        <div className="relative flex-1 overflow-hidden">
+          <iframe
+            src={state.meetingUrl || ''}
+            title={`MiroTalk meeting with ${state.peerName}`}
+            className="h-full w-full"
+            style={{ width: '100%', height: '100%', border: 0 }}
+            allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
+            onLoad={() => {
+              // The SFU room UI finishing its load is our best "joined" signal.
+              setState(prev => (prev.status === 'connecting'
+                ? { ...prev, status: 'connected', connectedAt: Date.now() }
+                : prev));
+            }}
+          />
+          {isConnecting && (
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#16131F]">
+              <span className="h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-[#5B3FD4]" aria-hidden="true" />
+              <p className="text-sm text-white/70">Connecting to the meeting server…</p>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Live call area — participant grid */}
       {showGrid && (

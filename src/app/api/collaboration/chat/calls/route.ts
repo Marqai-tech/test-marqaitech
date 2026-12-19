@@ -4,6 +4,14 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
+import {
+  mintMiroTalkJoinUrl,
+  mirotalkConfigured,
+  mirotalkRoomBaseUrl,
+  newMiroTalkRoomName,
+  joinUrlForClient,
+  absoluteAvatarUrl,
+} from '@/lib/mirotalk';
 
 /**
  * Native WebRTC call signaling — REST, DB-authoritative.
@@ -103,13 +111,43 @@ export async function POST(request: NextRequest) {
     const callerName = `${caller.firstName} ${caller.lastName}`.trim() || 'Colleague';
     const callerAvatar = avatarRef(caller.avatar, caller.id, request.url).url;
 
+    /* ── Engine selection ──
+     * MiroTalk SFU (self-hosted; MIROTALK_URL + MIROTALK_API_KEY set): media
+     * relays through the customer's own server — robust across networks,
+     * no TURN needed, nothing leaves their infrastructure. Native WebRTC
+     * mesh (default): P2P, zero-config.
+     */
+    const useMiroTalk = mirotalkConfigured();
+    let callerJoinUrl: string | null = null;
+    let miroRoom: string | null = null;
+    if (useMiroTalk) {
+      miroRoom = newMiroTalkRoomName();
+      callerJoinUrl = await mintMiroTalkJoinUrl({
+        room: miroRoom,
+        name: callerName,
+        avatar: absoluteAvatarUrl(callerAvatar, new URL(request.url).origin),
+        email: caller.email || undefined,
+        presenter: true, // the initiator hosts the room
+        audio: true,
+        video: true,
+      });
+      if (!callerJoinUrl) {
+        return NextResponse.json(
+          { error: 'Video meeting server did not return a join URL. Is the MiroTalk SFU running?' },
+          { status: 502 },
+        );
+      }
+    }
+
     const call = await db.callLog.create({
       data: {
         callType,
-        provider: 'native_webrtc',
+        provider: useMiroTalk ? 'mirotalksfu' : 'native_webrtc',
         initiatorId: caller.id,
         roomId,
-        meetingUrl: null,
+        // Credential-free room base URL — per-participant signed join URLs
+        // are minted only through these authenticated routes.
+        meetingUrl: miroRoom ? mirotalkRoomBaseUrl(miroRoom) : null,
         status: 'initiated',
         participants: {
           create: [
@@ -134,6 +172,7 @@ export async function POST(request: NextRequest) {
         callerAvatar,
         callType,
         roomId,
+        provider: useMiroTalk ? 'mirotalksfu' : 'native_webrtc',
         createdAt: call.startedAt.toISOString(),
       },
     });
@@ -145,6 +184,7 @@ export async function POST(request: NextRequest) {
         callType,
         status: call.status,
         provider: call.provider,
+        meetingUrl: callerJoinUrl ? joinUrlForClient(callerJoinUrl) : null,
         initiatorId: caller.id,
         calleeIds: reachableIds,
         createdAt: call.startedAt.toISOString(),

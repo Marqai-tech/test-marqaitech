@@ -50,12 +50,62 @@ const nextConfig: NextConfig = {
       },
     ],
   },
-  // No path rewrites — video meeting signaling is served by the app's own
-  // /api/collaboration/chat/calls/* routes (DB-relayed WebRTC).
+  /* ─── MiroTalk SFU (OPTIONAL self-hosted video meeting server) ───
+   *
+   * When MIROTALK_URL points at a loopback SFU (dev/sandbox:
+   * http://localhost:3010), these rewrites proxy the MiroTalk room UI + its
+   * static assets + its socket.io through the Next.js origin so the meeting
+   * room can be embedded in a SAME-ORIGIN <iframe> (the calls API returns an
+   * origin-relative /join?... URL in that case — see joinUrlForClient() in
+   * src/lib/mirotalk.ts).
+   *
+   * When MIROTALK_URL is unset (native WebRTC mode) these rewrites are not
+   * emitted at all — behavior is identical to the pure-native deployment.
+   * When MIROTALK_URL is a public https:// host, the iframe loads it
+   * directly and the rewrites never trigger (those paths only exist on the
+   * SFU host). Deliberately NOT proxied: /images, /favicon.ico,
+   * /manifest.webmanifest, /sw.js (owned by the HRMS app).
+   *
+   * The /socket.io rewrite carries a "missing XTransformPort" guard: chat
+   * realtime socket traffic always carries ?XTransformPort=… (routed by the
+   * gateway to the chat service) and must NOT be hijacked into the SFU.
+   */
   async rewrites() {
+    const MIROTALK_TARGET = (process.env.MIROTALK_URL || '').trim().replace(/\/+$/, '');
+    const mirotalkRewrites = MIROTALK_TARGET
+      ? [
+          { source: '/join', destination: `${MIROTALK_TARGET}/join` },
+          { source: '/join/:path*', destination: `${MIROTALK_TARGET}/join/:path*` },
+          {
+            source: '/socket.io/:path*',
+            missing: [{ type: 'query', key: 'XTransformPort' }],
+            destination: `${MIROTALK_TARGET}/socket.io/:path*`,
+          },
+          // Static assets referenced relatively by the MiroTalk room page
+          { source: '/css/:path*', destination: `${MIROTALK_TARGET}/css/:path*` },
+          { source: '/js/:path*', destination: `${MIROTALK_TARGET}/js/:path*` },
+          { source: '/sfu/:path*', destination: `${MIROTALK_TARGET}/sfu/:path*` },
+          { source: '/lang/:path*', destination: `${MIROTALK_TARGET}/lang/:path*` },
+          { source: '/sounds/:path*', destination: `${MIROTALK_TARGET}/sounds/:path*` },
+          { source: '/svg/:path*', destination: `${MIROTALK_TARGET}/svg/:path*` },
+          { source: '/video-effects/:path*', destination: `${MIROTALK_TARGET}/video-effects/:path*` },
+          { source: '/advertisers/:path*', destination: `${MIROTALK_TARGET}/advertisers/:path*` },
+          { source: '/sponsors/:path*', destination: `${MIROTALK_TARGET}/sponsors/:path*` },
+          // MiroTalk helper endpoints used by the room UI
+          { source: '/config', destination: `${MIROTALK_TARGET}/config` },
+          { source: '/brand', destination: `${MIROTALK_TARGET}/brand` },
+          { source: '/themes', destination: `${MIROTALK_TARGET}/themes` },
+          { source: '/permission', destination: `${MIROTALK_TARGET}/permission` },
+          { source: '/whoAreYou/:path*', destination: `${MIROTALK_TARGET}/whoAreYou/:path*` },
+          { source: '/isScheduleMeetingEnabled', destination: `${MIROTALK_TARGET}/isScheduleMeetingEnabled` },
+          { source: '/jwt/:path*', destination: `${MIROTALK_TARGET}/jwt/:path*` },
+          { source: '/404.html', destination: `${MIROTALK_TARGET}/404.html` },
+          { source: '/offline.html', destination: `${MIROTALK_TARGET}/offline.html` },
+        ]
+      : [];
     return {
       beforeFiles: [],
-      afterFiles: [],
+      afterFiles: mirotalkRewrites,
       fallback: [],
     };
   },

@@ -2,7 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
+import { ONB2_HR_ADMIN_ROLES } from '@/lib/onboarding2';
+import {
+  mintMiroTalkJoinUrl,
+  joinUrlForClient,
+  roomNameFromMiroTalkUrl,
+  absoluteAvatarUrl,
+} from '@/lib/mirotalk';
 
 /**
  * POST /api/collaboration/chat/calls/[id]/accept
@@ -64,6 +72,39 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       data: { joinedAt: now, leftAt: null },
     });
 
+    /* ── MiroTalk SFU calls: mint the ACCEPTER's own signed join URL ──
+       Every participant gets a personal URL minted through this
+       authenticated, membership-checked route — the CallLog row only ever
+       stores the credential-free room base URL. */
+    let accepterJoinUrl: string | null = null;
+    if (call.provider === 'mirotalksfu') {
+      const miroRoom = roomNameFromMiroTalkUrl(call.meetingUrl);
+      if (!miroRoom) {
+        return NextResponse.json({ error: 'This call is missing its meeting room' }, { status: 502 });
+      }
+      const role = String(decoded.role || '').toLowerCase();
+      const isHrAdmin = ONB2_HR_ADMIN_ROLES.map(r => r.toLowerCase()).includes(role);
+      const accepterName = `${accepter.firstName} ${accepter.lastName}`.trim() || 'Colleague';
+      accepterJoinUrl = await mintMiroTalkJoinUrl({
+        room: miroRoom,
+        name: accepterName,
+        avatar: absoluteAvatarUrl(
+          avatarRef(accepter.avatar, accepter.id, request.url).url,
+          new URL(request.url).origin,
+        ),
+        email: accepter.email || undefined,
+        presenter: call.initiatorId === accepter.id || isHrAdmin,
+        audio: true,
+        video: true,
+      });
+      if (!accepterJoinUrl) {
+        return NextResponse.json(
+          { error: 'Video meeting server did not return a join URL. Is the MiroTalk SFU running?' },
+          { status: 502 },
+        );
+      }
+    }
+
     const otherIds = call.participants
       .map(p => p.userId)
       .filter(uid => uid !== accepter.id);
@@ -79,9 +120,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         id: call.id,
         status: 'answered',
         callType: call.callType,
+        provider: call.provider,
         roomId: call.roomId,
         initiatorId: call.initiatorId,
         joinedAt: now.toISOString(),
+        meetingUrl: accepterJoinUrl ? joinUrlForClient(accepterJoinUrl) : null,
       },
       viewerId: accepter.id,
     });

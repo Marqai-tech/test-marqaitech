@@ -59,6 +59,7 @@ export async function GET(request: NextRequest) {
           : null,
         callType: call.callType,
         roomId: call.roomId,
+        provider: call.provider === 'mirotalksfu' ? 'mirotalksfu' : 'native_webrtc',
         meetingUrl: call.meetingUrl,
         createdAt: call.startedAt.toISOString(),
       }],
