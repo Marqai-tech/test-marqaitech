@@ -1,32 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { randomBytes } from 'crypto';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
-import {
-  mintMiroTalkJoinUrl,
-  mirotalkConfigured,
-  mirotalkRoomBaseUrl,
-  joinUrlForClient,
-} from '@/lib/mirotalk';
 
 /**
- * MiroTalk SFU call signaling — REST, DB-authoritative.
+ * Native WebRTC call signaling — REST, DB-authoritative.
  *
  * POST /api/collaboration/chat/calls    — initiate a call (1:1 or group)
  * GET  /api/collaboration/chat/calls    — call history for a room (?roomId=&limit=)
+ *
+ * ARCHITECTURE — no external meeting server:
+ *   Media flows peer-to-peer (WebRTC mesh) directly between participants'
+ *   browsers. Signaling (offer/answer/ICE) is relayed through the CallSignal
+ *   table via /api/collaboration/chat/calls/[id]/signals — DB-authoritative,
+ *   so it works identically across stateless Vercel function instances.
+ *   The call row (CallLog) IS the meeting room; its id is the room key.
  *
  * SECURITY:
  *   - Every request carries the tb_token JWT; identity is resolved from the
  *     token server-side (never trusted from the body).
  *   - The caller must be a member of the chat room; blocked pairs cannot call.
- *   - The MiroTalk room name is generated server-side from crypto.randomBytes
- *     (unguessable). CallLog stores the credential-free room base URL; every
- *     participant's join URL — carrying a signed 2h token with presenter
- *     flags — is minted ONLY through these authenticated, membership-checked
- *     endpoints (initiate → caller URL, accept → callee URL).
  *   - Call state lives in CallLog/CallParticipant (Postgres). Nothing here
  *     depends on in-memory state, so signaling works across stateless Vercel
  *     function instances. The socket broadcast is best-effort instant ring;
@@ -35,12 +30,6 @@ import {
 
 /** Ringing calls older than this are considered dead (no auto-answer). */
 export const RINGING_TTL_MS = 45_000;
-
-function generateMiroTalkRoomName(): string {
-  // 24 random bytes → 32 base64url chars ≈ 192 bits of entropy. Unpredictable,
-  // URL-safe, and collision-free for any practical volume of calls.
-  return `tb3x-${randomBytes(24).toString('base64url')}`;
-}
 
 export async function POST(request: NextRequest) {
   const db = await getDb(request);
@@ -56,10 +45,6 @@ export async function POST(request: NextRequest) {
     if (!roomId) return NextResponse.json({ error: 'roomId is required' }, { status: 400 });
     if (callType !== 'audio' && callType !== 'video') {
       return NextResponse.json({ error: 'callType must be audio or video' }, { status: 400 });
-    }
-
-    if (!mirotalkConfigured()) {
-      return NextResponse.json({ error: 'Video meetings server is not configured' }, { status: 503 });
     }
 
     const caller = await db.employee.findFirst({ where: { userId: decoded.userId as string } });
@@ -115,39 +100,22 @@ export async function POST(request: NextRequest) {
       data: { status: 'missed', endedAt: new Date() },
     }).catch(() => null);
 
-    const roomName = generateMiroTalkRoomName();
-    // Credential-free base URL persisted on CallLog — per-participant tokens
-    // are minted fresh at initiate (below) and accept time.
-    const meetingBaseUrl = mirotalkRoomBaseUrl(roomName);
-
     const callerName = `${caller.firstName} ${caller.lastName}`.trim() || 'Colleague';
     const callerAvatar = avatarRef(caller.avatar, caller.id, request.url).url;
-
-    // Mint the CALLER's authenticated join URL (host/presenter of the call).
-    const callerJoinUrl = await mintMiroTalkJoinUrl({
-      room: roomName,
-      name: callerName,
-      avatar: callerAvatar,
-      email: caller.email || undefined,
-      presenter: true,
-      audio: true,
-      video: callType === 'video',
-    });
-    if (!callerJoinUrl) {
-      return NextResponse.json({ error: 'Video meeting server did not return a join URL' }, { status: 502 });
-    }
 
     const call = await db.callLog.create({
       data: {
         callType,
-        provider: 'mirotalksfu',
+        provider: 'native_webrtc',
         initiatorId: caller.id,
         roomId,
-        meetingUrl: meetingBaseUrl,
+        meetingUrl: null,
         status: 'initiated',
         participants: {
           create: [
-            { userId: caller.id },
+            // The caller is IN the room from the moment the call is created —
+            // joinedAt is what the mesh roster (GET …/signals) keys off.
+            { userId: caller.id, joinedAt: new Date() },
             ...reachableIds.map(id => ({ userId: id })),
           ],
         },
@@ -166,7 +134,6 @@ export async function POST(request: NextRequest) {
         callerAvatar,
         callType,
         roomId,
-        meetingUrl: meetingBaseUrl,
         createdAt: call.startedAt.toISOString(),
       },
     });
@@ -177,10 +144,7 @@ export async function POST(request: NextRequest) {
         roomId,
         callType,
         status: call.status,
-        // Relative (/join?...) when the SFU is loopback (proxied by rewrites);
-        // absolute https URL in production where the SFU has a public host.
-        meetingUrl: joinUrlForClient(callerJoinUrl),
-        roomName,
+        provider: call.provider,
         initiatorId: caller.id,
         calleeIds: reachableIds,
         createdAt: call.startedAt.toISOString(),

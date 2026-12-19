@@ -5646,6 +5646,7 @@ model CallLog {
   initiator     Employee @relation(fields: [initiatorId], references: [id], onDelete: Cascade)
   roomId        String?  // Optional link to a chat room
   meetingUrl    String?  // For external providers (Zoom/Teams/Webex deep link)
+  meetingCode   String?  @unique // Native WebRTC meetings — human-shareable room code
   startedAt     DateTime @default(now())
   endedAt       DateTime?
   durationSec   Int?
@@ -5656,6 +5657,7 @@ model CallLog {
   summaryText   String?  // AI-generated summary
   isE2EE        Boolean  @default(false) // REQ-SEC-EMP-03
   participants  CallParticipant[]
+  signals       CallSignal[]
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -5680,6 +5682,25 @@ model CallParticipant {
 
   @@unique([callId, userId])
   @@index([callId])
+}
+
+/// DB-relayed WebRTC signaling for calls & meetings.
+/// Offer/answer/ICE candidates are stored in Postgres and pulled by each
+/// client with a cursor (GET /api/collaboration/chat/calls/[id]/signals).
+/// This keeps signaling DB-authoritative so it works identically across
+/// stateless Vercel function instances — no WebSocket service required.
+model CallSignal {
+  id         Int      @id @default(autoincrement())
+  callId     String
+  call       CallLog  @relation(fields: [callId], references: [id], onDelete: Cascade)
+  fromUserId String   // employee id of the signaling sender
+  toUserId   String?  // null = broadcast to every other participant
+  kind       String   // sdp | ice | media | bye
+  payload    Json     // RTCSessionDescriptionInit | RTCIceCandidateInit | media state
+  createdAt  DateTime @default(now())
+
+  @@index([callId, toUserId, id])
+  @@index([callId, id])
 }
 
 // ─── REQ-COL-08/09/10/11: Enterprise File Management ──────────────────

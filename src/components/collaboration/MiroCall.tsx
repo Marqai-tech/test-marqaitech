@@ -1,56 +1,94 @@
 'use client';
 
 /**
- * MiroCall — reusable audio/video/group calling for the HRMS chat, powered by
- * the SELF-HOSTED MiroTalk SFU (docker, port 3010) via authenticated,
- * participant-specific join URLs minted server-side.
+ * MiroCall — reusable audio/video/group calling for the HRMS chat and
+ * meetings module, powered by NATIVE WebRTC (P2P mesh) with DB-relayed
+ * signaling. No external SFU is involved: the deployed HRMS backend itself
+ * is the "video meeting server".
  *
- * ARCHITECTURE (Vercel-safe, multi-instance) — signaling is unchanged:
- *   ─ DB-authoritative REST:
- *       POST   /api/collaboration/chat/calls           initiate (mints caller URL)
+ * ARCHITECTURE (Vercel-safe, multi-instance, refresh-proof):
+ *   ─ DB-authoritative REST (stateless Vercel functions, Postgres source of truth):
+ *       POST   /api/collaboration/chat/calls           initiate (creates the room)
  *       GET    /api/collaboration/chat/calls/incoming  poll ringing calls
  *       GET    /api/collaboration/chat/calls/[id]      poll call status
  *       POST   /api/collaboration/chat/calls/[id]/accept | reject | end
- *   ─ The MiroTalk room name is generated SERVER-SIDE from crypto.randomBytes
- *     and stored on CallLog (credential-free base URL). Every participant's
- *     join URL (with a 2h signed token + presenter flag) is minted only
- *     through those authenticated, membership-checked endpoints — no
- *     client-side room generation, no secrets in the bundle.
- *   ─ Socket events (call:incoming / accepted / rejected / ended) are a
- *     best-effort INSTANT layer routed in from the chat page's existing
- *     realtime connection; polling covers everything when no socket service
- *     is available, so calls still work end to end.
+ *       POST   /api/collaboration/chat/calls/[id]/signals   push signaling
+ *       GET    /api/collaboration/chat/calls/[id]/signals   pull signaling + roster
+ *   ─ The CallSignal table relays SDP offers/answers, ICE candidates, media
+ *     state and bye messages. Each client polls with a cursor (~1.2s); the
+ *     response also carries the live participant roster and call status, so
+ *     one endpoint drives peer creation, renegotiation and hang-ups.
+ *   ─ Media NEVER touches a server: getUserMedia → RTCPeerConnection mesh
+ *     (perfect-negotiation pattern) directly between participants' browsers.
+ *   ─ Socket events (call:incoming / accepted / rejected / ended) remain a
+ *     best-effort INSTANT ring layer routed in from the chat page's realtime
+ *     connection; polling covers everything when no socket service exists.
  *
- * ENGINE NOTES (MiroTalk SFU):
- *   - Media flows through the self-hosted SFU (mediasoup; UDP 40000-40100).
- *   - MiroTalk renders its own full in-room toolbar (mic, camera, screen
- *     share, participants, chat, fullscreen) inside the iframe — this
- *     overlay keeps only identity, duration and End call chrome so nothing
- *     collides with the meeting's own controls.
+ * ENGINE NOTES (WebRTC):
+ *   - Mesh topology — ideal for 1:1 and small-group HRMS calls (≤ 8 peers).
+ *   - Glare-free negotiation: the peer with the lexicographically smaller
+ *     userId is "polite" (rolls back on offer collision) per the MDN
+ *     perfect-negotiation pattern; renegotiation powers camera upgrades and
+ *     screen-share track swaps.
+ *   - STUN via Google's public servers; a TURN relay is auto-enabled when
+ *     NEXT_PUBLIC_TURN_URL / USERNAME / CREDENTIAL are configured (strict
+ *     corporate NATs).
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { TbPhoneOff, TbPhoneIncoming, TbPhoneCalling } from 'react-icons/tb';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  TbMicrophone,
+  TbMicrophoneOff,
+  TbPhoneCalling,
+  TbPhoneIncoming,
+  TbPhoneOff,
+  TbScreenShare,
+  TbUsers,
+  TbVideo,
+  TbVideoOff,
+} from 'react-icons/tb';
 import toast from 'react-hot-toast';
 
 /* ─── Types ─── */
 export type MiroCallType = 'audio' | 'video';
 
+export type MiroCallStatus = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
+
+/** One renderable participant tile (self included). */
+export interface MiroCallTile {
+  userId: string;
+  name: string;
+  avatar: string | null;
+  isSelf: boolean;
+  /** Remote MediaStream for others; the local stream for self. */
+  stream: MediaStream | null;
+  micOn: boolean;
+  camOn: boolean;
+  screenOn: boolean;
+  connState: RTCPeerConnectionState | 'new';
+}
+
 export interface MiroCallState {
-  status: 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
+  status: MiroCallStatus;
   callId: string | null;
   roomId: string | null;
+  /** Shareable meeting code (native meetings module) — null for chat calls. */
+  meetingCode: string | null;
   callType: MiroCallType;
-  /** true when THIS user started the call (vs receiving it) */
+  /** true when THIS user started the call (vs receiving/joining it) */
   isInitiator: boolean;
   /** Name/avatar of the OTHER side — callee name when calling, caller name when receiving */
   peerName: string;
   peerAvatar: string | null;
   peerId: string | null;
-  /** Authenticated MiroTalk join URL (signed participant token included) — iframe src */
-  meetingUrl: string | null;
-  /** epoch ms when the meeting iframe actually loaded (duration timer) */
+  /** epoch ms when the media session actually connected (duration timer) */
   connectedAt: number | null;
+  /** Renderable participant tiles — self first. */
+  participants: MiroCallTile[];
+  micOn: boolean;
+  camOn: boolean;
+  screenOn: boolean;
 }
 
 export interface MiroIncomingEvent {
@@ -60,7 +98,6 @@ export interface MiroIncomingEvent {
   callerAvatar: string | null;
   callType: 'audio' | 'video';
   roomId: string;
-  meetingUrl?: string;
   createdAt?: string;
 }
 
@@ -68,30 +105,65 @@ const IDLE_STATE: MiroCallState = {
   status: 'idle',
   callId: null,
   roomId: null,
+  meetingCode: null,
   callType: 'audio',
   isInitiator: false,
   peerName: '',
   peerAvatar: null,
   peerId: null,
-  meetingUrl: null,
   connectedAt: null,
+  participants: [],
+  micOn: false,
+  camOn: false,
+  screenOn: false,
 };
 
 /** Ringing timeout — mirrors RINGING_TTL_MS on the API. */
 const RING_TIMEOUT_MS = 45_000;
+/** Signal poll cadence. */
+const POLL_MS = 1_200;
+/** Micro-batch window for outgoing signaling (ICE storms). */
+const FLUSH_MS = 120;
+/** Mesh size cap — beyond this an SFU would be required. */
+const MAX_PEERS = 8;
 
 function getAuthHeaders(): HeadersInit {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
 }
 
+function iceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: ['stun:stun.cloudflare.com:3478'] },
+  ];
+  const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl,
+      username: process.env.NEXT_PUBLIC_TURN_USERNAME || undefined,
+      credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL || undefined,
+    });
+  }
+  return servers;
+}
+
 /* ══════════════════════════ useMiroCall hook ══════════════════════════ */
 
 export interface UseMiroCallOptions {
-  /** Display name shown inside the MiroTalk meeting (employee full name). */
+  /** Display name shown on the local tile (employee full name). */
   displayName: string;
   /** Fired when a call reaches a terminal state — page refetches call history. */
   onFinalized?: (info: { callId: string; roomId: string | null; status: string }) => void;
+}
+
+interface PeerEntry {
+  pc: RTCPeerConnection;
+  polite: boolean;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  mediaState: { micOn: boolean; camOn: boolean; screenOn: boolean };
+  remoteStream: MediaStream | null;
 }
 
 export function useMiroCall(options: UseMiroCallOptions) {
@@ -99,68 +171,377 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const stateRef = useRef(state);
   useEffect(() => { stateRef.current = state; }, [state]);
 
-  const statusPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const ringPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const optionsRef = useRef(options);
   useEffect(() => { optionsRef.current = options; }, [options]);
 
-  /** POST /end (best-effort) — used both for explicit hangs up and teardowns. */
-  const finalizeOnServer = useCallback((callId: string) => {
-    void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({}),
-      // keepalive lets the request survive the tab/iframe teardown moment
-      keepalive: true,
-    }).then(r => r.json()).then((d: { status?: string }) => {
-      optionsRef.current.onFinalized?.({
-        callId,
-        roomId: stateRef.current.roomId,
-        status: d.status || 'ended',
-      });
-    }).catch(() => {
-      optionsRef.current.onFinalized?.({ callId, roomId: stateRef.current.roomId, status: 'ended' });
-    });
-  }, []);
+  /* ─── Refs (WebRTC engine state, outside React) ─── */
+  const myIdRef = useRef<string>('');
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const peersRef = useRef<Map<string, PeerEntry>>(new Map());
+  const cursorRef = useRef<number>(0);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringStartRef = useRef<number>(0);
+  const outboxRef = useRef<Array<{ toUserId: string | null; kind: string; payload: unknown }>>([]);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mediaFlagsRef = useRef({ micOn: false, camOn: false, screenOn: false });
+  /** Roster metadata (names/avatars) — avoids re-render churn from identical polls. */
+  const rosterMetaRef = useRef<Map<string, { name: string; avatar: string | null }>>(new Map());
+  const rosterSigRef = useRef('');
 
-  const clearStatusPoll = useCallback(() => {
-    if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
+  const clearPoll = useCallback(() => {
+    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
   }, []);
   const clearRingPoll = useCallback(() => {
     if (ringPollRef.current) { clearInterval(ringPollRef.current); ringPollRef.current = null; }
   }, []);
 
-  /** Reset to idle and release every resource (timers only — the iframe unmounts with the overlay). */
-  const resetToIdle = useCallback((finalInfo?: { callId: string; status: string }) => {
-    clearStatusPoll();
-    clearRingPoll();
-    const prevRoom = stateRef.current.roomId;
-    const prevCallId = stateRef.current.callId;
-    setState(IDLE_STATE);
-    if (finalInfo || prevCallId) {
-      optionsRef.current.onFinalized?.({
-        callId: finalInfo?.callId || prevCallId || '',
-        roomId: prevRoom,
-        status: finalInfo?.status || 'ended',
-      });
-    }
-  }, [clearStatusPoll, clearRingPoll]);
+  /* ─── Outgoing signaling (micro-batched) ─── */
+  const flushOutbox = useCallback((callId: string) => {
+    const batch = outboxRef.current;
+    outboxRef.current = [];
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (!batch.length) return;
+    void fetch(`/api/collaboration/chat/calls/${callId}/signals`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ signals: batch }),
+    }).catch(() => { /* transient — the peer retries / ICE restarts recover */ });
+  }, []);
 
-  /* ─── Mount the MiroTalk meeting (iframe src = minted join URL) ─── */
-  const mountMiroTalk = useCallback((joinUrl: string, callType: MiroCallType) => {
-    if (!joinUrl) {
-      toast.error('Video meeting server did not return a join URL');
-      const callId = stateRef.current.callId;
-      if (callId) finalizeOnServer(callId);
+  const sendSignal = useCallback((kind: string, payload: unknown, toUserId: string | null = null) => {
+    const callId = stateRef.current.callId;
+    if (!callId) return;
+    outboxRef.current.push({ toUserId, kind, payload });
+    if (outboxRef.current.length >= 20) { flushOutbox(callId); return; }
+    if (!flushTimerRef.current) {
+      flushTimerRef.current = setTimeout(() => flushOutbox(callId), FLUSH_MS);
+    }
+  }, [flushOutbox]);
+
+  /* ─── Participant tiles ─── */
+  const rebuildTiles = useCallback(() => {
+    const flags = mediaFlagsRef.current;
+    const selfTile: MiroCallTile = {
+      userId: myIdRef.current,
+      name: optionsRef.current.displayName || 'Me',
+      avatar: null,
+      isSelf: true,
+      stream: screenStreamRef.current || localStreamRef.current,
+      micOn: flags.micOn,
+      camOn: flags.camOn,
+      screenOn: flags.screenOn,
+      connState: 'connected',
+    };
+    const remotes = [...peersRef.current.entries()].map(([userId, peer]) => {
+      // Prefer roster metadata (name/avatar) if the peer is known there.
+      const known = rosterMetaRef.current.get(userId);
+      return {
+        userId,
+        name: known?.name || 'Colleague',
+        avatar: known?.avatar || null,
+        isSelf: false,
+        stream: peer.remoteStream,
+        micOn: peer.mediaState.micOn,
+        camOn: peer.mediaState.camOn,
+        screenOn: peer.mediaState.screenOn,
+        connState: peer.pc.connectionState,
+      } satisfies MiroCallTile;
+    });
+    setState(prev => ({ ...prev, participants: [selfTile, ...remotes] }));
+  }, []);
+
+  /* ─── Local media ─── */
+  const acquireLocalStream = useCallback(async (callType: MiroCallType): Promise<boolean> => {
+    if (localStreamRef.current && localStreamRef.current.getAudioTracks().length) return true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: callType === 'video'
+          ? { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
+          : false,
+      });
+      localStreamRef.current = stream;
+      mediaFlagsRef.current = {
+        micOn: stream.getAudioTracks().every(t => t.enabled),
+        camOn: callType === 'video' && stream.getVideoTracks().some(t => t.enabled),
+        screenOn: false,
+      };
+      return true;
+    } catch {
+      // Video devices can fail independently (no camera / in use) — audio-only fallback.
+      if (callType === 'video') {
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          localStreamRef.current = audioOnly;
+          mediaFlagsRef.current = { micOn: true, camOn: false, screenOn: false };
+          toast('Camera unavailable — joining with audio only');
+          return true;
+        } catch { /* fall through */ }
+      }
+      toast.error('Microphone / camera access is blocked. Allow permissions and retry.');
+      return false;
+    }
+  }, []);
+
+  /* ─── Peer lifecycle (perfect negotiation) ─── */
+  const closePeer = useCallback((userId: string) => {
+    const peer = peersRef.current.get(userId);
+    if (!peer) return;
+    try { peer.pc.close(); } catch { /* already closed */ }
+    peersRef.current.delete(userId);
+  }, []);
+
+  const ensurePeer = useCallback((userId: string) => {
+    if (peersRef.current.has(userId)) return peersRef.current.get(userId)!;
+    if (peersRef.current.size >= MAX_PEERS) return null;
+    const local = localStreamRef.current;
+    const pc = new RTCPeerConnection({ iceServers: iceServers(), iceCandidatePoolSize: 2 });
+    const entry: PeerEntry = {
+      pc,
+      // Glare rule: the SMALLER userId is polite (rolls back on collisions).
+      polite: myIdRef.current < userId,
+      makingOffer: false,
+      ignoreOffer: false,
+      mediaState: { micOn: true, camOn: stateRef.current.callType === 'video', screenOn: false },
+      remoteStream: null,
+    };
+    peersRef.current.set(userId, entry);
+
+    // Attach local tracks (audio always; video when present).
+    if (local) {
+      for (const track of local.getTracks()) {
+        try { pc.addTrack(track, local); } catch { /* track ended */ }
+      }
+    }
+
+    pc.onnegotiationneeded = () => {
+      (async () => {
+        try {
+          entry.makingOffer = true;
+          await pc.setLocalDescription();
+          if (pc.localDescription) sendSignal('sdp', { type: pc.localDescription.type, sdp: pc.localDescription.sdp }, userId);
+        } catch { /* pc closed mid-negotiation */ }
+        finally { entry.makingOffer = false; }
+      })();
+    };
+
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate) sendSignal('ice', candidate.toJSON(), userId);
+    };
+
+    pc.ontrack = (event) => {
+      const [stream] = event.streams;
+      if (!entry.remoteStream && stream) entry.remoteStream = stream;
+      if (entry.remoteStream && stream && stream !== entry.remoteStream) {
+        for (const t of stream.getTracks()) {
+          if (!entry.remoteStream.getTracks().includes(t)) entry.remoteStream.addTrack(t);
+        }
+      }
+      rebuildTiles();
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        if (stateRef.current.status !== 'connected') {
+          setState(prev => ({ ...prev, status: 'connected', connectedAt: prev.connectedAt ?? Date.now() }));
+        }
+      } else if (pc.connectionState === 'failed') {
+        // One ICE restart attempt before giving up on this peer.
+        try { pc.restartIce(); } catch { /* unsupported */ }
+      }
+      rebuildTiles();
+    };
+
+    // Tell the new peer our current media state (they missed earlier broadcasts).
+    sendSignal('media', { ...mediaFlagsRef.current }, userId);
+    rebuildTiles();
+    return entry;
+  }, [rebuildTiles, sendSignal]);
+
+  /* ─── Incoming signal processing ─── */
+  const processSignal = useCallback(async (sig: { from: string; kind: string; payload: unknown }) => {
+    if (sig.from === myIdRef.current) return;
+    const entry = ensurePeer(sig.from);
+    if (!entry) return;
+    const { pc } = entry;
+
+    if (sig.kind === 'bye') {
+      closePeer(sig.from);
+      rebuildTiles();
+      return;
+    }
+    if (sig.kind === 'media') {
+      const p = sig.payload as { micOn?: boolean; camOn?: boolean; screenOn?: boolean };
+      entry.mediaState = {
+        micOn: Boolean(p?.micOn),
+        camOn: Boolean(p?.camOn),
+        screenOn: Boolean(p?.screenOn),
+      };
+      rebuildTiles();
+      return;
+    }
+    if (sig.kind === 'sdp') {
+      const description = sig.payload as RTCSessionDescriptionInit;
+      try {
+        const offerCollision = description.type === 'offer' && (entry.makingOffer || pc.signalingState !== 'stable');
+        entry.ignoreOffer = !entry.polite && offerCollision;
+        if (entry.ignoreOffer) return;
+        await pc.setRemoteDescription(description);
+        if (description.type === 'offer') {
+          await pc.setLocalDescription();
+          if (pc.localDescription) sendSignal('sdp', { type: pc.localDescription.type, sdp: pc.localDescription.sdp }, sig.from);
+        }
+      } catch { /* malformed / stale SDP — next negotiation round recovers */ }
+      return;
+    }
+    if (sig.kind === 'ice') {
+      try {
+        await pc.addIceCandidate(sig.payload as RTCIceCandidateInit);
+      } catch {
+        // Stray candidate outside negotiation — safe to drop; ICE restart recovers.
+      }
+    }
+  }, [closePeer, ensurePeer, rebuildTiles, sendSignal]);
+
+  /* Roster metadata (names/avatars) kept outside tiles state via rosterMetaRef. */
+
+  /** POST /end (best-effort) — persists the hang-up; never calls onFinalized
+   * (resetToIdle owns that, exactly once). */
+  const finalizeOnServer = useCallback((callId: string) => {
+    void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({}),
+      keepalive: true,
+    }).catch(() => { /* best-effort — the poll loop reconciles server state */ });
+  }, []);
+
+  /** Release every media/network resource and drop back to idle. */
+  const resetToIdle = useCallback((finalInfo?: { callId: string; status: string }) => {
+    clearPoll();
+    clearRingPoll();
+    const callId = finalInfo?.callId || stateRef.current.callId;
+    const prevRoom = stateRef.current.roomId;
+    const prevStatus = finalInfo?.status || 'ended';
+
+    // Broadcast bye so peers tear down instantly (their poll confirms anyway).
+    for (const peerId of [...peersRef.current.keys()]) {
+      sendSignal('bye', { reason: prevStatus }, peerId);
+    }
+    const pendingCallId = callId;
+    if (pendingCallId) flushOutbox(pendingCallId);
+
+    for (const userId of [...peersRef.current.keys()]) closePeer(userId);
+    localStreamRef.current?.getTracks().forEach(t => t.stop());
+    localStreamRef.current = null;
+    screenStreamRef.current?.getTracks().forEach(t => t.stop());
+    screenStreamRef.current = null;
+    screenTrackRef.current = null;
+    mediaFlagsRef.current = { micOn: false, camOn: false, screenOn: false };
+    rosterMetaRef.current.clear();
+    rosterSigRef.current = '';
+    cursorRef.current = 0;
+
+    setState(IDLE_STATE);
+    if (pendingCallId) {
+      optionsRef.current.onFinalized?.({ callId: pendingCallId, roomId: prevRoom, status: prevStatus });
+    }
+  }, [clearPoll, clearRingPoll, closePeer, flushOutbox, sendSignal]);
+
+  /** Either side — hang up. */
+  const endCall = useCallback(() => {
+    const current = stateRef.current;
+    const callId = current.callId;
+    if (!callId) {
+      clearPoll();
+      clearRingPoll();
       setState(IDLE_STATE);
       return;
     }
-    setState(prev => ({ ...prev, meetingUrl: joinUrl, callType, status: 'connecting' }));
-  }, [finalizeOnServer]);
+    resetToIdle({ callId, status: 'ended' });
+    finalizeOnServer(callId);
+  }, [clearPoll, clearRingPoll, finalizeOnServer, resetToIdle]);
+
+  /* ─── The one poll loop — signals + roster + authoritative status ─── */
+  const startPolling = useCallback(() => {
+    clearPoll();
+    pollRef.current = setInterval(async () => {
+      const callId = stateRef.current.callId;
+      if (!callId) return;
+
+      // Local ring timeout — caller gave up after the ringing window.
+      if (
+        stateRef.current.status === 'connecting' &&
+        ringStartRef.current &&
+        Date.now() - ringStartRef.current > RING_TIMEOUT_MS &&
+        peersRef.current.size === 0
+      ) {
+        toast.error('No answer');
+        endCall();
+        return;
+      }
+
+      try {
+        const res = await fetch(`/api/collaboration/chat/calls/${callId}/signals?since=${cursorRef.current}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+          if (res.status === 403 || res.status === 404) endCall();
+          return;
+        }
+        const data = await res.json() as {
+          call: { status: string; callType: string };
+          cursor: number;
+          signals: Array<{ id: number; from: string; kind: string; payload: unknown }>;
+          participants: Array<{ userId: string; joinedAt: string | null; leftAt: string | null; name: string; avatar: string | null }>;
+        };
+
+        cursorRef.current = Math.max(cursorRef.current, data.cursor || cursorRef.current);
+
+        /* Authoritative call status → terminal transitions. */
+        const st = data.call?.status;
+        if (['rejected', 'missed', 'completed', 'failed'].includes(st)) {
+          if (st === 'rejected') toast('Call declined');
+          else if (st === 'missed') toast('No answer');
+          else if (stateRef.current.status === 'connected') toast('Call ended');
+          resetToIdle({ callId, status: st });
+          return;
+        }
+
+        /* Roster sync — create/close peers from joined/left state. */
+        const myId = myIdRef.current;
+        const active = data.participants.filter(p => p.joinedAt && !p.leftAt && p.userId !== myId);
+        const activeIds = new Set(active.map(p => p.userId));
+        for (const staleId of [...peersRef.current.keys()]) {
+          if (!activeIds.has(staleId)) { closePeer(staleId); }
+        }
+        for (const p of active) ensurePeer(p.userId);
+
+        // Roster metadata for tile labels — only re-render when something changed.
+        const sig = `${data.call.status}|${data.participants.map(p => `${p.userId}:${p.joinedAt ? 1 : 0}:${p.leftAt ? 1 : 0}:${p.name}`).join(',')}`;
+        if (sig !== rosterSigRef.current) {
+          rosterSigRef.current = sig;
+          rosterMetaRef.current.clear();
+          for (const p of data.participants) {
+            rosterMetaRef.current.set(p.userId, { name: p.name, avatar: p.avatar });
+          }
+          rebuildTiles();
+        }
+
+        /* Signal processing — sequential to keep negotiation ordered. */
+        for (const s of data.signals) {
+          await processSignal({ from: s.from, kind: s.kind, payload: s.payload });
+        }
+      } catch { /* transient network error — next tick retries */ }
+    }, POLL_MS);
+  }, [clearPoll, closePeer, endCall, ensurePeer, processSignal, rebuildTiles, resetToIdle]);
 
   /* ─── Actions ─── */
 
-  /** Caller side — create the call via REST, join MiroTalk immediately. */
+  /** Caller side — create the call via REST, join the room immediately. */
   const startCall = useCallback(async (params: {
     roomId: string;
     callType: MiroCallType;
@@ -190,60 +571,93 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to start the call');
-      const call = d.call as { id: string; meetingUrl: string; roomName: string; callType: MiroCallType };
+      const call = d.call as { id: string; callType: MiroCallType };
+
+      const mediaOk = await acquireLocalStream(params.callType);
+      if (!mediaOk) {
+        resetToIdle({ callId: call.id, status: 'failed' });
+        finalizeOnServer(call.id);
+        return;
+      }
+
+      ringStartRef.current = Date.now();
+      cursorRef.current = 0;
       setState(prev => ({
         ...prev,
         callId: call.id,
-        // The join URL (room + signed participant token) is minted server-side,
-        // unchangeable by the client, and delivered only through this
-        // authenticated response.
+        status: 'connecting',
+        micOn: mediaFlagsRef.current.micOn,
+        camOn: mediaFlagsRef.current.camOn,
+        screenOn: false,
       }));
-      if (!call.meetingUrl) throw new Error('Video meeting server is not reachable');
-      // Caller joins the meeting right away — the callee's ring UI runs in
-      // parallel; acceptance drops them into the same room with their own URL.
-      mountMiroTalk(call.meetingUrl, call.callType);
-
-      // Fallback status poll (works without any socket): watch for answered /
-      // rejected / missed while we ring.
-      clearStatusPoll();
-      const startedAt = Date.now();
-      statusPollRef.current = setInterval(async () => {
-        const callId = stateRef.current.callId;
-        if (!callId) return;
-        // Local ring timeout — matches the server's ringing window.
-        if (Date.now() - startedAt > RING_TIMEOUT_MS && stateRef.current.status !== 'connected') {
-          toast.error('No answer');
-          finalizeOnServer(callId);
-          resetToIdle({ callId, status: 'missed' });
-          return;
-        }
-        try {
-          const res = await fetch(`/api/collaboration/chat/calls/${callId}`, { headers: getAuthHeaders() });
-          if (!res.ok) return;
-          const data = await res.json();
-          const st = data?.call?.status;
-          if (st === 'answered' && stateRef.current.status === 'calling') {
-            // Callee accepted — their join flow is on their screen now.
-            clearStatusPoll();
-          } else if (st === 'rejected') {
-            toast('Call declined');
-            resetToIdle({ callId, status: 'rejected' });
-          } else if (st === 'missed' || st === 'completed' || st === 'failed') {
-            resetToIdle({ callId, status: st });
-          }
-        } catch { /* transient network errors — next tick retries */ }
-      }, 3000);
+      rebuildTiles();
+      startPolling();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to start the call');
       setState(IDLE_STATE);
     }
-  }, [mountMiroTalk, clearStatusPoll, finalizeOnServer, resetToIdle]);
+  }, [acquireLocalStream, finalizeOnServer, rebuildTiles, resetToIdle, startPolling]);
 
-  /** Callee side — accept a ringing call; the server mints THIS user's join URL. */
+  /** Meetings module — join an existing room (by callId) without ringing. */
+  const joinMeeting = useCallback(async (params: {
+    callId: string;
+    callType: MiroCallType;
+    title: string;
+    meetingCode?: string | null;
+    isInitiator?: boolean;
+  }) => {
+    if (stateRef.current.status !== 'idle') {
+      toast.error('You are already in a call');
+      return;
+    }
+    setState({
+      ...IDLE_STATE,
+      status: 'connecting',
+      callId: params.callId,
+      meetingCode: params.meetingCode || null,
+      callType: params.callType,
+      isInitiator: Boolean(params.isInitiator),
+      peerName: params.title,
+    });
+    const mediaOk = await acquireLocalStream(params.callType);
+    if (!mediaOk) {
+      resetToIdle({ callId: params.callId, status: 'failed' });
+      return;
+    }
+    try {
+      const r = await fetch(`/api/collaboration/chat/calls/${params.callId}/accept`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({}),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Failed to join the meeting');
+      ringStartRef.current = 0; // meetings don't time out
+      cursorRef.current = 0;
+      setState(prev => ({
+        ...prev,
+        status: 'connecting',
+        micOn: mediaFlagsRef.current.micOn,
+        camOn: mediaFlagsRef.current.camOn,
+      }));
+      rebuildTiles();
+      startPolling();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to join the meeting');
+      resetToIdle({ callId: params.callId, status: 'failed' });
+    }
+  }, [acquireLocalStream, rebuildTiles, resetToIdle, startPolling]);
+
+  /** Callee side — accept a ringing call (media first, then the accept). */
   const acceptCall = useCallback(async () => {
     const current = stateRef.current;
     if (!current.callId || current.isInitiator) return;
     setState(prev => ({ ...prev, status: 'connecting' }));
+    const mediaOk = await acquireLocalStream(current.callType);
+    if (!mediaOk) {
+      resetToIdle({ callId: current.callId, status: 'failed' });
+      return;
+    }
     try {
       const r = await fetch(`/api/collaboration/chat/calls/${current.callId}/accept`, {
         method: 'POST',
@@ -252,19 +666,26 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to accept');
-      const call = d.call as { meetingUrl: string; callType: MiroCallType };
-      if (!call.meetingUrl) throw new Error('Video meeting server is not reachable');
-      mountMiroTalk(call.meetingUrl, call.callType);
+      ringStartRef.current = 0;
+      cursorRef.current = 0;
+      setState(prev => ({
+        ...prev,
+        status: 'connecting',
+        micOn: mediaFlagsRef.current.micOn,
+        camOn: mediaFlagsRef.current.camOn,
+      }));
+      rebuildTiles();
+      startPolling();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to accept the call');
       resetToIdle({ callId: current.callId, status: 'failed' });
     }
-  }, [mountMiroTalk, resetToIdle]);
+  }, [acquireLocalStream, rebuildTiles, resetToIdle, startPolling]);
 
   /** Callee side — decline a ringing call. */
   const rejectCall = useCallback(async () => {
     const current = stateRef.current;
-    if (!current.callId || current.isInitiator) return;
+    if (!current.callId) return;
     try {
       await fetch(`/api/collaboration/chat/calls/${current.callId}/reject`, {
         method: 'POST',
@@ -275,15 +696,104 @@ export function useMiroCall(options: UseMiroCallOptions) {
     resetToIdle({ callId: current.callId, status: 'rejected' });
   }, [resetToIdle]);
 
-  /** Either side — hang up. */
-  const endCall = useCallback(() => {
-    const current = stateRef.current;
-    const callId = current.callId;
-    clearStatusPoll();
-    clearRingPoll();
-    setState(IDLE_STATE);
-    if (callId) finalizeOnServer(callId);
-  }, [clearStatusPoll, clearRingPoll, finalizeOnServer]);
+  /* ─── Media controls ─── */
+
+  const toggleMic = useCallback(() => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+    const track = stream.getAudioTracks()[0];
+    if (!track) return;
+    track.enabled = !track.enabled;
+    mediaFlagsRef.current.micOn = track.enabled;
+    setState(prev => ({ ...prev, micOn: track.enabled }));
+    sendSignal('media', { ...mediaFlagsRef.current });
+    rebuildTiles();
+  }, [rebuildTiles, sendSignal]);
+
+  const toggleCamera = useCallback(async () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+    let track = stream.getVideoTracks()[0];
+    if (!track || track.readyState !== 'live') {
+      // Audio-call upgrade: acquire a camera for the first time.
+      try {
+        const camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+        track = camStream.getVideoTracks()[0];
+        stream.addTrack(track);
+        mediaFlagsRef.current.camOn = true;
+        // New track on every existing peer → renegotiation handles the rest.
+        for (const [, peer] of peersRef.current.entries()) {
+          try { peer.pc.addTrack(track, stream); } catch { /* already added */ }
+        }
+        toast('Camera on');
+      } catch {
+        toast.error('Camera unavailable');
+        return;
+      }
+    } else {
+      track.enabled = !track.enabled;
+      mediaFlagsRef.current.camOn = track.enabled;
+    }
+    setState(prev => ({ ...prev, camOn: mediaFlagsRef.current.camOn }));
+    sendSignal('media', { ...mediaFlagsRef.current });
+    rebuildTiles();
+  }, [rebuildTiles, sendSignal]);
+
+  /** Stop screen sharing and restore the camera track (or no video). */
+  const stopScreenShare = useCallback(async () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+    screenStreamRef.current?.getTracks().forEach(t => t.stop());
+    screenStreamRef.current = null;
+    screenTrackRef.current = null;
+    mediaFlagsRef.current.screenOn = false;
+    const camTrack = stream.getVideoTracks().find(t => t.readyState === 'live') || null;
+    for (const [, peer] of peersRef.current.entries()) {
+      const sender = peer.pc.getSenders().find(s => s.track?.kind === 'video');
+      if (sender) await sender.replaceTrack(camTrack).catch(() => null);
+    }
+    setState(prev => ({ ...prev, screenOn: false }));
+    sendSignal('media', { ...mediaFlagsRef.current });
+    rebuildTiles();
+  }, [rebuildTiles, sendSignal]);
+
+  const toggleScreenShare = useCallback(async () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+
+    if (mediaFlagsRef.current.screenOn) {
+      await stopScreenShare();
+      return;
+    }
+
+    try {
+      const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const screenTrack = screen.getVideoTracks()[0];
+      screenStreamRef.current = screen;
+      screenTrackRef.current = screenTrack;
+      screenTrack.addEventListener('ended', () => {
+        // Browser "Stop sharing" button — restore camera automatically.
+        if (mediaFlagsRef.current.screenOn) void stopScreenShare();
+      });
+      let replaced = false;
+      for (const [, peer] of peersRef.current.entries()) {
+        const sender = peer.pc.getSenders().find(s => s.track?.kind === 'video');
+        if (sender) { await sender.replaceTrack(screenTrack).catch(() => null); replaced = true; }
+      }
+      if (!replaced) {
+        // Audio-only call upgrading with a screen — addTrack triggers renegotiation.
+        for (const [, peer] of peersRef.current.entries()) {
+          try { peer.pc.addTrack(screenTrack, screen); } catch { /* already added */ }
+        }
+      }
+      mediaFlagsRef.current.screenOn = true;
+      setState(prev => ({ ...prev, screenOn: true }));
+      sendSignal('media', { ...mediaFlagsRef.current });
+      rebuildTiles();
+    } catch {
+      toast('Screen sharing cancelled');
+    }
+  }, [rebuildTiles, sendSignal, stopScreenShare]);
 
   /* ─── Socket-event handlers (routed in from the page's realtime hook) ─── */
   const handleSocketIncoming = useCallback((data: MiroIncomingEvent) => {
@@ -304,12 +814,10 @@ export function useMiroCall(options: UseMiroCallOptions) {
   }, []);
 
   const handleSocketAccepted = useCallback((data: { callId: string; acceptedById?: string }) => {
+    // The poll loop already moves the caller into the connected mesh —
+    // this handler exists for parity with the realtime service events.
     if (!data?.callId) return;
-    const current = stateRef.current;
-    if (current.callId !== data.callId || !current.isInitiator) return;
-    if (current.status === 'calling') setState(prev => ({ ...prev, status: 'connecting' }));
-    clearStatusPoll();
-  }, [clearStatusPoll]);
+  }, []);
 
   const handleSocketRejected = useCallback((data: { callId: string }) => {
     if (!data?.callId) return;
@@ -324,7 +832,6 @@ export function useMiroCall(options: UseMiroCallOptions) {
     const current = stateRef.current;
     if (current.callId !== data.callId) return;
     if (current.isInitiator && current.status === 'calling') {
-      // Callee declined/cancelled before answering.
       toast('Call declined');
     } else if (current.status === 'connected' || current.status === 'connecting') {
       toast('Call ended');
@@ -363,10 +870,10 @@ export function useMiroCall(options: UseMiroCallOptions) {
     return () => clearTimeout(t);
   }, [state.status, endCall]);
 
-  /* ─── Unmount safety: hang up + release the meeting ─── */
+  /* ─── Unmount safety: hang up + release every media resource ─── */
   useEffect(() => () => {
     const callId = stateRef.current.callId;
-    clearStatusPoll();
+    clearPoll();
     clearRingPoll();
     if (callId) {
       void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
@@ -376,14 +883,22 @@ export function useMiroCall(options: UseMiroCallOptions) {
         keepalive: true,
       }).catch(() => null);
     }
-  }, [clearStatusPoll, clearRingPoll]);
+    for (const [, peer] of peersRef.current.entries()) { try { peer.pc.close(); } catch { /* noop */ } }
+    peersRef.current.clear();
+    localStreamRef.current?.getTracks().forEach(t => t.stop());
+    screenStreamRef.current?.getTracks().forEach(t => t.stop());
+  }, [clearPoll, clearRingPoll]);
 
   return {
     state,
     startCall,
+    joinMeeting,
     acceptCall,
     rejectCall,
     endCall,
+    toggleMic,
+    toggleCamera,
+    toggleScreenShare,
     handleSocketIncoming,
     handleSocketAccepted,
     handleSocketRejected,
@@ -409,27 +924,113 @@ function DurationBadge({ connectedAt }: { connectedAt: number | null }) {
   return <span className="text-sm font-medium tabular-nums text-white/80">{mm}:{ss}</span>;
 }
 
-function PeerAvatar({ name, avatar, peerId }: { name: string; avatar: string | null; peerId: string | null }) {
+function Avatar({ name, avatar, size = 'md' }: { name: string; avatar: string | null; size?: 'md' | 'lg' | 'tile' }) {
+  const cls = size === 'lg' ? 'h-24 w-24' : size === 'tile' ? 'h-16 w-16 sm:h-20 sm:w-20' : 'h-10 w-10';
   const src = avatar && (avatar.startsWith('http') || avatar.startsWith('/') || avatar.startsWith('data:')) ? avatar : null;
   if (src) {
     // eslint-disable-next-line @next/next/no-img-element -- same-origin authorized photo endpoint
-    return <img src={src} alt={name} className="h-24 w-24 rounded-full object-cover shadow-2xl ring-4 ring-white/10" />;
+    return <img src={src} alt={name} className={`${cls} rounded-full object-cover shadow-2xl ring-4 ring-white/10`} />;
   }
   const initials = name.split(/\s+/).map(w => w[0]).filter(Boolean).slice(0, 2).join('').toUpperCase() || '?';
   return (
-    <div className="flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] shadow-2xl ring-4 ring-white/10" data-employee={peerId || ''}>
-      <span className="text-2xl font-bold text-white">{initials}</span>
+    <div className={`${cls} flex items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] shadow-2xl ring-4 ring-white/10`}>
+      <span className={size === 'lg' ? 'text-2xl font-bold text-white' : 'text-sm font-bold text-white'}>{initials}</span>
     </div>
   );
 }
 
+/** One participant tile — video when available, avatar + audio meter otherwise. */
+function MediaTile({ tile, mirrored }: { tile: MiroCallTile; mirrored?: boolean }) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hasVideo = Boolean(
+    tile.stream &&
+    (tile.screenOn || (tile.camOn && tile.stream.getVideoTracks().some(t => t.enabled && t.readyState === 'live'))),
+  );
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.srcObject !== tile.stream) el.srcObject = tile.stream;
+    void el.play().catch(() => { /* autoplay guard — resumes on gesture */ });
+  }, [tile.stream, hasVideo]);
+
+  return (
+    <div className="group relative flex items-center justify-center overflow-hidden rounded-2xl bg-[#221D31] ring-1 ring-white/10">
+      {/* The element carries audio too — kept mounted (opacity-guarded) even for audio-only tiles. */}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={tile.isSelf}
+        className={`h-full w-full object-cover transition-opacity ${hasVideo ? 'opacity-100' : 'pointer-events-none absolute opacity-0'} ${mirrored && !tile.screenOn ? 'scale-x-[-1]' : ''}`}
+        aria-label={`${tile.name} video`}
+      />
+      {!hasVideo && (
+        <div className="flex flex-col items-center gap-3 p-4">
+          <Avatar name={tile.name} avatar={tile.avatar} size="tile" />
+          <span className="text-sm font-medium text-white/90">{tile.name}</span>
+        </div>
+      )}
+      {/* Name + status badges */}
+      <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/55 px-2 py-1 backdrop-blur">
+        <span className="max-w-[10rem] truncate text-xs font-medium text-white">{tile.name}{tile.isSelf ? ' (You)' : ''}</span>
+        {!tile.micOn && <TbMicrophoneOff className="h-3.5 w-3.5 text-red-400" aria-label="muted" />}
+        {tile.screenOn && <TbScreenShare className="h-3.5 w-3.5 text-emerald-400" aria-label="sharing screen" />}
+      </div>
+      {(tile.connState === 'connecting' || tile.connState === 'new') && !tile.isSelf && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/40">
+          <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/20 border-t-white/70" aria-hidden="true" />
+        </div>
+      )}
+      {tile.connState === 'failed' && !tile.isSelf && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/60">
+          <span className="text-xs text-red-300">Reconnecting…</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ControlButton({
+  onClick, active, danger, title, aria, children,
+}: {
+  onClick: () => void;
+  active?: boolean;
+  danger?: boolean;
+  title: string;
+  aria: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      aria-label={aria}
+      className={`flex h-12 w-12 items-center justify-center rounded-full shadow-lg transition-all hover:scale-105 sm:h-13 sm:w-13 ${
+        danger
+          ? 'bg-red-500 text-white hover:bg-red-600'
+          : active
+            ? 'bg-[#5B3FD4] text-white hover:bg-[#4C35B8]'
+            : 'bg-white/10 text-white hover:bg-white/20'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
 /**
- * Full-screen call overlay — ringing / connecting / in-meeting chrome.
- * The MiroTalk meeting loads in a full-height iframe below the identity bar;
- * mic / camera / screen-share controls live inside MiroTalk's own toolbar.
+ * Full-screen call overlay — incoming ring, waiting room, and the live mesh
+ * grid with mic / camera / screen-share / hang-up controls.
  */
 export function MiroCallOverlay({ controller }: { controller: MiroCallController }) {
   const { state } = controller;
+
+  const activeRemoteCount = useMemo(
+    () => state.participants.filter(p => !p.isSelf).length,
+    [state.participants],
+  );
 
   if (state.status === 'idle') return null;
 
@@ -443,25 +1044,36 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
     : isRingingOut
       ? 'Ringing…'
       : isConnecting
-        ? 'Connecting…'
+        ? activeRemoteCount > 0
+          ? 'Connecting…'
+          : 'Waiting for others to join…'
         : meetingActive
-          ? (state.callType === 'video' ? 'Video call in progress' : 'Audio call in progress')
+          ? `${state.callType === 'video' ? 'Video' : 'Audio'} call · ${activeRemoteCount + 1} participant${activeRemoteCount > 0 ? 's' : ''}`
           : '';
+
+  const showGrid = (isConnecting || meetingActive) && state.participants.length > 0;
 
   return (
     <div className="fixed inset-0 z-[100] flex flex-col bg-[#16131F]" role="dialog" aria-label={`${state.callType} call with ${state.peerName}`}>
       {/* Top chrome — who + status + duration + end */}
       <div className="z-30 flex items-center justify-between bg-[#1C1826] px-4 py-2.5 sm:px-6">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="h-10 w-10 shrink-0 [&>div]:!h-10 [&>div]:!w-10 [&>div]:!ring-0 [&>div>span]:!text-sm [&>img]:!h-10 [&>img]:!w-10 [&>img]:!ring-0">
-            <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
-          </div>
+          <Avatar name={state.peerName || state.participants[0]?.name || 'Call'} avatar={state.peerAvatar} />
           <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-white sm:text-base">{state.peerName}</p>
+            <p className="truncate text-sm font-semibold text-white sm:text-base">
+              {state.peerName}
+              {state.meetingCode ? <span className="ml-2 hidden rounded-md bg-white/10 px-2 py-0.5 text-xs font-normal text-white/70 sm:inline">#{state.meetingCode}</span> : null}
+            </p>
             <p className="text-xs text-white/70">{statusLine}</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
+          {activeRemoteCount > 0 && (
+            <span className="hidden items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1 text-xs text-white/80 sm:flex">
+              <TbUsers className="h-3.5 w-3.5" />
+              {activeRemoteCount + 1}
+            </span>
+          )}
           <DurationBadge connectedAt={state.connectedAt} />
           <button
             type="button"
@@ -476,28 +1088,27 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
         </div>
       </div>
 
-      {/* Meeting area — MiroTalk SFU iframe (own toolbar handles mic/camera/share) */}
-      {state.meetingUrl && (isConnecting || meetingActive) && (
-        <div className="relative flex-1">
-          <iframe
-            src={state.meetingUrl}
-            title={`MiroTalk meeting with ${state.peerName}`}
-            className="h-full w-full"
-            style={{ width: '100%', height: '100%', border: 0 }}
-            allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
-            onLoad={() => {
-              // Cross-origin iframe — onLoad is our best "joined" signal.
-              setState(prev => (prev.status === 'connecting' ? { ...prev, status: 'connected', connectedAt: Date.now() } : prev));
-            }}
-          />
-          {isConnecting && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#16131F]">
-              <div className="flex flex-col items-center gap-4">
+      {/* Live call area — participant grid */}
+      {showGrid && (
+        <div className="flex-1 overflow-y-auto p-3 sm:p-5">
+          <div className={`mx-auto grid h-full max-w-6xl gap-3 sm:gap-4 ${
+            state.participants.length === 1
+              ? 'grid-cols-1'
+              : 'auto-rows-fr grid-cols-1 sm:grid-cols-2'
+          }`} style={{ minHeight: '100%' }}>
+            {state.participants.map(tile => (
+              <MediaTile key={tile.userId} tile={tile} mirrored={tile.isSelf} />
+            ))}
+            {isConnecting && activeRemoteCount === 0 && (
+              <div className="flex flex-col items-center justify-center gap-4 rounded-2xl bg-[#221D31] ring-1 ring-white/10">
                 <span className="h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-[#5B3FD4]" aria-hidden="true" />
-                <p className="text-sm text-white/70">Connecting to the meeting server…</p>
+                <p className="text-sm text-white/70">
+                  Waiting for {state.peerName || 'participants'} to join…
+                </p>
+                <p className="text-xs text-white/40">They will hear the incoming call ring</p>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -506,7 +1117,7 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
         <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
           <div className="relative">
             <span className="absolute inset-0 animate-ping rounded-full bg-[#5B3FD4]/40" aria-hidden="true" />
-            <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
+            <Avatar name={state.peerName} avatar={state.peerAvatar} size="lg" />
           </div>
           <div>
             <p className="text-2xl font-bold text-white">{state.peerName}</p>
@@ -541,7 +1152,7 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
       {/* Outgoing ringing center card */}
       {isRingingOut && (
         <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
-          <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
+          <Avatar name={state.peerName} avatar={state.peerAvatar} size="lg" />
           <div>
             <p className="text-2xl font-bold text-white">{state.peerName}</p>
             <p className="mt-1 flex items-center justify-center gap-2 text-sm text-white/70">
@@ -549,6 +1160,44 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
               Calling…
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Controls — mic / camera / screen / end (visible from connecting onward) */}
+      {(isConnecting || meetingActive) && (
+        <div className="z-30 flex items-center justify-center gap-3 bg-[#1C1826] px-4 py-4 sm:gap-4">
+          <ControlButton
+            onClick={() => controller.toggleMic()}
+            active={state.micOn}
+            title={state.micOn ? 'Mute microphone' : 'Unmute microphone'}
+            aria={state.micOn ? 'Mute microphone' : 'Unmute microphone'}
+          >
+            {state.micOn ? <TbMicrophone className="h-5 w-5" /> : <TbMicrophoneOff className="h-5 w-5 text-red-400" />}
+          </ControlButton>
+          <ControlButton
+            onClick={() => void controller.toggleCamera()}
+            active={state.camOn}
+            title={state.camOn ? 'Turn camera off' : 'Turn camera on'}
+            aria={state.camOn ? 'Turn camera off' : 'Turn camera on'}
+          >
+            {state.camOn ? <TbVideo className="h-5 w-5" /> : <TbVideoOff className="h-5 w-5 text-red-400" />}
+          </ControlButton>
+          <ControlButton
+            onClick={() => void controller.toggleScreenShare()}
+            active={state.screenOn}
+            title={state.screenOn ? 'Stop screen sharing' : 'Share your screen'}
+            aria={state.screenOn ? 'Stop screen sharing' : 'Share your screen'}
+          >
+            <TbScreenShare className={`h-5 w-5 ${state.screenOn ? 'text-emerald-300' : ''}`} />
+          </ControlButton>
+          <ControlButton
+            onClick={() => controller.endCall()}
+            danger
+            title="End call"
+            aria="End call"
+          >
+            <TbPhoneOff className="h-5 w-5" />
+          </ControlButton>
         </div>
       )}
     </div>

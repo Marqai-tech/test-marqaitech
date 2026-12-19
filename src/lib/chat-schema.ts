@@ -110,6 +110,27 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "CallParticipant_callId_userId_key" ON "CallParticipant"("callId", "userId")`,
   `CREATE INDEX IF NOT EXISTS "CallParticipant_callId_idx" ON "CallParticipant"("callId")`,
+  // Native WebRTC meetings — shareable room code on CallLog.
+  `ALTER TABLE "CallLog" ADD COLUMN IF NOT EXISTS "meetingCode" TEXT`,
+  // Postgres unique indexes treat NULLs as distinct, so this is effectively
+  // a partial unique index — only rows WITH a code are constrained.
+  `CREATE UNIQUE INDEX IF NOT EXISTS "CallLog_meetingCode_key" ON "CallLog"("meetingCode")`,
+  `CREATE INDEX IF NOT EXISTS "CallLog_meetingCode_idx" ON "CallLog"("meetingCode")`,
+  // CallSignal table — DB-relayed WebRTC signaling (offer/answer/ICE/media).
+  // Call state lives in Postgres, so signaling works identically across
+  // stateless Vercel function instances and survives page refreshes.
+  `CREATE TABLE IF NOT EXISTS "CallSignal" (
+    "id" SERIAL NOT NULL,
+    "callId" TEXT NOT NULL,
+    "fromUserId" TEXT NOT NULL,
+    "toUserId" TEXT,
+    "kind" TEXT NOT NULL,
+    "payload" JSONB NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "CallSignal_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "CallSignal_callId_toUserId_id_idx" ON "CallSignal"("callId", "toUserId", "id")`,
+  `CREATE INDEX IF NOT EXISTS "CallSignal_callId_id_idx" ON "CallSignal"("callId", "id")`,
 ];
 
 /**

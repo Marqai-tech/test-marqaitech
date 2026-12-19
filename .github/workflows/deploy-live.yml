@@ -1,7 +1,12 @@
-name: Deploy LIVE (3boxes-hrms) from main
+name: Deploy LIVE (test-marqaitech / marqai1) from main
 
 # Deploys the exact commit pushed to main to the production project
-# "3boxes-hrms" (custom domain 3boxes-hrms-psi.vercel.app).
+# "test-marqaitech" on the marqai1 Vercel account
+# (team_eo2Vj7Z52mgfJ9x7wK3Ddt0U / prj_S1qLIVMju0LnP7xAdom2CpgHUcMw).
+# The previous account (team_TW4RKmbMp92Sv8rgixJZyPFc, project
+# prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ, 3boxes-hrms-psi.vercel.app) is retired —
+# its project is no longer reachable with the current VERCEL_TOKEN
+# (verified 2026-12-19: GitHub Actions runs 50461190473/50454398935 failed).
 #
 # Why not Vercel's native git integration or the gitSource API? This Vercel
 # team has no GitHub App / Login Connection on the Vercel account, so every
@@ -15,7 +20,7 @@ name: Deploy LIVE (3boxes-hrms) from main
 # the commit on main — never unpushed local state, never a manual upload.
 #
 # Requires repo secret VERCEL_TOKEN (a Vercel API token with access to the
-# "3boxeshrms" team).
+# "test-marqaitech" project on the marqai1 team).
 
 on:
   push:
@@ -49,8 +54,8 @@ jobs:
       - name: Deploy to Vercel production from this checkout
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: team_TW4RKmbMp92Sv8rgixJZyPFc
-          VERCEL_PROJECT_ID: prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ
+          VERCEL_ORG_ID: team_eo2Vj7Z52mgfJ9x7wK3Ddt0U
+          VERCEL_PROJECT_ID: prj_S1qLIVMju0LnP7xAdom2CpgHUcMw
         run: |
           set -uo pipefail
           if [ -z "${VERCEL_TOKEN:-}" ]; then
@@ -71,7 +76,7 @@ jobs:
           # commit to the team OWNER's email. The tree stays bit-identical —
           # only the author email changes — so Vercel's check passes
           # deterministically for CI deploys regardless of who pushed.
-          DEPLOY_AUTHOR_EMAIL='thummalamanoj94@gmail.com'
+          DEPLOY_AUTHOR_EMAIL='amruthamanjulasuresh@gmail.com'
           ORIG_AUTHOR_NAME=$(git log -1 --format='%an')
           git -c user.name='CI Deploy' -c user.email='ci-deploy@users.noreply.github.com' \
             commit --amend --no-edit --author="$ORIG_AUTHOR_NAME <$DEPLOY_AUTHOR_EMAIL>" -q \
@@ -93,8 +98,8 @@ jobs:
       - name: Confirm deployment is READY (API poll, max ~33 min)
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: team_TW4RKmbMp92Sv8rgixJZyPFc
-          VERCEL_PROJECT_ID: prj_LZnYU4tvXAamsFZRBth5uQ0ug5EQ
+          VERCEL_ORG_ID: team_eo2Vj7Z52mgfJ9x7wK3Ddt0U
+          VERCEL_PROJECT_ID: prj_S1qLIVMju0LnP7xAdom2CpgHUcMw
         run: |
           set -uo pipefail
           # Poll THIS run's deployment via `vercel inspect` — the CLI carries
