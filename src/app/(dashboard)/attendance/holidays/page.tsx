@@ -9,6 +9,8 @@ import {
 import toast from 'react-hot-toast'
 import { useCompanyData, apiFetch, fmtDate } from '@/components/company/useCompanyData'
 import { useCompanyContextStore } from '@/store/companyContextStore'
+import StrokeText from '@/components/StrokeText';
+
 
 /* ════════════════════════════════════════════════════════════════════════
    HOLIDAY MASTER — Attendance module
@@ -294,7 +296,7 @@ export default function HolidayMasterPage() {
       {/* ── Header row ── */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h1 className="text-xl font-bold text-thb-text-primary">Holiday Master</h1>
+          <h1 className="stroke-heading-wrap"><StrokeText text={`Holiday Master`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
           <p className="text-sm text-thb-text-muted mt-0.5">Company holiday calendar · import from date-holidays (country &amp; state) · manage manually</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">

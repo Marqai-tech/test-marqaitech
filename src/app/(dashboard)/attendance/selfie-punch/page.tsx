@@ -29,6 +29,8 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { getToken } from '@/lib/token-storage';
+import StrokeText from '@/components/StrokeText';
+
 
 type PunchRow = {
   id: string;
@@ -348,7 +350,7 @@ export default function SelfiePunchPage() {
               <FiCamera className="w-5 h-5" />
             </span>
             <div>
-              <h2 className="text-lg font-extrabold tracking-tight m-0">Selfie Punch</h2>
+              <h2 className="stroke-heading-wrap"><StrokeText text={`Selfie Punch`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={18} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h2>
               <div className="flex items-center gap-1.5 text-[11.5px] opacity-80 font-medium">
                 <span>Attendance</span><FiChevronRight className="w-3 h-3" /><span>Selfie punch</span>
                 <span className="mx-1 opacity-40">·</span><span>{fmtDay(today)}</span>

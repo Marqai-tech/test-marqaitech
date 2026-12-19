@@ -27,6 +27,8 @@ import {
 import toast from 'react-hot-toast';
 import { getToken } from '@/lib/token-storage';
 import FenceMapEditor from './FenceMapEditorLazy';
+import StrokeText from '@/components/StrokeText';
+
 
 type Fence = {
   id: string;
@@ -232,7 +234,7 @@ export default function GeoFencingPage() {
             <FiMapPin className="w-5 h-5" />
           </span>
           <div className="flex-1 min-w-[220px]">
-            <h2 className="text-lg font-extrabold tracking-tight m-0">Geo Fencing</h2>
+            <h2 className="stroke-heading-wrap"><StrokeText text={`Geo Fencing`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={18} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h2>
             <p className="text-[12px] opacity-85 m-0 mt-0.5 font-medium">
               Attendance → Configuration · the fence every web &amp; selfie punch is validated against
             </p>

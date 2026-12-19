@@ -25,6 +25,8 @@ import {
   FiChevronRight, FiGrid, FiUserCheck, FiMapPin, FiClock, FiInfo,
 } from 'react-icons/fi';
 import { InteractiveHoverButton } from '@/components/InteractiveHoverButton';
+import StrokeText from '@/components/StrokeText';
+
 
 type CardDef = {
   key: string;
@@ -89,7 +91,7 @@ export default function PunchConfigurationPage() {
           <FiClock className="w-5 h-5 text-indigo-600" />
         </div>
         <div>
-          <h1 className="text-xl font-bold text-thb-text-primary">Punch Configurations</h1>
+          <h1 className="stroke-heading-wrap"><StrokeText text={`Punch Configurations`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
           <p className="text-sm text-thb-text-secondary max-w-3xl">
             Set up how your people clock in — pick the punch types the company uses, decide which
             employees may use them, and scope whose punches validate against which office geo fence.

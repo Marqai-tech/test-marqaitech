@@ -41,6 +41,7 @@ import {
   type PolicyDraft,
 } from '@/lib/attendance-policy-wizard/model';
 import {
+
   StepPolicyInfo,
   StepApplicability,
   StepGraceLate,
@@ -52,6 +53,7 @@ import {
   type ScopeOptions,
   type StepProps,
 } from './steps';
+import StrokeText from '@/components/StrokeText';
 
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'admin'];
 
@@ -352,7 +354,7 @@ export default function AttendancePolicyRulesPage() {
       <div className="p-6 max-w-6xl mx-auto">
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-8 text-center">
           <FiSliders className="w-8 h-8 text-slate-300 mx-auto mb-3" />
-          <h1 className="text-lg font-semibold text-slate-900">Attendance Policy Rules</h1>
+          <h1 className="stroke-heading-wrap"><StrokeText text={`Attendance Policy Rules`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={18} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
           <p className="text-sm text-slate-500 mt-1">
             You need tenant administrator access to configure attendance policy rules.
           </p>

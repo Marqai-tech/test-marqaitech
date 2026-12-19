@@ -34,11 +34,13 @@ import toast from 'react-hot-toast'
 import { useCompanyData, apiFetch } from '@/components/company/useCompanyData'
 import { useCompanyContextStore } from '@/store/companyContextStore'
 import {
+
   toISODate, dateWindow, dateWindowLabel, stepWindow, monthGrid,
   buildCalendarRows, createDefaultFilters, filterAssignments, cascadeEmployees,
   cascadeDepartments, employeeLabel, fmtTime, assignmentTargetLabel, weekOffBadge,
   type ViewMode, type AssignmentRecord, type EmployeeOption, type AssignmentFilters,
 } from '@/lib/shift-assignment/model'
+import StrokeText from '@/components/StrokeText';
 
 const DOW_MINI = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const VIEW_MODES: ViewMode[] = ['Day', 'Week', 'Month', 'Year']
@@ -169,7 +171,7 @@ export default function ShiftAssignmentsPage() {
             <FiUserCheck className="w-5 h-5 text-white" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-thb-text-primary">Shift Assignments</h1>
+            <h1 className="stroke-heading-wrap"><StrokeText text={`Shift Assignments`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
             <p className="text-sm text-thb-text-secondary">Assign shifts to branches, departments, grades or employees and review the work calendar.</p>
           </div>
         </div>

@@ -44,6 +44,8 @@ import { isClientDemoMode } from '@/lib/site-mode';
 /* Task 156-a — shared SmartHR widgets: same gradient banner + white stat
    cards / panels as the Employee module dashboard restyle (Task 155). */
 import { PageBreadcrumbs, DateChip, Panel, StatCard } from '@/components/dashboard/smarthr-widgets';
+import StrokeText from '@/components/StrokeText';
+
 
 /* ── Attendance Tips ── */
 const attendanceTips = [
@@ -1563,7 +1565,7 @@ export default function AttendancePage() {
             <div className="absolute bottom-[-4rem] left-1/3 w-48 h-48 rounded-full bg-white/10 blur-2xl" />
             <div className="relative z-10 flex flex-col sm:flex-row sm:items-center gap-5">
               <div className="flex-1 min-w-0">
-                <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">{greeting}, {heroFirstName}</h2>
+                <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight stroke-heading-wrap"><StrokeText text={`${greeting}, ${heroFirstName}`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={22} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h2>
                 <p className="text-sm text-white/85 mt-1.5 flex items-center gap-2">
                   <FiClock className="w-4 h-4" />
                   {heroTime || new Date().toLocaleString('en-GB', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short', year: 'numeric' })}

@@ -5,6 +5,8 @@ import { FiDownload, FiCalendar, FiUsers, FiClock, FiBarChart2, FiFileText, FiGr
 import toast from 'react-hot-toast';
 import { useCompanyData } from '@/components/company/useCompanyData';
 import { useCompanyContextStore } from '@/store/companyContextStore';
+import StrokeText from '@/components/StrokeText';
+
 
 /* ────────────────────────────── helpers ────────────────────────────── */
 
@@ -301,7 +303,7 @@ export default function AttendanceReportsPage() {
       {/* header */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-thb-text-primary">Attendance Reports</h1>
+          <h1 className="stroke-heading-wrap"><StrokeText text={`Attendance Reports`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
           <p className="text-sm text-thb-text-secondary mt-1">Generate and export attendance-related reports</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
