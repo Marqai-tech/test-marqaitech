@@ -23,8 +23,6 @@ import {
 import { useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
 import { getToken } from '@/lib/token-storage';
-import StrokeText from '@/components/StrokeText';
-
 
 export type Config = {
   webPunchEnabled: boolean;
@@ -90,7 +88,7 @@ export function SubScreenHeader({ title, desc }: { title: string; desc: string }
         <FiChevronLeft className="w-4 h-4" />
       </button>
       <div className="flex-1 min-w-[220px]">
-        <h2 className="text-[15px] font-bold text-thb-text-primary m-0 stroke-heading-wrap"><StrokeText text={title} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={15} fontWeight={800} letterSpacing={-0.3} hoverRedraw className="!w-auto" /></h2>
+        <h2 className="text-[15px] font-bold text-thb-text-primary m-0">{title}</h2>
         <p className="text-[12px] text-thb-text-muted m-0 mt-0.5">{desc}</p>
       </div>
       <span className="text-[10.5px] font-bold px-2 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">

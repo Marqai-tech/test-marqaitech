@@ -25,8 +25,6 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { getToken } from '@/lib/token-storage';
-import StrokeText from '@/components/StrokeText';
-
 
 type ReqRow = {
   id: string;
@@ -172,7 +170,7 @@ export default function MyRequestsPage() {
       <div className="relative overflow-hidden rounded-2xl px-6 py-5 text-white flex items-center gap-4 flex-wrap"
         style={{ background: 'linear-gradient(115deg, #3b5bdb 0%, #5b4bdf 45%, #7c3aed 100%)', boxShadow: '0 10px 30px rgba(79,70,229,.25)' }}>
         <div className="flex-1 min-w-[220px] relative z-10">
-          <h2 className="stroke-heading-wrap"><StrokeText text={`My Requests`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h2>
+          <h2 className="text-xl font-extrabold tracking-tight m-0">My Requests</h2>
           <div className="flex items-center gap-1.5 text-[11.5px] opacity-80 mt-1 font-medium">
             <span>Attendance</span>
             <FiChevronRight className="w-3 h-3" />

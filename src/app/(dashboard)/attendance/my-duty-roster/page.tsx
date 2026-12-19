@@ -29,8 +29,6 @@ import {
   FiSun, FiTrendingUp, FiUserCheck, FiX, FiZap, FiRepeat,
 } from 'react-icons/fi'
 import { apiFetch } from '@/components/company/useCompanyData'
-import StrokeText from '@/components/StrokeText';
-
 
 /* ── types (mirror the API payload) ── */
 
@@ -238,7 +236,7 @@ export default function MyDutyRosterPage() {
       {/* ══ header ══ */}
       <div className="flex flex-wrap items-start justify-between gap-4 px-6 pt-6 lg:px-8">
         <div>
-          <h1 className="stroke-heading-wrap"><StrokeText text={`Duty Roster`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={24} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
+          <h1 className="text-2xl font-bold text-[#0f172a]">Duty Roster</h1>
           <p className="mt-1 text-sm text-slate-500">Your shifts, leave and week-offs in one place — plan your week at a glance.</p>
         </div>
         <div className="flex items-center gap-3">

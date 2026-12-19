@@ -7,8 +7,6 @@ import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import ModuleTips from '@/components/ModuleTips';
 import ApproverChainPreview from '@/components/ApproverChainPreview';
-import StrokeText from '@/components/StrokeText';
-
 
 function getAuthHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
@@ -130,7 +128,7 @@ export default function GatepassPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
             <FiShield className="w-6 h-6 text-rose-500" />
-          <StrokeText text="Gatepass Management" strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={24} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" />
+            Gatepass Management
           </h1>
           <p className="text-sm text-slate-500 mt-1">Physical movement control · Two-tier approval: Manager + Security</p>
         </div>

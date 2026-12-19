@@ -24,8 +24,6 @@ import { useAuthStore } from '@/store/authStore';
 import ModuleTips from '@/components/ModuleTips';
 import ModuleWorkflow from '@/components/ModuleWorkflow';
 import { useCompanyContextStore } from '@/store/companyContextStore';
-import StrokeText from '@/components/StrokeText';
-
 
 /* ── Auth helpers ── */
 function getAuthHeaders() {
@@ -597,7 +595,7 @@ export default function BiometricPage() {
         <div>
           <h1 className="text-2xl font-bold text-thb-text-primary flex items-center gap-2">
             <FiCpu className="w-6 h-6 text-teal-500" />
-          <StrokeText text="Biometric Devices" strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={24} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" />
+            Biometric Devices
           </h1>
           <p className="text-thb-text-secondary mt-1">
             Register biometric terminals, enroll employees, review AI-flagged punches

@@ -43,7 +43,6 @@ import {
   type AwGroupKey,
 } from '@/lib/attendance-approval-wizard/model';
 import {
-
   StepHierarchy,
   StepAvailability,
   StepSla,
@@ -51,7 +50,6 @@ import {
   StepFinish,
   type AwScopeOptions,
 } from './steps';
-import StrokeText from '@/components/StrokeText';
 
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'];
 
@@ -415,7 +413,7 @@ function ApprovalWorkflowsContent() {
           <FiGitBranch className="w-5 h-5 text-teal-600" />
         </div>
         <div>
-          <h1 className="stroke-heading-wrap"><StrokeText text={`Approval Workflows`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={20} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
+          <h1 className="text-xl font-bold text-thb-text-primary">Approval Workflows</h1>
           <p className="text-sm text-thb-text-secondary">
             Multi-level approval routing, SLA windows and rule constraints for Regularization, WFH, Hourly Permission
             and Gate Pass requests. Attendance policy rules (shifts, weekends, grace, auto-present) are configured

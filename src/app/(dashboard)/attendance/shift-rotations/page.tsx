@@ -37,8 +37,6 @@ import toast from 'react-hot-toast'
 import { useCompanyData, apiFetch } from '@/components/company/useCompanyData'
 import { useCompanyContextStore } from '@/store/companyContextStore'
 import ShiftRotationWizard, { type RotationDraft } from '@/components/attendance/ShiftRotationWizard'
-import StrokeText from '@/components/StrokeText';
-
 
 /* ─────────── types ─────────── */
 
@@ -326,7 +324,7 @@ export default function ShiftRotationPatternsPage() {
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <div className="text-sm text-slate-500 mb-1">Shift Master <span className="mx-1">›</span> <span className="text-emerald-600 font-medium">Shift Rotation</span></div>
-          <h1 className="stroke-heading-wrap"><StrokeText text={`Shift Rotation Patterns`} strokeColor="#A78BFA" strokeWidth={1.4} drawDuration={1.6} fillDelay={0.2} stagger={0.05} trigger="mount" fillMode="wipe" wipeFrom="left" fontSize={30} fontWeight={800} letterSpacing={-0.5} hoverRedraw className="!w-auto" /></h1>
+          <h1 className="text-3xl font-bold text-slate-900">Shift Rotation Patterns</h1>
           <p className="text-slate-500 mt-1">Create, schedule and monitor how shifts rotate across your teams.</p>
         </div>
         <div className="flex items-center gap-3">
