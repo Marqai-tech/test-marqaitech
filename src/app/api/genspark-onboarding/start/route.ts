@@ -1,15 +1,18 @@
 /**
  * /api/genspark-onboarding/start — Screen 02 Start onboarding.
- * GET  → ready-for-onboarding candidates (Preboarding continuation:
- *        rows are synced from PreboardingCandidate + extra pipeline),
- *        plus templates + plan preview per template.
- * POST → start onboarding for a candidate: creates the GOEmployee,
- *        generates tasks from the selected template (policy acks,
- *        trainings, IT/assets/payroll/buddy/review workstreams),
- *        mirrors the preboarding link, logs activity.
+ * GET  → ready-for-onboarding candidates (Preboarding continuation),
+ *        templates (scope-aware), department + designation masters.
+ *        ?departmentId=&designationId= → the trainings & policies that apply
+ *        to that combination (general + department + designation) for the
+ *        live plan preview.
+ * POST → start onboarding for a candidate: creates the GOEmployee, links
+ *        department + designation (employee-module ids), generates tasks
+ *        from the template + the scope-matched trainings/policies, policy
+ *        acks, IT/assets/payroll/buddy/review workstreams, logs activity.
  */
 import { NextRequest } from 'next/server';
 import { resolveGOScope, GO_CORS, goErr } from '@/lib/genspark-onboarding-api';
+import { loadMasters, resolveScopedTrainings, resolveScopedPolicies } from '@/lib/go-scope';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,13 +26,26 @@ export async function GET(request: NextRequest) {
   const { db } = scope;
 
   try {
+    const { searchParams } = new URL(request.url);
+    const selDeptId = searchParams.get('departmentId');
+    const selDesigId = searchParams.get('designationId');
+
     const candidates = await db.gOCandidate.findMany({ orderBy: { goId: 'asc' } });
     const templates = await db.gOTemplate.findMany({
       orderBy: { createdAt: 'asc' },
       include: { GOTemplatePolicy: true, GOTemplateTraining: { include: { trainingItem: true } } },
     });
-    const depts = await db.department.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true } });
+    const masters = await loadMasters(db);
     const maxSeq = await db.gOEmployee.findFirst({ orderBy: { goId: 'desc' }, select: { goId: true } });
+
+    // scope-matched trainings + policies for the selected department +
+    // designation (general + department + department+designation)
+    const matched = selDeptId
+      ? {
+          trainings: await resolveScopedTrainings(db, selDeptId, selDesigId),
+          policies: await resolveScopedPolicies(db, selDeptId, selDesigId),
+        }
+      : null;
 
     return Response.json({
       candidates: candidates.map(c => ({
@@ -42,14 +58,17 @@ export async function GET(request: NextRequest) {
       templates: templates.map(t => ({
         id: t.id, name: t.name, status: t.status, department: t.department,
         designation: t.designation, employmentType: t.employmentType,
+        scope: t.scope,
         durationDays: t.durationDays, taskCount: t.taskCount, activeCount: t.activeCount,
         policies: t.GOTemplatePolicy.map(p => p.policyName),
         trainings: t.GOTemplateTraining.map(x => x.trainingItem?.name).filter(Boolean),
       })),
-      departments: depts,
+      departments: masters.departments,
+      designations: masters.designations,
+      matched,
       nextEmployeeCode: `GO-${2052 + (maxSeq ? Number(maxSeq.goId.replace('GO-', '')) - 2052 : 0) + 1}`,
       hrCoordinators: ['Olivia Grant', 'Ines Duarte', 'Kiran Rao'],
-      buddies: ['Assign later', 'Kavya Iyer', 'Yusuf Demir', 'Tom Ellery'],
+      buddies: ['Assign later'],
     }, { headers: GO_CORS });
   } catch (err) {
     console.error('[go-start GET]', err);
@@ -64,7 +83,9 @@ interface StartBody {
   dateOfJoining?: string;
   company?: string;
   department?: string;
+  departmentId?: string;
   designation?: string;
+  designationId?: string;
   employmentType?: string;
   reportingManager?: string;
   workLocation?: string;
@@ -95,13 +116,24 @@ export async function POST(request: NextRequest) {
     });
     if (!tpl) return goErr('Template not found', 404);
 
+    // resolve department + designation (employee-module masters when given)
+    const dept = body.departmentId
+      ? await db.department.findUnique({ where: { id: body.departmentId } })
+      : await db.department.findFirst({ where: { name: body.department || cand.department } });
+    const desig = body.designationId
+      ? await db.designation.findUnique({ where: { id: body.designationId } })
+      : null;
+    const desigName = body.designation || cand.role;
+    const desigForScope = desig ?? (dept
+      ? await db.designation.findFirst({ where: { departmentId: dept.id, title: desigName } })
+      : null);
+
     // next employee code
     const last = await db.gOEmployee.findFirst({ orderBy: { goId: 'desc' }, select: { goId: true } });
     const nextNum = last ? Number(last.goId.replace('GO-', '')) + 1 : 2053;
 
     const joinDate = body.dateOfJoining ? new Date(body.dateOfJoining) : cand.joinDate;
-    const deptName = body.department || cand.department;
-    const dept = await db.department.findFirst({ where: { name: deptName } });
+    const deptName = dept?.name ?? body.department ?? cand.department;
     const email = `${cand.name.toLowerCase().replace(/[^a-z]+/g, '.')}@techglobe.in`;
 
     const emp = await db.gOEmployee.create({
@@ -109,7 +141,7 @@ export async function POST(request: NextRequest) {
         goId: `GO-${nextNum}`,
         preboardingCandidateId: cand.preboardingCandidateId,
         name: cand.name,
-        role: body.designation || cand.role,
+        role: desigName,
         department: deptName,
         departmentId: dept?.id ?? null,
         location: body.workLocation || cand.location,
@@ -134,8 +166,12 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    // generate the onboarding plan from the template: policy acks +
-    // trainings + workstream tasks (mirrors the plan preview counts).
+    // the onboarding plan: template selections PLUS the scope-matched
+    // trainings + policies for the chosen department (+ designation) —
+    // exactly what was previewed before starting.
+    const matchedTrainings = await resolveScopedTrainings(db, dept?.id ?? null, desigForScope?.id ?? null);
+    const matchedPolicies = await resolveScopedPolicies(db, dept?.id ?? null, desigForScope?.id ?? null);
+
     const created: string[] = [];
     const addTask = async (title: string, category: string, owner: string, dueOffset: number, status = 'Not started') => {
       const seq = await db.gOTask.count();
@@ -157,20 +193,41 @@ export async function POST(request: NextRequest) {
     await addTask('Issue access card', 'Asset', 'Facilities', 5);
     await addTask('Collect bank & tax details', 'Payroll', 'Payroll Team', 7);
     await addTask('Set up salary structure', 'Payroll', 'Payroll Team', 10);
+
+    // policies: template selections + scope-matched (deduped by id)
+    const policyIds = new Set<string>();
+    const policyNames = new Set<string>();
     for (const p of tpl.GOTemplatePolicy) {
-      await addTask(`Acknowledge ${p.policyName}`, 'Policy', cand.name, 3);
       const item = await db.gOPolicyItem.findFirst({ where: { name: p.policyName } });
-      if (item) {
-        await db.gOPolicyAck.upsert({
-          where: { employeeGoId_policyId: { employeeGoId: emp.goId, policyId: item.id } },
-          create: { employeeGoId: emp.goId, policyId: item.id, status: 'pending' },
-          update: {},
-        });
-      }
+      if (item) policyIds.add(item.id);
+      policyNames.add(p.policyName);
     }
-    for (const tr of tpl.GOTemplateTraining) {
-      await addTask(`Complete "${tr.trainingItem?.name ?? 'Training'}"`, 'Training', cand.name, 21);
+    for (const p of matchedPolicies) {
+      policyIds.add(p.id);
+      policyNames.add(p.name);
     }
+    for (const pid of policyIds) {
+      const item = await db.gOPolicyItem.findUnique({ where: { id: pid } });
+      if (!item) continue;
+      await addTask(`Acknowledge ${item.name}`, 'Policy', cand.name, 3);
+      await db.gOPolicyAck.upsert({
+        where: { employeeGoId_policyId: { employeeGoId: emp.goId, policyId: item.id } },
+        create: { employeeGoId: emp.goId, policyId: item.id, status: 'pending' },
+        update: {},
+      });
+    }
+
+    // trainings: template selections + scope-matched (deduped by id)
+    const trainingIds = new Set<string>(
+      tpl.GOTemplateTraining.map(x => x.trainingItemId).filter(Boolean) as string[],
+    );
+    for (const t of matchedTrainings) trainingIds.add(t.id);
+    for (const tid of trainingIds) {
+      const item = await db.gOTrainingItem.findUnique({ where: { id: tid } });
+      if (!item) continue;
+      await addTask(`Complete "${item.name}"`, 'Training', cand.name, 21);
+    }
+
     if (body.buddy && body.buddy !== 'Assign later') {
       await addTask('Buddy first meeting', 'Buddy', body.buddy, 2);
     } else {
@@ -207,6 +264,8 @@ export async function POST(request: NextRequest) {
       employee: { goId: emp.goId, name: emp.name, template: tpl.name },
       tasksCreated: created.length,
       taskPreview: created.slice(0, 12),
+      policies: [...policyNames],
+      trainings: trainingIds.size,
     }, { headers: GO_CORS });
   } catch (err) {
     console.error('[go-start POST]', err);

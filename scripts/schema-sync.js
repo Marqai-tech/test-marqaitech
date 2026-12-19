@@ -50,7 +50,16 @@ async function main() {
   const masked = connectionString.replace(/\/\/([^:]+):([^@]+)@/, '//***:***@');
   console.log(`[schema-sync] Connecting to: ${masked.substring(0, 70)}...`);
 
-  const sql = neon(connectionString);
+  // The Neon serverless HTTP driver cannot parse/complete the SCRAM
+  // channel-binding handshake when `channel_binding=require` is present in
+  // the URL (default in some Neon console copies). Strip it defensively —
+  // the connection stays TLS-encrypted via sslmode=require.
+  const sanitizedConnectionString = connectionString
+    .replace(/([?&])channel_binding=[^&]*&?/, '$1')
+    .replace(/\?&/, '?')
+    .replace(/[?&]$/, '');
+
+  const sql = neon(sanitizedConnectionString);
 
   // Skip the full statement list when the schema files have not changed.
   // The first publish after a real schema change still runs every statement.
@@ -182,6 +191,55 @@ async function main() {
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "salaryStructureId" TEXT`,
     // ─── Solid-line reporting manager (self-relation 'EmployeeReportsTo') ───
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "reportingManagerId" TEXT`,
+    // ─── GENSPARK ONBOARDING scope model (general | department | designation)
+    //     + material/video uploads + manager-led sessions. These heal existing
+    //     GO tables (CREATE TABLE IF NOT EXISTS in _generated-tables.js only
+    //     covers FRESH databases — these ALTERs fix already-provisioned ones).
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "scope" TEXT NOT NULL DEFAULT 'general'`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "departmentId" TEXT`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "departmentName" TEXT`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "designationId" TEXT`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "designationName" TEXT`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "materialFile" JSONB`,
+    `ALTER TABLE "GOTrainingItem" ADD COLUMN IF NOT EXISTS "videoFile" JSONB`,
+    `CREATE INDEX IF NOT EXISTS "GOTrainingItem_scope_idx" ON "GOTrainingItem"("scope")`,
+    `CREATE INDEX IF NOT EXISTS "GOTrainingItem_departmentId_idx" ON "GOTrainingItem"("departmentId")`,
+    `CREATE INDEX IF NOT EXISTS "GOTrainingItem_designationId_idx" ON "GOTrainingItem"("designationId")`,
+    `ALTER TABLE "GOPolicyItem" ADD COLUMN IF NOT EXISTS "scope" TEXT NOT NULL DEFAULT 'general'`,
+    `ALTER TABLE "GOPolicyItem" ADD COLUMN IF NOT EXISTS "departmentId" TEXT`,
+    `ALTER TABLE "GOPolicyItem" ADD COLUMN IF NOT EXISTS "departmentName" TEXT`,
+    `ALTER TABLE "GOPolicyItem" ADD COLUMN IF NOT EXISTS "designationId" TEXT`,
+    `ALTER TABLE "GOPolicyItem" ADD COLUMN IF NOT EXISTS "designationName" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "GOPolicyItem_scope_idx" ON "GOPolicyItem"("scope")`,
+    `CREATE INDEX IF NOT EXISTS "GOPolicyItem_departmentId_idx" ON "GOPolicyItem"("departmentId")`,
+    `CREATE INDEX IF NOT EXISTS "GOPolicyItem_designationId_idx" ON "GOPolicyItem"("designationId")`,
+    `ALTER TABLE "GOTrainingSession" ADD COLUMN IF NOT EXISTS "scope" TEXT NOT NULL DEFAULT 'general'`,
+    `ALTER TABLE "GOTrainingSession" ADD COLUMN IF NOT EXISTS "departmentId" TEXT`,
+    `ALTER TABLE "GOTrainingSession" ADD COLUMN IF NOT EXISTS "departmentName" TEXT`,
+    `ALTER TABLE "GOTrainingSession" ADD COLUMN IF NOT EXISTS "designationId" TEXT`,
+    `ALTER TABLE "GOTrainingSession" ADD COLUMN IF NOT EXISTS "designationName" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "GOTrainingSession_scope_idx" ON "GOTrainingSession"("scope")`,
+    `CREATE INDEX IF NOT EXISTS "GOTrainingSession_departmentId_idx" ON "GOTrainingSession"("departmentId")`,
+    `ALTER TABLE "GOTemplate" ADD COLUMN IF NOT EXISTS "scope" TEXT NOT NULL DEFAULT 'general'`,
+    `ALTER TABLE "GOTemplate" ADD COLUMN IF NOT EXISTS "designationId" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "GOTemplate_scope_idx" ON "GOTemplate"("scope")`,
+    `CREATE TABLE IF NOT EXISTS "GOManagerSession" (
+      "id" TEXT NOT NULL,
+      "employeeGoId" TEXT NOT NULL,
+      "type" TEXT NOT NULL,
+      "title" TEXT NOT NULL,
+      "managerName" TEXT NOT NULL,
+      "dueDate" TIMESTAMP(3) NOT NULL,
+      "completedAt" TIMESTAMP(3),
+      "status" TEXT NOT NULL DEFAULT 'pending',
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT "GOManagerSession_pkey" PRIMARY KEY ("id")
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "GOManagerSession_employeeGoId_type_key" ON "GOManagerSession"("employeeGoId","type")`,
+    `CREATE INDEX IF NOT EXISTS "GOManagerSession_employeeGoId_idx" ON "GOManagerSession"("employeeGoId")`,
+    `CREATE INDEX IF NOT EXISTS "GOManagerSession_status_idx" ON "GOManagerSession"("status")`,
+
     // ─── Comprehensive Employee column sync (fixes P2022 "column does not exist") ───
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "avatar" TEXT`,
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,

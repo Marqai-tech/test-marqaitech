@@ -79,6 +79,7 @@ export interface GoPoliciesPayload {
 export interface GoTrainingSession {
   id: string; title: string; host: string; date: string; time: string;
   location: string; enrolled: number; capacity: number; status: string;
+  scope: string; scopeLabel: string;
 }
 export interface GoDeptTraining { id: string; name: string; category: string; duration: string; kind: string }
 export interface GoRoleMatrixRow {
@@ -96,26 +97,40 @@ export interface GoTrainingPayload {
   roleMatrix: GoRoleMatrixRow[];
   progress: GoTrainingProgress[];
   departments: Array<{ id: string; name: string }>;
+  designations: Array<{ id: string; title: string; departmentId: string }>;
 }
 
+export interface GoDeptCandidateRef { name: string; title: string; department: string }
+export interface GoManagerSessionRow {
+  id: string; type: string; title: string; managerName: string;
+  dueDate: string; completedAt: string | null; status: string;
+}
+export interface GoCheckStep { state: string; dueDate: string | null; status: string }
 export interface GoBuddyPairing {
-  goId: string; name: string; department: string; buddy: string;
+  goId: string; name: string; department: string; departmentId: string | null;
+  manager: string; buddy: string;
   joinDate: string; day: number; checkins: number | null;
-}
-export interface GoBuddyOption {
-  id: string; name: string; title: string; current: number;
-  capacity: number; rating: number; hue: number;
-}
-export interface GoManagerCheckRow {
-  goId: string; name: string; manager: string; day: number;
-  overdue: number; steps: string[]; status: string;
+  managerAssigned: boolean;
+  buddyCandidates: GoDeptCandidateRef[];
+  managerCandidates: GoDeptCandidateRef[];
+  sessions: GoManagerSessionRow[];
+  managerChecklist: {
+    goId: string; name: string; manager: string; day: number;
+    steps: GoCheckStep[]; status: string;
+    sessionsDone: number; sessionsTotal: number;
+  };
 }
 export interface GoBuddyPayload {
   pairings: GoBuddyPairing[];
-  buddies: GoBuddyOption[];
-  unassignedCount: number;
-  unassigned: Array<{ goId: string; name: string }>;
-  managerChecklist: GoManagerCheckRow[];
+  unassignedBuddy: number;
+  unassignedManager: number;
+  pendingSessions: number;
+  overdueSessions: number;
+  managerChecklist: Array<{
+    goId: string; name: string; manager: string; day: number;
+    steps: GoCheckStep[]; status: string;
+    sessionsDone: number; sessionsTotal: number;
+  }>;
 }
 
 export interface GoReviewRow {
@@ -808,6 +823,11 @@ export function GOTrainingScreen() {
   const [sTime, setSTime] = useState('10:00–11:00');
   const [sLoc, setSLoc] = useState('Virtual · Zoom');
   const [sCap, setSCap] = useState('20');
+  // scope model — General (all employees) or department (+ designation);
+  // department/designation selectors are HIDDEN when General is selected.
+  const [sScope, setSScope] = useState('General');
+  const [sDept, setSDept] = useState('');
+  const [sDesig, setSDesig] = useState('');
   const [assignRm, setAssignRm] = useState<GoRoleMatrixRow | null>(null);
   const [aEmp, setAEmp] = useState('');
   const [aTraining, setATraining] = useState('');
@@ -818,9 +838,22 @@ export function GOTrainingScreen() {
   if (!data) return <GoScope><GoGate error={null} reload={reload} /></GoScope>;
 
   const employees = emps.data?.employees ?? [];
+  const SCOPE_MAP: Record<string, string> = { 'General': 'general', 'Department': 'department', 'Department + Designation': 'designation' };
+  const sScopeVal = SCOPE_MAP[sScope] ?? 'general';
+  const sDeptId = sDept ? data.departments.find(x => x.name === sDept)?.id ?? null : null;
+  const sDesigOpts = sDeptId
+    ? data.designations.filter(x => x.departmentId === sDeptId).map(x => x.title)
+    : [];
 
   async function schedule() {
-    if (!sTitle.trim() || !sDate) { bad('Title and date are required'); return; }
+    if (!sTitle.trim() || !sDate) { bad('Title and due date are required'); return; }
+    const scopeVal = SCOPE_MAP[sScope] ?? 'general';
+    const deptId = scopeVal === 'general' ? '' : sDeptId ?? '';
+    const desigId = scopeVal === 'designation'
+      ? (data.designations.find(x => x.departmentId === deptId && x.title === sDesig)?.id ?? '')
+      : '';
+    if (scopeVal !== 'general' && !deptId) { bad('Select a department'); return; }
+    if (scopeVal === 'designation' && !desigId) { bad('Select a designation'); return; }
     setBusy(true);
     try {
       await goPost('/api/genspark-onboarding/training', {
@@ -831,6 +864,9 @@ export function GOTrainingScreen() {
         time: sTime,
         location: sLoc,
         capacity: parseInt(sCap, 10) || 20,
+        scope: scopeVal,
+        departmentId: deptId || undefined,
+        designationId: desigId || undefined,
       });
       ok('Session scheduled · invites sent');
       setSchedOpen(false);
@@ -913,9 +949,14 @@ export function GOTrainingScreen() {
                 </div>
                 <h3 style={{ fontSize: 14, marginTop: 12 }}>{s.title}</h3>
                 <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>{s.host}</div>
+                <div className="row" style={{ marginTop: 6, gap: 6 }}>
+                  <span className="tag" title={s.scopeLabel}>
+                    {s.scope === 'general' ? 'General — all employees' : s.scopeLabel}
+                  </span>
+                </div>
                 <div className="divider" style={{ margin: '12px 0' }} />
                 <div className="row" style={{ fontSize: 12 }}>
-                  <span className="muted">{s.time} · {s.location}</span>
+                  <span className="muted">Due {fmtS(s.date)} · {s.time} · {s.location}</span>
                   <span className="sp" />
                   <span className="mono">{s.enrolled}/{s.capacity}</span>
                 </div>
@@ -987,7 +1028,8 @@ export function GOTrainingScreen() {
         open={schedOpen}
         onClose={() => setSchedOpen(false)}
         title="Schedule session"
-        width={520}
+        sub="General sessions show for every department; Department sessions scope to that department (+ designation)."
+        width={540}
         foot={<>
           <button className="btn" onClick={() => setSchedOpen(false)}>Cancel</button>
           <button className="btn primary" disabled={busy} onClick={() => void schedule()}>Schedule</button>
@@ -997,14 +1039,39 @@ export function GOTrainingScreen() {
           <Fld label="Title" span={2}>
             <input className="inp" value={sTitle} onChange={e => setSTitle(e.target.value)} placeholder="Session title" />
           </Fld>
-          <Fld label="Host" span={2}>
-            <input className="inp" value={sHost} onChange={e => setSHost(e.target.value)} placeholder="e.g. People team" />
+          <Fld label="Session for" span={2}>
+            <Seg
+              items={['General', 'Department', 'Department + Designation']}
+              value={sScope}
+              onChange={v => { setSScope(v); setSDesig(''); }}
+            />
           </Fld>
-          <Fld label="Date">
+          {sScopeVal !== 'general' && (
+            <Fld label="Department">
+              <Sel
+                opts={['Select department', ...data.departments.map(x => x.name)]}
+                value={sDept || 'Select department'}
+                onChange={v => { setSDept(v === 'Select department' ? '' : v); setSDesig(''); }}
+              />
+            </Fld>
+          )}
+          {sScopeVal === 'designation' && (
+            <Fld label="Designation" hint={sDept ? `Designations of ${sDept}` : 'Select a department first'}>
+              <Sel
+                opts={['Select designation', ...sDesigOpts]}
+                value={sDesig || 'Select designation'}
+                onChange={v => setSDesig(v === 'Select designation' ? '' : v)}
+              />
+            </Fld>
+          )}
+          <Fld label="Due date *" hint="Session date — shown as the due date">
             <input className="inp" type="date" value={sDate} onChange={e => setSDate(e.target.value)} />
           </Fld>
           <Fld label="Time">
             <input className="inp" value={sTime} onChange={e => setSTime(e.target.value)} placeholder="10:00–11:30" />
+          </Fld>
+          <Fld label="Host" span={2}>
+            <input className="inp" value={sHost} onChange={e => setSHost(e.target.value)} placeholder="e.g. People team" />
           </Fld>
           <Fld label="Location" span={2}>
             <input className="inp" value={sLoc} onChange={e => setSLoc(e.target.value)} placeholder="Virtual · Zoom" />
@@ -1045,36 +1112,63 @@ export function GOTrainingScreen() {
 }
 
 // ─── screen 09: Manager & buddy ────────────────────────────────
-const ENGAGEMENT_PLANS = ['Weekly 30-min check-in · 8 weeks', 'Bi-weekly · 12 weeks'];
+// ─── screen 09: Manager & buddy ────────────────────────────────
+
+/** The 5 manager-led sessions HR schedules once a manager is assigned. */
+const MANAGER_SESSION_DEFS: Array<{ type: string; title: string; offsetDays: number }> = [
+  { type: 'welcome_call', title: 'Welcome call', offsetDays: 1 },
+  { type: 'team_intro', title: 'Team intro', offsetDays: 3 },
+  { type: 'plan_306090', title: '30-60-90 plan', offsetDays: 7 },
+  { type: 'first_project', title: 'First project', offsetDays: 14 },
+  { type: 'weekly_1v1', title: 'Weekly 1:1 set', offsetDays: 21 },
+];
 
 export function GOBuddyScreen() {
   const { data, error, reload } = useGoApi<GoBuddyPayload>('/api/genspark-onboarding/buddy');
-  const [tab, setTab] = useState('buddy');
-  const [pick, setPick] = useState<{ goId: string; name: string } | null>(null);
-  const [buddyId, setBuddyId] = useState('');
-  const [plan, setPlan] = useState(ENGAGEMENT_PLANS[0]);
+  const [tab, setTab] = useState('assignment');
+
+  // buddy / manager assignment modal (department-filtered candidates)
+  const [pick, setPick] = useState<{ goId: string; name: string; kind: 'buddy' | 'manager' } | null>(null);
+  const [candName, setCandName] = useState('');
+
+  // manager-led session scheduling modal (5 sessions, each with a due date)
+  const [sessEmp, setSessEmp] = useState<GoBuddyPairing | null>(null);
+  const [sessDates, setSessDates] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
   if (error && !data) return <GoScope><GoGate error={error} reload={reload} /></GoScope>;
   if (!data) return <GoScope><GoGate error={null} reload={reload} /></GoScope>;
 
-  function openAssignModal(emp: { goId: string; name: string }) {
-    setBuddyId(data.buddies[1]?.id ?? data.buddies[0]?.id ?? '');
-    setPlan(ENGAGEMENT_PLANS[0]);
-    setPick(emp);
+  function openAssign(emp: GoBuddyPairing, kind: 'buddy' | 'manager') {
+    setCandName('');
+    setPick({ goId: emp.goId, name: emp.name, kind });
+  }
+
+  function openSessions(emp: GoBuddyPairing) {
+    const dates: Record<string, string> = {};
+    const base = Date.now();
+    for (const def of MANAGER_SESSION_DEFS) {
+      const existing = emp.sessions.find(s => s.type === def.type);
+      dates[def.type] = existing
+        ? existing.dueDate.slice(0, 10)
+        : new Date(base + def.offsetDays * 86400000).toISOString().slice(0, 10);
+    }
+    setSessDates(dates);
+    setSessEmp(emp);
   }
 
   async function submitAssign() {
-    if (!pick || !buddyId) { bad('Select a buddy'); return; }
+    if (!pick || !candName) { bad(`Select a ${pick?.kind ?? 'candidate'}`); return; }
     setBusy(true);
     try {
       await goPost('/api/genspark-onboarding/buddy', {
-        action: 'assign_buddy',
+        action: pick.kind === 'buddy' ? 'assign_buddy' : 'assign_manager',
         employeeGoId: pick.goId,
-        buddyId,
-        engagementPlan: plan,
+        ...(pick.kind === 'buddy' ? { buddyName: candName } : { managerName: candName }),
       });
-      ok('Buddy assigned · intro email sent');
+      ok(pick.kind === 'buddy'
+        ? `Buddy assigned — ${candName} · intro email sent`
+        : `Manager assigned — ${candName} · manager-led sessions can now be scheduled`);
       setPick(null);
       await reload();
     } catch (e) {
@@ -1084,134 +1178,309 @@ export function GOBuddyScreen() {
     }
   }
 
+  async function submitSessions() {
+    if (!sessEmp) return;
+    const sessions = MANAGER_SESSION_DEFS
+      .filter(def => sessDates[def.type])
+      .map(def => ({ type: def.type, dueDate: sessDates[def.type] }));
+    if (sessions.length === 0) { bad('Set a due date for at least one session'); return; }
+    setBusy(true);
+    try {
+      const res = await goPost<{ created: number }>('/api/genspark-onboarding/buddy', {
+        action: 'schedule_manager_sessions',
+        employeeGoId: sessEmp.goId,
+        sessions,
+      });
+      ok(`${res.created} manager-led sessions scheduled for ${sessEmp.name} (with ${sessEmp.manager})`);
+      setSessEmp(null);
+      await reload();
+    } catch (e) {
+      bad(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function completeSession(p: GoBuddyPairing, sessionId: string, title: string) {
+    setBusy(true);
+    try {
+      await goPost('/api/genspark-onboarding/buddy', {
+        action: 'complete_manager_session',
+        employeeGoId: p.goId,
+        sessionId,
+      });
+      ok(`"${title}" marked done for ${p.name}`);
+      await reload();
+    } catch (e) {
+      bad(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const pickCandidates = pick
+    ? (pick.kind === 'buddy'
+        ? data.pairings.find(p => p.goId === pick.goId)?.buddyCandidates ?? []
+        : data.pairings.find(p => p.goId === pick.goId)?.managerCandidates ?? [])
+    : [];
+
+  const SESSION_TITLES = MANAGER_SESSION_DEFS.map(d => d.title);
+
   return (
     <GoScope>
       <PH
         title="Manager & buddy"
-        desc="Pair new hires with a buddy or mentor and track the manager-led introduction and first work plan."
+        desc="Assign a manager and a buddy from the employee's own department, schedule the 5 manager-led sessions with due dates, and track the first-30-days checklist."
       />
-      <Tabs
-        items={[
-          ['buddy', 'Buddy / mentor assignment', data.unassignedCount],
-          ['manager', 'Manager introduction & planning'],
-        ]}
-        value={tab}
-        onChange={setTab}
-      />
-      {tab === 'buddy' ? (
+      <div className="g c4">
+        <Kpi l="Buddy pending" v={data.unassignedBuddy} tone={data.unassignedBuddy ? 'warn' : undefined} />
+        <Kpi l="Manager pending" v={data.unassignedManager} tone={data.unassignedManager ? 'warn' : undefined} />
+        <Kpi l="Sessions pending" v={data.pendingSessions} f="Manager-led, awaiting done" />
+        <Kpi l="Overdue sessions" v={data.overdueSessions} tone="bad" />
+      </div>
+      <div className="mt16">
+        <Tabs
+          items={[
+            ['assignment', 'Manager & buddy assignment'],
+            ['checklist', 'Manager-led checklist'],
+          ]}
+          value={tab}
+          onChange={setTab}
+        />
+      </div>
+
+      {tab === 'assignment' && (
         <>
-          {data.unassignedCount > 0 && (
+          {(data.unassignedBuddy > 0 || data.unassignedManager > 0) && (
             <div className="card" style={{ padding: 14, marginBottom: 16, background: 'var(--warn-soft)', borderColor: 'oklch(0.88 0.06 80)' }}>
-              <div className="row">
-                <b style={{ fontWeight: 600 }}>{data.unassignedCount} employees need a buddy</b>
-                <span className="sp" />
-                {data.unassigned.map(u => (
-                  <button key={u.goId} className="btn sm" onClick={() => openAssignModal(u)}>
-                    Assign for {u.name.split(' ')[0]}
-                  </button>
-                ))}
+              <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <b style={{ fontWeight: 600 }}>
+                  {data.unassignedManager} manager{data.unassignedManager === 1 ? '' : 's'} · {data.unassignedBuddy} buddy{data.unassignedBuddy === 1 ? '' : 's'} to assign
+                </b>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  (candidates come from each employee&apos;s own department)
+                </span>
               </div>
             </div>
           )}
-          <div className="g" style={{ gridTemplateColumns: 'minmax(0,1.5fr) minmax(0,1fr)', alignItems: 'start' }}>
-            <Card title="Buddy pairings" np>
+          <Card
+            np
+            title="Manager & buddy pairings"
+            sub="Manager first — once assigned, the 5 manager-led sessions can be scheduled"
+          >
+            <div className="tbl-wrap" style={{ maxHeight: 520 }}>
               <table className="tbl">
-                <thead><tr><th>New hire</th><th>Buddy</th><th>Since</th><th>Check-ins</th><th>Status</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>New hire</th>
+                    <th>Department</th>
+                    <th>Manager</th>
+                    <th>Buddy</th>
+                    <th>Day</th>
+                    <th>Manager-led sessions</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {data.pairings.map(p => (
                     <tr key={p.goId}>
-                      <td><Emp e={{ name: p.name }} size={26} sub={p.department} /></td>
+                      <td><Emp e={{ name: p.name }} size={26} sub={p.goId} /></td>
+                      <td className="muted">{p.department}</td>
                       <td>
-                        {p.buddy === '—'
-                          ? <button className="link" onClick={() => openAssignModal({ goId: p.goId, name: p.name })}>Assign buddy</button>
-                          : p.buddy}
+                        {p.managerAssigned ? (
+                          <div className="row" style={{ gap: 6 }}>
+                            <span>{p.manager}</span>
+                            <button className="link" type="button" onClick={() => openAssign(p, 'manager')}>Change</button>
+                          </div>
+                        ) : (
+                          <button className="link" type="button" onClick={() => openAssign(p, 'manager')}>Assign manager</button>
+                        )}
                       </td>
-                      <td className="muted">{p.buddy === '—' ? '—' : fmtS(p.joinDate)}</td>
-                      <td className="mono">{p.checkins == null ? '—' : `${p.checkins} / 4`}</td>
-                      <td><Badge s={p.buddy === '—' ? 'Pending' : 'Active'} /></td>
+                      <td>
+                        {p.buddy === '—' ? (
+                          <button className="link" type="button" onClick={() => openAssign(p, 'buddy')}>Assign buddy</button>
+                        ) : (
+                          <div className="row" style={{ gap: 6 }}>
+                            <span>{p.buddy}</span>
+                            <button className="link" type="button" onClick={() => openAssign(p, 'buddy')}>Change</button>
+                          </div>
+                        )}
+                      </td>
+                      <td className="mono">Day {p.day}</td>
+                      <td>
+                        {p.managerAssigned ? (
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className="tag">{p.sessions.filter(s => s.status === 'done').length}/{MANAGER_SESSION_DEFS.length} done</span>
+                            <button className="btn sm" onClick={() => openSessions(p)}>Schedule sessions</button>
+                          </div>
+                        ) : (
+                          <span className="faint" style={{ fontSize: 12 }}>Assign a manager first</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </Card>
-            <Card title="Available buddies" sub="Capacity: max 2 mentees" np>
-              {data.buddies.map(b => (
-                <div className="list-row" key={b.id}>
-                  <Emp e={{ name: b.name, hue: b.hue }} sub={b.title} size={30} />
-                  <span className="sp" />
-                  <div style={{ textAlign: 'right', fontSize: 12 }}>
-                    <div className="mono">{b.current}/{b.capacity}</div>
-                    <div className="muted">★ {b.rating}</div>
-                  </div>
-                </div>
-              ))}
-            </Card>
-          </div>
+            </div>
+          </Card>
+
+          <Card className="mt16" title="Pending manager-led sessions" sub="Due dates shown — mark done once completed" np>
+            {data.pairings.every(p => p.sessions.length === 0) ? (
+              <div className="empty">
+                No manager-led sessions yet — assign a manager, then use &quot;Schedule sessions&quot;.
+              </div>
+            ) : (
+              <div className="tbl-wrap" style={{ maxHeight: 380 }}>
+                <table className="tbl">
+                  <thead>
+                    <tr><th>Employee</th><th>Manager</th><th>Session</th><th>Due date</th><th>Status</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    {data.pairings.flatMap(p =>
+                      p.sessions.map(s => (
+                        <tr key={s.id}>
+                          <td><Emp e={{ name: p.name }} size={24} sub={p.department} /></td>
+                          <td className="muted">{s.managerName}</td>
+                          <td style={{ fontWeight: 500 }}>{s.title}</td>
+                          <td className={s.status === 'done' ? 'muted' : ''} style={{ fontWeight: s.status === 'done' ? 400 : 500 }}>
+                            {fmtS(s.dueDate)}
+                            {s.status === 'pending' && new Date(s.dueDate).getTime() < Date.now() && (
+                              <Badge s="Overdue" />
+                            )}
+                          </td>
+                          <td>
+                            <Badge s={s.status === 'done' ? 'Completed' : 'Pending'} />
+                            {s.completedAt && (
+                              <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>Done {fmtS(s.completedAt)}</div>
+                            )}
+                          </td>
+                          <td>
+                            {s.status === 'pending' && (
+                              <button className="btn sm" disabled={busy} onClick={() => void completeSession(p, s.id, s.title)}>
+                                Mark done
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      )),
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
         </>
-      ) : (
-        <Card np title="Manager-led onboarding checklist" sub="First 30 days">
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>New hire</th>
-                <th>Manager</th>
-                <th style={{ textAlign: 'center' }}>Welcome call</th>
-                <th style={{ textAlign: 'center' }}>Team intro</th>
-                <th style={{ textAlign: 'center' }}>30-60-90 plan</th>
-                <th style={{ textAlign: 'center' }}>First project</th>
-                <th style={{ textAlign: 'center' }}>Weekly 1:1 set</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.managerChecklist.map(m => (
-                <tr key={m.goId}>
-                  <td><Emp e={{ name: m.name }} size={26} sub={`Day ${m.day}`} /></td>
-                  <td className="muted">{m.manager}</td>
-                  {m.steps.map((s, k) => (
-                    <td key={k} style={{ textAlign: 'center' }}><StageCell s={s} /></td>
+      )}
+
+      {tab === 'checklist' && (
+        <Card np title="Manager-led onboarding checklist" sub="First 30 days · ✓ done · … scheduled · ! overdue · – not scheduled">
+          <div className="tbl-wrap" style={{ maxHeight: 560 }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>New hire</th>
+                  <th>Manager</th>
+                  {SESSION_TITLES.map(t => (
+                    <th key={t} style={{ textAlign: 'center' }}>{t}</th>
                   ))}
-                  <td><Badge s={m.status} /></td>
+                  <th>Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {data.managerChecklist.map(m => (
+                  <tr key={m.goId}>
+                    <td><Emp e={{ name: m.name }} size={26} sub={`Day ${m.day}`} /></td>
+                    <td className="muted">{m.manager === '—' ? 'Not assigned' : m.manager}</td>
+                    {m.steps.map((s, k) => (
+                      <td key={k} style={{ textAlign: 'center' }}>
+                        <span title={s.dueDate ? `Due ${fmtS(s.dueDate)}` : 'Not scheduled'}>
+                          <StageCell s={s.state} />
+                        </span>
+                        {s.dueDate && s.state !== 'done' && (
+                          <div className="muted" style={{ fontSize: 10.5, marginTop: 2 }}>{fmtS(s.dueDate)}</div>
+                        )}
+                      </td>
+                    ))}
+                    <td>
+                      <Badge s={m.status} />
+                      <div className="muted" style={{ fontSize: 10.5, marginTop: 2 }}>{m.sessionsDone}/{m.sessionsTotal} sessions</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </Card>
       )}
 
       <Modal
         open={!!pick}
         onClose={() => setPick(null)}
-        title={`Assign buddy — ${pick?.name ?? ''}`}
-        sub="Suggested by department, location overlap and current mentee load."
+        title={`${pick?.kind === 'buddy' ? 'Assign buddy' : 'Assign manager'} — ${pick?.name ?? ''}`}
+        sub={`Only ${pick?.kind === 'buddy' ? 'employees' : 'managers'} of ${data.pairings.find(p => p.goId === pick?.goId)?.department ?? 'the employee\'s department'} are listed.`}
         width={520}
         foot={<>
           <button className="btn" onClick={() => setPick(null)}>Cancel</button>
-          <button className="btn primary" disabled={busy} onClick={() => void submitAssign()}>Assign & notify</button>
+          <button className="btn primary" disabled={busy || !candName} onClick={() => void submitAssign()}>
+            {pick?.kind === 'buddy' ? 'Assign & notify' : 'Assign manager'}
+          </button>
         </>}
       >
-        {data.buddies.map((b, i) => (
-          <label key={b.id} className="card row" style={{ padding: 12, marginBottom: 8, cursor: 'pointer' }}>
+        {pickCandidates.length === 0 ? (
+          <div className="empty">
+            No {pick?.kind === 'buddy' ? 'active employees' : 'managers'} found in this department yet.
+          </div>
+        ) : pickCandidates.map(c => (
+          <label key={c.name} className="card row" style={{ padding: 12, marginBottom: 8, cursor: 'pointer' }}>
             <input
               type="radio"
-              name="go-buddy-pick"
-              checked={buddyId === b.id}
-              onChange={() => setBuddyId(b.id)}
+              name="go-cand-pick"
+              checked={candName === c.name}
+              onChange={() => setCandName(c.name)}
               style={{ accentColor: 'var(--accent)' }}
             />
-            <Emp e={{ name: b.name, hue: b.hue }} sub={b.title} />
+            <Emp e={{ name: c.name }} sub={c.title || c.department} />
             <span className="sp" />
-            {i === 1 && <span className="badge b-ok">Best match</span>}
+            <span className="tag">{c.department}</span>
           </label>
         ))}
-        <Fld label="Engagement plan">
-          <Sel opts={ENGAGEMENT_PLANS} value={plan} onChange={setPlan} />
-        </Fld>
+      </Modal>
+
+      <Modal
+        open={!!sessEmp}
+        onClose={() => setSessEmp(null)}
+        title={`Manager-led sessions — ${sessEmp?.name ?? ''}`}
+        sub={`Manager: ${sessEmp?.manager ?? ''} · every session carries a due date`}
+        width={540}
+        foot={<>
+          <button className="btn" onClick={() => setSessEmp(null)}>Cancel</button>
+          <button className="btn primary" disabled={busy} onClick={() => void submitSessions()}>
+            Schedule {MANAGER_SESSION_DEFS.filter(d => sessDates[d.type]).length} sessions
+          </button>
+        </>}
+      >
+        <div className="col" style={{ gap: 10 }}>
+          {MANAGER_SESSION_DEFS.map(def => {
+            const existing = sessEmp?.sessions.find(s => s.type === def.type);
+            return (
+              <Fld
+                key={def.type}
+                label={def.title}
+                hint={existing ? (existing.status === 'done' ? 'Completed — saving a new date reschedules it' : 'Already scheduled — saving updates the due date') : undefined}
+              >
+                <input
+                  className="inp"
+                  type="date"
+                  value={sessDates[def.type] ?? ''}
+                  onChange={e => setSessDates({ ...sessDates, [def.type]: e.target.value })}
+                />
+              </Fld>
+            );
+          })}
+        </div>
       </Modal>
     </GoScope>
   );
 }
-
 // ─── screen 10: Follow-up reviews ──────────────────────────────
 const REVIEW_VIEWS = ['Upcoming', 'Completed', 'All'];
 const REVIEW_TYPES = ['7-day pulse', '15-day check-in', '30-day review', '60-day review', '90-day probation review'];

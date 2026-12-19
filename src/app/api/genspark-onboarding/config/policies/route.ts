@@ -9,6 +9,7 @@
  */
 import { NextRequest } from 'next/server';
 import { resolveGOScope, GO_CORS, goErr } from '@/lib/genspark-onboarding-api';
+import { loadMasters, validateScopeSelection, scopeLabel } from '@/lib/go-scope';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +27,7 @@ export async function GET(request: NextRequest) {
     const acks = await db.gOPolicyAck.findMany();
     const leaveRules = await db.leavePolicyRule.count();
     const attendanceRules = await db.attendancePolicyRule.count();
+    const masters = await loadMasters(db);
 
     const modules = [...new Set(policies.map(p => p.sourceModule))].map(m => ({
       module: m,
@@ -50,6 +52,9 @@ export async function GET(request: NextRequest) {
         return {
           id: p.id, name: p.name, version: p.version, status: p.status,
           sourceModule: p.sourceModule, appliesTo: p.appliesTo,
+          scope: p.scope,
+          scopeLabel: scopeLabel(p.scope, p.departmentName, p.designationName),
+          department: p.departmentName, designation: p.designationName,
           customFields: (p.customFieldsJson as Array<{ name: string; type: string; value: string }>) ?? [],
           inOnboardingPack: p.inOnboardingPack,
           updatedAt: p.updatedAt.toISOString(),
@@ -64,6 +69,9 @@ export async function GET(request: NextRequest) {
         needsAssignment: e.stagePolicy === 'pending',
       })),
       needsAssignmentCount: needsAssignment,
+      // employee-module masters (scope selectors)
+      departments: masters.departments,
+      designations: masters.designations,
     }, { headers: GO_CORS });
   } catch (err) {
     console.error('[go-config-policies GET]', err);
@@ -74,6 +82,7 @@ export async function GET(request: NextRequest) {
 interface Body {
   action: 'create_policy' | 'assign_policies' | 'set_status';
   name?: string; version?: string; appliesTo?: string; sourceModule?: string;
+  scope?: string; departmentId?: string; designationId?: string;
   customFields?: Array<{ name: string; type: string; value: string }>;
   employeeGoId?: string; policyIds?: string[];
   policyId?: string; status?: string;
@@ -88,11 +97,22 @@ export async function POST(request: NextRequest) {
 
     if (body.action === 'create_policy') {
       if (!body.name) return goErr('name is required');
+      // scope model — mirrors the training configuration workflow:
+      // general (all employees) / department / department + designation.
+      // When scope is general the department & designation are NOT used.
+      const scopeKind = body.scope || 'general';
+      const check = await validateScopeSelection(db, scopeKind, body.departmentId, body.designationId);
+      if (check.error) return goErr(check.error);
       const p = await db.gOPolicyItem.create({
         data: {
           name: body.name, version: body.version || 'v1.0',
-          appliesTo: body.appliesTo || 'All employees',
+          appliesTo: scopeLabel(scopeKind, check.department?.name, check.designation?.title),
           sourceModule: body.sourceModule || 'Custom',
+          scope: scopeKind,
+          departmentId: check.department?.id ?? null,
+          departmentName: check.department?.name ?? null,
+          designationId: check.designation?.id ?? null,
+          designationName: check.designation?.title ?? null,
           status: 'Active', inOnboardingPack: false,
           customFieldsJson: body.customFields ?? [],
         },

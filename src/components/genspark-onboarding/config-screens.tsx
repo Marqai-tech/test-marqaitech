@@ -29,14 +29,44 @@ const TEMPLATE_URL = '/api/genspark-onboarding/config/templates';
 const TRAINING_URL = '/api/genspark-onboarding/config/training';
 
 const SOURCE_MODULE_OPTS = ['Custom', 'Leave', 'Attendance', 'HR'];
-const TRAINING_CATEGORIES = ['Induction', 'Compliance', 'Role-specific', 'Safety', 'Company orientation'];
 const DURATION_OPTS = ['90 days', '60 days', '30 days', '180 days'];
 const PRIORITY_OPTS = ['10', '20', '30'];
 const COMPANY_ALL = 'Tech Globe (all)';
 const SEL_DEPT = 'Select department';
 const SEL_ROLE = 'Select role';
-const ADD_STD_TRAINING = 'Add standard training…';
-const ADD_ROLE_TRAINING = 'Add training to role…';
+
+// scope model — General (all employees) / Department / Department + Designation
+const SCOPE_OPTS = ['General', 'Department', 'Department + Designation'] as const;
+const SCOPE_VALUE: Record<string, string> = {
+  'General': 'general',
+  'Department': 'department',
+  'Department + Designation': 'designation',
+};
+const SCOPE_LABEL: Record<string, string> = {
+  general: 'General',
+  department: 'Department',
+  designation: 'Department + Designation',
+};
+
+interface GoFileBlob { name: string; mime: string; size: number; dataUrl: string }
+interface GoDeptRef { id: string; name: string }
+interface GoDesigRef { id: string; title: string; departmentId: string }
+
+/** Read a File as a base64 data URL (upload helper). */
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Designation options filtered by the selected department (employee module masters). */
+function desigOptsForDept(designations: GoDesigRef[], deptId: string | null): string[] {
+  const list = deptId ? designations.filter(x => x.departmentId === deptId) : designations;
+  return list.map(x => x.title);
+}
 
 const STAGE_TEXT: Record<string, string> = {
   pending: 'Policy assignment pending',
@@ -49,7 +79,9 @@ const STAGE_TEXT: Record<string, string> = {
 interface GoPolicyCustomField { name: string; type: string; value: string }
 interface GoPolicyRecord {
   id: string; name: string; version: string; status: string;
-  sourceModule: string; appliesTo: string; customFields: GoPolicyCustomField[];
+  sourceModule: string; appliesTo: string;
+  scope: string; scopeLabel: string; department: string | null; designation: string | null;
+  customFields: GoPolicyCustomField[];
   inOnboardingPack: boolean; updatedAt: string;
   assignedEmployees: number; acknowledged: number;
 }
@@ -66,6 +98,8 @@ interface GoPolicyConfigPayload {
   policies: GoPolicyRecord[];
   employees: GoPolicyEmployeeRow[];
   needsAssignmentCount: number;
+  departments: GoDeptRef[];
+  designations: GoDesigRef[];
 }
 
 // /api/genspark-onboarding/config/templates
@@ -74,38 +108,57 @@ interface GoTplTrainingRef { id: string | undefined; name: string | undefined; c
 interface GoTemplateRow {
   id: string; name: string; status: string; durationDays: number; priority: number;
   company: string; department: string; designation: string; employmentType: string;
+  scope: string; scopeLabel: string;
   taskCount: number; activeCount: number;
   policies: GoTplPolicyRef[]; trainings: GoTplTrainingRef[]; savedAt: string;
 }
-interface GoAvailablePolicy { id: string; name: string; version: string; sourceModule: string }
-interface GoAvailableTraining { id: string; name: string; category: string; duration: string; material: string | null; videoUrl: string | null }
+interface GoAvailablePolicy { id: string; name: string; version: string; sourceModule: string; scope: string; scopeLabel: string }
+interface GoAvailableTraining {
+  id: string; name: string; category: string; duration: string;
+  material: string | null; materialFile: GoFileBlob | null;
+  videoUrl: string | null; videoFile: GoFileBlob | null;
+  scope: string; scopeLabel: string;
+}
 interface GoTemplateConfigPayload {
   templates: GoTemplateRow[];
   availablePolicies: GoAvailablePolicy[];
   availableTrainings: GoAvailableTraining[];
-  departments: Array<{ id: string; name: string }>;
+  departments: GoDeptRef[];
+  designations: GoDesigRef[];
   companies: string[];
   employmentTypes: string[];
   kpis: { savedTemplates: number; policiesAvailable: number; trainingsAvailable: number };
 }
 
-// /api/genspark-onboarding/config/training
+// /api/genspark-onboarding/config/training — scope model payload
 interface GoTrainingItemRow {
-  id: string; name: string; category: string; duration: string;
-  material: string | null; videoUrl: string | null; status: string;
+  id: string; name: string; duration: string;
+  scope: string; scopeLabel: string;
+  department: string | null; designation: string | null;
+  material: string | null; materialFile: GoFileBlob | null;
+  videoUrl: string | null; videoFile: GoFileBlob | null;
+  status: string;
 }
-interface GoTrainingRef { id: string; name: string; category: string; duration: string }
-interface GoRoleNode { id: string; name: string; trainings: GoTrainingRef[] }
-interface GoDeptNode { id: string; name: string; standardTrainings: GoTrainingRef[]; roles: GoRoleNode[] }
-interface GoSelectionTraining { id: string; name: string; category: string; duration: string; kind: string }
+interface GoTrainingSelItem {
+  id: string; name: string; duration: string;
+  scope: string; scopeLabel: string;
+  material: string | null; materialFile: GoFileBlob | null;
+  videoUrl: string | null; videoFile: GoFileBlob | null;
+}
 interface GoTrainingSelection {
-  department: string | null; role: string | null;
-  standardTrainings: GoSelectionTraining[]; roleTrainings: GoSelectionTraining[]; total: number;
+  department: string | null;
+  designation: string | null;
+  trainings: GoTrainingSelItem[];
+  total: number;
 }
 interface GoTrainingConfigPayload {
-  kpis: { trainingItems: number; learningMaterials: number; selfLearningVideos: number; departments: number; roles: number };
+  kpis: {
+    trainingItems: number; generalItems: number; departmentScoped: number; designationScoped: number;
+    learningMaterials: number; selfLearningVideos: number; departments: number; designations: number;
+  };
   library: GoTrainingItemRow[];
-  tree: GoDeptNode[];
+  departments: GoDeptRef[];
+  designations: GoDesigRef[];
   selection: GoTrainingSelection | null;
 }
 
@@ -165,10 +218,12 @@ export function GOConfigPolicyScreen() {
   const [checked, setChecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // create-custom-policy form
+  // create-custom-policy form (scope model: General / Department / Dept + Designation)
   const [cfName, setCfName] = useState('');
   const [cfVersion, setCfVersion] = useState('');
-  const [cfApplies, setCfApplies] = useState('');
+  const [cfScope, setCfScope] = useState<string>('General');
+  const [cfDept, setCfDept] = useState('');
+  const [cfDesig, setCfDesig] = useState('');
   const [cfModule, setCfModule] = useState('Custom');
   const [cfFieldName, setCfFieldName] = useState('');
   const [cfFieldValue, setCfFieldValue] = useState('');
@@ -201,13 +256,22 @@ export function GOConfigPolicyScreen() {
 
   const createPolicy = async () => {
     if (!cfName.trim()) { bad('Policy name is required'); return; }
+    const scopeVal = SCOPE_VALUE[cfScope] ?? 'general';
+    const deptId = scopeVal === 'general' ? '' : (d0.departments.find(x => x.name === cfDept)?.id ?? '');
+    const desigId = scopeVal === 'designation'
+      ? (d0.designations.find(x => x.departmentId === deptId && x.title === cfDesig)?.id ?? '')
+      : '';
+    if (scopeVal !== 'general' && !deptId) { bad('Select a department'); return; }
+    if (scopeVal === 'designation' && !desigId) { bad('Select a designation'); return; }
     setBusy(true);
     try {
       await goPost(POLICY_URL, {
         action: 'create_policy',
         name: cfName.trim(),
         version: cfVersion.trim() || 'v1.0',
-        appliesTo: cfApplies.trim() || 'All employees',
+        scope: scopeVal,
+        departmentId: deptId || undefined,
+        designationId: desigId || undefined,
         sourceModule: cfModule,
         customFields: cfFieldName.trim()
           ? [{ name: cfFieldName.trim(), type: 'Text', value: cfFieldValue.trim() }]
@@ -215,7 +279,7 @@ export function GOConfigPolicyScreen() {
       });
       ok('Custom policy created');
       setCreateOpen(false);
-      setCfName(''); setCfVersion(''); setCfApplies(''); setCfFieldName(''); setCfFieldValue('');
+      setCfName(''); setCfVersion(''); setCfScope('General'); setCfDept(''); setCfDesig(''); setCfFieldName(''); setCfFieldValue('');
       void api.reload();
     } catch (e) {
       bad(e instanceof Error ? e.message : 'Failed to create policy');
@@ -241,6 +305,10 @@ export function GOConfigPolicyScreen() {
     );
   }
   const d = api.data;
+  const d0 = d;
+  const cfScopeVal = SCOPE_VALUE[cfScope] ?? 'general';
+  const cfDeptId = cfDept ? d0.departments.find(x => x.name === cfDept)?.id ?? null : null;
+  const cfDesigOpts = desigOptsForDept(d0.designations, cfDeptId);
 
   const lowerQ = q.trim().toLowerCase();
   const filtered = d.policies.filter(p =>
@@ -536,12 +604,32 @@ export function GOConfigPolicyScreen() {
           <Fld label="Version">
             <input className="inp" placeholder="v1.0" value={cfVersion} onChange={e => setCfVersion(e.target.value)} />
           </Fld>
-          <Fld label="Applies to">
-            <input className="inp" placeholder="All employees" value={cfApplies} onChange={e => setCfApplies(e.target.value)} />
-          </Fld>
           <Fld label="Source module">
             <Sel opts={SOURCE_MODULE_OPTS} value={cfModule} onChange={setCfModule} />
           </Fld>
+          <div className="sm:col-span-2">
+            <Fld label="Applies to (scope)" hint="General shows for all departments; Department / Department + Designation scope it to that selection">
+              <Seg items={[...SCOPE_OPTS]} value={cfScope} onChange={v => { setCfScope(v); setCfDesig(''); }} />
+            </Fld>
+          </div>
+          {cfScopeVal !== 'general' && (
+            <Fld label="Department *" hint="From the Employee module masters">
+              <Sel
+                opts={[SEL_DEPT, ...d0.departments.map(x => x.name)]}
+                value={cfDept || SEL_DEPT}
+                onChange={v => { setCfDept(v === SEL_DEPT ? '' : v); setCfDesig(''); }}
+              />
+            </Fld>
+          )}
+          {cfScopeVal === 'designation' && (
+            <Fld label="Designation *" hint={cfDept ? `Designations of ${cfDept}` : 'Select a department first'}>
+              <Sel
+                opts={[SEL_ROLE, ...cfDesigOpts]}
+                value={cfDesig || SEL_ROLE}
+                onChange={v => setCfDesig(v === SEL_ROLE ? '' : v)}
+              />
+            </Fld>
+          )}
         </div>
         <p className="section-t" style={{ marginTop: 16 }}>Custom field</p>
         <div className="g grid-cols-1 sm:grid-cols-2">
@@ -567,9 +655,10 @@ export function GOConfigTemplateScreen() {
   const [tplFilter, setTplFilter] = useState('All');
   const [busy, setBusy] = useState(false);
 
-  // wizard state (step 1)
+  // wizard state (step 1) — scope model: General / Department / Dept + Designation
   const [wName, setWName] = useState('');
-  const [wDept, setWDept] = useState('Any');
+  const [wScope, setWScope] = useState<string>('General');
+  const [wDept, setWDept] = useState('');
   const [wDesig, setWDesig] = useState('');
   const [wEmpType, setWEmpType] = useState('');
   const [wDuration, setWDuration] = useState(DURATION_OPTS[0]);
@@ -578,10 +667,9 @@ export function GOConfigTemplateScreen() {
   // wizard state (steps 2 + 3)
   const [wPolicyIds, setWPolicyIds] = useState<string[]>([]);
   const [wTrainingIds, setWTrainingIds] = useState<string[]>([]);
-  // step-3 "create training item" mini modal
+  // step-3 "create training item" mini modal (scope-aware)
   const [miniOpen, setMiniOpen] = useState(false);
   const [miniName, setMiniName] = useState('');
-  const [miniCategory, setMiniCategory] = useState(TRAINING_CATEGORIES[0]);
   const [miniDuration, setMiniDuration] = useState('');
 
   if (api.error) {
@@ -602,10 +690,12 @@ export function GOConfigTemplateScreen() {
   }
   const d = api.data;
 
+  const wScopeVal = SCOPE_VALUE[wScope] ?? 'general';
+  const wDeptId = wDept ? d.departments.find(x => x.name === wDept)?.id ?? null : null;
+  const wDesigOpts = desigOptsForDept(d.designations, wDeptId);
+
   // option lists (data-driven, with the current value always selectable so
   // "New from this" can prefill values outside the default lists)
-  const deptVal = wDept || 'Any';
-  const deptOpts = [...new Set(['Any', ...d.departments.map(x => x.name), deptVal])];
   const empTypeVal = wEmpType || d.employmentTypes[0] || 'Full-time';
   const empTypeOpts = [...new Set([...d.employmentTypes, empTypeVal])];
   const durationOpts = [...new Set([...DURATION_OPTS, wDuration])];
@@ -622,7 +712,8 @@ export function GOConfigTemplateScreen() {
 
   const resetWizard = () => {
     setWName('');
-    setWDept('Any');
+    setWScope('General');
+    setWDept('');
     setWDesig('');
     setWEmpType('');
     setWDuration(DURATION_OPTS[0]);
@@ -634,7 +725,8 @@ export function GOConfigTemplateScreen() {
 
   const prefillFrom = (t: GoTemplateRow) => {
     setWName(`${t.name} (Copy)`);
-    setWDept(t.department || 'Any');
+    setWScope(SCOPE_LABEL[t.scope] ?? 'General');
+    setWDept(t.department && t.department !== 'Any' ? t.department : '');
     setWDesig(t.designation ?? '');
     setWEmpType(t.employmentType ?? '');
     setWDuration(`${t.durationDays} days`);
@@ -652,16 +744,24 @@ export function GOConfigTemplateScreen() {
       bad('Select at least one policy or training item.');
       return;
     }
+    const scopeVal = SCOPE_VALUE[wScope] ?? 'general';
+    const deptId = scopeVal === 'general' ? '' : wDeptId ?? '';
+    const desigId = scopeVal === 'designation'
+      ? (d.designations.find(x => x.departmentId === deptId && x.title === wDesig)?.id ?? '')
+      : '';
+    if (scopeVal !== 'general' && !deptId) { bad('Select a department.'); return; }
+    if (scopeVal === 'designation' && !desigId) { bad('Select a designation.'); return; }
     setBusy(true);
     try {
       await goPost(TEMPLATE_URL, {
         action: 'save_template',
         name,
+        scope: scopeVal,
+        departmentId: deptId || undefined,
+        designationId: desigId || undefined,
         durationDays: parseInt(wDuration, 10) || 90,
         priority: parseInt(wPriority, 10) || 10,
         company: companyVal,
-        department: deptVal,
-        designation: wDesig.trim(),
         employmentType: empTypeVal,
         policyIds: wPolicyIds,
         trainingIds: wTrainingIds,
@@ -705,15 +805,25 @@ export function GOConfigTemplateScreen() {
 
   const createTrainingItem = async () => {
     if (!miniName.trim()) { bad('Enter a training name.'); return; }
+    // the mini-create inherits the wizard's own scope selection
+    const scopeVal = SCOPE_VALUE[wScope] ?? 'general';
+    const deptId = scopeVal === 'general' ? '' : wDeptId ?? '';
+    const desigId = scopeVal === 'designation'
+      ? (d.designations.find(x => x.departmentId === deptId && x.title === wDesig)?.id ?? '')
+      : '';
+    if (scopeVal !== 'general' && !deptId) { bad('Select a department in step 1 first.'); return; }
+    if (scopeVal === 'designation' && !desigId) { bad('Select a designation in step 1 first.'); return; }
     setBusy(true);
     try {
       await goPost(TRAINING_URL, {
         action: 'create_training',
         name: miniName.trim(),
-        category: miniCategory,
+        scope: scopeVal,
+        departmentId: deptId || undefined,
+        designationId: desigId || undefined,
         duration: miniDuration.trim(),
       });
-      ok('Training item created');
+      ok('Training item created — select it in the list');
       setMiniOpen(false);
       setMiniName('');
       setMiniDuration('');
@@ -862,12 +972,29 @@ export function GOConfigTemplateScreen() {
                   <input className="inp" placeholder="e.g., Developer Onboarding" value={wName} onChange={e => setWName(e.target.value)} />
                 </Fld>
               </div>
-              <Fld label="Department">
-                <Sel opts={deptOpts} value={deptVal} onChange={setWDept} />
-              </Fld>
-              <Fld label="Designation">
-                <input className="inp" placeholder="e.g., Senior Developer" value={wDesig} onChange={e => setWDesig(e.target.value)} />
-              </Fld>
+              <div className="md:col-span-2">
+                <Fld label="Applies to (scope) *" hint="General templates show for every department & designation; Department / Department + Designation match only that selection">
+                  <Seg items={[...SCOPE_OPTS]} value={wScope} onChange={v => { setWScope(v); setWDesig(''); }} />
+                </Fld>
+              </div>
+              {wScopeVal !== 'general' && (
+                <Fld label="Department *" hint="From the Employee module masters">
+                  <Sel
+                    opts={[SEL_DEPT, ...d.departments.map(x => x.name)]}
+                    value={wDept || SEL_DEPT}
+                    onChange={v => { setWDept(v === SEL_DEPT ? '' : v); setWDesig(''); }}
+                  />
+                </Fld>
+              )}
+              {wScopeVal === 'designation' && (
+                <Fld label="Designation *" hint={wDept ? `Designations of ${wDept}` : 'Select a department first'}>
+                  <Sel
+                    opts={[SEL_ROLE, ...wDesigOpts]}
+                    value={wDesig || SEL_ROLE}
+                    onChange={v => setWDesig(v === SEL_ROLE ? '' : v)}
+                  />
+                </Fld>
+              )}
               <Fld label="Employment type">
                 <Sel opts={empTypeOpts} value={empTypeVal} onChange={setWEmpType} />
               </Fld>
@@ -1027,9 +1154,11 @@ export function GOConfigTemplateScreen() {
           <input className="inp" placeholder="e.g., Secure coding introduction" value={miniName} onChange={e => setMiniName(e.target.value)} />
         </Fld>
         <div className="g grid-cols-1 sm:grid-cols-2" style={{ marginTop: 12 }}>
-          <Fld label="Category">
-            <Sel opts={TRAINING_CATEGORIES} value={miniCategory} onChange={setMiniCategory} />
-          </Fld>
+          <div className="sm:col-span-2">
+            <span className="tag" title="Inherited from step 1">
+              Scope: {wScope}{wScopeVal !== 'general' && wDept ? ` · ${wDept}` : ''}{wScopeVal === 'designation' && wDesig ? ` · ${wDesig}` : ''}
+            </span>
+          </div>
           <Fld label="Duration">
             <input className="inp" placeholder="e.g., 45 minutes" value={miniDuration} onChange={e => setMiniDuration(e.target.value)} />
           </Fld>
@@ -1042,57 +1171,121 @@ export function GOConfigTemplateScreen() {
 // ════════════════════════════════════════════════════════════════════
 // 3 · TRAINING & INDUCTION SETTINGS (layered model)
 // ════════════════════════════════════════════════════════════════════
+// 3 · TRAINING & INDUCTION SETTINGS (scope model)
+// ════════════════════════════════════════════════════════════════════
 export function GOConfigTrainingScreen() {
   const api = useGoApi<GoTrainingConfigPayload>(TRAINING_URL);
 
+  // create-training form — scope model + uploads
   const [createOpen, setCreateOpen] = useState(false);
   const [ctName, setCtName] = useState('');
-  const [ctCategory, setCtCategory] = useState(TRAINING_CATEGORIES[0]);
+  const [ctScope, setCtScope] = useState<string>('General');
+  const [ctDept, setCtDept] = useState('');
+  const [ctDesig, setCtDesig] = useState('');
   const [ctDuration, setCtDuration] = useState('');
-  const [ctMaterial, setCtMaterial] = useState('');
-  const [ctVideo, setCtVideo] = useState('');
+  const [ctMaterialFile, setCtMaterialFile] = useState<GoFileBlob | null>(null);
+  const [ctMaterialLink, setCtMaterialLink] = useState('');
+  const [ctVideoFile, setCtVideoFile] = useState<GoFileBlob | null>(null);
+  const [ctVideoLink, setCtVideoLink] = useState('');
+  const [uploading, setUploading] = useState(false);
 
-  // blocks 2 + 3 — selected department + role
-  const [deptName, setDeptName] = useState('');
-  const [selRoleName, setSelRoleName] = useState('');
-  const [addStd, setAddStd] = useState(ADD_STD_TRAINING);
-  const [addRoleTr, setAddRoleTr] = useState(ADD_ROLE_TRAINING);
-  const [newRoleName, setNewRoleName] = useState('');
-
-  // block 4 — selection preview (department + role → auto-fetch)
+  // selection preview (department + designation → auto-fetch)
   const [pvDeptName, setPvDeptName] = useState('');
-  const [pvRoleName, setPvRoleName] = useState('');
+  const [pvDesigName, setPvDesigName] = useState('');
 
-  const [catFilter, setCatFilter] = useState('All');
+  const [scopeFilter, setScopeFilter] = useState('All');
   const [busy, setBusy] = useState(false);
 
-  // the preview query is built from state: when department or role is
-  // missing the base URL is used; when both are set the selection is
-  // fetched automatically for that combination.
-  const treeNow = api.data?.tree ?? [];
-  const pvDept = treeNow.find(t => t.name === pvDeptName) ?? null;
+  const pickMaterial = async (file: File | null) => {
+    if (!file) { setCtMaterialFile(null); return; }
+    if (file.size > 10 * 1024 * 1024) { bad('Material file too large — max 10MB'); return; }
+    setUploading(true);
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setCtMaterialFile({ name: file.name, mime: file.type || 'application/octet-stream', size: file.size, dataUrl });
+    } catch (e) {
+      bad(e instanceof Error ? e.message : 'Could not read the file');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const pickVideo = async (file: File | null) => {
+    if (!file) { setCtVideoFile(null); return; }
+    if (file.size > 25 * 1024 * 1024) { bad('Video file too large — max 25MB'); return; }
+    setUploading(true);
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setCtVideoFile({ name: file.name, mime: file.type || 'video/mp4', size: file.size, dataUrl });
+    } catch (e) {
+      bad(e instanceof Error ? e.message : 'Could not read the video');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // selection preview URL — built from the (possibly still loading) base
+  // data so the hook runs unconditionally before any early return.
+  const baseData = api.data;
+  const pvDept = baseData?.departments.find(x => x.name === pvDeptName) ?? null;
   const pvDeptId = pvDept?.id ?? '';
-  const pvRoleId = pvDept?.roles.find(r => r.name === pvRoleName)?.id ?? '';
-  const selUrl = pvDeptId && pvRoleId
-    ? `${TRAINING_URL}?departmentId=${encodeURIComponent(pvDeptId)}&roleId=${encodeURIComponent(pvRoleId)}`
+  const pvDesig = pvDeptId && baseData
+    ? baseData.designations.find(x => x.departmentId === pvDeptId && x.title === pvDesigName) ?? null
+    : null;
+  const selUrl = pvDeptId
+    ? `${TRAINING_URL}?departmentId=${encodeURIComponent(pvDeptId)}${pvDesig ? `&designationId=${encodeURIComponent(pvDesig.id)}` : ''}`
     : TRAINING_URL;
   const selApi = useGoApi<GoTrainingConfigPayload>(selUrl);
 
+  if (api.error) {
+    return (
+      <GoScope>
+        <PH title="Training & Induction Settings" desc="Create trainings by department, designation, or general for all employees — with uploaded material and video." />
+        <ErrCard msg={api.error} onRetry={() => void api.reload()} />
+      </GoScope>
+    );
+  }
+  if (!api.data) {
+    return (
+      <GoScope>
+        <PH title="Training & Induction Settings" desc="Create trainings by department, designation, or general for all employees — with uploaded material and video." />
+        <LoadCard msg="Loading training & induction settings…" />
+      </GoScope>
+    );
+  }
+  const d = api.data;
+
+  const ctScopeVal = SCOPE_VALUE[ctScope] ?? 'general';
+  const ctDeptId = ctDept ? d.departments.find(x => x.name === ctDept)?.id ?? null : null;
+  const ctDesigOpts = desigOptsForDept(d.designations, ctDeptId);
+
   const createTraining = async () => {
     if (!ctName.trim()) { bad('Enter a training name.'); return; }
+    const scopeVal = SCOPE_VALUE[ctScope] ?? 'general';
+    const deptId = scopeVal === 'general' ? '' : ctDeptId ?? '';
+    const desigId = scopeVal === 'designation'
+      ? (d.designations.find(x => x.departmentId === deptId && x.title === ctDesig)?.id ?? '')
+      : '';
+    if (scopeVal !== 'general' && !deptId) { bad('Select a department.'); return; }
+    if (scopeVal === 'designation' && !desigId) { bad('Select a designation.'); return; }
     setBusy(true);
     try {
       await goPost(TRAINING_URL, {
         action: 'create_training',
         name: ctName.trim(),
-        category: ctCategory,
+        scope: scopeVal,
+        departmentId: deptId || undefined,
+        designationId: desigId || undefined,
         duration: ctDuration.trim(),
-        material: ctMaterial.trim() || null,
-        videoUrl: ctVideo.trim() || null,
+        materialFile: ctMaterialFile ?? undefined,
+        material: ctMaterialLink.trim() || undefined,
+        videoFile: ctVideoFile ?? undefined,
+        videoUrl: ctVideoLink.trim() || undefined,
       });
       ok('Training item created');
       setCreateOpen(false);
-      setCtName(''); setCtDuration(''); setCtMaterial(''); setCtVideo('');
+      setCtName(''); setCtScope('General'); setCtDept(''); setCtDesig(''); setCtDuration('');
+      setCtMaterialFile(null); setCtMaterialLink(''); setCtVideoFile(null); setCtVideoLink('');
       void api.reload();
       void selApi.reload();
     } catch (e) {
@@ -1102,462 +1295,302 @@ export function GOConfigTrainingScreen() {
     }
   };
 
-  if (api.error) {
-    return (
-      <GoScope>
-        <PH title="Training & Induction Settings" desc="Create reusable training items with learning materials and self-learning video links." />
-        <ErrCard msg={api.error} onRetry={() => void api.reload()} />
-      </GoScope>
-    );
-  }
-  if (!api.data) {
-    return (
-      <GoScope>
-        <PH title="Training & Induction Settings" desc="Create reusable training items with learning materials and self-learning video links." />
-        <LoadCard msg="Loading training & induction settings…" />
-      </GoScope>
-    );
-  }
-  const d = api.data;
-
-  const tree = d.tree;
-  const dept = tree.find(t => t.name === deptName) ?? null;
-  const selRole = dept?.roles.find(r => r.name === selRoleName) ?? null;
-
-  const unassigned = dept
-    ? d.library.filter(l => !dept.standardTrainings.some(t => t.id === l.id))
-    : [];
-  const addStdTarget = addStd === ADD_STD_TRAINING ? null : unassigned.find(u => u.name === addStd) ?? null;
-
-  const roleUnassigned = selRole
-    ? d.library.filter(l => !selRole.trainings.some(t => t.id === l.id))
-    : [];
-  const roleAddTarget = addRoleTr === ADD_ROLE_TRAINING ? null : roleUnassigned.find(u => u.name === addRoleTr) ?? null;
-
-  const libCats = [...new Set(d.library.map(l => l.category))].sort();
-  const segItems = ['All', ...libCats];
-  const catVal = segItems.includes(catFilter) ? catFilter : 'All';
-  const shownLibrary = catVal === 'All' ? d.library : d.library.filter(l => l.category === catVal);
-
-  const pvBoth = pvDeptName !== '' && pvRoleName !== '';
-  const selection = selApi.data?.selection ?? null;
-  const selRows = selection ? [...selection.standardTrainings, ...selection.roleTrainings] : [];
-
-  // shared mutation runner — reloads the tree AND the selection preview
-  const run = async (body: Record<string, unknown>, msg: string): Promise<boolean> => {
+  const removeTraining = async (id: string, name: string) => {
     setBusy(true);
     try {
-      await goPost(TRAINING_URL, body);
-      ok(msg);
+      await goPost(TRAINING_URL, { action: 'delete_training', trainingItemId: id });
+      ok(`Training "${name}" deleted`);
       void api.reload();
       void selApi.reload();
-      return true;
     } catch (e) {
-      bad(e instanceof Error ? e.message : 'Action failed');
-      return false;
+      bad(e instanceof Error ? e.message : 'Failed to delete training');
     } finally {
       setBusy(false);
     }
   };
 
-  const addDeptTraining = async () => {
-    if (!dept || !addStdTarget) return;
-    const done = await run(
-      { action: 'assign_dept_training', departmentId: dept.id, trainingItemId: addStdTarget.id },
-      `Training "${addStdTarget.name}" added to ${dept.name}`,
-    );
-    if (done) setAddStd(ADD_STD_TRAINING);
-  };
-
-  const removeDeptTraining = async (itemId: string) => {
-    if (!dept) return;
-    const t = dept.standardTrainings.find(x => x.id === itemId);
-    await run(
-      { action: 'remove_dept_training', departmentId: dept.id, trainingItemId: itemId },
-      `Training "${t?.name ?? itemId}" removed from ${dept.name}`,
-    );
-  };
-
-  const addRole = async () => {
-    const roleName = newRoleName.trim();
-    if (!dept || !roleName) { bad('Enter a role name first'); return; }
-    const done = await run(
-      { action: 'add_role', departmentId: dept.id, roleName },
-      `Role "${roleName}" added to ${dept.name}`,
-    );
-    if (done) {
-      setNewRoleName('');
-      setSelRoleName(roleName);
+  const toggleStatus = async (row: GoTrainingItemRow) => {
+    const status = row.status === 'Active' ? 'Inactive' : 'Active';
+    try {
+      await goPost(TRAINING_URL, { action: 'set_status', trainingItemId: row.id, status });
+      ok(`Training "${row.name}" set to ${status.toLowerCase()}`);
+      void api.reload();
+    } catch (e) {
+      bad(e instanceof Error ? e.message : 'Failed to update training');
     }
   };
 
-  const removeRole = async (role: GoRoleNode) => {
-    if (!dept) return;
-    const done = await run(
-      { action: 'remove_role', roleId: role.id },
-      `Role "${role.name}" removed from ${dept.name}`,
-    );
-    if (done && selRoleName === role.name) setSelRoleName('');
-  };
+  const shownLibrary = scopeFilter === 'All'
+    ? d.library
+    : d.library.filter(l => SCOPE_LABEL[l.scope] === scopeFilter || (scopeFilter === 'General' && l.scope === 'general'));
 
-  const addRoleTraining = async () => {
-    if (!selRole || !roleAddTarget) return;
-    const done = await run(
-      { action: 'assign_role_training', roleId: selRole.id, trainingItemId: roleAddTarget.id },
-      `Training "${roleAddTarget.name}" assigned to role "${selRole.name}"`,
-    );
-    if (done) setAddRoleTr(ADD_ROLE_TRAINING);
-  };
-
-  const removeRoleTraining = async (itemId: string) => {
-    if (!selRole) return;
-    const t = selRole.trainings.find(x => x.id === itemId);
-    await run(
-      { action: 'remove_role_training', roleId: selRole.id, trainingItemId: itemId },
-      `Training "${t?.name ?? itemId}" removed from role "${selRole.name}"`,
-    );
-  };
-
-  const deptOpts = [SEL_DEPT, ...tree.map(t => t.name)];
-  const pvRoleOpts = [SEL_ROLE, ...(pvDept?.roles.map(r => r.name) ?? [])];
+  const selection = selApi.data?.selection ?? null;
+  const selRows = selection?.trainings ?? [];
 
   return (
     <GoScope>
       <PH
         title="Training & Induction Settings"
-        desc="Create reusable training items with learning materials and self-learning video links."
+        desc="Create trainings by department, designation, or general for all employees — with uploaded material and video."
         acts={
           <button type="button" className="btn primary" onClick={() => setCreateOpen(true)}>
             + Create training
           </button>
         }
       />
-      <p className="muted" style={{ marginBottom: 16, fontSize: 12.5, maxWidth: 720 }}>
-        Saved items become available in Template Configuration. Department standard trainings and
-        role-specific trainings feed Start Onboarding and Training & Induction.
-      </p>
 
-      <div className="g grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
-        <Kpi l="Training items" v={d.kpis.trainingItems} f="In the training library" />
-        <Kpi l="Learning materials" v={d.kpis.learningMaterials} f="Items with a document" />
-        <Kpi l="Self-learning videos" v={d.kpis.selfLearningVideos} f="Items with a video link" />
-        <Kpi l="Departments" v={d.kpis.departments} f="Live from the company module" />
-        <Kpi l="Roles" v={d.kpis.roles} f="Role-specific training layers" />
-      </div>
+      <section aria-label="Training library overview">
+        <div className="g grid-cols-2 lg:grid-cols-4">
+          <Kpi l="Training items" v={d.kpis.trainingItems} f="Active items in the library" />
+          <Kpi l="General (all employees)" v={d.kpis.generalItems} f="Same for every department" />
+          <Kpi l="Department-scoped" v={d.kpis.departmentScoped} f={`Across ${d.kpis.departments} departments`} />
+          <Kpi l="Dept + designation" v={d.kpis.designationScoped} f={`${d.kpis.designations} designations available`} />
+        </div>
+      </section>
 
-      <div className="col" style={{ gap: 16, marginTop: 16 }}>
-        {/* Block 1 — training library */}
-        <Card
-          title="Training library"
-          sub="Items available to templates, departments and roles"
-          np
-          acts={
-            segItems.length > 1 ? (
-              <div style={{ overflowX: 'auto', maxWidth: '100%' }}>
-                <Seg items={segItems} value={catVal} onChange={setCatFilter} />
-              </div>
-            ) : undefined
-          }
-        >
-          {shownLibrary.length > 0 ? (
-            <div className="tbl-wrap" style={{ maxHeight: 420 }}>
+      <Card
+        className="mt16"
+        title="Training library"
+        sub={`${shownLibrary.length} of ${d.library.length} items · departments & designations come from the Employee module`}
+        np
+      >
+        <div style={{ padding: '12px 16px 0' }}>
+          <Filters>
+            <Seg
+              items={['All', 'General', 'Department', 'Department + Designation']}
+              value={scopeFilter}
+              onChange={setScopeFilter}
+            />
+            <span className="muted" style={{ fontSize: 12 }}>
+              {d.kpis.learningMaterials} materials · {d.kpis.selfLearningVideos} videos
+            </span>
+          </Filters>
+        </div>
+        {shownLibrary.length > 0 ? (
+          <div className="tbl-wrap" style={{ maxHeight: 460 }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Training</th>
+                  <th>Applies to</th>
+                  <th>Duration</th>
+                  <th>Material</th>
+                  <th>Video</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shownLibrary.map(l => (
+                  <tr key={l.id}>
+                    <td><b style={{ fontWeight: 500 }}>{l.name}</b></td>
+                    <td>
+                      <span className="tag">{l.scope === 'general' ? 'General' : l.scope === 'department' ? 'Department' : 'Dept + Desig'}</span>
+                      {l.scope !== 'general' && (
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                          {[l.department, l.designation].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="muted">{l.duration || '—'}</td>
+                    <td>
+                      {l.materialFile ? (
+                        <a className="link" href={l.materialFile.dataUrl} download={l.materialFile.name} title={`Download ${l.materialFile.name}`}>
+                          {l.materialFile.name.length > 22 ? l.materialFile.name.slice(0, 20) + '…' : l.materialFile.name} ↓
+                        </a>
+                      ) : l.material ? <span className="muted" style={{ fontSize: 12 }}>{l.material}</span> : <span className="faint">—</span>}
+                    </td>
+                    <td>
+                      {l.videoFile ? (
+                        <a className="link" href={l.videoFile.dataUrl} download={l.videoFile.name} title={`Download ${l.videoFile.name}`}>Video ↓</a>
+                      ) : l.videoUrl ? (
+                        <a className="link" href={l.videoUrl} target="_blank" rel="noopener noreferrer">Video ↗</a>
+                      ) : (
+                        <span className="faint">—</span>
+                      )}
+                    </td>
+                    <td><Badge s={l.status} /></td>
+                    <td>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button type="button" className="btn sm ghost" onClick={() => void toggleStatus(l)}>
+                          {l.status === 'Active' ? 'Deactivate' : 'Activate'}
+                        </button>
+                        <button type="button" className="btn sm ghost" disabled={busy} onClick={() => void removeTraining(l.id, l.name)}>
+                          Delete
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty">No training items in this scope yet.</div>
+        )}
+      </Card>
+
+      <Card
+        className="mt16"
+        title="Selection preview — trainings that load for an employee"
+        sub="Pick a department (+ designation) — these trainings are fetched automatically in Start Onboarding"
+        np
+      >
+        <div style={{ padding: '14px 16px 0' }}>
+          <div className="g grid-cols-1 md:grid-cols-2">
+            <Fld label="Department" hint="From the Employee module masters">
+              <Sel
+                opts={[SEL_DEPT, ...d.departments.map(x => x.name)]}
+                value={pvDeptName || SEL_DEPT}
+                onChange={v => { setPvDeptName(v === SEL_DEPT ? '' : v); setPvDesigName(''); }}
+              />
+            </Fld>
+            <Fld label="Designation" hint="Scoped trainings for this department + designation">
+              <Sel
+                opts={[SEL_ROLE, ...desigOptsForDept(d.designations, pvDeptId)]}
+                value={pvDesigName || SEL_ROLE}
+                onChange={v => setPvDesigName(v === SEL_ROLE ? '' : v)}
+              />
+            </Fld>
+          </div>
+          <p className="faint" style={{ fontSize: 11.5, marginTop: 8 }}>
+            General trainings + department trainings{pvDesigName ? ' + designation trainings' : ''} resolve for
+            {pvDeptName ? ` ${pvDeptName}${pvDesigName ? ` · ${pvDesigName}` : ''}` : ' the selection above'}.
+          </p>
+        </div>
+        {selApi.data && (
+          <div className="tbl-wrap" style={{ maxHeight: 300 }}>
+            {selRows.length > 0 ? (
               <table className="tbl">
                 <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Category</th>
-                    <th>Duration</th>
-                    <th>Material</th>
-                    <th>Video</th>
-                    <th>Status</th>
-                  </tr>
+                  <tr><th>Training</th><th>Applies to</th><th>Duration</th><th>Material</th><th>Video</th></tr>
                 </thead>
                 <tbody>
-                  {shownLibrary.map(l => (
-                    <tr key={l.id}>
-                      <td><b style={{ fontWeight: 500 }}>{l.name}</b></td>
-                      <td><span className="tag">{l.category}</span></td>
-                      <td>{l.duration || <span className="faint">—</span>}</td>
-                      <td className="mono" style={{ fontSize: 12 }}>{l.material || <span className="faint">—</span>}</td>
+                  {selRows.map(t => (
+                    <tr key={t.id}>
+                      <td><b style={{ fontWeight: 500 }}>{t.name}</b></td>
+                      <td><span className="tag">{t.scopeLabel}</span></td>
+                      <td className="muted">{t.duration || '—'}</td>
                       <td>
-                        {l.videoUrl
-                          ? <a className="link" href={l.videoUrl} target="_blank" rel="noopener noreferrer">Video ↗</a>
-                          : <span className="faint">—</span>}
+                        {t.materialFile ? (
+                          <a className="link" href={t.materialFile.dataUrl} download={t.materialFile.name}>Material ↓</a>
+                        ) : t.material ? <span className="muted" style={{ fontSize: 12 }}>{t.material}</span> : <span className="faint">—</span>}
                       </td>
-                      <td><Badge s={l.status} /></td>
+                      <td>
+                        {t.videoFile ? (
+                          <a className="link" href={t.videoFile.dataUrl} download={t.videoFile.name}>Video ↓</a>
+                        ) : t.videoUrl ? (
+                          <a className="link" href={t.videoUrl} target="_blank" rel="noopener noreferrer">Video ↗</a>
+                        ) : <span className="faint">—</span>}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </div>
-          ) : (
-            <div className="empty">
-              {d.library.length === 0
-                ? 'No training items yet — create the first one with "Create training".'
-                : 'No training items in this category.'}
-            </div>
-          )}
-        </Card>
-
-        {/* Block 2 — department standard trainings */}
-        <Card title="Department trainings" sub="Standard trainings for everyone joining the department">
-          <div className="row" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
-            <Sel
-              opts={deptOpts}
-              value={deptName || SEL_DEPT}
-              onChange={v => {
-                setDeptName(v === SEL_DEPT ? '' : v);
-                setSelRoleName('');
-                setAddRoleTr(ADD_ROLE_TRAINING);
-              }}
-              style={{ maxWidth: 280 }}
-            />
-            {dept && (
-              <span className="tag">
-                {dept.roles.length} roles · {dept.standardTrainings.length} standard trainings
-              </span>
-            )}
-          </div>
-          {!dept ? (
-            <div className="empty">Select a department to view and manage its standard trainings.</div>
-          ) : (
-            <>
-              <p className="section-t">Standard trainings · {dept.name}</p>
-              {dept.standardTrainings.length === 0 ? (
-                <span className="faint" style={{ fontSize: 12.5 }}>
-                  No standard trainings assigned to this department yet.
-                </span>
-              ) : (
-                <div className="row" style={{ flexWrap: 'wrap' }}>
-                  {dept.standardTrainings.map(t => (
-                    <span className="tag" key={t.id}>
-                      {t.name}
-                      <button
-                        type="button"
-                        className="link"
-                        style={{ marginLeft: 6, fontWeight: 600 }}
-                        aria-label={`Remove ${t.name} from ${dept.name}`}
-                        disabled={busy}
-                        onClick={() => void removeDeptTraining(t.id)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-              <div className="row mt12" style={{ flexWrap: 'wrap' }}>
-                <Sel
-                  opts={[ADD_STD_TRAINING, ...unassigned.map(u => u.name)]}
-                  value={addStd}
-                  onChange={setAddStd}
-                  style={{ maxWidth: 300 }}
-                />
-                <button type="button" className="btn" disabled={!addStdTarget || busy} onClick={() => void addDeptTraining()}>
-                  Add training
-                </button>
-                {unassigned.length === 0 && (
-                  <span className="faint" style={{ fontSize: 11.5 }}>All library items are already assigned.</span>
-                )}
-              </div>
-            </>
-          )}
-        </Card>
-
-        {/* Block 3 — roles & role-specific trainings */}
-        <Card
-          title="Roles & role-specific trainings"
-          sub="Each role in the department gets its own trainings, different from other roles"
-        >
-          {!dept ? (
-            <div className="empty">Select a department above — its roles and role-specific trainings are managed here.</div>
-          ) : (
-            <>
-              <p className="section-t">Roles · {dept.name}</p>
-              {dept.roles.length === 0 ? (
-                <span className="faint" style={{ fontSize: 12.5 }}>
-                  No roles added to this department yet — add the first one below.
-                </span>
-              ) : (
-                <div className="chips">
-                  {dept.roles.map(r => (
-                    <span className="row" key={r.id} style={{ gap: 4 }}>
-                      <button
-                        type="button"
-                        className={'chip' + (selRoleName === r.name ? ' on' : '')}
-                        onClick={() => setSelRoleName(selRoleName === r.name ? '' : r.name)}
-                      >
-                        {r.name} · {r.trainings.length} trainings
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm ghost"
-                        aria-label={`Remove role ${r.name}`}
-                        disabled={busy}
-                        onClick={() => void removeRole(r)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-              <div className="row mt12" style={{ flexWrap: 'wrap' }}>
-                <input
-                  className="inp"
-                  placeholder="e.g., Junior Developer"
-                  value={newRoleName}
-                  onChange={e => setNewRoleName(e.target.value)}
-                  style={{ maxWidth: 280 }}
-                />
-                <button type="button" className="btn" disabled={!newRoleName.trim() || busy} onClick={() => void addRole()}>
-                  + Add role
-                </button>
-              </div>
-
-              {selRole ? (
-                <>
-                  <p className="section-t" style={{ marginTop: 16 }}>
-                    {selRole.name} — role-specific trainings
-                  </p>
-                  {selRole.trainings.length === 0 ? (
-                    <span className="faint" style={{ fontSize: 12.5 }}>
-                      No role-specific trainings for {selRole.name} yet — add the first one below.
-                    </span>
-                  ) : (
-                    <div className="row" style={{ flexWrap: 'wrap' }}>
-                      {selRole.trainings.map(t => (
-                        <span className="tag" key={t.id}>
-                          {t.name}
-                          <button
-                            type="button"
-                            className="link"
-                            style={{ marginLeft: 6, fontWeight: 600 }}
-                            aria-label={`Remove ${t.name} from ${selRole.name}`}
-                            disabled={busy}
-                            onClick={() => void removeRoleTraining(t.id)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <div className="row mt12" style={{ flexWrap: 'wrap' }}>
-                    <Sel
-                      opts={[ADD_ROLE_TRAINING, ...roleUnassigned.map(u => u.name)]}
-                      value={addRoleTr}
-                      onChange={setAddRoleTr}
-                      style={{ maxWidth: 300 }}
-                    />
-                    <button type="button" className="btn" disabled={!roleAddTarget || busy} onClick={() => void addRoleTraining()}>
-                      Add training to role
-                    </button>
-                    {roleUnassigned.length === 0 && (
-                      <span className="faint" style={{ fontSize: 11.5 }}>All library items are already assigned to this role.</span>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <div className="faint mt12" style={{ fontSize: 12.5 }}>
-                  Click a role chip to manage its role-specific trainings.
-                </div>
-              )}
-            </>
-          )}
-        </Card>
-
-        {/* Block 4 — auto-fetch selection preview */}
-        <Card
-          title="Selection preview — trainings that load for an employee"
-          sub="What Start Onboarding fetches automatically for a department + role"
-          np
-        >
-          <div style={{ padding: '14px 16px 0' }}>
-            <div className="g grid-cols-1 md:grid-cols-2">
-              <Fld label="Department">
-                <Sel
-                  opts={deptOpts}
-                  value={pvDeptName || SEL_DEPT}
-                  onChange={v => {
-                    setPvDeptName(v === SEL_DEPT ? '' : v);
-                    setPvRoleName('');
-                  }}
-                />
-              </Fld>
-              <Fld label="Role">
-                <Sel opts={pvRoleOpts} value={pvRoleName || SEL_ROLE} onChange={v => setPvRoleName(v === SEL_ROLE ? '' : v)} />
-              </Fld>
-            </div>
-            {pvBoth && selection && (
-              <div className="row mt12" style={{ flexWrap: 'wrap' }}>
-                <b>{selection.department}</b>
-                <span className="faint">·</span>
-                <b>{selection.role}</b>
-                <span className="faint">→</span>
-                <span className="mono" style={{ fontWeight: 600 }}>{selection.total}</span>
-                <span className="muted" style={{ fontSize: 12 }}>trainings</span>
-                <span className="sp" />
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  {selection.standardTrainings.length} standard · {selection.roleTrainings.length} role-specific
-                </span>
+            ) : (
+              <div className="empty">
+                {pvDeptName
+                  ? 'No trainings configured for this selection yet — general trainings will still load.'
+                  : 'Select a department to preview the trainings.'}
               </div>
             )}
           </div>
-          <div className="mt12" style={{ maxHeight: 280, overflowY: 'auto' }}>
-            {!pvBoth ? (
-              <div className="empty">Select a department and a role — the trainings for that combination load automatically.</div>
-            ) : selApi.loading ? (
-              <div className="empty">Fetching trainings…</div>
-            ) : selRows.length === 0 ? (
-              <div className="empty">No trainings configured for this department and role yet.</div>
-            ) : selRows.map(t => (
-              <div className="list-row" key={`${t.kind}-${t.id}`}>
-                <span className={'badge ' + (t.kind === 'Standard' ? 'b-info' : 'b-vio')}><i />{t.kind}</span>
-                <b style={{ fontWeight: 500 }}>{t.name}</b>
-                <span className="tag">{t.category}</span>
-                <span className="sp" />
-                <span className="mono faint" style={{ fontSize: 12 }}>{t.duration || '—'}</span>
-              </div>
-            ))}
-          </div>
-        </Card>
-      </div>
+        )}
+        {selApi.error && <div className="empty" style={{ color: 'var(--bad)' }}>{selApi.error}</div>}
+      </Card>
 
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="Create training"
-        sub="Name the training and add any learning resources employees need."
-        width={540}
+        sub="Scope the training to a department + designation, or make it general for all employees."
+        width={560}
         foot={
           <>
             <button type="button" className="btn" onClick={() => setCreateOpen(false)}>Cancel</button>
-            <button type="button" className="btn primary" disabled={busy || !ctName.trim()} onClick={() => void createTraining()}>
-              Save training
+            <button type="button" className="btn primary" disabled={busy || uploading || !ctName.trim()} onClick={() => void createTraining()}>
+              Create training
             </button>
           </>
         }
       >
-        <Fld label="Training name *">
-          <input className="inp" placeholder="e.g., Information Security Basics" value={ctName} onChange={e => setCtName(e.target.value)} />
-        </Fld>
-        <div className="g grid-cols-1 sm:grid-cols-2" style={{ marginTop: 12 }}>
-          <Fld label="Category">
-            <Sel opts={TRAINING_CATEGORIES} value={ctCategory} onChange={setCtCategory} />
-          </Fld>
+        <div className="g grid-cols-1 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Fld label="Training name *">
+              <input className="inp" placeholder="e.g., Junior Developer Induction" value={ctName} onChange={e => setCtName(e.target.value)} />
+            </Fld>
+          </div>
+          <div className="sm:col-span-2">
+            <Fld label="Applies to (scope) *" hint="General = same training for all employees">
+              <Seg items={[...SCOPE_OPTS]} value={ctScope} onChange={v => { setCtScope(v); setCtDesig(''); }} />
+            </Fld>
+          </div>
+          {ctScopeVal !== 'general' && (
+            <Fld label="Department *" hint="From the Employee module masters">
+              <Sel
+                opts={[SEL_DEPT, ...d.departments.map(x => x.name)]}
+                value={ctDept || SEL_DEPT}
+                onChange={v => { setCtDept(v === SEL_DEPT ? '' : v); setCtDesig(''); }}
+              />
+            </Fld>
+          )}
+          {ctScopeVal === 'designation' && (
+            <Fld label="Designation *" hint={ctDept ? `Designations of ${ctDept}` : 'Select a department first'}>
+              <Sel
+                opts={[SEL_ROLE, ...ctDesigOpts]}
+                value={ctDesig || SEL_ROLE}
+                onChange={v => setCtDesig(v === SEL_ROLE ? '' : v)}
+              />
+            </Fld>
+          )}
           <Fld label="Duration">
-            <input className="inp" placeholder="e.g., 45 minutes" value={ctDuration} onChange={e => setCtDuration(e.target.value)} />
+            <input className="inp" placeholder="e.g., 2 hours / 3 days" value={ctDuration} onChange={e => setCtDuration(e.target.value)} />
           </Fld>
         </div>
-        <div style={{ marginTop: 12 }}>
-          <Fld label="Learning material" hint="Document name shown in the library">
-            <input className="inp" placeholder="e.g., Security awareness.pdf" value={ctMaterial} onChange={e => setCtMaterial(e.target.value)} />
+
+        <p className="section-t" style={{ marginTop: 16 }}>Learning material</p>
+        <Fld label="Upload document" hint="PDF, DOCX, PPT or image — max 10MB">
+          <input
+            className="inp"
+            type="file"
+            accept=".pdf,.doc,.docx,.ppt,.pptx,.txt,.csv,.png,.jpg,.jpeg"
+            onChange={e => { void pickMaterial(e.target.files?.[0] ?? null); }}
+          />
+        </Fld>
+        {ctMaterialFile && (
+          <div className="row mt8" style={{ gap: 8 }}>
+            <span className="tag">✓ {ctMaterialFile.name}</span>
+            <span className="muted" style={{ fontSize: 11.5 }}>{Math.max(1, Math.round(ctMaterialFile.size / 1024))} KB</span>
+            <span className="sp" />
+            <button type="button" className="btn sm ghost" onClick={() => setCtMaterialFile(null)}>Remove</button>
+          </div>
+        )}
+        <div style={{ marginTop: 10 }}>
+          <Fld label="Or material link (optional)">
+            <input className="inp" placeholder="https://…" value={ctMaterialLink} onChange={e => setCtMaterialLink(e.target.value)} />
           </Fld>
         </div>
-        <div style={{ marginTop: 12 }}>
-          <Fld label="Self-learning video URL" hint="A link employees can open for self-paced learning">
-            <input className="inp" placeholder="https://…" value={ctVideo} onChange={e => setCtVideo(e.target.value)} />
+
+        <p className="section-t" style={{ marginTop: 16 }}>Training video</p>
+        <Fld label="Upload video" hint="MP4 / WebM — max 25MB">
+          <input
+            className="inp"
+            type="file"
+            accept="video/*"
+            onChange={e => { void pickVideo(e.target.files?.[0] ?? null); }}
+          />
+        </Fld>
+        {ctVideoFile && (
+          <div className="row mt8" style={{ gap: 8 }}>
+            <span className="tag">✓ {ctVideoFile.name}</span>
+            <span className="muted" style={{ fontSize: 11.5 }}>{Math.max(1, Math.round(ctVideoFile.size / (1024 * 1024)))} MB</span>
+            <span className="sp" />
+            <button type="button" className="btn sm ghost" onClick={() => setCtVideoFile(null)}>Remove</button>
+          </div>
+        )}
+        <div style={{ marginTop: 10 }}>
+          <Fld label="Or video link (optional)">
+            <input className="inp" placeholder="https://…" value={ctVideoLink} onChange={e => setCtVideoLink(e.target.value)} />
           </Fld>
         </div>
       </Modal>

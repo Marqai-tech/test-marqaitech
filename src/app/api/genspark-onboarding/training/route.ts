@@ -1,13 +1,16 @@
 /**
  * /api/genspark-onboarding/training — Screen 08 Training & induction.
- * GET  → induction sessions + role-specific training matrix built from
- *        the settings configuration (department standard + role trainings
- *        — when a department/role is selected those configured trainings
- *        are fetched automatically) + employee progress.
- * POST → schedule session / assign training to an employee.
+ * GET  → induction sessions (with scope + due date), role-specific matrix
+ *        built from the SCOPE MODEL (general / department / designation
+ *        items — when a department+designation is selected those configured
+ *        trainings are fetched automatically) + employee progress.
+ *        ?departmentId=&designationId= → selection preview.
+ * POST → schedule_session (General OR department [+ designation], due date)
+ *        / assign_training to an employee.
  */
 import { NextRequest } from 'next/server';
 import { resolveGOScope, GO_CORS, goErr } from '@/lib/genspark-onboarding-api';
+import { loadMasters, resolveScopedTrainings, validateScopeSelection, scopeLabel } from '@/lib/go-scope';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,38 +23,56 @@ export async function GET(request: NextRequest) {
   if ('error' in scope) return goErr(scope.message, scope.status);
   const { db } = scope;
   try {
+    const { searchParams } = new URL(request.url);
+    const selDeptId = searchParams.get('departmentId');
+    const selDesigId = searchParams.get('designationId');
+
     const sessions = await db.gOTrainingSession.findMany({ orderBy: { date: 'asc' } });
     const employees = await db.gOEmployee.findMany({ orderBy: { goId: 'asc' } });
-    const depts = await db.department.findMany({ orderBy: { name: 'asc' } });
-    const deptTrainings = await db.gODeptTraining.findMany({ include: { trainingItem: true } });
-    const roles = await db.gODeptRole.findMany({ orderBy: { roleName: 'asc' } });
-    const roleTrainings = await db.gODeptRoleTraining.findMany({ include: { trainingItem: true } });
+    const masters = await loadMasters(db);
     const assignedTasks = await db.gOTask.findMany({ where: { category: 'Training' } });
+    const scopedItems = await db.gOTrainingItem.findMany({
+      where: { status: 'Active', scope: { in: ['department', 'designation'] } },
+      orderBy: [{ departmentName: 'asc' }, { designationName: 'asc' }, { name: 'asc' }],
+    });
 
-    // role-specific training matrix: one row per department × role, with
-    // the configured trainings for that department + role
-    const roleMatrix: Array<{
-      departmentId: string; department: string; roleId: string; role: string;
-      deptTrainings: Array<{ id: string; name: string; category: string; duration: string; kind: string }>;
-      assigned: number; completed: number;
-    }> = [];
-    for (const r of roles) {
-      const dept = depts.find(d => d.id === r.departmentId);
-      if (!dept) continue;
-      const std = deptTrainings
-        .filter(d => d.departmentId === r.departmentId)
-        .map(d => ({ id: d.trainingItem.id, name: d.trainingItem.name, category: d.trainingItem.category, duration: d.trainingItem.duration, kind: 'Standard' }));
-      const roleItems = roleTrainings
-        .filter(t => t.roleId === r.id)
-        .map(t => ({ id: t.trainingItem.id, name: t.trainingItem.name, category: t.trainingItem.category, duration: t.trainingItem.duration, kind: 'Role-specific' }));
-      const allItems = [...std, ...roleItems];
-      const empInDept = employees.filter(e => e.department === dept.name);
-      roleMatrix.push({
-        departmentId: dept.id, department: dept.name, roleId: r.id, role: r.roleName,
-        deptTrainings: allItems,
-        assigned: Math.max(allItems.length, empInDept.length * 2),
+    // role-specific matrix — one row per department × designation that has
+    // scoped trainings (department items apply to all designations of the
+    // department; designation items only to their own combination).
+    const combos = new Map<string, { department: string; designation: string }>();
+    for (const it of scopedItems) {
+      if (!it.departmentName) continue;
+      const key = `${it.departmentName}||${it.designationName ?? ''}`;
+      if (!combos.has(key)) combos.set(key, { department: it.departmentName, designation: it.designationName ?? '' });
+    }
+    // also list department rows for department-scoped items (designation '')
+    const roleMatrix = [...combos.entries()].map(([, combo]) => {
+      const deptId = masters.departments.find(d => d.name === combo.department)?.id ?? '';
+      const desigId = masters.designations.find(x => x.departmentId === deptId && x.title === combo.designation)?.id ?? null;
+      const items = scopedItems.filter(it =>
+        it.departmentName === combo.department &&
+        (it.scope === 'department' || it.designationName === combo.designation),
+      );
+      const empInDept = employees.filter(e => e.department === combo.department &&
+        (!combo.designation || e.role === combo.designation));
+      return {
+        departmentId: deptId,
+        department: combo.designation ? combo.department : `${combo.department} (all designations)`,
+        roleId: desigId ?? '',
+        role: combo.designation,
+        deptTrainings: items.map(t => ({
+          id: t.id, name: t.name, duration: t.duration,
+          kind: t.scope === 'department' ? 'Department' : 'Designation',
+        })),
+        assigned: Math.max(items.length, empInDept.length * 2),
         completed: empInDept.reduce((a, e) => a + (e.stageTraining === 'done' ? 1 : 0), 0),
-      });
+      };
+    });
+
+    // selection preview (department + designation → auto-fetched trainings)
+    let selection: Awaited<ReturnType<typeof resolveScopedTrainings>> | null = null;
+    if (selDeptId) {
+      selection = await resolveScopedTrainings(db, selDeptId, selDesigId);
     }
 
     const upcoming = sessions.filter(s => s.status === 'Scheduled');
@@ -70,8 +91,11 @@ export async function GET(request: NextRequest) {
       sessions: sessions.map(s => ({
         id: s.id, title: s.title, host: s.host, date: s.date.toISOString(),
         time: s.time, location: s.location, enrolled: s.enrolled, capacity: s.capacity, status: s.status,
+        scope: s.scope,
+        scopeLabel: scopeLabel(s.scope, s.departmentName, s.designationName),
       })),
       roleMatrix,
+      selection,
       progress: employees.slice(0, 9).map(e => {
         const empTrainingTasks = assignedTasks.filter(t => t.employeeGoId === e.goId);
         return {
@@ -84,7 +108,8 @@ export async function GET(request: NextRequest) {
           tasksAssigned: empTrainingTasks.length,
         };
       }),
-      departments: depts.map(d => ({ id: d.id, name: d.name })),
+      departments: masters.departments,
+      designations: masters.designations,
     }, { headers: GO_CORS });
   } catch (err) {
     console.error('[go-training GET]', err);
@@ -95,6 +120,7 @@ export async function GET(request: NextRequest) {
 interface Body {
   action: 'schedule_session' | 'assign_training';
   title?: string; host?: string; date?: string; time?: string; location?: string; capacity?: number;
+  scope?: string; departmentId?: string; designationId?: string;
   employeeGoId?: string; trainingItemId?: string; dueDate?: string;
 }
 
@@ -107,10 +133,20 @@ export async function POST(request: NextRequest) {
 
     if (body.action === 'schedule_session') {
       if (!body.title || !body.date) return goErr('title and date are required');
+      // scope model — General (all employees; department/designation NOT
+      // used) or a specific department (+ designation).
+      const scopeKind = body.scope || 'general';
+      const check = await validateScopeSelection(db, scopeKind, body.departmentId, body.designationId);
+      if (check.error) return goErr(check.error);
       const s = await db.gOTrainingSession.create({
         data: {
           title: body.title, host: body.host || 'People team', date: new Date(body.date),
           time: body.time || '10:00–11:00', location: body.location || 'Virtual · Zoom',
+          scope: scopeKind,
+          departmentId: check.department?.id ?? null,
+          departmentName: check.department?.name ?? null,
+          designationId: check.designation?.id ?? null,
+          designationName: check.designation?.title ?? null,
           capacity: body.capacity ?? 20, status: 'Scheduled',
         },
       });

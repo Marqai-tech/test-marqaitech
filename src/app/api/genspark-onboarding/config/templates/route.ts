@@ -9,6 +9,7 @@
  */
 import { NextRequest } from 'next/server';
 import { resolveGOScope, GO_CORS, goErr } from '@/lib/genspark-onboarding-api';
+import { loadMasters, validateScopeSelection, scopeLabel } from '@/lib/go-scope';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,7 +34,8 @@ export async function GET(request: NextRequest) {
       orderBy: [{ sourceModule: 'asc' }, { name: 'asc' }],
     });
     const trainings = await db.gOTrainingItem.findMany({ where: { status: 'Active' }, orderBy: { name: 'asc' } });
-    const depts = await db.department.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true } });
+    const masters = await loadMasters(db);
+    const depts = masters.departments;
     const companies = await db.company.findMany({ select: { id: true, name: true } });
 
     return Response.json({
@@ -41,6 +43,8 @@ export async function GET(request: NextRequest) {
         id: t.id, name: t.name, status: t.status, durationDays: t.durationDays,
         priority: t.priority, company: t.company, department: t.department,
         designation: t.designation, employmentType: t.employmentType,
+        scope: t.scope,
+        scopeLabel: scopeLabel(t.scope, t.department !== 'Any' ? t.department : null, t.designation || null),
         taskCount: t.taskCount, activeCount: t.activeCount,
         policies: t.GOTemplatePolicy.map(p => ({ name: p.policyName, sourceModule: p.sourceModule })),
         trainings: t.GOTemplateTraining.map(x => ({
@@ -51,12 +55,16 @@ export async function GET(request: NextRequest) {
       })),
       availablePolicies: policies.map(p => ({
         id: p.id, name: p.name, version: p.version, sourceModule: p.sourceModule,
+        scope: p.scope, scopeLabel: scopeLabel(p.scope, p.departmentName, p.designationName),
       })),
       availableTrainings: trainings.map(t => ({
         id: t.id, name: t.name, category: t.category, duration: t.duration,
-        material: t.material, videoUrl: t.videoUrl,
+        material: (t.materialFile as { name?: string } | null)?.name ?? t.material,
+        materialFile: t.materialFile ?? null, videoUrl: t.videoUrl, videoFile: t.videoFile ?? null,
+        scope: t.scope, scopeLabel: scopeLabel(t.scope, t.departmentName, t.designationName),
       })),
       departments: depts,
+      designations: masters.designations,
       companies: companies.map(c => c.name),
       employmentTypes: ['Full-time', 'Contract', 'Intern', 'Part-time'],
       kpis: {
@@ -75,11 +83,14 @@ interface Body {
   action: 'save_template' | 'publish' | 'delete';
   id?: string;
   name?: string;
+  scope?: string;
   durationDays?: number;
   priority?: number;
   company?: string;
   department?: string;
+  departmentId?: string;
   designation?: string;
+  designationId?: string;
   employmentType?: string;
   policyIds?: string[];
   trainingIds?: string[];
@@ -94,17 +105,22 @@ export async function POST(request: NextRequest) {
 
     if (body.action === 'save_template') {
       if (!body.name?.trim()) return goErr('Template name is required');
-      const dept = body.department && body.department !== 'Any'
-        ? await db.department.findFirst({ where: { name: body.department } })
-        : null;
+      // scope model — mirrors trainings/policies: general templates apply
+      // to ANY department/designation; department(+designation) templates
+      // only match that combination in Start Onboarding.
+      const scopeKind = body.scope || 'general';
+      const check = await validateScopeSelection(db, scopeKind, body.departmentId, body.designationId);
+      if (check.error) return goErr(check.error);
       const data = {
         name: body.name.trim(),
+        scope: scopeKind,
         durationDays: body.durationDays ?? 90,
         priority: body.priority ?? 10,
         company: body.company ?? '',
-        department: body.department ?? 'Any',
-        departmentId: dept?.id ?? null,
-        designation: body.designation ?? '',
+        department: check.department?.name ?? 'Any',
+        departmentId: check.department?.id ?? null,
+        designation: check.designation?.title ?? '',
+        designationId: check.designation?.id ?? null,
         employmentType: body.employmentType ?? 'Full-time',
         taskCount: (body.policyIds?.length ?? 0) + (body.trainingIds?.length ?? 0) + 8,
       };

@@ -10687,12 +10687,20 @@ model GOPayrollSetup {
 
 // Policy library — sources: Leave Setup / Attendance Policy Rules /
 // custom (Policy Configuration tab) + onboarding acknowledgement pack.
+// SCOPE MODEL (mirrors trainings): general | department | designation —
+// general policies apply to all employees, department/designation ones
+// only to that employee-module department (+designation) combination.
 model GOPolicyItem {
   id               String   @id @default(cuid())
   name             String
   version          String   @default("v1.0")
   appliesTo        String   @default("All employees")
   sourceModule     String   @default("HR") // Leave | Attendance | HR | Custom
+  scope            String   @default("general") // general | department | designation
+  departmentId     String?  // Department.id (employee module master)
+  departmentName   String?
+  designationId    String?  // Designation.id (employee module master)
+  designationName  String?
   inOnboardingPack Boolean  @default(true)
   totalAck         Int      @default(0)
   doneAck          Int      @default(0)
@@ -10702,6 +10710,9 @@ model GOPolicyItem {
   updatedAt        DateTime @updatedAt
 
   @@index([sourceModule])
+  @@index([scope])
+  @@index([departmentId])
+  @@index([designationId])
 }
 
 // Policy acknowledgement per employee × policy (matrix + ack action).
@@ -10719,13 +10730,20 @@ model GOPolicyAck {
 }
 
 // Induction session (Training & Induction → Induction tab).
+// SCOPE MODEL: sessions are scheduled for General (all employees) OR a
+// specific department (+ designation). The date doubles as the DUE DATE.
 model GOTrainingSession {
   id        String   @id @default(cuid())
   title     String
   host      String
-  date      DateTime
+  date      DateTime // session date = due date
   time      String
   location  String
+  scope     String   @default("general") // general | department | designation
+  departmentId   String? // Department.id (employee module master)
+  departmentName String?
+  designationId   String? // Designation.id (employee module master)
+  designationName String?
   enrolled  Int      @default(0)
   capacity  Int      @default(20)
   status    String   @default("Scheduled") // Scheduled | Completed
@@ -10733,17 +10751,34 @@ model GOTrainingSession {
   updatedAt DateTime @updatedAt
 
   @@index([date])
+  @@index([scope])
+  @@index([departmentId])
 }
 
-// Training library item — created in Training & Induction Settings,
-// selected into templates, departments and roles.
+// Training library item — created in Training & Induction Settings.
+// SCOPE MODEL (per approved workflow): every item carries its own scope:
+//   · general    → applies to ALL employees (every dept/designation)
+//   · department → applies to one department (all its designations)
+//   · designation→ applies to one department + designation combo
+// Departments/designations reference the EMPLOYEE MODULE masters
+// (Department.id / Designation.id). During onboarding, selecting
+// department + designation auto-fetches general + dept + dept+designation
+// items. Material & video can be uploaded files (data URL JSON blob) or
+// external links.
 model GOTrainingItem {
   id        String   @id @default(cuid())
   name      String
-  category  String   @default("Induction") // Induction | Compliance | Role-specific | Safety | Company orientation
+  category  String   @default("Induction") // legacy column — unused by the new scope UI
   duration  String   @default("")
-  material  String?  // document name
-  videoUrl  String?
+  material  String?  // document name (legacy display)
+  videoUrl  String?  // external video link
+  scope     String   @default("general") // general | department | designation
+  departmentId   String? // Department.id (employee module master)
+  departmentName String?
+  designationId   String? // Designation.id (employee module master)
+  designationName String?
+  materialFile Json?   // {name, mime, size, dataUrl} — uploaded learning material
+  videoFile    Json?   // {name, mime, size, dataUrl} — uploaded video
   status    String   @default("Active") // Active | Inactive
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -10753,6 +10788,9 @@ model GOTrainingItem {
   templateTrainings GOTemplateTraining[]
 
   @@index([category])
+  @@index([scope])
+  @@index([departmentId])
+  @@index([designationId])
 }
 
 // Department standard trainings (dept-wise assignment; departments are
@@ -10798,16 +10836,20 @@ model GODeptRoleTraining {
 
 // Onboarding template (Template Configuration wizard: name → policies
 // → trainings → save; auto-matched in Start Onboarding).
+// SCOPE MODEL: general templates match ANY department/designation;
+// department/designation templates match only their combination.
 model GOTemplate {
   id             String              @id @default(cuid())
   name           String
   status         String              @default("Draft") // Draft | Published
+  scope          String              @default("general") // general | department | designation
   durationDays   Int                 @default(90)
   priority       Int                 @default(10)
   company        String              @default("")
   department     String              @default("Any")
   departmentId   String?
   designation    String              @default("")
+  designationId  String?  // Designation.id (employee module master)
   employmentType String              @default("Full-time")
   taskCount      Int                 @default(0)
   activeCount    Int                 @default(0)
@@ -10817,6 +10859,7 @@ model GOTemplate {
   updatedAt      DateTime            @updatedAt
 
   @@index([departmentId])
+  @@index([scope])
 }
 
 // Policies selected into a template (source: Leave/Attendance/custom).
@@ -10842,6 +10885,28 @@ model GOTemplateTraining {
 
   @@unique([templateId, trainingItemId])
   @@index([templateId])
+}
+
+// Manager-led onboarding session — the 5 fixed sessions HR schedules
+// once a MANAGER is assigned to an onboarding employee:
+//   welcome_call | team_intro | plan_306090 | first_project | weekly_1v1
+// Every session carries a DUE DATE; pending → done via the Manager &
+// Buddy screen (feeds the manager-led checklist: ✓ … ! –).
+model GOManagerSession {
+  id           String    @id @default(cuid())
+  employeeGoId String    // GOEmployee.goId
+  type         String    // welcome_call | team_intro | plan_306090 | first_project | weekly_1v1
+  title        String
+  managerName  String
+  dueDate      DateTime
+  completedAt  DateTime?
+  status       String    @default("pending") // pending | done
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([employeeGoId, type])
+  @@index([employeeGoId])
+  @@index([status])
 }
 
 // Buddy pool (Manager & Buddy screen).

@@ -55,14 +55,23 @@ interface GoCandidate {
 }
 interface GoTemplate {
   id: string; name: string; status: string; department: string; designation: string;
-  employmentType: string; durationDays: number; taskCount: number; activeCount: number;
+  scope: string; employmentType: string; durationDays: number; taskCount: number; activeCount: number;
   policies: string[]; trainings: string[];
 }
 interface GoDepartment { id: string; name: string }
+interface GoDesigRef2 { id: string; title: string; departmentId: string }
+interface GoMatchedTrainings {
+  id: string; name: string; duration: string; scope: string; scopeLabel: string;
+}
+interface GoMatchedPolicies {
+  id: string; name: string; version: string; scope: string; scopeLabel: string;
+}
 interface GoStartData {
   candidates: GoCandidate[];
   templates: GoTemplate[];
   departments: GoDepartment[];
+  designations: GoDesigRef2[];
+  matched: { trainings: GoMatchedTrainings[]; policies: GoMatchedPolicies[] } | null;
   nextEmployeeCode: string;
   hrCoordinators: string[];
   buddies: string[];
@@ -477,9 +486,21 @@ function StartForm({ c, data, reload }: { c: GoCandidate; data: GoStartData; rel
   const [empType, setEmpType] = useState(c.employmentType);
   const [mgr, setMgr] = useState(c.manager);
   const [loc, setLoc] = useState(c.location);
-  const [tplName, setTplName] = useState(
-    data.templates.find(t => t.department === c.department)?.name ?? data.templates[0]?.name ?? '',
+  // scope-aware template auto-match: general templates always match;
+  // department templates match the selected department; designation
+  // templates match the selected department + designation.
+  const deptId = data.departments.find(d => d.name === dept)?.id ?? null;
+  const desigRef = deptId ? data.designations.find(x => x.departmentId === deptId && x.title === desig) ?? null : null;
+  const matchingTemplates = data.templates.filter(t =>
+    t.scope === 'general' ||
+    (t.scope === 'department' && t.department === dept) ||
+    (t.scope === 'designation' && t.department === dept && t.designation === desig),
   );
+  const preferred = matchingTemplates.find(t => t.scope === 'designation')
+    ?? matchingTemplates.find(t => t.scope === 'department')
+    ?? matchingTemplates[0]
+    ?? data.templates[0];
+  const [tplName, setTplName] = useState(preferred?.name ?? '');
   const [duration, setDuration] = useState('90 days');
   const [coord, setCoord] = useState(data.hrCoordinators[0] ?? '');
   const [buddy, setBuddy] = useState(data.buddies[0] ?? 'Assign later');
@@ -488,11 +509,22 @@ function StartForm({ c, data, reload }: { c: GoCandidate; data: GoStartData; rel
   const [requireApproval, setRequireApproval] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const tplNames = data.templates.map(t => t.name);
+  // the trainings + policies that apply to the selected department (+
+  // designation) — fetched automatically while the form is filled in
+  const matchUrl = deptId
+    ? `/api/genspark-onboarding/start?departmentId=${encodeURIComponent(deptId)}${desigRef ? `&designationId=${encodeURIComponent(desigRef.id)}` : ''}`
+    : '/api/genspark-onboarding/start';
+  const matchApi = useGoApi<GoStartData>(matchUrl);
+  const matched = matchApi.data?.matched ?? null;
+
+  const tplNames = (matchingTemplates.length > 0 ? matchingTemplates : data.templates).map(t => t.name);
   const tpl = data.templates.find(t => t.name === tplName) ?? null;
-  const pc = tpl?.policies.length ?? 0;
-  const tc = tpl?.trainings.length ?? 0;
+  const pc = (tpl?.policies.length ?? 0) + (matched?.policies.length ?? 0);
+  const tc = (tpl?.trainings.length ?? 0) + (matched?.trainings.length ?? 0);
   const deptOpts = Array.from(new Set([c.department, ...data.departments.map(dp => dp.name)]));
+  const desigOpts = deptId
+    ? Array.from(new Set([c.role, ...data.designations.filter(x => x.departmentId === deptId).map(x => x.title)]))
+    : Array.from(new Set([c.role]));
   const typeOpts = Array.from(new Set([c.employmentType, 'Full-time', 'Contract', 'Intern', 'Part-time']));
 
   const startOnboarding = async () => {
@@ -505,7 +537,9 @@ function StartForm({ c, data, reload }: { c: GoCandidate; data: GoStartData; rel
         templateId: chosen.id,
         dateOfJoining: doj,
         department: dept,
+        departmentId: deptId ?? undefined,
         designation: desig,
+        designationId: desigRef?.id ?? undefined,
         employmentType: empType,
         reportingManager: mgr,
         workLocation: loc,
@@ -541,8 +575,12 @@ function StartForm({ c, data, reload }: { c: GoCandidate; data: GoStartData; rel
         <Fld label="Employee ID"><input className="inp" readOnly value={data.nextEmployeeCode} /></Fld>
         <Fld label="Date of joining"><input className="inp" type="date" value={doj} onChange={ev => setDoj(ev.target.value)} /></Fld>
         <Fld label="Company"><Sel opts={['Tech Globe (all)']} /></Fld>
-        <Fld label="Department"><Sel opts={deptOpts} value={dept} onChange={setDept} /></Fld>
-        <Fld label="Designation"><input className="inp" value={desig} onChange={ev => setDesig(ev.target.value)} /></Fld>
+        <Fld label="Department" hint="From the Employee module masters">
+          <Sel opts={deptOpts} value={dept} onChange={v => { setDept(v); setDesig(c.role); }} />
+        </Fld>
+        <Fld label="Designation" hint={deptId ? `Designations of ${dept}` : 'Pick a department to list its designations'}>
+          <Sel opts={desigOpts} value={desig} onChange={setDesig} />
+        </Fld>
         <Fld label="Employment type"><Sel opts={typeOpts} value={empType} onChange={setEmpType} /></Fld>
         <Fld label="Reporting manager"><input className="inp" value={mgr} onChange={ev => setMgr(ev.target.value)} /></Fld>
         <Fld label="Work location"><input className="inp" value={loc} onChange={ev => setLoc(ev.target.value)} /></Fld>
@@ -567,6 +605,33 @@ function StartForm({ c, data, reload }: { c: GoCandidate; data: GoStartData; rel
             {['IT accounts · 2', 'Assets · 2', 'Payroll · 2', `Policies · ${pc}`, `Training · ${tc}`, 'Buddy & manager · 2', 'Reviews · 1']
               .map(x => <span className="tag" key={x}>{x}</span>)}
           </div>
+          {matched && (
+            <>
+              <div className="divider" style={{ margin: '10px 0' }} />
+              <div className="row" style={{ fontSize: 12, marginBottom: 6, gap: 8 }}>
+                <b style={{ fontWeight: 600 }}>Auto-fetched for {dept}{desigRef ? ` · ${desig}` : ''}</b>
+                <span className="muted">(general + department{desigRef ? ' + designation' : ''} scope)</span>
+              </div>
+              {matched.trainings.length > 0 ? (
+                <div className="chips">
+                  {matched.trainings.slice(0, 8).map(t => (
+                    <span className="tag" key={t.id} title={t.scopeLabel}>{t.name}</span>
+                  ))}
+                  {matched.trainings.length > 8 && <span className="tag">+{matched.trainings.length - 8} more</span>}
+                </div>
+              ) : (
+                <div className="muted" style={{ fontSize: 12 }}>No scoped trainings for this selection yet — general trainings still apply.</div>
+              )}
+              {matched.policies.length > 0 && (
+                <div className="chips" style={{ marginTop: 6 }}>
+                  {matched.policies.slice(0, 6).map(p => (
+                    <span className="tag" key={p.id} title={p.scopeLabel}>{p.name}</span>
+                  ))}
+                  {matched.policies.length > 6 && <span className="tag">+{matched.policies.length - 6} policies</span>}
+                </div>
+              )}
+            </>
+          )}
         </div>
       </div>
       <div className="col mt16" style={{ gap: 8 }}>
