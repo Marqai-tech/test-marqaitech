@@ -68,7 +68,15 @@ export function isTestPlatformHost(host: string): boolean {
     // 3boxes-hrms-* projects. Test-platform rules apply exactly like the
     // old account hosts above; 3boxeshrms.com is never matched by this.
     h === '3boxes-hrms-inky.vercel.app' ||
-    (h.startsWith('3boxes-hrms-') && h.endsWith('.vercel.app'))
+    (h.startsWith('3boxes-hrms-') && h.endsWith('.vercel.app')) ||
+    // New Vercel account (team: marqai1) — added 2026-12. QA deployment of the
+    // same repo. Stable alias test-marqaitech-marqai.vercel.app, the generated
+    // project alias, and every deployment/preview URL of the test-marqaitech-*
+    // projects. Test-platform rules apply: all roles may log in and data routes
+    // to the TEST_TENANT_SLUG tenant. 3boxeshrms.com is never matched by this.
+    h === 'test-marqaitech-marqai.vercel.app' ||
+    h === 'test-marqaitech-mocha.vercel.app' ||
+    (h.startsWith('test-marqaitech-') && h.endsWith('.vercel.app'))
   );
 }
 
