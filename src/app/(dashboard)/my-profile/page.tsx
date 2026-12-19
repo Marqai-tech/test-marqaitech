@@ -88,12 +88,12 @@ function fmtD(v: any): string {
 }
 function empTypeLabel(v: any): string {
   const map: Record<string, string> = {
-    full_time: 'Full-time', part_time: 'Part-time', contract: 'Contract',
-    temporary: 'Temporary', consultant: 'Consultant', intern: 'Intern',
-    internship: 'Internship', probation: 'Probation',
+    full_time: 'Full-time', 'full-time': 'Full-time', part_time: 'Part-time', 'part-time': 'Part-time',
+    contract: 'Contract', temporary: 'Temporary', consultant: 'Consultant', intern: 'Intern',
+    internship: 'Internship', probation: 'Probation', permanent: 'Permanent',
   };
   if (!v) return dash;
-  return map[String(v).toLowerCase()] || v;
+  return map[String(v).toLowerCase().replace(/\s+/g, '_')] || map[String(v).toLowerCase()] || v;
 }
 function empStatusLabel(v: any): string {
   const map: Record<string, string> = {
@@ -441,24 +441,25 @@ function OverviewTab({ me, desig, dept, doj, strength, setEdit, setTab }: any) {
 function PersonalTab({ me, personalSec, setEdit }: any) {
   const aadhaar = me.aadhaarNumber || personalSec?.aadhaar || '';
   const pan = me.panNumber || personalSec?.pan || '';
+  const dashify = (v: any) => (v === undefined || v === null || String(v).trim() === '' ? dash : v);
   return (
     <div className="pf-2">
       <div className="pf-col">
         <PS icon="user" title="Basic details" onEdit={() => setEdit('Personal details')} fields={[
           ['Full name', `${me.firstName || ''} ${me.middleName || personalSec?.middleName || ''} ${me.lastName || ''}`.replace(/\s+/g, ' ').trim() || dash, 'hr'],
-          ['Salutation', me.salutation || personalSec?.salutation || dash],
+          ['Salutation', dashify(me.salutation || personalSec?.salutation)],
           ['Date of birth', fmtD(me.dateOfBirth), 'hr'],
-          ['Gender', me.gender || personalSec?.gender || dash, 'hr'],
-          ['Marital status', me.maritalStatus || personalSec?.maritalStatus || dash, 'hr'],
-          ['Nationality', me.nationality || personalSec?.nationality || dash, 'hr'],
-          ['Religion', me.religion || personalSec?.religion || dash],
-          ['Blood group', me.bloodGroup || dash],
+          ['Gender', dashify(me.gender || personalSec?.gender), 'hr'],
+          ['Marital status', dashify(me.maritalStatus || personalSec?.maritalStatus), 'hr'],
+          ['Nationality', dashify(me.nationality || personalSec?.nationality), 'hr'],
+          ['Religion', dashify(me.religion || personalSec?.religion)],
+          ['Blood group', dashify(me.bloodGroup)],
         ]} />
         <PS icon="users" title="Additional details" onEdit={() => setEdit('Personal details')} fields={[
-          ['Father / Husband name', me.fatherName || personalSec?.fatherName || dash],
-          ['Mother name', me.motherName || personalSec?.motherName || dash],
-          ['No. of children', me.childrenCount ?? personalSec?.childrenCount ?? dash],
-          ['Spouse name', me.spouseName || dash],
+          ['Father / Husband name', dashify(me.fatherName || personalSec?.fatherName)],
+          ['Mother name', dashify(me.motherName || personalSec?.motherName)],
+          ['No. of children', dashify(me.childrenCount ?? personalSec?.childrenCount)],
+          ['Spouse name', dashify(me.spouseName)],
         ]} />
       </div>
       <div className="pf-col">
