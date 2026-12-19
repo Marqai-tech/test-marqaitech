@@ -6,7 +6,7 @@ import {
   TbMessageCircle, TbPlus, TbSend, TbUsers, TbLock, TbGlobe,
   TbCornerUpLeft, TbSearch, TbDotsVertical, TbTrash, TbX, TbCheck, TbHash,
   TbRefresh, TbUserPlus, TbAlertCircle, TbFileText, TbEdit,
-  TbChevronDown, TbChevronRight, TbHome, TbChecks, TbArrowLeft,
+  TbChevronDown, TbChevronUp, TbChevronRight, TbHome, TbChecks, TbArrowLeft,
   TbPin, TbArchive, TbMailForward, TbVolumeOff, TbUser, TbEraser,
   TbMicrophone, TbMoodSmile, TbPaperclip, TbVideo, TbPhone, TbPhoto,
   TbBan, TbRobot, TbCopy, TbEye, TbClock, TbPhoneIncoming, TbPhoneOutgoing,
@@ -182,6 +182,162 @@ function dayLabel(dateStr: string): string {
   return d.toLocaleDateString('en-US', opts);
 }
 
+// Render `text` with every case-insensitive occurrence of `query` marked.
+function highlightText(text: string, query: string): ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  return parts.map((part, i) =>
+    part.toLowerCase() === q.toLowerCase()
+      ? <mark key={i} className="rounded bg-[#EDE9FB] px-0.5 text-[#5B3FD4]">{part}</mark>
+      : <span key={i}>{part}</span>,
+  );
+}
+
+// ─── In-conversation search bar (main chat panel) ───
+// Scoped to ONE conversation: debounced room-scoped search, match counter
+// with prev/next navigation and jump-to-message. The parent mounts it with
+// key={roomId}, so switching conversations always starts a fresh search —
+// no stale results carried across chats, no setState-in-effect needed.
+function InChatSearchBar({ roomId, onJump, onClose, highlightMessageId }: {
+  roomId: string;
+  onJump: (messageId: string) => void;
+  onClose: () => void;
+  highlightMessageId: string | null;
+}) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<Array<{
+    messageId: string; body: string; createdAt: string; senderName: string | null;
+  }>>([]);
+  const [searching, setSearching] = useState(false);
+  const [matchIndex, setMatchIndex] = useState(-1);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reqRef = useRef(0);
+
+  const runSearch = useCallback((q: string) => {
+    setQuery(q);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    if (q.trim().length < 1) {
+      setResults([]);
+      setMatchIndex(-1);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    timerRef.current = setTimeout(async () => {
+      const requestId = ++reqRef.current;
+      try {
+        const r = await fetch(`/api/collaboration/chat/search?q=${encodeURIComponent(q)}&limit=50&roomId=${encodeURIComponent(roomId)}`, { headers: getAuthHeaders() });
+        const d = await r.json();
+        if (requestId !== reqRef.current) return; // stale response
+        if (!r.ok) throw new Error(d.error || 'Search failed');
+        setResults(d.results || []);
+        setMatchIndex(-1);
+      } catch (e: unknown) {
+        if (requestId === reqRef.current) {
+          toast.error(e instanceof Error ? e.message : 'Search failed');
+          setResults([]);
+        }
+      } finally {
+        if (requestId === reqRef.current) setSearching(false);
+      }
+    }, 300);
+  }, [roomId]);
+
+  // Clear any pending debounce when the bar unmounts.
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+  // Cycle through the matches (prev / next) and jump to each one.
+  const goToMatch = useCallback((delta: number) => {
+    if (results.length === 0) return;
+    const next = ((matchIndex + delta) % results.length + results.length) % results.length;
+    setMatchIndex(next);
+    onJump(results[next].messageId);
+  }, [results, matchIndex, onJump]);
+
+  return (
+    <div className="border-b border-[#EEEFF4] bg-[#F9FAFB] px-4 py-2.5">
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <TbSearch className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]" />
+          <input
+            type="text"
+            value={query}
+            onChange={e => runSearch(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') { e.preventDefault(); goToMatch(1); }
+              if (e.key === 'Escape') onClose();
+            }}
+            placeholder="Search in this conversation..."
+            autoFocus
+            aria-label="Search in this conversation"
+            className="w-full rounded-xl border border-[#5B3FD4]/30 bg-white py-2 pl-9 pr-3 text-sm text-[#1B1D21] placeholder:text-[#9CA3AF] focus:border-[#5B3FD4] focus:outline-none focus:ring-2 focus:ring-[#5B3FD4]/15"
+          />
+        </div>
+        {searching && <TbRefresh className="h-4 w-4 shrink-0 animate-spin text-[#5B3FD4]" />}
+        {!searching && results.length > 0 && (
+          <div className="flex shrink-0 items-center gap-0.5 text-xs text-[#6E7079]" aria-live="polite">
+            <span className="mr-1 whitespace-nowrap tabular-nums">
+              {matchIndex >= 0 ? `${matchIndex + 1}/${results.length}` : `${results.length} found`}
+            </span>
+            <button
+              type="button"
+              onClick={() => goToMatch(-1)}
+              className="rounded-md p-1.5 text-[#6E7079] transition-colors hover:bg-[#E9E9EE] hover:text-[#5B3FD4]"
+              title="Previous match"
+              aria-label="Previous match"
+            >
+              <TbChevronUp className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => goToMatch(1)}
+              className="rounded-md p-1.5 text-[#6E7079] transition-colors hover:bg-[#E9E9EE] hover:text-[#5B3FD4]"
+              title="Next match"
+              aria-label="Next match"
+            >
+              <TbChevronDown className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={onClose}
+          className="shrink-0 rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#E9E9EE] hover:text-[#1B1D21]"
+          title="Close search"
+          aria-label="Close search"
+        >
+          <TbX className="h-4 w-4" />
+        </button>
+      </div>
+      {query.trim().length > 0 && !searching && results.length === 0 && (
+        <p className="mt-1.5 text-xs text-[#9CA3AF]">No matches in this conversation</p>
+      )}
+      {results.length > 0 && (
+        <div className="mt-2 max-h-44 overflow-y-auto rounded-lg border border-[#EEEFF4] bg-white" role="listbox" aria-label="Search results">
+          {results.map((r, i) => (
+            <button
+              key={r.messageId}
+              type="button"
+              role="option"
+              aria-selected={matchIndex === i || highlightMessageId === r.messageId}
+              onClick={() => { setMatchIndex(i); onJump(r.messageId); }}
+              className={`flex w-full items-start gap-2 px-3 py-2 text-left transition-colors ${matchIndex === i || highlightMessageId === r.messageId ? 'bg-[#EDE9FB]' : 'hover:bg-[#F5F6FA]'}`}
+            >
+              <span className="mt-0.5 w-14 shrink-0 text-[10px] text-[#9CA3AF]">{formatListTime(r.createdAt)}</span>
+              <span className="min-w-0 flex-1 truncate text-xs text-[#374151]">
+                <span className="font-semibold text-[#5B3FD4]">{r.senderName || 'Unknown'}: </span>
+                {highlightText(r.body, query)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const EMOJI_PICKS = ['😀', '😂', '🥰', '😊', '😎', '🤝', '👍', '👏', '🙏', '🔥', '🎉', '❤️', '✅', '⚡', '🚀', '💡', '📌', '😅', '😮', '😢', '🤔', '☕', '🕐', '📞'];
 
 // Slim custom scrollbar
@@ -245,6 +401,14 @@ export default function ChatPage() {
     senderPhotoVersion?: string | null;
   }>>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
+  // In-conversation search (main chat panel) — the header magnifier searches
+  // THIS chat only, with match navigation + jump-to-message highlighting.
+  // The sidebar search (tabs-row magnifier) stays the across-all-chats search.
+  // Query/results state lives inside <InChatSearchBar> (keyed by room id, so
+  // switching conversations always starts a fresh search).
+  const [showInChatSearch, setShowInChatSearch] = useState(false);
+  const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Typing indicator state
   const [typingUsers, setTypingUsers] = useState<Map<string, string>>(new Map());
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1093,6 +1257,62 @@ export default function ChatPage() {
     }, 300);
   }, []);
 
+  // ─── In-conversation search (main chat panel) ────
+  // The header magnifier searches the OPEN conversation only — debounced,
+  // stale-response guarded, with jump-to-message: matches that fall outside
+  // the newest-100 window page older history in until the target is loaded.
+  const messagesRef = useRef<ChatMessage[]>([]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
+  const nextCursorRef = useRef<string | null>(null);
+  useEffect(() => { nextCursorRef.current = nextCursor; }, [nextCursor]);
+
+  // Scroll the target message into view and flash a highlight ring.
+  const flashHighlight = useCallback((messageId: string) => {
+    requestAnimationFrame(() => {
+      const el = scrollContainerRef.current?.querySelector(`[data-message-id="${messageId}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    setHighlightMessageId(messageId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => setHighlightMessageId(null), 4000);
+  }, []);
+
+  // Jump to any message in this room — if it is older than the loaded window,
+  // walk history pages (cursor pagination) until it is rendered, then scroll.
+  const jumpToMessage = useCallback(async (messageId: string) => {
+    const roomId = selectedRoomRef.current?.id;
+    if (!roomId) return;
+    let found = messagesRef.current.some(m => m.id === messageId);
+    let guard = 0;
+    while (!found && nextCursorRef.current && guard < 25) {
+      const cursor = nextCursorRef.current;
+      try {
+        const r = await fetch(`/api/collaboration/chat/rooms/${roomId}/messages?limit=100&cursor=${encodeURIComponent(cursor)}${scopeQuery() ? `&${scopeQuery()}` : ''}`, { headers: getAuthHeaders() });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Failed');
+        if (selectedRoomRef.current?.id !== roomId) return; // room switched mid-jump
+        const older: ChatMessage[] = d.messages || [];
+        setMessages(prev => {
+          const existing = new Set(prev.map(m => m.id));
+          return [...older.filter(m => !existing.has(m.id)), ...prev];
+        });
+        nextCursorRef.current = d.nextCursor || null;
+        setNextCursor(d.nextCursor || null);
+        hydrateHistory(d);
+        found = older.some(m => m.id === messageId);
+        guard++;
+      } catch (e: unknown) {
+        toast.error(e instanceof Error ? e.message : 'Could not load history');
+        return;
+      }
+    }
+    if (!found) {
+      toast('This message is no longer available');
+      return;
+    }
+    flashHighlight(messageId);
+  }, [hydrateHistory, scopeQuery, flashHighlight]);
+
   // ─── Polling: refresh rooms every 20s ──
   useEffect(() => {
     const interval = setInterval(() => {
@@ -1247,7 +1467,11 @@ export default function ChatPage() {
     if (isOwn) {
       // ── Sent — right aligned, purple bubble, white text ──
       messageRows.push(
-        <div key={msg.id} className="group relative flex justify-end px-4">
+        <div
+          key={msg.id}
+          data-message-id={msg.id}
+          className={`group relative flex justify-end px-4 transition-colors duration-500 ${highlightMessageId === msg.id ? 'rounded-xl bg-[#EDE9FB]/80 ring-2 ring-inset ring-[#5B3FD4]/50' : ''}`}
+        >
           <div className="flex max-w-[75%] flex-col items-end">
             {/* Hover actions */}
             {!editingMessageId && (
@@ -1330,7 +1554,11 @@ export default function ChatPage() {
     } else {
       // ── Received — left aligned, gray bubble, avatar + sender name ──
       messageRows.push(
-        <div key={msg.id} className="group relative flex items-end gap-2 px-4">
+        <div
+          key={msg.id}
+          data-message-id={msg.id}
+          className={`group relative flex items-end gap-2 px-4 transition-colors duration-500 ${highlightMessageId === msg.id ? 'rounded-xl bg-[#EDE9FB]/80 ring-2 ring-inset ring-[#5B3FD4]/50' : ''}`}
+        >
           {/* Hover actions */}
           {!editingMessageId && (
             <div className="absolute -top-3 left-12 z-10 flex items-center gap-0.5 rounded-lg border border-[#EDEBE9] bg-white py-0.5 opacity-0 shadow-md transition-opacity group-hover:opacity-100">
@@ -1971,7 +2199,13 @@ export default function ChatPage() {
                       <TbUserPlus className="h-5 w-5" />
                     </button>
                   )}
-                  <button type="button" onClick={() => setShowMessageSearch(v => !v)} className="rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4]" title="Search in conversation">
+                  <button
+                    type="button"
+                    onClick={() => { setShowRoomMenu(false); setShowInChatSearch(v => !v); }}
+                    className={`rounded-lg p-2 transition-colors hover:bg-[#F5F6FA] ${showInChatSearch ? 'bg-[#EDE9FB] text-[#5B3FD4]' : 'text-[#6E7079] hover:text-[#5B3FD4]'}`}
+                    title="Search in this chat"
+                    aria-label="Search in this chat"
+                  >
                     <TbSearch className="h-4 w-4" />
                   </button>
                   <div className="relative">
@@ -2063,6 +2297,20 @@ export default function ChatPage() {
                   </div>
                 </div>
               </header>
+
+              {/* In-conversation search — scoped to THIS chat, with match
+                  navigation and jump-to-message. Opened by the header
+                  magnifier; separate from the sidebar's all-chats search.
+                  Keyed by room id so switching conversations starts fresh. */}
+              {showInChatSearch && selectedRoom && (
+                <InChatSearchBar
+                  key={selectedRoom.id}
+                  roomId={selectedRoom.id}
+                  highlightMessageId={highlightMessageId}
+                  onJump={jumpToMessage}
+                  onClose={() => setShowInChatSearch(false)}
+                />
+              )}
 
               {/* Messages */}
               <div ref={scrollContainerRef} className={`flex-1 space-y-4 overflow-y-auto bg-white px-5 py-4 ${SLIM_SCROLLBAR}`}>
