@@ -78,7 +78,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     // Validate every signal BEFORE writing any row.
-    const rows: Array<{ callId: string; fromUserId: string; toUserId: string | null; kind: string; payload: string }> = [];
+    const rows: Array<{ callId: string; fromUserId: string; toUserId: string | null; kind: string; payload: { [key: string]: unknown } }> = [];
     for (const s of incoming) {
       const kind = typeof s?.kind === 'string' ? s.kind : '';
       if (!ALLOWED_KINDS.has(kind)) {
@@ -94,12 +94,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (payloadJson.length > MAX_PAYLOAD_CHARS) {
         return NextResponse.json({ error: `Signal ${kind} payload too large` }, { status: 413 });
       }
+      // Store the PARSED object — a raw string would be double-encoded in the
+      // Json column and arrive as a string on the receiving client.
       rows.push({
         callId: id,
         fromUserId: sender.id,
         toUserId: s.toUserId || null,
         kind,
-        payload: payloadJson,
+        payload: JSON.parse(payloadJson) as { [key: string]: unknown },
       });
     }
 
