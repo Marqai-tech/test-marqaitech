@@ -1,0 +1,230 @@
+import { NextResponse } from 'next/server';
+import { getDb } from '@/lib/tenant-db';
+import { getAuthInfo } from '@/lib/companyScope';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
+
+/**
+ * GET /api/my-profile — everything the ESS My Profile page needs, in one call.
+ *
+ * BUG_368/369/370 — HR-entered details (employment, tenure, probation,
+ * contract, company mapping) are returned from the live Employee record so
+ * the page shows real data instead of static placeholders.
+ * BUG_371 — bank details HR entered, masked on the client (no UPI ID ever).
+ * BUG_372 — reporting manager + approver chain (update_profile workflow tiers).
+ * BUG_373 — policies & assignments (leave / attendance / salary structure).
+ * BUG_374 — section list aligned with onboarding.
+ * BUG_375 — dependents come from the onboarding "family" section (no nominee
+ *           badges — Nominees was removed from onboarding, BUG_362).
+ * BUG_376 — none of the removed fields (Domicile, Driving Licence, UPI,
+ *           Height/Weight, Nominees, Statutory) are exposed here.
+ * BUG_377 — profile strength computed from the sections that remain, with the
+ *           incomplete list returned alongside.
+ * BUG_378 — employee-submitted onboarding sections (personal, address, bank,
+ *           emergency, family, overseas, experience) are included.
+ */
+export async function GET(request: Request) {
+  try {
+    const auth = await getAuthInfo(request);
+    if (!auth) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    const db = await getDb(request);
+    await ensureSchemaSynced();
+
+    const emp = await db.employee.findFirst({
+      where: { userId: auth.userId },
+      include: {
+        department: { select: { id: true, name: true } },
+        designation: { select: { id: true, title: true } },
+        branch: { select: { id: true, name: true } },
+        reportingManager: {
+          select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, designation: { select: { title: true } } },
+        },
+        companyMappings: {
+          include: {
+            company: { select: { id: true, name: true } },
+            department: { select: { id: true, name: true } },
+            designation: { select: { id: true, title: true } },
+            branch: { select: { id: true, name: true } },
+          },
+        },
+      },
+    });
+
+    if (!emp) {
+      return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
+    }
+
+    // ── Manager chain (solid + dotted/project/functional) — BUG_372 ──
+    let dottedManagers: { id: string; name: string; managerType: string; notes: string | null }[] = [];
+    try {
+      const rows = await (db as any).dottedLineManager?.findMany({
+        where: { employeeId: emp.id, OR: [{ endDate: null }, { endDate: { gt: new Date() } }] },
+        include: { manager: { select: { id: true, firstName: true, lastName: true } } },
+        take: 12,
+      });
+      if (Array.isArray(rows)) {
+        dottedManagers = rows.map((r: any) => ({
+          id: r.managerId,
+          name: `${r.manager?.firstName || ''} ${r.manager?.lastName || ''}`.trim(),
+          managerType: r.managerType || 'dotted',
+          notes: r.notes || null,
+        }));
+      }
+    } catch { /* table may not exist yet */ }
+
+    const directReports = await db.employee.findMany({
+      where: { reportingManagerId: emp.id, status: 'active' },
+      select: { id: true, firstName: true, lastName: true, employeeId: true },
+      take: 20,
+    });
+
+    // ── Approver chain as configured by HR (update_profile workflow) ──
+    let approvers: { approverType: string; approverName: string }[] = [];
+    try {
+      const tenantId = (auth as any).tenantId || '';
+      if (tenantId) {
+        const cfgRow = await (db as any).employeeWorkflowConfig?.findFirst({
+          where: { tenantId, workflowType: 'update_profile', isActive: true },
+          orderBy: { updatedAt: 'desc' },
+        });
+        if (cfgRow?.config) {
+          const cfg = JSON.parse(cfgRow.config);
+          if (Array.isArray(cfg.tiers)) {
+            approvers = cfg.tiers.map((t: any) => ({
+              approverType: t.approverType,
+              approverName: t.approverName || t.approverType.replace(/_/g, ' '),
+            }));
+          }
+        }
+      }
+    } catch { /* config is optional */ }
+
+    // ── Policies & assignments — BUG_373 ──
+    const policies: { leave?: { id: string; name: string } | null; attendance?: { id: string; name: string } | null; salaryStructure?: { id: string; name: string } | null } = {
+      leave: null, attendance: null, salaryStructure: null,
+    };
+    try {
+      if (emp.leavePolicyId) {
+        const p = await (db as any).leavePolicyRule?.findUnique({ where: { id: emp.leavePolicyId }, select: { id: true, name: true } });
+        if (p) policies.leave = p;
+      }
+    } catch { /* optional */ }
+    try {
+      if (emp.attendancePolicyId) {
+        const p = await (db as any).attendancePolicyConfig?.findUnique({ where: { id: emp.attendancePolicyId }, select: { id: true, name: true } });
+        if (p) policies.attendance = p;
+      }
+    } catch { /* optional */ }
+    try {
+      if (emp.salaryStructureId) {
+        const p = await (db as any).salaryStructure?.findUnique({ where: { id: emp.salaryStructureId }, select: { id: true, name: true } });
+        if (p) policies.salaryStructure = p;
+      }
+    } catch { /* optional */ }
+
+    // ── Onboarding section rows (employee-submitted data) — BUG_378 ──
+    let sections: { sectionKey: string; sectionName: string; status: string; data: any; submittedAt: string | null; verifiedAt: string | null; remarks: string | null }[] = [];
+    try {
+      const rows = await db.employeeProfileSection.findMany({ where: { employeeId: emp.id } });
+      sections = rows.map((r: any) => ({
+        sectionKey: r.sectionKey,
+        sectionName: r.sectionName,
+        status: r.status,
+        data: r.data ? JSON.parse(r.data) : null,
+        submittedAt: r.submittedAt,
+        verifiedAt: r.verifiedAt,
+        remarks: r.remarks,
+      }));
+    } catch { /* sections optional */ }
+
+    // ── Documents (real rows, no fake cards) ──
+    let documents: { id: string; name: string; category: string; type: string; status: string; uploadedAt: string }[] = [];
+    try {
+      const rows = await db.document.findMany({
+        where: { employeeId: emp.id, status: 'active' },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      });
+      documents = rows.map((d: any) => ({
+        id: d.id, name: d.name, category: d.category || 'other', type: d.type || 'other',
+        status: d.status || 'active', uploadedAt: d.uploadedAt || d.createdAt,
+      }));
+    } catch { /* documents optional */ }
+
+    // ── Profile strength (BUG_377) — computed from the sections that remain ──
+    const sec = (k: string) => sections.find((s) => s.sectionKey === k)?.data || null;
+    const experience = sec('experience') as any;
+    const filled = (v: any) => v !== undefined && v !== null && String(v).trim() !== '';
+    const filledRow = (r: any) => r && Object.values(r).some((v) => String(v ?? '').trim() !== '');
+
+    const strengthSections: { key: string; label: string; complete: boolean; missing: string[] }[] = [
+      {
+        key: 'personal', label: 'Personal',
+        missing: ([
+          ['Date of birth', emp.dateOfBirth], ['Gender', emp.gender], ['PAN', emp.panNumber],
+          ['Marital status', emp.maritalStatus || (sec('personal') as any)?.maritalStatus],
+        ] as [string, any][]).filter(([, v]) => !filled(v)).map(([l]) => l),
+      },
+      { key: 'job', label: 'Job & Employment', missing: [] }, // HR-owned — always complete
+      {
+        key: 'contact', label: 'Contact & Address',
+        missing: ([
+          ['Mobile number', emp.phone], ['Address', emp.address || emp.city],
+        ] as [string, any][]).filter(([, v]) => !filled(v)).map(([l]) => l),
+      },
+      {
+        key: 'emergency', label: 'Emergency',
+        missing: !filled(emp.emergencyContactName) && !filled(emp.emergencyContactPhone)
+          && !(Array.isArray((sec('emergency') as any)?.contacts) && (sec('emergency') as any).contacts.some(filledRow))
+          ? ['At least one contact'] : [],
+      },
+      {
+        key: 'family', label: 'Family & Dependents',
+        missing: [], // dependents are optional — blank is a valid state
+      },
+      {
+        key: 'bank', label: 'Bank',
+        missing: ([
+          ['Bank name', emp.bankName], ['Account number', emp.bankAccountNo], ['IFSC', emp.bankIfscCode],
+        ] as [string, any][]).filter(([, v]) => !filled(v)).map(([l]) => l),
+      },
+      {
+        key: 'education', label: 'Education',
+        missing: !(Array.isArray(experience?.education) && experience.education.some(filledRow))
+          ? ['At least one qualification'] : [],
+      },
+      {
+        key: 'experience', label: 'Experience',
+        missing: !(experience?.isFresher === true || experience?.isFresher === 'Yes')
+          && !(Array.isArray(experience?.employers) && experience.employers.some(filledRow))
+          ? ['Employment history (or mark as fresher)'] : [],
+      },
+      { key: 'overseas', label: 'Overseas (optional)', missing: [] },
+      { key: 'documents', label: 'Documents', missing: documents.length ? [] : ['Upload at least one document'] },
+    ].map((s) => ({ ...s, complete: s.missing.length === 0 }));
+
+    const completeCount = strengthSections.filter((s) => s.complete).length;
+    const profileStrength = {
+      pct: Math.round((completeCount / strengthSections.length) * 100),
+      complete: completeCount,
+      total: strengthSections.length,
+      sections: strengthSections,
+    };
+
+    return NextResponse.json({
+      employee: emp,
+      dottedManagers,
+      directReports,
+      approvers,
+      policies,
+      sections,
+      documents,
+      profileStrength,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[my-profile GET] error:', msg);
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+}

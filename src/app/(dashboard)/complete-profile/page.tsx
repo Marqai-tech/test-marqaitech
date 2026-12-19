@@ -8,13 +8,18 @@
  * except this one until the employee submits this form (POST
  * /api/profile/complete). After completion the gate releases and module
  * access follows the role-based rules configured under Employees → Settings.
+ *
+ * Joiners invited from Add Employee are handed over to the onboarding
+ * WIZARD (/onboarding-portal) — the same dark-green design language is used
+ * here so both first-login screens feel identical.
  */
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { getAuthHeaders } from '@/lib/token-storage';
 import { useAuthStore } from '@/store/authStore';
-import { FiUser, FiCalendar, FiPhone, FiMapPin, FiAlertTriangle, FiCheck } from 'react-icons/fi';
+import { FiAlertTriangle, FiCheck } from 'react-icons/fi';
+import '../onboarding-portal/ob-wizard.css';
 
 interface EmployeePrefill {
   employeeId?: string;
@@ -43,24 +48,26 @@ function Field(props: {
   label: string;
   required?: boolean;
   error?: string;
-  icon?: React.ReactNode;
+  hint?: string;
   children: React.ReactNode;
 }) {
   return (
-    <label className="block">
-      <span className="mb-1.5 flex items-center gap-1.5 text-[13px] font-semibold text-slate-700">
-        {props.icon}
+    <div className="obw-f">
+      <label>
         {props.label}
-        {props.required && <span className="text-rose-500">*</span>}
-      </span>
+        {props.required && <span className="req">*</span>}
+      </label>
       {props.children}
-      {props.error && <span className="mt-1 block text-[12px] font-medium text-rose-600">{props.error}</span>}
-    </label>
+      {props.error
+        ? <span className="obw-err">{props.error}</span>
+        : props.hint ? <span className="obw-hint">{props.hint}</span> : null}
+    </div>
   );
 }
 
-const inputCls =
-  'w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-[14px] text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20';
+// obw-inp is an input-height class — textarea needs its own min-height rule
+const inputCls = 'obw-inp';
+const areaCls = 'obw-inp';
 
 export default function CompleteProfilePage() {
   const router = useRouter();
@@ -138,12 +145,32 @@ export default function CompleteProfilePage() {
     setFieldErrors((fe) => ({ ...fe, [key]: '' }));
   };
 
+  // Client-side mirror of the server's mandatory-field checks (BUG_366-style
+  // inline validation so nothing is submitted half-empty).
+  const validate = (): Record<string, string> => {
+    const fe: Record<string, string> = {};
+    if (!form.phone.trim()) fe.phone = 'This field is required';
+    else if (!/^[+\d][\d\s\-()]{7,15}$/.test(form.phone.trim())) fe.phone = 'Enter a valid phone number';
+    if (form.alternatePhone.trim() && !/^[+\d][\d\s\-()]{7,15}$/.test(form.alternatePhone.trim())) fe.alternatePhone = 'Invalid format';
+    if (form.personalEmail.trim() && !/^\S+@\S+\.\S+$/.test(form.personalEmail.trim())) fe.personalEmail = 'Invalid format';
+    if (!form.dateOfBirth.trim()) fe.dateOfBirth = 'This field is required';
+    if (!form.gender.trim()) fe.gender = 'This field is required';
+    if (!form.address.trim()) fe.address = 'This field is required';
+    if (form.emergencyContactPhone.trim() && !/^[+\d][\d\s\-()]{7,15}$/.test(form.emergencyContactPhone.trim())) fe.emergencyContactPhone = 'Invalid format';
+    return fe;
+  };
+
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (saving) return;
+    const fe = validate();
+    setFieldErrors(fe);
+    if (Object.keys(fe).length > 0) {
+      setError('Please fill all the highlighted mandatory fields before continuing.');
+      return;
+    }
     setSaving(true);
     setError(null);
-    setFieldErrors({});
     try {
       const res = await fetch('/api/profile/complete', {
         method: 'POST',
@@ -155,17 +182,17 @@ export default function CompleteProfilePage() {
         setError(data.error || 'Could not save your profile. Please check the fields and try again.');
         // Field-level errors arrive as one joined string; highlight the required ones.
         const msg: string = data.error || '';
-        const fe: Record<string, string> = {};
-        if (msg.includes('Phone number is required')) fe.phone = 'Required';
-        if (msg.includes('Phone number format')) fe.phone = 'Invalid format';
-        if (msg.includes('Date of birth is required')) fe.dateOfBirth = 'Required';
-        if (msg.includes('Date of birth')) fe.dateOfBirth = fe.dateOfBirth || 'Invalid';
-        if (msg.includes('Gender is required')) fe.gender = 'Required';
-        if (msg.includes('Address is required')) fe.address = 'Required';
-        if (msg.includes('Alternate phone')) fe.alternatePhone = 'Invalid format';
-        if (msg.includes('Personal email')) fe.personalEmail = 'Invalid format';
-        if (msg.includes('Emergency contact phone')) fe.emergencyContactPhone = 'Invalid format';
-        setFieldErrors(fe);
+        const serverFe: Record<string, string> = {};
+        if (msg.includes('Phone number is required')) serverFe.phone = 'This field is required';
+        if (msg.includes('Phone number format')) serverFe.phone = 'Invalid format';
+        if (msg.includes('Date of birth is required')) serverFe.dateOfBirth = 'This field is required';
+        if (msg.includes('Date of birth')) serverFe.dateOfBirth = serverFe.dateOfBirth || 'Invalid';
+        if (msg.includes('Gender is required')) serverFe.gender = 'This field is required';
+        if (msg.includes('Address is required')) serverFe.address = 'This field is required';
+        if (msg.includes('Alternate phone')) serverFe.alternatePhone = 'Invalid format';
+        if (msg.includes('Personal email')) serverFe.personalEmail = 'Invalid format';
+        if (msg.includes('Emergency contact phone')) serverFe.emergencyContactPhone = 'Invalid format';
+        setFieldErrors(serverFe);
         return;
       }
       setDone(true);
@@ -183,152 +210,162 @@ export default function CompleteProfilePage() {
     ? [employee.firstName, employee.lastName].filter(Boolean).join(' ')
     : '';
 
+  // Progress: how many of the required fields already have a value
+  const requiredKeys = ['phone', 'dateOfBirth', 'gender', 'address'];
+  const filledRequired = requiredKeys.filter((k) => String(form[k] || '').trim() !== '').length;
+  const pct = Math.round((filledRequired / requiredKeys.length) * 100);
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-emerald-50/60 py-8 px-4">
-      <div className="mx-auto w-full max-w-3xl">
-        {/* Brand row */}
-        <div className="mb-6 flex items-center justify-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-green-500 via-emerald-500 to-teal-600 shadow-lg shadow-green-500/25 ring-2 ring-green-400/20">
-            <svg viewBox="0 0 30 30" className="h-6 w-6" fill="none">
-              <path d="M15 2L3 8V16C3 24 8.1 31.2 15 33C21.9 31.2 27 24 27 16V8L15 2Z" fill="rgba(255,255,255,0.2)" stroke="white" strokeWidth="0.5" />
-              <path d="M9 23V11H12.5L20 20V11H23V23H19.5L12 14V23H9Z" fill="white" />
-            </svg>
+    <div className="obw" style={{ minHeight: '100vh', background: '#f4f7f5', padding: '24px 16px' }}>
+      <div style={{ maxWidth: 860, margin: '0 auto' }}>
+        {/* ── Hero banner (design-matched with the onboarding wizard) ── */}
+        <div className="obw-hero">
+          <div style={{ minWidth: 0 }}>
+            <span className="obw-kicker"><FiAlertTriangle size={11} />Complete profile · Action required</span>
+            <h1>{done ? 'Profile completed!' : `Welcome${fullName ? `, ${fullName.split(' ')[0]}` : ''}. Let's complete your profile.`}</h1>
+            <p>
+              {done
+                ? 'Your profile has been saved. Taking you to your dashboard — your access is set up according to your role and the company settings.'
+                : 'Your account was created by your HR team. Fill in your personal details below to activate your access.'}
+            </p>
           </div>
-          <div>
-            <div className="text-[15px] font-bold text-slate-900">3Boxes HRMS</div>
-            {employee?.company?.name && <div className="text-[12px] text-slate-500">{employee.company.name}</div>}
+          <div className="obw-hero-right">
+            <div className="obw-ring">
+              <svg width="74" height="74" viewBox="0 0 74 74">
+                <circle className="ring-track" cx="37" cy="37" r="31" fill="none" strokeWidth="7" />
+                <circle
+                  className="ring-val" cx="37" cy="37" r="31" fill="none" strokeWidth="7" strokeLinecap="round"
+                  strokeDasharray={`${2 * Math.PI * 31}`}
+                  strokeDashoffset={`${2 * Math.PI * 31 * (1 - pct / 100)}`}
+                />
+              </svg>
+              <div className="obw-ring-txt">{pct}%</div>
+            </div>
+            <div className="obw-ring-meta">
+              <b>{filledRequired} of {requiredKeys.length} required fields</b>
+              {employee?.employeeId ? <>Employee ID: {employee.employeeId}</> : null}
+              {employee?.department?.name ? <div style={{ marginTop: 4, fontSize: 10.5, color: '#9fc7b1' }}>{employee.department.name}{employee?.designation?.title ? ` · ${employee.designation.title}` : ''}</div> : null}
+            </div>
           </div>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl shadow-slate-200/50">
-          {/* Header */}
-          <div className="border-b border-slate-100 bg-gradient-to-r from-emerald-50 via-white to-teal-50 px-6 py-7 sm:px-9">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-bold uppercase tracking-wide text-emerald-700">
-              <FiAlertTriangle className="h-3 w-3" /> Action required
-            </span>
-            <h1 className="mt-3 text-[22px] font-extrabold text-slate-900">
-              {done ? 'Profile completed!' : 'Welcome — complete your profile to continue'}
-            </h1>
-            <p className="mt-1.5 max-w-xl text-[14px] leading-relaxed text-slate-600">
-              {done
-                ? 'Your profile has been saved. Taking you to your dashboard — your access is set up according to your role and the company settings.'
-                : fullName
-                  ? `Hi ${fullName} — your account was created by your HR team. Fill in your personal details below to activate your access.`
-                  : 'Your account was created by your HR team. Fill in your personal details below to activate your access.'}
-            </p>
-            {!done && (
-              <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-1.5 text-[12px] text-slate-500">
-                {employee?.employeeId && (
-                  <span>Employee ID: <b className="text-slate-700">{employee.employeeId}</b></span>
+        {/* ── Form card ── */}
+        <div className="obw-panel" style={{ marginTop: 16 }}>
+          <div className="obw-panel-head">
+            <span className="sec-kicker">Personal details</span>
+            <h2>Your details</h2>
+            <p>HR uses these for payroll, benefits and official communication.</p>
+          </div>
+          {loading ? (
+            <div className="obw-body" style={{ padding: 40, textAlign: 'center', color: '#5c6b66' }}>Loading your profile…</div>
+          ) : (
+            <form onSubmit={submit}>
+              <div className="obw-body">
+                {!employee && !done && (
+                  <div className="warn" style={{ marginBottom: 16 }}>
+                    <FiAlertTriangle size={15} />
+                    <div>
+                      Your login is not linked to an employee record yet. Click Continue below to activate your
+                      account — for your personal details, contact your HR team.
+                    </div>
+                  </div>
                 )}
-                {employee?.department?.name && (
-                  <span>Department: <b className="text-slate-700">{employee.department.name}</b></span>
+
+                {error && (
+                  <div className="warn" style={{ marginBottom: 16 }}>
+                    <FiAlertTriangle size={15} />
+                    <div>{error}</div>
+                  </div>
                 )}
-                {employee?.designation?.title && (
-                  <span>Designation: <b className="text-slate-700">{employee.designation.title}</b></span>
+
+                {!done && (
+                  <>
+                    <div className="obw-subhead">Contact</div>
+                    <div className="obw-fgrid">
+                      <Field label="Phone number" required error={fieldErrors.phone} hint="Used for HR communication">
+                        <input className={inputCls} value={form.phone} onChange={set('phone')} placeholder="e.g. +91 98765 43210" inputMode="tel" />
+                      </Field>
+                      <Field label="Alternate phone" error={fieldErrors.alternatePhone} hint="Optional">
+                        <input className={inputCls} value={form.alternatePhone} onChange={set('alternatePhone')} placeholder="Optional" inputMode="tel" />
+                      </Field>
+                      <Field label="Personal email" error={fieldErrors.personalEmail} hint="Gmail / Yahoo etc.">
+                        <input className={inputCls} type="email" value={form.personalEmail} onChange={set('personalEmail')} placeholder="you@personal.com (optional)" />
+                      </Field>
+                    </div>
+
+                    <div className="obw-subhead">About you</div>
+                    <div className="obw-fgrid">
+                      <Field label="Date of birth" required error={fieldErrors.dateOfBirth}>
+                        <input className={inputCls} type="date" value={form.dateOfBirth ? form.dateOfBirth.slice(0, 10) : ''} onChange={set('dateOfBirth')} max={new Date().toISOString().slice(0, 10)} />
+                      </Field>
+                      <Field label="Gender" required error={fieldErrors.gender}>
+                        <div className="obw-sel">
+                          <select className={inputCls} value={form.gender} onChange={set('gender')}>
+                            <option value="">Select…</option>
+                            {GENDERS.map((g) => <option key={g} value={g}>{g}</option>)}
+                          </select>
+                        </div>
+                      </Field>
+                      <Field label="Blood group" hint="Optional">
+                        <div className="obw-sel">
+                          <select className={inputCls} value={form.bloodGroup} onChange={set('bloodGroup')}>
+                            <option value="">Select…</option>
+                            {BLOOD_GROUPS.map((b) => <option key={b} value={b}>{b}</option>)}
+                          </select>
+                        </div>
+                      </Field>
+                    </div>
+
+                    <div className="obw-subhead">Address</div>
+                    <div className="obw-fgrid">
+                      <Field label="Current address" required error={fieldErrors.address}>
+                        <textarea className={areaCls} style={{ minHeight: 76 }} value={form.address} onChange={set('address')} placeholder="House / flat no., street, city, state, PIN" />
+                      </Field>
+                    </div>
+
+                    <div className="obw-subhead">Emergency contact</div>
+                    <div className="obw-fgrid">
+                      <Field label="Contact name" hint="Optional">
+                        <input className={inputCls} value={form.emergencyContactName} onChange={set('emergencyContactName')} placeholder="Full name" />
+                      </Field>
+                      <Field label="Contact phone" error={fieldErrors.emergencyContactPhone} hint="Optional">
+                        <input className={inputCls} value={form.emergencyContactPhone} onChange={set('emergencyContactPhone')} placeholder="Phone number" inputMode="tel" />
+                      </Field>
+                      <Field label="Relationship" hint="Optional — e.g. Parent / Spouse">
+                        <input className={inputCls} value={form.emergencyContactRelation} onChange={set('emergencyContactRelation')} placeholder="e.g. Parent / Spouse" />
+                      </Field>
+                    </div>
+                  </>
+                )}
+
+                {done && (
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: '26px 0', textAlign: 'center' }}>
+                    <span style={{ width: 56, height: 56, borderRadius: '50%', background: '#d1f2df', color: '#16a34a', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <FiCheck size={26} />
+                    </span>
+                    <div style={{ fontSize: 15, fontWeight: 700, color: '#0f2f22' }}>You&apos;re all set</div>
+                    <div className="muted" style={{ fontSize: 13 }}>Redirecting to your dashboard…</div>
+                  </div>
+                )}
+
+                {!done && employee && (
+                  <div className="obw-encnote" style={{ marginTop: 18 }}>
+                    <FiCheck size={14} />
+                    <div>
+                      Official email on record: <b>{employee.email || '—'}</b>. Need anything changed here? Ask your HR team.
+                      Your access to the HRMS unlocks right after this — modules and permissions follow your role and
+                      the settings configured by your administrator.
+                    </div>
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-
-          {/* Body */}
-          {loading ? (
-            <div className="px-6 py-16 text-center text-[14px] text-slate-500 sm:px-9">Loading your profile…</div>
-          ) : (
-            <form onSubmit={submit} className="px-6 py-7 sm:px-9">
-              {!employee && !done && (
-                <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800">
-                  Your login is not linked to an employee record yet. Click Continue below to activate your
-                  account — for your personal details, contact your HR team.
-                </div>
-              )}
-
-              {error && (
-                <div className="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] font-medium text-rose-700">
-                  {error}
-                </div>
-              )}
 
               {!done && (
-                <>
-                  {/* ─── Personal details ─── */}
-                  <div className="mb-3 text-[12px] font-bold uppercase tracking-wide text-slate-400">Personal details</div>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <Field label="Phone number" required error={fieldErrors.phone} icon={<FiPhone className="h-3.5 w-3.5" />}>
-                      <input className={inputCls} value={form.phone} onChange={set('phone')} placeholder="e.g. +91 98765 43210" inputMode="tel" />
-                    </Field>
-                    <Field label="Alternate phone" error={fieldErrors.alternatePhone}>
-                      <input className={inputCls} value={form.alternatePhone} onChange={set('alternatePhone')} placeholder="Optional" inputMode="tel" />
-                    </Field>
-                    <Field label="Personal email" error={fieldErrors.personalEmail}>
-                      <input className={inputCls} type="email" value={form.personalEmail} onChange={set('personalEmail')} placeholder="you@personal.com (optional)" />
-                    </Field>
-                    <Field label="Date of birth" required error={fieldErrors.dateOfBirth} icon={<FiCalendar className="h-3.5 w-3.5" />}>
-                      <input className={inputCls} type="date" value={form.dateOfBirth ? form.dateOfBirth.slice(0, 10) : ''} onChange={set('dateOfBirth')} max={new Date().toISOString().slice(0, 10)} />
-                    </Field>
-                    <Field label="Gender" required error={fieldErrors.gender}>
-                      <select className={inputCls} value={form.gender} onChange={set('gender')}>
-                        <option value="">Select…</option>
-                        {GENDERS.map((g) => <option key={g} value={g}>{g}</option>)}
-                      </select>
-                    </Field>
-                    <Field label="Blood group">
-                      <select className={inputCls} value={form.bloodGroup} onChange={set('bloodGroup')}>
-                        <option value="">Select…</option>
-                        {BLOOD_GROUPS.map((b) => <option key={b} value={b}>{b}</option>)}
-                      </select>
-                    </Field>
-                  </div>
-
-                  {/* ─── Address ─── */}
-                  <div className="mb-3 mt-7 text-[12px] font-bold uppercase tracking-wide text-slate-400">Address</div>
-                  <Field label="Current address" required error={fieldErrors.address} icon={<FiMapPin className="h-3.5 w-3.5" />}>
-                    <textarea className={inputCls + ' min-h-[76px] resize-y'} value={form.address} onChange={set('address')} placeholder="House / street / city / state / PIN" />
-                  </Field>
-
-                  {/* ─── Emergency contact ─── */}
-                  <div className="mb-3 mt-7 text-[12px] font-bold uppercase tracking-wide text-slate-400">Emergency contact (optional)</div>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                    <Field label="Contact name">
-                      <input className={inputCls} value={form.emergencyContactName} onChange={set('emergencyContactName')} placeholder="Full name" />
-                    </Field>
-                    <Field label="Contact phone" error={fieldErrors.emergencyContactPhone}>
-                      <input className={inputCls} value={form.emergencyContactPhone} onChange={set('emergencyContactPhone')} placeholder="Phone number" inputMode="tel" />
-                    </Field>
-                    <Field label="Relationship">
-                      <input className={inputCls} value={form.emergencyContactRelation} onChange={set('emergencyContactRelation')} placeholder="e.g. Parent / Spouse" />
-                    </Field>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="mt-8 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-green-600 via-emerald-600 to-teal-600 px-6 py-3.5 text-[15px] font-bold text-white shadow-lg shadow-emerald-500/25 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-70 sm:w-auto sm:min-w-[240px]"
-                  >
+                <div className="obw-foot">
+                  <span className="foot-note">All mandatory fields marked * must be filled before continuing</span>
+                  <button type="submit" className="obw-btn primary" disabled={saving}>
                     {saving ? 'Saving…' : 'Save & continue to dashboard'}
                   </button>
-                  <p className="mt-3 text-[12px] text-slate-500">
-                    Your access to the HRMS unlocks right after this — modules and permissions follow your
-                    role and the settings configured by your administrator.
-                  </p>
-                </>
-              )}
-
-              {done && (
-                <div className="flex flex-col items-center gap-3 py-6 text-center">
-                  <span className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
-                    <FiCheck className="h-7 w-7" />
-                  </span>
-                  <div className="text-[15px] font-bold text-slate-900">You&apos;re all set</div>
-                  <div className="text-[13px] text-slate-500">Redirecting to your dashboard…</div>
-                </div>
-              )}
-
-              {!done && employee && (
-                <div className="mt-7 flex items-center gap-2 rounded-xl bg-slate-50 px-4 py-3 text-[12px] text-slate-500">
-                  <FiUser className="h-3.5 w-3.5 shrink-0" />
-                  Official email on record: <b className="text-slate-700">{employee.email || '—'}</b>. Need anything
-                  changed here? Ask your HR team.
                 </div>
               )}
             </form>

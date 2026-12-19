@@ -29,7 +29,9 @@ const cfTypeLabel = (t: string) => CF_TYPES.find(x => x[1] === t)?.[0] || t
 const CF_SECTIONS = ['Personal', 'Contact', 'Job', 'Statutory', 'Bank', 'Education']
 
 /* BUG_353: invite section choices match the redesigned onboarding wizard. */
-const INVITE_SECTION_CHOICES = ['Personal', 'Address', 'Bank', 'Emergency', 'Health', 'Family', 'Nominees', 'Statutory', 'Overseas', 'Experience', 'Documents']
+// BUG_361/362/363 — Health, Nominees and Statutory are removed from the
+// onboarding wizard, so HR can no longer ask the joiner to fill them.
+const INVITE_SECTION_CHOICES = ['Personal', 'Address', 'Bank', 'Emergency', 'Family', 'Overseas', 'Experience', 'Documents']
 
 /* ════════════════ Add / Edit Custom Field drawer (shared) ════════════════ */
 export function CustomFieldDrawer({ open, onClose, edit, onSaved, onDeleted }: {
@@ -187,8 +189,9 @@ export function InviteSettings({ ctx }: { ctx: SectionCtx }) {
           <div className="fsec-h">
             <div><h4>What the joiner fills <em className="req">*</em></h4><p>Selected sections appear in the onboarding view; HR verifies afterwards</p></div>
           </div>
-          {/* BUG_353: sections match the redesigned onboarding wizard — Health
-              and Overseas are included; Family and Nominees are separate. */}
+          {/* BUG_361/362/363: sections match the current onboarding wizard —
+              Health, Nominees and Statutory removed (PAN/Aadhaar now live on
+              the Personal step; UAN/ESI on Experience employer rows). */}
           <Chips options={INVITE_SECTION_CHOICES} value={d.sections} set={v => u('sections', v)} />
         </div>
         <div className="fsec">

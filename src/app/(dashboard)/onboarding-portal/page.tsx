@@ -3,19 +3,36 @@
  * §5.1 / §5.2 / §5.4 — Employee Onboarding Portal (design-matched wizard)
  *
  * The wizard an invited / credential-issued joiner sees FIRST — matching the
- * approved design screenshots:
+ * approved design screenshots (Genspark "Employee Module" reference):
  *
  *   ┌────────────────────────────────────────────────────────────────┐
- *   │ ONBOARDING · JOINING 15 DEC 2026          ◔ 1 of 10 required   │
+ *   │ ONBOARDING · JOINING 15 DEC 2026          ◔ X of 7 required   │
  *   │ Welcome, Ananya. Let's complete your profile.                  │
  *   ├──────────┬──────────────────────────────────────┬──────────────┤
- *   │ Personal │ SECTION 1 OF 12 — Personal           │ SET BY HR    │
- *   │ Address  │ (form fields…)                       │ MQ-0054 …    │
- *   │ Bank     │                                      │ KEEP HANDY   │
+ *   │ Personal │ SECTION 1 OF 10 — Personal           │ SET BY HR    │
+ *   │ Address  │ Basic / Additional / Identification  │ MQ-0054 …    │
+ *   │ Bank     │ (form fields…)                       │ KEEP HANDY   │
  *   │ …        │                                      │ PAN, Aadhaar │
  *   ├──────────┴──────────────────────────────────────┴──────────────┤
  *   │ Previous        Save for later        Save & Continue →        │
  *   └────────────────────────────────────────────────────────────────┘
+ *
+ * Bug-sheet 356-367 changes (2026-12):
+ *   • BUG_361/362/363 — Health, Nominees and Statutory tabs REMOVED from the
+ *     wizard (and from the invite settings). Identification details (PAN /
+ *     Aadhaar) now live on the Personal step; UAN/ESI moved into the
+ *     Experience employer rows.
+ *   • BUG_356 — Father/Husband Name, Mother Name, No. of Children are OPTIONAL.
+ *   • BUG_357/358 — no Domicile of Gujarat, no Driving Licence Number.
+ *   • BUG_359 — no "Preview as worker" on Address.  BUG_360 — no UPI ID on Bank.
+ *   • BUG_364 — no Driving Licence document slot.
+ *   • BUG_365 — progress % and checklist count only the sections that remain.
+ *   • BUG_366 — Save & Continue validates every mandatory field with inline
+ *     errors ("This field is required"); the step does not advance until fixed.
+ *     Server mirrors the same validation (see sections API).
+ *   • BUG_367 — Review & Submit shows the real per-section status
+ *     (Completed / Pending / Fix needed) and blocks Submit until all required
+ *     sections are complete.
  *
  * Flow (unchanged contracts):
  *   1. Employee opens /onboarding-portal?token=XXX (or is redirected here
@@ -28,19 +45,14 @@
  *      { sectionKey, data, action: 'draft' | 'submit' }.
  *   6. Review & Submit → POST /api/employees/onboarding-portal/submit.
  *   7. Submitted screen shows the lifecycle status; HR verifies afterwards.
- *
- * Sections follow the design: Personal, Address, Bank, Emergency, Health,
- * Family, Nominees, Statutory, Overseas (optional), Experience, Documents,
- * Review & Submit.  "Set by HR" shows the HR-owned record fields; the fields
- * themselves stay read-only for the joiner.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Modal, toast, getAuthHeaders, apiUrl,
+  Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
+import { validateSectionData } from '@/lib/onboarding-validation';
 import '../employees/emp-styles.css';
 import './ob-wizard.css';
 
@@ -53,18 +65,18 @@ type WizardSectionDef = {
   optional?: boolean;
 };
 
-// Design order — exactly the 12 steps from the approved mock.
+// Design order — the reference sections AFTER the 356-367 removals:
+// Personal, Address, Bank, Emergency, Family, Overseas (optional),
+// Experience, Documents, Review & Submit.
+// (Health / Nominees / Statutory removed — BUG_361/362/363.)
 const WIZARD_SECTIONS: WizardSectionDef[] = [
-  { key: 'personal',   name: 'Personal',        icon: 'user',      hint: 'Name, date of birth, gender, marital status and nationality.' },
-  { key: 'address',    name: 'Address',         icon: 'building',  hint: 'Permanent and current address plus your contact numbers.' },
+  { key: 'personal',   name: 'Personal',        icon: 'user',      hint: 'Name, date of birth, gender, identification details.' },
+  { key: 'address',    name: 'Address',         icon: 'building',  hint: 'Permanent and present address plus your contact numbers.' },
   { key: 'bank',       name: 'Bank',            icon: 'file',      hint: 'Salary account — the account name must match your PAN.' },
-  { key: 'emergency',  name: 'Emergency',       icon: 'phone',     hint: 'Who we should reach in an emergency.' },
-  { key: 'health',     name: 'Health',          icon: 'shield',    hint: 'Blood group, allergies and medical conditions.' },
-  { key: 'family',     name: 'Family',          icon: 'users',     hint: 'Dependents and parents for records and benefits.' },
-  { key: 'nominees',   name: 'Nominees',        icon: 'shield',    hint: 'Nominees for PF, ESI, gratuity and insurance.' },
-  { key: 'statutory',  name: 'Statutory',       icon: 'idcard',    hint: 'PAN, Aadhaar, UAN and ESI identification.' },
+  { key: 'emergency',  name: 'Emergency',       icon: 'phone',     hint: 'Who we should reach in an emergency. At least one contact.' },
+  { key: 'family',     name: 'Family',          icon: 'users',     hint: 'Dependents for records and benefits.' },
   { key: 'overseas',   name: 'Overseas',        icon: 'globe',     hint: 'Passport, visa and work permit — fill only if applicable.', optional: true },
-  { key: 'experience', name: 'Experience',      icon: 'briefcase', hint: 'Previous employers and employment history.' },
+  { key: 'experience', name: 'Experience',      icon: 'briefcase', hint: 'Previous employers and education qualifications.' },
   { key: 'documents',  name: 'Documents',       icon: 'upload',    hint: 'Upload your proofs — PAN, Aadhaar, certificates, photos.' },
   { key: 'review',     name: 'Review & Submit', icon: 'check',     hint: 'Check every section and submit the profile to HR.' },
 ];
@@ -557,6 +569,8 @@ const KEEP_HANDY = [
   'Passport-size photographs',
 ];
 
+// BUG_366 validation lives in @/lib/onboarding-validation (shared with the server).
+
 function OnboardingWizard({
   sections,
   submitStatus,
@@ -572,7 +586,8 @@ function OnboardingWizard({
   const rows = sections.sections;
 
   // Enabled wizard steps: keep the design order, keep only sections HR asked
-  // for (BUG_340), always end with Review & Submit.
+  // for (BUG_340), always end with Review & Submit. Health / Nominees /
+  // Statutory are gone from WIZARD_SECTIONS so they can never appear again.
   const steps = useMemo(() => {
     const enabled: string[] = Array.isArray(sections.enabledSections) && sections.enabledSections.length
       ? sections.enabledSections
@@ -583,7 +598,8 @@ function OnboardingWizard({
 
   const rowFor = useCallback((key: string) => rows.find(r => r.sectionKey === key), [rows]);
 
-  // Progress: submitted required sections (Overseas is optional and excluded)
+  // Progress: submitted required sections (Overseas is optional and excluded).
+  // BUG_365: only the sections that remain in the wizard are counted.
   const requiredSteps = steps.filter(s => s.key !== 'review' && !s.optional);
   const doneCount = requiredSteps.filter(s => rowFor(s.key)?.submittedAt).length;
   const requiredTotal = requiredSteps.length;
@@ -626,22 +642,50 @@ function OnboardingWizard({
       const seed: Record<string, any> = { ...(rowFor(key)?.data || {}) };
       // Prefill HR-owned identity fields on Personal
       if (key === 'personal') {
-        seed.fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+        seed.firstName = emp.firstName || '';
+        seed.lastName = emp.lastName || '';
         if (!seed.companyEmail) seed.companyEmail = emp.email || '';
       }
-      if (key === 'address' && !seed.companyEmail) seed.companyEmail = emp.email || '';
+      if (key === 'address') {
+        if (!seed.companyEmail) seed.companyEmail = emp.email || '';
+        if (!seed.mobile && emp.personalEmail) { /* keep empty; HR data lands below */ }
+      }
       return { ...prev, [key]: seed };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey]);
 
   const setData = (key: string, patch: Record<string, any>) =>
-    setDataMap(prev => ({ ...prev, [key]: { ...(prev[key] || {}), ...patch } }));
+    setDataMap(prev => {
+      // Bundled patches (PIN auto-fill) arrive as { __pinpatch: {...} } and are
+      // merged field-by-field instead of stored under the sentinel key.
+      const bundled = (patch as any).__pinpatch;
+      const base = { ...(prev[key] || {}) };
+      const merged = bundled && typeof bundled === 'object' ? { ...base, ...bundled } : { ...base, ...patch };
+      delete (merged as any).__pinpatch;
+      return { ...prev, [key]: merged };
+    });
 
-  // Save the active section (draft keeps it editable; submit marks it done)
+  // Inline validation errors for the ACTIVE section (BUG_366)
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  // Save the active section (draft keeps it editable; submit validates first)
   const [savingState, setSavingState] = useState<'draft' | 'submit' | null>(null);
   const saveSection = async (action: 'draft' | 'submit', advance = false) => {
     if (!activeStep || activeStep.key === 'review') return;
+    // BUG_366 — validate mandatory fields on Save & Continue. "Save for
+    // later" stays a no-validation draft so employees can park incomplete
+    // work, exactly like the design's draft promise.
+    if (action === 'submit') {
+      const errs = validateSectionData(activeStep.key, dataMap[activeStep.key] || {});
+      setFieldErrors(errs);
+      if (Object.keys(errs).length > 0) {
+        toast(`${Object.keys(errs).length} required field${Object.keys(errs).length !== 1 ? 's' : ''} need your attention`, 'red');
+        return; // do not proceed until the mandatory fields are filled
+      }
+    } else {
+      setFieldErrors({});
+    }
     setSavingState(action);
     try {
       const res = await fetch(apiUrl('/api/employees/onboarding-portal/sections'), {
@@ -652,11 +696,16 @@ function OnboardingWizard({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast(data.error || `Failed to save ${activeStep.name}`, 'red');
+        // Server-side validation errors (BUG_366) → show inline on fields
+        if (data.fields && typeof data.fields === 'object') {
+          setFieldErrors(data.fields);
+        }
         return;
       }
       toast(action === 'draft' ? 'Saved for later — continue anytime' : `${activeStep.name} saved`, 'blue');
       await onReload();
       if (advance) {
+        setFieldErrors({});
         const next = steps[activeIdx + 1];
         if (next && next.key !== 'review') setActiveKey(next.key);
         else if (next && next.key === 'review') setActiveKey('review');
@@ -703,8 +752,8 @@ function OnboardingWizard({
           <span className="obw-kicker"><Icon name="calendar" size={12} />Onboarding · Joining {fmtDate(emp.dateOfJoining)}</span>
           <h1>Welcome, {emp.firstName || 'there'}. Let&apos;s complete your profile.</h1>
           <p>
-            {doneCount} of {requiredTotal} required sections done
-            {pct > 0 ? ` · ${pct}% complete` : ''} — your details go straight to HR for verification.
+            HR has already set up your job details. Fill in the sections below and upload your documents —
+            HR will verify and activate your profile.
           </p>
         </div>
         <div className="obw-hero-right">
@@ -722,8 +771,8 @@ function OnboardingWizard({
           <div className="obw-ring-meta">
             <b>{doneCount} of {requiredTotal} required sections</b>
             {daysLeft > 0
-              ? <>Complete by {fmtDate(deadline.toISOString())} · <span style={{ color: '#fbbf24' }}>{daysLeft} day{daysLeft !== 1 ? 's' : ''} left</span></>
-              : <>Complete by {fmtDate(deadline.toISOString())}</>}
+              ? <>Due {fmtDate(deadline.toISOString())} · <span style={{ color: '#fbbf24' }}>{daysLeft} day{daysLeft !== 1 ? 's' : ''} left</span></>
+              : <>Due {fmtDate(deadline.toISOString())}</>}
             <div style={{ marginTop: 4, fontSize: 10.5, color: '#9fc7b1' }}>
               Status: {LIFECYCLE_LABELS[lifecycle] || lifecycle}
             </div>
@@ -738,6 +787,7 @@ function OnboardingWizard({
             const row = s.key === 'review' ? null : rowFor(s.key);
             const done = s.key === 'review' ? allRequiredDone : !!row?.submittedAt;
             const isOn = s.key === activeKey;
+            const isOpt = s.optional;
             return (
               <div
                 key={s.key}
@@ -753,8 +803,10 @@ function OnboardingWizard({
                     : <Icon name={s.icon} size={13} />}
                 </span>
                 <span className="st-name">{i + 1}. {s.name}</span>
-                {s.optional && <span className="st-opt">Optional</span>}
-                {!s.optional && !done && <span className="st-dot" style={{ background: isOn ? '#16a34a' : undefined }} />}
+                {isOpt ? <span className="st-opt">Optional</span>
+                  : !done && row?.status !== undefined && row?.status !== 'not_started'
+                    ? <span className="st-opt" style={{ background: '#e0f2fe', color: '#0369a1' }}>Saved</span>
+                    : !done ? <span className="st-dot" style={{ background: isOn ? '#16a34a' : undefined }} /> : null}
               </div>
             );
           })}
@@ -773,17 +825,24 @@ function OnboardingWizard({
                 {steps.filter(s => s.key !== 'review').map((s) => {
                   const row = rowFor(s.key);
                   const done = !!row?.submittedAt;
+                  const fixNeeded = row?.status === 'needs_correction';
+                  // BUG_367 — real per-section status, never a blanket "Completed"
+                  const label = fixNeeded ? 'Fix needed' : done ? 'Completed' : 'Pending';
                   return (
-                    <div key={s.key} className={`obw-rev ${done ? 'done' : 'miss'}`}>
+                    <div key={s.key} className={`obw-rev ${fixNeeded ? 'miss' : done ? 'done' : 'miss'}`}>
                       <span className="rev-ic"><Icon name={s.icon} size={14} /></span>
                       <div style={{ minWidth: 0 }}>
                         <b>{s.name}</b>
                         <div className="muted xs">
-                          {done ? `Submitted ${fmtDateTime(row?.submittedAt)}` : 'Pending — fill this section before submitting'}
-                          {row?.status === 'needs_correction' ? ' · HR requested corrections' : ''}
+                          {done
+                            ? fixNeeded
+                              ? 'HR requested corrections — open the section to fix them'
+                              : `Submitted ${fmtDateTime(row?.submittedAt)}`
+                            : 'Pending — fill this section before submitting'}
+                          {s.optional ? ' · Optional section' : ''}
                         </div>
                       </div>
-                      <span className="rev-st">{done ? (row?.status === 'needs_correction' ? 'Fix needed' : 'Done') : 'Pending'}</span>
+                      <span className="rev-st">{label}</span>
                       <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'Edit' : 'Fill'}</Btn>
                     </div>
                   );
@@ -841,18 +900,27 @@ function OnboardingWizard({
                     </div>
                   </div>
                 )}
+                {Object.keys(fieldErrors).length > 0 && (
+                  <div className="warn" style={{ marginBottom: 16 }}>
+                    <Icon name="alert" size={15} />
+                    <div>
+                      <b>Some required fields are missing or invalid</b> — they are highlighted below.
+                    </div>
+                  </div>
+                )}
                 <SectionFields
                   step={activeStep}
                   data={dataMap[activeStep.key] || {}}
                   set={(k, v) => setData(activeStep.key, { [k]: v })}
                   emp={emp}
                   employeeId={emp.id}
+                  errors={fieldErrors}
                 />
               </div>
               <div className="obw-foot">
                 <button
                   className="obw-btn"
-                  onClick={() => setActiveKey(steps[Math.max(0, activeIdx - 1)].key)}
+                  onClick={() => { setFieldErrors({}); setActiveKey(steps[Math.max(0, activeIdx - 1)].key); }}
                   disabled={activeIdx === 0}
                 >
                   <Icon name="left" size={14} /> Previous
@@ -901,7 +969,7 @@ function OnboardingWizard({
           <div className="obw-encnote">
             <Icon name="shield" size={14} />
             <div>
-              Bank and identity details are encrypted — only you and authorised HR can see them.
+              Bank and identity details are encrypted and visible only to you and authorised HR.
               Your progress saves automatically on every section you continue from.
             </div>
           </div>
@@ -968,7 +1036,7 @@ function F({
       ) : (
         <input
           className={common}
-          type={f.type === 'date' ? 'date' : f.type === 'number' ? 'number' : f.type === 'pin' ? 'text' : 'text'}
+          type={f.type === 'date' ? 'date' : f.type === 'number' ? 'number' : 'text'}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value)}
           disabled={f.lock}
@@ -981,7 +1049,7 @@ function F({
   );
 }
 
-function YesNo({ label, req, value, onChange }: { label: string; req?: boolean; value: any; onChange: (v: string) => void }) {
+function YesNo({ label, req, value, onChange, err }: { label: string; req?: boolean; value: any; onChange: (v: string) => void; err?: string }) {
   return (
     <div className="obw-f">
       <label>{label}{req && <span className="req">*</span>}</label>
@@ -990,6 +1058,7 @@ function YesNo({ label, req, value, onChange }: { label: string; req?: boolean; 
           <button key={o} type="button" className={value === o ? 'on' : ''} onClick={() => onChange(o)}>{o}</button>
         ))}
       </div>
+      {err ? <span className="obw-err">{err}</span> : null}
     </div>
   );
 }
@@ -1019,37 +1088,124 @@ function FilePick({ label, hint, file, onPick, onClear }: {
   );
 }
 
+// ─── Profile photo picker (Personal step) — uploads via /api/users/profile ─
+function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: string) => void }) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const id = useMemo(() => `pp-${Math.random().toString(36).slice(2, 9)}`, []);
+  const shown = preview || value || null;
+
+  const compress = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const MAX = 200;
+          const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
+          canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.85));
+        };
+        img.onerror = reject;
+        img.src = reader.result as string;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+
+  return (
+    <div className="obw-f wide">
+      <label>Profile Photo</label>
+      <div className="obw-photo-row">
+        <div className="obw-photo-circle">
+          {shown
+            ? <img src={shown} alt="Profile photo preview" />
+            : <Icon name="user" size={22} />}
+        </div>
+        <div>
+          <input id={id} type="file" accept=".jpg,.jpeg,.png" style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = (e.target as HTMLInputElement).files?.[0];
+              (e.target as HTMLInputElement).value = '';
+              if (!f) return;
+              if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
+              setBusy(true);
+              compress(f)
+                .then(async (dataUrl) => {
+                  const res = await fetch(apiUrl('/api/users/profile'), {
+                    method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ avatar: dataUrl }),
+                  });
+                  if (!res.ok) { toast('Upload failed', 'red'); return; }
+                  setPreview(dataUrl);
+                  onName(f.name);
+                  toast('Photo uploaded — visible once HR approves');
+                })
+                .catch(() => toast('Upload failed', 'red'))
+                .finally(() => setBusy(false));
+            }} />
+          <label className="obw-photo-btn" htmlFor={id} style={busy ? { opacity: 0.6, pointerEvents: 'none' } : undefined}>
+            <Icon name="upload" size={13} /> {busy ? 'Uploading…' : 'Upload photo'}
+          </label>
+          <span className="obw-hint" style={{ marginTop: 6, display: 'block' }}>JPG or PNG · max 200×200px</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SectionFields({
-  step, data, set, emp, employeeId,
+  step, data, set, emp, employeeId, errors = {},
 }: {
   step: WizardSectionDef;
   data: Record<string, any>;
   set: (k: string, v: any) => void;
   emp: PortalEmployee;
   employeeId: string;
+  errors?: Record<string, string>;
 }) {
-  const [errors, setErrors] = useState<Record<string, string>>({});
-
-  const validateBank = (): boolean => {
-    const e: Record<string, string> = {};
-    if (data.accountNumber && data.confirmAccountNumber && data.accountNumber !== data.confirmAccountNumber) {
-      e.confirmAccountNumber = 'Account numbers do not match';
-    }
-    if (data.ifsc && !/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/.test(String(data.ifsc))) e.ifsc = 'IFSC must look like HDFC0001234';
-    setErrors(e);
-    return Object.keys(e).length === 0;
-  };
+  const err = errors;
 
   switch (step.key) {
-    // ── 1. Personal ──
+    // ── 1. Personal — Basic / Additional / Identification (reference design) ──
+    // BUG_356: Father/Husband, Mother, No. of Children are OPTIONAL.
+    // BUG_357: no Domicile of Gujarat.  BUG_358: no Driving Licence Number.
     case 'personal': return (
       <div className="obw-fgrid">
-        <F f={{ k: 'fullName', label: 'Full name (as per official records)', req: true, lock: true }} value={data.fullName} onChange={() => {}} />
-        <F f={{ k: 'dob', label: 'Date of birth', req: true, type: 'date' }} value={data.dob} onChange={v => set('dob', v)} />
-        <F f={{ k: 'gender', label: 'Gender', req: true, type: 'select', options: ['Female', 'Male', 'Other'] }} value={data.gender} onChange={v => set('gender', v)} />
-        <F f={{ k: 'maritalStatus', label: 'Marital status', type: 'select', options: ['Single', 'Married', 'Divorced', 'Widowed'] }} value={data.maritalStatus} onChange={v => set('maritalStatus', v)} />
-        <F f={{ k: 'nationality', label: 'Nationality', req: true, type: 'select', options: ['Indian', 'Other'] }} value={data.nationality} onChange={v => set('nationality', v)} />
-        <F f={{ k: 'bloodGroupQuick', label: 'Blood group', type: 'select', options: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'], hint: 'Optional here — also asked in Health' }} value={data.bloodGroupQuick} onChange={v => set('bloodGroupQuick', v)} />
+        <ProfilePhotoPick value={data.photoPreview} onName={(n) => set('photoName', n)} />
+
+        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Basic Details</div>
+        <F f={{ k: 'salutation', label: 'Salutation', type: 'select', options: ['Mr.', 'Mrs.', 'Ms.', 'Dr.'], hint: 'How we address you' }} value={data.salutation} onChange={v => set('salutation', v)} />
+        <F f={{ k: 'firstName', label: 'First Name', req: true, lock: true }} value={data.firstName ?? emp.firstName} onChange={() => {}} />
+        <F f={{ k: 'middleName', label: 'Middle Name', hint: 'Optional' }} value={data.middleName} onChange={v => set('middleName', v)} />
+        <F f={{ k: 'lastName', label: 'Last Name', req: true, lock: true }} value={data.lastName ?? emp.lastName} onChange={() => {}} />
+        <F f={{ k: 'dob', label: 'Date of Birth', req: true, type: 'date' }} value={data.dob} onChange={v => set('dob', v)} err={err.dob} />
+        <F f={{ k: 'gender', label: 'Gender', req: true, type: 'select', options: ['Female', 'Male', 'Other'] }} value={data.gender} onChange={v => set('gender', v)} err={err.gender} />
+        <F f={{ k: 'maritalStatus', label: 'Marital Status', req: true, type: 'select', options: ['Single', 'Married', 'Divorced', 'Widowed'] }} value={data.maritalStatus} onChange={v => set('maritalStatus', v)} err={err.maritalStatus} />
+        <F f={{ k: 'suffix', label: 'Suffix', hint: 'Optional' }} value={data.suffix} onChange={v => set('suffix', v)} />
+        <F f={{ k: 'alias', label: 'Alias', hint: 'Optional — name you are known by' }} value={data.alias} onChange={v => set('alias', v)} />
+
+        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Additional Details</div>
+        <F f={{ k: 'nationality', label: 'Nationality', req: true, type: 'select', options: ['Indian', 'Other'] }} value={data.nationality} onChange={v => set('nationality', v)} err={err.nationality} />
+        <F f={{ k: 'placeOfBirth', label: 'Place of Birth', hint: 'City / town' }} value={data.placeOfBirth} onChange={v => set('placeOfBirth', v)} />
+        <F f={{ k: 'religion', label: 'Religion', type: 'select', options: ['Hinduism', 'Islam', 'Christianity', 'Sikhism', 'Buddhism', 'Jainism', 'Other', 'Prefer not to say'] }} value={data.religion} onChange={v => set('religion', v)} />
+        {/* BUG_356 — these three are optional: no asterisk, no validation */}
+        <F f={{ k: 'fatherName', label: 'Father / Husband Name', hint: 'Optional' }} value={data.fatherName} onChange={v => set('fatherName', v)} />
+        <F f={{ k: 'motherName', label: 'Mother Name', hint: 'Optional' }} value={data.motherName} onChange={v => set('motherName', v)} />
+        <F f={{ k: 'childrenCount', label: 'No. of Children', type: 'number', hint: 'Optional' }} value={data.childrenCount} onChange={v => set('childrenCount', v.replace(/\D/g, '').slice(0, 2))} />
+
+        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Identification Details</div>
+        <div className="obw-hint" style={{ gridColumn: '1/-1', marginTop: -6 }}>
+          Enter identification details as per your ID — upload the copies in the Documents section.
+        </div>
+        <F f={{ k: 'aadhaar', label: 'Aadhaar Number', hint: '12 digits' }} value={data.aadhaar} onChange={v => set('aadhaar', v.replace(/\D/g, '').slice(0, 12))} err={err.aadhaar} />
+        <F f={{ k: 'aadhaarName', label: 'Name as on Aadhaar', hint: 'As printed on card' }} value={data.aadhaarName} onChange={v => set('aadhaarName', v)} />
+        <F f={{ k: 'pan', label: 'PAN Number', req: true, hint: '10 characters, e.g. ABCDE1234F' }} value={data.pan} onChange={v => set('pan', v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10))} err={err.pan} />
+        <F f={{ k: 'panName', label: 'Name as on PAN', hint: 'As printed on PAN card' }} value={data.panName} onChange={v => set('panName', v)} />
+        <F f={{ k: 'voterId', label: 'Voter ID', hint: 'Optional' }} value={data.voterId} onChange={v => set('voterId', v)} />
+
         <div className="info-b" style={{ gridColumn: '1/-1' }}>
           <Icon name="lock" size={14} />
           <div>Fields marked <b>Set by HR</b> come from your employment record and cannot be edited here. Raise a request if something looks wrong.</div>
@@ -1057,61 +1213,36 @@ function SectionFields({
       </div>
     );
 
-    // ── 2. Address ──
-    case 'address': return <AddressFields data={data} set={set} emp={emp} />;
+    // ── 2. Address — BUG_359: no "Preview as worker" ──
+    case 'address': return <AddressFields data={data} set={set} emp={emp} errors={err} />;
 
-    // ── 3. Bank ──
+    // ── 3. Bank — BUG_360: no UPI ID ──
     case 'bank': return (
       <div className="obw-fgrid">
         <div className="obw-f wide" style={{ background: 'var(--gbg)', border: '1px solid var(--gbd)', borderRadius: 10, padding: '10px 14px', fontSize: 12, color: '#1a3d2c' }}>
-          Your salary is credited to this account. The account name must match the name on your PAN card.
+          Salary will be credited to this account. The account holder name should match your PAN.
         </div>
-        <F f={{ k: 'accountHolderName', label: 'Account holder name', req: true }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} />
-        <F f={{ k: 'bankName', label: 'Bank name', req: true }} value={data.bankName} onChange={v => set('bankName', v)} />
-        <F f={{ k: 'accountType', label: 'Account type', req: true, type: 'select', options: ['Savings', 'Current'] }} value={data.accountType} onChange={v => set('accountType', v)} />
-        <F f={{ k: 'accountNumber', label: 'Account number', req: true }} value={data.accountNumber} onChange={v => set('accountNumber', v.replace(/\s/g, ''))} />
-        <F f={{ k: 'confirmAccountNumber', label: 'Confirm account number', req: true }} value={data.confirmAccountNumber} onChange={v => set('confirmAccountNumber', v.replace(/\s/g, ''))} err={errors.confirmAccountNumber} />
-        <F f={{ k: 'ifsc', label: 'IFSC code', req: true, hint: '11 characters, e.g. HDFC0001234' }} value={data.ifsc} onChange={v => set('ifsc', v.toUpperCase())} err={errors.ifsc} />
-        <F f={{ k: 'branch', label: 'Branch' }} value={data.branch} onChange={v => set('branch', v)} />
-        <F f={{ k: 'upiId', label: 'UPI ID', hint: 'Optional' }} value={data.upiId} onChange={v => set('upiId', v)} />
+        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Salary Account</div>
+        <F f={{ k: 'accountHolderName', label: 'Account Holder Name', req: true }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} err={err.accountHolderName} />
+        <F f={{ k: 'bankName', label: 'Bank Name', req: true }} value={data.bankName} onChange={v => set('bankName', v)} err={err.bankName} />
+        <F f={{ k: 'accountType', label: 'Account Type', req: true, type: 'select', options: ['Savings', 'Current'] }} value={data.accountType} onChange={v => set('accountType', v)} err={err.accountType} />
+        <F f={{ k: 'accountNumber', label: 'Account Number', req: true, hint: 'Enter account number' }} value={data.accountNumber} onChange={v => set('accountNumber', v.replace(/\s/g, ''))} err={err.accountNumber} />
+        <F f={{ k: 'confirmAccountNumber', label: 'Confirm Account Number', req: true, hint: 'Re-enter account number' }} value={data.confirmAccountNumber} onChange={v => set('confirmAccountNumber', v.replace(/\s/g, ''))} err={err.confirmAccountNumber} />
+        <F f={{ k: 'ifsc', label: 'IFSC Code', req: true, hint: '11 characters, e.g. HDFC0001234' }} value={data.ifsc} onChange={v => set('ifsc', v.toUpperCase().slice(0, 11))} err={err.ifsc} />
+        <F f={{ k: 'branch', label: 'Branch', hint: 'Branch name' }} value={data.branch} onChange={v => set('branch', v)} />
+
+        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Proof</div>
         <BankProofPick data={data} set={set} employeeId={employeeId} />
       </div>
     );
 
     // ── 4. Emergency ──
-    case 'emergency': return <RepeatableContacts data={data} set={set} />;
+    case 'emergency': return <RepeatableContacts data={data} set={set} errors={err} />;
 
-    // ── 5. Health ──
-    case 'health': return (
-      <div className="obw-fgrid">
-        <F f={{ k: 'bloodGroup', label: 'Blood group', type: 'select', options: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'Unknown'] }} value={data.bloodGroup} onChange={v => set('bloodGroup', v)} />
-        <F f={{ k: 'heightCm', label: 'Height (cm)', type: 'number' }} value={data.heightCm} onChange={v => set('heightCm', v)} />
-        <F f={{ k: 'weightKg', label: 'Weight (kg)', type: 'number' }} value={data.weightKg} onChange={v => set('weightKg', v)} />
-        <YesNo label="Physically challenged" value={data.physicallyChallenged} onChange={v => set('physicallyChallenged', v)} />
-        <F f={{ k: 'allergies', label: 'Known allergies', hint: 'e.g. dust, peanuts — leave blank if none', wide: true }} value={data.allergies} onChange={v => set('allergies', v)} />
-        <F f={{ k: 'medicalConditions', label: 'Medical conditions', type: 'textarea', hint: 'Optional — helps us support you better', wide: true }} value={data.medicalConditions} onChange={v => set('medicalConditions', v)} />
-      </div>
-    );
+    // ── 5. Family — dependents (reference design) ──
+    case 'family': return <FamilyFields data={data} set={set} errors={err} />;
 
-    // ── 6. Family ──
-    case 'family': return <FamilyFields data={data} set={set} />;
-
-    // ── 7. Nominees ──
-    case 'nominees': return <NomineeFields data={data} set={set} />;
-
-    // ── 8. Statutory ──
-    case 'statutory': return (
-      <div className="obw-fgrid">
-        <F f={{ k: 'pan', label: 'PAN', req: true, hint: '10 characters, e.g. ABCDE1234F' }} value={data.pan} onChange={v => set('pan', v.toUpperCase().replace(/[^A-Z0-9]/g, ''))} />
-        <F f={{ k: 'aadhaar', label: 'Aadhaar number', req: true, hint: '12 digits' }} value={data.aadhaar} onChange={v => set('aadhaar', v.replace(/\D/g, '').slice(0, 12))} />
-        <F f={{ k: 'uan', label: 'UAN (PF account)', hint: 'Universal Account Number — optional if new to PF' }} value={data.uan} onChange={v => set('uan', v.replace(/\D/g, ''))} />
-        <F f={{ k: 'esiNumber', label: 'ESI number', hint: 'Optional — leave blank if not previously covered' }} value={data.esiNumber} onChange={v => set('esiNumber', v)} />
-        <F f={{ k: 'pfMemberStatus', label: 'Existing PF member?', type: 'select', options: ['Yes — transfer existing PF', 'No — first employment'] }} value={data.pfMemberStatus} onChange={v => set('pfMemberStatus', v)} />
-        <F f={{ k: 'taxRegime', label: 'Preferred tax regime', type: 'select', options: ['New regime (default)', 'Old regime'] }} value={data.taxRegime} onChange={v => set('taxRegime', v)} />
-      </div>
-    );
-
-    // ── 9. Overseas (optional) ──
+    // ── 6. Overseas (optional) ──
     case 'overseas': return (
       <div className="obw-fgrid">
         <YesNo label="Do you hold a valid passport?" value={data.holdsPassport} onChange={v => set('holdsPassport', v)} />
@@ -1130,10 +1261,10 @@ function SectionFields({
       </div>
     );
 
-    // ── 10. Experience ──
-    case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} />;
+    // ── 7. Experience — employment history + education (reference design) ──
+    case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} errors={err} />;
 
-    // ── 11. Documents ──
+    // ── 8. Documents — BUG_364: no Driving Licence slot ──
     case 'documents': return <DocumentsFields employeeId={employeeId} />;
 
     default:
@@ -1141,34 +1272,87 @@ function SectionFields({
   }
 }
 
-// ─── Address (permanent + current + contact) ──────────────────────────────
-function AddressFields({ data, set, emp }: { data: Record<string, any>; set: (k: string, v: any) => void; emp: PortalEmployee }) {
-  const same = data.sameAsPermanent === true;
+// ─── PIN code auto-fill (India Post lookup via our own proxy) ─────────────
+function usePinLookup() {
+  const [busyPin, setBusyPin] = useState<string | null>(null);
+  const lookup = useCallback(async (pin: string): Promise<{ city?: string; taluka?: string; district?: string; state?: string; country?: string } | null> => {
+    const digits = String(pin || '').trim();
+    if (!/^\d{6}$/.test(digits)) return null;
+    setBusyPin(digits);
+    try {
+      const res = await fetch(apiUrl(`/api/utils/pincode?pin=${digits}`), { cache: 'no-store' });
+      if (!res.ok) return null;
+      const j = await res.json();
+      if (j && j.ok) return j;
+      return null;
+    } catch {
+      return null;
+    } finally {
+      setBusyPin(null);
+    }
+  }, []);
+  return { lookup, busyPin };
+}
+
+// ─── Address (permanent + present + contact) — reference design ───────────
+function AddressFields({ data, set, emp, errors = {} }: {
+  data: Record<string, any>; set: (k: string, v: any) => void; emp: PortalEmployee; errors?: Record<string, string>;
+}) {
+  const same = data.sameAsPermanent !== false; // default ON like the design
+  const { lookup, busyPin } = usePinLookup();
+
   const PERM: LabeledField[] = [
-    { k: 'permAddress1', label: 'Address line 1', req: true, wide: true, placeholder: 'House / flat no., street' },
-    { k: 'permAddress2', label: 'Address line 2', wide: true, placeholder: 'Area, landmark' },
-    { k: 'permAddress3', label: 'Address line 3', wide: true },
-    { k: 'permPincode', label: 'PIN code', req: true, type: 'pin' },
-    { k: 'permCity', label: 'City / town', req: true },
-    { k: 'permTaluka', label: 'Taluka / Mandal' },
-    { k: 'permDistrict', label: 'District' },
-    { k: 'permState', label: 'State', req: true },
-    { k: 'permCountry', label: 'Country', req: true },
+    { k: 'permAddress1', label: 'Address 1', req: true, wide: true, placeholder: 'House / flat no., building, street' },
+    { k: 'permAddress2', label: 'Address 2', wide: true, placeholder: 'Area, landmark' },
+    { k: 'permAddress3', label: 'Address 3', hint: 'Optional', wide: true },
+    { k: 'permPincode', label: 'PIN Code', req: true, type: 'pin', hint: busyPin ? 'Looking up…' : '6 digits' },
+    { k: 'permCity', label: 'City', req: true, hint: 'Auto-filled from PIN' },
+    { k: 'permTaluka', label: 'Taluka', hint: 'Auto-filled from PIN' },
+    { k: 'permDistrict', label: 'District', hint: 'Auto-filled from PIN' },
+    { k: 'permState', label: 'State', req: true, hint: 'Auto-filled from PIN' },
+    { k: 'permCountry', label: 'Country', req: true, hint: 'Auto-filled from PIN' },
   ];
   const CURR: LabeledField[] = [
-    { k: 'currAddress1', label: 'Address line 1', req: true, wide: true, placeholder: 'House / flat no., street' },
-    { k: 'currAddress2', label: 'Address line 2', wide: true },
-    { k: 'currPincode', label: 'PIN code', req: true, type: 'pin' },
-    { k: 'currCity', label: 'City / town', req: true },
-    { k: 'currState', label: 'State', req: true },
-    { k: 'currCountry', label: 'Country', req: true },
+    { k: 'currAddress1', label: 'Address 1', req: true, wide: true, placeholder: 'House / flat no., building, street' },
+    { k: 'currAddress2', label: 'Address 2', hint: 'Optional', wide: true },
+    { k: 'currPincode', label: 'PIN Code', req: true, type: 'pin', hint: busyPin ? 'Looking up…' : '6 digits' },
+    { k: 'currCity', label: 'City', req: true, hint: 'Auto-filled from PIN' },
+    { k: 'currState', label: 'State', req: true, hint: 'Auto-filled from PIN' },
+    { k: 'currCountry', label: 'Country', req: true, hint: 'Auto-filled from PIN' },
   ];
+
+  const doSet = (k: string, v: any) => {
+    set(k, v);
+    if (k === 'permPincode' && /^\d{6}$/.test(String(v))) {
+      lookup(String(v)).then((res) => {
+        if (!res) return;
+        set('__pinpatch', {
+          permCity: res.city || res.district || '',
+          permTaluka: res.taluka || '',
+          permDistrict: res.district || '',
+          permState: res.state || '',
+          permCountry: res.country || 'India',
+        });
+      });
+    }
+    if (k === 'currPincode' && /^\d{6}$/.test(String(v))) {
+      lookup(String(v)).then((res) => {
+        if (!res) return;
+        set('__pinpatch', {
+          currCity: res.city || res.district || '',
+          currState: res.state || '',
+          currCountry: res.country || 'India',
+        });
+      });
+    }
+  };
+
   return (
     <div className="obw-fgrid">
-      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Permanent address</div>
-      {PERM.map(f => <F key={f.k} f={f} value={data[f.k]} onChange={v => set(f.k, v)} />)}
+      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Permanent Address</div>
+      {PERM.map(f => <F key={f.k} f={f} value={data[f.k]} onChange={v => doSet(f.k, v)} err={errors[f.k]} />)}
 
-      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Current address</div>
+      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Present Address</div>
       <div style={{ gridColumn: '1/-1' }}>
         <label className="obw-check">
           <input
@@ -1178,24 +1362,26 @@ function AddressFields({ data, set, emp }: { data: Record<string, any>; set: (k:
               const on = e.target.checked;
               set('sameAsPermanent', on);
               if (on) {
-                set('currAddress1', data.permAddress1 || '');
-                set('currAddress2', data.permAddress2 || '');
-                set('currPincode', data.permPincode || '');
-                set('currCity', data.permCity || '');
-                set('currState', data.permState || '');
-                set('currCountry', data.permCountry || '');
+                set('__pinpatch', {
+                  currAddress1: data.permAddress1 || '',
+                  currAddress2: data.permAddress2 || '',
+                  currPincode: data.permPincode || '',
+                  currCity: data.permCity || '',
+                  currState: data.permState || '',
+                  currCountry: data.permCountry || '',
+                });
               }
             }}
           />
-          My current address is the same as my permanent address
+          Same as permanent address — your present address will be copied from the permanent address
         </label>
       </div>
-      {!same && CURR.map(f => <F key={f.k} f={f} value={data[f.k]} onChange={v => set(f.k, v)} />)}
+      {!same && CURR.map(f => <F key={f.k} f={f} value={data[f.k]} onChange={v => doSet(f.k, v)} err={errors[f.k]} />)}
 
-      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Contact</div>
-      <F f={{ k: 'mobile', label: 'Mobile number', req: true, hint: 'Used for HR communication' }} value={data.mobile} onChange={v => set('mobile', v)} />
-      <F f={{ k: 'personalEmail', label: 'Personal email', req: true, hint: 'Gmail / Yahoo etc.' }} value={data.personalEmail} onChange={v => set('personalEmail', v)} />
-      <F f={{ k: 'companyEmail', label: 'Company email', lock: true, wide: true }} value={data.companyEmail || emp.email} onChange={() => {}} />
+      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Contact Details</div>
+      <F f={{ k: 'mobile', label: 'Mobile Number', req: true, hint: 'Used for HR communication' }} value={data.mobile} onChange={v => set('mobile', v)} err={errors.mobile} />
+      <F f={{ k: 'personalEmail', label: 'Personal Email ID', req: true, hint: 'Gmail / Yahoo etc.' }} value={data.personalEmail} onChange={v => set('personalEmail', v)} err={errors.personalEmail} />
+      <F f={{ k: 'companyEmail', label: 'Company Email', lock: true, wide: true }} value={data.companyEmail || emp.email} onChange={() => {}} />
     </div>
   );
 }
@@ -1212,8 +1398,8 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
     });
   return (
     <FilePick
-      label="Cancelled cheque or passbook first page"
-      hint="PDF / JPG / PNG · max 5MB"
+      label="Upload cancelled cheque or passbook first page"
+      hint="PDF, PNG, JPG up to 5 MB"
       file={data.bankProofName ? { name: data.bankProofName } : null}
       onPick={async (f) => {
         if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
@@ -1236,12 +1422,13 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
   );
 }
 
-// ─── Emergency contacts (repeatable) ──────────────────────────────────────
-function RepeatableContacts({ data, set }: { data: Record<string, any>; set: (k: string, v: any) => void }) {
+// ─── Emergency contacts (repeatable, reference design) ────────────────────
+function RepeatableContacts({ data, set, errors = {} }: { data: Record<string, any>; set: (k: string, v: any) => void; errors?: Record<string, string> }) {
   const contacts: any[] = Array.isArray(data.contacts) && data.contacts.length ? data.contacts : [{ name: '', relationship: '', phone: '', altPhone: '' }];
   const upd = (rows: any[]) => set('contacts', rows);
   return (
     <div>
+      <div className="muted xs" style={{ marginBottom: 10 }}>At least one contact is required.</div>
       {contacts.map((c, i) => (
         <div className="obw-rep" key={i}>
           <div className="rep-head">
@@ -1253,128 +1440,113 @@ function RepeatableContacts({ data, set }: { data: Record<string, any>; set: (k:
             )}
           </div>
           <div className="obw-fgrid">
-            <div className="obw-f"><label>Contact name<span className="req">*</span></label><input className="obw-inp" value={c.name || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} /></div>
+            <div className="obw-f"><label>Contact Name<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`c${i}-name`] ? 'err' : ''}`} value={c.name || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
+              {errors[`c${i}-name`] && <span className="obw-err">{errors[`c${i}-name`]}</span>}
+            </div>
             <div className="obw-f"><label>Relationship<span className="req">*</span></label>
               <div className="obw-sel">
-                <select className="obw-inp" value={c.relationship || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, relationship: e.target.value } : x))}>
+                <select className={`obw-inp ${errors[`c${i}-relationship`] ? 'err' : ''}`} value={c.relationship || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, relationship: e.target.value } : x))}>
                   <option value="" disabled>Select…</option>
                   {['Father', 'Mother', 'Spouse', 'Sibling', 'Friend', 'Other'].map(o => <option key={o}>{o}</option>)}
                 </select>
               </div>
+              {errors[`c${i}-relationship`] && <span className="obw-err">{errors[`c${i}-relationship`]}</span>}
             </div>
-            <div className="obw-f"><label>Phone number<span className="req">*</span></label><input className="obw-inp" placeholder="+91" value={c.phone || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, phone: e.target.value.replace(/[^\d+\s-]/g, '') } : x))} /></div>
-            <div className="obw-f"><label>Alternate phone</label><input className="obw-inp" placeholder="+91" value={c.altPhone || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, altPhone: e.target.value.replace(/[^\d+\s-]/g, '') } : x))} /></div>
+            <div className="obw-f"><label>Phone Number<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`c${i}-phone`] ? 'err' : ''}`} placeholder="+91" value={c.phone || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, phone: e.target.value.replace(/[^\d+\s-]/g, '') } : x))} />
+              {errors[`c${i}-phone`] ? <span className="obw-err">{errors[`c${i}-phone`]}</span> : <span className="obw-hint">With country code, e.g. +91</span>}
+            </div>
+            <div className="obw-f"><label>Alternate Phone</label>
+              <input className="obw-inp" placeholder="+91" value={c.altPhone || ''} onChange={e => upd(contacts.map((x, j) => j === i ? { ...x, altPhone: e.target.value.replace(/[^\d+\s-]/g, '') } : x))} />
+              <span className="obw-hint">Optional</span>
+            </div>
           </div>
         </div>
       ))}
+      {errors.contacts && <div className="warn" style={{ marginBottom: 10 }}><Icon name="alert" size={14} /><div>{errors.contacts}</div></div>}
       <button type="button" className="obw-add" onClick={() => upd([...contacts, { name: '', relationship: '', phone: '', altPhone: '' }])}>
-        <Icon name="plus" size={13} /> Add another contact
+        <Icon name="plus" size={13} /> Add another
       </button>
     </div>
   );
 }
 
-// ─── Family members (repeatable) ──────────────────────────────────────────
-function FamilyFields({ data, set }: { data: Record<string, any>; set: (k: string, v: any) => void }) {
-  const members: any[] = Array.isArray(data.members) && data.members.length ? data.members : [{ name: '', relationship: '', dob: '', occupation: '', dependent: 'No' }];
-  const upd = (rows: any[]) => set('members', rows);
+// ─── Family — dependents (reference design; no nominee fields) ────────────
+function FamilyFields({ data, set, errors = {} }: { data: Record<string, any>; set: (k: string, v: any) => void; errors?: Record<string, string> }) {
+  const members: any[] = Array.isArray(data.dependents) && data.dependents.length ? data.dependents : [{ name: '', gender: '', relation: '', occupation: '', dob: '', illness: '' }];
+  const upd = (rows: any[]) => set('dependents', rows);
   return (
     <div>
+      <div className="muted xs" style={{ marginBottom: 10 }}>
+        Used for mediclaim and statutory forms. Leave the block blank if you have no dependents.
+      </div>
       {members.map((m, i) => (
         <div className="obw-rep" key={i}>
           <div className="rep-head">
-            <b>Family member {i + 1}</b>
-            {members.length > 1 && (
-              <span className="rep-del" onClick={() => upd(members.filter((_, j) => j !== i))}>
-                <Icon name="trash" size={12} /> Remove
-              </span>
-            )}
+            <b>Dependent {i + 1}</b>
+            <span className="rep-del" onClick={() => upd(members.filter((_, j) => j !== i))}>
+              <Icon name="trash" size={12} /> Remove
+            </span>
           </div>
           <div className="obw-fgrid">
-            <div className="obw-f"><label>Name</label><input className="obw-inp" value={m.name || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} /></div>
-            <div className="obw-f"><label>Relationship</label>
+            <div className="obw-f"><label>Dependent Name<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`d${i}-name`] ? 'err' : ''}`} value={m.name || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
+              {errors[`d${i}-name`] && <span className="obw-err">{errors[`d${i}-name`]}</span>}
+            </div>
+            <div className="obw-f"><label>Gender<span className="req">*</span></label>
               <div className="obw-sel">
-                <select className="obw-inp" value={m.relationship || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, relationship: e.target.value } : x))}>
+                <select className={`obw-inp ${errors[`d${i}-gender`] ? 'err' : ''}`} value={m.gender || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, gender: e.target.value } : x))}>
+                  <option value="" disabled>Select…</option>
+                  {['Male', 'Female', 'Other'].map(o => <option key={o}>{o}</option>)}
+                </select>
+              </div>
+              {errors[`d${i}-gender`] && <span className="obw-err">{errors[`d${i}-gender`]}</span>}
+            </div>
+            <div className="obw-f"><label>Relation<span className="req">*</span></label>
+              <div className="obw-sel">
+                <select className={`obw-inp ${errors[`d${i}-relation`] ? 'err' : ''}`} value={m.relation || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, relation: e.target.value } : x))}>
                   <option value="" disabled>Select…</option>
                   {['Father', 'Mother', 'Spouse', 'Son', 'Daughter', 'Brother', 'Sister', 'Other'].map(o => <option key={o}>{o}</option>)}
                 </select>
               </div>
+              {errors[`d${i}-relation`] && <span className="obw-err">{errors[`d${i}-relation`]}</span>}
             </div>
-            <div className="obw-f"><label>Date of birth</label><input className="obw-inp" type="date" value={m.dob || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} /></div>
-            <div className="obw-f"><label>Occupation</label><input className="obw-inp" value={m.occupation || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, occupation: e.target.value } : x))} /></div>
-            <div className="obw-f"><label>Financially dependent on you?</label>
-              <div className="obw-seg">
-                {['Yes', 'No'].map(o => (
-                  <button key={o} type="button" className={(m.dependent || 'No') === o ? 'on' : ''} onClick={() => upd(members.map((x, j) => j === i ? { ...x, dependent: o } : x))}>{o}</button>
-                ))}
-              </div>
+            <div className="obw-f"><label>Occupation<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`d${i}-occupation`] ? 'err' : ''}`} placeholder="e.g. Retired, Teacher, Student" value={m.occupation || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, occupation: e.target.value } : x))} />
+              {errors[`d${i}-occupation`] && <span className="obw-err">{errors[`d${i}-occupation`]}</span>}
+            </div>
+            <div className="obw-f"><label>Date of Birth</label>
+              <input className="obw-inp" type="date" value={m.dob || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} />
+              <span className="obw-hint">Optional</span>
+            </div>
+            <div className="obw-f" style={{ gridColumn: '1/-1' }}><label>Major illness</label>
+              <textarea className="obw-inp" style={{ minHeight: 56 }} placeholder="Leave blank if none" value={m.illness || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, illness: e.target.value } : x))} />
+              <span className="obw-hint">Optional — shared only with HR</span>
             </div>
           </div>
         </div>
       ))}
-      <button type="button" className="obw-add" onClick={() => upd([...members, { name: '', relationship: '', dob: '', occupation: '', dependent: 'No' }])}>
-        <Icon name="plus" size={13} /> Add family member
+      <button type="button" className="obw-add" onClick={() => upd([...members, { name: '', gender: '', relation: '', occupation: '', dob: '', illness: '' }])}>
+        <Icon name="plus" size={13} /> Add dependent
       </button>
     </div>
   );
 }
 
-// ─── Nominees (repeatable) ────────────────────────────────────────────────
-function NomineeFields({ data, set }: { data: Record<string, any>; set: (k: string, v: any) => void }) {
-  const nominees: any[] = Array.isArray(data.nominees) && data.nominees.length ? data.nominees : [{ name: '', relationship: '', sharePct: '100', allocatedFor: 'PF' }];
-  const upd = (rows: any[]) => set('nominees', rows);
-  const totalShare = nominees.reduce((s, n) => s + (parseFloat(n.sharePct) || 0), 0);
-  return (
-    <div>
-      {nominees.map((n, i) => (
-        <div className="obw-rep" key={i}>
-          <div className="rep-head">
-            <b>Nominee {i + 1}</b>
-            {nominees.length > 1 && (
-              <span className="rep-del" onClick={() => upd(nominees.filter((_, j) => j !== i))}>
-                <Icon name="trash" size={12} /> Remove
-              </span>
-            )}
-          </div>
-          <div className="obw-fgrid">
-            <div className="obw-f"><label>Nominee name<span className="req">*</span></label><input className="obw-inp" value={n.name || ''} onChange={e => upd(nominees.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} /></div>
-            <div className="obw-f"><label>Relationship<span className="req">*</span></label>
-              <div className="obw-sel">
-                <select className="obw-inp" value={n.relationship || ''} onChange={e => upd(nominees.map((x, j) => j === i ? { ...x, relationship: e.target.value } : x))}>
-                  <option value="" disabled>Select…</option>
-                  {['Father', 'Mother', 'Spouse', 'Son', 'Daughter', 'Sibling', 'Other'].map(o => <option key={o}>{o}</option>)}
-                </select>
-              </div>
-            </div>
-            <div className="obw-f"><label>Share (%)<span className="req">*</span></label><input className="obw-inp" type="number" min="1" max="100" value={n.sharePct || ''} onChange={e => upd(nominees.map((x, j) => j === i ? { ...x, sharePct: e.target.value.replace(/\D/g, '') } : x))} /></div>
-            <div className="obw-f"><label>Allocated for</label>
-              <div className="obw-sel">
-                <select className="obw-inp" value={n.allocatedFor || ''} onChange={e => upd(nominees.map((x, j) => j === i ? { ...x, allocatedFor: e.target.value } : x))}>
-                  {['PF', 'ESI', 'Gratuity', 'Insurance', 'All benefits'].map(o => <option key={o}>{o}</option>)}
-                </select>
-              </div>
-            </div>
-          </div>
-        </div>
-      ))}
-      {totalShare !== 100 && (
-        <div className="warn" style={{ marginBottom: 12 }}>
-          <Icon name="alert" size={14} />
-          <div>Nominee shares add up to <b>{totalShare}%</b> — they should total 100% across all nominees.</div>
-        </div>
-      )}
-      <button type="button" className="obw-add" onClick={() => upd([...nominees, { name: '', relationship: '', sharePct: '', allocatedFor: 'PF' }])}>
-        <Icon name="plus" size={13} /> Add nominee
-      </button>
-    </div>
-  );
-}
-
-// ─── Experience (repeatable employers) ────────────────────────────────────
-function ExperienceFields({ data, set, employeeId }: { data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string }) {
-  const employed = data.previouslyEmployed !== 'No';
-  const employers: any[] = Array.isArray(data.employers) && data.employers.length ? data.employers : [{ company: '', designation: '', fromDate: '', toDate: '', lastCTC: '', reason: '', relieving: '' }];
-  const upd = (rows: any[]) => set('employers', rows);
+// ─── Experience — employment history + education (reference design) ───────
+function ExperienceFields({ data, set, employeeId, errors = {} }: {
+  data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string; errors?: Record<string, string>;
+}) {
+  const isFresher = data.isFresher === true || data.isFresher === 'Yes';
+  const employers: any[] = Array.isArray(data.employers) && data.employers.length
+    ? data.employers
+    : [{ company: '', industry: '', designation: '', lastCTC: '', joinDate: '', resignDate: '', uan: '', esi: '', reason: '', notes: '', relieving: '' }];
+  const education: any[] = Array.isArray(data.education) && data.education.length
+    ? data.education
+    : [{ degree: '', institute: '', university: '', subject: '', passMonth: '', passYear: '', percentage: '', division: '', achievements: '' }];
+  const updEmp = (rows: any[]) => set('employers', rows);
+  const updEdu = (rows: any[]) => set('education', rows);
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -1382,28 +1554,86 @@ function ExperienceFields({ data, set, employeeId }: { data: Record<string, any>
       reader.onerror = reject;
       reader.readAsDataURL(file);
     });
+
+  // Total experience across employers (BUG-reference: "5 yrs 4 mos" chip)
+  const months = employers.reduce((acc, r) => {
+    if (!r.joinDate || !r.resignDate) return acc;
+    const a = new Date(r.joinDate); const b = new Date(r.resignDate);
+    if (isNaN(a.getTime()) || isNaN(b.getTime()) || b < a) return acc;
+    return acc + (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
+  }, 0);
+  const totalExp = months > 0 ? `${Math.floor(months / 12)} yrs ${months % 12} mos` : null;
+
+  const INDUSTRIES = ['IT / Software', 'Manufacturing', 'Finance / Banking', 'Healthcare', 'Education', 'Retail', 'Government', 'Consulting', 'Other'];
+  const DEGREES = ['B.E / B.Tech', 'B.Sc', 'B.Com', 'B.A', 'M.E / M.Tech', 'M.Sc', 'M.Com', 'M.A', 'MBA / PGDM', 'PhD', 'Diploma', 'Other'];
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const DIVISIONS = ['Distinction', 'First', 'Second', 'Pass'];
+
   return (
     <div>
-      <YesNo label="Have you been employed before?" value={employed ? 'Yes' : 'No'} onChange={v => set('previouslyEmployed', v)} />
-      {employed && (
-        <div style={{ marginTop: 16 }}>
+      <div className="obw-subhead-row">
+        <div className="obw-subhead" style={{ margin: 0 }}>Employment History</div>
+        <label className="obw-check">
+          <input type="checkbox" checked={isFresher} onChange={(e) => set('isFresher', e.target.checked)} />
+          I am a fresher
+        </label>
+      </div>
+      {errors.employers && <div className="warn" style={{ marginBottom: 10 }}><Icon name="alert" size={14} /><div>{errors.employers}</div></div>}
+      {!isFresher && (
+        <>
           {employers.map((empRow, i) => (
             <div className="obw-rep" key={i}>
               <div className="rep-head">
-                <b>Previous employer {i + 1}</b>
+                <b>Employer {i + 1}</b>
                 {employers.length > 1 && (
-                  <span className="rep-del" onClick={() => upd(employers.filter((_, j) => j !== i))}>
+                  <span className="rep-del" onClick={() => updEmp(employers.filter((_, j) => j !== i))}>
                     <Icon name="trash" size={12} /> Remove
                   </span>
                 )}
               </div>
               <div className="obw-fgrid">
-                <div className="obw-f"><label>Company<span className="req">*</span></label><input className="obw-inp" value={empRow.company || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, company: e.target.value } : x))} /></div>
-                <div className="obw-f"><label>Designation</label><input className="obw-inp" value={empRow.designation || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, designation: e.target.value } : x))} /></div>
-                <div className="obw-f"><label>From</label><input className="obw-inp" type="date" value={empRow.fromDate || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, fromDate: e.target.value } : x))} /></div>
-                <div className="obw-f"><label>To</label><input className="obw-inp" type="date" value={empRow.toDate || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, toDate: e.target.value } : x))} /></div>
-                <div className="obw-f"><label>Last drawn CTC (₹ / year)</label><input className="obw-inp" type="number" value={empRow.lastCTC || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, lastCTC: e.target.value.replace(/[^\d.]/g, '') } : x))} /></div>
-                <div className="obw-f"><label>Reason for leaving</label><input className="obw-inp" value={empRow.reason || ''} onChange={e => upd(employers.map((x, j) => j === i ? { ...x, reason: e.target.value } : x))} /></div>
+                <div className="obw-f"><label>Company<span className="req">*</span></label>
+                  <input className={`obw-inp ${errors[`e${i}-company`] ? 'err' : ''}`} value={empRow.company || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, company: e.target.value } : x))} />
+                  {errors[`e${i}-company`] && <span className="obw-err">{errors[`e${i}-company`]}</span>}
+                </div>
+                <div className="obw-f"><label>Industry<span className="req">*</span></label>
+                  <div className="obw-sel">
+                    <select className={`obw-inp ${errors[`e${i}-industry`] ? 'err' : ''}`} value={empRow.industry || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, industry: e.target.value } : x))}>
+                      <option value="" disabled>Select…</option>
+                      {INDUSTRIES.map(o => <option key={o}>{o}</option>)}
+                    </select>
+                  </div>
+                  {errors[`e${i}-industry`] && <span className="obw-err">{errors[`e${i}-industry`]}</span>}
+                </div>
+                <div className="obw-f"><label>Designation<span className="req">*</span></label>
+                  <input className={`obw-inp ${errors[`e${i}-designation`] ? 'err' : ''}`} value={empRow.designation || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, designation: e.target.value } : x))} />
+                  {errors[`e${i}-designation`] && <span className="obw-err">{errors[`e${i}-designation`]}</span>}
+                </div>
+                <div className="obw-f"><label>Last CTC (₹ / p.a.)</label>
+                  <input className="obw-inp" placeholder="e.g. 650000" type="number" value={empRow.lastCTC || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, lastCTC: e.target.value.replace(/[^\d.]/g, '') } : x))} />
+                </div>
+                <div className="obw-f"><label>Join Date<span className="req">*</span></label>
+                  <input className={`obw-inp ${errors[`e${i}-joinDate`] ? 'err' : ''}`} type="date" value={empRow.joinDate || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, joinDate: e.target.value } : x))} />
+                  {errors[`e${i}-joinDate`] && <span className="obw-err">{errors[`e${i}-joinDate`]}</span>}
+                </div>
+                <div className="obw-f"><label>Resign Date<span className="req">*</span></label>
+                  <input className={`obw-inp ${errors[`e${i}-resignDate`] ? 'err' : ''}`} type="date" value={empRow.resignDate || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, resignDate: e.target.value } : x))} />
+                  {errors[`e${i}-resignDate`] && <span className="obw-err">{errors[`e${i}-resignDate`]}</span>}
+                </div>
+                <div className="obw-f"><label>UAN Number</label>
+                  <input className="obw-inp" placeholder="If covered" value={empRow.uan || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, uan: e.target.value.replace(/\D/g, '').slice(0, 12) } : x))} />
+                  <span className="obw-hint">PF universal account number</span>
+                </div>
+                <div className="obw-f"><label>ESI Number</label>
+                  <input className="obw-inp" placeholder="If covered" value={empRow.esi || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, esi: e.target.value } : x))} />
+                  <span className="obw-hint">Optional</span>
+                </div>
+                <div className="obw-f"><label>Reason for Resign</label>
+                  <input className="obw-inp" placeholder="e.g. Career growth" value={empRow.reason || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, reason: e.target.value } : x))} />
+                </div>
+                <div className="obw-f"><label>Notes</label>
+                  <input className="obw-inp" placeholder="Optional" value={empRow.notes || ''} onChange={e => updEmp(employers.map((x, j) => j === i ? { ...x, notes: e.target.value } : x))} />
+                </div>
                 <FilePick
                   label="Relieving letter"
                   hint="PDF / JPG / PNG · max 5MB"
@@ -1418,25 +1648,100 @@ function ExperienceFields({ data, set, employeeId }: { data: Record<string, any>
                         body: JSON.stringify({ name: f.name, fileUrl: dataUrl, category: 'qualifications', type: 'experience' }),
                       });
                       if (!res.ok) { toast('Upload failed', 'red'); return; }
-                      upd(employers.map((x, j) => j === i ? { ...x, relieving: f.name } : x));
+                      updEmp(employers.map((x, j) => j === i ? { ...x, relieving: f.name } : x));
                       toast('Relieving letter uploaded');
                     } catch { toast('Upload failed', 'red'); }
                   }}
-                  onClear={() => upd(employers.map((x, j) => j === i ? { ...x, relieving: '' } : x))}
+                  onClear={() => updEmp(employers.map((x, j) => j === i ? { ...x, relieving: '' } : x))}
                 />
               </div>
             </div>
           ))}
-          <button type="button" className="obw-add" onClick={() => upd([...employers, { company: '', designation: '', fromDate: '', toDate: '', lastCTC: '', reason: '', relieving: '' }])}>
-            <Icon name="plus" size={13} /> Add previous employer
+          <button type="button" className="obw-add" onClick={() => updEmp([...employers, { company: '', industry: '', designation: '', lastCTC: '', joinDate: '', resignDate: '', uan: '', esi: '', reason: '', notes: '', relieving: '' }])}>
+            <Icon name="plus" size={13} /> Add employer
           </button>
-        </div>
+          {totalExp && (
+            <div className="obw-total-exp">
+              <span>Total experience</span>
+              <b>{totalExp}</b>
+            </div>
+          )}
+        </>
       )}
+
+      <div className="obw-subhead" style={{ marginTop: 22 }}>Education</div>
+      {errors.education && <div className="warn" style={{ marginBottom: 10 }}><Icon name="alert" size={14} /><div>{errors.education}</div></div>}
+      {education.map((q, i) => (
+        <div className="obw-rep" key={i}>
+          <div className="rep-head">
+            <b>Qualification {i + 1}</b>
+            {education.length > 1 && (
+              <span className="rep-del" onClick={() => updEdu(education.filter((_, j) => j !== i))}>
+                <Icon name="trash" size={12} /> Remove
+              </span>
+            )}
+          </div>
+          <div className="obw-fgrid">
+            <div className="obw-f"><label>Degree Name<span className="req">*</span></label>
+              <div className="obw-sel">
+                <select className={`obw-inp ${errors[`q${i}-degree`] ? 'err' : ''}`} value={q.degree || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, degree: e.target.value } : x))}>
+                  <option value="" disabled>Select…</option>
+                  {DEGREES.map(o => <option key={o}>{o}</option>)}
+                </select>
+              </div>
+              {errors[`q${i}-degree`] && <span className="obw-err">{errors[`q${i}-degree`]}</span>}
+            </div>
+            <div className="obw-f"><label>Institute Name<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`q${i}-institute`] ? 'err' : ''}`} value={q.institute || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, institute: e.target.value } : x))} />
+              {errors[`q${i}-institute`] && <span className="obw-err">{errors[`q${i}-institute`]}</span>}
+            </div>
+            <div className="obw-f"><label>University Name<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`q${i}-university`] ? 'err' : ''}`} value={q.university || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, university: e.target.value } : x))} />
+              {errors[`q${i}-university`] && <span className="obw-err">{errors[`q${i}-university`]}</span>}
+            </div>
+            <div className="obw-f"><label>Subject</label>
+              <input className="obw-inp" placeholder="e.g. Computer Science" value={q.subject || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, subject: e.target.value } : x))} />
+            </div>
+            <div className="obw-f"><label>Pass Month<span className="req">*</span></label>
+              <div className="obw-sel">
+                <select className={`obw-inp ${errors[`q${i}-passMonth`] ? 'err' : ''}`} value={q.passMonth || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, passMonth: e.target.value } : x))}>
+                  <option value="" disabled>Select…</option>
+                  {MONTHS.map(o => <option key={o}>{o}</option>)}
+                </select>
+              </div>
+              {errors[`q${i}-passMonth`] && <span className="obw-err">{errors[`q${i}-passMonth`]}</span>}
+            </div>
+            <div className="obw-f"><label>Pass Year<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`q${i}-passYear`] ? 'err' : ''}`} type="number" placeholder="e.g. 2021" value={q.passYear || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, passYear: e.target.value.replace(/\D/g, '').slice(0, 4) } : x))} />
+              {errors[`q${i}-passYear`] && <span className="obw-err">{errors[`q${i}-passYear`]}</span>}
+            </div>
+            <div className="obw-f"><label>Percentage<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`q${i}-percentage`] ? 'err' : ''}`} type="number" placeholder="e.g. 82" value={q.percentage || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, percentage: e.target.value.replace(/[^\d.]/g, '') } : x))} />
+              {errors[`q${i}-percentage`] && <span className="obw-err">{errors[`q${i}-percentage`]}</span>}
+            </div>
+            <div className="obw-f"><label>Division<span className="req">*</span></label>
+              <div className="obw-sel">
+                <select className={`obw-inp ${errors[`q${i}-division`] ? 'err' : ''}`} value={q.division || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, division: e.target.value } : x))}>
+                  <option value="" disabled>Select…</option>
+                  {DIVISIONS.map(o => <option key={o}>{o}</option>)}
+                </select>
+              </div>
+              {errors[`q${i}-division`] && <span className="obw-err">{errors[`q${i}-division`]}</span>}
+            </div>
+            <div className="obw-f" style={{ gridColumn: '1/-1' }}><label>Achievements</label>
+              <textarea className="obw-inp" style={{ minHeight: 56 }} placeholder="e.g. University rank, awards" value={q.achievements || ''} onChange={e => updEdu(education.map((x, j) => j === i ? { ...x, achievements: e.target.value } : x))} />
+            </div>
+          </div>
+        </div>
+      ))}
+      <button type="button" className="obw-add" onClick={() => updEdu([...education, { degree: '', institute: '', university: '', subject: '', passMonth: '', passYear: '', percentage: '', division: '', achievements: '' }])}>
+        <Icon name="plus" size={13} /> Add qualification
+      </button>
     </div>
   );
 }
 
-// ─── Documents upload slots ───────────────────────────────────────────────
+// ─── Documents upload slots — BUG_364: no Driving Licence slot ────────────
 function DocumentsFields({ employeeId }: { employeeId: string }) {
   const [docs, setDocs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);

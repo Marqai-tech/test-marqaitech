@@ -400,10 +400,13 @@ export const INVITE_SECTION_TO_PORTAL: Record<string, string[]> = {
   'Address': ['address'],
   'Bank': ['bank'],
   'Emergency': ['emergency'],
-  'Health': ['health'],
+  // BUG_361/362/363 — Health, Nominees and Statutory are removed from
+  // onboarding entirely: their invite labels intentionally map to no portal
+  // section so stored tenant configs that still contain them are ignored.
+  'Health': [],
   'Family': ['family'],
-  'Nominees': ['nominees'],
-  'Statutory': ['statutory'],
+  'Nominees': [],
+  'Statutory': [],
   'Overseas': ['overseas'],
   'Experience': ['experience'],
   'Documents': ['documents'],
@@ -411,12 +414,15 @@ export const INVITE_SECTION_TO_PORTAL: Record<string, string[]> = {
   'Personal Details': ['personal'],
   'Contact & Address': ['address'],
   'Bank Details': ['bank'],
-  'Statutory (PAN / UAN)': ['statutory'],
+  'Statutory (PAN / UAN)': [],
   'Education': ['experience'],
   'Emergency Contact': ['emergency'],
-  'Family / Nominee': ['family', 'nominees'],
+  'Family / Nominee': ['family'], // Nominees removed — BUG_362
   'Photo': ['personal'],
 }
+
+/** Portal section keys that no longer exist in the wizard (BUG_361/362/363). */
+export const REMOVED_PORTAL_SECTIONS = ['health', 'nominees', 'statutory'];
 
 /** Portal section keys the joiner must fill, from the invite settings. */
 export function portalSectionsFromInvite(invite: { sections: string[] } | null | undefined): string[] {
@@ -425,9 +431,13 @@ export function portalSectionsFromInvite(invite: { sections: string[] } | null |
     : DEFAULT_INVITE.sections
   const out = new Set<string>()
   for (const name of selected) {
-    for (const key of INVITE_SECTION_TO_PORTAL[name] || []) out.add(key)
+    for (const key of INVITE_SECTION_TO_PORTAL[name] || []) {
+      // BUG_361/362/363 — never re-enable removed sections from stored configs
+      if (REMOVED_PORTAL_SECTIONS.includes(key)) continue
+      out.add(key)
+    }
   }
-  return out.size ? [...out] : ['personal', 'address', 'bank', 'documents', 'emergency']
+  return out.size ? [...out] : ['personal', 'address', 'bank', 'emergency', 'family', 'experience', 'documents']
 }
 
 // Legacy → current invite-section labels. Applied on read so a stored
@@ -445,18 +455,20 @@ const INVITE_SECTION_RENAMES: Record<string, string> = {
 /** Normalise stored invite sections (legacy names → current names). */
 export function normalizeInviteSections(sections: unknown): string[] {
   const legacy = ['Personal Details', 'Contact & Address', 'Bank Details', 'Statutory (PAN / UAN)', 'Education', 'Experience', 'Documents', 'Emergency Contact', 'Family / Nominee', 'Photo']
-  const raw: string[] = Array.isArray(sections) && sections.length
+  // BUG_361/362/363 — removed sections are stripped from stored configs on read
+  const REMOVED = ['Health', 'Nominees', 'Statutory']
+  const raw: string[] = (Array.isArray(sections) && sections.length
     ? (sections as string[])
-    : ['Personal Details', 'Contact & Address', 'Bank Details', 'Documents', 'Emergency Contact'] // pre-redesign default
+    : ['Personal Details', 'Contact & Address', 'Bank Details', 'Documents', 'Emergency Contact']) // pre-redesign default
+    .filter((s) => !REMOVED.includes(s))
   const isNew = raw.some(s => INVITE_SECTION_TO_PORTAL[s] && !legacy.includes(s))
   if (isNew) return raw.filter(s => INVITE_SECTION_TO_PORTAL[s])
   const out: string[] = []
   for (const name of raw) {
     if (name === 'Photo') continue // dropped from the section list (BUG_353: confirm)
     const mapped = INVITE_SECTION_RENAMES[name] || name
-    if (!out.includes(mapped)) out.push(mapped)
-    // 'Family / Nominee' expands to both sections
-    if (name === 'Family / Nominee' && !out.includes('Nominees')) out.push('Nominees')
+    if (!REMOVED.includes(mapped) && !out.includes(mapped)) out.push(mapped)
+    // 'Family / Nominee' → Family only; Nominees is removed (BUG_362)
   }
   return out.length ? out : ['Personal', 'Address', 'Bank', 'Documents', 'Emergency']
 }

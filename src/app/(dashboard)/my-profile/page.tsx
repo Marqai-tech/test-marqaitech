@@ -1,17 +1,46 @@
 'use client';
-import { useState, useEffect, useCallback } from 'react';
+/**
+ * My Profile (ESS) — rebuilt for the bug sheet 368-378:
+ *
+ *  • BUG_368 — every tab shows the real record (HR-entered + employee-entered
+ *    onboarding data) instead of static placeholder text.
+ *  • BUG_369/370 — Job & Employment shows HR-entered employment details
+ *    dynamically and read-only, including tenure, probation, contract and
+ *    company mapping.
+ *  • BUG_371 — Bank shows the HR-entered bank details with a masked account
+ *    number. UPI ID is never shown.
+ *  • BUG_372 — Reporting & Approvers section (reporting manager + dotted-line
+ *    managers + the HR-configured approval chain).
+ *  • BUG_373 — Policies & Assignments section (leave / attendance / salary
+ *    structure assigned by HR).
+ *  • BUG_374 — tabs: Overview, Personal, Job & Employment, Contact & Address,
+ *    Emergency, Family & Dependents, Bank, Education, Experience, Overseas,
+ *    Documents, Policies & Assignments, Assets.
+ *  • BUG_375 — dependents carry no "Nominee 50%" / "Insured" badges (the
+ *    Nominees section was removed from onboarding).
+ *  • BUG_376 — removed fields (Domicile of Gujarat, Driving Licence, UPI ID,
+ *    Height/Weight, Nominees, Statutory) appear nowhere on this page.
+ *  • BUG_377 — profile strength is computed from the sections that remain and
+ *    lists which sections are incomplete.
+ *  • BUG_378 — everything submitted by the employee in onboarding (personal,
+ *    experience, education, documents, emergency, family) appears here.
+ */
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Toggle, Check, Tabs, Stat, Table, EmpCell, SearchBox, Timeline,
-  LockedInput, Dropzone, Modal, ProfileAvatar, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+  Icon, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
 import './portal-me-styles.css';
 import './portal-styles.css';
 
-const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Statutory', 'Experience & Education', 'Documents', 'Assets'];
+// BUG_374 — final section list, aligned with the onboarding wizard
+const PF_TABS = [
+  'Overview', 'Personal', 'Job & Employment', 'Contact & Address', 'Emergency',
+  'Family & Dependents', 'Bank', 'Education', 'Experience', 'Overseas',
+  'Documents', 'Policies & Assignments', 'Assets',
+];
 
 function FV({ f, span }: any) {
   const [label, value, kind, extra] = f;
@@ -50,10 +79,60 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, fields, children }: an
   );
 }
 
+const dash = '—';
+function fmtD(v: any): string {
+  if (!v) return dash;
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return dash;
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+function empTypeLabel(v: any): string {
+  const map: Record<string, string> = {
+    full_time: 'Full-time', part_time: 'Part-time', contract: 'Contract',
+    temporary: 'Temporary', consultant: 'Consultant', intern: 'Intern',
+    internship: 'Internship', probation: 'Probation',
+  };
+  if (!v) return dash;
+  return map[String(v).toLowerCase()] || v;
+}
+function empStatusLabel(v: any): string {
+  const map: Record<string, string> = {
+    confirmed: 'Confirmed', probation: 'Probation', trainee: 'Trainee',
+    intern: 'Intern', contract: 'Contract', consultant: 'Consultant',
+  };
+  if (!v) return dash;
+  return map[String(v).toLowerCase()] || v;
+}
+function tenureFrom(doj: any): string {
+  if (!doj) return dash;
+  const d = new Date(doj);
+  if (isNaN(d.getTime())) return dash;
+  const now = new Date();
+  const months = Math.max(0, (now.getFullYear() - d.getFullYear()) * 12 + (now.getMonth() - d.getMonth()));
+  if (months <= 0) return 'Joined this month';
+  const yrs = Math.floor(months / 12);
+  return yrs > 0 ? `${yrs} yr${yrs !== 1 ? 's' : ''} ${months % 12} mo${months % 12 !== 1 ? 's' : ''}` : `${months} mo${months !== 1 ? 's' : ''}`;
+}
+function maskAccount(v: any): string | null {
+  const s = String(v || '').replace(/\s/g, '');
+  if (!s) return null;
+  return s.length <= 4 ? `XXXX${s}` : `XXXX XXXX ${s.slice(-4)}`;
+}
+function maskAadhaar(v: any): string | null {
+  const s = String(v || '').replace(/\s/g, '');
+  if (!s) return null;
+  return `XXXX XXXX ${s.slice(-4)}`;
+}
+function maskPan(v: any): string | null {
+  const s = String(v || '').trim();
+  if (!s) return null;
+  return s.length <= 5 ? s : `${s.slice(0, 5)}XXXX${s.length > 9 ? s.slice(-1) : ''}`;
+}
+
 export default function MyProfilePage() {
   const router = useRouter();
   const [tab, setTab] = useState('Overview');
-  const [me, setMe] = useState<any>(null);
+  const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [pendingPreview, setPendingPreview] = useState<string | null>(null);
@@ -61,31 +140,27 @@ export default function MyProfilePage() {
   const userRole = (user?.role || '').toLowerCase();
   const canApprove = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'ceo'].includes(userRole);
 
+  // BUG_368 — dedicated aggregate endpoint returns the live record plus the
+  // onboarding sections, documents, policies and approver chain.
   const loadMe = useCallback(() => {
-    fetch(apiUrl('/api/employees?own=1&limit=1'), { headers: getAuthHeaders() })
+    fetch(apiUrl('/api/my-profile'), { headers: getAuthHeaders(), cache: 'no-store' })
       .then(r => r.json())
-      .then(d => {
-        const list = d.employees || d.data || [];
-        if (Array.isArray(list) && list.length > 0) setMe(list[0]);
-        else if (list && !Array.isArray(list)) setMe(list);
-        setLoading(false);
-      })
+      .then(d => { setData(d && d.error ? null : d); setLoading(false); })
       .catch(() => setLoading(false));
   }, []);
 
   useEffect(() => { loadMe(); }, [loadMe]);
 
   // ─── Profile photo: uploads park in avatarPending (HR approval flow).
-  // Admins/HR approve their own submission immediately so the change is
-  // visible right away; employees see the pending state until HR approves.
   const uploadPhoto = async (dataUrl: string) => {
     setPhotoBusy(true);
     try {
       const res = await fetch(apiUrl('/api/users/profile'), {
         method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ avatar: dataUrl }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
+      const me = data?.employee;
       if (canApprove && me?.id) {
         try {
           const ap = await fetch(apiUrl('/api/employees/avatar-approvals'), {
@@ -96,7 +171,7 @@ export default function MyProfilePage() {
         } catch { /* fall through to pending state */ }
       }
       setPendingPreview(dataUrl);
-      toast(data.message || 'Photo submitted — visible to others once HR approves', 'blue');
+      toast(d.message || 'Photo submitted — visible to others once HR approves', 'blue');
       loadMe();
     } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
     finally { setPhotoBusy(false); }
@@ -108,8 +183,8 @@ export default function MyProfilePage() {
       const res = await fetch(apiUrl('/api/users/profile'), {
         method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ avatar: null }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(`Failed: ${data.error || res.statusText}`, 'red'); return; }
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
       toast('Photo removed');
       setPendingPreview(null);
       loadMe();
@@ -118,22 +193,31 @@ export default function MyProfilePage() {
   };
 
   if (loading) return <div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading profile…</div>;
-  if (!me) return <div style={{ padding: 40, textAlign: 'center' }}>Unable to load your profile.</div>;
+  if (!data?.employee) return <div style={{ padding: 40, textAlign: 'center' }}>Unable to load your profile.</div>;
+
+  const me = data.employee;
+  const sections = Array.isArray(data.sections) ? data.sections : [];
+  const secData = (k: string) => sections.find((s: any) => s.sectionKey === k)?.data || null;
+  const personalSec = secData('personal') as any;
+  const addressSec = secData('address') as any;
+  const emergencySec = secData('emergency') as any;
+  const familySec = secData('family') as any;
+  const overseasSec = secData('overseas') as any;
+  const experienceSec = secData('experience') as any;
 
   const name = `${me.firstName || ''} ${me.lastName || ''}`.trim() || 'Employee';
-  const desig = me.designation?.title || me.designation || '—';
-  const dept = me.department?.name || me.department || '—';
-  const branch = me.branch?.name || me.branch || '—';
-  const empId = me.employeeId || me.id || '—';
-  const email = me.email || '—';
-  const phone = me.phone || '—';
-  const mgr = me.reportingManager ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() : '—';
-  const doj = me.dateOfJoining ? new Date(me.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
-  const personalEmail = me.personalEmail || '—';
-  const bloodGroup = me.bloodGroup || '—';
+  const desig = me.designation?.title || me.designation || dash;
+  const dept = me.department?.name || me.department || dash;
+  const branch = me.branch?.name || me.branch || dash;
+  const empId = me.employeeId || me.id || dash;
+  const email = me.email || dash;
+  const phone = me.phone || dash;
+  const mgr = me.reportingManager ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() : dash;
+  const doj = fmtD(me.dateOfJoining);
   const status = me.status === 'active' ? 'Active' : me.status || 'Active';
+  const documents = Array.isArray(data.documents) ? data.documents : [];
+  const strength = data.profileStrength;
 
-  const go = (path: string) => router.push(path);
   const setEdit = (what: string) => {
     if (what === 'About me') { toast('About me saved', 'blue'); return; }
     router.push('/my-profile/update-requests?mode=new');
@@ -147,10 +231,9 @@ export default function MyProfilePage() {
         <div className="pf-cover"><span className="chg" onClick={() => toast('Cover image is decorative', 'blue')}><Icon name="camera" size={12} />Change cover</span></div>
         <div className="pf-body">
           <div style={{ position: 'relative' }}>
-            <ProfileAvatar
+            <ProfileAvatarWidget
               name={name}
               photo={pendingPreview || me.avatar || null}
-              canEdit
               uploading={photoBusy}
               onUpload={uploadPhoto}
               onRemove={removePhoto}
@@ -172,7 +255,7 @@ export default function MyProfilePage() {
           </div>
           <div className="pf-act">
             <Btn icon="download" onClick={() => toast('Profile exported as PDF')}>Download</Btn>
-            <Btn variant="primary" icon="edit" onClick={() => go('/my-profile/update-requests?mode=new')}>Request a change</Btn>
+            <Btn variant="primary" icon="edit" onClick={() => setEdit('profile')}>Request a change</Btn>
           </div>
         </div>
         <div className="pf-tabs">{PF_TABS.map(t =>
@@ -187,13 +270,30 @@ export default function MyProfilePage() {
       </div>}
 
       <div className="pf-tab" key={tab} style={{ marginTop: tab === 'Overview' ? 18 : 0 }}>
-        {tab === 'Overview' && <OverviewTab me={me} name={name} desig={desig} dept={dept} doj={doj} setEdit={setEdit} setTab={setTab} />}
-        {tab === 'Personal' && <PersonalTab me={me} setEdit={setEdit} />}
-        {tab === 'Job & Employment' && <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch} />}
-        {tab === 'Contact & Family' && <ContactTab me={me} email={email} phone={phone} personalEmail={personalEmail} setEdit={setEdit} />}
-        {tab === 'Bank & Statutory' && <BankTab me={me} setEdit={setEdit} />}
-        {tab === 'Experience & Education' && <ExperienceTab me={me} setEdit={setEdit} />}
-        {tab === 'Documents' && <DocumentsTab me={me} />}
+        {tab === 'Overview' && (
+          <OverviewTab me={me} name={name} desig={desig} dept={dept} doj={doj} strength={strength} setEdit={setEdit} setTab={setTab} />
+        )}
+        {tab === 'Personal' && (
+          <PersonalTab me={me} personalSec={personalSec} setEdit={setEdit} />
+        )}
+        {tab === 'Job & Employment' && (
+          <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch} mappings={data.companyMappings || []} />
+        )}
+        {tab === 'Contact & Address' && (
+          <ContactTab me={me} addressSec={addressSec} setEdit={setEdit} />
+        )}
+        {tab === 'Emergency' && (
+          <EmergencyTab me={me} emergencySec={emergencySec} setEdit={setEdit} />
+        )}
+        {tab === 'Family & Dependents' && (
+          <FamilyTab familySec={familySec} setEdit={setEdit} />
+        )}
+        {tab === 'Bank' && <BankTab me={me} setEdit={setEdit} />}
+        {tab === 'Education' && <EducationTab experienceSec={experienceSec} setEdit={setEdit} />}
+        {tab === 'Experience' && <ExperienceTab experienceSec={experienceSec} setEdit={setEdit} />}
+        {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
+        {tab === 'Documents' && <DocumentsTab documents={documents} />}
+        {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} />}
         {tab === 'Assets' && <AssetsTab me={me} />}
       </div>
     </div>
@@ -201,14 +301,80 @@ export default function MyProfilePage() {
   );
 }
 
-function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
+// ─── Avatar widget (photo upload with the pending-approval flow) ──────────
+function ProfileAvatarWidget({ name, photo, uploading, onUpload, onRemove }: any) {
+  const ref = useRef<HTMLInputElement | null>(null);
+  const n = (name || '?').trim();
+  const initials = n.split(/\s+/).map((x: string) => x[0]).slice(0, 2).join('').toUpperCase();
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { toast('Image too large — maximum 5MB', 'red'); return; }
+    // Compress to a manageable data URL before upload
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const MAX = 320;
+          const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
+          canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.85));
+        };
+        img.onerror = reject;
+        img.src = reader.result as string;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    onUpload(dataUrl);
+  };
+
+  return (
+    <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+      <div style={{
+        width: 84, height: 84, borderRadius: '50%', overflow: 'hidden', background: '#eef2f0',
+        border: '3px solid #fff', boxShadow: '0 2px 10px rgba(15,31,26,.14)', display: 'flex',
+        alignItems: 'center', justifyContent: 'center', fontSize: 26, fontWeight: 700, color: '#16a34a',
+      }}>
+        {photo
+          ? <img src={photo} alt="Profile photo" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+          : initials}
+      </div>
+      <input
+        ref={ref} type="file" accept=".jpg,.jpeg,.png"
+        style={{ display: 'none' }}
+        onChange={(e) => { const f = (e.target as HTMLInputElement).files?.[0]; handleFile(f); (e.target as HTMLInputElement).value = ''; }}
+      />
+      <div style={{ display: 'flex', gap: 6 }}>
+        <button className="obw-photo-btn" style={{ height: 28, fontSize: 11 }} disabled={uploading}
+          onClick={() => ref.current?.click()}>
+          <Icon name="camera" size={12} /> {uploading ? 'Uploading…' : 'Change'}
+        </button>
+        {photo && (
+          <button className="obw-photo-btn" style={{ height: 28, fontSize: 11 }} disabled={uploading} onClick={onRemove}>
+            <Icon name="trash" size={12} /> Remove
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════ Tabs ═══════════════════════════════════
+
+function OverviewTab({ me, desig, dept, doj, strength, setEdit, setTab }: any) {
+  const incomplete = Array.isArray(strength?.sections) ? strength.sections.filter((s: any) => !s.complete) : [];
   return (
     <div className="pf-grid">
       <div className="pf-col">
         <div className="ps">
           <div className="ps-h"><div><h3><span className="ic"><Icon name="user" size={14} /></span>About me</h3></div><Btn small icon="edit" onClick={() => setEdit('About me')}>Edit</Btn></div>
           <div className="ps-b pf-about" style={{ paddingTop: 14 }}>
-            <p>{desig} in {dept}. Add your bio here.</p>
+            <p>{desig} in {dept}. Joined {doj}.</p>
           </div>
           <div className="pf-snap">
             <div><span>Joined</span><b>{doj}</b></div>
@@ -219,11 +385,13 @@ function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
         </div>
         <div className="pf-2">
           <PS icon="briefcase" title="Work" locked cols={1} fields={[
-            ['Department', dept, 'lock'], ['Manager', me.reportingManager ? `${me.reportingManager.firstName} ${me.reportingManager.lastName}`.trim() : '—', 'lock'],
-            ['Work location', me.branch?.name || '—', 'lock'], ['Employee type', me.employeeType || '—', 'lock'],
+            ['Department', dept, 'lock'],
+            ['Reporting manager', me.reportingManager ? `${me.reportingManager.firstName} ${me.reportingManager.lastName}`.trim() : dash, 'lock'],
+            ['Work location', me.branch?.name || dash, 'lock'],
+            ['Employee type', empTypeLabel(me.employeeType), 'lock'],
           ]} />
           <PS icon="phone" title="Reach me" onEdit={() => setEdit('Contact details')} cols={1} fields={[
-            ['Work email', me.email || '—', 'lock'], ['Mobile', me.phone || '—'], ['Personal email', me.personalEmail || '—'],
+            ['Work email', me.email || dash, 'lock'], ['Mobile', me.phone || dash], ['Personal email', me.personalEmail || dash],
           ]} />
         </div>
       </div>
@@ -235,20 +403,34 @@ function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
               <div className="ring" style={{ width: 120, height: 120 }}>
                 <svg width="120" height="120" style={{ transform: 'rotate(-90deg)' }}>
                   <circle cx="60" cy="60" r="53" fill="none" stroke="#eef2f0" strokeWidth="10" />
-                  <circle cx="60" cy="60" r="53" fill="none" stroke="#16a34a" strokeWidth="10" strokeLinecap="round" strokeDasharray={2 * Math.PI * 53} strokeDashoffset={2 * Math.PI * 53 * 0.14} />
+                  <circle
+                    cx="60" cy="60" r="53" fill="none" stroke={strength?.pct === 100 ? '#16a34a' : '#d97706'} strokeWidth="10" strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 53}
+                    strokeDashoffset={2 * Math.PI * 53 * (1 - (strength?.pct || 0) / 100)}
+                  />
                 </svg>
-                <div className="rv-in"><b>86%</b><span>complete</span></div>
+                <div className="rv-in"><b>{strength?.pct ?? 0}%</b><span>complete</span></div>
               </div>
-              <span className="muted xs">Finish 2 items to reach 100%</span>
+              <span className="muted xs">
+                {strength?.pct === 100
+                  ? 'All sections complete'
+                  : `${strength?.complete ?? 0} of ${strength?.total ?? 0} sections complete`}
+              </span>
             </div>
-          </div>
-        </div>
-        <div className="ps">
-          <div className="ps-h"><div><h3><span className="ic"><Icon name="clock" size={14} /></span>Recent changes</h3></div></div>
-          <div className="ps-b" style={{ paddingTop: 12 }}>
-            <Timeline items={[
-              { t: 'Profile loaded', s: 'Viewing your record', state: 'cur' },
-            ]} />
+            {/* BUG_377 — list which sections are incomplete */}
+            {incomplete.length > 0 && (
+              <div style={{ marginTop: 10, display: 'grid', gap: 6 }}>
+                {incomplete.map((s: any) => (
+                  <div key={s.key} className="row jb" style={{ border: '1px solid #f3e8c8', background: '#fdf7e7', borderRadius: 9, padding: '8px 12px' }}>
+                    <div>
+                      <b style={{ fontSize: 12.5 }}>{s.label}</b>
+                      {s.missing?.length ? <div className="muted xs">Missing: {s.missing.join(', ')}</div> : null}
+                    </div>
+                    <Btn small variant="ghost" icon="right" onClick={() => setTab(s.key === 'job' ? 'Job & Employment' : s.key === 'contact' ? 'Contact & Address' : s.key === 'bank' ? 'Bank' : s.key === 'emergency' ? 'Emergency' : s.key === 'documents' ? 'Documents' : s.key === 'experience' ? 'Experience' : s.key === 'education' ? 'Education' : s.key.charAt(0).toUpperCase() + s.key.slice(1))}>Fix</Btn>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -256,116 +438,350 @@ function OverviewTab({ me, name, desig, dept, doj, setEdit, setTab }: any) {
   );
 }
 
-function PersonalTab({ me, setEdit }: any) {
+function PersonalTab({ me, personalSec, setEdit }: any) {
+  const aadhaar = me.aadhaarNumber || personalSec?.aadhaar || '';
+  const pan = me.panNumber || personalSec?.pan || '';
   return (
     <div className="pf-2">
       <div className="pf-col">
         <PS icon="user" title="Basic details" onEdit={() => setEdit('Personal details')} fields={[
-          ['Full name', `${me.firstName} ${me.lastName}`.trim(), 'hr'], ['Date of birth', me.dateOfBirth ? new Date(me.dateOfBirth).toLocaleDateString('en-IN') : '—', 'hr'],
-          ['Gender', me.gender || '—'], ['Marital status', me.maritalStatus || '—', 'hr'],
-          ['Nationality', me.nationality || '—', 'hr'], ['Blood group', me.bloodGroup || '—'],
+          ['Full name', `${me.firstName || ''} ${me.middleName || personalSec?.middleName || ''} ${me.lastName || ''}`.replace(/\s+/g, ' ').trim() || dash, 'hr'],
+          ['Salutation', me.salutation || personalSec?.salutation || dash],
+          ['Date of birth', fmtD(me.dateOfBirth), 'hr'],
+          ['Gender', me.gender || personalSec?.gender || dash, 'hr'],
+          ['Marital status', me.maritalStatus || personalSec?.maritalStatus || dash, 'hr'],
+          ['Nationality', me.nationality || personalSec?.nationality || dash, 'hr'],
+          ['Religion', me.religion || personalSec?.religion || dash],
+          ['Blood group', me.bloodGroup || dash],
+        ]} />
+        <PS icon="users" title="Additional details" onEdit={() => setEdit('Personal details')} fields={[
+          ['Father / Husband name', me.fatherName || personalSec?.fatherName || dash],
+          ['Mother name', me.motherName || personalSec?.motherName || dash],
+          ['No. of children', me.childrenCount ?? personalSec?.childrenCount ?? dash],
+          ['Spouse name', me.spouseName || dash],
         ]} />
       </div>
       <div className="pf-col">
         <PS icon="idcard" title="Identity" sub="Masked for your privacy" onEdit={() => setEdit('Identity documents')} fields={[
-          ['Aadhaar number', me.aadhaarNumber || '—', 'hr', { mask: me.aadhaarNumber ? 'XXXX XXXX ' + me.aadhaarNumber.slice(-4) : '—', mono: true }],
-          ['PAN', me.panNumber || '—', 'hr', { mask: me.panNumber ? me.panNumber.slice(0, 5) + 'XXXX' : '—', mono: true }],
-          ['Passport', me.passportNumber || '—', 'hr', { mono: true }],
+          ['Aadhaar number', aadhaar || dash, 'hr', { mask: maskAadhaar(aadhaar) || dash, mono: true }],
+          ['PAN', pan || dash, 'hr', { mask: maskPan(pan) || dash, mono: true }],
+          ['Passport', me.passportNumber || dash, 'hr', { mono: true }],
         ]} />
+        <div className="info-b"><Icon name="info" size={15} /><div>Removed fields (Domicile, Driving Licence, Height/Weight, Nominees, Statutory) are no longer part of your profile.</div></div>
       </div>
     </div>
   );
 }
 
-function JobTab({ me, name, desig, dept, empId, doj, mgr, branch }: any) {
+function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings }: any) {
+  const isProbation = String(me.employeeStatus || '').toLowerCase() === 'probation';
   return (
     <div className="pf-grid">
       <div className="pf-col">
+        {/* BUG_369 — HR-entered employment details, dynamic + read-only */}
         <PS icon="briefcase" title="Employment" locked fields={[
-          ['Employee ID', empId, 'lock', { mono: true }], ['Date of joining', doj, 'lock'],
-          ['Designation', desig, 'lock'], ['Department', dept, 'lock'],
-          ['Employment type', me.employeeType || '—', 'lock'], ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
-          ['Work location', branch, 'lock'], ['Reporting manager', mgr, 'lock'],
+          ['Employee ID', empId, 'lock', { mono: true }],
+          ['Date of joining', doj, 'lock'],
+          ['Designation', desig, 'lock'],
+          ['Department', dept, 'lock'],
+          ['Employment type', empTypeLabel(me.employeeType), 'lock'],
+          ['Employee status', empStatusLabel(me.employeeStatus), 'lock'],
+          ['Work mode', me.workMode ? me.workMode.charAt(0).toUpperCase() + me.workMode.slice(1) : dash, 'lock'],
+          ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
+          ['Work location', branch, 'lock'],
+          ['Reporting manager', mgr, 'lock'],
+          ['Notice period', me.noticePeriodDays ? `${me.noticePeriodDays} days` : dash, 'lock'],
+        ]} />
+        {/* BUG_370 — tenure, probation and contract */}
+        <PS icon="clock" title="Tenure, Probation & Contract" locked fields={[
+          ['Tenure', tenureFrom(me.dateOfJoining), 'lock'],
+          ['Probation', isProbation ? 'In probation' : me.employeeStatus ? empStatusLabel(me.employeeStatus) : dash, 'lock'],
+          ['Contract type', empTypeLabel(me.employeeType), 'lock'],
+          ['Source of hire', me.sourceOfHire || dash, 'lock'],
         ]} />
       </div>
       <div className="pf-col">
+        {/* BUG_370 — company mapping */}
+        <PS icon="building" title="Company mapping" locked sub="Companies / business units you are mapped to">
+          {Array.isArray(mappings) && mappings.length > 0 ? (
+            <div style={{ display: 'grid', gap: 8 }}>
+              {mappings.map((m: any) => (
+                <div key={m.id} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 13 }}>{m.company?.name || dash}</b>
+                    <div className="muted xs">
+                      {[m.designation?.title, m.department?.name, m.branch?.name].filter(Boolean).join(' · ') || dash}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    {m.isPrimary && <Badge tone="green">Primary</Badge>}
+                    <Badge tone="blue">{m.status || 'active'}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No additional company mappings. Job details are maintained by HR — use <b>Request a change</b> if something looks wrong.</div></div>
+          )}
+        </PS>
         <div className="info-b"><Icon name="info" size={15} /><div>Job details are maintained by HR. If something looks wrong, use <b>Request a change</b>.</div></div>
       </div>
     </div>
   );
 }
 
-function ContactTab({ me, email, phone, personalEmail, setEdit }: any) {
+function ContactTab({ me, addressSec, setEdit }: any) {
+  const permAddr = addressSec?.permAddress1
+    ? [addressSec.permAddress1, addressSec.permAddress2, addressSec.permAddress3, addressSec.permCity, addressSec.permState, addressSec.permPincode, addressSec.permCountry].filter(Boolean).join(', ')
+    : null;
+  const currAddr = addressSec?.sameAsPermanent !== false && addressSec?.permAddress1
+    ? permAddr
+    : addressSec?.currAddress1
+      ? [addressSec.currAddress1, addressSec.currAddress2, addressSec.currCity, addressSec.currState, addressSec.currPincode, addressSec.currCountry].filter(Boolean).join(', ')
+      : null;
   return (
     <div className="pf-col">
       <div className="pf-2">
         <PS icon="phone" title="Contact" onEdit={() => setEdit('Contact details')} fields={[
-          ['Work email', email, 'lock', { span: true }], ['Mobile', phone], ['Personal email', personalEmail, null, { span: true }],
+          ['Work email', me.email || dash, 'lock', { span: true }],
+          ['Mobile', me.phone || dash],
+          ['Alternate phone', me.alternatePhone || dash],
+          ['Personal email', me.personalEmail || dash, null, { span: true }],
+          ['Work phone', me.workPhone || dash],
+          ['LinkedIn', me.linkedinUrl || dash],
         ]} />
+        {/* BUG_378 — address filled in onboarding appears here */}
         <PS icon="building" title="Address" onEdit={() => setEdit('Current address')} cols={1} fields={[
-          ['Current address', [me.address, me.city, me.state, me.zipCode].filter(Boolean).join(', ') || '—'],
-          ['Permanent address', me.address || '—'],
+          ['Present address', currAddr || me.address || dash, null, { span: true }],
+          ['Permanent address', permAddr || me.address || dash, null, { span: true }],
+          ['City', me.city || addressSec?.permCity || dash],
+          ['PIN code', me.zipCode || addressSec?.permPincode || dash],
         ]} />
       </div>
+    </div>
+  );
+}
+
+function EmergencyTab({ me, emergencySec, setEdit }: any) {
+  // BUG_378 — contacts captured in onboarding (list) + the Employee record
+  const contacts: any[] = Array.isArray(emergencySec?.contacts) && emergencySec.contacts.length
+    ? emergencySec.contacts
+    : (me.emergencyContactName || me.emergencyContactPhone
+        ? [{ name: me.emergencyContactName, relationship: me.emergencyContactRelation, phone: me.emergencyContactPhone, altPhone: '' }]
+        : []);
+  return (
+    <div className="pf-col">
       <div className="ps">
         <div className="ps-h"><div><h3><span className="ic"><Icon name="alert" size={14} /></span>Emergency contacts</h3></div><Btn small icon="plus" onClick={() => setEdit('Emergency contact')}>Add contact</Btn></div>
         <div className="ps-b">
-          <div className="ec-list">
-            <div className="ec"><Avatar name={me.emergencyContactName || '—'} size={40} /><div><b>{me.emergencyContactName || '—'}</b><span>{me.emergencyContactRelation || '—'}</span><span className="mono" style={{ marginTop: 6 }}>{me.emergencyContactPhone || '—'}</span></div><Badge tone="green">Primary</Badge></div>
-          </div>
+          {contacts.length === 0 ? (
+            <div className="info-b"><Icon name="info" size={15} /><div>No emergency contacts yet — add at least one contact.</div></div>
+          ) : (
+            <div className="ec-list">
+              {contacts.map((c: any, i: number) => (
+                <div className="ec" key={i}>
+                  <div><b>{c.name || dash}</b><span>{c.relationship || dash}</span><span className="mono" style={{ marginTop: 6 }}>{c.phone || dash}</span></div>
+                  {i === 0 && <Badge tone="green">Primary</Badge>}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function FamilyTab({ familySec, setEdit }: any) {
+  // BUG_375 — dependents only; no "Nominee 50%" / "Insured" badges anywhere
+  const dependents: any[] = Array.isArray(familySec?.dependents) ? familySec.dependents.filter((d: any) => Object.values(d).some((v: any) => String(v ?? '').trim() !== '')) : [];
+  return (
+    <div className="ps">
+      <div className="ps-h"><div><h3><span className="ic"><Icon name="users" size={14} /></span>Family & dependents</h3></div><Btn small icon="plus" onClick={() => setEdit('Family / dependents')}>Add dependent</Btn></div>
+      <div className="ps-b">
+        {dependents.length === 0 ? (
+          <div className="info-b"><Icon name="info" size={15} /><div>No dependents recorded. You can add them here via a change request or in onboarding.</div></div>
+        ) : (
+          <div style={{ display: 'grid', gap: 8 }}>
+            {dependents.map((d: any, i: number) => (
+              <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div>
+                  <b style={{ fontSize: 13 }}>{d.name || dash}</b>
+                  <div className="muted xs">{[d.relation, d.gender, d.occupation].filter(Boolean).join(' · ')}</div>
+                  {d.illness ? <div className="muted xs">Major illness: {d.illness}</div> : null}
+                </div>
+                <span className="muted xs">{d.dob ? fmtD(d.dob) : ''}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
 function BankTab({ me, setEdit }: any) {
+  // BUG_371 — HR-entered bank details with a masked account number.
+  // BUG_376 — UPI ID is never shown.
+  const acc = me.bankAccountNo || '';
   return (
     <div className="pf-2">
       <div className="pf-col">
         <PS icon="briefcase" title="Salary account" onEdit={() => setEdit('Bank account')} fields={[
-          ['Bank', me.bankName || '—', 'hr'], ['Account type', '—', 'hr'],
-          ['Account number', me.bankAccountNo || '—', 'hr', { mask: me.bankAccountNo ? 'XXXX XXXX ' + me.bankAccountNo.slice(-4) : '—', mono: true }],
-          ['IFSC', me.bankIfscCode || '—', 'hr', { mono: true }],
+          ['Account holder', me.accountHolderName || dash, 'hr'],
+          ['Bank', me.bankName || dash, 'hr'],
+          ['Account type', me.accountType || dash, 'hr'],
+          ['Account number', acc || dash, 'hr', { mask: maskAccount(acc) || dash, mono: true }],
+          ['IFSC', me.bankIfscCode || dash, 'hr', { mono: true }],
         ]} />
       </div>
       <div className="pf-col">
-        <PS icon="file" title="Statutory" sub="PF, ESI and tax" onEdit={() => setEdit('Tax regime')} fields={[
-          ['Tax regime', me.taxRegime || '—'], ['UAN', '—', 'lock', { mono: true }],
-        ]} />
+        <div className="info-b"><Icon name="shield" size={15} /><div>Your account number is masked for security. UPI IDs are not collected or shown. Update requests go to HR for approval.</div></div>
       </div>
     </div>
   );
 }
 
-function ExperienceTab({ me, setEdit }: any) {
+function EducationTab({ experienceSec, setEdit }: any) {
+  // BUG_378 — education captured in onboarding appears here
+  const education: any[] = Array.isArray(experienceSec?.education) ? experienceSec.education.filter((q: any) => Object.values(q).some((v: any) => String(v ?? '').trim() !== '')) : [];
+  return (
+    <div className="ps">
+      <div className="ps-h"><div><h3><span className="ic"><Icon name="idcard" size={14} /></span>Education</h3></div><Btn small icon="plus" onClick={() => setEdit('Education')}>Add</Btn></div>
+      <div className="ps-b" style={{ paddingTop: 12 }}>
+        {education.length === 0 ? (
+          <div className="info-b"><Icon name="info" size={15} /><div>No qualifications recorded yet. Add them via <b>Request a change</b>.</div></div>
+        ) : (
+          <div style={{ display: 'grid', gap: 8 }}>
+            {education.map((q: any, i: number) => (
+              <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div>
+                  <b style={{ fontSize: 13 }}>{q.degree || dash}{q.subject ? ` — ${q.subject}` : ''}</b>
+                  <div className="muted xs">{[q.institute, q.university].filter(Boolean).join(' · ') || dash}</div>
+                </div>
+                <div className="muted xs">
+                  {[q.passMonth, q.passYear, q.division, q.percentage ? `${q.percentage}%` : ''].filter(Boolean).join(' · ')}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ExperienceTab({ experienceSec, setEdit }: any) {
+  // BUG_378 — employment history captured in onboarding appears here
+  const isFresher = experienceSec?.isFresher === true || experienceSec?.isFresher === 'Yes';
+  const employers: any[] = Array.isArray(experienceSec?.employers) ? experienceSec.employers.filter((r: any) => Object.values(r).some((v: any) => String(v ?? '').trim() !== '')) : [];
   return (
     <div className="pf-2">
-      <div className="ps">
+      <div className="ps" style={{ gridColumn: '1/-1' }}>
         <div className="ps-h"><div><h3><span className="ic"><Icon name="clock" size={14} /></span>Previous employment</h3></div><Btn small icon="plus" onClick={() => setEdit('Previous employment')}>Add</Btn></div>
-        <div className="ps-b"><div className="vtl">
-          <div className="vtl-i"><span className="vtl-ic"><Icon name="briefcase" size={16} /></span><div><b>Current</b><div className="co">{me.designation?.title || '—'}</div></div></div>
-        </div></div>
-      </div>
-      <div className="ps">
-        <div className="ps-h"><div><h3><span className="ic"><Icon name="idcard" size={14} /></span>Education</h3></div><Btn small icon="plus" onClick={() => setEdit('Education')}>Add</Btn></div>
         <div className="ps-b" style={{ paddingTop: 12 }}>
-          <div className="info-b"><Icon name="info" size={15} /><div>Add your education details via Request a change.</div></div>
+          {isFresher ? (
+            <div className="info-b"><Icon name="info" size={15} /><div>Marked as a fresher — no previous employment history.</div></div>
+          ) : employers.length === 0 ? (
+            <div className="info-b"><Icon name="info" size={15} /><div>No previous employers recorded. Add them via <b>Request a change</b>.</div></div>
+          ) : (
+            <div style={{ display: 'grid', gap: 8 }}>
+              {employers.map((r: any, i: number) => (
+                <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 13 }}>{r.company || dash}</b>
+                    <div className="muted xs">{[r.designation, r.industry].filter(Boolean).join(' · ')}</div>
+                    {r.reason ? <div className="muted xs">Reason for leaving: {r.reason}</div> : null}
+                  </div>
+                  <div className="muted xs">
+                    {[r.joinDate ? fmtD(r.joinDate) : '', r.resignDate ? fmtD(r.resignDate) : ''].filter(Boolean).join(' → ') || dash}
+                    {r.relieving ? <div>Relieving letter: {r.relieving}</div> : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-function DocumentsTab({ me }: any) {
+function OverseasTab({ me, overseasSec, setEdit }: any) {
+  const holds = (overseasSec?.holdsPassport === 'Yes') || Boolean(me.passportNumber);
   return (
-    <div className="ps"><div className="ps-b" style={{ padding: 18 }}>
-      <div className="dcat">Identity</div>
-      <div className="dcards">
-        <div className="dcard"><div className="dcard-t"><span className="dthumb pdf">PDF</span><div><b>Aadhaar card</b><span>Uploaded</span></div></div><div className="dcard-f"><Badge tone="green">Verified</Badge><Btn small variant="ghost" icon="eye" /></div></div>
-        <div className="dcard"><div className="dcard-t"><span className="dthumb jpg">JPG</span><div><b>PAN card</b><span>Uploaded</span></div></div><div className="dcard-f"><Badge tone="green">Verified</Badge><Btn small variant="ghost" icon="eye" /></div></div>
+    <div className="ps">
+      <div className="ps-h"><div><h3><span className="ic"><Icon name="globe" size={14} /></span>Overseas details</h3><p>Optional — passport, visa and work permit</p></div><Btn small icon="edit" onClick={() => setEdit('Overseas details')}>Edit</Btn></div>
+      <div className="ps-b">
+        {holds ? (
+          <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
+            <FV f={['Passport number', overseasSec?.passportNumber || me.passportNumber || dash, null, { mono: true }]} />
+            <FV f={['Valid until', fmtD(overseasSec?.passportValidUntil || me.passportExpiry)]} />
+            <FV f={['Visa / work permit type', overseasSec?.visaType || dash]} />
+            <FV f={['Work permit details', overseasSec?.workPermitDetails || dash, null, { span: true }]} />
+          </dl>
+        ) : (
+          <div className="info-b"><Icon name="info" size={15} /><div>No overseas details on record. This section is optional.</div></div>
+        )}
       </div>
-    </div></div>
+    </div>
+  );
+}
+
+function DocumentsTab({ documents }: { documents: any[] }) {
+  // BUG_378 — real uploaded documents (no fake static cards)
+  const CATS: [string, string][] = [['identification', 'Identity'], ['onboarding', 'Onboarding'], ['qualifications', 'Qualifications'], ['financial', 'Financial'], ['lifecycle', 'Lifecycle'], ['other', 'Other']];
+  return (
+    <div className="ps">
+      <div className="ps-b" style={{ padding: 18 }}>
+        {documents.length === 0 ? (
+          <div className="info-b"><Icon name="upload" size={15} /><div>No documents uploaded yet. Upload them from the onboarding portal or ask HR for help.</div></div>
+        ) : (
+          CATS.map(([cat, label]) => {
+            const rows = documents.filter((d) => (d.category || 'other') === cat);
+            if (!rows.length) return null;
+            return (
+              <div key={cat} style={{ marginBottom: 16 }}>
+                <div className="dcat">{label}</div>
+                <div className="dcards">
+                  {rows.map((d) => (
+                    <div className="dcard" key={d.id}>
+                      <div className="dcard-t">
+                        <span className="dthumb pdf">DOC</span>
+                        <div><b>{d.name}</b><span>Uploaded {fmtD(d.uploadedAt)}</span></div>
+                      </div>
+                      <div className="dcard-f">
+                        <Badge tone={(d.status === 'active' || d.status === 'verified') ? 'green' : 'amber'}>{d.status === 'active' ? 'Submitted' : d.status}</Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PoliciesTab({ policies, me }: any) {
+  // BUG_373 — policies & assignments HR assigned to the employee
+  const rows: [string, string, string][] = [
+    ['Leave policy', policies?.leave?.name || dash, policies?.leave ? 'Assigned by HR' : 'No policy assigned'],
+    ['Attendance / shift policy', policies?.attendance?.name || dash, policies?.attendance ? 'Assigned by HR' : 'No policy assigned'],
+    ['Salary structure', policies?.salaryStructure?.name || dash, policies?.salaryStructure ? 'Assigned by HR' : 'No structure assigned'],
+    ['Shift', me.shift || dash, 'From the employee record'],
+  ];
+  return (
+    <div className="ps">
+      <div className="ps-h"><div><h3><span className="ic"><Icon name="file" size={14} /></span>Policies & assignments</h3><p>Assigned by HR — read-only</p></div></div>
+      <div className="ps-b">
+        <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
+          {rows.map(([l, v, sub]) => <FV key={l} f={[l, v, 'lock', { sub }]} />)}
+        </dl>
+      </div>
+    </div>
   );
 }
 

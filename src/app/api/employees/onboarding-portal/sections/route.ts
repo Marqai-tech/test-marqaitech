@@ -11,6 +11,7 @@ import {
 } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
+import { validateSectionData, buildEmployeeWriteBack } from '@/lib/onboarding-validation';
 
 // §5.2 — GET all profile sections for the authenticated employee (onboarding portal)
 export async function GET(request: Request) {
@@ -223,6 +224,17 @@ export async function POST(request: Request) {
     }
 
     if (action === 'submit') {
+      // BUG_366 — server-side mirror of the wizard's mandatory-field
+      // validation. A section can never be marked submitted with empty
+      // mandatory fields, so Review & Submit statuses (BUG_367) stay honest.
+      const fieldErrors = validateSectionData(sectionKey, (data || {}) as Record<string, any>);
+      if (Object.keys(fieldErrors).length > 0) {
+        return NextResponse.json({
+          error: 'Please fill all the highlighted mandatory fields before continuing.',
+          fields: fieldErrors,
+        }, { status: 400 });
+      }
+
       // §5.4 — Submit the section for HR verification
       const status = 'submitted';
       // Fetch current to preserve previousData (§7.5 — retain previous submission)
@@ -258,6 +270,19 @@ export async function POST(request: Request) {
           remarks: null,
         },
       });
+
+      // BUG_378 — write the employee-entered values through to the Employee
+      // record so they appear in My Profile immediately. HR-owned columns
+      // are never touched here; the write-back only fills employee fields.
+      try {
+        const patch = buildEmployeeWriteBack(sectionKey, (data || {}) as Record<string, any>);
+        if (patch && Object.keys(patch).length) {
+          await db.employee.update({ where: { id: employee.id }, data: patch });
+        }
+      } catch (e) {
+        // Non-fatal: the section JSON is the source of truth for the wizard.
+        console.warn('[onboarding-portal/sections POST] write-back skipped:', e instanceof Error ? e.message : e);
+      }
 
       await writeAuditLog(db, {
         userId: auth.userId,
