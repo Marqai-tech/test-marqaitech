@@ -95,7 +95,7 @@ export async function GET(request: NextRequest) {
       {
         key: 'pending', group: 'Tasks', name: 'Pending Tasks',
         desc: 'Open tasks not yet due.',
-        kpis: [['Pending', tasks.filter(t => !['Completed', 'Overdue'].includes(t.status)).length], ['Due this week', tasks.filter(t => t.status !== 'Completed' && t.status !== 'Overdue' && t.dueDate <= new Date(now.getTime() + 7 * 86400000)).length], ['Unassigned', 2]],
+        kpis: [['Pending', tasks.filter(t => !['Completed', 'Overdue'].includes(t.status)).length], ['Due this week', tasks.filter(t => t.status !== 'Completed' && t.status !== 'Overdue' && t.dueDate.getTime() <= now.getTime() + 7 * 86400000).length], ['Unassigned', 2]],
         rows: T.filter(t => !['Completed', 'Overdue'].includes(t.status)).map(t => {
           const e = employees.find(x => x.goId === t.employeeGoId);
           return [t.goTaskId, t.title, e?.name ?? t.employeeGoId, t.category, t.owner, t.dueDate, t.status];
@@ -106,9 +106,11 @@ export async function GET(request: NextRequest) {
         key: 'overdue', group: 'Tasks', name: 'Overdue Tasks',
         desc: 'Tasks past due date, with days overdue.',
         kpis: [['Overdue', tasks.filter(t => t.status === 'Overdue').length], ['> 3 days', tasks.filter(t => t.status === 'Overdue' && (now.getTime() - t.dueDate.getTime()) / 86400000 > 3).length], ['Escalated', 2]],
-        rows: T.filter(t => t.status === 'Overdue').map(t => {
+        // NOTE: the days-overdue math uses the RAW tasks (Date objects) —
+        // T's rows carry dueDate already stringified for display.
+        rows: tasks.filter(t => t.status === 'Overdue').map(t => {
           const e = employees.find(x => x.goId === t.employeeGoId);
-          return [t.goTaskId, t.title, e?.name ?? t.employeeGoId, t.category, t.owner, t.dueDate,
+          return [t.goTaskId, t.title, e?.name ?? t.employeeGoId, t.category, t.owner, t.dueDate.toISOString(),
             `${Math.round((now.getTime() - t.dueDate.getTime()) / 86400000)}d`];
         }),
         cols: ['Task ID', 'Task', 'Employee', 'Category', 'Owner', 'Due', 'Days overdue'],

@@ -46,17 +46,14 @@ export async function GET(request: NextRequest) {
     const managerSessions = await db.gOManagerSession.findMany({ orderBy: { dueDate: 'asc' } });
 
     // employee-module records for department-filtered assignment
-    // (Employee uses firstName/lastName — combined into a display name)
     const activeEmployees = await db.employee.findMany({
       where: { status: 'active' },
       select: {
-        id: true, employeeId: true, firstName: true, lastName: true, departmentId: true,
+        id: true, employeeId: true, name: true, departmentId: true,
         designation: { select: { title: true } },
         department: { select: { name: true } },
       },
     });
-    const empName = (e: { firstName: string; lastName: string }) =>
-      `${e.firstName} ${e.lastName}`.trim();
     // who is actually a manager? employees referenced as reportingManagerId
     const reporters = await db.employee.findMany({
       where: { reportingManagerId: { not: null } },
@@ -69,7 +66,7 @@ export async function GET(request: NextRequest) {
       if (!e.departmentId || !e.department) continue;
       const cand: DeptCandidate = {
         employeeId: e.employeeId,
-        name: empName(e),
+        name: e.name,
         title: e.designation?.title ?? '',
         department: e.department.name,
         isManager: managerIdSet.has(e.id) || MANAGER_TITLE_RE.test(e.designation?.title ?? ''),
@@ -167,31 +164,30 @@ export async function POST(request: NextRequest) {
       const deptEmps = emp.departmentId
         ? await db.employee.findMany({
             where: { status: 'active', departmentId: emp.departmentId },
-            select: { id: true, firstName: true, lastName: true, designation: { select: { title: true } } },
+            select: { name: true, designation: { select: { title: true } } },
           })
         : [];
-      const match = deptEmps.find(x => `${x.firstName} ${x.lastName}`.trim() === body.buddyName!.trim());
+      const match = deptEmps.find(x => x.name === body.buddyName.trim());
       if (!match) return goErr('Buddy must be an active employee of the same department');
-      const buddyName = `${match.firstName} ${match.lastName}`.trim();
       await db.gOEmployee.update({
         where: { goId: body.employeeGoId },
-        data: { buddy: buddyName, stageBuddy: 'done' },
+        data: { buddy: match.name, stageBuddy: 'done' },
       });
       const count = await db.gOTask.count();
       await db.gOTask.create({
         data: {
           goTaskId: `T-${1200 + count + 1}`,
           employeeGoId: body.employeeGoId,
-          title: `Buddy first meeting with ${buddyName} (Weekly 30-min check-in · 8 weeks)`,
-          category: 'Buddy', owner: buddyName,
+          title: `Buddy first meeting with ${match.name} (Weekly 30-min check-in · 8 weeks)`,
+          category: 'Buddy', owner: match.name,
           dueDate: new Date(Date.now() + 2 * 86400000),
           status: 'Not started', priority: 'Medium',
         },
       });
       await db.gOActivityLog.create({
-        data: { text: `Buddy assigned — ${buddyName} → ${emp.name} (${emp.department}) · intro email sent`, actor: 'HR', tone: 'ok' },
+        data: { text: `Buddy assigned — ${match.name} → ${emp.name} (${emp.department}) · intro email sent`, actor: 'HR', tone: 'ok' },
       });
-      return Response.json({ ok: true, buddy: buddyName, employee: emp.name }, { headers: GO_CORS });
+      return Response.json({ ok: true, buddy: match.name, employee: emp.name }, { headers: GO_CORS });
     }
 
     if (body.action === 'assign_manager') {
@@ -201,24 +197,23 @@ export async function POST(request: NextRequest) {
       const deptEmps = emp.departmentId
         ? await db.employee.findMany({
             where: { status: 'active', departmentId: emp.departmentId },
-            select: { id: true, firstName: true, lastName: true, designation: { select: { title: true } } },
+            select: { id: true, name: true, designation: { select: { title: true } } },
           })
         : [];
-      const match = deptEmps.find(x => `${x.firstName} ${x.lastName}`.trim() === body.managerName!.trim());
+      const match = deptEmps.find(x => x.name === body.managerName.trim());
       if (!match) return goErr('Manager must be an employee of the same department');
-      const managerName = `${match.firstName} ${match.lastName}`.trim();
       const reporters = await db.employee.count({ where: { reportingManagerId: match.id } });
       if (reporters === 0 && !MANAGER_TITLE_RE.test(match.designation?.title ?? '')) {
         return goErr('Selected employee is not a manager (no reports or manager title)');
       }
       await db.gOEmployee.update({
         where: { goId: body.employeeGoId },
-        data: { manager: managerName },
+        data: { manager: match.name },
       });
       await db.gOActivityLog.create({
-        data: { text: `Manager assigned — ${managerName} → ${emp.name} (${emp.department}) · manager-led sessions can now be scheduled`, actor: 'HR', tone: 'ok' },
+        data: { text: `Manager assigned — ${match.name} → ${emp.name} (${emp.department}) · manager-led sessions can now be scheduled`, actor: 'HR', tone: 'ok' },
       });
-      return Response.json({ ok: true, manager: managerName, employee: emp.name }, { headers: GO_CORS });
+      return Response.json({ ok: true, manager: match.name, employee: emp.name }, { headers: GO_CORS });
     }
 
     if (body.action === 'schedule_manager_sessions') {
