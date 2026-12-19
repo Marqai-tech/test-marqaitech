@@ -8,7 +8,7 @@ import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
   mirotalkRoomBaseUrl,
-  newMiroTalkRoomName,
+  roomNameForCall,
   joinUrlForClient,
   absoluteAvatarUrl,
 } from '@/lib/mirotalk';
@@ -36,8 +36,10 @@ import {
  *     clients poll /calls/incoming as a fallback when no socket is available.
  */
 
-/** Ringing calls older than this are considered dead (no auto-answer). */
-export const RINGING_TTL_MS = 45_000;
+/** Ringing calls older than this are considered dead (no auto-answer).
+ *  30s — matches the client ring timeout (Issue 2 spec) and the incoming
+ *  poll window: accepted, declined, missed or cancelled must resolve fast. */
+export const RINGING_TTL_MS = 30_000;
 
 export async function POST(request: NextRequest) {
   const db = await getDb(request);
@@ -118,36 +120,22 @@ export async function POST(request: NextRequest) {
      * mesh (default): P2P, zero-config.
      */
     const useMiroTalk = mirotalkConfigured();
-    let callerJoinUrl: string | null = null;
-    let miroRoom: string | null = null;
-    if (useMiroTalk) {
-      miroRoom = newMiroTalkRoomName();
-      callerJoinUrl = await mintMiroTalkJoinUrl({
-        room: miroRoom,
-        name: callerName,
-        avatar: absoluteAvatarUrl(callerAvatar, new URL(request.url).origin),
-        email: caller.email || undefined,
-        presenter: true, // the initiator hosts the room
-        audio: true,
-        video: true,
-      });
-      if (!callerJoinUrl) {
-        return NextResponse.json(
-          { error: 'Video meeting server did not return a join URL. Is the MiroTalk SFU running?' },
-          { status: 502 },
-        );
-      }
-    }
+    const isGroupCall = room.roomType !== 'direct';
 
+    /* ISSUE-1 FIX — create the CallLog FIRST, then derive the MiroTalk room
+     * name from its id. Everyone invited to this call reads the same row →
+     * the SAME shared room name (`group-call-<callId>` / `call-<callId>`) →
+     * one group video grid — never per-pair or per-user rooms. */
     const call = await db.callLog.create({
       data: {
         callType,
         provider: useMiroTalk ? 'mirotalksfu' : 'native_webrtc',
         initiatorId: caller.id,
         roomId,
-        // Credential-free room base URL — per-participant signed join URLs
-        // are minted only through these authenticated routes.
-        meetingUrl: miroRoom ? mirotalkRoomBaseUrl(miroRoom) : null,
+        // Credential-free room base URL — set right below once the room name
+        // is derived from the call id; per-participant signed join URLs are
+        // minted only through these authenticated routes.
+        meetingUrl: null,
         status: 'initiated',
         participants: {
           create: [
@@ -161,6 +149,32 @@ export async function POST(request: NextRequest) {
       include: { participants: true },
     });
 
+    let callerJoinUrl: string | null = null;
+    if (useMiroTalk) {
+      const miroRoom = roomNameForCall(call.id, isGroupCall);
+      await db.callLog.update({
+        where: { id: call.id },
+        data: { meetingUrl: mirotalkRoomBaseUrl(miroRoom) },
+      }).catch(() => null);
+      callerJoinUrl = await mintMiroTalkJoinUrl({
+        room: miroRoom,
+        name: callerName,
+        avatar: absoluteAvatarUrl(callerAvatar, new URL(request.url).origin),
+        email: caller.email || undefined,
+        presenter: true, // the initiator hosts the room
+        audio: true,
+        video: true,
+      });
+      if (!callerJoinUrl) {
+        // SFU unreachable — remove the dangling call row (no ghost history).
+        await db.callLog.delete({ where: { id: call.id } }).catch(() => null);
+        return NextResponse.json(
+          { error: 'Video meeting server did not return a join URL. Is the MiroTalk SFU running?' },
+          { status: 502 },
+        );
+      }
+    }
+
     // Best-effort instant ring — REST + polling remains the reliable path.
     broadcastCallEvent({
       event: 'call:incoming',
@@ -172,7 +186,9 @@ export async function POST(request: NextRequest) {
         callerAvatar,
         callType,
         roomId,
-        provider: useMiroTalk ? 'mirotalksfu' : 'native_webrtc',
+        provider: call.provider,
+        // ISSUE-1 — the SHARED room name every invited member will join.
+        roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : null,
         createdAt: call.startedAt.toISOString(),
       },
     });
@@ -185,6 +201,8 @@ export async function POST(request: NextRequest) {
         status: call.status,
         provider: call.provider,
         meetingUrl: callerJoinUrl ? joinUrlForClient(callerJoinUrl) : null,
+        // ISSUE-1 — deterministic shared room name (group-call-<id>/call-<id>).
+        roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : null,
         initiatorId: caller.id,
         calleeIds: reachableIds,
         createdAt: call.startedAt.toISOString(),

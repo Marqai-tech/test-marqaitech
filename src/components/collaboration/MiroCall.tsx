@@ -24,6 +24,23 @@
  *     best-effort INSTANT ring layer routed in from the chat page's realtime
  *     connection; polling covers everything when no socket service exists.
  *
+ * TEAMS PARITY (this file):
+ *   1. GROUP GRID — the MiroTalk room name is DETERMINISTIC and SHARED
+ *      (derived from the CallLog id: group-call-<callId> / call-<callId>), so
+ *      every invited member joins the EXACT same room; a member stepping out
+ *      does NOT tear the meeting down for the others.
+ *   2. RINGTONES — Web Audio API synthesized tones (src/lib/call-tones.ts):
+ *      outgoing dial/ringback while the caller is ringing out; looping
+ *      incoming ringtone on the callee's popup (with an autoplay-policy
+ *      unlock on first user interaction). Both stop the instant the call is
+ *      accepted / declined / missed / cancelled.
+ *   3. REFRESH-SAFE — the active call is persisted in sessionStorage; a page
+ *      refresh NEVER hangs up. The old unmount "end call" handler is gone:
+ *      only the explicit red End button signals the server. On mount the
+ *      saved call is restored and seamlessly re-joined via
+ *      POST /calls/[id]/rejoin (fresh signed URL for the SFU, resumed signal
+ *      cursor for the mesh).
+ *
  * ENGINE NOTES (WebRTC):
  *   - Mesh topology — ideal for 1:1 and small-group HRMS calls (≤ 8 peers).
  *   - Glare-free negotiation: the peer with the lexicographically smaller
@@ -49,6 +66,12 @@ import {
   TbVideoOff,
 } from 'react-icons/tb';
 import toast from 'react-hot-toast';
+import {
+  primeCallTones,
+  startOutgoingRingback,
+  startIncomingRingtone,
+  stopCallTones,
+} from '@/lib/call-tones';
 
 /* ─── Types ─── */
 export type MiroCallType = 'audio' | 'video';
@@ -82,6 +105,8 @@ export interface MiroCallState {
   callType: MiroCallType;
   /** true when THIS user started the call (vs receiving/joining it) */
   isInitiator: boolean;
+  /** true once ANY callee accepted (silences the caller's ringback) */
+  peerJoined: boolean;
   /** Name/avatar of the OTHER side — callee name when calling, caller name when receiving */
   peerName: string;
   peerAvatar: string | null;
@@ -116,6 +141,7 @@ const IDLE_STATE: MiroCallState = {
   meetingUrl: null,
   callType: 'audio',
   isInitiator: false,
+  peerJoined: false,
   peerName: '',
   peerAvatar: null,
   peerId: null,
@@ -126,8 +152,8 @@ const IDLE_STATE: MiroCallState = {
   screenOn: false,
 };
 
-/** Ringing timeout — mirrors RINGING_TTL_MS on the API. */
-const RING_TIMEOUT_MS = 45_000;
+/** Ringing timeout — mirrors RINGING_TTL_MS on the API (Issue 2 spec: ~30s). */
+const RING_TIMEOUT_MS = 30_000;
 /** Signal poll cadence. */
 const POLL_MS = 1_200;
 /** Micro-batch window for outgoing signaling (ICE storms). */
@@ -138,6 +164,49 @@ const MAX_PEERS = 8;
 function getAuthHeaders(): HeadersInit {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+}
+
+/* ─── Issue 3 — active-call persistence (sessionStorage, per-tab) ───
+   sessionStorage survives a page REFRESH but not a new tab — exactly the
+   Teams behavior we want: refresh rejoins the live meeting; a fresh tab
+   starts clean. */
+
+const ACTIVE_CALL_KEY = 'tb3x_active_call';
+
+interface ActiveCallSnapshot {
+  callId: string;
+  roomId: string | null;
+  callType: MiroCallType;
+  provider: 'native_webrtc' | 'mirotalksfu';
+  isInitiator: boolean;
+  peerName: string;
+  peerAvatar: string | null;
+  peerId: string | null;
+  meetingCode: string | null;
+  savedAt: number;
+}
+
+function saveActiveCallSnapshot(s: ActiveCallSnapshot): void {
+  try {
+    sessionStorage.setItem(ACTIVE_CALL_KEY, JSON.stringify(s));
+  } catch { /* private mode / quota — best effort */ }
+}
+
+function readActiveCallSnapshot(): ActiveCallSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_CALL_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw) as ActiveCallSnapshot;
+    return s && typeof s.callId === 'string' && s.callId ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveCallSnapshot(): void {
+  try {
+    sessionStorage.removeItem(ACTIVE_CALL_KEY);
+  } catch { /* ignore */ }
 }
 
 function iceServers(): RTCIceServer[] {
@@ -161,6 +230,9 @@ function iceServers(): RTCIceServer[] {
 export interface UseMiroCallOptions {
   /** Display name shown on the local tile (employee full name). */
   displayName: string;
+  /** THIS user's employee id — keys the mesh roster (self-filtering) and
+   *  the "polite peer" glare rule; fixes the previously-unassigned myIdRef. */
+  myEmployeeId?: string;
   /** Fired when a call reaches a terminal state — page refetches call history. */
   onFinalized?: (info: { callId: string; roomId: string | null; status: string }) => void;
 }
@@ -184,6 +256,11 @@ export function useMiroCall(options: UseMiroCallOptions) {
 
   /* ─── Refs (WebRTC engine state, outside React) ─── */
   const myIdRef = useRef<string>('');
+  // The authenticated employee id flows in via options (server-derived on
+  // the pages); without it the mesh roster cannot tell self from remote.
+  useEffect(() => {
+    if (options.myEmployeeId) myIdRef.current = options.myEmployeeId;
+  }, [options.myEmployeeId]);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -444,6 +521,8 @@ export function useMiroCall(options: UseMiroCallOptions) {
     clearPoll();
     clearRingPoll();
     clearMiroStatusPoll();
+    stopCallTones();
+    clearActiveCallSnapshot();
     const callId = finalInfo?.callId || stateRef.current.callId;
     const prevRoom = stateRef.current.roomId;
     const prevStatus = finalInfo?.status || 'ended';
@@ -489,7 +568,10 @@ export function useMiroCall(options: UseMiroCallOptions) {
         if (!res.ok) return;
         const data = await res.json() as { call?: { status?: string } };
         const st = data.call?.status;
-        if (st === 'rejected') {
+        if (st === 'answered') {
+          // Someone accepted — silence the caller's ringback immediately.
+          setState(prev => (prev.peerJoined ? prev : { ...prev, peerJoined: true }));
+        } else if (st === 'rejected') {
           toast('Call declined');
           resetToIdle({ callId, status: 'rejected' });
         } else if (st === 'missed') {
@@ -511,6 +593,8 @@ export function useMiroCall(options: UseMiroCallOptions) {
       clearPoll();
       clearRingPoll();
       clearMiroStatusPoll();
+      stopCallTones();
+      clearActiveCallSnapshot();
       setState(IDLE_STATE);
       return;
     }
@@ -573,6 +657,12 @@ export function useMiroCall(options: UseMiroCallOptions) {
         }
         for (const p of active) ensurePeer(p.userId);
 
+        /* Issue 2 — the moment ANY remote participant is live in the roster,
+           silence the caller's ringback (same signal the socket path gives). */
+        if (active.length > 0 && !stateRef.current.peerJoined) {
+          setState(prev => (prev.peerJoined ? prev : { ...prev, peerJoined: true }));
+        }
+
         // Roster metadata for tile labels — only re-render when something changed.
         const sig = `${data.call.status}|${data.participants.map(p => `${p.userId}:${p.joinedAt ? 1 : 0}:${p.leftAt ? 1 : 0}:${p.name}`).join(',')}`;
         if (sig !== rosterSigRef.current) {
@@ -606,6 +696,9 @@ export function useMiroCall(options: UseMiroCallOptions) {
       toast.error('You are already in a call');
       return;
     }
+    // A click on the call button IS a user gesture — unlock the AudioContext
+    // right here so the outgoing ringback is never autoplay-blocked.
+    primeCallTones();
     setState({
       ...IDLE_STATE,
       status: 'calling',
@@ -624,6 +717,8 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to start the call');
+      // Server-derived identity (employee id) — keys the mesh self-filter.
+      if (d.viewerId && !myIdRef.current) myIdRef.current = d.viewerId;
       const call = d.call as {
         id: string;
         callType: MiroCallType;
@@ -651,6 +746,19 @@ export function useMiroCall(options: UseMiroCallOptions) {
           meetingUrl: call.meetingUrl || null,
           status: 'connecting',
         }));
+        // Issue 3 — persist so a refresh rejoins this live meeting.
+        saveActiveCallSnapshot({
+          callId: call.id,
+          roomId: params.roomId,
+          callType: params.callType,
+          provider: 'mirotalksfu',
+          isInitiator: true,
+          peerName: params.peerName,
+          peerAvatar: params.peerAvatar || null,
+          peerId: params.peerId || null,
+          meetingCode: null,
+          savedAt: Date.now(),
+        });
         startMiroStatusPoll();
         return;
       }
@@ -672,10 +780,24 @@ export function useMiroCall(options: UseMiroCallOptions) {
         camOn: mediaFlagsRef.current.camOn,
         screenOn: false,
       }));
+      // Issue 3 — persist so a refresh rejoins this live mesh call.
+      saveActiveCallSnapshot({
+        callId: call.id,
+        roomId: params.roomId,
+        callType: params.callType,
+        provider: 'native_webrtc',
+        isInitiator: true,
+        peerName: params.peerName,
+        peerAvatar: params.peerAvatar || null,
+        peerId: params.peerId || null,
+        meetingCode: null,
+        savedAt: Date.now(),
+      });
       rebuildTiles();
       startPolling();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to start the call');
+      clearActiveCallSnapshot();
       setState(IDLE_STATE);
     }
   }, [acquireLocalStream, finalizeOnServer, rebuildTiles, resetToIdle, startMiroStatusPoll, startPolling]);
@@ -692,6 +814,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       toast.error('You are already in a call');
       return;
     }
+    primeCallTones();
     setState({
       ...IDLE_STATE,
       status: 'connecting',
@@ -714,6 +837,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to join the meeting');
+      if (d.viewerId && !myIdRef.current) myIdRef.current = d.viewerId;
 
       // Defensive: if this call row is ever served by the MiroTalk SFU, mount
       // the meeting instead of starting mesh signaling.
@@ -725,6 +849,19 @@ export function useMiroCall(options: UseMiroCallOptions) {
           meetingUrl: d.call.meetingUrl || null,
           status: 'connecting',
         }));
+        // Issue 3 — persist so a refresh rejoins this live meeting.
+        saveActiveCallSnapshot({
+          callId: params.callId,
+          roomId: null,
+          callType: params.callType,
+          provider: 'mirotalksfu',
+          isInitiator: Boolean(params.isInitiator),
+          peerName: params.title,
+          peerAvatar: null,
+          peerId: null,
+          meetingCode: params.meetingCode || null,
+          savedAt: Date.now(),
+        });
         startMiroStatusPoll();
         return;
       }
@@ -737,6 +874,19 @@ export function useMiroCall(options: UseMiroCallOptions) {
         micOn: mediaFlagsRef.current.micOn,
         camOn: mediaFlagsRef.current.camOn,
       }));
+      // Issue 3 — persist so a refresh rejoins this live meeting.
+      saveActiveCallSnapshot({
+        callId: params.callId,
+        roomId: null,
+        callType: params.callType,
+        provider: 'native_webrtc',
+        isInitiator: Boolean(params.isInitiator),
+        peerName: params.title,
+        peerAvatar: null,
+        peerId: null,
+        meetingCode: params.meetingCode || null,
+        savedAt: Date.now(),
+      });
       rebuildTiles();
       startPolling();
     } catch (err) {
@@ -749,6 +899,9 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const acceptCall = useCallback(async () => {
     const current = stateRef.current;
     if (!current.callId || current.isInitiator) return;
+    // Accept click = user gesture — make sure audio is unlocked before the
+    // ringtone needs to stop (stopCallTones runs on the status transition).
+    primeCallTones();
     setState(prev => ({ ...prev, status: 'connecting' }));
 
     /* ── MiroTalk SFU engine ──
@@ -763,6 +916,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
         });
         const d = await r.json();
         if (!r.ok) throw new Error(d.error || 'Failed to accept');
+        if (d.viewerId && !myIdRef.current) myIdRef.current = d.viewerId;
         const call = d.call as { meetingUrl?: string | null };
         if (!call.meetingUrl) throw new Error('Video meeting server did not return a join URL');
         ringStartRef.current = 0;
@@ -772,6 +926,19 @@ export function useMiroCall(options: UseMiroCallOptions) {
           meetingUrl: call.meetingUrl || null,
           status: 'connecting',
         }));
+        // Issue 3 — persist so a refresh rejoins this live meeting.
+        saveActiveCallSnapshot({
+          callId: current.callId,
+          roomId: current.roomId,
+          callType: current.callType,
+          provider: 'mirotalksfu',
+          isInitiator: false,
+          peerName: current.peerName,
+          peerAvatar: current.peerAvatar,
+          peerId: current.peerId,
+          meetingCode: null,
+          savedAt: Date.now(),
+        });
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Failed to accept the call');
         resetToIdle({ callId: current.callId, status: 'failed' });
@@ -792,6 +959,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to accept');
+      if (d.viewerId && !myIdRef.current) myIdRef.current = d.viewerId;
       ringStartRef.current = 0;
       cursorRef.current = 0;
       setState(prev => ({
@@ -800,6 +968,19 @@ export function useMiroCall(options: UseMiroCallOptions) {
         micOn: mediaFlagsRef.current.micOn,
         camOn: mediaFlagsRef.current.camOn,
       }));
+      // Issue 3 — persist so a refresh rejoins this live mesh call.
+      saveActiveCallSnapshot({
+        callId: current.callId,
+        roomId: current.roomId,
+        callType: current.callType,
+        provider: 'native_webrtc',
+        isInitiator: false,
+        peerName: current.peerName,
+        peerAvatar: current.peerAvatar,
+        peerId: current.peerId,
+        meetingCode: null,
+        savedAt: Date.now(),
+      });
       rebuildTiles();
       startPolling();
     } catch (err) {
@@ -941,9 +1122,12 @@ export function useMiroCall(options: UseMiroCallOptions) {
   }, []);
 
   const handleSocketAccepted = useCallback((data: { callId: string; acceptedById?: string }) => {
-    // The poll loop already moves the caller into the connected mesh —
-    // this handler exists for parity with the realtime service events.
     if (!data?.callId) return;
+    const current = stateRef.current;
+    if (current.callId !== data.callId) return;
+    // Issue 2 — someone accepted: silence the caller's ringback immediately
+    // (the poll loops reach the same conclusion from the DB).
+    setState(prev => (prev.peerJoined ? prev : { ...prev, peerJoined: true }));
   }, []);
 
   const handleSocketRejected = useCallback((data: { callId: string }) => {
@@ -958,6 +1142,15 @@ export function useMiroCall(options: UseMiroCallOptions) {
     if (!data?.callId) return;
     const current = stateRef.current;
     if (current.callId !== data.callId) return;
+    /* Issue 1 — Teams-style group semantics: when a member steps out of a
+       GROUP call the server final status stays `answered` (the meeting is
+       still live for everyone else), so DO NOT tear the other members'
+       meeting down — just inform. Only a truly terminal status (missed /
+       completed / failed / rejected) ends it for everybody. */
+    if (data.reason === 'answered' && (current.status === 'connected' || current.status === 'connecting')) {
+      toast('A participant left the call');
+      return;
+    }
     if (current.isInitiator && current.status === 'calling') {
       toast('Call declined');
     } else if (current.status === 'connected' || current.status === 'connecting') {
@@ -965,6 +1158,116 @@ export function useMiroCall(options: UseMiroCallOptions) {
     }
     resetToIdle({ callId: data.callId, status: data.reason || 'ended' });
   }, [resetToIdle]);
+
+  /* ─── Issue 2 — ringtone lifecycle (driven purely by call state) ───
+     OUTGOING: the caller hears the dial/ringback from initiation until
+     someone accepts (peerJoined) or the call is declined / times out /
+     cancelled — even while the SFU iframe is already loading.
+     INCOMING: the callee hears the looping ringtone while the popup shows.
+     ANY other state (connecting as callee, connected after pickup, idle…)
+     stops all tones immediately. */
+  useEffect(() => {
+    if (state.status === 'ringing') {
+      startIncomingRingtone();
+    } else if (
+      state.status === 'calling' ||
+      (state.isInitiator && !state.peerJoined && (state.status === 'connecting' || state.status === 'connected'))
+    ) {
+      startOutgoingRingback();
+    } else {
+      stopCallTones();
+    }
+  }, [state.status, state.isInitiator, state.peerJoined]);
+  useEffect(() => () => stopCallTones(), []);
+
+  /* ─── Issue 3 — refresh resilience: restore + seamlessly REJOIN ───
+     On mount, if sessionStorage holds an active call (the page was refreshed
+     mid-meeting), restore the overlay instantly and POST /rejoin to pick up
+     where we left off — a fresh signed URL for the SFU engine, or the
+     resumed signal cursor + media for the mesh engine. The call was NOT
+     ended by the refresh; the server never saw a hangup. */
+  useEffect(() => {
+    const saved = readActiveCallSnapshot();
+    if (!saved) return;
+    // Restore the overlay immediately (microtask — never a synchronous
+    // setState inside the effect body, which would cascade renders).
+    queueMicrotask(() => {
+      setState({
+        ...IDLE_STATE,
+        status: 'connecting',
+        callId: saved.callId,
+        roomId: saved.roomId,
+        meetingCode: saved.meetingCode,
+        provider: saved.provider,
+        callType: saved.callType,
+        isInitiator: saved.isInitiator,
+        peerName: saved.peerName,
+        peerAvatar: saved.peerAvatar,
+        peerId: saved.peerId,
+      });
+    });
+    void (async () => {
+      try {
+        const r = await fetch(`/api/collaboration/chat/calls/${saved.callId}/rejoin`, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+          body: JSON.stringify({}),
+        });
+        const d = await r.json() as {
+          call?: {
+            meetingUrl: string | null;
+            provider: 'native_webrtc' | 'mirotalksfu';
+            callType: MiroCallType;
+            status: string;
+            signalsCursor?: number;
+          };
+          viewerId?: string;
+          error?: string;
+        };
+        if (!r.ok || !d?.call) throw new Error(d?.error || 'This call has ended');
+        if (d.viewerId && !myIdRef.current) myIdRef.current = d.viewerId;
+
+        if (d.call.provider === 'mirotalksfu') {
+          if (!d.call.meetingUrl) throw new Error('Video meeting server did not return a join URL');
+          // The initiator refreshing mid-ring (status still `initiated`) is
+          // back to ringing out — the server's TTL finalizes it if unanswered.
+          if (d.call.status === 'initiated') ringStartRef.current = saved.savedAt;
+          setState(prev => ({
+            ...prev,
+            provider: 'mirotalksfu',
+            meetingUrl: d.call?.meetingUrl || null,
+            status: 'connecting',
+          }));
+          startMiroStatusPoll();
+          return;
+        }
+
+        /* Native mesh engine — re-acquire media, resume signals from NOW. */
+        const mediaOk = await acquireLocalStream(saved.callType);
+        if (!mediaOk) {
+          clearActiveCallSnapshot();
+          setState(IDLE_STATE);
+          return;
+        }
+        ringStartRef.current = d.call.status === 'initiated' ? saved.savedAt : 0;
+        cursorRef.current = d.call.signalsCursor ?? 0;
+        setState(prev => ({
+          ...prev,
+          status: 'connecting',
+          micOn: mediaFlagsRef.current.micOn,
+          camOn: mediaFlagsRef.current.camOn,
+        }));
+        rebuildTiles();
+        startPolling();
+      } catch {
+        // The call ended while we were away — clean up quietly.
+        clearActiveCallSnapshot();
+        toast('You are no longer in that call');
+        setState(IDLE_STATE);
+      }
+    })();
+    // Mount-once restore; every dependency here is a stable useCallback.
+  }, [acquireLocalStream, rebuildTiles, startMiroStatusPoll, startPolling]);
 
   /* ─── Fallback poll for INCOMING calls (no socket required) ───
      Runs only while idle; socket delivery makes it a harmless no-op. */
@@ -997,20 +1300,16 @@ export function useMiroCall(options: UseMiroCallOptions) {
     return () => clearTimeout(t);
   }, [state.status, endCall]);
 
-  /* ─── Unmount safety: hang up + release every media resource ─── */
+  /* ─── Unmount safety: release timers + ringtone ONLY. ───
+     Issue 3 — deliberately NO hangup on unmount/refresh: leaving the page
+     (or reloading it) must not end the meeting for this user or anyone else.
+     Only the explicit End button (endCall → finalizeOnServer) signals the
+     server. sessionStorage keeps the snapshot so the next mount rejoins. */
   useEffect(() => () => {
-    const callId = stateRef.current.callId;
+    stopCallTones();
     clearPoll();
     clearRingPoll();
     clearMiroStatusPoll();
-    if (callId) {
-      void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({}),
-        keepalive: true,
-      }).catch(() => null);
-    }
     for (const [, peer] of peersRef.current.entries()) { try { peer.pc.close(); } catch { /* noop */ } }
     peersRef.current.clear();
     localStreamRef.current?.getTracks().forEach(t => t.stop());

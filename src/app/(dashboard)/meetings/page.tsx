@@ -40,7 +40,11 @@ export default function MeetingsPage() {
   const user = useAuthStore(s => s.user);
   const myDisplayName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}`.trim() : '') || 'Me';
 
-  const miro = useMiroCall({ displayName: myDisplayName });
+  const miro = useMiroCall({
+    displayName: myDisplayName,
+    // Server-derived identity — keys the mesh roster self-filter + glare rule.
+    myEmployeeId: user?.employee?.id || user?.id || '',
+  });
   const inRoom = miro.state.status !== 'idle';
 
   const [rooms, setRooms] = useState<MeetingRoomSummary[]>([]);

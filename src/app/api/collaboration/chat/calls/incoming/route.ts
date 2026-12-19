@@ -14,8 +14,9 @@ import { avatarRef } from '@/lib/chat-avatar';
  * only runs when no call UI is open).
  */
 
-/** Ringing calls older than this are stale and no longer offered. */
-const RINGING_WINDOW_MS = 45_000;
+/** Ringing calls older than this are stale and no longer offered (30s —
+ *  mirrors RINGING_TTL_MS on the calls route and the client ring timeout). */
+const RINGING_WINDOW_MS = 30_000;
 
 export async function GET(request: NextRequest) {
   const db = await getDb(request);
@@ -29,12 +30,18 @@ export async function GET(request: NextRequest) {
     const employee = await db.employee.findFirst({ where: { userId: decoded.userId as string } });
     if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
 
+    /* GROUP-CALL FIX: a group call stays joinable for its OTHER members after
+       one of them answered (status flips initiated → answered), so the ring
+       must still be offered to everyone who has not joined yet while their
+       ring window is open — otherwise polling-only clients miss the group
+       call entirely. Direct 1:1 calls are unaffected (a single callee flips
+       + accepts in one act). */
     const calls = await db.callLog.findMany({
       where: {
-        status: 'initiated',
+        status: { in: ['initiated', 'answered'] },
         startedAt: { gte: new Date(Date.now() - RINGING_WINDOW_MS) },
         initiatorId: { not: employee.id },
-        participants: { some: { userId: employee.id } },
+        participants: { some: { userId: employee.id, joinedAt: null } },
       },
       orderBy: { startedAt: 'desc' },
       take: 1,

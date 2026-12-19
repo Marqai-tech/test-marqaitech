@@ -77,6 +77,23 @@ export function newMiroTalkRoomName(): string {
   return `call-${randomBytes(12).toString('base64url')}`;
 }
 
+/**
+ * ISSUE-1 FIX — deterministic, SHARED room names (Teams behavior).
+ *
+ * The MiroTalk room name is derived from the CallLog row id, so EVERY invited
+ * member of a call converges on the EXACT same room name — never a per-pair
+ * or per-user generated id:
+ *     group call (chat group/channel) → `group-call-<callLogId>`
+ *     direct 1:1 call                 → `call-<callLogId>`
+ * Every member's join URL is minted server-side against that same room
+ * (initiate → caller, accept/rejoin → callees), all reading the identical
+ * CallLog row — so MiroTalk's built-in multi-user grid, participant sidebar
+ * and layout controls (hide=false payload) apply to the whole group.
+ */
+export function roomNameForCall(callId: string, isGroupCall: boolean): string {
+  return isGroupCall ? `group-call-${callId}` : `call-${callId}`;
+}
+
 /* ─── Join-URL minting ─── */
 
 export interface MiroTalkJoinOptions {
@@ -136,6 +153,10 @@ export async function mintMiroTalkJoinUrl(opts: MiroTalkJoinOptions): Promise<st
     audio: opts.audio === false ? 'false' : 'true',
     video: opts.video === false ? 'false' : 'true',
     screen: 'true',
+    // hide=false is REQUIRED for the Teams-style group experience: it keeps
+    // MiroTalk's built-in multi-user grid, participant sidebar and layout
+    // controls visible inside the iframe (hide=true would run the meeting
+    // "hidden" and break the shared group video grid).
     hide: 'false',
     notify: 'true',
     token: {

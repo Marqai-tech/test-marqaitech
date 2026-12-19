@@ -442,8 +442,19 @@ export default function ChatPage() {
   // server-side — client-side room names are never trusted.
   const fetchCallsRef = useRef<(roomId: string) => Promise<void>>(async () => {});
   const myDisplayName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}`.trim() : '') || 'Me';
+  // Chat identity — prefer the server-derived viewerId returned by the chat
+  // APIs (resolved from the JWT's employee record, so it is authoritative).
+  // Falling back to user.employee.id, then user.id. Without this, a missing
+  // employee record in /api/auth/me made EVERY message classify as
+  // "received" — own messages rendered on the left instead of the right.
+  // Declared BEFORE useMiroCall: the call hook needs the id to key its mesh
+  // roster self-filter and perfect-negotiation glare rule.
+  const [chatViewerId, setChatViewerId] = useState('');
+  const myEmployeeId = chatViewerId || user?.employee?.id || user?.id || '';
   const miro = useMiroCall({
     displayName: myDisplayName,
+    // Server-derived identity — keys the mesh roster self-filter + glare rule.
+    myEmployeeId,
     onFinalized: () => {
       // A call reached a terminal state — refresh the timeline call chips.
       const roomId = selectedRoomRef.current?.id;
@@ -455,13 +466,6 @@ export default function ChatPage() {
   // Track which room is currently open + the user's employee ID for real-time updates
   const selectedRoomRef = useRef<ChatRoom | null>(null);
   selectedRoomRef.current = selectedRoom;
-  // Chat identity — prefer the server-derived viewerId returned by the chat
-  // APIs (resolved from the JWT's employee record, so it is authoritative).
-  // Falling back to user.employee.id, then user.id. Without this, a missing
-  // employee record in /api/auth/me made EVERY message classify as
-  // "received" — own messages rendered on the left instead of the right.
-  const [chatViewerId, setChatViewerId] = useState('');
-  const myEmployeeId = chatViewerId || user?.employee?.id || user?.id || '';
   const myEmployeeIdRef = useRef(myEmployeeId);
   useEffect(() => { myEmployeeIdRef.current = myEmployeeId; }, [myEmployeeId]);
   // Scroll container of the message stream (used to keep the viewport
