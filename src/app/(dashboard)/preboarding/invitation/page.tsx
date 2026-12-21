@@ -27,7 +27,7 @@ export default function SendInvitationPage() {
   const [data, setData] = useState<UnifiedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('not_sent');
   const [inviteFor, setInviteFor] = useState<PbRow | null>(null);
   const [sending, setSending] = useState(false);
 
@@ -39,7 +39,6 @@ export default function SendInvitationPage() {
   const [docSel, setDocSel] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const res = await fetch('/api/preboarding/brd/unified', { headers: getAuthHeaders() });
       const json = await res.json();
@@ -52,9 +51,13 @@ export default function SendInvitationPage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => { if (active) return load(); });
+    return () => { active = false; };
+  }, [load]);
 
-  const rows = data?.rows || [];
+  const rows = (data?.rows || []).filter(r => !r.cancelled && !r.didNotJoin && !r.hired && (r.invitationSent || r.source === 'offer'));
   const filtered = useMemo(() => {
     let out = rows;
     if (filter === 'not_sent') out = out.filter(r => !r.invitationSent);
@@ -118,9 +121,9 @@ export default function SendInvitationPage() {
     <div className="space-y-4">
       <PbShell
         title="Send Invitation"
-        subtitle="Step 1 — invite the candidate to upload documents & fill My Profile (all candidates shown)"
+        subtitle="Invite candidates with accepted offers. Sent invitations are available in the history filter."
         current="invitation"
-        onRefresh={load}
+        onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
       />
 
@@ -134,7 +137,7 @@ export default function SendInvitationPage() {
 
       {/* Table */}
       <Card className="overflow-hidden">
-        <CardHead title="Candidates" sub={`${filtered.length} shown · every offer-accepted and preboarding candidate`} />
+        <CardHead title="Candidates" sub={`${filtered.length} shown · candidates in this invitation filter`} />
         <PbTable minWidth={860}>
           <thead>
             <tr>

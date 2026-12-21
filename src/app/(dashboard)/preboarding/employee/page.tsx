@@ -35,7 +35,7 @@ export default function CreateEmployeePage() {
   const [data, setData] = useState<UnifiedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('not_created');
   const [active, setActive] = useState<PbRow | null>(null);
   const [prefill, setPrefill] = useState<Prefill | null>(null);
   const [prefillLoading, setPrefillLoading] = useState(false);
@@ -49,7 +49,6 @@ export default function CreateEmployeePage() {
   const [result, setResult] = useState<{ employeeCode: string; loginEmail: string; emailSent: boolean; message: string } | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const res = await fetch('/api/preboarding/brd/unified', { headers: getAuthHeaders() });
       const json = await res.json();
@@ -62,9 +61,13 @@ export default function CreateEmployeePage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => { if (active) return load(); });
+    return () => { active = false; };
+  }, [load]);
 
-  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding'), [data]);
+  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding' && !r.cancelled && !r.didNotJoin && (r.hired || (r.profileSubmitted && r.docsTotal > 0 && r.docsApproved === r.docsTotal && r.bgvInitiated && !r.bgvFailed && (data?.meta.bgvTiming !== 'strict' || r.bgvPassed)))), [data]);
   const filtered = useMemo(() => {
     let out = rows;
     if (filter === 'not_created') out = out.filter(r => !r.hired);
@@ -138,16 +141,16 @@ export default function CreateEmployeePage() {
     <div className="space-y-4">
       <PbShell
         title="Create Employee"
-        subtitle="Step 4 — issue the auto Employee ID, set the login password and email the invitation (all candidates shown)"
+        subtitle="Create employees after document approval and BGV initiation. Strict BGV settings also require a passed result."
         current="employee"
         done={['invitation', 'documents', 'bgv']}
-        onRefresh={load}
+        onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
       />
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">
-        <Chip active={filter === 'all'} onClick={() => setFilter('all')} count={counts.all}>All</Chip>
+        <Chip active={filter === 'all'} onClick={() => setFilter('all')} count={counts.all}>All eligible</Chip>
         <Chip active={filter === 'not_created'} onClick={() => setFilter('not_created')} count={counts.not_created}>Not Created</Chip>
         <Chip active={filter === 'full_access'} onClick={() => setFilter('full_access')} count={counts.full_access}>Full Access</Chip>
         <Chip active={filter === 'not_full_access'} onClick={() => setFilter('not_full_access')} count={counts.not_full_access}>Not Full Access</Chip>
@@ -156,7 +159,7 @@ export default function CreateEmployeePage() {
 
       {/* Table */}
       <Card className="overflow-hidden">
-        <CardHead title="Candidates" sub={`${filtered.length} shown · full access unlocks when BGV passes`} />
+        <CardHead title="Candidates" sub={`${filtered.length} shown · only candidates eligible for employee creation or already created`} />
         <PbTable minWidth={900}>
           <thead>
             <tr>

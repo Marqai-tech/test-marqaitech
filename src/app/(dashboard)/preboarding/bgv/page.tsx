@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import { FiShield, FiX, FiFileText, FiClock } from 'react-icons/fi';
 import {
-  PbRow, UnifiedResponse, PbShell, Avatar, getAuthHeaders, fmtDate, BgvPill,
+  PbRow, UnifiedResponse, PbShell, Avatar, getAuthHeaders, BgvPill,
   Chip, Card, CardHead, Btn, SearchBox, PbTable, PbTh, PbTd,
 } from '@/components/preboarding/pb-ui';
 
@@ -25,7 +25,7 @@ export default function InitiateBgvPage() {
   const [data, setData] = useState<UnifiedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('not_initiated');
   const [active, setActive] = useState<PbRow | null>(null);
   const [vendorId, setVendorId] = useState('');
   const [checks, setChecks] = useState<Record<string, boolean>>({});
@@ -36,7 +36,6 @@ export default function InitiateBgvPage() {
   const [initiating, setInitiating] = useState(false);
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const res = await fetch('/api/preboarding/brd/unified', { headers: getAuthHeaders() });
       const json = await res.json();
@@ -49,9 +48,13 @@ export default function InitiateBgvPage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => { if (active) return load(); });
+    return () => { active = false; };
+  }, [load]);
 
-  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding'), [data]);
+  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding' && !r.cancelled && !r.didNotJoin && r.docsTotal > 0 && r.docsApproved === r.docsTotal && (!r.hired || r.bgvInitiated)), [data]);
   const filtered = useMemo(() => {
     let out = rows;
     if (filter === 'not_initiated') out = out.filter(r => !r.bgvInitiated);
@@ -139,13 +142,13 @@ export default function InitiateBgvPage() {
         subtitle="Step 3 — start the background verification with a vendor (all candidates shown)"
         current="bgv"
         done={['invitation', 'documents']}
-        onRefresh={load}
+        onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
       />
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">
-        <Chip active={filter === 'all'} onClick={() => setFilter('all')} count={counts.all}>All</Chip>
+        <Chip active={filter === 'all'} onClick={() => setFilter('all')} count={counts.all}>All eligible</Chip>
         <Chip active={filter === 'not_initiated'} onClick={() => setFilter('not_initiated')} count={counts.not_initiated}>Not Initiated</Chip>
         <Chip active={filter === 'in_process'} onClick={() => setFilter('in_process')} count={counts.in_process}>In Process</Chip>
         <Chip active={filter === 'passed'} onClick={() => setFilter('passed')} count={counts.passed}>Passed</Chip>

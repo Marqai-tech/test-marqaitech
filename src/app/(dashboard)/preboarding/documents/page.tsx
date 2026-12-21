@@ -15,7 +15,7 @@ import toast from 'react-hot-toast';
 import { FiX, FiEye, FiCheck, FiThumbsDown, FiFileText, FiUser, FiRefreshCw, FiDownload } from 'react-icons/fi';
 import {
   PbRow, UnifiedResponse, PbShell, Avatar, getAuthHeaders, fmtDate, DocOverallPill,
-  Chip, Card, CardHead, Btn, SearchBox, PbTable, PbTh, PbTd, Pill,
+  Chip, Card, CardHead, Btn, SearchBox, PbTable, PbTh, PbTd,
 } from '@/components/preboarding/pb-ui';
 
 type Filter = 'all' | 'awaiting_upload' | 'in_review' | 'rejected' | 'approved';
@@ -41,7 +41,7 @@ export default function ReviewDocumentsPage() {
   const [data, setData] = useState<UnifiedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('in_review');
   const [active, setActive] = useState<PbRow | null>(null);
   const [docs, setDocs] = useState<DocRow[]>([]);
   const [docsLoading, setDocsLoading] = useState(false);
@@ -67,11 +67,15 @@ export default function ReviewDocumentsPage() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => { if (active) return load(); });
+    return () => { active = false; };
+  }, [load]);
 
   // Only candidates with a preboarding record have documents to review —
   // everyone of them is shown (all statuses).
-  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding'), [data]);
+  const rows = useMemo(() => (data?.rows || []).filter(r => r.source === 'preboarding' && !r.hired && !r.cancelled && !r.didNotJoin), [data]);
   const filtered = useMemo(() => {
     let out = rows;
     if (filter === 'awaiting_upload') out = out.filter(r => r.docOverall === 'awaiting_upload' || r.docOverall === 'none');
@@ -171,10 +175,10 @@ export default function ReviewDocumentsPage() {
     <div className="space-y-4">
       <PbShell
         title="Review Documents"
-        subtitle="Step 2 — verify documents & My Profile; rejecting asks the candidate to re-upload (all candidates shown)"
+        subtitle="Review submitted documents and profile details. Use the filters to see waiting or completed reviews."
         current="documents"
         done={['invitation']}
-        onRefresh={load}
+        onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
       />
 
@@ -190,7 +194,7 @@ export default function ReviewDocumentsPage() {
 
       {/* Table */}
       <Card className="overflow-hidden">
-        <CardHead title="Candidates" sub={`${filtered.length} shown · every preboarding candidate`} />
+        <CardHead title="Candidates" sub={`${filtered.length} shown · candidates in this review filter`} />
         <PbTable minWidth={900}>
           <thead>
             <tr>
