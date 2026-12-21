@@ -631,46 +631,22 @@ export const navSections: NavSection[] = [
     ],
   },
 
-  // ─── 9c. GENSPARK ONBOARDING MODULE (14-screen module ported 1:1 from
-  // the approved Genspark prototype + Configuration Settings from the
-  // onboarding-configuration-suite pack. Continuation of the preboarding
-  // handoff — completely separate from the legacy Onboarding module.) ───
+  // ─── 9c. GENSPARK ONBOARDING MODULE (standalone app ported 1:1 from the
+  // approved Genspark prototype "On-boarding module workflow and UI design
+  // request" — Admin View (Dashboard, Start Onboarding, Onboarding List,
+  // Documents & BGV, Assets & IT, Payroll Setup, Task Management, Policy
+  // Acknowledgement, Training & Induction, Manager & Buddy, Follow-up
+  // Reviews, Templates, Reports, Settings) + Employee (New Joiner) portal
+  // in one self-contained shell with its own sidebar & topbar.) ───
   {
     key: 'genspark-onboarding',
     label: 'Genspark Onboarding',
     sectionIcon: FiUserCheck,
     sectionColor: C.onboarding,
-    description: 'Full onboarding module — 14 screens, workstreams, configuration & employee portal',
+    description: 'Full onboarding module — complete Genspark prototype with Admin & Employee views',
     items: [
-      // ── ONBOARDING (Overview) ──
       { label: 'Onboarding', href: '#go-overview-divider', icon: <FiUserCheck className="w-3.5 h-3.5" />, moduleKey: 'genspark-onboarding', isDivider: true },
-      { label: 'Dashboard', href: '/genspark-onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Start Onboarding', href: '/genspark-onboarding/start', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Onboarding Employees', href: '/genspark-onboarding/employees', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Activity Tracker', href: '/genspark-onboarding/tracker', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-
-      // ── WORKSTREAMS ──
-      { label: 'Workstreams', href: '#go-workstreams-divider', icon: <FiLayers className="w-3.5 h-3.5" />, moduleKey: 'genspark-onboarding', isDivider: true },
-      { label: 'Assets & IT', href: '/genspark-onboarding/assets-it', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Payroll Setup', href: '/genspark-onboarding/payroll', icon: <FiCreditCard className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Policy Acknowledgement', href: '/genspark-onboarding/policy', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Training & Induction', href: '/genspark-onboarding/training', icon: <FiBookOpen className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Manager & Buddy', href: '/genspark-onboarding/buddy', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Follow-up Reviews', href: '/genspark-onboarding/reviews', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-
-      // ── CONFIGURATION SETTINGS (from onboarding-configuration-suite) ──
-      { label: 'Configuration Settings', href: '#go-config-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'genspark-onboarding', isDivider: true },
-      { label: 'Policy Configuration', href: '/genspark-onboarding/config/policy', icon: <FiShield className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Template Configuration', href: '/genspark-onboarding/config/template', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-      { label: 'Training & Induction Settings', href: '/genspark-onboarding/config/training', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-
-      // ── INSIGHTS ──
-      { label: 'Insights', href: '#go-insights-divider', icon: <FiBarChart2 className="w-3.5 h-3.5" />, moduleKey: 'genspark-onboarding', isDivider: true },
-      { label: 'Reports', href: '/genspark-onboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
-
-      // ── EMPLOYEE PORTAL ──
-      { label: 'Employee Portal', href: '#go-portal-divider', icon: <FiUser className="w-3.5 h-3.5" />, moduleKey: 'genspark-onboarding', isDivider: true },
-      { label: 'My Onboarding', href: '/genspark-onboarding/my', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
+      { label: 'Open Onboarding Module', href: '/genspark-onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'genspark-onboarding', isNew: true },
     ],
   },
 

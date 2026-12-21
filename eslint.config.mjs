@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // User-uploaded artefacts (screenshots, imported prototypes) — not source code.
+    "upload/**",
+    // Reference copy of the approved Genspark prototype (kept for provenance).
+    "docs/genspark-prototype/**",
   ]),
 ]);
 
