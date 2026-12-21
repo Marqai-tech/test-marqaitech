@@ -427,7 +427,9 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
                 // Expandable group (e.g. Requisition): the parent row toggles
                 // its sub-tabs; a group whose child is active stays open.
                 if (item.children && item.children.length > 0) {
-                  const groupActive = item.children.some((c) => isBestMatch(c.href, item.children!) || isItemActive(c.href));
+                  const groupActive = item.moduleKey === 'genspark-onboarding'
+                    ? item.children.some((c) => isBestMatch(c.href, item.children!)) || (!searchParams?.get('tab') && item.label === 'Onboarding' && pathname === '/genspark-onboarding')
+                    : item.children.some((c) => isBestMatch(c.href, item.children!) || isItemActive(c.href));
                   const isOpen = openGroups[item.label] ?? groupActive;
                   return (
                     <li key={item.href}>
