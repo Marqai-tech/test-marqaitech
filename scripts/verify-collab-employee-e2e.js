@@ -21,7 +21,7 @@ const { neon } = require('@neondatabase/serverless');
 const BASE = 'https://nexus-hrms-mu.vercel.app';
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
 const DEMO_DB = 'tenant_3boxes-hrms-demo';
-const sql = neon(`postgresql://neondb_owner:npg_pxZd8woKe4WB@${HOST}/${DEMO_DB}?sslmode=require`);
+const sql = neon(`postgresql://neondb_owner:REDACTED-pw-see-env@${HOST}/${DEMO_DB}?sslmode=require`);
 const log = (...a) => console.log('[e2e]', ...a);
 
 async function login(email, password = 'MarqAI@2026') {

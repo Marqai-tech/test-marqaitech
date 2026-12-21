@@ -1,0 +1,2105 @@
+{
+	"type": "gh",
+	"name": "miroslavpejic85/mirotalksfu",
+	"version": "main",
+	"default": null,
+	"files": [
+		{
+			"type": "directory",
+			"name": ".github",
+			"files": [
+				{
+					"type": "directory",
+					"name": "ISSUE_TEMPLATE",
+					"files": [
+						{
+							"type": "file",
+							"name": "1-bug.yml",
+							"hash": "+T6226iYyaOOMowAo3JdjTbe9BkCAN7+ac6JwAqC0gc=",
+							"size": 2949
+						},
+						{
+							"type": "file",
+							"name": "2-feature.yml",
+							"hash": "0nCE/E7c6SwF8v+5VR8WfDc9Op6FbC54aZHxF2+WET0=",
+							"size": 847
+						},
+						{
+							"type": "file",
+							"name": "config.yml",
+							"hash": "QDEi7D/u4U12GBL9CRvXI3NPhX32ZJ8FIUb7oZfZxp8=",
+							"size": 166
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "workflows",
+					"files": [
+						{
+							"type": "file",
+							"name": "ci.yml",
+							"hash": "WwFq5R1odVr3Dc8VoZdOAYQqJjd4puQ/57VeMKprwUg=",
+							"size": 1301
+						}
+					]
+				},
+				{
+					"type": "file",
+					"name": "FUNDING.yml",
+					"hash": "h370r0+az8XWXws3PAEYFXwrRG1/P2ew+yZ2Y8mfgV8=",
+					"size": 26
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "app",
+			"files": [
+				{
+					"type": "directory",
+					"name": "ssl",
+					"files": [
+						{
+							"type": "file",
+							"name": "cert.pem",
+							"hash": "Coj7vx15pFUn5enXuxPdTkOmz/j9Z9TWJe4rf8EAsBs=",
+							"size": 1302
+						},
+						{
+							"type": "file",
+							"name": "https.png",
+							"hash": "XfcIMiiCDgUC51em8bj7uVOD7yI6mNJAQR+tGQTglVE=",
+							"size": 6356
+						},
+						{
+							"type": "file",
+							"name": "key.pem",
+							"hash": "zHWdU0v+5YvTrmRvtRvSsNUYzDrunqN4yhl6ke5uZCM=",
+							"size": 1679
+						},
+						{
+							"type": "file",
+							"name": "README.md",
+							"hash": "7VMuKGiCkAS6+zL4zoLRmuSVy4wovofUSUAwsYww9vg=",
+							"size": 603
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "src",
+					"files": [
+						{
+							"type": "directory",
+							"name": "lib",
+							"files": [
+								{
+									"type": "file",
+									"name": "nodemailer.js",
+									"hash": "EG+8k1oAvlxHBHMVNyodbonWcfdnQKYCzUpCKK3Cao4=",
+									"size": 4171
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "middleware",
+							"files": [
+								{
+									"type": "file",
+									"name": "IpWhitelist.js",
+									"hash": "7ZNft7mlt6JdT24mK2U3gO2yj1Xy7C46WUuhfF5P8+M=",
+									"size": 800
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "scripts",
+							"files": [
+								{
+									"type": "file",
+									"name": "bindable.js",
+									"hash": "sBn65KmmNE4EW463vuuojcQ8atyKfOM4uoMUL08mM08=",
+									"size": 5885
+								}
+							]
+						},
+						{
+							"type": "file",
+							"name": "config.template.js",
+							"hash": "w6vwsSyY7U7tSPKzkIwOsnDEuSAldRvchlbKJVgrH9s=",
+							"size": 68420
+						},
+						{
+							"type": "file",
+							"name": "Discord.js",
+							"hash": "o2k+ZyA9CCnWhFC86vbTpmXFQaQzHpbcVoiZBsBQqxM=",
+							"size": 2356
+						},
+						{
+							"type": "file",
+							"name": "Host.js",
+							"hash": "NEVpsXsXedWmvuwyJx7YboTGT9k92nbTAkYJGYGzP1M=",
+							"size": 1045
+						},
+						{
+							"type": "file",
+							"name": "HtmlInjector.js",
+							"hash": "he1nfsTaCkxSqqaq76QOzhHCU36CUKY+Lqlaly0HYb4=",
+							"size": 3854
+						},
+						{
+							"type": "file",
+							"name": "Logger.js",
+							"hash": "Hecz+t2ID7BuVfiOhnouHMdYFUpxVHmClmVrkmutWyw=",
+							"size": 2714
+						},
+						{
+							"type": "file",
+							"name": "Mattermost.js",
+							"hash": "nVS/f7uMWQ9y662rJQK8iT3iRDv6t1Kmx0eSxa5zMzM=",
+							"size": 3002
+						},
+						{
+							"type": "file",
+							"name": "MutexManager.js",
+							"hash": "T8VbNr00YY1jYt8lfDdnX7s8YTgo9nD1UfzCf8TxRDU=",
+							"size": 646
+						},
+						{
+							"type": "file",
+							"name": "Peer.js",
+							"hash": "FQhOd3Y8I54uTVEvH2o3Jnv05QdOXo4SMjtHCmLK3oc=",
+							"size": 13089
+						},
+						{
+							"type": "file",
+							"name": "Room.js",
+							"hash": "vPv80C6rNeBuDSsNvHfRMmKvKwEME82IscTTt+Nn+so=",
+							"size": 32139
+						},
+						{
+							"type": "file",
+							"name": "RtmpFile.js",
+							"hash": "Ab7NsGoAsczlhp+y5qUID2WcILwWy8tEQ6+/t7PdcZI=",
+							"size": 3303
+						},
+						{
+							"type": "file",
+							"name": "RtmpStreamer.js",
+							"hash": "TEDSLzuS7N/1AgUAPPEp6LGX8CXj2I9/0KhAH0yANjo=",
+							"size": 2215
+						},
+						{
+							"type": "file",
+							"name": "RtmpUrl.js",
+							"hash": "zszNZ5TaTMBZrU6IamsZX6EEkApYUpMsbov+aDo56VA=",
+							"size": 3189
+						},
+						{
+							"type": "file",
+							"name": "Server.js",
+							"hash": "cTNbTjyvZngVfc1On/kueJsKLAM//O5rkpU2d8m1b0k=",
+							"size": 142649
+						},
+						{
+							"type": "file",
+							"name": "ServerApi.js",
+							"hash": "KAk2wvLgnSmKbDEFoiYWVbxYgAIQ4gXrCEFtJ5b+z8s=",
+							"size": 4336
+						},
+						{
+							"type": "file",
+							"name": "Validator.js",
+							"hash": "Jnaf9/0f4aiT8gibNuIJWVpNJUIsZBCmBzwd/RvMW3k=",
+							"size": 1390
+						},
+						{
+							"type": "file",
+							"name": "XSS.js",
+							"hash": "5NdUiEJIP6iqngNL0bgVWMnXjucZtNV6Ej3Pvq+QMPA=",
+							"size": 3410
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "api",
+					"files": [
+						{
+							"type": "directory",
+							"name": "meetings",
+							"files": [
+								{
+									"type": "file",
+									"name": "meetings.js",
+									"hash": "TXc/dC1Mh6TyU4s5lI2aXav4FTmZWUlUVeNgmPZV9Wo=",
+									"size": 1065
+								},
+								{
+									"type": "file",
+									"name": "meetings.php",
+									"hash": "QwXRjSaPqulbMdLjDKeo5yb+2xmM7CQa8SXTqSNc4do=",
+									"size": 734
+								},
+								{
+									"type": "file",
+									"name": "meetings.py",
+									"hash": "4r+wREzoy+YzwBQgXQZv7oBHGQuveEJ1WVc6pCrZ08Y=",
+									"size": 611
+								},
+								{
+									"type": "file",
+									"name": "meetings.sh",
+									"hash": "e87yUwTKECN7XOGKySH8Fq0UovRPUuCLbZ6kZyXtHNA=",
+									"size": 303
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "meeting",
+							"files": [
+								{
+									"type": "file",
+									"name": "meeting.js",
+									"hash": "QpsON0p+NBT4w7ks5aSrZV23OhgRQWfB96jO4NJcNuQ=",
+									"size": 890
+								},
+								{
+									"type": "file",
+									"name": "meeting.php",
+									"hash": "EWKr8b8tHsHJwGim68Akz8HGOdKBYLXMgGzU9XyIN/A=",
+									"size": 670
+								},
+								{
+									"type": "file",
+									"name": "meeting.py",
+									"hash": "yx5RCNlE4vTxjcSgO91Tw4EREcxPkfTE8L8mw5MFomc=",
+									"size": 484
+								},
+								{
+									"type": "file",
+									"name": "meeting.sh",
+									"hash": "h746b86oBpjb1D1Ld6BaN8jayhrge+H4QhqooeUc4IU=",
+									"size": 302
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "join",
+							"files": [
+								{
+									"type": "file",
+									"name": "join.js",
+									"hash": "OpvYsTf/9nN/fLFKUOFefidw2wkUJoCQsxW+bI/34JU=",
+									"size": 1445
+								},
+								{
+									"type": "file",
+									"name": "join.php",
+									"hash": "GWUWed5vMh6TxfxGdzvQXTkO3esRi1Fon3+SOxZZn5w=",
+									"size": 1259
+								},
+								{
+									"type": "file",
+									"name": "join.py",
+									"hash": "k3hLur78pioamhAfJTqNdl5BFp3nqkbu00JqVXvVv5E=",
+									"size": 876
+								},
+								{
+									"type": "file",
+									"name": "join.sh",
+									"hash": "/7d2qOdIuKcdJ9P/HxxSvQqucSMHnuKy7lLxjzZb0vE=",
+									"size": 796
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "stats",
+							"files": [
+								{
+									"type": "file",
+									"name": "stats.js",
+									"hash": "RHd5VoLeik+RqbvwpBNiY7CaOUNy1Cv3uG9SsQzjWzk=",
+									"size": 980
+								},
+								{
+									"type": "file",
+									"name": "stats.php",
+									"hash": "JriB92kTwwBYahKqOKLKjarcV3Y0h8Lu9+KqHvm1PpI=",
+									"size": 728
+								},
+								{
+									"type": "file",
+									"name": "stats.py",
+									"hash": "Ec7Pa3TVmzqJfyiAbmBns1kqzAMhQW3Ek7BfJAXsIMg=",
+									"size": 605
+								},
+								{
+									"type": "file",
+									"name": "stats.sh",
+									"hash": "1OZQQwAdqIr0L7AnDNGf0hhsJWJb+a/PohTQKfEyJOs=",
+									"size": 297
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "token",
+							"files": [
+								{
+									"type": "file",
+									"name": "token.js",
+									"hash": "wq53C9wkzCNox7BO7wxgex0KUJ9eg2sjgk8eUI7YF9A=",
+									"size": 1067
+								},
+								{
+									"type": "file",
+									"name": "token.php",
+									"hash": "e2vEfKhDd7IpIxfpzVqobKlrJ7gMs2WQgLqXfiP5uDE=",
+									"size": 897
+								},
+								{
+									"type": "file",
+									"name": "token.py",
+									"hash": "CKLQfYR0TVSY0urIZbLuGYORqdpuqtS6RuQSJf538Z0=",
+									"size": 604
+								},
+								{
+									"type": "file",
+									"name": "token.sh",
+									"hash": "3XmAhx2vLtMYXJNrP9NLuXRltqoapVBhqDM9zY8XBcw=",
+									"size": 392
+								}
+							]
+						},
+						{
+							"type": "file",
+							"name": "README.md",
+							"hash": "/g4UOZpjsUr4IOzEdGxk96zm+dWNii26U3cny/V8xl0=",
+							"size": 1454
+						},
+						{
+							"type": "file",
+							"name": "restAPI.png",
+							"hash": "wEY2zh63rDl0KL+DG8Bk3J1qNh8YkZgddbyCN02CzH8=",
+							"size": 13025
+						},
+						{
+							"type": "file",
+							"name": "swagger.yaml",
+							"hash": "NG+T53bHy2XYWj4fSELOX+JUb1dSBpd5+H61kgjJ0lY=",
+							"size": 6647
+						}
+					]
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "cloud",
+			"files": [
+				{
+					"type": "directory",
+					"name": "assets",
+					"files": [
+						{
+							"type": "file",
+							"name": "cloud.png",
+							"hash": "eQGQGKfnMYG2/rr9wlXNHjodo8aCC3ZAummeQIG00ig=",
+							"size": 7019
+						}
+					]
+				},
+				{
+					"type": "file",
+					"name": "package.json",
+					"hash": "+9sA94kNfXgKSBH3SIe9jWrFzWklj1+qhEkvelhwLps=",
+					"size": 577
+				},
+				{
+					"type": "file",
+					"name": "README.md",
+					"hash": "/NkFpC4b8mUG65XzBYtoA2dIxecCx/z2FRyZSZQsWhY=",
+					"size": 498
+				},
+				{
+					"type": "file",
+					"name": "server.js",
+					"hash": "pglqFI+cM0Y0NnD6x8td/LDRa3/mrGcrSNLftLQt63A=",
+					"size": 4749
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "docs",
+			"files": [
+				{
+					"type": "file",
+					"name": "ngrok.md",
+					"hash": "Ay1PNR5ME+gJmieLCuCyB/Ew0wC+pQWUFpcmSudtn04=",
+					"size": 305
+				},
+				{
+					"type": "file",
+					"name": "self-hosting.md",
+					"hash": "6mLS+B4JXi1dbxNLtQCyh4INJRwtCUXvNlmn8rnihFs=",
+					"size": 201
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "public",
+			"files": [
+				{
+					"type": "directory",
+					"name": "js",
+					"files": [
+						{
+							"type": "file",
+							"name": "Brand.js",
+							"hash": "WXwzMKJsBLxd/dKbikdv9yDEabP56a/Dm8/58I1TnVk=",
+							"size": 7362
+						},
+						{
+							"type": "file",
+							"name": "Common.js",
+							"hash": "4Fp9Rq74ARODFbl/n9mxjZuM8K7ElKmFl/BhN/tBhdc=",
+							"size": 5971
+						},
+						{
+							"type": "file",
+							"name": "Helpers.js",
+							"hash": "4CaIse2Pyqbwe8xm09PlhAcdxwblAuZSxn8Ugr+9b/Q=",
+							"size": 2661
+						},
+						{
+							"type": "file",
+							"name": "Iframe.js",
+							"hash": "uepyfdRHLRle9qam2Cwwll5LuQCzZMqVDJytJIYNJb4=",
+							"size": 2648
+						},
+						{
+							"type": "file",
+							"name": "Landing.js",
+							"hash": "xOJgP7rhfWD/nq7QhqC7G1y17IBKAwHVGsUPdR9eKP0=",
+							"size": 17368
+						},
+						{
+							"type": "file",
+							"name": "LocalStorage.js",
+							"hash": "/0LoJa33YZ8g1z1hgi2bwshBICZy+meDUmfKulXvGQc=",
+							"size": 6430
+						},
+						{
+							"type": "file",
+							"name": "Login.js",
+							"hash": "NO6IkoXHKPOR9KsZm4fDmNCOsekvDnMD+utCHikOPG8=",
+							"size": 3890
+						},
+						{
+							"type": "file",
+							"name": "Room.js",
+							"hash": "hJe7llowWDYhnoHBX3nBgMHVs/j8ZpW4TSpBQ+CzL/k=",
+							"size": 200412
+						},
+						{
+							"type": "file",
+							"name": "RoomClient.js",
+							"hash": "4f9SJ0WFq8g1YWK90kIBGTotLxEjRURADed/pON9sMc=",
+							"size": 390946
+						},
+						{
+							"type": "file",
+							"name": "RtmpStreamer.js",
+							"hash": "5YiW573YT/2sTshOBzQq9rGkAAVxq8SpdCRBidr+wGc=",
+							"size": 15244
+						},
+						{
+							"type": "file",
+							"name": "Rules.js",
+							"hash": "43bYHLbVz/OijDmkuXgdz028158lvK7tqTO8mRWb9aQ=",
+							"size": 12181
+						},
+						{
+							"type": "file",
+							"name": "Snow.js",
+							"hash": "aJfN/9AIJIMCEUEpo6GTlH1pyucLlNElK24RWMy/X10=",
+							"size": 1344
+						},
+						{
+							"type": "file",
+							"name": "SpeechRec.js",
+							"hash": "r574Vs1FvqVZQTB7yUH1XrdTqg7gt45FSdMUTpmM8CI=",
+							"size": 49935
+						},
+						{
+							"type": "file",
+							"name": "Transcription.js",
+							"hash": "UJTKy2NVSvCtOhE4F9k3t02xqxM7G6zHgyHS2HxvHKo=",
+							"size": 18962
+						},
+						{
+							"type": "file",
+							"name": "Translate.js",
+							"hash": "JFvHK5YQW0zF89iPpx8b1V3kdhgf4NJhwXNT95FdS2g=",
+							"size": 1327
+						},
+						{
+							"type": "file",
+							"name": "Umami.js",
+							"hash": "b3Cgjihxyfn3a3AAeNzRJqYRpXmsZvqRw5KkZSJ70Lk=",
+							"size": 1092
+						},
+						{
+							"type": "file",
+							"name": "Utils.js",
+							"hash": "zRZiGnyHMrnOcSceaxZTGM3wi+BKWOw4OB3i3Z3TL9U=",
+							"size": 402
+						},
+						{
+							"type": "file",
+							"name": "VideoGrid.js",
+							"hash": "P+lmMLv9MKc3111Cm7ge7QKU7LobCoemk5dQAGbYAIE=",
+							"size": 7321
+						},
+						{
+							"type": "file",
+							"name": "VirtualBackground.js",
+							"hash": "AoOS9FY/yavqt0ipBt9PZnU8DYQpB86dGY73cscXpA0=",
+							"size": 14339
+						},
+						{
+							"type": "file",
+							"name": "WhoAreYou.js",
+							"hash": "rZvyAWFwgD2HY1u5sH9Q75qIZHfIRIC4YHc2jJU57VE=",
+							"size": 3769
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "images",
+					"files": [
+						{
+							"type": "directory",
+							"name": "virtual-background",
+							"files": [
+								{
+									"type": "directory",
+									"name": "default",
+									"files": [
+										{
+											"type": "file",
+											"name": "background-1.jpg",
+											"hash": "BgfhRHyNG8hu57Bj7xISOiVoyyFhu/EPg95nxDJlyrw=",
+											"size": 139185
+										},
+										{
+											"type": "file",
+											"name": "background-2.webp",
+											"hash": "g3qSkkRsUNzd/917rIqUPDUH7DNKjtoG1og2tZCepQQ=",
+											"size": 149226
+										},
+										{
+											"type": "file",
+											"name": "background-3.jpg",
+											"hash": "mM2KXUHVgLJpoDkMSb7AzwccuaDDcxMf8Mzosb+x2G8=",
+											"size": 326527
+										},
+										{
+											"type": "file",
+											"name": "background-4.jpg",
+											"hash": "SvmB4JVuvKMPUB00vAEVUEHq19MqS7xKVxuc8XUk6LQ=",
+											"size": 263682
+										},
+										{
+											"type": "file",
+											"name": "background-5.jpg",
+											"hash": "C0WSMc0iaRRyfaTmUjbYHKomm9ze4KzBvd9BR2T8W30=",
+											"size": 474448
+										},
+										{
+											"type": "file",
+											"name": "background-6.jpg",
+											"hash": "2ErSJOxjawSX0yKQex5BFdUubKYPhrZfh2EItnBlzHw=",
+											"size": 90781
+										},
+										{
+											"type": "file",
+											"name": "background-7.jpg",
+											"hash": "K+AJp4XGemKgr6WW6LK/tknx17+QaLakX356QPKf91g=",
+											"size": 37596
+										},
+										{
+											"type": "file",
+											"name": "background-8.jpg",
+											"hash": "8YWk4JCdzZwPA9NFLOBvFkiPJk9A3FLwI24jdAbNZxs=",
+											"size": 32769
+										},
+										{
+											"type": "file",
+											"name": "background-9.jpg",
+											"hash": "P35rqk8+WFRtCiAG1rhoo3vdfT1n0+fzv9uYkFjBpSo=",
+											"size": 50536
+										},
+										{
+											"type": "file",
+											"name": "background-10.jpg",
+											"hash": "5MRAYUGUDCkezO/Ushwuw4i3pQDrrTl4k+8/6uPEDn4=",
+											"size": 21712
+										},
+										{
+											"type": "file",
+											"name": "background-11.gif",
+											"hash": "YgsW53H3x2YOQYsRCC2sJNgF1/Zq8NkMPQNWTgbn8kA=",
+											"size": 488428
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "file",
+							"name": "admin.png",
+							"hash": "6tLU4HGcze3ZOyBL1P17xe7ZTnVL2hAA1e4R34pqLGA=",
+							"size": 36490
+						},
+						{
+							"type": "file",
+							"name": "AGPLv3.png",
+							"hash": "i1QtRn2zqsqzNl7n2Ag7lfRAVM/haDY3yYZ++uS1ZSU=",
+							"size": 31099
+						},
+						{
+							"type": "file",
+							"name": "all.png",
+							"hash": "Fis69B3ntQKLcyOvLbECx1oG+S125JEeHhyrnFlniUA=",
+							"size": 18988
+						},
+						{
+							"type": "file",
+							"name": "architecture.svg",
+							"hash": "1M/PuCrnTLUogSELAVIWUrtHcd3n9T1LCdhD1E88VFg=",
+							"size": 56546
+						},
+						{
+							"type": "file",
+							"name": "audio.gif",
+							"hash": "VE3rykwnNrM9UCyzKex8i/NtH8Tm3iYQgkztfa5YTAY=",
+							"size": 471058
+						},
+						{
+							"type": "file",
+							"name": "back.png",
+							"hash": "6VY5fyD9B8wSMOfZziprdt8GYuBXtDioHtx1qK4gHxE=",
+							"size": 3099
+						},
+						{
+							"type": "file",
+							"name": "background.jpg",
+							"hash": "ferwUrirjwwRT0t7wvoXSfnClEoV3ovL58pQoshLWiw=",
+							"size": 71169
+						},
+						{
+							"type": "file",
+							"name": "blur.png",
+							"hash": "Eo00mCixvKwdyP+ZdJTce6FJJOfSaLa7PbudMZGR/eE=",
+							"size": 961
+						},
+						{
+							"type": "file",
+							"name": "blur-high.png",
+							"hash": "g9xunJK9lBv640e1zwfJPHYHaQpAHfzUqyyapAbr4ws=",
+							"size": 2264
+						},
+						{
+							"type": "file",
+							"name": "blur-low.png",
+							"hash": "kTd8SXQVnbtUxjgnXYbub9XfMpivb0Idu8Fv3kHcU2U=",
+							"size": 1055
+						},
+						{
+							"type": "file",
+							"name": "broadcasting.png",
+							"hash": "JgNTzFZP25ImDeUZxjj6aS4Las0XicTZew4Z5h+OxB0=",
+							"size": 2930
+						},
+						{
+							"type": "file",
+							"name": "browsers.png",
+							"hash": "i2CfmhErtZLCOJgmlPodXIZf5fLKt9WLayxgTsFNGU8=",
+							"size": 58809
+						},
+						{
+							"type": "file",
+							"name": "chatgpt.png",
+							"hash": "PfbYHTVf6kt2/wPufPESaICvmzOKw4aqnwaTCqcNU30=",
+							"size": 3053
+						},
+						{
+							"type": "file",
+							"name": "cta-illustration.svg",
+							"hash": "FJjaYECjGjzbD1baw7+F8+FxBuLe7RHWCdqzVx2UEWs=",
+							"size": 273
+						},
+						{
+							"type": "file",
+							"name": "deepSeek.png",
+							"hash": "HLZdZ1KN29tDxpc3ncNuK2C5J66d3RBaS2nddFgAC/M=",
+							"size": 5543
+						},
+						{
+							"type": "file",
+							"name": "delete.png",
+							"hash": "uJgxCJwUgGLHNiLsxKNF1nmUqSxB8870TiS/qe/s/cc=",
+							"size": 2137
+						},
+						{
+							"type": "file",
+							"name": "docker.png",
+							"hash": "FjCQ7qRRK2DJ+UfgX8Z551ZOIZ0AJ6mR4L9bI/wkCGU=",
+							"size": 17116
+						},
+						{
+							"type": "file",
+							"name": "email.png",
+							"hash": "zQg+BCLGSWuYxSRBBg5PSWOXEW+ygmsFJMTs8K2PYHg=",
+							"size": 1793
+						},
+						{
+							"type": "file",
+							"name": "exit.png",
+							"hash": "JY/tOC/XmJcYBXW2btrmbXnI8OLboG0YD/KCr+ND5/A=",
+							"size": 1501
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-01.svg",
+							"hash": "GIF7YLvcUZETuqZ3c9adWq9WjMW9ObjrmtkZ/yFQ87k=",
+							"size": 1644
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-02.svg",
+							"hash": "lCcuLRuStCVvNt+BX0/Ub9xj+fQfo/ldwS45Ert1Xo0=",
+							"size": 1742
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-03.svg",
+							"hash": "Izbek4CqTuywLWfyqMtqkH5hjP6xTCUlmSbCuW5qKHY=",
+							"size": 2269
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-04.svg",
+							"hash": "+ZuLR5HTnbrOy219fN8Ylik38TqEpuZc9OEu8oIXDyM=",
+							"size": 1353
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-05.svg",
+							"hash": "/Ffl9e6LnnWNowsUdR+8JCugspzdoswSunnaWmvxvS8=",
+							"size": 1201
+						},
+						{
+							"type": "file",
+							"name": "feature-icon-06.svg",
+							"hash": "6TzYjAhV3gp35xBHjtFvWRLf5WV2hahPeiqr2jXG+dE=",
+							"size": 4124
+						},
+						{
+							"type": "file",
+							"name": "feedback.png",
+							"hash": "w5dto+FLxKT3L340ChGqynCcnh2oP21Hk/TMhSfyh1g=",
+							"size": 8012
+						},
+						{
+							"type": "file",
+							"name": "forbidden.png",
+							"hash": "6eUONvcR+O9BpQbdgwq2jz3sePN/VNj4fhzGVuVrGYo=",
+							"size": 3660
+						},
+						{
+							"type": "file",
+							"name": "geolocation.png",
+							"hash": "1bV+zNcN5qeaOerNlBrTL0+84Fh/PV8UmXFnCzMmN/E=",
+							"size": 1959
+						},
+						{
+							"type": "file",
+							"name": "github.png",
+							"hash": "oyyXeuoRxbe8dkNEAky+xKFR1AoEq3xjefTFUhiAlTU=",
+							"size": 6682
+						},
+						{
+							"type": "file",
+							"name": "hero-back-illustration.svg",
+							"hash": "rRZnMzBC+1fIYXXNmVM17yqUgPE8lVTnIUGZpPJXhzY=",
+							"size": 10284
+						},
+						{
+							"type": "file",
+							"name": "hero-top-illustration.svg",
+							"hash": "8LDeLVHaE0QvmsgKqQNs82i3FCSHAjSsvsdcQ/sRb+A=",
+							"size": 5037
+						},
+						{
+							"type": "file",
+							"name": "hide.png",
+							"hash": "vMEPEiH900yAlRFp6NwaQbsqTPyPtqaKrSoOXZnglJM=",
+							"size": 1844
+						},
+						{
+							"type": "file",
+							"name": "iframe.png",
+							"hash": "7mGjuIcqNkAPtoS2VW/tVqJc/dGrPPfX4P+Zg8Qhz1M=",
+							"size": 6512
+						},
+						{
+							"type": "file",
+							"name": "link.png",
+							"hash": "QSAIuKXH5irsZK/6krNdZNKVAZi1EbevY2M42kN3Wpo=",
+							"size": 2465
+						},
+						{
+							"type": "file",
+							"name": "loader.gif",
+							"hash": "7wof/1mHPNDiaLP+btx4AAGmoNR6R9v6/RsrUhSosH4=",
+							"size": 134640
+						},
+						{
+							"type": "file",
+							"name": "loader2.gif",
+							"hash": "RfOqAhreK2w8PMkvomxuJikRys6kZCrKhXnYkEloypY=",
+							"size": 52927
+						},
+						{
+							"type": "file",
+							"name": "loading.gif",
+							"hash": "pOVFm5iiuY6qMgJTr+MZr/zFYS4EpAww8r/j2HZBlKE=",
+							"size": 202555
+						},
+						{
+							"type": "file",
+							"name": "lobby.png",
+							"hash": "SDLavCbqaZaKSSi/D5TsMKj13a/3xKnkI7lkVR7OvIU=",
+							"size": 5567
+						},
+						{
+							"type": "file",
+							"name": "locked.png",
+							"hash": "MIlfjPEmrch4QduoQ2nu6uS/IDHHv6PT/jPIADVeRUM=",
+							"size": 3290
+						},
+						{
+							"type": "file",
+							"name": "logo.svg",
+							"hash": "70IwpIZK88UamAXpYuYwzz/dlujqoFGNm8O1bFBG6rA=",
+							"size": 1169
+						},
+						{
+							"type": "file",
+							"name": "maintenance.gif",
+							"hash": "E3JcCMS7UH55JhHPUI9LB41PjI3yIn3rdWySzu3M5lQ=",
+							"size": 622332
+						},
+						{
+							"type": "file",
+							"name": "mediasoup.png",
+							"hash": "26kyQdS/zd5FO8zFGhrMJTAchcpjvbUoRxn25D6ujhI=",
+							"size": 4233
+						},
+						{
+							"type": "file",
+							"name": "message.png",
+							"hash": "50dv0w791O8dD4FKNGzJh67LpSoef92JPCr/cSjmstE=",
+							"size": 7540
+						},
+						{
+							"type": "file",
+							"name": "miroslav-pejic.png",
+							"hash": "OKwsZ2hNbhYs8LK/9371xOtG7eiJ4cnKrs2tN3RbS9M=",
+							"size": 16600
+						},
+						{
+							"type": "file",
+							"name": "mirotalk-logo.gif",
+							"hash": "CPMRDqaCGWCQ+KUTyevIM44dqqg7FKBn++BWaRSphjo=",
+							"size": 5141141
+						},
+						{
+							"type": "file",
+							"name": "mirotalk-mc.png",
+							"hash": "CpehyAey1PEbBzGh9m4io63FudfPwQ1XZMQh45BTeq8=",
+							"size": 55928
+						},
+						{
+							"type": "file",
+							"name": "mirotalksfu.png",
+							"hash": "Kc81w186WBzT0sYbIOlPhzD20QpuYBEe5Timb3BOzyc=",
+							"size": 209210
+						},
+						{
+							"type": "file",
+							"name": "mirotalksfu-header.gif",
+							"hash": "Rtf6aEcBqorUE0QVEsaxaIXGONhjSt7U/aALbdUl7gM=",
+							"size": 583108
+						},
+						{
+							"type": "file",
+							"name": "mirotalksfu-header.png",
+							"hash": "+QxHHrjN5vGKKhsd9+aKM08GNUEZULudOTYrPqd9Mxg=",
+							"size": 435459
+						},
+						{
+							"type": "file",
+							"name": "mirotalksfu-logo.png",
+							"hash": "W97ybMu00hUqHt6Xm7F+FxeeLhlEFsS2EA03faz8xB0=",
+							"size": 11360
+						},
+						{
+							"type": "file",
+							"name": "mirotalksfu-qr.png",
+							"hash": "Q54DfFzgHNqUQ3AMZTlX71B4pjp7/3Gy8oJexuWvW3Y=",
+							"size": 4718
+						},
+						{
+							"type": "file",
+							"name": "mute.png",
+							"hash": "/cGz+jBhK4a81XvsjKeh/Mg3QV1yjhtqp+KTmx+F8bI=",
+							"size": 3686
+						},
+						{
+							"type": "file",
+							"name": "network.gif",
+							"hash": "3PqLj5qKJxDg08/ImzvzaZWJgRuPoWMd8QfvcytECZ4=",
+							"size": 4039419
+						},
+						{
+							"type": "file",
+							"name": "nginx.png",
+							"hash": "IkOXhch5rcdnYjOm+YtOUCC/YK6DV6V3EYiVH0Km74g=",
+							"size": 21628
+						},
+						{
+							"type": "file",
+							"name": "ngrok.png",
+							"hash": "VK04Gynw8Ue3HVDXPGMlGJp49Usyrck7Of7XlEy3O+4=",
+							"size": 13126
+						},
+						{
+							"type": "file",
+							"name": "nodejs.png",
+							"hash": "t6c/738x1C+aurQekRIkycV5wE8gO9ReyhQf++PlIlE=",
+							"size": 6177
+						},
+						{
+							"type": "file",
+							"name": "participant.png",
+							"hash": "08KhziFBrzRtlqvXJR9ikHm10nPChAHbqCpLQ41/e2U=",
+							"size": 1909
+						},
+						{
+							"type": "file",
+							"name": "participants.png",
+							"hash": "OAlo6JRUKx+9F2HqIoyMtD2Ct934cdYd3ZmaDdkT61o=",
+							"size": 1978
+						},
+						{
+							"type": "file",
+							"name": "pm2.png",
+							"hash": "uyHAEHTRGimVuFFsujVhlF4myZEigtaU6ClC3LnJxAk=",
+							"size": 17000
+						},
+						{
+							"type": "file",
+							"name": "pricing-illustration.svg",
+							"hash": "rBEH1FibwE4ezvEB42bCnyk1fCXYgK/f6+m6J4dUFzk=",
+							"size": 6010
+						},
+						{
+							"type": "file",
+							"name": "recording.png",
+							"hash": "gHevJNWXuz6iCWptzcPpg4gFlKDmY5LhdCLxNw787RQ=",
+							"size": 13983
+						},
+						{
+							"type": "file",
+							"name": "rtmp.png",
+							"hash": "atg+ZhJoEqoI/jWSy8IhbusPLx/YuAnSVg3ngk3TxN8=",
+							"size": 1267
+						},
+						{
+							"type": "file",
+							"name": "save.png",
+							"hash": "TOc3itaXT+C1nzPLp+AUtiMU9YJhHAjas4g+FwQ2slQ=",
+							"size": 788
+						},
+						{
+							"type": "file",
+							"name": "share.png",
+							"hash": "3jYrsJREzV81FCjhXxl45m5RzF9BHbPdfE8ZnaSzeC8=",
+							"size": 4340
+						},
+						{
+							"type": "file",
+							"name": "start.png",
+							"hash": "1zMmCawRR798omE2nEeTiTUrOOK0CiHd+SQg2gVFp+c=",
+							"size": 812
+						},
+						{
+							"type": "file",
+							"name": "stop.png",
+							"hash": "rchjFWSRhQvpqQwamicMw8i5b14x1vdgxFAWEe1cgw0=",
+							"size": 2743
+						},
+						{
+							"type": "file",
+							"name": "transcription.png",
+							"hash": "HO7eij3+GP89dr1mGbFa7cI8q8UzkmX8q9vrnsStt2w=",
+							"size": 2793
+						},
+						{
+							"type": "file",
+							"name": "transparentBg.png",
+							"hash": "UAi9+Ha09VS5RZD4UU8Yzo+lgRu4IM63cUBNwKNbWTw=",
+							"size": 477
+						},
+						{
+							"type": "file",
+							"name": "unhide.png",
+							"hash": "rBmYp0dC+qJ52WrOlRBmn5A0pH8TEC4ChEY2HrWk+Aw=",
+							"size": 534
+						},
+						{
+							"type": "file",
+							"name": "unmute.png",
+							"hash": "5OzUNvMys2hfqBhK9IJftFj4vXS3BGrGTzJpz8DvTsQ=",
+							"size": 1288
+						},
+						{
+							"type": "file",
+							"name": "upload.png",
+							"hash": "AGqGn9xkJhFXh2KO3n+JurZ+0QRv0Eg+prOInWeyMy4=",
+							"size": 1618
+						},
+						{
+							"type": "file",
+							"name": "user.png",
+							"hash": "pe9CQ/8TFEkA0xle/5DZWe+DJ9ty9kskgzbFLvsnIys=",
+							"size": 4543
+						},
+						{
+							"type": "file",
+							"name": "video-share.png",
+							"hash": "gljxOmKqC+IPymRtJcTNOlZjO3L/4Q5HlJBKL+LWiZg=",
+							"size": 2923
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "css",
+					"files": [
+						{
+							"type": "file",
+							"name": "DocumentPiP.css",
+							"hash": "L0UuVBFDr4QyNpDT7FwodsSSx1cpbLaCY6/uEfv4nB8=",
+							"size": 380
+						},
+						{
+							"type": "file",
+							"name": "Editor.css",
+							"hash": "UBcbqWqEKFUdwS4hFXVHeZaxlAx9ro9n2InKqnM6kKw=",
+							"size": 1991
+						},
+						{
+							"type": "file",
+							"name": "GroupChat.css",
+							"hash": "FO42JQ3gC0OziV/cXQFzDEcALhmrHPBMH5GL6/NCtfI=",
+							"size": 6837
+						},
+						{
+							"type": "file",
+							"name": "landing.css",
+							"hash": "kXB4JawEKmGOPYOxJU+VHPnpP5Xc3xnMR8GbKXj28aU=",
+							"size": 37777
+						},
+						{
+							"type": "file",
+							"name": "Polls.css",
+							"hash": "Gcqw6fWioGz+TSWz+N2TXuZKJopVd5y+dHgN3Ak4byA=",
+							"size": 2808
+						},
+						{
+							"type": "file",
+							"name": "Room.css",
+							"hash": "71HOLLjguiyz22ul79haazCDo1BjELkoN7NjOUd/nOg=",
+							"size": 37662
+						},
+						{
+							"type": "file",
+							"name": "Root.css",
+							"hash": "fGNoiThGdLSI1z59tsN/z7SGCzO+bpFUmTVPizYGoC0=",
+							"size": 1940
+						},
+						{
+							"type": "file",
+							"name": "RtmpStreamer.css",
+							"hash": "4Wom7Ud/+xOnPifXTyyu6LGT4SWhvkzA+hZbRF0ssjs=",
+							"size": 4532
+						},
+						{
+							"type": "file",
+							"name": "Snow.css",
+							"hash": "+MrfmzoLnyMxbN2v+mToJElPzXS9PdPm8saFH+Sf0cA=",
+							"size": 661
+						},
+						{
+							"type": "file",
+							"name": "Translate.css",
+							"hash": "ak0eAHswslN6fJdS+04UqOwb3aomfXC7AyZgh0Rxp8I=",
+							"size": 419
+						},
+						{
+							"type": "file",
+							"name": "VideoGrid.css",
+							"hash": "SGtG0F/OgMvkWps2aAcI7fg0ebncHVUaxfJkbAy57WU=",
+							"size": 8314
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "advertisers",
+					"files": [
+						{
+							"type": "file",
+							"name": "Contabo.png",
+							"hash": "zqCTbl1d68Gnqr5akz8j7ICAsgR7HsJVcyJfTD0WuvA=",
+							"size": 4150
+						},
+						{
+							"type": "file",
+							"name": "ContaboLogo.png",
+							"hash": "DiRjsgk3GvQufrF23Nb6HVpx8q7zAoynNCCi1XLD7bo=",
+							"size": 6210
+						},
+						{
+							"type": "file",
+							"name": "Hostinger.png",
+							"hash": "peUTB6NXw2rzav6boajvlMbP07uu9Th3MelCcfkb6tc=",
+							"size": 8179
+						},
+						{
+							"type": "file",
+							"name": "HostingerLogo.png",
+							"hash": "HtSvAhfEi4UZOWtx7eCHC8cI4cZqQR82RAYYJk6N49Q=",
+							"size": 4352
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "sfu",
+					"files": [
+						{
+							"type": "file",
+							"name": "MediasoupClient.js",
+							"hash": "KxWbWYQvytGEQbIk4XBWDNZU0g+t7b67sXAtgloPXuU=",
+							"size": 334107
+						},
+						{
+							"type": "file",
+							"name": "MediasoupClientCompile.js",
+							"hash": "tKVNyUjvumI/ge54loLnVRm1mshUKWq4K0SQarvqyE4=",
+							"size": 77
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "sounds",
+					"files": [
+						{
+							"type": "directory",
+							"name": "emoji",
+							"files": [
+								{
+									"type": "file",
+									"name": "applause.mp3",
+									"hash": "ceHNiWLBXlV5mBCeWUw20JJ7G3koF9K3uBzH6kEsXvg=",
+									"size": 240112
+								},
+								{
+									"type": "file",
+									"name": "boo.mp3",
+									"hash": "K1gDTZQPz1BzSVEkmXO9P8l6xdmvChhFfKYLJUHn84M=",
+									"size": 9457
+								},
+								{
+									"type": "file",
+									"name": "congrats.mp3",
+									"hash": "Kll1W9EiB7B2KqH34LlmzQd5k4PF02n4IEIlylZLc58=",
+									"size": 54331
+								},
+								{
+									"type": "file",
+									"name": "heart.mp3",
+									"hash": "CJcJTXb6o0xf1SC69Kc2Hgy/FQRRp7tScsLQwZLwQ0I=",
+									"size": 257462
+								},
+								{
+									"type": "file",
+									"name": "kiss.mp3",
+									"hash": "mVaBPRM7AKgkdCrovt4nJ5PyRRiflvGL7OiGD3DtogU=",
+									"size": 73990
+								},
+								{
+									"type": "file",
+									"name": "laughs.mp3",
+									"hash": "oxL103IgMJBrVSH/Xu0MEkkJaLHtFhbvo7T2uYJQr2U=",
+									"size": 101331
+								},
+								{
+									"type": "file",
+									"name": "ok.mp3",
+									"hash": "76g1dHWQSJxYyu8YKbAmBHAMg6Q/SWheXNizfKnVX5s=",
+									"size": 83619
+								},
+								{
+									"type": "file",
+									"name": "rocket.mp3",
+									"hash": "Pyg/B/+YwivpCGvd9hjOerUUeqoAszot7+lL4AlIB0A=",
+									"size": 37185
+								},
+								{
+									"type": "file",
+									"name": "smile.mp3",
+									"hash": "XlaaOexf6J498NoGtJkfHlFdHijcvnD4NWoSEg0HGCc=",
+									"size": 18061
+								},
+								{
+									"type": "file",
+									"name": "tinkerbell.mp3",
+									"hash": "A907/wNoHFicU8iazAhFB54xIbUspM0s31ZmSzGPfPs=",
+									"size": 71970
+								},
+								{
+									"type": "file",
+									"name": "trombone.mp3",
+									"hash": "6YPNfhr8slLiekhot02ypyog8n/h5DOYEoZIpMrtEdo=",
+									"size": 145713
+								},
+								{
+									"type": "file",
+									"name": "woah.mp3",
+									"hash": "RNGsHjb6I2B4XgvfMrjHyWAF2dyEZixM/xrC+QyJpB8=",
+									"size": 61612
+								}
+							]
+						},
+						{
+							"type": "file",
+							"name": "alert.wav",
+							"hash": "bId0N5vGPoy+KsR9BMXrVBinUsH1jcrx5rCZDeHpalM=",
+							"size": 264678
+						},
+						{
+							"type": "file",
+							"name": "ban.wav",
+							"hash": "WZrnGMQHrnsAQWOQa+sasZtWv1EEdLYmHMuLqCB3XUQ=",
+							"size": 333522
+						},
+						{
+							"type": "file",
+							"name": "click.wav",
+							"hash": "ydoX0kETwHZ6+BFNjVEhq1hi7Pa3HZrjx4LWd8PCfFI=",
+							"size": 6434
+						},
+						{
+							"type": "file",
+							"name": "delete.wav",
+							"hash": "WO3FI40Hj8LYFSHxPlQz/QPL5wSza1rpkHV7UMhIFfU=",
+							"size": 306838
+						},
+						{
+							"type": "file",
+							"name": "download.wav",
+							"hash": "Q6ONUSDKif/szSDnbCW4rsRLcuM4VlKEkorXHmz+q2o=",
+							"size": 105104
+						},
+						{
+							"type": "file",
+							"name": "eject.wav",
+							"hash": "WZrnGMQHrnsAQWOQa+sasZtWv1EEdLYmHMuLqCB3XUQ=",
+							"size": 333522
+						},
+						{
+							"type": "file",
+							"name": "joined.wav",
+							"hash": "+3m6WsQW8WxE1tirOR2bTco1R1pwCCuGAEZeQsYeCMU=",
+							"size": 42156
+						},
+						{
+							"type": "file",
+							"name": "left.wav",
+							"hash": "Hr4+CW8U7fnEsUad2uJAf1O483iLALGz921tXJ8ul/U=",
+							"size": 42156
+						},
+						{
+							"type": "file",
+							"name": "lobby.wav",
+							"hash": "LMh62iUS8OM31jeXel6RYej5H1sekf4H1jW7NMPbOMc=",
+							"size": 24558
+						},
+						{
+							"type": "file",
+							"name": "locked.wav",
+							"hash": "Zl2j/0tblxwFtWeHCqcZ6lTHwvA0ZtDeslXMA4R1dwQ=",
+							"size": 79554
+						},
+						{
+							"type": "file",
+							"name": "message.wav",
+							"hash": "CpKhxsGOoVurvAnaEeatcuGRd03L14QdMbU53BinF3A=",
+							"size": 387150
+						},
+						{
+							"type": "file",
+							"name": "notify.wav",
+							"hash": "c/ewuR6NTYmFOQHLIFB+WPMxXuTQtlmxWpxnVs1T5Zw=",
+							"size": 350922
+						},
+						{
+							"type": "file",
+							"name": "open.wav",
+							"hash": "srOMP38aB0Ux09t5hHAbekEVjfjsrjCJVddpJZpF5Z8=",
+							"size": 100486
+						},
+						{
+							"type": "file",
+							"name": "raiseHand.wav",
+							"hash": "AxHJaXGokA9oznpO7ZpIxL0F1Y8JdyyyysKiGz65D3M=",
+							"size": 62770
+						},
+						{
+							"type": "file",
+							"name": "reconnect.wav",
+							"hash": "yYKaBiCSaNGsyeIAsUDfJJ5dveD+cAE7zcXYMg9Xxiw=",
+							"size": 195918
+						},
+						{
+							"type": "file",
+							"name": "recStart.wav",
+							"hash": "K90eurTq5Xw08bOhp6LAoxSdUw5OyHbGgeqtysxOm7s=",
+							"size": 297710
+						},
+						{
+							"type": "file",
+							"name": "recStop.wav",
+							"hash": "lCAeZnDxHExTW3RSpZCWBwGNrJEbH156L4nhwhAWV1M=",
+							"size": 352878
+						},
+						{
+							"type": "file",
+							"name": "ring.wav",
+							"hash": "yW6zgmHQlezTx/QyC/oXW9yn3Zg2GxuqPGBZMwmTEtc=",
+							"size": 44144
+						},
+						{
+							"type": "file",
+							"name": "roomActive.wav",
+							"hash": "pvVEwiGMNUoOneyok2C/HpdJlDcVbuqlGERLFPri46k=",
+							"size": 32632
+						},
+						{
+							"type": "file",
+							"name": "roomDisactive.wav",
+							"hash": "DHyj0BEfWVCO9X3UjEtCBPKwtfq5wXAbZc4MBNlBp5c=",
+							"size": 32718
+						},
+						{
+							"type": "file",
+							"name": "snapshot.wav",
+							"hash": "DTnjCgGZtrcZVfVpxuPHvgKRiLakB5sS3C1B42FWCiw=",
+							"size": 384078
+						},
+						{
+							"type": "file",
+							"name": "switch.wav",
+							"hash": "PononYFPT2mmbzivs3eJX61vFflEg5utFSIwtAe32mA=",
+							"size": 32080
+						},
+						{
+							"type": "file",
+							"name": "transcript.wav",
+							"hash": "acylEhJ+HSSzomcdf9OL4C20l3yRLToCkJ3OCj3XbV4=",
+							"size": 67846
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "sponsors",
+					"files": [
+						{
+							"type": "file",
+							"name": "BroadcastX.png",
+							"hash": "+57CSmSNOtPysEAG8lV43RKLtYPTzwar2ihTqq5mVRs=",
+							"size": 24806
+						},
+						{
+							"type": "file",
+							"name": "BroadcastX-logo.png",
+							"hash": "CKEqN2xfc3zUIUiVfmgcbM1UgSZiMC24oyJN+e0ixHY=",
+							"size": 13600
+						},
+						{
+							"type": "file",
+							"name": "BrowserStack.png",
+							"hash": "JdlNwtUZdWrjGBB7uzKJoatxpFZAFBAlqX2whCMocxQ=",
+							"size": 27456
+						},
+						{
+							"type": "file",
+							"name": "Cloudron.png",
+							"hash": "fe+IY74UvoYOiDkbo2Q/KV5LkahmmnvsgDEq/RcC74Y=",
+							"size": 5493
+						},
+						{
+							"type": "file",
+							"name": "CrystalSound.png",
+							"hash": "EQhrL40FppYyo17hg7RoG59wQRDE3OhKLAJJ4+/1YQE=",
+							"size": 33307
+						},
+						{
+							"type": "file",
+							"name": "Hetzner.png",
+							"hash": "kOlg+BkZ7PsJsntjrQul9ApsNlkWxbR+rZrYKCHs3Cg=",
+							"size": 4254
+						},
+						{
+							"type": "file",
+							"name": "HetznerLogo.png",
+							"hash": "RiL/gFCBMONzV0mY38ZIY8arjVYOaWa8ZLX/V6EfG9g=",
+							"size": 11216
+						},
+						{
+							"type": "file",
+							"name": "Kiquix.png",
+							"hash": "vdG29kToFhrbCwqVL1QBpXNoB3xw+ez4NJb/cJ9t9+4=",
+							"size": 5395
+						},
+						{
+							"type": "file",
+							"name": "KiquixLogo.png",
+							"hash": "0ldwf//TQMOCIC76AnsBqIkfJuSYRg1Z6FO0GL465o4=",
+							"size": 25697
+						},
+						{
+							"type": "file",
+							"name": "LambdaTest.png",
+							"hash": "Mt6MT+utB7wHoR0url3VboItaMMiZ1KGGWrKc9NSNZQ=",
+							"size": 7370
+						},
+						{
+							"type": "file",
+							"name": "LuvLounge.png",
+							"hash": "fbs5I/BWumSKringuHRBgH8GxtzeWIqE5FepHj33aJE=",
+							"size": 11636
+						},
+						{
+							"type": "file",
+							"name": "QuestionPro.png",
+							"hash": "aiCG5Rmj3AJsVt4VgHCXAVAa5m2v2ynluFK7jUgi6mY=",
+							"size": 9273
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "svg",
+					"files": [
+						{
+							"type": "file",
+							"name": "aiAvatars.svg",
+							"hash": "nGRX8VCPDovH75rswIuGiZKbELG3KwTDenUwA1PpcJw=",
+							"size": 43889
+						},
+						{
+							"type": "file",
+							"name": "api.svg",
+							"hash": "jzWZ7ba13Ujqf47oxnLxwYdAx6YmLIDspKsNRgTOA64=",
+							"size": 104799
+						},
+						{
+							"type": "file",
+							"name": "audioStreaming.svg",
+							"hash": "txqi0SRSTAefmgs7xGBXhDieSttsHsSky1ydipNT79k=",
+							"size": 437
+						},
+						{
+							"type": "file",
+							"name": "broadcasting.svg",
+							"hash": "rqZtBXz6tdGfgMeYp8X59ODSagDzPvfuhK+uK05k8sI=",
+							"size": 4285
+						},
+						{
+							"type": "file",
+							"name": "chatgpt.svg",
+							"hash": "tF523tggU6RxlUlkR8HiLPhH0VtElxkWrwktRHpjr74=",
+							"size": 50368
+						},
+						{
+							"type": "file",
+							"name": "collaborativeWhitboard.svg",
+							"hash": "3p5tFo0rwcXhWSor8RvUd6bALZCwrw6UznBy3LEWXCw=",
+							"size": 934
+						},
+						{
+							"type": "file",
+							"name": "fileSharing.svg",
+							"hash": "OZ0vF0xNitykpNpGHHbjkfw67zxvN4ffqgd5UoIBWAs=",
+							"size": 348
+						},
+						{
+							"type": "file",
+							"name": "maximumSecurity.svg",
+							"hash": "njIWe9H91F5EBy1jD0xmRcB8qjN3xE4rdS/X/6ZJU1w=",
+							"size": 521
+						},
+						{
+							"type": "file",
+							"name": "recordingMeeting.svg",
+							"hash": "QQROkqrelT/poBhX8HA3V7CiqUfyxdYZQ+6GOzxvO2M=",
+							"size": 851
+						},
+						{
+							"type": "file",
+							"name": "rtmp.svg",
+							"hash": "H0/EBTY206fjsb8a9nKkwfV7bFV8IsjX8lE4rzoZlYc=",
+							"size": 43441
+						},
+						{
+							"type": "file",
+							"name": "screenSharing.svg",
+							"hash": "pBZcmdLNZ7As5uaUmBB8f8i8eaSrxEB7lgxjHbZFrEI=",
+							"size": 471
+						},
+						{
+							"type": "file",
+							"name": "totalPrivacy.svg",
+							"hash": "jTuDSBreFg88VTPrVuYtXVrnv19INStyz25qv0vSbVI=",
+							"size": 575
+						},
+						{
+							"type": "file",
+							"name": "virtualBackgrounds.svg",
+							"hash": "hBgpH5nv1Fk3bWHRZIwiyaoS9aRVTYXuZ3+JHsUq4z0=",
+							"size": 244326
+						},
+						{
+							"type": "file",
+							"name": "webcamChat.svg",
+							"hash": "GXIUwt0Y3y6UKgeLJi4paT1a6nh7BlOslUhboZLcgZw=",
+							"size": 462
+						},
+						{
+							"type": "file",
+							"name": "webcamStreaming.svg",
+							"hash": "72uNY+WhLixkvRdwN6Ag8SZrXrA2X+bLyOUwebu3hdE=",
+							"size": 409
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "views",
+					"files": [
+						{
+							"type": "file",
+							"name": "50X.html",
+							"hash": "SpK3FbpUjfK88exfqfyHzUjd040Bt6vVq136XtPpHN8=",
+							"size": 12336
+						},
+						{
+							"type": "file",
+							"name": "404.html",
+							"hash": "CyJ9yqJFNSAZ4NV3xEU2JLZgcp/Qfi/NFJdAtlapoCo=",
+							"size": 12719
+						},
+						{
+							"type": "file",
+							"name": "about.html",
+							"hash": "A8SLaBeWjj3TOSQj9rh7+qIDYhQUe3kluYOUsZghKr0=",
+							"size": 8833
+						},
+						{
+							"type": "file",
+							"name": "iframe.html",
+							"hash": "mI1bwTS0qp44h5GD3SzSrypjl56eqZx+ScA5gIaOpsc=",
+							"size": 1267
+						},
+						{
+							"type": "file",
+							"name": "landing.html",
+							"hash": "QuZiDUwjekrajhS/kYRpi/1+BJwvagHskAd2kMNw4FY=",
+							"size": 42530
+						},
+						{
+							"type": "file",
+							"name": "login.html",
+							"hash": "VBFkG36rVxnmnrQHG2Oi2s3IKUIn15mULeZ/IPVp07Q=",
+							"size": 15528
+						},
+						{
+							"type": "file",
+							"name": "maintenance.html",
+							"hash": "VNb6RtgwZOsR1keDyWApBk0YahtHKiTr/yauztHxYfo=",
+							"size": 1879
+						},
+						{
+							"type": "file",
+							"name": "newroom.html",
+							"hash": "5oSWd3RFohwDuwy73DqdWP+hL1lLoUiMKq8gzqfpm4U=",
+							"size": 15258
+						},
+						{
+							"type": "file",
+							"name": "permission.html",
+							"hash": "PKds43dZxvn5LhQQxTHaCbQir2hFMTu9UIHcOuJLWQs=",
+							"size": 13028
+						},
+						{
+							"type": "file",
+							"name": "privacy.html",
+							"hash": "il7j6NSOWF+fuJFD5Kxgq8SJvo1vbSSi+nJmBvED8fE=",
+							"size": 13786
+						},
+						{
+							"type": "file",
+							"name": "Room.html",
+							"hash": "ZHmDlacwCwX6imNXpTgoQxnpu5yBXh94D6ADgCsU19s=",
+							"size": 103599
+						},
+						{
+							"type": "file",
+							"name": "RtmpStreamer.html",
+							"hash": "lmgc8Qi5PNWcmN85URDtMxQC+wXJvq4SCP14hVDORLs=",
+							"size": 3952
+						},
+						{
+							"type": "file",
+							"name": "whoAreYou.html",
+							"hash": "V7a+q+yVNaGs4VlsYwFWuOrni4oJCmT3ork6VupJNJ0=",
+							"size": 12268
+						}
+					]
+				},
+				{
+					"type": "file",
+					"name": "robots.txt",
+					"hash": "By1d6Jh1sM6r5fc0kJ3bOwrLw+CInHd4f8gk/OQ0EUg=",
+					"size": 55
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "rtmpServers",
+			"files": [
+				{
+					"type": "directory",
+					"name": "node-media-server",
+					"files": [
+						{
+							"type": "directory",
+							"name": "src",
+							"files": [
+								{
+									"type": "file",
+									"name": "cert.pem",
+									"hash": "4rTDoxM7oMHSp9Q9E6nfal2LHCoUoTBGujcWz+Ixvg4=",
+									"size": 1273
+								},
+								{
+									"type": "file",
+									"name": "config.template.js",
+									"hash": "ACLwB3Jpd6imPhGXXVwpGVqENM6MkQU8I/HkYmljFmE=",
+									"size": 752
+								},
+								{
+									"type": "file",
+									"name": "key.pem",
+									"hash": "30z5j8t/MKfw4JY+i04TFdqLsDR7yznRS6qXpteDpZM=",
+									"size": 1679
+								},
+								{
+									"type": "file",
+									"name": "server.js",
+									"hash": "D28XppOCHjZ3Rr2O7IWPjhWx9ZDNMomdErvriowGAMU=",
+									"size": 2488
+								},
+								{
+									"type": "file",
+									"name": "sign.js",
+									"hash": "lmZWCn9P4YiOl6aOGCk6WFS1TYB9jjyRwT4Edh4ngnI=",
+									"size": 2135
+								}
+							]
+						},
+						{
+							"type": "file",
+							"name": "docker-compose.template.yml",
+							"hash": "YTN9pSmVvgrvrWzwmDLg8nSisqwbCnuvZs8/75JVNKk=",
+							"size": 477
+						},
+						{
+							"type": "file",
+							"name": "Dockerfile",
+							"hash": "7EnV0tzhQnZGnwHYA/UnY5B9yBodeHpES2jzmijr3Yg=",
+							"size": 478
+						},
+						{
+							"type": "file",
+							"name": "package.json",
+							"hash": "woEyePzOJqPWtgk89cUyepk8ZOfxTweF78xddfFjrh8=",
+							"size": 576
+						},
+						{
+							"type": "file",
+							"name": "README.md",
+							"hash": "rCYyqAIs4CK16VO4GitUmAPQyK3svpu4wwBqlmNI/eQ=",
+							"size": 1048
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "nginx-rtmp",
+					"files": [
+						{
+							"type": "file",
+							"name": "docker-compose.template.yml",
+							"hash": "IWl4lByP2xKaTN4EzNlAchSPpr4LjW7fuEPVODn+Fqc=",
+							"size": 370
+						},
+						{
+							"type": "file",
+							"name": "Dockerfile",
+							"hash": "dAjzGISDEeA2s9yKGxjlg+q5AKDeSzeSJuTSOT+cbZs=",
+							"size": 1906
+						},
+						{
+							"type": "file",
+							"name": "nginx.conf",
+							"hash": "UqfjOonGYtAJwryT2OmszvXMdyg5YiAbh3MjvLpaFtY=",
+							"size": 672
+						},
+						{
+							"type": "file",
+							"name": "README.md",
+							"hash": "PZ/KOw730BaE3VcJ58ee+yozDL415MTMLzTxSE+qrCY=",
+							"size": 948
+						},
+						{
+							"type": "file",
+							"name": "stat.xsl",
+							"hash": "V92Qjpm29UOgHiRaZhAEWMozl5tB5sQjvnehcW7fJlg=",
+							"size": 1232
+						}
+					]
+				},
+				{
+					"type": "directory",
+					"name": "demo",
+					"files": [
+						{
+							"type": "directory",
+							"name": "client-server-socket",
+							"files": [
+								{
+									"type": "directory",
+									"name": "server",
+									"files": [
+										{
+											"type": "file",
+											"name": "package.json",
+											"hash": "nETG5g54hIOqtWU5Zqugad2v3Nr+F1L37xmkb1Kn9YA=",
+											"size": 1069
+										},
+										{
+											"type": "file",
+											"name": "RtmpStreamer.js",
+											"hash": "8aOUR+5cQMru0+Qn8+1oDLyO2qe26ajsU0riZ6EEaJ4=",
+											"size": 2486
+										},
+										{
+											"type": "file",
+											"name": "server.js",
+											"hash": "CWiUIqiZ+dqpy6thMKVEs2dAAy3e+Xm96DN+7oDXTMg=",
+											"size": 5566
+										}
+									]
+								},
+								{
+									"type": "directory",
+									"name": "client",
+									"files": [
+										{
+											"type": "file",
+											"name": "client.js",
+											"hash": "7wFu/mJqu3Owu7mHaLvb4tbKvUv+arKtfNcz7yJ7a8s=",
+											"size": 6483
+										},
+										{
+											"type": "file",
+											"name": "index.html",
+											"hash": "djzfciZu6gqN4MRf+pgEoUMFieDeu4/AX7utOj0p0+8=",
+											"size": 2224
+										},
+										{
+											"type": "file",
+											"name": "logo.svg",
+											"hash": "70IwpIZK88UamAXpYuYwzz/dlujqoFGNm8O1bFBG6rA=",
+											"size": 1169
+										},
+										{
+											"type": "file",
+											"name": "style.css",
+											"hash": "wuYw/Ylp9jOzPkm1/KrRUS/RpFa7khAhbWHobwGrm38=",
+											"size": 3257
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "directory",
+							"name": "client-server-axios",
+							"files": [
+								{
+									"type": "directory",
+									"name": "server",
+									"files": [
+										{
+											"type": "file",
+											"name": "package.json",
+											"hash": "qUYGYzjE8TpdyoY42gxcEjUFRKCVdzimdIx2yHuEZc8=",
+											"size": 1018
+										},
+										{
+											"type": "file",
+											"name": "RtmpStreamer.js",
+											"hash": "fLjAKxxwYJ8RxsFd1V6+f6l0rKyWX8Fx32k31IzGfJQ=",
+											"size": 2392
+										},
+										{
+											"type": "file",
+											"name": "server.js",
+											"hash": "Uyr5oPMVRcj7eg4DFNQOIxhXtjxv7pSJMXVNX4mbxYQ=",
+											"size": 6046
+										}
+									]
+								},
+								{
+									"type": "directory",
+									"name": "client",
+									"files": [
+										{
+											"type": "file",
+											"name": "client.js",
+											"hash": "0qnrSLxziDd/K8wNhR2nX5+aKBduLEbX667LNuhowDw=",
+											"size": 8011
+										},
+										{
+											"type": "file",
+											"name": "index.html",
+											"hash": "SpdN5ti2fgq/2IRMKA+9SpI3PL1gyrKmM5ro5AgQqpU=",
+											"size": 2162
+										},
+										{
+											"type": "file",
+											"name": "logo.svg",
+											"hash": "70IwpIZK88UamAXpYuYwzz/dlujqoFGNm8O1bFBG6rA=",
+											"size": 1169
+										},
+										{
+											"type": "file",
+											"name": "style.css",
+											"hash": "wuYw/Ylp9jOzPkm1/KrRUS/RpFa7khAhbWHobwGrm38=",
+											"size": 3257
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "file",
+					"name": "README.md",
+					"hash": "35wUwlCRS+ud9WaUhalEN5P9xi8ud09/CmdsXnzWHwM=",
+					"size": 189
+				},
+				{
+					"type": "file",
+					"name": "rtmpStreaming.jpeg",
+					"hash": "LYDfJbfDPXbWrc+te/cURVDlxexMVr17MLQQH3/agCE=",
+					"size": 61671
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "tests",
+			"files": [
+				{
+					"type": "file",
+					"name": "test-OpenRedirect.js",
+					"hash": "XCvM1AUbw4jCL0Cx3pAEYNjTXeeDHBqW4nO6p6D6NRU=",
+					"size": 3874
+				},
+				{
+					"type": "file",
+					"name": "test-ServerAPI.js",
+					"hash": "U+Wk7g1Uli1e89BhmgL/9w3VsBr0yNiU+Y3ek4qoSN8=",
+					"size": 8812
+				},
+				{
+					"type": "file",
+					"name": "test-Validator.js",
+					"hash": "plddcGIdHjpaqVTsD7jvakazt4/ftNs1SjGKK0j0nZw=",
+					"size": 7194
+				},
+				{
+					"type": "file",
+					"name": "test-XSS.js",
+					"hash": "VM9td3cmqtjJrHbRHPtdwKeuKevcVs8XuekaNJbAHoc=",
+					"size": 10315
+				}
+			]
+		},
+		{
+			"type": "directory",
+			"name": "webhook",
+			"files": [
+				{
+					"type": "file",
+					"name": "package.json",
+					"hash": "wFJyI662guubPtdgs3hLcmxg39x8n+ELNSXXchzIqhA=",
+					"size": 404
+				},
+				{
+					"type": "file",
+					"name": "README.md",
+					"hash": "MtZTGYyAY5pl1t95u36CA16J7BhLPzaI4vFrpOg9HL0=",
+					"size": 843
+				},
+				{
+					"type": "file",
+					"name": "server.js",
+					"hash": "fBRn6g7X8j83vigcxjslSbd/aNbl76vsRZCSaht1Z7I=",
+					"size": 1033
+				},
+				{
+					"type": "file",
+					"name": "webhooks.png",
+					"hash": "Qu7e7Zm+9qpvFYosqmXljdX/4LdWiJXPjicdtUhIIR4=",
+					"size": 5505
+				}
+			]
+		},
+		{
+			"type": "file",
+			"name": ".env.template",
+			"hash": "sSx/S1JCDHMw4cRaSybnfNvFPd5I3xQc4CVsmSa7UV0=",
+			"size": 20301
+		},
+		{
+			"type": "file",
+			"name": ".gitignore",
+			"hash": "PgLjlZusL0l0lQ0Wbs65rg44+nd3MqqxlF65J2ZLZbo=",
+			"size": 212
+		},
+		{
+			"type": "file",
+			"name": ".prettierignore",
+			"hash": "3gDYjNZTSWogUEwiTO/7r9rEIWxVgFJWaIYBwli8ybU=",
+			"size": 18
+		},
+		{
+			"type": "file",
+			"name": ".prettierrc.js",
+			"hash": "QYfRWazR59JZOiNwBs3Youctjej35WsNx0TL/A/1XEE=",
+			"size": 125
+		},
+		{
+			"type": "file",
+			"name": "CODE_OF_CONDUCT.md",
+			"hash": "u5C+8mPinZVlIjR//150QXSkTaLKFKAbRMmvzq3wZa4=",
+			"size": 5366
+		},
+		{
+			"type": "file",
+			"name": "docker-compose.template.yml",
+			"hash": "4YafgDPErYc95nQMWu6hmxiq9uNznBrGY2KodS2iI44=",
+			"size": 800
+		},
+		{
+			"type": "file",
+			"name": "Dockerfile",
+			"hash": "3EwtDLuH1RhvOQ7qvkYkJDK95lkmufjnP0673lw2lTo=",
+			"size": 970
+		},
+		{
+			"type": "file",
+			"name": "install.sh",
+			"hash": "VqmoUsdCOyyVjzPAApaKDmvs3Ql5a/kIR2hVv0DswEs=",
+			"size": 3571
+		},
+		{
+			"type": "file",
+			"name": "LICENSE",
+			"hash": "3VUJ2Xs2LrSEay/DwXBvFjU/UKMOwiJl2zJsPRHEGro=",
+			"size": 34510
+		},
+		{
+			"type": "file",
+			"name": "package.json",
+			"hash": "3+q4lJ50FIWsRwCEq6G+f3GUtc6NF/pzzL3lS+PDAr8=",
+			"size": 4138
+		},
+		{
+			"type": "file",
+			"name": "README.md",
+			"hash": "FCl6OuX6PUGyAhrbiTOnA4gd2Bfxi1V5fK/w4BETW10=",
+			"size": 22577
+		},
+		{
+			"type": "file",
+			"name": "SECURITY.md",
+			"hash": "izuXNg5ikwWA+DEnbotmtBraIFBjlGvICuIOQ0auGrI=",
+			"size": 1638
+		},
+		{
+			"type": "file",
+			"name": "webpack.config.js",
+			"hash": "3uBUxx68OOQ0LV75wl4RTVyTy28i2HpBLMP+NNJ/lUA=",
+			"size": 601
+		}
+	],
+	"links": {
+		"stats": "https://data.jsdelivr.com/v1/stats/packages/gh/miroslavpejic85/mirotalksfu@main"
+	}
+}

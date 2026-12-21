@@ -73,7 +73,8 @@ import {
   startIncomingRingtone,
   stopCallTones,
 } from '@/lib/call-tones';
-import { captionBroadcaster, captionsSupported } from '@/lib/call-captions';
+import { CAPTION_LANGUAGES, type CaptionLanguage } from '@/lib/call-captions';
+import { useLiveCaptions } from '@/hooks/useLiveCaptions';
 
 /* ─── Types ─── */
 export type MiroCallType = 'audio' | 'video';
@@ -134,19 +135,9 @@ export interface MiroIncomingEvent {
   createdAt?: string;
 }
 
-/** Live voice caption (Feature: real-time bottom subtitles) — one line shown
- *  above the call controls; the last FINAL line auto-clears after 3.5s. */
-export interface MiroCaption {
-  callId: string;
-  senderId: string;
-  senderName: string;
-  text: string;
-  isFinal: boolean;
-  at: number;
-}
-
-/** How long a FINAL caption stays on screen before the line clears. */
-const CAPTION_FINAL_TTL_MS = 3_500;
+/** Live voice caption (Feature: real-time bottom subtitles) — re-exported
+ *  from the useLiveCaptions hook for backward-compatible page imports. */
+export type { MiroCaption } from '@/hooks/useLiveCaptions';
 
 const IDLE_STATE: MiroCallState = {
   status: 'idle',
@@ -267,53 +258,13 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const stateRef = useRef(state);
   useEffect(() => { stateRef.current = state; }, [state]);
 
-  /* ─── Feature: real-time voice subtitles (CC) ──
+  /* ─── Feature: real-time voice subtitles (CC) — useLiveCaptions hook ──
+     Resilient engine (speaker side) + 4s auto-clear display (receiver side).
      The LOCAL speaker's browser recognizes their own mic and relays JSON
      captions; every other participant receives `call:caption` over the
-     realtime socket and renders the bottom caption bar. Enabled by default. */
-  const [captionsEnabled, setCaptionsEnabled] = useState(true);
-  useEffect(() => { /* state tracked for the recognition lifecycle below */ }, [captionsEnabled]);
-  const [caption, setCaption] = useState<MiroCaption | null>(null);
-  const captionClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearCaptionTimer = useCallback(() => {
-    if (captionClearTimerRef.current) { clearTimeout(captionClearTimerRef.current); captionClearTimerRef.current = null; }
-  }, []);
-
-  const toggleCaptions = useCallback(() => {
-    setCaptionsEnabled(prev => !prev);
-  }, []);
-
-  /** Recipient side — a `call:caption` broadcast arrived over the socket. */
-  const handleCaptionEvent = useCallback((data: MiroCaption) => {
-    if (!data?.callId || !data.text) return;
-    const current = stateRef.current;
-    if (current.callId !== data.callId) return; // caption for another call
-    clearCaptionTimer();
-    setCaption({ ...data });
-    if (data.isFinal) {
-      captionClearTimerRef.current = setTimeout(() => {
-        setCaption(null);
-        captionClearTimerRef.current = null;
-      }, CAPTION_FINAL_TTL_MS);
-    }
-  }, [clearCaptionTimer]);
-
-  /* Speaker-side recognizer lifecycle — runs ONLY while connected with CC on. */
-  useEffect(() => {
-    if (state.status === 'connected' && captionsEnabled && state.callId) {
-      captionBroadcaster.start({
-        callId: state.callId,
-        roomId: state.roomId,
-        senderName: options.displayName,
-        // Mesh engine knows the in-app mic state; the SFU runs its own mic
-        // inside the iframe (unknown here) so its captions always broadcast.
-        isMicMuted: () => stateRef.current.provider === 'native_webrtc' && !stateRef.current.micOn,
-      });
-    } else {
-      captionBroadcaster.stop();
-    }
-    return () => { /* keep the singleton running across re-renders; stopped below on teardown */ };
-  }, [state.status, state.callId, state.roomId, state.provider, captionsEnabled, options.displayName]);
+     realtime socket and renders the bottom caption bar. Enabled by default
+     and NEVER dies silently (200ms auto-restart watchdog). */
+  const captions = useLiveCaptions({ callState: state, senderName: options.displayName });
 
   const optionsRef = useRef(options);
   useEffect(() => { optionsRef.current = options; }, [options]);
@@ -1371,8 +1322,6 @@ export function useMiroCall(options: UseMiroCallOptions) {
      server. sessionStorage keeps the snapshot so the next mount rejoins. */
   useEffect(() => () => {
     stopCallTones();
-    captionBroadcaster.stop();
-    clearCaptionTimer();
     clearPoll();
     clearRingPoll();
     clearMiroStatusPoll();
@@ -1380,7 +1329,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     peersRef.current.clear();
     localStreamRef.current?.getTracks().forEach(t => t.stop());
     screenStreamRef.current?.getTracks().forEach(t => t.stop());
-  }, [clearPoll, clearRingPoll, clearMiroStatusPoll, clearCaptionTimer]);
+  }, [clearPoll, clearRingPoll, clearMiroStatusPoll]);
 
   return {
     state,
@@ -1396,12 +1345,14 @@ export function useMiroCall(options: UseMiroCallOptions) {
     handleSocketAccepted,
     handleSocketRejected,
     handleSocketEnded,
-    // Voice captions (CC)
-    captionsEnabled,
-    captionsSupported: captionsSupported(),
-    toggleCaptions,
-    caption,
-    handleCaptionEvent,
+    // Voice captions (CC) — resilient live subtitles via useLiveCaptions
+    captionsEnabled: captions.captionsEnabled,
+    captionsSupported: captions.captionsSupported,
+    toggleCaptions: captions.toggleCaptions,
+    caption: captions.caption,
+    handleCaptionEvent: captions.handleCaptionEvent,
+    captionLang: captions.captionLang,
+    setCaptionLang: captions.setCaptionLang,
   };
 }
 
@@ -1525,6 +1476,31 @@ function ControlButton({
   );
 }
 
+/** Caption language selector — compact dark dropdown beside the CC button.
+ *  Switching restarts the recognizer live (useLiveCaptions → setLang). */
+function CaptionLanguageSelect({
+  value, onChange,
+}: {
+  value: CaptionLanguage;
+  onChange: (lang: CaptionLanguage) => void;
+}) {
+  return (
+    <select
+      value={value}
+      onChange={(e) => onChange(e.target.value as CaptionLanguage)}
+      title="Caption language"
+      aria-label="Caption language"
+      className="h-12 cursor-pointer rounded-full border-0 bg-white/10 px-3 text-sm font-medium text-white shadow-lg outline-none transition-all hover:bg-white/20 focus:ring-2 focus:ring-[#5B3FD4]"
+    >
+      {CAPTION_LANGUAGES.map((l) => (
+        <option key={l.value} value={l.value} className="bg-[#1C1826] text-white">
+          {l.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 /**
  * Full-screen call overlay — incoming ring, waiting room, and the live mesh
  * grid with mic / camera / screen-share / captions / hang-up controls.
@@ -1603,21 +1579,26 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
           {/* CC toggle lives in the top chrome for SFU calls (the SFU's own
               toolbar owns the bottom of the screen there). */}
           {miroMode && (isConnecting || meetingActive) && controller.captionsSupported && (
-            <button
-              type="button"
-              onClick={controller.toggleCaptions}
-              title={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
-              aria-label={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
-              aria-pressed={controller.captionsEnabled}
-              className={`flex h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold transition-all ${
-                controller.captionsEnabled
-                  ? 'bg-[#5B3FD4] text-white shadow-lg hover:bg-[#4C35B8]'
-                  : 'bg-white/10 text-white hover:bg-white/20'
-              }`}
-            >
-              <TbSubtitles className="h-5 w-5" />
-              <span className="hidden md:inline">CC</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={controller.toggleCaptions}
+                title={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+                aria-label={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+                aria-pressed={controller.captionsEnabled}
+                className={`flex h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold transition-all ${
+                  controller.captionsEnabled
+                    ? 'bg-[#5B3FD4] text-white shadow-lg hover:bg-[#4C35B8]'
+                    : 'bg-white/10 text-white hover:bg-white/20'
+                }`}
+              >
+                <TbSubtitles className="h-5 w-5" />
+                <span className="hidden md:inline">CC</span>
+              </button>
+              {controller.captionsEnabled && (
+                <CaptionLanguageSelect value={controller.captionLang} onChange={controller.setCaptionLang} />
+              )}
+            </>
           )}
           <button
             type="button"
@@ -1714,17 +1695,21 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
         </div>
       ) : null}
 
-      {/* Live voice captions — sleek non-intrusive line above the controls.
-          Rendered for BOTH engines (mesh grid or SFU iframe) and dismissed
-          automatically 3.5s after the speaker's final fragment. */}
+      {/* Live voice captions — high-contrast, readable subtitle pill pinned
+          above the controls (spec: bottom 85px, z-index 9999, dark translucent
+          background, crisp white text, max 2 lines). Rendered for BOTH engines
+          (mesh grid or SFU iframe); shows `Speaker Name: <text>` updating live
+          word-by-word and auto-clears 4s after the speaker's final fragment. */}
       {meetingActive && controller.caption && controller.caption.text && (
         <div
-          className="pointer-events-none fixed bottom-[84px] left-1/2 z-[25] max-w-[70vw] -translate-x-1/2 rounded-lg bg-[rgba(15,23,42,0.82)] px-[18px] py-2 text-center text-[15px] leading-snug text-white shadow-xl backdrop-blur-sm"
+          className="pointer-events-none fixed bottom-[85px] left-1/2 z-[9999] max-w-[min(88vw,720px)] -translate-x-1/2 rounded-xl bg-[rgba(10,15,28,0.88)] px-[20px] py-2.5 text-center text-[16px] font-medium leading-snug tracking-[0.01em] text-white shadow-[0_8px_32px_rgba(0,0,0,0.45)] backdrop-blur-md"
           role="status"
           aria-live="polite"
         >
-          <strong className="font-semibold text-white">{controller.caption.senderName}:</strong>{' '}
-          <span className={controller.caption.isFinal ? 'opacity-100' : 'opacity-85 italic'}>{controller.caption.text}</span>
+          <span className="line-clamp-2">
+            <strong className="font-bold text-white">{controller.caption.senderName}:</strong>{' '}
+            <span className={controller.caption.isFinal ? 'text-white' : 'text-white/85 italic'}>{controller.caption.text}</span>
+          </span>
         </div>
       )}
 
@@ -1815,6 +1800,9 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
             >
               <TbSubtitles className={`h-5 w-5 ${controller.captionsEnabled ? 'text-white' : 'text-white/70'}`} />
             </ControlButton>
+          )}
+          {controller.captionsSupported && controller.captionsEnabled && (
+            <CaptionLanguageSelect value={controller.captionLang} onChange={controller.setCaptionLang} />
           )}
           <ControlButton
             onClick={() => controller.endCall()}

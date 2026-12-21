@@ -1,0 +1,784 @@
+     1→     1→'use client';
+     2→     2→
+     3→     3→/**
+     4→     4→ * JitsiCall — reusable audio/video/group calling for the HRMS chat, powered by
+     5→     5→ * the FREE public Jitsi Meet (meet.jit.si) through its external iframe API.
+     6→     6→ * Replaces both the old WebRTC peer hook and the Google Meet integration.
+     7→     7→ *
+     8→     8→ * ARCHITECTURE (Vercel-safe, multi-instance)
+     9→     9→ *   ─ Signaling is DB-authoritative REST:
+    10→    10→ *       POST   /api/collaboration/chat/calls           initiate
+    11→    11→ *       GET    /api/collaboration/chat/calls/incoming  poll ringing calls
+    12→    12→ *       GET    /api/collaboration/chat/calls/[id]      poll call status
+    13→    13→ *       POST   /api/collaboration/chat/calls/[id]/accept | reject | end
+    14→    14→ *   ─ The Jitsi room name is generated SERVER-SIDE from crypto.randomBytes and
+    15→    15→ *     stored on CallLog. Both parties receive the SAME room only through those
+    16→    16→ *     authenticated, membership-checked endpoints — no client-side room
+    17→    17→ *     generation, no secrets in the bundle.
+    18→    18→ *   ─ Socket events (call:incoming / accepted / rejected / ended) are a
+    19→    19→ *     best-effort INSTANT layer routed in from the chat page's existing
+    20→    20→ *     realtime connection; when no socket service is available (plain Vercel)
+    21→    21→ *     polling covers everything, so calls still work end to end.
+    22→    22→ *
+    23→    23→ * SECURITY NOTES (public meet.jit.si limitations, documented honestly)
+    24→    24→ *   - meet.jit.si has no room-level authentication: possession of the room
+    25→    25→ *     name grants join access. Mitigation = the name is 192 bits of server
+    26→    26→ *     entropy, never rendered in chat UI, never logged client-side, and only
+    27→    27→ *     delivered to verified call participants.
+    28→    28→ *   - App-level authorization (who may initiate/accept/reject/end) is fully
+    29→    29→ *     enforced by the API layer against the JWT.
+    30→    30→ *   - Migration path to hard rooms: run self-hosted Jitsi (or JaaS) with
+    31→    31→ *     signed JWT tokens — swap JITSI_BASE/APP_ID in the calls API and add the
+    32→    32→ *     token field to the JitsiMeetExternalAPI options below. No UI changes
+    33→    33→ *     would be required.
+    34→    34→ */
+    35→    35→
+    36→    36→import { useCallback, useEffect, useRef, useState } from 'react';
+    37→    37→import {
+    38→    38→  TbPhoneOff, TbMicrophone, TbMicrophoneOff,
+    39→    39→  TbVideo, TbVideoOff, TbDeviceDesktopShare,
+    40→    40→  TbPhoneIncoming, TbPhoneCalling, TbCheck,
+    41→    41→} from 'react-icons/tb';
+    42→    42→import toast from 'react-hot-toast';
+    43→    43→
+    44→    44→/* ─── Jitsi endpoints (free public instance) ─── */
+    45→    45→const JITSI_DOMAIN = 'meet.jit.si';
+    46→    46→const JITSI_SCRIPT = 'https://meet.jit.si/external_api.js';
+    47→    47→
+    48→    48→/* ─── Types ─── */
+    49→    49→export type JitsiCallType = 'audio' | 'video';
+    50→    50→
+    51→    51→export interface JitsiCallState {
+    52→    52→  status: 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
+    53→    53→  callId: string | null;
+    54→    54→  roomId: string | null;
+    55→    55→  callType: JitsiCallType;
+    56→    56→  /** true when THIS user started the call (vs receiving it) */
+    57→    57→  isInitiator: boolean;
+    58→    58→  /** Name/avatar of the OTHER side — callee name when calling, caller name when receiving */
+    59→    59→  peerName: string;
+    60→    60→  peerAvatar: string | null;
+    61→    61→  peerId: string | null;
+    62→    62→  isMuted: boolean;
+    63→    63→  isVideoOff: boolean;
+    64→    64→  isScreenSharing: boolean;
+    65→    65→  /** epoch ms when the conference was actually joined (duration timer) */
+    66→    66→  connectedAt: number | null;
+    67→    67→  /** number of remote participants currently in the Jitsi room */
+    68→    68→  remoteParticipants: number;
+    69→    69→}
+    70→    70→
+    71→    71→export interface JitsiIncomingEvent {
+    72→    72→  callId: string;
+    73→    73→  callerId: string;
+    74→    74→  callerName: string;
+    75→    75→  callerAvatar: string | null;
+    76→    76→  callType: 'audio' | 'video';
+    77→    77→  roomId: string;
+    78→    78→  meetingUrl?: string;
+    79→    79→  createdAt?: string;
+    80→    80→}
+    81→    81→
+    82→    82→const IDLE_STATE: JitsiCallState = {
+    83→    83→  status: 'idle',
+    84→    84→  callId: null,
+    85→    85→  roomId: null,
+    86→    86→  callType: 'audio',
+    87→    87→  isInitiator: false,
+    88→    88→  peerName: '',
+    89→    89→  peerAvatar: null,
+    90→    90→  peerId: null,
+    91→    91→  isMuted: false,
+    92→    92→  isVideoOff: false,
+    93→    93→  isScreenSharing: false,
+    94→    94→  connectedAt: null,
+    95→    95→  remoteParticipants: 0,
+    96→    96→};
+    97→    97→
+    98→    98→/** Ringing timeout — mirrors RINGING_TTL_MS on the API. */
+    99→    99→const RING_TIMEOUT_MS = 45_000;
+   100→   100→
+   101→   101→interface JitsiApi {
+   102→   102→  dispose: () => void;
+   103→   103→  executeCommand: (name: string, ...args: unknown[]) => void;
+   104→   104→  addListener: (event: string, handler: (payload?: unknown) => void) => void;
+   105→   105→  removeListener: (event: string, handler: (payload?: unknown) => void) => void;
+   106→   106→  getNumberOfParticipants: () => number;
+   107→   107→}
+   108→   108→
+   109→   109→declare global {
+   110→   110→  interface Window {
+   111→   111→    JitsiMeetExternalAPI?: new (domain: string, options: Record<string, unknown>) => JitsiApi;
+   112→   112→  }
+   113→   113→}
+   114→   114→
+   115→   115→/** Dynamically load the Jitsi external API script exactly once. */
+   116→   116→function loadJitsiScript(): Promise<void> {
+   117→   117→  if (typeof window === 'undefined') return Promise.reject(new Error('SSR'));
+   118→   118→  if (window.JitsiMeetExternalAPI) return Promise.resolve();
+   119→   119→  return new Promise((resolve, reject) => {
+   120→   120→    const existing = document.querySelector<HTMLScriptElement>(`script[src="${JITSI_SCRIPT}"]`);
+   121→   121→    if (existing) {
+   122→   122→      existing.addEventListener('load', () => resolve(), { once: true });
+   123→   123→      existing.addEventListener('error', () => reject(new Error('Failed to load Jitsi Meet')), { once: true });
+   124→   124→      return;
+   125→   125→    }
+   126→   126→    const script = document.createElement('script');
+   127→   127→    script.src = JITSI_SCRIPT;
+   128→   128→    script.async = true;
+   129→   129→    script.onload = () => resolve();
+   130→   130→    script.onerror = () => reject(new Error('Failed to load Jitsi Meet. Check your internet connection.'));
+   131→   131→    document.head.appendChild(script);
+   132→   132→  });
+   133→   133→}
+   134→   134→
+   135→   135→function roomNameFromMeetingUrl(meetingUrl: string | null | undefined): string | null {
+   136→   136→  if (!meetingUrl) return null;
+   137→   137→  try {
+   138→   138→    const url = new URL(meetingUrl);
+   139→   139→    const seg = url.pathname.replace(/^\/+/, '');
+   140→   140→    return seg || null;
+   141→   141→  } catch {
+   142→   142→    return null;
+   143→   143→  }
+   144→   144→}
+   145→   145→
+   146→   146→function getAuthHeaders(): HeadersInit {
+   147→   147→  const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+   148→   148→  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+   149→   149→}
+   150→   150→
+   151→   151→/* ══════════════════════════ useJitsiCall hook ══════════════════════════ */
+   152→   152→
+   153→   153→export interface UseJitsiCallOptions {
+   154→   154→  /** Display name shown inside the Jitsi meeting (employee full name). */
+   155→   155→  displayName: string;
+   156→   156→  /** Fired when a call reaches a terminal state — page refetches call history. */
+   157→   157→  onFinalized?: (info: { callId: string; roomId: string | null; status: string }) => void;
+   158→   158→}
+   159→   159→
+   160→   160→export function useJitsiCall(options: UseJitsiCallOptions) {
+   161→   161→  const [state, setState] = useState<JitsiCallState>(IDLE_STATE);
+   162→   162→  const stateRef = useRef(state);
+   163→   163→  useEffect(() => { stateRef.current = state; }, [state]);
+   164→   164→
+   165→   165→  const apiRef = useRef<JitsiApi | null>(null);
+   166→   166→  // DOM node of the overlay's meeting area — the overlay registers its own
+   167→   167→  // local ref through registerContainer() below; the hook only reads it at
+   168→   168→  // CALL time inside mountJitsi (never during render).
+   169→   169→  const containerNodeRef = useRef<HTMLDivElement | null>(null);
+   170→   170→  const registerContainer = useCallback((node: HTMLDivElement | null) => {
+   171→   171→    containerNodeRef.current = node;
+   172→   172→  }, []);
+   173→   173→  const statusPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+   174→   174→  const ringPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+   175→   175→  const optionsRef = useRef(options);
+   176→   176→  useEffect(() => { optionsRef.current = options; }, [options]);
+   177→   177→
+   178→   178→  /** Tear down the Jitsi iframe. Safe to call multiple times. */
+   179→   179→  const disposeJitsi = useCallback(() => {
+   180→   180→    const api = apiRef.current;
+   181→   181→    apiRef.current = null;
+   182→   182→    if (api) {
+   183→   183→      try { api.dispose(); } catch { /* already gone */ }
+   184→   184→    }
+   185→   185→  }, []);
+   186→   186→
+   187→   187→  /** POST /end (best-effort) — used both for explicit hangs up and teardowns. */
+   188→   188→  const finalizeOnServer = useCallback((callId: string) => {
+   189→   189→    void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
+   190→   190→      method: 'POST',
+   191→   191→      headers: getAuthHeaders(),
+   192→   192→      body: JSON.stringify({}),
+   193→   193→      // keepalive lets the request survive the tab/iframe teardown moment
+   194→   194→      keepalive: true,
+   195→   195→    }).then(r => r.json()).then((d: { status?: string }) => {
+   196→   196→      optionsRef.current.onFinalized?.({
+   197→   197→        callId,
+   198→   198→        roomId: stateRef.current.roomId,
+   199→   199→        status: d.status || 'ended',
+   200→   200→      });
+   201→   201→    }).catch(() => {
+   202→   202→      optionsRef.current.onFinalized?.({ callId, roomId: stateRef.current.roomId, status: 'ended' });
+   203→   203→    });
+   204→   204→  }, []);
+   205→   205→
+   206→   206→  const clearStatusPoll = useCallback(() => {
+   207→   207→    if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
+   208→   208→  }, []);
+   209→   209→  const clearRingPoll = useCallback(() => {
+   210→   210→    if (ringPollRef.current) { clearInterval(ringPollRef.current); ringPollRef.current = null; }
+   211→   211→  }, []);
+   212→   212→
+   213→   213→  /** Reset to idle and release every resource (meeting + timers). */
+   214→   214→  const resetToIdle = useCallback((finalInfo?: { callId: string; status: string }) => {
+   215→   215→    clearStatusPoll();
+   216→   216→    clearRingPoll();
+   217→   217→    disposeJitsi();
+   218→   218→    const prevRoom = stateRef.current.roomId;
+   219→   219→    const prevCallId = stateRef.current.callId;
+   220→   220→    setState(IDLE_STATE);
+   221→   221→    if (finalInfo || prevCallId) {
+   222→   222→      optionsRef.current.onFinalized?.({
+   223→   223→        callId: finalInfo?.callId || prevCallId || '',
+   224→   224→        roomId: prevRoom,
+   225→   225→        status: finalInfo?.status || 'ended',
+   226→   226→      });
+   227→   227→    }
+   228→   228→  }, [clearStatusPoll, clearRingPoll, disposeJitsi]);
+   229→   229→
+   230→   230→  /* ─── Mount the Jitsi conference into the overlay container ─── */
+   231→   231→  const mountJitsi = useCallback(async (roomName: string, callType: JitsiCallType) => {
+   232→   232→    try {
+   233→   233→      await loadJitsiScript();
+   234→   234→      const JitsiApi = window.JitsiMeetExternalAPI;
+   235→   235→      if (!JitsiApi) throw new Error('Jitsi Meet API unavailable');
+   236→   236→      // Wait briefly for the overlay container — the callback-ref assignment
+   237→   237→      // can lag one render behind the status change that opened the overlay.
+   238→   238→      for (let i = 0; i < 20 && !containerNodeRef.current; i++) {
+   239→   239→        await new Promise(resolve => setTimeout(resolve, 50));
+   240→   240→      }
+   241→   241→      const parentNode = containerNodeRef.current;
+   242→   242→      if (!parentNode) return;
+   243→   243→
+   244→   244→      disposeJitsi();
+   245→   245→      const api = new JitsiApi(JITSI_DOMAIN, {
+   246→   246→        roomName,
+   247→   247→        parentNode,
+   248→   248→        width: '100%',
+   249→   249→        height: '100%',
+   250→   250→        displayName: optionsRef.current.displayName || undefined,
+   251→   251→        lang: 'en',
+   252→   252→        configOverwrite: {
+   253→   253→          // Our own overlay handles accept/end — skip Jitsi's prejoin screen.
+   254→   254→          prejoinConfig: { enabled: false },
+   255→   255→          // No Jitsi-side invites/links (app enforces who may join).
+   256→   256→          disableInviteFunctions: true,
+   257→   257→          doNotStoreRoom: true,
+   258→   258→          disableDeepLinking: true,
+   259→   259→          startWithVideoMuted: callType === 'video' ? false : true,
+   260→   260→          // Minimal toolbar — mic/camera/share inside Jitsi stay in sync with
+   261→   261→          // our overlay buttons via the status listeners below.
+   262→   262→          toolbarButtons: ['microphone', 'camera', 'desktop', 'fullscreen', 'tileview'],
+   263→   263→          // Keep the free instance lightweight for 1:1/voice HR calls.
+   264→   264→          p2p: { enabled: true },
+   265→   265→        },
+   266→   266→        interfaceConfigOverwrite: {
+   267→   267→          SHOW_JITSI_WATERMARK: false,
+   268→   268→          SHOW_WATERMARK_FOR_GUESTS: false,
+   269→   269→          SHOW_POWERED_BY: false,
+   270→   270→        },
+   271→   271→      });
+   272→   272→      apiRef.current = api;
+   273→   273→
+   274→   274→      api.addListener('videoConferenceJoined', () => {
+   275→   275→        setState(prev => ({ ...prev, status: 'connected', connectedAt: Date.now() }));
+   276→   276→        clearStatusPoll();
+   277→   277→        clearRingPoll();
+   278→   278→      });
+   279→   279→      api.addListener('videoConferenceLeft', () => {
+   280→   280→        // User left via Jitsi's own UI → finalize everything.
+   281→   281→        const callId = stateRef.current.callId;
+   282→   282→        disposeJitsi();
+   283→   283→        if (callId) finalizeOnServer(callId);
+   284→   284→        clearStatusPoll();
+   285→   285→        clearRingPoll();
+   286→   286→        setState(IDLE_STATE);
+   287→   287→      });
+   288→   288→      api.addListener('readyToClose', () => {
+   289→   289→        disposeJitsi();
+   290→   290→      });
+   291→   291→      api.addListener('participantJoined', () => {
+   292→   292→        setState(prev => ({ ...prev, remoteParticipants: apiRef.current ? apiRef.current.getNumberOfParticipants() - 1 : 0 }));
+   293→   293→      });
+   294→   294→      api.addListener('participantLeft', () => {
+   295→   295→        setState(prev => ({ ...prev, remoteParticipants: apiRef.current ? apiRef.current.getNumberOfParticipants() - 1 : 0 }));
+   296→   296→      });
+   297→   297→      api.addListener('audioMuteStatusChanged', ((e: { muted: boolean }) => {
+   298→   298→        setState(prev => ({ ...prev, isMuted: !!e?.muted }));
+   299→   299→      }) as (payload?: unknown) => void);
+   300→   300→      api.addListener('videoMuteStatusChanged', ((e: { muted: boolean }) => {
+   301→   301→        setState(prev => ({ ...prev, isVideoOff: !!e?.muted }));
+   302→   302→      }) as (payload?: unknown) => void);
+   303→   303→      api.addListener('screenSharingStatusChanged', ((e: { on: boolean }) => {
+   304→   304→        setState(prev => ({ ...prev, isScreenSharing: !!e?.on }));
+   305→   305→      }) as (payload?: unknown) => void);
+   306→   306→    } catch (err) {
+   307→   307→      toast.error(err instanceof Error ? err.message : 'Could not start the meeting');
+   308→   308→      const callId = stateRef.current.callId;
+   309→   309→      if (callId) finalizeOnServer(callId);
+   310→   310→      setState(IDLE_STATE);
+   311→   311→    }
+   312→   312→  }, [disposeJitsi, clearStatusPoll, clearRingPoll, finalizeOnServer]);
+   313→   313→
+   314→   314→  /* ─── Actions ─── */
+   315→   315→
+   316→   316→  /** Caller side — create the call via REST, join Jitsi immediately. */
+   317→   317→  const startCall = useCallback(async (params: {
+   318→   318→    roomId: string;
+   319→   319→    callType: JitsiCallType;
+   320→   320→    peerName: string;
+   321→   321→    peerAvatar?: string | null;
+   322→   322→    peerId?: string;
+   323→   323→  }) => {
+   324→   324→    if (stateRef.current.status !== 'idle') {
+   325→   325→      toast.error('You are already in a call');
+   326→   326→      return;
+   327→   327→    }
+   328→   328→    setState({
+   329→   329→      ...IDLE_STATE,
+   330→   330→      status: 'calling',
+   331→   331→      roomId: params.roomId,
+   332→   332→      callType: params.callType,
+   333→   333→      isInitiator: true,
+   334→   334→      peerName: params.peerName,
+   335→   335→      peerAvatar: params.peerAvatar || null,
+   336→   336→      peerId: params.peerId || null,
+   337→   337→    });
+   338→   338→    try {
+   339→   339→      const r = await fetch('/api/collaboration/chat/calls', {
+   340→   340→        method: 'POST',
+   341→   341→        headers: getAuthHeaders(),
+   342→   342→        body: JSON.stringify({ roomId: params.roomId, callType: params.callType }),
+   343→   343→      });
+   344→   344→      const d = await r.json();
+   345→   345→      if (!r.ok) throw new Error(d.error || 'Failed to start the call');
+   346→   346→      const call = d.call as { id: string; meetingUrl: string; roomName: string; callType: JitsiCallType };
+   347→   347→      setState(prev => ({
+   348→   348→        ...prev,
+   349→   349→        callId: call.id,
+   350→   350→        // The Jitsi room name comes from the server (unchangeable by client)
+   351→   351→        // and is delivered only through this authenticated response.
+   352→   352→        roomId: prev.roomId,
+   353→   353→      }));
+   354→   354→      const roomName = call.roomName || roomNameFromMeetingUrl(call.meetingUrl);
+   355→   355→      if (!roomName) throw new Error('Invalid meeting room');
+   356→   356→      // Caller joins the meeting right away — the callee's ring UI runs in
+   357→   357→      // parallel; acceptance simply drops them into the same room.
+   358→   358→      await mountJitsi(roomName, call.callType);
+   359→   359→
+   360→   360→      // Fallback status poll (works without any socket): watch for answered /
+   361→   361→      // rejected / missed while we ring.
+   362→   362→      clearStatusPoll();
+   363→   363→      const startedAt = Date.now();
+   364→   364→      statusPollRef.current = setInterval(async () => {
+   365→   365→        const callId = stateRef.current.callId;
+   366→   366→        if (!callId) return;
+   367→   367→        // Local ring timeout — matches the server's ringing window.
+   368→   368→        if (Date.now() - startedAt > RING_TIMEOUT_MS && stateRef.current.status !== 'connected') {
+   369→   369→          toast.error('No answer');
+   370→   370→          finalizeOnServer(callId);
+   371→   371→          resetToIdle({ callId, status: 'missed' });
+   372→   372→          return;
+   373→   373→        }
+   374→   374→        try {
+   375→   375→          const res = await fetch(`/api/collaboration/chat/calls/${callId}`, { headers: getAuthHeaders() });
+   376→   376→          if (!res.ok) return;
+   377→   377→          const data = await res.json();
+   378→   378→          const st = data?.call?.status;
+   379→   379→          if (st === 'answered' && stateRef.current.status !== 'connected') {
+   380→   380→            setState(prev => ({ ...prev, status: 'connected', connectedAt: Date.now() }));
+   381→   381→            clearStatusPoll();
+   382→   382→          } else if (st === 'rejected') {
+   383→   383→            toast('Call declined');
+   384→   384→            resetToIdle({ callId, status: 'rejected' });
+   385→   385→          } else if (st === 'missed' || st === 'completed' || st === 'failed') {
+   386→   386→            resetToIdle({ callId, status: st });
+   387→   387→          }
+   388→   388→        } catch { /* transient network errors — next tick retries */ }
+   389→   389→      }, 3000);
+   390→   390→    } catch (err) {
+   391→   391→      toast.error(err instanceof Error ? err.message : 'Failed to start the call');
+   392→   392→      setState(IDLE_STATE);
+   393→   393→    }
+   394→   394→  }, [mountJitsi, clearStatusPoll, finalizeOnServer, resetToIdle]);
+   395→   395→
+   396→   396→  /** Callee side — accept a ringing call, join the server-provided room. */
+   397→   397→  const acceptCall = useCallback(async () => {
+   398→   398→    const current = stateRef.current;
+   399→   399→    if (!current.callId || current.isInitiator) return;
+   400→   400→    setState(prev => ({ ...prev, status: 'connecting' }));
+   401→   401→    try {
+   402→   402→      const r = await fetch(`/api/collaboration/chat/calls/${current.callId}/accept`, {
+   403→   403→        method: 'POST',
+   404→   404→        headers: getAuthHeaders(),
+   405→   405→        body: JSON.stringify({}),
+   406→   406→      });
+   407→   407→      const d = await r.json();
+   408→   408→      if (!r.ok) throw new Error(d.error || 'Failed to accept');
+   409→   409→      const call = d.call as { meetingUrl: string; callType: JitsiCallType };
+   410→   410→      const roomName = roomNameFromMeetingUrl(call.meetingUrl);
+   411→   411→      if (!roomName) throw new Error('Invalid meeting room');
+   412→   412→      await mountJitsi(roomName, call.callType);
+   413→   413→    } catch (err) {
+   414→   414→      toast.error(err instanceof Error ? err.message : 'Failed to accept the call');
+   415→   415→      resetToIdle({ callId: current.callId, status: 'failed' });
+   416→   416→    }
+   417→   417→  }, [mountJitsi, resetToIdle]);
+   418→   418→
+   419→   419→  /** Callee side — decline a ringing call. */
+   420→   420→  const rejectCall = useCallback(async () => {
+   421→   421→    const current = stateRef.current;
+   422→   422→    if (!current.callId || current.isInitiator) return;
+   423→   423→    try {
+   424→   424→      await fetch(`/api/collaboration/chat/calls/${current.callId}/reject`, {
+   425→   425→        method: 'POST',
+   426→   426→        headers: getAuthHeaders(),
+   427→   427→        body: JSON.stringify({}),
+   428→   428→      });
+   429→   429→    } catch { /* finalize locally regardless */ }
+   430→   430→    resetToIdle({ callId: current.callId, status: 'rejected' });
+   431→   431→  }, [resetToIdle]);
+   432→   432→
+   433→   433→  /** Either side — hang up (also fires when Jitsi's own Leave is used). */
+   434→   434→  const endCall = useCallback(() => {
+   435→   435→    const current = stateRef.current;
+   436→   436→    const callId = current.callId;
+   437→   437→    disposeJitsi();
+   438→   438→    clearStatusPoll();
+   439→   439→    clearRingPoll();
+   440→   440→    setState(IDLE_STATE);
+   441→   441→    if (callId) finalizeOnServer(callId);
+   442→   442→  }, [disposeJitsi, clearStatusPoll, clearRingPoll, finalizeOnServer]);
+   443→   443→
+   444→   444→  /* ─── In-meeting controls (synced with Jitsi's own toolbar listeners) ─── */
+   445→   445→  const toggleMute = useCallback(() => {
+   446→   446→    apiRef.current?.executeCommand('toggleAudio');
+   447→   447→    setState(prev => ({ ...prev, isMuted: !prev.isMuted }));
+   448→   448→  }, []);
+   449→   449→  const toggleVideo = useCallback(() => {
+   450→   450→    apiRef.current?.executeCommand('toggleVideo');
+   451→   451→    setState(prev => ({ ...prev, isVideoOff: !prev.isVideoOff }));
+   452→   452→  }, []);
+   453→   453→  const toggleScreenShare = useCallback(() => {
+   454→   454→    apiRef.current?.executeCommand('toggleShareScreen');
+   455→   455→  }, []);
+   456→   456→
+   457→   457→  /* ─── Socket-event handlers (routed in from the page's realtime hook) ─── */
+   458→   458→  const handleSocketIncoming = useCallback((data: JitsiIncomingEvent) => {
+   459→   459→    const current = stateRef.current;
+   460→   460→    if (current.status !== 'idle') return; // already busy in another call
+   461→   461→    if (!data?.callId || data.callerId === undefined) return;
+   462→   462→    setState({
+   463→   463→      ...IDLE_STATE,
+   464→   464→      status: 'ringing',
+   465→   465→      callId: data.callId,
+   466→   466→      roomId: data.roomId || null,
+   467→   467→      callType: data.callType === 'video' ? 'video' : 'audio',
+   468→   468→      isInitiator: false,
+   469→   469→      peerName: data.callerName || 'Unknown',
+   470→   470→      peerAvatar: data.callerAvatar || null,
+   471→   471→      peerId: data.callerId,
+   472→   472→    });
+   473→   473→  }, []);
+   474→   474→
+   475→   475→  const handleSocketAccepted = useCallback((data: { callId: string; acceptedById?: string }) => {
+   476→   476→    if (!data?.callId) return;
+   477→   477→    const current = stateRef.current;
+   478→   478→    if (current.callId !== data.callId || !current.isInitiator) return;
+   479→   479→    setState(prev => ({ ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }));
+   480→   480→    clearStatusPoll();
+   481→   481→  }, [clearStatusPoll]);
+   482→   482→
+   483→   483→  const handleSocketRejected = useCallback((data: { callId: string }) => {
+   484→   484→    if (!data?.callId) return;
+   485→   485→    const current = stateRef.current;
+   486→   486→    if (current.callId !== data.callId || !current.isInitiator) return;
+   487→   487→    toast('Call declined');
+   488→   488→    resetToIdle({ callId: data.callId, status: 'rejected' });
+   489→   489→  }, [resetToIdle]);
+   490→   490→
+   491→   491→  const handleSocketEnded = useCallback((data: { callId: string; reason?: string }) => {
+   492→   492→    if (!data?.callId) return;
+   493→   493→    const current = stateRef.current;
+   494→   494→    if (current.callId !== data.callId) return;
+   495→   495→    if (current.isInitiator && current.status === 'calling') {
+   496→   496→      // Callee declined/cancelled before answering.
+   497→   497→      toast('Call declined');
+   498→   498→    } else if (current.status === 'connected' || current.status === 'connecting') {
+   499→   499→      toast('Call ended');
+   500→   500→    }
+   501→   501→    resetToIdle({ callId: data.callId, status: data.reason || 'ended' });
+   502→   502→  }, [resetToIdle]);
+   503→   503→
+   504→   504→  /* ─── Fallback poll for INCOMING calls (no socket required) ───
+   505→   505→     Runs only while idle; socket delivery makes it a harmless no-op. */
+   506→   506→  useEffect(() => {
+   507→   507→    ringPollRef.current = setInterval(async () => {
+   508→   508→      if (stateRef.current.status !== 'idle') return;
+   509→   509→      try {
+   510→   510→        const r = await fetch('/api/collaboration/chat/calls/incoming', { headers: getAuthHeaders() });
+   511→   511→        if (!r.ok) return;
+   512→   512→        const d = await r.json();
+   513→   513→        const incoming = d?.calls?.[0];
+   514→   514→        if (incoming) handleSocketIncoming(incoming);
+   515→   515→      } catch { /* offline — retry next tick */ }
+   516→   516→    }, 7000);
+   517→   517→    return () => { if (ringPollRef.current) clearInterval(ringPollRef.current); ringPollRef.current = null; };
+   518→   518→  }, [handleSocketIncoming]);
+   519→   519→
+   520→   520→  /* ─── Ring timeout safety net: an incoming call that stays unanswered past
+   521→   521→     the server's ringing window auto-dismisses (the /end call finalizes it
+   522→   522→     as MISSED in the DB so call history stays truthful even if the caller's
+   523→   523→     tab crashed before it could cancel). */
+   524→   524→  useEffect(() => {
+   525→   525→    if (state.status !== 'ringing') return;
+   526→   526→    const t = setTimeout(() => {
+   527→   527→      if (stateRef.current.status === 'ringing') {
+   528→   528→        toast('Missed call');
+   529→   529→        endCall();
+   530→   530→      }
+   531→   531→    }, RING_TIMEOUT_MS + 3000);
+   532→   532→    return () => clearTimeout(t);
+   533→   533→  }, [state.status, endCall]);
+   534→   534→
+   535→   535→  /* ─── Unmount safety: hang up + release the meeting ─── */
+   536→   536→  useEffect(() => () => {
+   537→   537→    const callId = stateRef.current.callId;
+   538→   538→    disposeJitsi();
+   539→   539→    clearStatusPoll();
+   540→   540→    clearRingPoll();
+   541→   541→    if (callId) {
+   542→   542→      void fetch(`/api/collaboration/chat/calls/${callId}/end`, {
+   543→   543→        method: 'POST',
+   544→   544→        headers: getAuthHeaders(),
+   545→   545→        body: JSON.stringify({}),
+   546→   546→        keepalive: true,
+   547→   547→      }).catch(() => null);
+   548→   548→    }
+   549→   549→  }, [disposeJitsi, clearStatusPoll, clearRingPoll]);
+   550→   550→
+   551→   551→  return {
+   552→   552→    state,
+   553→   553→    registerContainer,
+   554→   554→    startCall,
+   555→   555→    acceptCall,
+   556→   556→    rejectCall,
+   557→   557→    endCall,
+   558→   558→    toggleMute,
+   559→   559→    toggleVideo,
+   560→   560→    toggleScreenShare,
+   561→   561→    handleSocketIncoming,
+   562→   562→    handleSocketAccepted,
+   563→   563→    handleSocketRejected,
+   564→   564→    handleSocketEnded,
+   565→   565→  };
+   566→   566→}
+   567→   567→
+   568→   568→export type JitsiCallController = ReturnType<typeof useJitsiCall>;
+   569→   569→
+   570→   570→/* ══════════════════════════ Overlay UI ══════════════════════════ */
+   571→   571→
+   572→   572→function DurationBadge({ connectedAt }: { connectedAt: number | null }) {
+   573→   573→  const [now, setNow] = useState<number | null>(null);
+   574→   574→  useEffect(() => {
+   575→   575→    if (!connectedAt) return;
+   576→   576→    const t = setInterval(() => setNow(Date.now()), 1000);
+   577→   577→    return () => clearInterval(t);
+   578→   578→  }, [connectedAt]);
+   579→   579→  if (!connectedAt) return null;
+   580→   580→  const seconds = now ? Math.max(0, Math.floor((now - connectedAt) / 1000)) : 0;
+   581→   581→  const mm = Math.floor(seconds / 60).toString().padStart(2, '0');
+   582→   582→  const ss = (seconds % 60).toString().padStart(2, '0');
+   583→   583→  return <span className="text-sm font-medium tabular-nums text-white/80">{mm}:{ss}</span>;
+   584→   584→}
+   585→   585→
+   586→   586→function PeerAvatar({ name, avatar, peerId }: { name: string; avatar: string | null; peerId: string | null }) {
+   587→   587→  const src = avatar && (avatar.startsWith('http') || avatar.startsWith('/') || avatar.startsWith('data:')) ? avatar : null;
+   588→   588→  if (src) {
+   589→   589→    // eslint-disable-next-line @next/next/no-img-element -- same-origin authorized photo endpoint
+   590→   590→    return <img src={src} alt={name} className="h-24 w-24 rounded-full object-cover shadow-2xl ring-4 ring-white/10" />;
+   591→   591→  }
+   592→   592→  const initials = name.split(/\s+/).map(w => w[0]).filter(Boolean).slice(0, 2).join('').toUpperCase() || '?';
+   593→   593→  return (
+   594→   594→    <div className="flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#5B3FD4] shadow-2xl ring-4 ring-white/10" data-employee={peerId || ''}>
+   595→   595→      <span className="text-2xl font-bold text-white">{initials}</span>
+   596→   596→    </div>
+   597→   597→  );
+   598→   598→}
+   599→   599→
+   600→   600→/**
+   601→   601→ * Full-screen call overlay — ringing / calling / in-meeting chrome.
+   602→   602→ * The Jitsi meeting iframe mounts inside the node the overlay registers via
+   603→   603→ * `controller.registerContainer` (video area); everything around it (identity,
+   604→   604→ * duration, controls) is HRMS-styled.
+   605→   605→ */
+   606→   606→export function JitsiCallOverlay({ controller }: { controller: JitsiCallController }) {
+   607→   607→  const { state } = controller;
+   608→   608→  // Register this component's meeting-area node with the call hook (the hook
+   609→   609→  // mounts the Jitsi iframe into it once a call starts).
+   610→   610→  const meetingAreaRef = useRef<HTMLDivElement | null>(null);
+   611→   611→  const registerContainer = controller.registerContainer;
+   612→   612→  useEffect(() => {
+   613→   613→    registerContainer(meetingAreaRef.current);
+   614→   614→    return () => registerContainer(null);
+   615→   615→    // Re-register whenever the call status changes: the meeting-area div is
+   616→   616→    // only committed once a call opens the overlay, and unmounts again when
+   617→   617→    // the overlay returns to the ringing (no iframe) view.
+   618→   618→  }, [registerContainer, state.status]);
+   619→   619→
+   620→   620→  if (state.status === 'idle') return null;
+   621→   621→
+   622→   622→  const isIncoming = state.status === 'ringing' && !state.isInitiator;
+   623→   623→  const isRingingOut = state.status === 'calling' && state.isInitiator;
+   624→   624→  const showJitsiArea = state.status !== 'ringing'; // meeting visible once joined/connecting
+   625→   625→  const meetingActive = state.status === 'connected';
+   626→   626→
+   627→   627→  const statusLine = isIncoming
+   628→   628→    ? `Incoming ${state.callType} call`
+   629→   629→    : isRingingOut
+   630→   630→      ? 'Ringing…'
+   631→   631→      : state.status === 'connecting'
+   632→   632→        ? 'Connecting…'
+   633→   633→        : meetingActive
+   634→   634→          ? (state.callType === 'video' ? 'Video call in progress' : 'Audio call in progress')
+   635→   635→          : '';
+   636→   636→
+   637→   637→  return (
+   638→   638→    <div className="fixed inset-0 z-[100] flex flex-col bg-[#16131F]" role="dialog" aria-label={`${state.callType} call with ${state.peerName}`}>
+   639→   639→      {/* Jitsi meeting iframe container (behind the chrome) */}
+   640→   640→      {showJitsiArea && (
+   641→   641→        <div
+   642→   642→          ref={meetingAreaRef}
+   643→   643→          className={`absolute inset-0 ${meetingActive || state.status === 'connecting' ? '' : 'opacity-0'}`}
+   644→   644→          aria-label="Meeting area"
+   645→   645→        />
+   646→   646→      )}
+   647→   647→
+   648→   648→      {/* Top chrome — who + status + duration */}
+   649→   649→      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-4 py-3 sm:px-6 sm:py-4">
+   650→   650→        <div className="flex min-w-0 items-center gap-3">
+   651→   651→          <div className="h-10 w-10 shrink-0 [&>div]:!h-10 [&>div]:!w-10 [&>div]:!ring-0 [&>div>span]:!text-sm [&>img]:!h-10 [&>img]:!w-10 [&>img]:!ring-0">
+   652→   652→            <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
+   653→   653→          </div>
+   654→   654→          <div className="min-w-0">
+   655→   655→            <p className="truncate text-sm font-semibold text-white sm:text-base">{state.peerName}</p>
+   656→   656→            <p className="text-xs text-white/70">{statusLine}</p>
+   657→   657→          </div>
+   658→   658→        </div>
+   659→   659→        <div className="flex items-center gap-3 pr-1">
+   660→   660→          <DurationBadge connectedAt={state.connectedAt} />
+   661→   661→          {meetingActive && state.remoteParticipants > 0 && (
+   662→   662→            <span className="rounded-full bg-white/10 px-2 py-0.5 text-xs text-white/80">
+   663→   663→              {state.remoteParticipants} participant{state.remoteParticipants !== 1 ? 's' : ''}
+   664→   664→            </span>
+   665→   665→          )}
+   666→   666→        </div>
+   667→   667→      </div>
+   668→   668→
+   669→   669→      {/* Incoming call center card */}
+   670→   670→      {isIncoming && (
+   671→   671→        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-6 px-6 text-center">
+   672→   672→          <div className="relative">
+   673→   673→            <span className="absolute inset-0 animate-ping rounded-full bg-[#5B3FD4]/40" aria-hidden="true" />
+   674→   674→            <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
+   675→   675→          </div>
+   676→   676→          <div>
+   677→   677→            <p className="text-2xl font-bold text-white">{state.peerName}</p>
+   678→   678→            <p className="mt-1 flex items-center justify-center gap-2 text-sm text-white/70">
+   679→   679→              <TbPhoneIncoming className="h-4 w-4" />
+   680→   680→              Incoming {state.callType === 'video' ? 'video' : 'audio'} call
+   681→   681→            </p>
+   682→   682→          </div>
+   683→   683→        </div>
+   684→   684→      )}
+   685→   685→
+   686→   686→      {/* Outgoing ringing center card */}
+   687→   687→      {isRingingOut && (
+   688→   688→        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-6 px-6 text-center">
+   689→   689→          <PeerAvatar name={state.peerName} avatar={state.peerAvatar} peerId={state.peerId} />
+   690→   690→          <div>
+   691→   691→            <p className="text-2xl font-bold text-white">{state.peerName}</p>
+   692→   692→            <p className="mt-1 flex items-center justify-center gap-2 text-sm text-white/70">
+   693→   693→              <TbPhoneCalling className="h-4 w-4 animate-pulse" />
+   694→   694→              Calling…
+   695→   695→            </p>
+   696→   696→          </div>
+   697→   697→        </div>
+   698→   698→      )}
+   699→   699→
+   700→   700→      {/* Bottom control bar */}
+   701→   701→      <div className="absolute inset-x-0 bottom-0 z-30 flex items-center justify-center gap-3 bg-gradient-to-t from-black/70 to-transparent px-4 pb-6 pt-8 sm:gap-4">
+   702→   702→        {/* Accept / Reject — incoming */}
+   703→   703→        {isIncoming && (
+   704→   704→          <>
+   705→   705→            <button
+   706→   706→              type="button"
+   707→   707→              onClick={() => controller.acceptCall()}
+   708→   708→              className="flex h-14 w-14 items-center justify-center rounded-full bg-green-500 text-white shadow-lg transition-transform hover:scale-105 hover:bg-green-600"
+   709→   709→              title="Accept call"
+   710→   710→              aria-label="Accept call"
+   711→   711→            >
+   712→   712→              <TbPhoneIncoming className="h-6 w-6" />
+   713→   713→            </button>
+   714→   714→            <button
+   715→   715→              type="button"
+   716→   716→              onClick={() => controller.rejectCall()}
+   717→   717→              className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-transform hover:scale-105 hover:bg-red-600"
+   718→   718→              title="Decline call"
+   719→   719→              aria-label="Decline call"
+   720→   720→            >
+   721→   721→              <TbPhoneOff className="h-6 w-6" />
+   722→   722→            </button>
+   723→   723→          </>
+   724→   724→        )}
+   725→   725→
+   726→   726→        {/* Mute / Camera / Share / End — active call */}
+   727→   727→        {(isRingingOut || state.status === 'connected' || state.status === 'connecting') && (
+   728→   728→          <>
+   729→   729→            <button
+   730→   730→              type="button"
+   731→   731→              onClick={() => controller.toggleMute()}
+   732→   732→              className={`flex h-14 w-14 items-center justify-center rounded-full shadow-lg transition-all hover:scale-105 ${
+   733→   733→                state.isMuted ? 'bg-red-500 hover:bg-red-600' : 'bg-white/15 text-white hover:bg-white/25'
+   734→   734→              }`}
+   735→   735→              title={state.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+   736→   736→              aria-label={state.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+   737→   737→            >
+   738→   738→              {state.isMuted ? <TbMicrophoneOff className="h-6 w-6" /> : <TbMicrophone className="h-6 w-6" />}
+   739→   739→            </button>
+   740→   740→
+   741→   741→            {state.callType === 'video' && (
+   742→   742→              <button
+   743→   743→                type="button"
+   744→   744→                onClick={() => controller.toggleVideo()}
+   745→   745→                className={`flex h-14 w-14 items-center justify-center rounded-full shadow-lg transition-all hover:scale-105 ${
+   746→   746→                  state.isVideoOff ? 'bg-red-500 hover:bg-red-600' : 'bg-white/15 text-white hover:bg-white/25'
+   747→   747→                }`}
+   748→   748→                title={state.isVideoOff ? 'Turn on camera' : 'Turn off camera'}
+   749→   749→                aria-label={state.isVideoOff ? 'Turn on camera' : 'Turn off camera'}
+   750→   750→              >
+   751→   751→                {state.isVideoOff ? <TbVideoOff className="h-6 w-6" /> : <TbVideo className="h-6 w-6" />}
+   752→   752→              </button>
+   753→   753→            )}
+   754→   754→
+   755→   755→            {state.callType === 'video' && (
+   756→   756→              <button
+   757→   757→                type="button"
+   758→   758→                onClick={() => controller.toggleScreenShare()}
+   759→   759→                className={`flex h-14 w-14 items-center justify-center rounded-full shadow-lg transition-all hover:scale-105 ${
+   760→   760→                  state.isScreenSharing ? 'bg-[#5B3FD4] text-white' : 'bg-white/15 text-white hover:bg-white/25'
+   761→   761→                }`}
+   762→   762→                title={state.isScreenSharing ? 'Stop sharing screen' : 'Share screen'}
+   763→   763→                aria-label={state.isScreenSharing ? 'Stop sharing screen' : 'Share screen'}
+   764→   764→              >
+   765→   765→                {state.isScreenSharing ? <TbCheck className="h-6 w-6" /> : <TbDeviceDesktopShare className="h-6 w-6" />}
+   766→   766→              </button>
+   767→   767→            )}
+   768→   768→
+   769→   769→            <button
+   770→   770→              type="button"
+   771→   771→              onClick={() => controller.endCall()}
+   772→   772→              className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-transform hover:scale-105 hover:bg-red-600"
+   773→   773→              title="End call"
+   774→   774→              aria-label="End call"
+   775→   775→            >
+   776→   776→              <TbPhoneOff className="h-6 w-6" />
+   777→   777→            </button>
+   778→   778→          </>
+   779→   779→        )}
+   780→   780→      </div>
+   781→   781→    </div>
+   782→   782→  );
+   783→   783→}
+   784→   784→

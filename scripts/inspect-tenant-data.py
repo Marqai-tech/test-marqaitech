@@ -7,7 +7,7 @@ import psycopg2
 
 POOLER_HOST = 'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech'
 DB_USER = 'neondb_owner'
-DB_PASSWORD = 'npg_pxZd8woKe4WB'
+DB_PASSWORD = 'REDACTED-pw-see-env'
 
 def get_conn(dbname):
     return psycopg2.connect(

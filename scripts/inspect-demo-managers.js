@@ -3,7 +3,7 @@
  * Shows every employee's current reporting manager + user role linkage.
  */
 const { neon } = require('@neondatabase/serverless');
-const sql = neon('postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require');
+const sql = neon('postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require');
 
 async function main() {
   const rows = await sql`

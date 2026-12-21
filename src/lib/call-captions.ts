@@ -1,5 +1,6 @@
 /**
- * Call captions — low-latency client-side speech-to-text broadcaster.
+ * Call captions — low-latency client-side speech-to-text broadcaster
+ * (Feature: live voice subtitles that NEVER stop or miss speech).
  *
  * ARCHITECTURE (per spec — no server ASR):
  *   Each SPEAKER's browser runs the Web Speech API
@@ -12,15 +13,27 @@
  *             └─ every other participant's socket renders the caption bar
  *
  *   Recognition runs ONLY while the call overlay is live and the user has
- *   CC enabled. Interim results are throttled (≥ 1 update / 900 ms) so the
- *   API relay carries at most ~1 request per second per speaker; FINAL
- *   results always go out immediately.
+ *   CC enabled. Interim results are throttled (~600 ms) so the API relay
+ *   carries at most ~1.6 requests per second per speaker; FINAL results
+ *   always go out immediately.
+ *
+ * RESILIENT AUTO-RESTART WATCHDOG (root-cause fix — recognition must never
+ * die silently):
+ *   Chrome ends the recognizer after every pause / `no-speech` timeout and
+ *   after network hiccups. The `onend` handler therefore RE-SPAWNS the
+ *   engine (200ms backoff, wrapped in try/catch) whenever the session is
+ *   still live: call connected + CC enabled + mic unmuted. Transient
+ *   errors — `no-speech`, `aborted`, `network` — are logged and ignored;
+ *   ONLY permission-type failures (`not-allowed`, `service-not-allowed`,
+ *   `audio-capture`) hard-stop the caption engine.
+ *
+ * LANGUAGE SELECTOR:
+ *   `setLang()` switches the recognizer (en-US default, en-IN / en-GB /
+ *   hi-IN supported); the choice persists in localStorage per browser.
  *
  * AUTOPLAY/PERMISSION NOTES:
  *   - SpeechRecognition reuses the mic permission the call already holds.
- *   - Chrome stops the recognizer after silence; `onend` restarts it while
- *     the session is active (guarded against throw-loops).
- *   - `not-allowed` / `service-not-allowed` errors hard-stop the session.
+ *   - `start()` throws when a session is already running — guarded.
  */
 
 export interface CaptionBroadcastParams {
@@ -39,6 +52,7 @@ interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
+  maxAlternatives?: number;
   start(): void;
   stop(): void;
   abort(): void;
@@ -60,8 +74,50 @@ export function captionsSupported(): boolean {
   return getRecognitionCtor() !== null;
 }
 
-const INTERIM_THROTTLE_MS = 900;
+/* ─── Language selector (persisted per browser) ─── */
+
+const LANG_STORAGE_KEY = 'tb3x_caption_lang';
+
+export const CAPTION_LANGUAGES = [
+  { value: 'en-US', label: 'English (US)' },
+  { value: 'en-IN', label: 'English (India)' },
+  { value: 'en-GB', label: 'English (UK)' },
+  { value: 'hi-IN', label: 'हिन्दी (Hindi)' },
+] as const;
+
+export type CaptionLanguage = (typeof CAPTION_LANGUAGES)[number]['value'];
+
+export function getStoredCaptionLang(): CaptionLanguage {
+  if (typeof window === 'undefined') return 'en-US';
+  try {
+    const stored = localStorage.getItem(LANG_STORAGE_KEY);
+    if (stored && CAPTION_LANGUAGES.some(l => l.value === stored)) return stored as CaptionLanguage;
+  } catch { /* private mode */ }
+  return 'en-US';
+}
+
+function storeCaptionLang(lang: CaptionLanguage): void {
+  try {
+    localStorage.setItem(LANG_STORAGE_KEY, lang);
+  } catch { /* private mode */ }
+}
+
+/** Persist the caption language choice (called by the useLiveCaptions hook). */
+export function setStoredCaptionLang(lang: CaptionLanguage): void {
+  storeCaptionLang(lang);
+}
+
+const INTERIM_THROTTLE_MS = 600;
 const MAX_TEXT_LEN = 600;
+/** Auto-restart backoff — short enough that speech right after a pause is
+ *  captured, long enough to avoid throw-loops. (Spec: 200ms.) */
+const RESTART_BACKOFF_MS = 200;
+
+/** Errors that mean the recognizer genuinely cannot run anymore. Everything
+ *  else — `no-speech`, `aborted`, `network`, `language-not-supported` — is
+ *  TRANSIENT by design: ignored here, and the `onend` watchdog respawns the
+ *  engine so captions never stop or miss speech. */
+const FATAL_ERRORS = new Set(['not-allowed', 'service-not-allowed', 'audio-capture']);
 
 class CaptionBroadcaster {
   private rec: SpeechRecognitionLike | null = null;
@@ -69,14 +125,27 @@ class CaptionBroadcaster {
   private params: CaptionBroadcastParams | null = null;
   private lastSentAt = 0;
   private lastText = '';
-  private wantRestart = false;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private lang: CaptionLanguage = 'en-US';
 
   get running(): boolean {
     return this.active;
   }
 
+  get language(): CaptionLanguage {
+    return this.lang;
+  }
+
   start(params: CaptionBroadcastParams): void {
-    if (!captionsSupported() || this.active) return;
+    if (!captionsSupported()) return;
+    this.lang = getStoredCaptionLang();
+    if (this.active) {
+      // Already active — refresh params; if the recognizer was suppressed
+      // (mic was muted) self-heal by respawning it now.
+      this.params = params;
+      if (!this.rec && !this.restartTimer) this.spawn();
+      return;
+    }
     this.params = params;
     this.active = true;
     this.lastText = '';
@@ -85,7 +154,10 @@ class CaptionBroadcaster {
 
   stop(): void {
     this.active = false;
-    this.wantRestart = false;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     try {
       this.rec?.abort();
     } catch { /* already dead */ }
@@ -94,39 +166,85 @@ class CaptionBroadcaster {
     this.lastText = '';
   }
 
+  /** Switch the recognizer language mid-call (restarts the engine live). */
+  setLang(lang: CaptionLanguage): void {
+    if (!CAPTION_LANGUAGES.some(l => l.value === lang)) return;
+    const changed = lang !== this.lang;
+    this.lang = lang;
+    storeCaptionLang(lang);
+    if (changed && this.active) {
+      // Kill the current recognizer; the onend watchdog respawns with the
+      // new language immediately.
+      try { this.rec?.abort(); } catch { /* already dead */ }
+    }
+  }
+
+  /**
+   * Watchdog nudge — call after mic UNMUTE (or any state change) so a
+   * recognizer that was suppressed while muted comes back instantly.
+   */
+  restartIfNeeded(): void {
+    if (!this.active || this.rec || this.restartTimer) return;
+    this.spawn();
+  }
+
+  private micAllowed(): boolean {
+    // SFU mode reports `undefined` (mic lives inside the iframe) → allowed.
+    return this.params ? !this.params.isMicMuted?.() : false;
+  }
+
+  private scheduleRestart(): void {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      this.spawn();
+    }, RESTART_BACKOFF_MS);
+  }
+
   private spawn(): void {
     const Ctor = getRecognitionCtor();
     if (!Ctor || !this.active) return;
+    // Muted speakers do not hold a recognizer — restartIfNeeded() brings it
+    // back the moment they unmute (spec: isCallActive && isMicUnmuted && CC).
+    if (!this.micAllowed()) {
+      this.rec = null;
+      return;
+    }
+    if (this.rec) return; // a live session is already running
     try {
       const rec = new Ctor();
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+      rec.maxAlternatives = 1;
+      rec.lang = this.lang;
       this.rec = rec;
 
       rec.onresult = (event) => this.onResult(event);
       rec.onerror = (event) => {
-        // Hard-stop only on permission-type failures; silence/network hiccups
-        // are handled by the onend restart below.
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        if (FATAL_ERRORS.has(event.error)) {
+          // Permission revoked / mic gone — hard-stop the caption engine.
           this.stop();
+          return;
         }
+        // Transient (no-speech / aborted / network) — ignored here; the
+        // onend watchdog below respawns the engine.
       };
       rec.onend = () => {
-        // Chrome ends the session after pauses — restart while the user is
-        // still in a live call with CC on (small delay avoids throw-loops).
-        if (this.active && this.wantRestart) {
-          setTimeout(() => this.spawn(), 350);
+        this.rec = null;
+        // AUTO-RESTART WATCHDOG: Chrome ends the session after every pause.
+        // While the user is still in a live call with CC on and mic open,
+        // immediately respawn (200ms backoff, try/catch-guarded) so captions
+        // never die silently.
+        if (this.active && this.micAllowed()) {
+          this.scheduleRestart();
         }
       };
 
-      this.wantRestart = true;
       rec.start();
     } catch {
       // start() throws when a session is already running — retry shortly.
-      setTimeout(() => {
-        if (this.active && !this.rec) this.spawn();
-      }, 500);
+      this.rec = null;
+      this.scheduleRestart();
     }
   }
 
@@ -136,7 +254,7 @@ class CaptionBroadcaster {
   }): void {
     if (!this.active || !this.params) return;
     // Muted speakers must not broadcast (mesh engine knows its mic state).
-    if (this.params.isMicMuted?.()) return;
+    if (!this.micAllowed()) return;
 
     let interim = '';
     let final = '';

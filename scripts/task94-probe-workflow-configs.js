@@ -1,7 +1,7 @@
 /** Task 94 — probe EmployeeWorkflowConfig + LeaveType pattern in CURRENT demo tenant DB */
 const { Client } = require('pg');
 async function main() {
-  const d = new Client({ connectionString: 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require' });
+  const d = new Client({ connectionString: 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require' });
   await d.connect();
   const cols = await d.query(`SELECT column_name, is_nullable, column_default FROM information_schema.columns WHERE table_name='EmployeeWorkflowConfig' AND table_schema='public' ORDER BY ordinal_position`);
   console.log('=== EmployeeWorkflowConfig columns ===');

@@ -7,7 +7,7 @@ import pg from 'pg';
 
 const conn = new pg.Client({
   host: 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech',
-  user: 'neondb_owner', password: 'npg_pxZd8woKe4WB',
+  user: 'neondb_owner', password: 'REDACTED-pw-see-env',
   database: 'tenant_3boxes-hrms-demo', ssl: { rejectUnauthorized: false },
 });
 await conn.connect();

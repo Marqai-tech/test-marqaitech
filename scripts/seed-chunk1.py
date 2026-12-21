@@ -2,7 +2,7 @@
 """Seed chunk 1: employees, dependents, qualifications, experiences, skills, timesheets, payroll, promotions, separations, incidents, clients, vendors, OKRs"""
 import psycopg2, random, uuid, sys
 from datetime import datetime, timedelta, date
-conn = psycopg2.connect(host='ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech', dbname='tenant_demo', user='neondb_owner', password='npg_pxZd8woKe4WB', sslmode='require', connect_timeout=30)
+conn = psycopg2.connect(host='ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech', dbname='tenant_demo', user='neondb_owner', password='REDACTED-pw-see-env', sslmode='require', connect_timeout=30)
 conn.autocommit = True
 cur = conn.cursor()
 cur.execute('SELECT id FROM "Employee"'); emp_ids = [e[0] for e in cur.fetchall()]

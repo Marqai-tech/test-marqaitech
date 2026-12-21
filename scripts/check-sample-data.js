@@ -1,5 +1,5 @@
 const { Pool } = require('@neondatabase/serverless');
-const pool = new Pool({ connectionString: 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require' });
+const pool = new Pool({ connectionString: 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require' });
 
 async function main() {
   // Get marqaitechgroup tenant info

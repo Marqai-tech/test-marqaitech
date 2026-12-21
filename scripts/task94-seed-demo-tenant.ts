@@ -11,8 +11,8 @@ import { Client as PgClient } from 'pg';
 import bcrypt from 'bcryptjs';
 
 const TENANT_ID = 'cmmv6dqf67b59441b7cf77ceb2';
-const DEMO_URL = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require';
-const CLONE_URL = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
+const DEMO_URL = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require';
+const CLONE_URL = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
 
 const db = new PrismaClient({ adapter: new PrismaNeon({ connectionString: DEMO_URL }) });
 
@@ -83,7 +83,7 @@ async function main() {
     plan: 'enterprise', status: 'active', country: 'IN', currency: 'INR', timezone: 'Asia/Kolkata',
     language: 'en', baseCurrency: 'INR', maxCompaniesAllowed: 10, aiFeedbackEnabled: true, talentPoolCrossCompanyEnabled: true,
   } });
-  const POOLER = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require&connect_timeout=10';
+  const POOLER = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require&connect_timeout=10';
   await (db as any).tenantDatabase.create({ data: { id: `td-${TENANT_ID}`, tenantId: TENANT_ID, connectionString: POOLER, directUrl: POOLER.replace('&connect_timeout=10', ''), databaseName: 'tenant_demo', isActive: true } });
   console.log('✓ Tenant + TenantDatabase mirror rows');
 

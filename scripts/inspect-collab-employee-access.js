@@ -19,7 +19,7 @@ const { neon } = require('@neondatabase/serverless');
 
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
 const USER = 'neondb_owner';
-const PASS = 'npg_pxZd8woKe4WB';
+const PASS = 'REDACTED-pw-see-env';
 const PLATFORM_CS = `postgresql://${USER}:${PASS}@${HOST}/neondb?sslmode=require`;
 const DEMO_SLUG = '3boxes-hrms-demo';
 const DEMO_DB = `tenant_${DEMO_SLUG}`;

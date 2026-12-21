@@ -40,7 +40,7 @@ const LIVE_DB = {
   host: '52.72.123.251',  // direct IPv4 (Neon endpoint)
   database: 'tenant_marqaitechgroup',
   user: 'neondb_owner',
-  password: 'npg_pxZd8woKe4WB',
+  password: 'REDACTED-pw-see-env',
   ssl: { rejectUnauthorized: false, servername: 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech' },
   connectionTimeout: 60000,
 };

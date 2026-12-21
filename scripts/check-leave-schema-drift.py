@@ -4,7 +4,7 @@ import psycopg2, re
 
 HOST = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 TENANT_DB = "tenant_3boxes-hrms-demo"
 
 SCHEMA = "/home/z/my-project/prisma/schema.prisma"

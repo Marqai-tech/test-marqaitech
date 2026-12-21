@@ -18,7 +18,7 @@ import crypto from 'crypto';
 
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
 const USER = 'neondb_owner';
-const PASS = 'npg_pxZd8woKe4WB';
+const PASS = 'REDACTED-pw-see-env';
 const DB = 'neondb'; // ← PLATFORM DB (shared-mode tenants live here)
 
 const DAY = 24 * 60 * 60 * 1000;

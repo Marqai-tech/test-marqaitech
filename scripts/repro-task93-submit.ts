@@ -3,7 +3,7 @@
  * Runs the REAL lib code (dispatchProbationEvent → dispatchNotification)
  * against the demo tenant DB with full console visibility.
  */
-process.env.DATABASE_URL = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+process.env.DATABASE_URL = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 
 async function main() {
   const { getPlatformDb, getDbForTenantById } = await import('../src/lib/tenant-db');

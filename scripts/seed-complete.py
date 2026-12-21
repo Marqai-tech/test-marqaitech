@@ -5,9 +5,9 @@ from datetime import date
 
 POOLER = 'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech'
 OWNER_USER = 'neondb_owner'
-OWNER_PWD = 'npg_pxZd8woKe4WB'
+OWNER_PWD = 'REDACTED-pw-see-env'
 ACCESS_USER = 'tenant_access'
-ACCESS_PWD = 'npg_CNPkcted1B5p'
+ACCESS_PWD = 'REDACTED-pw-see-env'
 PLATFORM = 'neondb'
 DEMO = 'tenant_demo'
 MARQAI = 'tenant_marqaitechgroup'

@@ -66,10 +66,14 @@ function markOnline(employeeId: string, socketId: string) {
     onlineUsers.set(employeeId, new Set());
   }
   onlineUsers.get(employeeId)!.add(socketId);
-  // Presence transition semantics — broadcast `user:online` only when the
-  // user's FIRST tab/device connects (0 → 1), not on every tab.
+  // Presence transition semantics — broadcast only when the user's FIRST
+  // tab/device connects (0 → 1), not on every tab. Two event names are
+  // emitted for the same fact:
+  //   `user:online`     — legacy wire format (plain employeeId string)
+  //   `presence:update` — canonical { userId, status } object
   if (wasOffline) {
     io.emit('user:online', employeeId);
+    io.emit('presence:update', { userId: employeeId, status: 'online' });
   }
 }
 
@@ -81,8 +85,10 @@ function markOffline(employeeId: string, socketId: string) {
       onlineUsers.delete(employeeId);
       const lastSeenAt = new Date().toISOString();
       // Last tab closed / internet dropped (heartbeat timeout) → red dot for
-      // everyone. Fires ONLY on the → 0 transition.
+      // everyone. Fires ONLY on the → 0 transition. (Legacy `user:offline`
+      // plus the canonical `presence:update` { userId, status } shape.)
       io.emit('user:offline', { employeeId, lastSeenAt });
+      io.emit('presence:update', { userId: employeeId, status: 'offline', lastSeenAt });
     }
   }
 }
@@ -154,7 +160,7 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, delivered: true }));
-    } catch (err) {
+    } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Invalid JSON' }));
     }
@@ -200,12 +206,16 @@ io.on('connection', (socket: Socket) => {
 
   // ─── Presence: mark online ───
   markOnline(myEmployeeId, socket.id);
-  // Send the list of ALL currently online users to the newly connected user
-  // (so they know who was already online before they connected)
+  // Send the FULL array of currently-online employeeIds to the newly connected
+  // user so their UI immediately shows everyone who is online — INCLUDING
+  // themselves (their own socket was added above). Two event names:
+  //   `online:list`    — legacy wire format (plain array)
+  //   `presence:init`  — canonical initial snapshot
   const onlineList = Array.from(onlineUsers.keys());
   socket.emit('online:list', onlineList);
-  // NOTE: the user:online broadcast itself now lives inside markOnline() —
-  // it fires ONLY on the 0 → 1 transition (first tab/device), not per tab.
+  socket.emit('presence:init', onlineList);
+  // NOTE: the user:online / presence:update broadcasts live inside markOnline()
+  // — they fire ONLY on the 0 → 1 transition (first tab/device), not per tab.
   console.log(`[chat-realtime] User connected: ${myEmployeeId} (${onlineUsers.size} online)`);
 
   // ─── Join a chat room ───

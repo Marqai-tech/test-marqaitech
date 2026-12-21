@@ -4,7 +4,7 @@
  * Steps: superadmin login → POST /api/tenants → POST /api/tenant-database/provision → test → list.
  */
 const BASE = 'https://nexus-hrms-mu.vercel.app';
-const POOLER_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require&connect_timeout=10';
+const POOLER_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require&connect_timeout=10';
 
 async function main() {
   // 1. super admin login

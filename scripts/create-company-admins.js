@@ -19,7 +19,7 @@ const COMPANY_ADMINS = [
   { email: 'admin@3boxestechnologies.com', name: 'Admin - 3 BOXES TECH', firstName: 'Admin', lastName: '3 BOXES TECH', companyCode: '3BT' },
 ];
 
-const CONNECTION_STRING = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?uselibpqcompat=true&sslmode=require';
+const CONNECTION_STRING = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?uselibpqcompat=true&sslmode=require';
 
 async function main() {
   const client = new Client({ connectionString: CONNECTION_STRING });

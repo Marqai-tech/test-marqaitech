@@ -69,3 +69,8 @@ download/
 # env EXAMPLES are tracked (only real secrets are ignored)
 !.env.example
 !mirotalk/.env.example
+
+# Local env — secrets only (Neon URL, VAPID keys)
+.env
+*.log
+.zscripts/dev.pid

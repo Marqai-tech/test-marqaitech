@@ -12,7 +12,7 @@ from collections import defaultdict
 DB_HOST = 'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech'
 DB_NAME = 'tenant_demo'
 DB_USER = 'neondb_owner'
-DB_PASS = 'npg_pxZd8woKe4WB'
+DB_PASS = 'REDACTED-pw-see-env'
 
 def cuid():
     return 'sd_' + uuid.uuid4().hex[:20]

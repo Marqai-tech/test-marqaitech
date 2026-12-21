@@ -196,7 +196,7 @@ export default function CreateEmployeePage() {
                   <PbTd>
                     {r.hired
                       ? <div>
-                          <div className="text-xs font-bold text-[#12804f]">{r.employeeCode || 'Employee'}</div>
+                          <div className="text-xs font-bold text-indigo-700">{r.employeeCode || 'Employee'}</div>
                           <div className="text-[11px] text-slate-400">Hired {fmtDate(r.hiredAt)}</div>
                         </div>
                       : <Pill tone="not_created"><FiClock className="h-3 w-3" /> Not Created</Pill>}
@@ -262,10 +262,10 @@ export default function CreateEmployeePage() {
                     </div>
                   )}
 
-                  <label className="block max-w-xl text-xs font-semibold text-[#12804f]">
+                  <label className="block max-w-xl text-xs font-semibold text-indigo-700">
                     Employee ID <span className="font-normal text-slate-500">(auto-generated; editable)</span> <span className="text-rose-500">*</span>
                     <input value={employeeCode} onChange={e => setEmployeeCode(e.target.value)} required
-                      className="mt-1.5 w-full rounded-lg border border-[#bfe6d1] bg-[#e7f6ee]/70 px-3 py-2.5 text-base font-bold tracking-tight text-[#0f6e45] focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                      className="mt-1.5 w-full rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2.5 text-base font-bold tracking-tight text-indigo-800 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
                     <span className="mt-1 block text-[11px] font-normal text-slate-500">Suggested ID: {prefill.nextEmployeeCode}. You can change it if needed.</span>
                   </label>
 
@@ -273,13 +273,13 @@ export default function CreateEmployeePage() {
                     <span className="inline-flex items-center gap-1"><FiLock className="h-3 w-3" /> Login password (HR sets — sent in the invitation email)</span> <span className="text-rose-500">*</span>
                     <div className="mt-1.5 flex flex-wrap gap-2">
                       <input type={showPassword ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)} autoComplete="new-password"
-                        className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2.5 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2.5 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
                       <button type="button" onClick={() => setShowPassword(v => !v)} aria-label={showPassword ? 'Hide password' : 'Show password'}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
                         {showPassword ? <FiEyeOff className="h-3.5 w-3.5" /> : <FiEye className="h-3.5 w-3.5" />}{showPassword ? 'Hide' : 'Show'}
                       </button>
                       <button type="button" onClick={() => { const bytes = crypto.getRandomValues(new Uint8Array(12)); const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%'; setPassword(Array.from(bytes, b => chars[b % chars.length]).join('')); setShowPassword(true); }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#bfe6d1] bg-[#e7f6ee] px-3 py-2 text-xs font-semibold text-[#12804f] hover:bg-[#d8f0e3]">
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">
                         <FiRefreshCw className="h-3.5 w-3.5" /> Generate password
                       </button>
                     </div>
@@ -290,7 +290,7 @@ export default function CreateEmployeePage() {
                     <label className="block text-xs font-semibold text-slate-600">
                       Department <span className="text-rose-500">*</span>
                       <select value={deptId} onChange={e => setDeptId(e.target.value)}
-                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15">
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15">
                         <option value="">Select…</option>
                         {prefill.options.departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
                       </select>
@@ -298,7 +298,7 @@ export default function CreateEmployeePage() {
                     <label className="block text-xs font-semibold text-slate-600">
                       Designation <span className="text-rose-500">*</span>
                       <select value={desigId} onChange={e => setDesigId(e.target.value)}
-                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15">
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15">
                         <option value="">Select…</option>
                         {prefill.options.designations.map(d => <option key={d.id} value={d.id}>{d.title}</option>)}
                       </select>
@@ -306,7 +306,7 @@ export default function CreateEmployeePage() {
                     <label className="block text-xs font-semibold text-slate-600">
                       Manager
                       <select value={mgrId} onChange={e => setMgrId(e.target.value)}
-                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15">
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15">
                         <option value="">None</option>
                         {prefill.options.managers.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
                       </select>

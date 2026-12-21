@@ -1,6 +1,6 @@
 // Probe notification deliveries for profile update events on LIVE (fixed columns)
 import { neon } from '@neondatabase/serverless';
-const PLATFORM_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const PLATFORM_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 const platform = neon(PLATFORM_CS);
 const t = await platform`SELECT td."connectionString" AS cs FROM "Tenant" t JOIN "TenantDatabase" td ON td."tenantId" = t.id WHERE t.slug='marqaitechgroup'`;
 const db = neon(t[0].cs);

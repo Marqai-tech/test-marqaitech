@@ -17,7 +17,7 @@ const { neon } = require('@neondatabase/serverless');
 
 const PLATFORM =
   process.env.DATABASE_URL ||
-  'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+  'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 if (!PLATFORM) {
   console.error('[task150-schema] FATAL: no DATABASE_URL');
   process.exit(1);

@@ -1,6 +1,6 @@
 const { Client } = require('pg');
 async function main() {
-  const c = new Client({ connectionString: 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require' });
+  const c = new Client({ connectionString: 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require' });
   await c.connect();
   const del = await c.query(`SELECT "eventKey", channel, status, count(*)::int AS n, min("createdAt") AS first_at FROM "NotificationDelivery" WHERE module='probation' GROUP BY 1,2,3 ORDER BY 1,2`);
   console.log('=== ALL probation deliveries (any review) ===');

@@ -6,7 +6,7 @@ show reportingManagerId column, and check User table there too.
 import psycopg2
 
 # Tenant DB connection (from TenantDatabase table)
-TENANT_CONN = "postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?sslmode=require&connect_timeout=30"
+TENANT_CONN = "postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?sslmode=require&connect_timeout=30"
 
 def get_conn():
     return psycopg2.connect(TENANT_CONN)

@@ -7,7 +7,7 @@ const { Client } = require('pg');
 
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
 const USER = 'neondb_owner';
-const PASSWORD = 'npg_pxZd8woKe4WB';
+const PASSWORD = 'REDACTED-pw-see-env';
 
 const TENANT_SLUGS = [
   'acme-global-demo',

@@ -4,8 +4,8 @@
 
 const { Client } = require('pg');
 
-const PLATFORM_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?channel_binding=require&connect_timeout=15&sslmode=require';
-const TENANT_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?channel_binding=require&connect_timeout=15&sslmode=require';
+const PLATFORM_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?channel_binding=require&connect_timeout=15&sslmode=require';
+const TENANT_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?channel_binding=require&connect_timeout=15&sslmode=require';
 
 async function main() {
   const platform = new Client({ connectionString: PLATFORM_CS });

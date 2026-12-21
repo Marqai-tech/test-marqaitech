@@ -154,7 +154,7 @@ export default function ReviewDocumentsPage() {
     if (!entries.length) return null;
     return (
       <div key={title} className="rounded-lg border border-slate-200 p-3.5">
-        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#12804f]">{title}</div>
+        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-indigo-600">{title}</div>
         <dl className="grid grid-cols-2 gap-x-3 gap-y-2">
           {entries.map(([k, v]) => (
             <div key={k} className="min-w-0">
@@ -296,7 +296,7 @@ export default function ReviewDocumentsPage() {
                     {docs.map(d => (
                       <li key={d.id} className={`rounded-lg border p-3.5 transition ${d.status === 'approved' ? 'border-emerald-200 bg-emerald-50/50' : d.status === 'rejected' ? 'border-rose-200 bg-rose-50/50' : 'border-slate-200'}`}>
                         <div className="flex flex-wrap items-center gap-2">
-                          <FiFileText className="h-4 w-4 shrink-0 text-[#15965f]" />
+                          <FiFileText className="h-4 w-4 shrink-0 text-indigo-400" />
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-sm font-semibold text-slate-800">
                               {d.documentLabel || d.documentType}
@@ -376,7 +376,7 @@ export default function ReviewDocumentsPage() {
                         if (!Array.isArray(recs) || !recs.length) return null;
                         return (
                           <div key={sec} className="rounded-lg border border-slate-200 p-3.5">
-                            <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#12804f]">Education</div>
+                            <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-indigo-600">Education</div>
                             {recs.slice(0, 6).map((rec, i) => (
                               <div key={i} className="border-b border-slate-50 py-1.5 text-xs text-slate-600 last:border-0">
                                 {String((rec as Record<string, unknown>).qualification || '')} — {String((rec as Record<string, unknown>).institutionName || (rec as Record<string, unknown>).universityBoard || '')} ({String((rec as Record<string, unknown>).endYear || '')})
@@ -407,7 +407,7 @@ export default function ReviewDocumentsPage() {
               <p className="mt-1 text-xs text-slate-500">Remarks are mandatory — the candidate sees them and re-uploads.</p>
               <textarea value={remarks} onChange={e => setRemarks(e.target.value)} rows={3} autoFocus
                 placeholder="What is wrong with this document?"
-                className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
             </div>
             <div className="mt-4 flex items-center justify-end gap-2 rounded-b-2xl border-t border-slate-100 bg-slate-50/60 px-5 py-3.5">
               <Btn variant="ghost" onClick={() => setRejectFor(null)}>Cancel</Btn>

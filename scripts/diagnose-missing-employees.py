@@ -13,7 +13,7 @@ import psycopg2
 
 HOST = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 CONN_PARAMS = "?sslmode=require&connect_timeout=30"
 
 

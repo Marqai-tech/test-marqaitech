@@ -9,7 +9,7 @@
  */
 const { neon } = require('@neondatabase/serverless');
 
-const DEMO_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
+const DEMO_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
 const sql = neon(DEMO_CS);
 const log = (...a) => console.log('[cleanup]', ...a);
 

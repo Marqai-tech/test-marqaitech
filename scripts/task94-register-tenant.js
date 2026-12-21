@@ -7,7 +7,7 @@
 const { Client } = require('pg');
 const crypto = require('crypto');
 
-const PLATFORM_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const PLATFORM_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 const POOLER = 'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech';
 
 async function main() {
@@ -38,8 +38,8 @@ async function main() {
     console.log(`Tenant 'demo' created: ${id}`);
   }
 
-  const connString = `postgresql://neondb_owner:npg_pxZd8woKe4WB@${POOLER}/tenant_demo?sslmode=require&connect_timeout=10`;
-  const directUrl = `postgresql://neondb_owner:npg_pxZd8woKe4WB@${POOLER}/tenant_demo?sslmode=require`;
+  const connString = `postgresql://neondb_owner:REDACTED-pw-see-env@${POOLER}/tenant_demo?sslmode=require&connect_timeout=10`;
+  const directUrl = `postgresql://neondb_owner:REDACTED-pw-see-env@${POOLER}/tenant_demo?sslmode=require`;
 
   const tdb = await c.query(`SELECT id FROM "TenantDatabase" WHERE "tenantId" = $1`, [id]);
   if (tdb.rows.length > 0) {

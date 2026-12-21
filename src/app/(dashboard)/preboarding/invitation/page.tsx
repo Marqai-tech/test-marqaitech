@@ -203,7 +203,7 @@ export default function SendInvitationPage() {
             </div>
 
             <div className="space-y-4 p-5">
-              <div className="flex items-start gap-2.5 rounded-lg bg-[#e7f6ee]/70 px-3.5 py-3 text-xs leading-relaxed text-[#0f6e45]">
+              <div className="flex items-start gap-2.5 rounded-lg bg-indigo-50/70 px-3.5 py-3 text-xs leading-relaxed text-indigo-700">
                 <FiMail className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 One standard mail goes to the candidate with the portal link — they upload documents and fill My Profile there.
               </div>
@@ -212,12 +212,12 @@ export default function SendInvitationPage() {
                 <label className="block text-xs font-semibold text-slate-600">
                   Joining date {data?.meta.joiningDateRequired !== false && <span className="text-rose-500">*</span>}
                   <input type="date" value={joinDate} onChange={e => setJoinDate(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
                 </label>
                 <label className="block text-xs font-semibold text-slate-600">
                   Department <span className="text-rose-500">*</span>
                   <select value={deptId} onChange={e => setDeptId(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15">
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15">
                     <option value="">Select…</option>
                     {(data?.meta.departments || []).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
                   </select>
@@ -225,7 +225,7 @@ export default function SendInvitationPage() {
                 <label className="block text-xs font-semibold text-slate-600">
                   CTC {data?.meta.ctcRequired !== false && <span className="text-rose-500">*</span>}
                   <input type="number" min="0" value={ctc} onChange={e => setCtc(e.target.value)} placeholder="LPA"
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
                 </label>
               </div>
 
@@ -235,7 +235,7 @@ export default function SendInvitationPage() {
                   {(data?.meta.documentChecklist || []).map(d => (
                     <label key={d.label} className="flex items-center gap-2 text-xs text-slate-600">
                       <input type="checkbox" checked={!!docSel[d.label]} onChange={e => setDocSel(s => ({ ...s, [d.label]: e.target.checked }))}
-                        className="h-3.5 w-3.5 rounded border-slate-300 accent-[#15965f]" />
+                        className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
                       <span className="truncate">{d.label}</span>
                       <span className={`shrink-0 text-[10px] ${d.requirement === 'Required' ? 'text-rose-400' : 'text-slate-400'}`}>{d.requirement}</span>
                     </label>
@@ -248,7 +248,7 @@ export default function SendInvitationPage() {
                 Note to candidate (optional)
                 <textarea value={note} onChange={e => setNote(e.target.value)} rows={2}
                   placeholder="Anything extra to tell the candidate…"
-                  className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
               </label>
             </div>
 

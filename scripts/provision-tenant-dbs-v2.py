@@ -10,7 +10,7 @@ import time
 HOST = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 POOLER_HOST = "ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 PARAMS = "?sslmode=require&connect_timeout=30"
 
 DEMO_TENANT_ID = "cmrmxegjy000604jv9ntgcshh"

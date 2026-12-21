@@ -5,7 +5,7 @@
 
 const { Pool } = require('@neondatabase/serverless');
 
-const CONNECTION_STRING = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const CONNECTION_STRING = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 
 const KEEP_TENANT_IDS = ["'cmrmr3ntfe522ce1f3f1e37c6e7'"];
 const KEEP_COMPANY_GROUP_IDS = ["'cmrmr3ntg3oc7dad0a4bb8385f7'"];

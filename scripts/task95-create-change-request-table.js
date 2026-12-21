@@ -4,7 +4,7 @@
  */
 const { Client } = require('pg');
 
-const PLATFORM_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const PLATFORM_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 
 async function main() {
   const c = new Client({ connectionString: PLATFORM_CS });

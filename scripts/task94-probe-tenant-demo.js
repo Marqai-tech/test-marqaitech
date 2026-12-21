@@ -4,7 +4,7 @@
 const { Client } = require('pg');
 
 async function main() {
-  const c = new Client({ connectionString: 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require' });
+  const c = new Client({ connectionString: 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require' });
   await c.connect();
   const tables = await c.query(`SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name`);
   console.log(`=== tenant_demo: ${tables.rows.length} tables ===`);

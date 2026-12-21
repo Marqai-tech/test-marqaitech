@@ -1,6 +1,6 @@
 import pg from 'pg';
 import bcryptjs from 'bcryptjs';
-const cfg={host:'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech',user:'neondb_owner',password:'npg_pxZd8woKe4WB',database:'tenant_3boxes-hrms-demo',ssl:{rejectUnauthorized:false}};
+const cfg={host:'ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech',user:'neondb_owner',password:'REDACTED-pw-see-env',database:'tenant_3boxes-hrms-demo',ssl:{rejectUnauthorized:false}};
 const c=new pg.Client(cfg); await c.connect();
 const us=await c.query(`SELECT id, email, name, role, status, substring(password,1,20) pwh FROM "User" ORDER BY "createdAt" LIMIT 30`);
 console.log('USERS:', us.rows.length);

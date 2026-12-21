@@ -25,6 +25,7 @@ import {
 import { HiShieldCheck } from 'react-icons/hi';
 import {
   TbSparkles,
+  TbBellRinging,
   TbChevronDown,
   TbLayoutGridRemove,
   TbMaximize,
@@ -47,6 +48,7 @@ import type { Notification } from '@/store/notificationStore';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useNotificationStore } from '@/store/notificationStore';
+import EmployeeAvatar from '@/components/EmployeeAvatar';
 import { sanitizeSearch } from '@/lib/validators';
 import { loggedInPhotoUrl } from '@/lib/profile-photo';
 import CompanySwitcher from '@/components/CompanySwitcher';
@@ -618,6 +620,18 @@ export default function Header({ onSidebarToggle }: HeaderProps) {
         <TbMaximize className="w-[18px] h-[18px]" />
       </button>
 
+      {/* 2b. Desktop call alerts — opens the one-stop setup modal (Web Push
+          permission + PWA install + background-apps guide) so incoming calls
+          ring in Windows Action Center even with the app closed. */}
+      <button
+        onClick={() => window.dispatchEvent(new CustomEvent('tb3x:open-call-alerts'))}
+        className={`${menubarBtn} hidden sm:flex`}
+        title="Desktop call alerts"
+        aria-label="Enable desktop call alerts"
+      >
+        <TbBellRinging className="w-[18px] h-[18px]" />
+      </button>
+
       {/* 3. Applications — app grid dropdown */}
       <div className="relative" ref={appsRef}>
         <button
@@ -780,19 +794,18 @@ export default function Header({ onSidebarToggle }: HeaderProps) {
           title={user?.name || 'Profile'}
         >
           <span className="relative inline-flex">
-            {photoUrl ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={photoUrl}
-                alt={user?.name || 'Profile'}
-                className="w-9 h-9 rounded-full object-cover ring-2 ring-white shadow-sm"
-              />
-            ) : (
-              <span className="w-9 h-9 rounded-full bg-gradient-to-br from-green-500 to-teal-600 flex items-center justify-center text-white text-xs font-bold shadow-sm">
-                {user?.name ? getInitials(user.name) : '??'}
-              </span>
-            )}
-            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />
+            {/* Feature: live presence — the dot reads the GLOBAL presenceStore
+                (seeded instantly for self, updated via presence:init /
+                presence:update socket events + GET /api/presence/online).
+                Green #22c55e online, red #ef4444 offline — never a hardcoded
+                decorative dot. */}
+            <EmployeeAvatar
+              userId={user?.employee?.id}
+              name={user?.name}
+              photo={photoUrl}
+              sizeClass="w-9 h-9"
+              dotSizeClass="w-2.5 h-2.5"
+            />
           </span>
           <span className="hidden lg:block text-left">
             <span className="block text-sm font-semibold text-thb-text-primary leading-tight">{user?.name}</span>

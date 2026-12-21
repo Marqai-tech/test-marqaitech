@@ -352,30 +352,9 @@ export async function POST(request: NextRequest) {
     if (punchActions.includes(action)) {
       // Columns may be missing on a lagging DB (legacy select fallback) —
       // treat undefined as NOT enabled (fail-closed).
-      // ── Selfie Punch toggle (Employee.mobileCheckInEnabled, renamed from
-      // "Mobile app" in Punch Configuration) ──
-      // A punch that CARRIES a selfie (selfieData / selfieVerified — the
-      // live-camera punch from the Selfie Punch screen, on the web OR the
-      // mobile app) is governed by the Selfie Punch toggle on BOTH devices:
-      // OFF → rejected everywhere; ON → allowed on either device. A plain
-      // non-selfie browser punch stays on the web channel toggle.
-      const carriesSelfie = Boolean(body.selfieData || body.selfieVerified);
-      const selfiePunchEnabled = (employee as Record<string, unknown>).mobileCheckInEnabled === true;
-      if (carriesSelfie && !selfiePunchEnabled) {
-        return NextResponse.json(
-          {
-            error: `Selfie Punch is not enabled for your account. Your admin has turned your Selfie Punch toggle off — you cannot punch with a selfie on the web or the mobile app. Please use the office biometric device or contact your administrator (Attendance → Configuration → Employee Punch Configuration).`,
-            code: 'SELFIE_PUNCH_NOT_ENABLED',
-            permission: 'selfie',
-          },
-          { status: 403, headers: corsHeaders() },
-        );
-      }
-      const channelAllowed = carriesSelfie
-        ? selfiePunchEnabled
-        : method === 'mobile'
-          ? (employee as Record<string, unknown>).mobileCheckInEnabled === true
-          : (employee as Record<string, unknown>).webCheckInEnabled === true;
+      const channelAllowed = method === 'mobile'
+        ? (employee as Record<string, unknown>).mobileCheckInEnabled === true
+        : (employee as Record<string, unknown>).webCheckInEnabled === true;
       if (!channelAllowed) {
         const channel = method === 'mobile' ? 'Mobile check-in' : 'Web check-in';
         return NextResponse.json(

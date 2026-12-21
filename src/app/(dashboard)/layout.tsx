@@ -14,6 +14,8 @@ import Header from '@/components/Header';
 import NotificationPopup from '@/components/NotificationPopup';
 import FloatingAIAssistant, { AI_ASSISTANT_TOGGLE_EVENT } from '@/components/FloatingAIAssistant';
 import CallNotificationsBanner from '@/components/collaboration/CallNotificationsBanner';
+import DesktopCallAlertsSetup from '@/components/collaboration/DesktopCallAlertsSetup';
+import CallTonesUnlock from '@/components/collaboration/CallTonesUnlock';
 import PresenceBridge from '@/components/presence/PresenceBridge';
 import WelcomeGreeting from '@/components/WelcomeGreeting';
 import OnboardingWalkthrough from '@/components/OnboardingWalkthrough';
@@ -470,6 +472,13 @@ export default function DashboardLayout({
         {/* One-time desktop-call-notification opt-in (Windows Action Center
             popup + ringtone even when the HRMS tab is closed). */}
         <CallNotificationsBanner />
+        {/* "Enable Desktop Call Alerts" setup modal — opened from the header's
+            bell-ring button (Web Push permission + PWA install + background-
+            apps guide for Windows). */}
+        <DesktopCallAlertsSetup />
+        {/* Unlock the AudioContext on the first click anywhere (enterprise
+            ringtone plays smoothly with zero autoplay errors). */}
+        <CallTonesUnlock />
         {/* Real-time employee online/offline presence — one socket per tab,
             multi-tab sets on the realtime service, green/red avatar dots. */}
         <PresenceBridge />
@@ -591,6 +600,13 @@ export default function DashboardLayout({
       {/* One-time desktop-call-notification opt-in (Windows Action Center
           popup + ringtone even when the HRMS tab is closed). */}
       <CallNotificationsBanner />
+      {/* "Enable Desktop Call Alerts" setup modal — opened from the header's
+          bell-ring button (Web Push permission + PWA install + background-
+          apps guide for Windows). */}
+      <DesktopCallAlertsSetup />
+      {/* Unlock the AudioContext on the first click anywhere (enterprise
+          ringtone plays smoothly with zero autoplay errors). */}
+      <CallTonesUnlock />
       {/* Real-time employee online/offline presence — one socket per tab,
           multi-tab sets on the realtime service, green/red avatar dots. */}
       <PresenceBridge />

@@ -22,7 +22,7 @@
 
 import { Pool } from '@neondatabase/serverless';
 
-const CONNECTION_STRING = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const CONNECTION_STRING = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 
 // IDs to KEEP
 const KEEP_TENANT_IDS = [

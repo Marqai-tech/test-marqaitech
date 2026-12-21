@@ -1,5 +1,5 @@
 const { neon } = require('@neondatabase/serverless');
-const sql = neon('postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require');
+const sql = neon('postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require');
 (async () => {
   const pre = {
     certs: (await sql.query(`SELECT count(*)::int AS n FROM "Certificate" WHERE "title" LIKE 'E2E Course%'`))[0].n,

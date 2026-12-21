@@ -6,7 +6,7 @@
  */
 const { Client } = require('pg');
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
-const CA = { host: HOST, user: 'neondb_owner', password: 'npg_pxZd8woKe4WB', ssl: { rejectUnauthorized: false } };
+const CA = { host: HOST, user: 'neondb_owner', password: 'REDACTED-pw-see-env', ssl: { rejectUnauthorized: false } };
 
 async function main() {
   const p = new Client({ ...CA, database: 'neondb' });

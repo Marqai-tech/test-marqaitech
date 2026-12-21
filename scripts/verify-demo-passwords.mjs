@@ -7,7 +7,7 @@ import bcryptjs from 'bcryptjs';
 
 const HOST = 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech';
 const USER = 'neondb_owner';
-const PASS = 'npg_pxZd8woKe4WB';
+const PASS = 'REDACTED-pw-see-env';
 const DB = 'tenant_3boxes-hrms-demo';
 
 const CANDIDATE_PASSWORDS = ['MarqAI@2026', 'Password@123', 'Demo@2026', 'Admin@123', 'password123', '3boxes@2026', 'marqai@2026'];

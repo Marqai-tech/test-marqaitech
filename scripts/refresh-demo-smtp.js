@@ -14,7 +14,7 @@ const PLATFORM = {
   host: 'ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech',
   database: 'tenant_3boxes-hrms-demo', // DEMO ONLY
   user: 'neondb_owner',
-  password: 'npg_pxZd8woKe4WB',
+  password: 'REDACTED-pw-see-env',
   ssl: { rejectUnauthorized: false },
 };
 

@@ -5,7 +5,7 @@ import bcrypt
 
 HOST = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 DB = "tenant_3boxes-hrms-demo"
 
 CANDIDATE_PASSWORDS = ["MarqAI@2026", "Password@123", "Demo@2026", "Admin@123", "password123", "3boxes@2026"]

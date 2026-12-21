@@ -14,7 +14,7 @@ import psycopg2
 
 HOST = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 DB = "tenant_marqaitechgroup"
 
 # (base code, name, defaultDays, isPaid, carryForward)

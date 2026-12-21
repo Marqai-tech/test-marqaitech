@@ -1,7 +1,7 @@
 /** Task 94 — probe tenant_demo Tenant row, companies, workflow/template state */
 const { Client } = require('pg');
 async function main() {
-  const c = new Client({ connectionString: 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require' });
+  const c = new Client({ connectionString: 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_demo?sslmode=require' });
   await c.connect();
   const t = await c.query(`SELECT id, name, slug, "domain", status FROM "Tenant"`);
   console.log('=== Tenant rows in tenant_demo ===', JSON.stringify(t.rows, null, 1));

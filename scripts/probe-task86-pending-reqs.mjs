@@ -1,7 +1,7 @@
 // Task 86 probe 2 — inspect pending update requests + step approvers on LIVE & demo
 import { neon } from '@neondatabase/serverless';
 
-const PLATFORM_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const PLATFORM_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 const platform = neon(PLATFORM_CS);
 const tenants = await platform`SELECT t.slug, td."connectionString" AS cs FROM "Tenant" t JOIN "TenantDatabase" td ON td."tenantId" = t.id`;
 

@@ -8,7 +8,7 @@ import psycopg2
 HOST_POOL = "ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech"
 HOST_DIRECT = "ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech"
 USER = "neondb_owner"
-PASS = "npg_pxZd8woKe4WB"
+PASS = "REDACTED-pw-see-env"
 CP = "?sslmode=require&connect_timeout=30"
 
 TENANT_DBS = [

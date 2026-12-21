@@ -13,7 +13,7 @@ async function main() {
   const cs = execSync(
     `python3 -c "
 import psycopg2
-c = psycopg2.connect('postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require&connect_timeout=30')
+c = psycopg2.connect('postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require&connect_timeout=30')
 cur = c.cursor()
 cur.execute('SELECT td.\\"connectionString\\" FROM \\"TenantDatabase\\" td JOIN \\"Tenant\\" t ON t.id = td.\\"tenantId\\" WHERE t.slug = %s AND td.\\"isActive\\" = true', ('3boxes-hrms-demo',))
 r = cur.fetchone()

@@ -5,7 +5,7 @@ User row that also needs a role update.
 """
 import psycopg2
 
-TENANT_CONN = "postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?sslmode=require&connect_timeout=30"
+TENANT_CONN = "postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2-pooler.c-8.us-east-1.aws.neon.tech/tenant_marqaitechgroup?sslmode=require&connect_timeout=30"
 
 conn = psycopg2.connect(TENANT_CONN)
 conn.autocommit = True

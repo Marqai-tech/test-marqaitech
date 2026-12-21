@@ -1,6 +1,6 @@
 /** Task 78 — apply PolicyAcknowledgment.action to LIVE tenant DB (post-cs-fix) */
 const { neon } = require('@neondatabase/serverless');
-const PLATFORM = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
+const PLATFORM = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/neondb?sslmode=require';
 
 async function main() {
   const platformSql = neon(PLATFORM);

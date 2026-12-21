@@ -5,8 +5,10 @@
 // on the login API for super admin (or any other role).
 // v1.2 — Task 80: bump cache version again to guarantee post-deploy
 // clients drop any cached assets from before the export-filter fixes.
+// v1.3 — Enterprise call alerts: manifest start_url "/", new Teams-style
+// WAV ringtones, resilient push notification actions (Accept / Decline).
 
-const CACHE_NAME = '3boxes-hrms-v8';
+const CACHE_NAME = '3boxes-hrms-v9';
 const STATIC_ASSETS = [
   '/login',
   '/icon.png',
@@ -218,8 +220,9 @@ async function showIncomingCallNotification(data) {
     requireInteraction: true,
     silent: false,
     // Chromium Android honors custom notification sound; desktop Chrome uses
-    // the OS default — the Accept page + in-app modal play the full ringtone.
-    sound: '/sounds/incoming-ringtone.mp3',
+    // the OS default — the Accept page + in-app modal play the full
+    // enterprise ringtone (teams-pro-ringtone.wav).
+    sound: '/sounds/teams-pro-ringtone.wav',
     vibrate: [300, 100, 300, 100, 300],
     data,
     actions: [

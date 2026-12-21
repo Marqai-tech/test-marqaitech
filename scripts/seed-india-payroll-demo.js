@@ -22,7 +22,7 @@
  */
 const { neon } = require('@neondatabase/serverless');
 
-const DEMO_CS = 'postgresql://neondb_owner:npg_pxZd8woKe4WB@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
+const DEMO_CS = 'postgresql://neondb_owner:REDACTED-pw-see-env@ep-blue-fire-aqk8jxd2.c-8.us-east-1.aws.neon.tech/tenant_3boxes-hrms-demo?sslmode=require';
 const API_BASE = process.argv.includes('--api-base') ? process.argv[process.argv.indexOf('--api-base') + 1] : 'http://127.0.0.1:3000';
 const TENANT_SLUG = '3boxes-hrms-demo';
 const PERIOD = '2026-10';
