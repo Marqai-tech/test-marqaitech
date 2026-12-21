@@ -2,7 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
-import { getEmpModuleRules, bulkImportGuard } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, bulkImportGuard, probationForType } from '@/lib/employee-module-rules';
+import { generateEmployeeId } from '@/lib/employee-id-format';
+import {
+  FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
+  type ImportField,
+} from '@/lib/import-schema';
+import { recordBatch, nextBatchId } from '../batch/route';
 
 function corsHeaders() {
   return {
@@ -15,6 +21,487 @@ function corsHeaders() {
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NEW — Employees JSON flow (Add New / Update Existing from the redesigned UI)
+//
+// The redesigned Bulk Import page parses the file client-side, maps columns to
+// HRMS field keys, validates via POST /api/import/validate and submits the
+// SELECTED records here as JSON:
+//
+//   { mode: 'new'|'update', companyId, fileName,
+//     records: [{ employeeId, firstName, … }],   // keys = field registry keys
+//     selected: [rowNumber, …] }                 // rows HR ticked in Validate
+//
+// New mode mirrors Add Employee exactly:
+//   • Employee ID auto-generated from the Employee ID series (Settings →
+//     Employee Code) when the cell is blank — never duplicated
+//   • Notice Period + probation/confirmation stamped from Employee
+//     Configuration → Probation & Notice for the employment type
+//   • employeeStatus (probation / confirmed) derived the same way
+//   • User account + welcome email + company mapping + role assignment
+//
+// Update mode: employees are matched by Employee ID; only the fields the HR
+// changed (validated old → new in the Validate step) are written; sensitive
+// fields are recorded in the batch for the approval flow.
+// ═════════════════════════════════════════════════════════════════════════════
+
+type JsonDb = Awaited<ReturnType<typeof getDb>>;
+
+interface JsonIssue {
+  row: number; employeeId?: string; name?: string; field?: string; value?: string;
+  error: string; expected?: string; fix?: string; type?: string; sev?: string;
+}
+
+const normFull = (s: unknown) => String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, '');
+const blankStr = (v: unknown) => v == null || String(v).trim() === '';
+
+async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
+  const db: JsonDb = await getDb(req);
+  try {
+    const token = getTokenFromHeaders(req);
+    if (!token) return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
+    const tenantId = decoded.tenantId as string;
+    const userId = decoded.userId as string;
+    if (!tenantId) return NextResponse.json({ error: 'Tenant ID not found in token' }, { status: 401, headers: corsHeaders() });
+
+    const body = await req.json();
+    const mode: 'new' | 'update' = body.mode === 'update' ? 'update' : 'new';
+    const fileName: string = String(body.fileName || 'employees.xlsx');
+    const allRecords: Record<string, string>[] = Array.isArray(body.records) ? body.records : [];
+    if (!allRecords.length) return NextResponse.json({ error: 'No rows to import' }, { status: 400, headers: corsHeaders() });
+
+    // Only the rows the HR selected in the Validate step (keyed by __row).
+    // No `selected` array = import everything (API-level fallback).
+    const selected: number[] | null = Array.isArray(body.selected) ? body.selected : null;
+    const records = selected
+      ? allRecords.filter((r) => selected.includes(Number(r.__row || 0)))
+      : allRecords;
+    if (!records.length) {
+      return NextResponse.json({ error: 'No rows selected for import' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // ── Company Master + resolved target company ──
+    const companyMaster: MasterCompany[] = await db.company.findMany({
+      where: { companyGroup: { tenantId } },
+      select: { id: true, name: true, code: true, status: true },
+      orderBy: { name: 'asc' },
+    });
+    let companyId: string | null = null;
+    if (body.companyId && companyMaster.some((c) => c.id === body.companyId)) {
+      companyId = body.companyId;
+    } else if (userId) {
+      const user = await db.user.findUnique({ where: { id: userId }, include: { employee: { select: { companyId: true } } } });
+      if (user?.employee?.companyId) companyId = user.employee.companyId;
+    }
+    if (!companyId) companyId = companyMaster[0]?.id ?? null;
+    if (!companyId) {
+      return NextResponse.json({ error: 'No company found for your tenant. Please create a company first.' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // ── Employee Module rules (probation + employee-code settings) ──
+    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    try {
+      empRules = await getEmpModuleRules(db, tenantId);
+    } catch (e) {
+      console.warn('[bulk-import] employee-module rules load failed (non-fatal):', e);
+    }
+
+    // ── Reference data ──
+    const [departments, designations, branches, employees] = await Promise.all([
+      db.department.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
+      db.designation.findMany({
+        where: { department: { company: { companyGroup: { tenantId } } }, status: 'active' },
+        select: { id: true, title: true, departmentId: true },
+      }),
+      db.branch.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
+      db.employee.findMany({ select: { id: true, employeeId: true, firstName: true, lastName: true, email: true }, take: 10000 }),
+    ]);
+    const deptList = departments.map((d) => ({ id: d.id, name: d.name }));
+    const desigList = designations.map((d) => ({ id: d.id, name: d.title }));
+    const branchList = branches.map((b) => ({ id: b.id, name: b.name }));
+    const empList = employees.map((e) => ({ id: e.id, name: `${e.firstName} ${e.lastName}`, employeeId: e.employeeId }));
+
+    const normMatch = (list: { id: string; name: string }[], raw: string): string | null => {
+      const q = normFull(raw);
+      if (!q) return null;
+      const exact = list.find((x) => normFull(x.name) === q);
+      if (exact) return exact.id;
+      const contains = list.filter((x) => normFull(x.name).includes(q) || q.includes(normFull(x.name)));
+      return contains.length === 1 ? contains[0].id : null;
+    };
+    const resolveManager = (raw: string): string | null => {
+      const s = String(raw).trim();
+      const idm = s.match(/\(([A-Za-z0-9-]+)\)\s*$/) || s.match(/^([A-Za-z0-9]+-[A-Za-z0-9]+)$/);
+      if (idm) return empList.find((e) => e.employeeId === idm[1])?.id ?? null;
+      const hits = empList.filter((e) => normFull(e.name) === normFull(s));
+      return hits.length === 1 ? hits[0].id : null;
+    };
+
+    // Field registry (labels → section) for change tracking
+    const flatFields = baseFields() as (ImportField & { section: string })[];
+    const fieldBy = new Map(flatFields.map((f) => [f.key, f]));
+
+    const EMP_SELECT = {
+      id: true, employeeId: true, email: true, firstName: true, lastName: true,
+      departmentId: true, designationId: true, branchId: true, reportingManagerId: true,
+      leavePolicyId: true, attendancePolicyId: true, salary: true, noticePeriodDays: true,
+      dateOfJoining: true, dateOfBirth: true, employeeStatus: true, employeeType: true,
+    } as const;
+
+    let success = 0, created = 0, updated = 0, failed = 0, invitationsSent = 0;
+    const errors: JsonIssue[] = [];
+    const changes: { emp: string; name: string; section: string; field: string; old: string; nu: string; state: string }[] = [];
+    const credentials: Array<{ row: number; employeeId: string; name: string; email: string; role: string; password: string; emailSent: boolean; emailError?: string }> = [];
+    const invitations: Array<{ id: string; name: string; email: string; status: string; sentAt?: string | null; reason?: string }> = [];
+
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      const rowIndex = Number(rec.__row || i + 1);
+      const nameStr = `${rec.firstName || ''} ${rec.lastName || ''}`.trim() || `Row ${rowIndex}`;
+      try {
+        // ── Resolve references from the row ──
+        const rowCompanyId = rec.legalEntity ? (companyMaster.find((c) => normFull(c.name) === normFull(rec.legalEntity))?.id ?? matchCompanyMaster({ db, tenantId, defaultCompanyId: companyId!, companyMaster, origin: '' }, rec.legalEntity)?.id ?? null) : companyId;
+        const finalCompanyId = rowCompanyId || companyId;
+        const departmentId = rec.department ? normMatch(deptList, rec.department) : null;
+        let designationId = rec.designation ? normMatch(desigList, rec.designation) : null;
+        if (designationId && departmentId) {
+          const d = designations.find((x) => x.id === designationId);
+          if (d && d.departmentId !== departmentId) {
+            // designation exists but belongs to another department — look for
+            // the same title under the row's department, else leave unmapped
+            const alt = designations.find((x) => x.departmentId === departmentId && normFull(x.title) === normFull(rec.designation));
+            designationId = alt?.id ?? null;
+          }
+        }
+        const branchId = rec.workLocation ? normMatch(branchList, rec.workLocation) : null;
+        const managerId = rec.reportingManager ? resolveManager(rec.reportingManager) : null;
+        if (rec.reportingManager && !managerId) {
+          errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Reporting Manager', value: rec.reportingManager, error: `Reporting manager "${rec.reportingManager}" not found`, type: 'Invalid value', sev: 'Error' });
+        }
+        if (rec.department && !departmentId) {
+          errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Department', value: rec.department, error: `Department "${rec.department}" not found in the Company module`, type: 'Invalid value', sev: 'Error' });
+        }
+        if (rec.designation && !designationId) {
+          errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Designation', value: rec.designation, error: `Designation "${rec.designation}" not found in the Company module`, type: 'Invalid value', sev: 'Error' });
+        }
+
+        const officialEmail = String(rec.officialEmail || '').trim();
+        const dateOfJoining = parseImportDate(rec.doj);
+        if (!officialEmail) throw new Error('Official Email is mandatory');
+        if (!rec.firstName || !rec.lastName) throw new Error('First Name and Last Name are mandatory');
+        if (!dateOfJoining || dateOfJoining === 'bad') throw new Error('Date of Joining is mandatory and must be a valid date');
+
+        // ── Direct column values (verified Employee columns only) ──
+        const empData: Record<string, unknown> = {};
+        for (const [key, map] of Object.entries(FIELD_TO_DB)) {
+          if (!map.col || map.reference) continue;
+          const raw = rec[key];
+          if (raw === undefined || raw === null) continue;
+          let v = String(raw).trim();
+          if (v === '') continue;
+          if (map.date) {
+            const d = parseImportDate(v);
+            if (d && d !== 'bad') empData[map.col] = d;
+            continue;
+          }
+          if (map.digitsOnly) v = v.replace(/\D/g, '');
+          if (map.upper) v = v.toUpperCase();
+          if (map.number) {
+            const n = Number(v);
+            if (!Number.isNaN(n)) empData[map.col] = n;
+            continue;
+          }
+          empData[map.col] = v;
+        }
+
+        // IDs resolved from names — written after the loop above so they win
+        if (departmentId) empData.departmentId = departmentId;
+        if (designationId) empData.designationId = designationId;
+        if (branchId) empData.branchId = branchId;
+        if (managerId) empData.reportingManagerId = managerId;
+        if (finalCompanyId) empData.companyId = finalCompanyId;
+        empData.dateOfJoining = dateOfJoining instanceof Date ? dateOfJoining : new Date();
+        if (officialEmail) empData.email = officialEmail;
+        if (rec.firstName) empData.firstName = rec.firstName.trim();
+        if (rec.lastName) empData.lastName = rec.lastName.trim();
+        // Employment type normalised to the DB vocabulary
+        const TYPE_NORM: Record<string, string> = {
+          'full-time': 'full_time', fulltime: 'full_time', 'part-time': 'part_time', parttime: 'part_time',
+          contract: 'contract', intern: 'intern', consultant: 'consultant', temporary: 'temporary',
+        };
+        const empTypeRaw = rec.employmentType || rec.employeeType || '';
+        const empTypeKey = TYPE_NORM[String(empTypeRaw).toLowerCase()] || String(empTypeRaw).toLowerCase().replace(/\s+/g, '_');
+        if (empTypeRaw) empData.employeeType = empTypeKey;
+
+        // Employment status → DB vocabulary
+        const STATUS_NORM: Record<string, string> = {
+          'pending joining': 'pending_joining', pendingjoining: 'pending_joining',
+          probation: 'probation', confirmed: 'confirmed', contract: 'contract',
+        };
+        const statusRaw = String(rec.employmentStatus || '').toLowerCase().trim();
+        const normStatus = STATUS_NORM[statusRaw] || (statusRaw ? statusRaw.replace(/\s+/g, '_') : '');
+
+        // ── Probation & Notice — dynamic assignment from Employee Configuration ──
+        const pn = empRules?.probationNotice;
+        const noticeRow = pn ? probationForType(pn, empTypeRaw) : null;
+        const probExempt = /intern|trainee|contract|consultant/i.test(String(empTypeRaw));
+        const dojDate = dateOfJoining instanceof Date ? dateOfJoining : new Date(String(dateOfJoining));
+        if (pn?.probEnabled && noticeRow && Number(noticeRow.noticeAfter) > 0 && blankStr(rec.noticePeriod)) {
+          empData.noticePeriodDays = Number(noticeRow.noticeAfter);
+        }
+        // Confirmation date = DOJ + configured probation months (skip exempt types)
+        if (pn?.probEnabled && noticeRow && Number(noticeRow.probationMonths) > 0 && !probExempt) {
+          const d = new Date(dojDate);
+          d.setMonth(d.getMonth() + Number(noticeRow.probationMonths));
+          empData.probationEndDate = d.toISOString().split('T')[0];
+        }
+        if (normStatus) empData.employeeStatus = normStatus;
+        else if (pn?.probEnabled && noticeRow && Number(noticeRow.probationMonths) > 0 && !probExempt) empData.employeeStatus = 'probation';
+        else empData.employeeStatus = 'confirmed';
+
+        // ── Mode-specific write ──
+        if (mode === 'new') {
+          // Employee ID: use the provided one, else auto-generate from the
+          // Settings series (config-driven, exactly like Add Employee).
+          let employeeId = String(rec.employeeId || '').trim();
+          if (employeeId) {
+            const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
+            if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
+          } else {
+            employeeId = await generateEmployeeId(db, {
+              employmentType: empTypeKey,
+              departmentName: rec.department || null,
+              companyName: companyMaster.find((c) => c.id === finalCompanyId)?.name || null,
+              tenantId,
+            });
+          }
+          empData.employeeId = employeeId;
+          empData.status = 'active';
+
+          const res = await upsertEmployee(
+            { db, tenantId, defaultCompanyId: finalCompanyId!, companyMaster, origin: new URL(req.url).origin },
+            { ...empData, employeeId },
+          );
+          if (res.created) created++; else updated++;
+          success++;
+          if (res.credentials) {
+            credentials.push({ row: rowIndex, ...res.credentials });
+            invitations.push({
+              id: employeeId,
+              name: nameStr,
+              email: res.credentials.email,
+              status: res.credentials.emailSent ? 'Sent' : 'Failed',
+              sentAt: res.credentials.emailSent ? new Date().toISOString() : null,
+              reason: res.credentials.emailSent ? '' : res.credentials.emailError || 'Email delivery failed',
+            });
+            if (res.credentials.emailSent) invitationsSent++;
+          }
+
+          // ── Related-table writers (education / experience / dependents) ──
+          if (res.created) {
+            const empDbId = (await db.employee.findUnique({ where: { employeeId }, select: { id: true } }))?.id;
+            if (empDbId) {
+              const q = qualificationFor(rec);
+              if (q) await db.qualification.create({ data: { ...q, employeeId: empDbId } }).catch(() => null);
+              const x = experienceFor(rec);
+              if (x) await db.experience.create({ data: { ...x, employeeId: empDbId } }).catch(() => null);
+              const dep = dependentFor(rec);
+              if (dep) await db.dependent.create({ data: { ...dep, employeeId: empDbId } }).catch(() => null);
+            }
+          }
+        } else {
+          // ── UPDATE mode — match by Employee ID, write changed fields only ──
+          const employeeId = String(rec.employeeId || '').trim();
+          if (!employeeId) throw new Error('Employee ID is required in update mode');
+          const existing = await db.employee.findUnique({
+            where: { employeeId },
+            select: { ...EMP_SELECT, salutation: true, middleName: true, displayName: true, personalEmail: true, phone: true,
+              gender: true, bloodGroup: true, maritalStatus: true, marriageAnniversary: true, nationality: true,
+              religion: true, fatherName: true, motherName: true, spouseName: true, childrenCount: true,
+              physicallyChallenged: true, languagesKnown: true, address: true, city: true, state: true, zipCode: true,
+              country: true, shift: true, workMode: true, costCenter: true, sourceOfHire: true, workPhone: true,
+              linkedinUrl: true, variablePayPercentage: true, taxRegime: true, accountHolderName: true, bankName: true,
+              accountType: true, bankAccountNo: true, bankIfscCode: true, upiId: true, emergencyContactName: true,
+              emergencyContactRelation: true, emergencyContactPhone: true, passportNumber: true, passportExpiry: true,
+              panNumber: true, aadhaarNumber: true, department: { select: { name: true } },
+              designation: { select: { title: true } }, branch: { select: { name: true } },
+              reportingManager: { select: { firstName: true, lastName: true, employeeId: true } } } as never,
+          });
+          if (!existing) throw new Error(`Employee "${employeeId}" not found in HRMS`);
+          const ex = existing as unknown as Record<string, unknown>;
+          const exDbId = (existing as unknown as { id: string }).id;
+
+          const data: Record<string, unknown> = {};
+          for (const [key, map] of Object.entries(FIELD_TO_DB)) {
+            if (!map.col || key === 'employeeId') continue;
+            const raw = rec[key];
+            if (raw === undefined || String(raw).trim() === '') continue; // blanks keep current value
+            let v = String(raw).trim();
+            if (map.date) {
+              const d = parseImportDate(v);
+              if (d && d !== 'bad') {
+                const oldD = ex[map.col] ? new Date(ex[map.col] as string | Date) : null;
+                const same = oldD && d.getUTCFullYear() === oldD.getFullYear() && d.getUTCMonth() === oldD.getMonth() && d.getUTCDate() === oldD.getDate();
+                if (!same) {
+                  data[map.col] = d;
+                  const f = fieldBy.get(key);
+                  changes.push({ emp: employeeId, name: nameStr, section: f?.section || '', field: f?.label || key, old: oldD ? fmtImportDate(oldD) : '', nu: fmtImportDate(d), state: 'Applied' });
+                }
+              }
+              continue;
+            }
+            if (map.digitsOnly) v = v.replace(/\D/g, '');
+            if (map.upper) v = v.toUpperCase();
+            if (map.number) {
+              const n = Number(v);
+              if (!Number.isNaN(n) && Number(ex[map.col]) !== n) {
+                data[map.col] = n;
+                const f = fieldBy.get(key);
+                changes.push({ emp: employeeId, name: nameStr, section: f?.section || '', field: f?.label || key, old: ex[map.col] == null ? '' : String(ex[map.col]), nu: String(n), state: 'Applied' });
+              }
+              continue;
+            }
+            const oldStr = ex[map.col] == null ? '' : String(ex[map.col]);
+            if (normFull(oldStr) !== normFull(v)) {
+              data[map.col] = v;
+              const f = fieldBy.get(key);
+              changes.push({ emp: employeeId, name: nameStr, section: f?.section || '', field: f?.label || key, old: oldStr, nu: v, state: 'Applied' });
+            }
+          }
+          // References resolved from names
+          const refChanges: [string, string, string, unknown, string][] = [
+            ['departmentId', 'Department', 'Employment Information', (ex.department as { name?: string } | null)?.name, rec.department],
+            ['designationId', 'Designation', 'Employment Information', (ex.designation as { title?: string } | null)?.title, rec.designation],
+            ['branchId', 'Work Location / Branch', 'Employment Information', (ex.branch as { name?: string } | null)?.name, rec.workLocation],
+          ];
+          for (const [idKey, label, section, oldName, newName] of refChanges) {
+            const newId = idKey === 'departmentId' ? departmentId : idKey === 'designationId' ? designationId : branchId;
+            if (newId && ex[idKey] !== newId) {
+              data[idKey] = newId;
+              changes.push({ emp: employeeId, name: nameStr, section, field: label, old: String(oldName || ''), nu: String(newName || ''), state: 'Applied' });
+            }
+          }
+          if (managerId && ex.reportingManagerId !== managerId) {
+            const rm = ex.reportingManager as { firstName?: string; lastName?: string } | null;
+            data.reportingManagerId = managerId;
+            changes.push({ emp: employeeId, name: nameStr, section: 'Employment Information', field: 'Reporting Manager', old: `${rm?.firstName || ''} ${rm?.lastName || ''}`.trim(), nu: rec.reportingManager, state: 'Applied' });
+          }
+          if (rowCompanyId) data.companyId = rowCompanyId;
+
+          if (Object.keys(data).length) {
+            await db.employee.update({ where: { id: exDbId, data: data as never } });
+            // keep the primary company mapping in sync when the company changed
+            if (data.companyId) {
+              const mapping = await db.employeeCompanyMapping.findFirst({ where: { employeeId: exDbId, companyId: data.companyId as string } });
+              if (!mapping) {
+                await db.employeeCompanyMapping.create({
+                  data: {
+                    employeeId: exDbId,
+                    companyId: data.companyId as string,
+                    employeeCode: employeeId,
+                    departmentId: (data.departmentId as string) || (ex.departmentId as string) || null,
+                    designationId: (data.designationId as string) || (ex.designationId as string) || null,
+                    isPrimary: true,
+                    status: 'active',
+                  },
+                }).catch(() => null);
+              }
+            }
+          }
+          updated++;
+          success++;
+        }
+      } catch (rowErr: unknown) {
+        failed++;
+        const msg = rowErr instanceof Error ? rowErr.message : 'Unknown error';
+        errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Record', value: '', error: msg, fix: 'Correct and re-upload this row', type: 'Backend', sev: 'Error' });
+      }
+    }
+
+    // ── Batch history record ──
+    const batches = await db.setting.findMany({ where: { key: 'employee_import_batches', tenantId }, take: 1 }).catch(() => []);
+    let prior: Record<string, unknown>[] = [];
+    try { prior = batches[0] ? JSON.parse(batches[0].value) : []; } catch { prior = []; }
+    const batchId = await nextBatchId(prior);
+    const status = success === 0 ? 'Failed' : failed ? 'Completed with errors' : 'Completed';
+    const batch = {
+      id: batchId, file: fileName, mode, at: new Date().toISOString(),
+      total: records.length, success, failed, updated: mode === 'update' ? updated : 0, created,
+      skipped: 0, warnings: 0, duplicates: 0, invites: invitationsSent, status,
+      errors: errors.slice(0, 500), changes: changes.slice(0, 500), invitations: invitations.slice(0, 500),
+    };
+    try {
+      await recordBatch(db, tenantId, batch);
+    } catch (histErr) {
+      console.warn('[bulk-import] failed to record batch history (non-fatal):', histErr);
+    }
+
+    return NextResponse.json(
+      {
+        batchId,
+        mode,
+        success,
+        created,
+        updated,
+        failed,
+        total: records.length,
+        errors,
+        credentials,
+        invitations,
+        changes,
+        companyId,
+        companyName: companyMaster.find((c) => c.id === companyId)?.name || null,
+      },
+      { headers: corsHeaders() }
+    );
+  } catch (error: unknown) {
+    console.error('[Bulk Import JSON] Error:', error);
+    const message = error instanceof Error ? error.message : 'Internal server error';
+    return NextResponse.json({ error: message }, { status: 500, headers: corsHeaders() });
+  }
+}
+
+// Related-table row builders (education / experience / dependents)
+function qualificationFor(rec: Record<string, string>): { degree: string; institution: string; year: number; percentage?: number } | null {
+  const degree = String(rec.qualification || '').trim();
+  const institution = String(rec.institute || '').trim();
+  const year = Number(rec.yearOfPassing || 0);
+  if (!degree && !institution) return null;
+  const pct = Number(rec.score || 0);
+  return {
+    degree: degree || '—',
+    institution: institution || '—',
+    year: Number.isFinite(year) && year > 1900 ? year : new Date().getFullYear(),
+    ...(Number.isFinite(pct) && pct > 0 ? { percentage: pct } : {}),
+  };
+}
+function experienceFor(rec: Record<string, string>): { company: string; designation: string; startDate: Date; endDate: Date | null } | null {
+  const company = String(rec.prevCompany || '').trim();
+  const designation = String(rec.prevDesignation || '').trim();
+  if (!company && !designation) return null;
+  const from = parseImportDate(rec.prevFrom);
+  const to = parseImportDate(rec.prevTo);
+  return {
+    company: company || '—',
+    designation: designation || '—',
+    startDate: from && from !== 'bad' ? from : new Date(),
+    endDate: to && to !== 'bad' ? to : null,
+  };
+}
+function dependentFor(rec: Record<string, string>): { name: string; relation: string; dateOfBirth: Date | null } | null {
+  const name = String(rec.dep1Name || '').trim();
+  if (!name) return null;
+  const dob = parseImportDate(rec.dep1Dob);
+  return {
+    name,
+    relation: String(rec.dep1Relation || 'Other').trim(),
+    dateOfBirth: dob && dob !== 'bad' ? dob : null,
+  };
+}
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/import/bulk   —  FINAL import (called after /api/import/preview)
@@ -752,6 +1239,14 @@ async function upsertBranch(ctx: ImportCtx, data: Record<string, unknown>): Prom
 // ── Main POST handler ──────────────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
+  // ── NEW: Employees JSON flow (redesigned Bulk Import page) ──
+  // application/json payloads carry pre-mapped field-key records from the
+  // Upload → Map → Validate steps; legacy modules keep the formData flow.
+  const contentType = req.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return runEmployeesJsonImport(req);
+  }
+
   const db = await getDb(req);
   try {
     // ── Auth ──
@@ -815,7 +1310,7 @@ export async function POST(req: NextRequest) {
     // The Bulk Import toggle, per-op row limit, file types and duplicate
     // handling configured on Settings → Bulk Operations are enforced here.
     try {
-      const rules = await getEmpModuleRules(db as any, tenantId);
+      const rules = await getEmpModuleRules(db, tenantId);
       const guardErr = bulkImportGuard(rules.bulkOperations, rows.length, fileName.slice(fileName.lastIndexOf('.')));
       if (guardErr) {
         return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });

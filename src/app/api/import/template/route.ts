@@ -1,5 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
+import { getDb } from '@/lib/tenant-db';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import {
+  BASE_SECTIONS, DEFAULT_MASTERS, schemaCounts, condText,
+  type ImportField,
+} from '@/lib/import-schema';
 
 function corsHeaders() {
   return {
@@ -13,7 +19,22 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
 
-// ── Module template definitions ────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/import/template?module=employees[&sample=1]
+//
+// module=employees (NEW): generates the LIVE Employee import template from the
+// Employee Settings-driven field registry — 3 sheets:
+//   • Employee Details  — one column per field (' *' suffix on mandatory),
+//                         header comment = description, example row on top
+//   • Instructions      — per-field table + rules
+//   • Dropdown Values   — every select master as its own column block
+// &sample=1 appends 8 ready-to-upload test rows.
+//
+// Legacy modules (departments, designations, branches, leave-types,
+// salary-structures) keep the original single-sheet behaviour.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Legacy module definitions (unchanged behaviour) ────────────────────────
 
 interface TemplateColumn {
   header: string;
@@ -25,35 +46,6 @@ interface TemplateColumn {
 }
 
 const MODULE_TEMPLATES: Record<string, TemplateColumn[]> = {
-  employees: [
-    { header: 'Employee ID', key: 'employeeId', required: true, type: 'Text', description: 'Unique employee identifier (e.g., EMP001)', example: 'EMP001' },
-    { header: 'First Name', key: 'firstName', required: true, type: 'Text', description: 'Employee first name', example: 'John' },
-    { header: 'Last Name', key: 'lastName', required: true, type: 'Text', description: 'Employee last name', example: 'Doe' },
-    { header: 'Email', key: 'email', required: true, type: 'Email', description: 'Work email address (must be unique)', example: 'john.doe@company.com' },
-    { header: 'Phone', key: 'phone', required: false, type: 'Text', description: 'Phone number with country code', example: '+91 9876543210' },
-    { header: 'Date of Joining', key: 'dateOfJoining', required: false, type: 'Date', description: 'Joining date in YYYY-MM-DD format', example: '2024-01-15' },
-    { header: 'Date of Birth', key: 'dateOfBirth', required: false, type: 'Date', description: 'Birth date in YYYY-MM-DD format', example: '1990-05-20' },
-    { header: 'Gender', key: 'gender', required: false, type: 'Text', description: 'Male, Female, or Other', example: 'Male' },
-    { header: 'Marital Status', key: 'maritalStatus', required: false, type: 'Text', description: 'Marital status (Single, Married, etc.)', example: 'Single' },
-    { header: 'Nationality', key: 'nationality', required: false, type: 'Text', description: 'Nationality', example: 'Indian' },
-    { header: 'Address', key: 'address', required: false, type: 'Text', description: 'Street address', example: '123 Main St' },
-    { header: 'City', key: 'city', required: false, type: 'Text', description: 'City name', example: 'Mumbai' },
-    { header: 'State', key: 'state', required: false, type: 'Text', description: 'State or province', example: 'Maharashtra' },
-    { header: 'Zip Code', key: 'zipCode', required: false, type: 'Text', description: 'Postal / ZIP code', example: '400001' },
-    { header: 'Country', key: 'country', required: false, type: 'Text', description: 'Country name', example: 'India' },
-    { header: 'Blood Group', key: 'bloodGroup', required: false, type: 'Text', description: 'Blood group (A+, B+, O+, etc.)', example: 'O+' },
-    { header: 'Bank Name', key: 'bankName', required: false, type: 'Text', description: 'Bank name for salary deposit', example: 'HDFC Bank' },
-    { header: 'Bank Account No', key: 'bankAccountNo', required: false, type: 'Text', description: 'Bank account number', example: '12345678901234' },
-    { header: 'Bank IFSC Code', key: 'bankIfscCode', required: false, type: 'Text', description: 'Bank IFSC code', example: 'HDFC0001234' },
-    { header: 'PAN Number', key: 'panNumber', required: false, type: 'Text', description: 'PAN card number', example: 'ABCDE1234F' },
-    { header: 'Aadhaar Number', key: 'aadhaarNumber', required: false, type: 'Text', description: 'Aadhaar card number', example: '123456789012' },
-    { header: 'Salary', key: 'salary', required: false, type: 'Number', description: 'Annual CTC / salary amount', example: '600000' },
-    { header: 'Salary Currency', key: 'salaryCurrency', required: false, type: 'Text', description: 'Currency code (INR, USD, etc.)', example: 'INR' },
-    { header: 'Department Name', key: 'departmentName', required: false, type: 'Lookup', description: 'Existing department name to link to', example: 'Engineering' },
-    { header: 'Designation Title', key: 'designationTitle', required: false, type: 'Lookup', description: 'Existing designation title to link to', example: 'Software Engineer' },
-    { header: 'Role', key: 'role', required: false, type: 'Text', description: 'System role: employee, manager, hr_admin, finance_admin, travel_admin, crm_admin', example: 'employee' },
-    { header: 'Is Management', key: 'isManagement', required: false, type: 'Boolean', description: 'Designate as management? true/false, yes/no, or 1/0. Flagged employees appear in the Management List page.', example: 'false' },
-  ],
   departments: [
     { header: 'Name', key: 'name', required: true, type: 'Text', description: 'Department name', example: 'Engineering' },
     { header: 'Code', key: 'code', required: true, type: 'Text', description: 'Unique department code', example: 'ENG' },
@@ -92,82 +84,201 @@ const MODULE_TEMPLATES: Record<string, TemplateColumn[]> = {
   ],
 };
 
-const VALID_MODULES = Object.keys(MODULE_TEMPLATES);
+// ── Employees: sample rows for the "Sample test file" download ─────────────
 
-// ── GET handler ────────────────────────────────────────────────────────────
+const SAMPLE_ROWS: Record<string, string>[] = [
+  {
+    'Employee ID': '', 'Salutation': 'Ms.', 'First Name': 'Sneha', 'Last Name': 'Reddy', 'Employee Type': 'Full-time',
+    'Personal Email': 'sneha.reddy.test@gmail.com', 'Mobile Number': '9876543210', 'Date of Birth': '14-04-2001', 'Gender': 'Female',
+    'Marital Status': 'Single', 'Date of Joining': '05-01-2027', 'Legal Entity': '__FIRST_COMPANY__',
+    'Department': '__FIRST_DEPT__', 'Designation': '__FIRST_DESIG__', 'Official Email': 'sneha.r.test@marqaitech.com',
+    'Employment Status': 'Pending Joining', 'Annual CTC (INR)': '537744', 'Payment Mode': 'Bank Transfer',
+  },
+  {
+    'Employee ID': '', 'Salutation': 'Mr.', 'First Name': 'Vikram', 'Last Name': 'Iyer', 'Employee Type': 'Full-time',
+    'Personal Email': 'vikram.iyer.test@gmail.com', 'Mobile Number': '9876543211', 'Date of Birth': '16-09-2000', 'Gender': 'Male',
+    'Marital Status': 'Single', 'Date of Joining': '16-09-2026', 'Legal Entity': '__FIRST_COMPANY__',
+    'Department': '__FIRST_DEPT__', 'Designation': '__FIRST_DESIG__', 'Official Email': 'vikram.i.test@marqaitech.com',
+    'Employment Status': 'Probation', 'Annual CTC (INR)': '520000',
+  },
+  {
+    'Employee ID': '', 'Salutation': 'Ms.', 'First Name': 'Kavya', 'Last Name': 'Joshi', 'Employee Type': 'Intern',
+    'Personal Email': 'kavya.joshi.test@gmail.com', 'Mobile Number': '9876543212', 'Date of Birth': '05-02-2003', 'Gender': 'Female',
+    'Marital Status': 'Single', 'Date of Joining': '01-07-2026', 'Legal Entity': '__FIRST_COMPANY__',
+    'Department': '__FIRST_DEPT__', 'Designation': '__FIRST_DESIG__', 'Official Email': 'kavya.j.test@marqaitech.com',
+    'Employment Status': 'Probation', 'Annual CTC (INR)': '300000',
+  },
+];
+
+function stamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+}
+
+// ── Employees workbook builder ──────────────────────────────────────────────
+
+function buildEmployeesWorkbook(fieldsBySection: { title: string; fields: ImportField[] }[], masters: Record<string, string[]>, sample: boolean, ctxNames: { company?: string; dept?: string; desig?: string }) {
+  const wb = xlsx.utils.book_new();
+  const flat: (ImportField & { section: string })[] = fieldsBySection.flatMap((s) => s.fields.map((f) => ({ ...f, section: s.title })));
+
+  // ── Sheet 1: Employee Details ──
+  const headers = flat.map((f) => (f.req ? `${f.label} *` : f.label));
+  const headerCell: xlsx.CellObject[] = headers.map((h, i) => ({
+    t: 's', v: h, c: flat[i].desc ? [{ text: flat[i].desc || '' }] : undefined,
+  }));
+  const dataRows = sample
+    ? SAMPLE_ROWS.map((r) => flat.map((f) => {
+        const v = r[f.label];
+        if (v === undefined) return '';
+        return v
+          .replace('__FIRST_COMPANY__', ctxNames.company || '')
+          .replace('__FIRST_DEPT__', ctxNames.dept || '')
+          .replace('__FIRST_DESIG__', ctxNames.desig || '');
+      }))
+    : [];
+
+  const ws1: xlsx.WorkSheet = {};
+  headerCell.forEach((c, i) => { ws1[xlsx.utils.encode_cell({ r: 0, c: i })] = c; });
+  ws1['!ref'] = xlsx.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(1, dataRows.length), c: headers.length - 1 } });
+  dataRows.forEach((row, ri) => {
+    row.forEach((v, ci) => { ws1[xlsx.utils.encode_cell({ r: ri + 1, c: ci })] = { t: 's', v: String(v ?? '') }; });
+  });
+  ws1['!cols'] = flat.map((f) => ({ wch: Math.max(f.label.length + 4, (f.example || '').length + 2, 14) }));
+  xlsx.utils.book_append_sheet(wb, ws1, 'Employee Details');
+
+  // ── Sheet 2: Instructions ──
+  const counts = schemaCounts(fieldsBySection);
+  const instr: unknown[][] = [
+    ['EMPLOYEE IMPORT — INSTRUCTIONS'],
+    [''],
+    [`Fields: ${counts.fields} · Mandatory: ${counts.mandatory} · Conditional: ${counts.conditional} · Sections: ${counts.sections}`],
+    ['Generated live from Employee Settings — the same fields and rules as Add Employee.'],
+    [''],
+    ['HOW TO USE'],
+    ['1. Keep the header row exactly as provided (column order can change, names cannot).'],
+    ['2. One employee per row. Mandatory columns are marked with " *".'],
+    ['3. Employee ID: leave blank to auto-generate from the Employee ID series configured in Employee Settings.'],
+    ['4. Dates: use DD-MM-YYYY (or YYYY-MM-DD).'],
+    ['5. Dropdown columns must match a value from the "Dropdown Values" sheet.'],
+    ['6. Reporting Manager: existing employee name or "Name (Employee ID)".'],
+    ['7. Conditional fields are mandatory only when their condition is met (see the Condition column below).'],
+    ['8. Upload on Employees → Bulk Import → Add New Employees. Rows are validated before anything is saved.'],
+    [''],
+    ['FIELD REFERENCE'],
+    ['Section', 'Field', 'Key', 'Mandatory', 'Type', 'Dropdown Source', 'Condition', 'Description', 'Example'],
+    ...flat.map((f) => [
+      f.section, f.label, f.key,
+      f.req ? (f.cond ? 'Conditional' : 'Yes') : 'No',
+      f.type, f.src || '', condText(f), f.desc || '', f.example || '',
+    ]),
+  ];
+  const ws2 = xlsx.utils.aoa_to_sheet(instr);
+  ws2['!cols'] = [{ wch: 30 }, { wch: 30 }, { wch: 20 }, { wch: 11 }, { wch: 10 }, { wch: 20 }, { wch: 34 }, { wch: 52 }, { wch: 24 }];
+  xlsx.utils.book_append_sheet(wb, ws2, 'Instructions');
+
+  // ── Sheet 3: Dropdown Values ──
+  const ddSrcs = [...new Set(flat.filter((f) => f.src && !f.src.startsWith('sub')).map((f) => f.src as string))];
+  const ddHeaders = ddSrcs.map((s) => s.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()).trim());
+  const maxLen = Math.max(1, ...ddSrcs.map((s) => (masters[s] || []).length));
+  const ddRows: string[][] = [];
+  for (let i = 0; i < maxLen; i++) ddRows.push(ddSrcs.map((s) => masters[s]?.[i] || ''));
+  const ws3 = xlsx.utils.aoa_to_sheet([ddHeaders, ...ddRows]);
+  ws3['!cols'] = ddHeaders.map((h) => ({ wch: Math.max(h.length + 6, 18) }));
+  xlsx.utils.book_append_sheet(wb, ws3, 'Dropdown Values');
+
+  return { wb, counts, total: flat.length };
+}
+
+// ── GET handler ─────────────────────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
-    const templateModule = searchParams.get('module');
+    const templateModule = searchParams.get('module') || 'employees';
+    const sample = searchParams.get('sample') === '1';
 
-    if (!templateModule || !VALID_MODULES.includes(templateModule)) {
+    // ── Employees: live template from the Employee Settings registry ──
+    if (templateModule === 'employees') {
+      const token = getTokenFromHeaders(req);
+      if (!token) {
+        return NextResponse.json({ error: 'No token provided' }, { status: 401, headers: corsHeaders() });
+      }
+      const decoded = await verifyToken(token);
+      if (!decoded) {
+        return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
+      }
+      const db = await getDb(req);
+      const tenantId = decoded.tenantId as string;
+
+      // Live masters (same resolution as /api/import/schema)
+      const TENANT_COMPANY = { companyGroup: { tenantId } };
+      const [companies, departments, designations] = await Promise.all([
+        db.company.findMany({ where: TENANT_COMPANY, select: { name: true }, orderBy: { name: 'asc' } }).catch(() => []),
+        db.department.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' } }).catch(() => []),
+        db.designation.findMany({ where: { department: { company: TENANT_COMPANY }, status: 'active' }, select: { title: true }, orderBy: { title: 'asc' } }).catch(() => []),
+      ]);
+      const masters: Record<string, string[]> = {
+        ...DEFAULT_MASTERS,
+        legalEntities: companies.map((c: { name: string }) => c.name),
+        departments: departments.map((d: { name: string }) => d.name),
+        designations: designations.map((d: { title: string }) => d.title),
+      };
+      const ctxNames = {
+        company: masters.legalEntities[0],
+        dept: masters.departments[0],
+        desig: masters.designations[0],
+      };
+
+      const { wb, counts } = buildEmployeesWorkbook(BASE_SECTIONS, masters, sample, ctxNames);
+      const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+      const fileName = sample
+        ? `Employee_Import_Sample_${stamp()}.xlsx`
+        : `Employee_Import_Template_${stamp()}.xlsx`;
+      return new NextResponse(buf, {
+        status: 200,
+        headers: {
+          ...corsHeaders(),
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition': `attachment; filename="${fileName}"`,
+          'X-Template-Fields': String(counts.fields),
+          'X-Template-Sections': String(counts.sections),
+          'X-Template-Mandatory': String(counts.mandatory),
+        },
+      });
+    }
+
+    // ── Legacy single-sheet modules ──
+    if (!MODULE_TEMPLATES[templateModule]) {
       return NextResponse.json(
-        { error: `Invalid module. Must be one of: ${VALID_MODULES.join(', ')}` },
+        { error: `Invalid module. Must be one of: ${['employees', ...Object.keys(MODULE_TEMPLATES)].join(', ')}` },
         { status: 400, headers: corsHeaders() }
       );
     }
-
     const columns = MODULE_TEMPLATES[templateModule];
-
-    // ── Create workbook ──
     const wb = xlsx.utils.book_new();
-
-    // ── Sheet 1: Template with headers and example row ──
-    const templateHeaders = columns.map(c => c.header);
-    const exampleRow = columns.map(c => c.example);
-    const templateData = [templateHeaders, exampleRow];
+    const templateData = [columns.map((c) => c.header), columns.map((c) => c.example)];
     const ws1 = xlsx.utils.aoa_to_sheet(templateData);
-
-    // Set column widths
-    ws1['!cols'] = columns.map(c => ({
-      wch: Math.max(c.header.length + 4, c.example.length + 2, 16),
-    }));
-
+    ws1['!cols'] = columns.map((c) => ({ wch: Math.max(c.header.length + 4, c.example.length + 2, 16) }));
     xlsx.utils.book_append_sheet(wb, ws1, 'Template');
 
-    // ── Sheet 2: Instructions ──
-    const instructionHeaders = ['Column', 'Key', 'Required', 'Type', 'Description', 'Example'];
-    const instructionRows = columns.map(c => [
-      c.header,
-      c.key,
-      c.required ? 'Yes' : 'No',
-      c.type,
-      c.description,
-      c.example,
-    ]);
-
+    const instructionRows = columns.map((c) => [c.header, c.key, c.required ? 'Yes' : 'No', c.type, c.description, c.example]);
     const ws2Data: unknown[][] = [
-      ['BULK IMPORT INSTRUCTIONS'],
-      [''],
-      ['Module:', templateModule],
-      [''],
+      ['BULK IMPORT INSTRUCTIONS'], [''],
+      ['Module:', templateModule], [''],
       ['Required columns must have values in every row.'],
       ['Dates should be in YYYY-MM-DD format.'],
       ['Boolean values: use true/false, yes/no, or 1/0.'],
       ['Lookup columns (Department Name, Company Name, etc.) must match existing records in the system.'],
       ['Rows with validation errors will be skipped; others will still be imported.'],
-      [''],
-      instructionHeaders,
+      [''], ['Column', 'Key', 'Required', 'Type', 'Description', 'Example'],
       ...instructionRows,
     ];
-
     const ws2 = xlsx.utils.aoa_to_sheet(ws2Data);
-    ws2['!cols'] = [
-      { wch: 28 }, // Column
-      { wch: 22 }, // Key
-      { wch: 10 }, // Required
-      { wch: 10 }, // Type
-      { wch: 60 }, // Description
-      { wch: 30 }, // Example
-    ];
-
+    ws2['!cols'] = [{ wch: 28 }, { wch: 22 }, { wch: 10 }, { wch: 10 }, { wch: 60 }, { wch: 30 }];
     xlsx.utils.book_append_sheet(wb, ws2, 'Instructions');
 
-    // ── Generate buffer ──
     const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
-
-    // ── Return file ──
     const fileName = `${templateModule}-import-template.xlsx`;
     return new NextResponse(buf, {
       status: 200,
