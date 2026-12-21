@@ -243,6 +243,36 @@ MIROTALK_API_KEY=<same as API_KEY_SECRET>
 
 ---
 
+## 4b. Presentation stage mode (Teams-style screen share layout)
+
+While ANY participant shares a screen, the shared display expands to fill the
+ENTIRE video viewport (`object-fit: contain` — nothing is cropped) and every
+participant's camera feed collapses into a compact stack of boxes in the
+LEFT corner overlaying the share. The bottom control bar stays on top.
+When the share stops, the normal multi-user grid returns automatically.
+
+Files (mounted into the SFU container via `docker-compose.yml`):
+
+| file | container path | purpose |
+|---|---|---|
+| `custom/stage-mode.css` | `/src/public/css/stage-mode.css` | the whole layout — pure CSS, `:has()` detects screen tiles, zero JS |
+| `custom/Room.html` | `/src/public/views/Room.html` | upstream Room.html + ONE `<link>` to stage-mode.css |
+
+How it stays version-safe:
+
+- `bash setup.sh` extracts the Room.html from YOUR running container
+  (`docker cp mirotalksfu:/src/public/views/Room.html …`), injects the
+  stylesheet link and rewrites `custom/Room.html` in place — so the HTML
+  always matches your image version, never the repo snapshot.
+- To disable stage mode: remove the two `volumes:` entries in
+  `docker-compose.yml` and `docker compose up -d --force-recreate`.
+
+Verified selectors (public/js/RoomClient.js): screen tile =
+`div.Camera[data-media-type='screenType']`, camera tile =
+`div.Camera[data-media-type='videoType']`, controls = `#bottomButtons`.
+
+---
+
 ## 5. How the HRMS uses it
 
 - `src/lib/mirotalk.ts` — server-only SFU client. When `MIROTALK_URL` +

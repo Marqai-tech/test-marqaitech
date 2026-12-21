@@ -201,11 +201,25 @@ export default function LoginPage() {
           return;
         }
         toast.success('Welcome back! Redirecting...');
+        // Deep-link redirect (incoming-call push "Accept" opens a FRESH tab at
+        // /meetings/room/<room>?autoJoin=true — the per-tab token is not set
+        // yet, so the room page parked the intended URL before bouncing to
+        // login. Honor it instead of the role home).
+        let deepLink: string | null = null;
+        try {
+          deepLink = localStorage.getItem('tb3x_auth_redirect') || sessionStorage.getItem('tb3x_auth_redirect');
+          if (deepLink) {
+            localStorage.removeItem('tb3x_auth_redirect');
+            sessionStorage.removeItem('tb3x_auth_redirect');
+          }
+        } catch { /* ignore */ }
         // Redirect based on role:
         // Super admins land on the platform management dashboard in every environment.
         // Admin roles → /home (Admin Dashboard) · everyone else (employees,
         // managers, self-service) → /dashboard (Employee Dashboard) directly.
-        if (user?.role === 'super_admin') {
+        if (deepLink && deepLink.startsWith('/') && !deepLink.startsWith('//')) {
+          router.replace(deepLink);
+        } else if (user?.role === 'super_admin') {
           router.push('/super-admin');
         } else {
           router.push(homeHrefForRole(user?.role));

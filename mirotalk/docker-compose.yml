@@ -23,6 +23,17 @@ services:
     image: miroslavpejic85/mirotalksfu:latest
     container_name: mirotalksfu
     env_file: .env
+    volumes:
+      # ── Teams-style presentation stage mode (Issue 1) ──
+      # While ANY screen share is live: shared screen fills the whole video
+      # viewport (object-fit: contain) and participant camera tiles collapse
+      # into a compact stack of boxes in the LEFT corner. custom/Room.html is
+      # upstream Room.html + one <link> to stage-mode.css.
+      # `bash mirotalk/setup.sh` refreshes Room.html from YOUR running
+      # container so it always matches the image version (zero skew).
+      # Remove these two mounts to restore the stock MiroTalk grid layout.
+      - ./custom/stage-mode.css:/src/public/css/stage-mode.css:ro
+      - ./custom/Room.html:/src/public/views/Room.html:ro
     ports:
       # Meeting UI + REST API (what the HRMS backend calls and what the iframe loads)
       - "3010:3010/tcp"

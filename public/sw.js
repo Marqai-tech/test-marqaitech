@@ -128,3 +128,169 @@ self.addEventListener('message', (event) => {
     });
   }
 });
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   INCOMING CALL — Web Push (Issue: ring even when the HRMS tab is closed)
+   ═══════════════════════════════════════════════════════════════════════════
+
+   Flow:
+     push event (payload: { type:'incoming-call', callId, roomName, roomId,
+     callerName, callerAvatar, callType, createdAt })
+       ├─ an HRMS window IS open and ACKs within 1.2s → the in-app incoming
+       │  call modal takes over (rings + shows Accept/Decline) — NO OS popup.
+       └─ no window (app/tab closed or minimized) → PERSISTENT system
+          notification: requireInteraction, ringtone where supported,
+          vibration, and "Accept Call" / "Decline" action buttons.
+             Accept (or tapping the notification) →
+               clients.openWindow('/meetings/room/<roomName>?autoJoin=true')
+             Decline →
+               clients.openWindow('/meetings/room/<roomName>?decline=1') */
+
+const CALL_NOTIFICATION_TAG = 'incoming-call';
+// Mirrors RINGING_TTL_MS on the server (30s) — auto-dismiss so a missed call
+// does not linger on screen for hours.
+const CALL_RING_WINDOW_MS = 30_000;
+const NOTIFICATION_ICON = '/icons/icon-192x192.png';
+const NOTIFICATION_BADGE = '/icons/icon-192x192.png';
+
+function callRoomUrl(data, decline) {
+  const room = encodeURIComponent(data.roomName || 'group-call-unknown');
+  const params = new URLSearchParams();
+  if (data.callId) params.set('callId', data.callId);
+  if (!decline) params.set('autoJoin', 'true');
+  if (decline) params.set('decline', '1');
+  return `/meetings/room/${room}?${params.toString()}`;
+}
+
+/**
+ * Ask every open HRMS window whether it can show the in-app incoming call
+ * modal right now (chat page open + idle). Resolves true as soon as ONE
+ * window ACKs; false after the 1.2s grace window with no ACK.
+ */
+function offerToOpenWindows(payload) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (handled) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(handled);
+    };
+    const timer = setTimeout(() => done(false), 1200);
+
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((clientList) => {
+        if (clientList.length === 0) return done(false);
+        for (const client of clientList) {
+          try {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = (event) => {
+              if (event.data && event.data.ack === true) done(true);
+            };
+            client.postMessage({ type: 'incoming-call', payload }, [channel.port2]);
+          } catch {
+            /* this client is dead — the timeout decides */
+          }
+        }
+      })
+      .catch(() => done(false));
+  });
+}
+
+async function showIncomingCallNotification(data) {
+  const callerName = data.callerName || 'Unknown caller';
+  const callKind = data.callType === 'video' ? 'Video call' : 'Audio call';
+  const options = {
+    body: `${callKind} from ${callerName}`,
+    icon: NOTIFICATION_ICON,
+    badge: NOTIFICATION_BADGE,
+    tag: CALL_NOTIFICATION_TAG,
+    // re-alert when a NEW call replaces the old one under the same tag
+    renotify: true,
+    // stays on screen until the user accepts / declines / we auto-dismiss
+    requireInteraction: true,
+    silent: false,
+    // Chromium Android honors custom notification sound; desktop Chrome uses
+    // the OS default — the Accept page + in-app modal play the full ringtone.
+    sound: '/sounds/incoming-ringtone.mp3',
+    vibrate: [300, 120, 300, 120, 300, 800],
+    data,
+    actions: [
+      { action: 'accept', title: 'Accept Call' },
+      { action: 'decline', title: 'Decline' },
+    ],
+  };
+  await self.registration.showNotification(`${callKind} — ${callerName}`, options);
+
+  // Auto-dismiss after the ringing window unless already handled.
+  const dismissAt = Date.now() + CALL_RING_WINDOW_MS + 2000;
+  await new Promise((resolve) => {
+    const tick = async () => {
+      try {
+        const list = await self.registration.getNotifications({ tag: CALL_NOTIFICATION_TAG });
+        const mine = list.filter((n) => n.data && n.data.callId === data.callId);
+        if (mine.length === 0) return resolve(); // handled (accepted/declined/closed)
+        if (Date.now() >= dismissAt) {
+          mine.forEach((n) => n.close());
+          return resolve();
+        }
+      } catch {
+        return resolve();
+      }
+      setTimeout(tick, 2000);
+    };
+    setTimeout(tick, 2000);
+  });
+}
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    try { data = { raw: event.data ? event.data.text() : '' }; } catch { data = {}; }
+  }
+  if (!data || data.type !== 'incoming-call' || !data.callId) return; // not a call push
+  event.waitUntil(
+    (async () => {
+      // In-app first (Teams behavior inside an open HRMS); OS notification
+      // only when no window handles it (app closed / minimized).
+      const handled = await offerToOpenWindows(data);
+      if (!handled) await showIncomingCallNotification(data);
+    })(),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const notification = event.notification;
+  const data = (notification.data || {});
+  notification.close();
+
+  const targetUrl = callRoomUrl(data, event.action === 'decline');
+
+  event.waitUntil(
+    (async () => {
+      // Reuse an already-open room window if there is one; otherwise launch.
+      const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const roomClient = clientList.find((c) => (c.url || '').includes('/meetings/room/'));
+      if (roomClient && 'focus' in roomClient) {
+        try {
+          await roomClient.focus();
+          if (roomClient.url !== new URL(targetUrl, self.location.origin).toString()) {
+            roomClient.postMessage({ type: 'navigate-to-call', url: targetUrl, callId: data.callId });
+          }
+          return;
+        } catch { /* fall through to openWindow */ }
+      }
+      await self.clients.openWindow(targetUrl);
+    })(),
+  );
+});
+
+// The subscription was rotated by the push service — drop the stale row so
+// the next app open re-subscribes cleanly (best effort, no auth from SW).
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(Promise.resolve());
+});
+

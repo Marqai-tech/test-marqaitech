@@ -216,12 +216,43 @@ if [[ "${SKIP_FIREWALL:-0}" != "1" ]]; then
   fi
 fi
 
+# ── Stage mode: keep custom/Room.html in sync with THIS image's Room.html ──
+#    (Issue 1 — Teams-style presentation stage: screen share full-screen,
+#    camera tiles stacked in the left corner. See mirotalk/custom/stage-mode.css.)
+#    The repo ships a patched Room.html, but YOUR image version is authoritative:
+#    extract it from the running container and inject the stage-mode.css <link>
+#    so client HTML/JS never skew. In-place write (cat >) preserves the inode —
+#    bind-mounts of single files break on sed -i / rename.
+refresh_stage_mode_html() {
+  local tmp="$(mktemp)"
+  if docker cp mirotalksfu:/src/public/views/Room.html "$tmp" >/dev/null 2>&1; then
+    if ! grep -q 'stage-mode.css' "$tmp"; then
+      sed 's#<link rel="stylesheet" href="../css/VideoGrid.css" />#<link rel="stylesheet" href="../css/VideoGrid.css" />\n        <link rel="stylesheet" href="../css/stage-mode.css" />#' \
+        "$tmp" > "${tmp}.patched" && mv "${tmp}.patched" "$tmp"
+    fi
+    mkdir -p custom
+    cat "$tmp" > custom/Room.html
+    rm -f "$tmp"
+    ok "custom/Room.html refreshed from the running container (stage-mode.css injected)"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
 # ── Start the container ─────────────────────────────────────────────────────
 echo ""
 if command -v docker >/dev/null 2>&1; then
   if docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"; elif command -v docker-compose >/dev/null 2>&1; then COMPOSE="docker-compose"; else fail "Docker is installed but 'docker compose'/'docker-compose' is not available."; fi
   info "Starting MiroTalk SFU (${COMPOSE})…"
   $COMPOSE up -d || fail "docker compose up failed — run: cd mirotalk && $COMPOSE up --build"
+  # Sync the stage-mode Room.html with this exact image, then recreate so the
+  # bind mount picks it up (single-file bind mounts pin the inode at start).
+  if refresh_stage_mode_html; then
+    $COMPOSE up -d --force-recreate >/dev/null 2>&1 || true
+  else
+    warn "Could not extract Room.html from the container (container still booting?) — the committed fallback custom/Room.html is mounted. Re-run setup.sh later to re-sync."
+  fi
 else
   warn "Docker not found. Install Docker, then run: cd mirotalk && docker compose up -d"
   warn "Or run from source: git clone https://github.com/miroslavpejic85/mirotalksfu && cd mirotalksfu && npm install && npm start  (copy this .env into that repo)"

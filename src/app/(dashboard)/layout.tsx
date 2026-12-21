@@ -189,6 +189,16 @@ export default function DashboardLayout({
   useEffect(() => {
     if (isLoading) return;
     if (!isAuthenticated && !token) {
+      // Deep-link parking: an incoming-call push "Accept" opens a FRESH tab on
+      // /meetings/room/<room>?autoJoin=true — the per-tab token is not set, so
+      // we bounce to login. Park the intended URL (localStorage survives the
+      // tab hop); the login page honors it instead of the role home.
+      try {
+        const here = window.location.pathname + window.location.search;
+        if (here && here !== '/login' && !here.startsWith('/login')) {
+          localStorage.setItem('tb3x_auth_redirect', here);
+        }
+      } catch { /* ignore */ }
       router.push('/login');
     }
   }, [token, isAuthenticated, isLoading, router]);

@@ -4,6 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
+import { sendIncomingCallPush } from '@/lib/web-push';
 import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
@@ -189,6 +190,27 @@ export async function POST(request: NextRequest) {
         provider: call.provider,
         // ISSUE-1 — the SHARED room name every invited member will join.
         roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : null,
+        createdAt: call.startedAt.toISOString(),
+      },
+    });
+
+    // Web Push — ring callees whose HRMS tab is CLOSED or minimized (Issue 2,
+    // Teams-style). Same payload shape the socket layer delivers; /sw.js
+    // either hands it to an open window (in-app modal ACK) or shows the OS
+    // notification with Accept / Decline actions. Fire-and-forget with an
+    // internal time budget — never slows the initiate response.
+    void sendIncomingCallPush({
+      db,
+      userIds: reachableIds,
+      payload: {
+        type: 'incoming-call',
+        callId: call.id,
+        roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : `call-${call.id}`,
+        roomId,
+        callerId: caller.id,
+        callerName,
+        callerAvatar,
+        callType,
         createdAt: call.startedAt.toISOString(),
       },
     });

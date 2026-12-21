@@ -1,15 +1,19 @@
 /**
- * Call ringtones — Web Audio API synthesized tones (no .mp3 assets needed).
+ * Call ringtones — Teams-style rings for the HRMS calls.
  *
- * Two looping patterns, Microsoft Teams-style:
- *   OUTGOING (dial / ringback): classic dual tone 440+480 Hz — 2s on, 4s off.
- *   INCOMING (ringtone):        a gentle two-note motif repeated every ~3.2s,
- *                               loud enough to be heard across the room.
+ * Two looping patterns:
+ *   OUTGOING (dial / ringback): classic dual tone 440+480 Hz — 2s on, 4s off
+ *                               (Web Audio API synthesis).
+ *   INCOMING (ringtone):        the recorded marimba motif in
+ *                               /sounds/ringtone.mp3 played on LOOP, with
+ *                               a Web-Audio synthesized fallback when the
+ *                               asset cannot load/play.
  *
  * BROWSER AUTOPLAY POLICY — the fallback unlock:
- *   AudioContext output is blocked until the page has had a user gesture.
- *   startIncomingRingtone() runs the moment an incoming call popup appears —
- *   often without any interaction in that tab yet — so:
+ *   Both <audio> playback and AudioContext output are blocked until the page
+ *   has had a user gesture. startIncomingRingtone() runs the moment an
+ *   incoming call popup appears — often without any interaction in that tab
+ *   yet — so:
  *     1. primeCallTones() creates + resumes the context and, while suspended,
  *     2. arms one-shot listeners on pointerdown / keydown / touchstart / click;
  *        the pending ring starts (or resumes) on the FIRST user interaction.
@@ -18,7 +22,8 @@
  *   startOutgoingRingback()  → caller is dialing (until accepted/declined/…)
  *   startIncomingRingtone()  → callee is being rung (until accept/decline/…)
  *   stopCallTones()          → accepted / declined / missed / cancelled —
- *                              stops the loop timer and resets everything.
+ *                              stops the loop timer, pauses + rewinds the
+ *                              audio file, and resets everything.
  */
 
 type RingLoopKind = 'outgoing' | 'incoming';
@@ -31,6 +36,55 @@ let loopTimer: ReturnType<typeof setInterval> | null = null;
 let activeLoop: RingLoopKind | null = null;
 let pendingLoop: RingLoopKind | null = null;
 let unlockArmed = false;
+
+/* ─── Incoming ringtone audio FILE (recorded marimba motif, looping) ─── */
+
+const RINGTONE_FILE_URL = '/sounds/ringtone.mp3';
+let incomingAudio: HTMLAudioElement | null = null;
+
+function ensureIncomingAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (!incomingAudio) {
+      incomingAudio = new Audio(RINGTONE_FILE_URL);
+      incomingAudio.loop = true;
+      incomingAudio.preload = 'auto';
+      incomingAudio.volume = 0.85;
+    }
+    return incomingAudio;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Try to loop the recorded ringtone file. Always resolves true/false —
+ * false means the play() was rejected (autoplay policy, missing asset) and
+ * the caller must start the synthesized fallback.
+ */
+function startIncomingAudioFile(): Promise<boolean> {
+  const el = ensureIncomingAudio();
+  if (!el) return Promise.resolve(false);
+  try {
+    el.currentTime = 0;
+    const p = el.play();
+    if (p && typeof p.then === 'function') {
+      return p.then(() => true).catch(() => false);
+    }
+    return Promise.resolve(true);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
+function stopIncomingAudioFile(): void {
+  try {
+    if (incomingAudio && !incomingAudio.paused) {
+      incomingAudio.pause();
+    }
+    if (incomingAudio) incomingAudio.currentTime = 0;
+  } catch { /* ignore */ }
+}
 
 function ensureContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -94,7 +148,7 @@ function scheduleOutgoingCycle(): void {
 function scheduleIncomingCycle(): void {
   if (!ctx) return;
   const t = ctx.currentTime + 0.05;
-  playTone([880], t, 0.16, 0.22);           // ding 1 (short)
+  playTone([880], t, 0.16, 0.22);          // ding 1 (short)
   playTone([659.25], t + 0.18, 0.30, 0.22); // dong 1
   playTone([880], t + 0.62, 0.16, 0.22);    // ding 2
   playTone([659.25], t + 0.80, 0.46, 0.22); // dong 2 (long)
@@ -102,7 +156,46 @@ function scheduleIncomingCycle(): void {
 
 /* ─── Loop control ─── */
 
+/** Synthesized-fallback path for the INCOMING ring (Web Audio motif loop). */
+function startIncomingSynthLoop(): void {
+  const c = ensureContext();
+  if (!c) return;
+  activeLoop = 'incoming';
+  if (c.state !== 'running') {
+    // Blocked by the autoplay policy — remember what to play and arm the
+    // one-shot gesture unlock; the ring starts on the first interaction.
+    pendingLoop = 'incoming';
+    armUnlock();
+    void c.resume().catch(() => { /* retry on next gesture */ });
+    return;
+  }
+  pendingLoop = null;
+  if (loopTimer) clearInterval(loopTimer);
+  const fire = () => {
+    if (activeLoop === 'incoming') scheduleIncomingCycle();
+    else if (activeLoop === 'outgoing') scheduleOutgoingCycle();
+  };
+  fire(); // first burst immediately
+  loopTimer = setInterval(fire, 3200);
+}
+
 function runLoop(kind: RingLoopKind): void {
+  // INCOMING — prefer the recorded ringtone file (richer, Teams-like). If it
+  // cannot play right now (autoplay policy, missing asset), fall back to the
+  // synthesized motif — including on the next user gesture (unlock).
+  if (kind === 'incoming') {
+    activeLoop = 'incoming';
+    pendingLoop = null;
+    void startIncomingAudioFile().then((ok) => {
+      if (ok || activeLoop !== 'incoming') return;
+      // File refused (blocked or 404) → synthesized fallback. If the AudioContext
+      // itself is suspended, startIncomingSynthLoop arms the gesture unlock so
+      // the ring begins on the first interaction.
+      stopIncomingAudioFile();
+      startIncomingSynthLoop();
+    });
+    return;
+  }
   const c = ensureContext();
   if (!c) return;
   activeLoop = kind;
@@ -135,7 +228,17 @@ function armUnlock(): void {
     if (pendingLoop) {
       const kind = pendingLoop;
       pendingLoop = null;
-      runLoop(kind);
+      if (kind === 'incoming') {
+        // The unlocked tab can play the recorded file now — synth only if the
+        // file still refuses (e.g. 404 asset).
+        void startIncomingAudioFile().then((ok) => {
+          if (ok || activeLoop !== 'incoming') return;
+          stopIncomingAudioFile();
+          startIncomingSynthLoop();
+        });
+      } else {
+        runLoop(kind);
+      }
     }
   };
   for (const ev of events) window.addEventListener(ev, onGesture, { passive: true });
@@ -170,6 +273,7 @@ export function startIncomingRingtone(): void {
 export function stopCallTones(): void {
   pendingLoop = null;
   activeLoop = null;
+  stopIncomingAudioFile();
   if (loopTimer) {
     clearInterval(loopTimer);
     loopTimer = null;

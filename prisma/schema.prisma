@@ -6,6 +6,10 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
+  // CLI operations (db push / migrate) connect with this. The RUNTIME client
+  // (src/lib/db.ts) always uses driver adapters (PrismaPg / PrismaNeon) that
+  // supply their own connection string — the url here is never used at runtime.
+  url       = env("DATABASE_URL")
 }
 
 // ============ SaaS MULTI-TENANT CORE ============
@@ -693,6 +697,7 @@ model Employee {
   chatMessages           ChatMessage[]
   callLogs               CallLog[]
   callParticipations     CallParticipant[]
+  pushSubscriptions      PushSubscription[]
   fileNodesOwned         FileNode[]           @relation("FileNode_Owner")
   fileVersionsUploaded   FileVersion[]        @relation("FileVersion_Uploader")
   fileSharesCreated      FileShareLink[]
@@ -5682,6 +5687,27 @@ model CallParticipant {
 
   @@unique([callId, userId])
   @@index([callId])
+}
+
+// ─── Web Push subscriptions (incoming calls while the HRMS tab is closed) ─
+// One row per (user, browser): the endpoint uniquely identifies the push
+// subscription granted to OUR VAPID key pair by that browser. Push payloads
+// for `call:incoming` are delivered to every stored subscription of every
+// invited member who is not the initiator, so the OS-level notification
+// (ringtone + Accept / Decline actions) fires even with the app fully closed.
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  user      Employee @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint  String   @unique // browser push service subscription URL
+  p256dh    String   // user public key (Base64url, applicationServerKey handshake)
+  auth      String   // auth secret (Base64url, payload encryption)
+  userAgent String?  // device/browser that granted the subscription
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
 }
 
 /// DB-relayed WebRTC signaling for calls & meetings.

@@ -16,6 +16,7 @@ import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
 import { useMiroCall, MiroCallOverlay, type MiroIncomingEvent } from '@/components/collaboration/MiroCall';
+import { registerIncomingCallPush } from '@/lib/push-client';
 import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
@@ -461,6 +462,37 @@ export default function ChatPage() {
       if (roomId) void fetchCallsRef.current(roomId);
     },
   });
+
+  /* ─── Web Push bridge (Issue 2 — ring even with the tab CLOSED) ──
+     Two jobs, both best-effort:
+     1. Register this browser for incoming-call pushes (VAPID subscription
+        persisted per user) so a CLOSED HRMS window still rings via the OS.
+     2. When a push arrives, /sw.js first OFFERS it to open windows — this
+        page ACKs and renders the in-app incoming-call modal (same handler
+        as the socket event), so an open app never double-rings with an OS
+        popup. No ACK within 1.2s → the SW shows the system notification. */
+  const miroIncomingRef = useRef(miro.handleSocketIncoming);
+  useEffect(() => { miroIncomingRef.current = miro.handleSocketIncoming; }, [miro.handleSocketIncoming]);
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; payload?: MiroIncomingEvent } | undefined;
+      if (!data || data.type !== 'incoming-call' || !data.payload?.callId) return;
+      // ACK first so the SW does NOT show the OS notification on top.
+      try {
+        if (event.ports && event.ports[0]) event.ports[0].postMessage({ ack: true });
+      } catch { /* port closed — SW falls back to the OS popup */ }
+      miroIncomingRef.current(data.payload);
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+  useEffect(() => {
+    // Grant the push subscription right after the chat page mounts (the
+    // browser may show the permission prompt — that is the one-time opt-in).
+    const t = setTimeout(() => { void registerIncomingCallPush(); }, 2500);
+    return () => clearTimeout(t);
+  }, []);
 
   // ─── Real-time messaging via socket.io ─────────
   // Track which room is currently open + the user's employee ID for real-time updates

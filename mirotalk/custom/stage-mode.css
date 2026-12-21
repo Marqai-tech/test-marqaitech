@@ -1,0 +1,146 @@
+/*==============================================================================
+  3Boxes HRMS — Teams-style "Presentation Stage Mode" for MiroTalk SFU
+  ------------------------------------------------------------------------------
+  When ANY screen share is live in the room, the shared screen expands to fill
+  the ENTIRE video viewport (100% of #videoMediaContainer, object-fit: contain
+  so nothing is cropped) and every participant's camera tile collapses into a
+  compact stack of boxes in the LEFT corner, overlaying the shared screen.
+  The bottom control bar (mic, camera, stop share, end call) stays above
+  everything.
+
+  HOW IT WORKS — zero JavaScript:
+    The single selector pattern  #videoMediaContainer:has(> .Camera[data-media-type='screenType'])
+    turns the layout ON the moment a screen tile enters the DOM and OFF the
+    moment it is removed — MiroTalk's own grid code (VideoGrid.js) keeps
+    running underneath, but every inline px size it applies is overridden
+    here with !important, and revert happens automatically. Nothing to clean
+    up when the share stops.
+
+  Selector facts (verified against public/js/RoomClient.js):
+    - screen-share tile : div.Camera[data-media-type='screenType']  (local + remote)
+    - camera tile       : div.Camera[data-media-type='videoType']
+    - camera-off tile   : same .Camera with data-camera-off='true'
+    - bottom controls   : #bottomButtons  (position: fixed, z-index 3 upstream)
+==============================================================================*/
+
+/* ─── Stage layout ON ────────────────────────────────────────────────────── */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) {
+    /* Column flex so the camera boxes stack automatically for any N people
+       (flex + gap does the stacking — no nth-child bookkeeping needed). */
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+    align-content: flex-start;
+    justify-content: flex-start;
+    gap: 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+}
+#videoMediaContainer:has(> .Camera[data-media-type='screenType'])::-webkit-scrollbar {
+    display: none;
+}
+
+/* ─── The shared screen: full-stage presentation ─────────────────────────── */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='screenType'] {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    z-index: 1;
+    order: 0;
+    box-shadow: none;
+}
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='screenType'] > video {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain !important;
+    /* keep upstream behavior if the sharer picked "split" camera layout */
+    background: transparent;
+}
+
+/* ─── Participant camera boxes — compact stack in the LEFT corner ────────── */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
+    position: relative !important;
+    flex: 0 0 auto;
+    width: 180px !important;
+    height: 110px !important;
+    margin: 0 !important;
+    border-radius: 10px !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    z-index: 10;
+    order: 1;
+    cursor: pointer;
+    animation: hrmsStageTileIn 0.24s ease backwards;
+}
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType']:hover {
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+    filter: brightness(1.06);
+}
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] > video {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: cover !important;
+}
+
+/* Whose-box nameplate stays legible on the small tile */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] > .username {
+    font-size: 11px !important;
+    line-height: 1.2 !important;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Camera-off tiles keep the avatar layout centered inside the small box */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'][data-camera-off='true'] {
+    background: #101418;
+}
+
+/* Keep the presenter's camera overlay on the stage proportionate (not huge) */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) .screen-cam-overlay {
+    max-width: 150px;
+    max-height: 92px;
+}
+
+@keyframes hrmsStageTileIn {
+    from {
+        opacity: 0;
+        transform: translateX(-10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+/* ─── Bottom control bar always on top (mic / camera / share / end) ──────── */
+#videoMediaContainer:has(> .Camera[data-media-type='screenType']) ~ #bottomButtons,
+#bottomButtons {
+    z-index: 20 !important;
+}
+
+/* ─── Small screens: tighter boxes, smaller offsets ──────────────────────── */
+@media (max-width: 640px) {
+    #videoMediaContainer:has(> .Camera[data-media-type='screenType']) {
+        gap: 6px;
+    }
+    #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
+        width: 132px !important;
+        height: 82px !important;
+    }
+}
+
+/* Reduced motion — no slide-in animation */
+@media (prefers-reduced-motion: reduce) {
+    #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
+        animation: none;
+    }
+}
