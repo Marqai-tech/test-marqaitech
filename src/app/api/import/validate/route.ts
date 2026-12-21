@@ -232,6 +232,10 @@ export async function POST(req: NextRequest) {
       for (const f of flatFields) {
         const v = String(rec[f.key] ?? '').trim();
         const isBlank = blank(v);
+        // Employee ID may be left blank — the server auto-generates it from
+        // the Settings series (Add Employee behaviour). Never a mandatory
+        // error; format is still checked when a value IS provided.
+        if (f.key === 'employeeId' && isBlank) continue;
         if (f.req && !f.cond && isBlank) {
           issues.push({
             field: f.label, type: 'Mandatory', sev: 'Error', value: v,

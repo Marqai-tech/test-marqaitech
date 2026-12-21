@@ -703,8 +703,9 @@ function MapStep(p: {
   const rows = f === 'All' ? p.mapping : p.mapping.filter((m) => m.status === stMap[f]);
 
   const usedKeys = new Set(p.mapping.filter((m) => m.key && m.key !== '__skip').map((m) => m.key));
+  // Employee ID is exempt — blank cells are auto-generated from the Settings series
   const missing = p.mode === 'new'
-    ? all.filter((x) => x.req && !x.cond && !usedKeys.has(x.key))
+    ? all.filter((x) => x.req && !x.cond && !usedKeys.has(x.key) && x.key !== 'employeeId')
     : [];
 
   const samples = (col: number) =>
