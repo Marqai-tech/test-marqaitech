@@ -9,7 +9,9 @@
  *     micro-labels 11px uppercase semibold · pills 11px.
  *   • Neutral light-gray page, white cards with slate-200 borders,
  *     12px radius, hairline shadows.
- *   • Indigo accent (approved theme) for primary actions & active states.
+ *   • Green accent (#15965f, from the Genspark onboarding module design
+ *     system) for primary actions & active states: hover #0f7f50, light bg
+ *     #e7f6ee, border #bfe6d1, deep text #12804f.
  *
  * One visual language across all 7 tabs: a 4-step tracker
  * (Send Invitation → Review Documents → Initiate BGV → Create Employee),
@@ -138,7 +140,7 @@ export function stepOfRow(r: PbRow): 'to_invite' | 'awaiting_candidate' | 'pendi
 
 const PILL_STYLES: Record<string, string> = {
   // invitation
-  sent: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-100',
+  sent: 'bg-[#e7f6ee] text-[#12804f] ring-1 ring-[#bfe6d1]',
   'not_sent': 'bg-amber-50 text-amber-700 ring-1 ring-amber-100',
   // documents
   approved: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100',
@@ -150,7 +152,7 @@ const PILL_STYLES: Record<string, string> = {
   // bgv
   bgv_passed: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100',
   bgv_failed: 'bg-rose-50 text-rose-700 ring-1 ring-rose-100',
-  bgv_in_process: 'bg-sky-50 text-sky-700 ring-1 ring-sky-100',
+  bgv_in_process: 'bg-teal-50 text-teal-700 ring-1 ring-teal-100',
   bgv_not_initiated: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
   // employee / access
   hired: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100',
@@ -159,10 +161,10 @@ const PILL_STYLES: Record<string, string> = {
   not_created: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
   // pipeline steps
   to_invite: 'bg-amber-50 text-amber-700 ring-1 ring-amber-100',
-  awaiting_candidate: 'bg-sky-50 text-sky-700 ring-1 ring-sky-100',
+  awaiting_candidate: 'bg-teal-50 text-teal-700 ring-1 ring-teal-100',
   pending_review: 'bg-violet-50 text-violet-700 ring-1 ring-violet-100',
-  bgv_to_initiate: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-100',
-  employee_to_create: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-100',
+  bgv_to_initiate: 'bg-[#e7f6ee] text-[#12804f] ring-1 ring-[#bfe6d1]',
+  employee_to_create: 'bg-[#e7f6ee] text-[#12804f] ring-1 ring-[#bfe6d1]',
   cancelled: 'bg-slate-100 text-slate-500 ring-1 ring-slate-200',
   did_not_join: 'bg-rose-50 text-rose-600 ring-1 ring-rose-100',
 };
@@ -224,9 +226,9 @@ export function StepPill({ r }: { r: PbRow }) {
 
 type BtnVariant = 'primary' | 'secondary' | 'success' | 'danger' | 'danger-solid' | 'ghost';
 const BTN_VARIANTS: Record<BtnVariant, string> = {
-  primary: 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm shadow-indigo-600/20',
-  secondary: 'bg-white text-slate-700 border border-slate-200 hover:border-indigo-300 hover:text-indigo-700',
-  success: 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm shadow-emerald-600/20',
+  primary: 'bg-[#15965f] text-white hover:bg-[#0f7f50] shadow-[0_2px_6px_rgba(21,150,95,0.25)]',
+  secondary: 'bg-white text-slate-700 border border-slate-200 hover:border-[#bfe6d1] hover:text-[#0f7f50]',
+  success: 'bg-[#15965f] text-white hover:bg-[#0f7f50] shadow-[0_2px_6px_rgba(21,150,95,0.25)]',
   danger: 'bg-white text-rose-600 border border-rose-200 hover:bg-rose-50',
   'danger-solid': 'bg-rose-600 text-white hover:bg-rose-700 shadow-sm shadow-rose-600/20',
   ghost: 'text-slate-500 hover:bg-slate-100 hover:text-slate-700',
@@ -240,18 +242,18 @@ export function Btn({ variant = 'primary', size = 'md', children, onClick, disab
   const sizes = size === 'sm' ? 'px-2.5 py-1.5 text-xs gap-1' : 'px-3.5 py-2 text-[13px] gap-1.5';
   return (
     <button type={type} onClick={onClick} disabled={disabled} title={title}
-      className={`inline-flex items-center justify-center rounded-lg font-semibold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-55 ${sizes} ${BTN_VARIANTS[variant]} ${className}`}>
+      className={`inline-flex items-center justify-center rounded-lg font-semibold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#15965f]/30 disabled:cursor-not-allowed disabled:opacity-55 ${sizes} ${BTN_VARIANTS[variant]} ${className}`}>
       {children}
     </button>
   );
 }
 
-/** Filter chip with count — active = indigo filled (approved pattern). */
+/** Filter chip with count — active = green filled (Genspark reference). */
 export function Chip({ active, onClick, children, count }: { active: boolean; onClick: () => void; children: ReactNode; count?: number }) {
   return (
     <button type="button" onClick={onClick}
       className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-all
-        ${active ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/25' : 'border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700'}`}>
+        ${active ? 'bg-[#15965f] text-white shadow-[0_1px_3px_rgba(21,150,95,0.35)]' : 'border border-slate-200 bg-white text-slate-600 hover:border-[#bfe6d1] hover:text-[#0f7f50]'}`}>
       {children}
       {typeof count === 'number' && (
         <span className={`rounded-full px-1.5 text-[10px] font-bold ${active ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-500'}`}>{count}</span>
@@ -285,19 +287,19 @@ export function CardHead({ title, sub, right }: { title: string; sub?: string; r
 export function Avatar({ name }: { name: string }) {
   const initials = String(name || '?').trim().split(/\s+/).slice(0, 2).map(p => p[0]?.toUpperCase() || '').join('');
   return (
-    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-50 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-100">
+    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#e7f6ee] text-[11px] font-bold text-[#12804f] ring-1 ring-[#bfe6d1]">
       {initials || '?'}
     </div>
   );
 }
 
-/** Search input — 14px, slate border, indigo focus (per reference search bar). */
+/** Search input — 14px, slate border, green focus (per reference search bar). */
 export function SearchBox({ value, onChange, placeholder, className = '' }: { value: string; onChange: (v: string) => void; placeholder?: string; className?: string }) {
   return (
     <div className={`relative ${className}`}>
       <FiSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
       <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder || 'Search…'}
-        className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
+        className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-700 placeholder:text-slate-400 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
     </div>
   );
 }
@@ -345,7 +347,7 @@ export function EmptyState({ icon: Icon, title, text, image = null }: { icon?: C
         // eslint-disable-next-line @next/next/no-img-element
         <img src={image} alt="" draggable={false} className="h-28 w-28 select-none object-contain" />
       ) : Icon ? (
-        <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-500">
+        <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#e7f6ee] text-[#15965f]">
           <Icon className="h-5 w-5" />
         </span>
       ) : null}
@@ -359,7 +361,7 @@ export function EmptyState({ icon: Icon, title, text, image = null }: { icon?: C
 // Shell + step tracker
 // ─────────────────────────────────────────────────────────────
 
-/** The 4-step tracker — current step filled indigo, completed steps checked. */
+/** The 4-step tracker — current step filled green, completed steps checked. */
 export function StepTracker({ current, done = [] }: { current?: string; done?: string[] }) {
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -371,9 +373,9 @@ export function StepTracker({ current, done = [] }: { current?: string; done?: s
             key={s.key}
             href={s.href}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-all
-              ${isCurrent ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/25'
-                : isDone ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                  : 'border border-slate-200 bg-white text-slate-500 hover:border-indigo-300 hover:text-indigo-700'}`}
+              ${isCurrent ? 'bg-[#15965f] text-white shadow-[0_1px_3px_rgba(21,150,95,0.35)]'
+                : isDone ? 'bg-[#e7f6ee] text-[#12804f] hover:bg-[#d8f0e3]'
+                  : 'border border-slate-200 bg-white text-slate-500 hover:border-[#bfe6d1] hover:text-[#0f7f50]'}`}
           >
             {isDone && !isCurrent ? <FiCheck className="h-3.5 w-3.5" /> : <s.icon className="h-3.5 w-3.5" />}
             <span className="hidden sm:inline"><span className="opacity-60">Step {i + 1} ·</span> {s.label}</span>
@@ -410,7 +412,7 @@ export function PbShell({
             {onRefresh && (
               <button
                 onClick={onRefresh}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-[#bfe6d1] hover:text-[#0f7f50]"
               >
                 <FiRefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} /> Refresh
               </button>

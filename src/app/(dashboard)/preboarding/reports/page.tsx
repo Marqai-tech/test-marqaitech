@@ -178,13 +178,13 @@ export default function PreboardingReportsPage() {
                   <PbTd><span className="text-xs text-slate-500">{r.bgvChecksTotal ? `${r.bgvChecksDone}/${r.bgvChecksTotal}` : '—'}</span></PbTd>
                 </>)}
                 {tab === 'access' && (<>
-                  <PbTd><span className="text-xs font-bold text-indigo-700">{r.employeeCode || '—'}</span></PbTd>
+                  <PbTd><span className="text-xs font-bold text-[#12804f]">{r.employeeCode || '—'}</span></PbTd>
                   <PbTd><BgvPill r={r} /></PbTd>
                   <PbTd><AccessPill r={r} /></PbTd>
                   <PbTd><span className="text-xs text-slate-500">{fmtDate(r.hiredAt)}</span></PbTd>
                 </>)}
                 {tab === 'hires' && (<>
-                  <PbTd><span className="text-xs font-bold text-indigo-700">{r.employeeCode || '—'}</span></PbTd>
+                  <PbTd><span className="text-xs font-bold text-[#12804f]">{r.employeeCode || '—'}</span></PbTd>
                   <PbTd><span className="text-xs text-slate-500">{fmtDate(r.joiningDate)}</span></PbTd>
                   <PbTd><span className="text-xs text-slate-500">{fmtDate(r.hiredAt)}</span></PbTd>
                   <PbTd><span className="text-xs text-slate-500">{r.loginEmail || r.candidateEmail}</span></PbTd>

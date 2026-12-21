@@ -205,7 +205,7 @@ export default function InitiateBgvPage() {
                 <PbTd right>
                   {r.bgvPassed ? <span className="text-xs font-medium text-emerald-600">Passed</span>
                     : r.bgvFailed ? <span className="text-xs font-medium text-rose-600">Failed — see BGV dashboard</span>
-                      : r.bgvInitiated ? <span className="text-xs font-medium text-sky-600">In process</span>
+                      : r.bgvInitiated ? <span className="text-xs font-medium text-teal-600">In process</span>
                         : eligible(r) ? (
                           <Btn size="sm" onClick={() => openInitiate(r)}><FiShield className="h-3 w-3" /> Initiate BGV</Btn>
                         ) : (
@@ -234,7 +234,7 @@ export default function InitiateBgvPage() {
               <label className="block text-xs font-semibold text-slate-600">
                 Verification vendor <span className="text-rose-500">*</span>
                 <select value={vendorId} onChange={e => setVendorId(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15">
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15">
                   <option value="">Select vendor…</option>
                   {(data?.meta.vendors || []).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                 </select>
@@ -249,7 +249,7 @@ export default function InitiateBgvPage() {
                   {(data?.meta.standardChecks || []).map(c => (
                     <label key={c.type} className="flex items-center gap-2 text-xs text-slate-600">
                       <input type="checkbox" checked={!!checks[c.type]} onChange={e => setChecks(s => ({ ...s, [c.type]: e.target.checked }))}
-                        className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
+                        className="h-3.5 w-3.5 rounded border-slate-300 accent-[#15965f]" />
                       <span className="truncate">{c.label}</span>
                     </label>
                   ))}
@@ -258,14 +258,14 @@ export default function InitiateBgvPage() {
 
               <div>
                 <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
-                  <FiFileText className="h-3.5 w-3.5 text-indigo-500" /> Approved documents to share ({sharedDocs.length})
+                  <FiFileText className="h-3.5 w-3.5 text-[#15965f]" /> Approved documents to share ({sharedDocs.length})
                 </div>
                 {sharedDocs.length ? (
                   <div className="grid max-h-32 grid-cols-2 gap-2 overflow-y-auto rounded-lg border border-slate-200 p-3">
                     {sharedDocs.map(d => (
                       <label key={d.id} className="flex items-center gap-2 text-xs text-slate-600">
                         <input type="checkbox" checked={!!docSel[d.id]} onChange={e => setDocSel(s => ({ ...s, [d.id]: e.target.checked }))}
-                          className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
+                          className="h-3.5 w-3.5 rounded border-slate-300 accent-[#15965f]" />
                         <span className="truncate">{d.documentLabel || d.documentType}</span>
                       </label>
                     ))}
@@ -279,12 +279,12 @@ export default function InitiateBgvPage() {
                 <label className="block text-xs font-semibold text-slate-600">
                   Due date (optional)
                   <input type="date" value={dueDate} onChange={e => setDueDate(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
                 </label>
                 <label className="block text-xs font-semibold text-slate-600">
                   Instructions (optional)
                   <input value={instructions} onChange={e => setInstructions(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15" />
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15" />
                 </label>
               </div>
             </div>

@@ -31,7 +31,7 @@ function Toggle({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
       role="switch"
       aria-checked={on}
       aria-label={label}
-      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/30 ${on ? 'bg-indigo-600' : 'bg-slate-200'}`}
+      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#15965f]/30 ${on ? 'bg-[#15965f]' : 'bg-slate-200'}`}
     >
       <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${on ? 'translate-x-[22px]' : 'translate-x-0.5'}`} />
     </button>
@@ -150,7 +150,7 @@ export default function PreboardingSettingsPage() {
               onChange={e => setNewLabel(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') addItem(); }}
               placeholder="Add a document (e.g. Degree Certificate)"
-              className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/15"
+              className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-[#15965f] focus:outline-none focus:ring-2 focus:ring-[#15965f]/15"
             />
             <Btn size="sm" onClick={addItem} className="!px-3 !py-2"><FiPlus className="h-3.5 w-3.5" /> Add</Btn>
           </div>
@@ -158,27 +158,27 @@ export default function PreboardingSettingsPage() {
 
         {/* BGV timing */}
         <Card className="p-5">
-          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiShield className="h-4 w-4 text-indigo-500" /> BGV Timing</h3>
+          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiShield className="h-4 w-4 text-[#15965f]" /> BGV Timing</h3>
           <p className="mt-0.5 text-xs text-slate-500">Can HR create the employee while the background check is still running?</p>
 
           <div className="mt-4 space-y-2.5">
             <button
               onClick={() => setBgvTiming('parallel')}
-              className={`w-full rounded-lg border p-4 text-left transition-all ${bgvTiming === 'parallel' ? 'border-indigo-300 bg-indigo-50/60 ring-1 ring-indigo-200' : 'border-slate-200 bg-white hover:border-indigo-200'}`}
+              className={`w-full rounded-lg border p-4 text-left transition-all ${bgvTiming === 'parallel' ? 'border-[#bfe6d1] bg-[#e7f6ee]/60 ring-1 ring-[#d8f0e3]' : 'border-slate-200 bg-white hover:border-[#d8f0e3]'}`}
             >
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-slate-800">Parallel (recommended)</span>
-                {bgvTiming === 'parallel' && <span className="rounded-full bg-indigo-600 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">Active</span>}
+                {bgvTiming === 'parallel' && <span className="rounded-full bg-[#15965f] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">Active</span>}
               </div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">Create employee once all documents are approved — even if BGV is in process. The hire gets view-only Leave &amp; Attendance until BGV passes.</p>
             </button>
             <button
               onClick={() => setBgvTiming('strict')}
-              className={`w-full rounded-lg border p-4 text-left transition-all ${bgvTiming === 'strict' ? 'border-indigo-300 bg-indigo-50/60 ring-1 ring-indigo-200' : 'border-slate-200 bg-white hover:border-indigo-200'}`}
+              className={`w-full rounded-lg border p-4 text-left transition-all ${bgvTiming === 'strict' ? 'border-[#bfe6d1] bg-[#e7f6ee]/60 ring-1 ring-[#d8f0e3]' : 'border-slate-200 bg-white hover:border-[#d8f0e3]'}`}
             >
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-slate-800">Strict</span>
-                {bgvTiming === 'strict' && <span className="rounded-full bg-indigo-600 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">Active</span>}
+                {bgvTiming === 'strict' && <span className="rounded-full bg-[#15965f] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">Active</span>}
               </div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">Employee creation is blocked until BGV is passed. Enforced on the server, not just the screen.</p>
             </button>
@@ -187,24 +187,24 @@ export default function PreboardingSettingsPage() {
 
         {/* Process gates */}
         <Card className="p-5">
-          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiAlertTriangle className="h-4 w-4 text-indigo-500" /> Process Gates</h3>
+          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiAlertTriangle className="h-4 w-4 text-[#15965f]" /> Process Gates</h3>
           <p className="mt-0.5 text-xs text-slate-500">Switch the module&apos;s built-in requirements on or off. All are ON by default (the code&apos;s original rules).</p>
           <ul className="mt-4 space-y-2.5">
-            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${joiningDateRequired ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200'}`}>
+            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${joiningDateRequired ? 'border-[#bfe6d1] bg-[#e7f6ee]/40' : 'border-slate-200'}`}>
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-800">Joining date required to invite</div>
                 <p className="mt-0.5 text-xs text-slate-500">HR must set an expected joining date before Send Invitation.</p>
               </div>
               <Toggle on={joiningDateRequired} onToggle={() => setJoiningDateRequired(v => !v)} label="Joining date required" />
             </li>
-            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${ctcRequired ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200'}`}>
+            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${ctcRequired ? 'border-[#bfe6d1] bg-[#e7f6ee]/40' : 'border-slate-200'}`}>
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-800">CTC required to invite</div>
                 <p className="mt-0.5 text-xs text-slate-500">HR must enter the CTC before Send Invitation.</p>
               </div>
               <Toggle on={ctcRequired} onToggle={() => setCtcRequired(v => !v)} label="CTC required" />
             </li>
-            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${fullAccessRequiresBgv ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200'}`}>
+            <li className={`flex items-center justify-between gap-4 rounded-lg border p-4 ${fullAccessRequiresBgv ? 'border-[#bfe6d1] bg-[#e7f6ee]/40' : 'border-slate-200'}`}>
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-800">Full access requires BGV passed</div>
                 <p className="mt-0.5 text-xs text-slate-500">ON: hires without cleared BGV see Leave &amp; Attendance view-only. OFF: every hire gets full access immediately.</p>
@@ -216,19 +216,19 @@ export default function PreboardingSettingsPage() {
 
         {/* Fixed rules */}
         <Card className="p-5">
-          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiInfo className="h-4 w-4 text-indigo-500" /> Fixed module rules</h3>
+          <h3 className="flex items-center gap-2 text-[17px] font-semibold tracking-tight text-slate-900"><FiInfo className="h-4 w-4 text-[#15965f]" /> Fixed module rules</h3>
           <p className="mt-0.5 text-xs text-slate-500">Guaranteed by the code — not configurable.</p>
           <div className="mt-4 grid gap-2.5">
             <div className="rounded-lg bg-slate-50 p-3.5 ring-1 ring-slate-100">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiHash className="h-3.5 w-3.5 text-indigo-500" /> Employee ID</div>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiHash className="h-3.5 w-3.5 text-[#15965f]" /> Employee ID</div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">Auto-generated and continues from the last employee number (Marq018 → Marq019). Not editable.</p>
             </div>
             <div className="rounded-lg bg-slate-50 p-3.5 ring-1 ring-slate-100">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiMail className="h-3.5 w-3.5 text-indigo-500" /> Invitation</div>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiMail className="h-3.5 w-3.5 text-[#15965f]" /> Invitation</div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">One standard mail with the portal link. Department is always required before sending.</p>
             </div>
             <div className="rounded-lg bg-slate-50 p-3.5 ring-1 ring-slate-100">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiAlertTriangle className="h-3.5 w-3.5 text-indigo-500" /> Rejections</div>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700"><FiAlertTriangle className="h-3.5 w-3.5 text-[#15965f]" /> Rejections</div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">Rejecting a document always needs remarks — the candidate is notified and re-uploads.</p>
             </div>
           </div>

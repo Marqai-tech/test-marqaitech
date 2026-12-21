@@ -216,7 +216,7 @@ export default function DocumentReviewDetailPage() {
     if (!entries.length) return null;
     return (
       <div key={title} className="rounded-lg border border-slate-200 p-3">
-        <div className="mb-2 text-xs font-bold uppercase tracking-wide text-indigo-600">{title}</div>
+        <div className="mb-2 text-xs font-bold uppercase tracking-wide text-[#12804f]">{title}</div>
         <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5">
           {entries.map(([k, v]) => (
             <div key={k} className="min-w-0">
@@ -243,7 +243,7 @@ export default function DocumentReviewDetailPage() {
       {/* Header */}
       <div className="flex flex-wrap items-center gap-3">
         <Link href="/preboarding/documents"
-          className="inline-flex items-center gap-1.5 text-sm font-semibold text-indigo-600 hover:text-indigo-700">
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#15965f] hover:text-[#0f7f50]">
           <FiArrowLeft className="h-4 w-4" /> Back to Document Review
         </Link>
         <button onClick={load}
@@ -259,7 +259,7 @@ export default function DocumentReviewDetailPage() {
         </div>
       ) : loading && !docs.length ? (
         <div className="flex min-h-[40vh] items-center justify-center gap-2 text-sm text-slate-400">
-          <span className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-500" /> Loading review…
+          <span className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-[#15965f]" /> Loading review…
         </div>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[2fr_3fr]">
@@ -292,7 +292,7 @@ export default function DocumentReviewDetailPage() {
 
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <h3 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-700">
-                <FiUser className="h-3.5 w-3.5 text-indigo-500" /> My Profile (submitted by candidate)
+                <FiUser className="h-3.5 w-3.5 text-[#15965f]" /> My Profile (submitted by candidate)
               </h3>
               {cand?.portalSubmittedAt ? (
                 <p className="mb-2 text-[11px] text-emerald-600">Submitted {fmtDate(cand.portalSubmittedAt, true)}</p>
@@ -308,7 +308,7 @@ export default function DocumentReviewDetailPage() {
                     if (!val.length) continue;
                     sections.push(
                       <div key={sec} className="rounded-lg border border-slate-200 p-3">
-                        <div className="mb-1.5 text-xs font-bold uppercase tracking-wide text-indigo-600">{sec}</div>
+                        <div className="mb-1.5 text-xs font-bold uppercase tracking-wide text-[#12804f]">{sec}</div>
                         {val.slice(0, 6).map((rec, i) => {
                           const obj = (rec && typeof rec === 'object' ? rec : {}) as Record<string, unknown>;
                           const ent = Object.entries(obj).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '');
@@ -340,7 +340,7 @@ export default function DocumentReviewDetailPage() {
               <h3 className="mb-2 text-sm font-bold text-slate-700">Candidate actions</h3>
               <div className="flex flex-wrap gap-2">
                 <button onClick={sendReminder} disabled={acting}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#15965f] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0f7f50] disabled:opacity-60">
                   <FiSend className="h-3 w-3" /> Send reminder
                 </button>
                 <button onClick={() => setCorrectionOpen(true)} disabled={acting}
@@ -369,7 +369,7 @@ export default function DocumentReviewDetailPage() {
                 return (
                   <div key={d.id} className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
                     <div className="flex flex-wrap items-center gap-2">
-                      <FiFileText className="h-4 w-4 shrink-0 text-indigo-400" />
+                      <FiFileText className="h-4 w-4 shrink-0 text-[#15965f]" />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-semibold text-slate-800">{d.documentLabel || d.documentType}</div>
                         <div className="truncate text-xs text-slate-400">
@@ -454,7 +454,7 @@ export default function DocumentReviewDetailPage() {
             <p className="mt-1 text-xs text-slate-500">Remarks are mandatory — the candidate sees them and re-uploads.</p>
             <textarea value={remarks} onChange={e => setRemarks(e.target.value)} rows={3} autoFocus
               placeholder="What is wrong with this document?"
-              className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
+              className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#15965f] focus:outline-none" />
             <div className="mt-3 flex justify-end gap-2">
               <button onClick={() => setRejectFor(null)} className="rounded-lg px-3 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100">Cancel</button>
               <button onClick={() => act(rejectFor, 'reject', remarks.trim())} disabled={acting || !remarks.trim()}
@@ -474,7 +474,7 @@ export default function DocumentReviewDetailPage() {
             <p className="mt-1 text-xs text-slate-500">The portal wizard reopens; the candidate fixes and resubmits.</p>
             <textarea value={correctionNote} onChange={e => setCorrectionNote(e.target.value)} rows={3} autoFocus
               placeholder="What exactly must the candidate correct?"
-              className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-indigo-400 focus:outline-none" />
+              className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#15965f] focus:outline-none" />
             <div className="mt-3 flex justify-end gap-2">
               <button onClick={() => setCorrectionOpen(false)} className="rounded-lg px-3 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100">Cancel</button>
               <button onClick={returnForCorrection} disabled={acting || !correctionNote.trim()}
