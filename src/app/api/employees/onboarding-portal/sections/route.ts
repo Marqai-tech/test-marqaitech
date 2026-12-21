@@ -11,7 +11,8 @@ import {
 } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
-import { validateSectionData, buildEmployeeWriteBack } from '@/lib/onboarding-validation';
+import { validateSectionData, buildEmployeeWriteBack, buildEmployeeExtraWriteBack } from '@/lib/onboarding-validation';
+import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 
 // §5.2 — GET all profile sections for the authenticated employee (onboarding portal)
 export async function GET(request: Request) {
@@ -282,6 +283,26 @@ export async function POST(request: Request) {
       } catch (e) {
         // Non-fatal: the section JSON is the source of truth for the wizard.
         console.warn('[onboarding-portal/sections POST] write-back skipped:', e instanceof Error ? e.message : e);
+      }
+
+      // RAW-column write-back (2026-12-21) — current address, experience &
+      // education summaries and statutory ids live in runtime extra columns
+      // that Prisma cannot update (P2009). Without this the HR-side employee
+      // detail page showed '—' for everything the joiner filled in those
+      // sections even after approval.
+      try {
+        const extraPatch = buildEmployeeExtraWriteBack(sectionKey, (data || {}) as Record<string, any>);
+        const pairs = Object.entries(extraPatch).filter(([k]) => (EXTRA_PROFILE_KEYS as readonly string[]).includes(k));
+        if (pairs.length) {
+          await ensureEmployeeProfileColumns(db);
+          const sets = pairs.map(([col], i) => `"${col}" = $${i + 1}`).join(', ');
+          const params: unknown[] = pairs.map(([, val]) => val);
+          params.push(employee.id);
+          await db.$executeRawUnsafe(`UPDATE "Employee" SET ${sets} WHERE "id" = $${params.length}`, ...params);
+        }
+      } catch (e) {
+        // Non-fatal: the section JSON remains the source of truth.
+        console.warn('[onboarding-portal/sections POST] raw write-back skipped:', e instanceof Error ? e.message : e);
       }
 
       await writeAuditLog(db, {

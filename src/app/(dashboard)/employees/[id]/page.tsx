@@ -64,6 +64,10 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, children, fields }: an
 }
 
 // Keys the Edit Employee form can save through PUT /api/employees/[id]
+// (2026-12-21: bank holder/type now bind the REAL schema columns
+// accountHolderName/accountType — onboarding, bulk import and My Profile all
+// write those; bankAccountHolderName/bankAccountType were phantom raw columns
+// nothing else filled, which is why the editor opened with empty fields.)
 const EDITABLE_KEYS = [
   'firstName', 'middleName', 'lastName', 'dateOfBirth', 'gender', 'maritalStatus', 'nationality', 'bloodGroup',
   'fatherName', 'motherName', 'spouseName', 'physicallyChallenged',
@@ -73,7 +77,7 @@ const EDITABLE_KEYS = [
   'personalEmail', 'phone', 'alternatePhone', 'address', 'city', 'state', 'zipCode', 'country',
   'currentAddress', 'currentCity', 'currentState', 'currentZipCode',
   'emergencyContactName', 'emergencyContactPhone', 'emergencyContactRelation',
-  'bankAccountHolderName', 'bankName', 'bankAccountType', 'bankAccountNo', 'bankIfscCode', 'upiId',
+  'accountHolderName', 'bankName', 'accountType', 'bankAccountNo', 'bankIfscCode', 'upiId',
   'panNumber', 'aadhaarNumber', 'taxId', 'uan', 'esiNumber', 'pfNominee', 'taxRegime',
   'previousCompany', 'previousDesignation', 'previousEmploymentPeriod', 'totalExperience',
   'highestQualification', 'specialization', 'institute', 'yearOfPassing', 'score',
@@ -182,6 +186,45 @@ export default function EmployeeDetailPage() {
     for (const k of EDITABLE_KEYS) {
       const v = (emp as any)[k];
       form[k] = DATE_KEYS.includes(k as any) ? dayVal(v) : (v ?? '');
+    }
+    // Bank holder/type: prefer the real schema columns; fall back to the
+    // legacy raw columns for records saved through the old editor.
+    form.accountHolderName = emp.accountHolderName || emp.bankAccountHolderName || '';
+    form.accountType = emp.accountType || emp.bankAccountType || '';
+    // Experience & education summaries: onboarding stores these as structured
+    // rows (experiences / qualifications tables). When the summary columns are
+    // empty, prefill from the latest rows so the editor shows what the
+    // employee actually filled.
+    if (!form.previousCompany && Array.isArray(emp.experiences) && emp.experiences.length) {
+      const rows = [...emp.experiences].sort((a: any, b: any) => new Date(b.startDate || 0).getTime() - new Date(a.startDate || 0).getTime());
+      const latest = rows[0];
+      form.previousCompany = latest?.company || '';
+      form.previousDesignation = latest?.designation || '';
+      const j = latest?.startDate ? new Date(latest.startDate) : null;
+      const r = latest?.endDate ? new Date(latest.endDate) : null;
+      if (j && !isNaN(j.getTime())) {
+        const jt = `${String(j.getMonth() + 1).padStart(2, '0')}/${j.getFullYear()}`;
+        const rt = r && !isNaN(r.getTime()) ? `${String(r.getMonth() + 1).padStart(2, '0')}/${r.getFullYear()}` : 'Present';
+        form.previousEmploymentPeriod = `${jt} – ${rt}`;
+      }
+      if (!form.totalExperience && Array.isArray(emp.experiences)) {
+        let months = 0;
+        for (const x of emp.experiences as any[]) {
+          const a = x?.startDate ? new Date(x.startDate) : null;
+          const b = (x?.endDate || (x?.isCurrent ? new Date() : null)) as Date | null;
+          if (!a || !b || isNaN(a.getTime()) || isNaN(b.getTime()) || b < a) continue;
+          months += (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
+        }
+        if (months > 0) form.totalExperience = `${Math.floor(months / 12)} yrs ${months % 12} mos`;
+      }
+    }
+    if (!form.highestQualification && Array.isArray(emp.qualifications) && emp.qualifications.length) {
+      const rows = [...emp.qualifications].sort((a: any, b: any) => (Number(b.year) || 0) - (Number(a.year) || 0));
+      const top = rows[0];
+      form.highestQualification = top?.degree || '';
+      form.institute = top?.institution || '';
+      form.yearOfPassing = top?.year != null ? String(top.year) : '';
+      form.score = top?.percentage != null ? String(top.percentage) : '';
     }
     // login role lives on the user record
     form.role = emp.user?.role || 'employee';
@@ -423,9 +466,9 @@ export default function EmployeeDetailPage() {
 
           <Section title="Bank & Statutory">
             <Grid cols={3}>
-              <Field label="Account Holder Name"><Input value={editForm.bankAccountHolderName || ''} onChange={(e: any) => set('bankAccountHolderName', e.target.value)} /></Field>
+              <Field label="Account Holder Name"><Input value={editForm.accountHolderName || ''} onChange={(e: any) => set('accountHolderName', e.target.value)} /></Field>
               <Field label="Bank Name"><Input value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)} /></Field>
-              <Field label="Account Type"><Select options={['Savings', 'Salary', 'Current']} value={editForm.bankAccountType || ''} onChange={(e: any) => set('bankAccountType', e.target.value)} /></Field>
+              <Field label="Account Type"><Select options={['Savings', 'Salary', 'Current']} value={editForm.accountType || ''} onChange={(e: any) => set('accountType', e.target.value)} /></Field>
               <Field label="Account Number"><Input value={editForm.bankAccountNo || ''} onChange={(e: any) => set('bankAccountNo', e.target.value)} /></Field>
               <Field label="IFSC Code"><Input value={editForm.bankIfscCode || ''} onChange={(e: any) => set('bankIfscCode', e.target.value.toUpperCase())} /></Field>
               <Field label="UPI ID"><Input value={editForm.upiId || ''} onChange={(e: any) => set('upiId', e.target.value)} /></Field>
@@ -535,23 +578,35 @@ export default function EmployeeDetailPage() {
 
       {/* ─── Contact & Family tab ─── */}
       {tab === 'Contact & Family' && (
-        <PS icon="phone" title="Contact & Address" cols={2}
-          onEdit={handleEdit} locked={!canEdit}
-          fields={[
-            ['Official Email', emp.email || '—', 'lock'],
-            ['Personal Email', emp.personalEmail || '—'],
-            ['Mobile Number', emp.phone || '—'],
-            ['Alternate Mobile', emp.alternatePhone || '—'],
-            ['Current Address', emp.currentAddress || emp.address || '—'],
-            ['City', emp.currentCity || emp.city || '—'],
-            ['State', emp.currentState || emp.state || '—'],
-            ['PIN Code', emp.currentZipCode || emp.zipCode || '—'],
-            ['Country', emp.country || 'India'],
-            ['Emergency Contact Name', emp.emergencyContactName || '—'],
-            ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
-            ['Emergency Contact Relation', emp.emergencyContactRelation || '—'],
-          ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
-        />
+        <>
+          <PS icon="phone" title="Contact & Address" cols={2}
+            onEdit={handleEdit} locked={!canEdit}
+            fields={[
+              ['Official Email', emp.email || '—', 'lock'],
+              ['Personal Email', emp.personalEmail || '—'],
+              ['Mobile Number', emp.phone || '—'],
+              ['Alternate Mobile', emp.alternatePhone || '—'],
+              ['Current Address', emp.currentAddress || emp.address || '—'],
+              ['City', emp.currentCity || emp.city || '—'],
+              ['State', emp.currentState || emp.state || '—'],
+              ['PIN Code', emp.currentZipCode || emp.zipCode || '—'],
+              ['Country', emp.country || 'India'],
+              ['Emergency Contact Name', emp.emergencyContactName || '—'],
+              ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
+              ['Emergency Contact Relation', emp.emergencyContactRelation || '—'],
+            ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+          />
+          {/* Family members captured in the onboarding wizard (Dependents rows) —
+              previously invisible on the HR side entirely. */}
+          <PS icon="users" title="Family & Dependents" cols={2} locked={!canEdit}
+            fields={((Array.isArray(emp.dependents) && emp.dependents.length) ? emp.dependents : [{ name: null }]).slice(0, 8).map((d: any, i: number) => [
+              d?.name ? `Dependent ${i + 1}` : 'Dependent 1',
+              d?.name
+                ? [d.name, d.relation, d.gender, d.dateOfBirth ? fmtDate(d.dateOfBirth) : null].filter(Boolean).join(' · ')
+                : '—',
+            ]) as any}
+          />
+        </>
       )}
 
       {/* ─── Bank & Statutory tab ─── */}
@@ -560,11 +615,11 @@ export default function EmployeeDetailPage() {
           <PS icon="briefcase" title="Bank Account" cols={2}
             onEdit={handleEdit} locked={!canEdit}
             fields={[
-              ['Account Holder Name', emp.bankAccountHolderName || emp.firstName || '—', 'hr'],
+              ['Account Holder Name', emp.accountHolderName || emp.bankAccountHolderName || emp.firstName || '—', 'hr'],
               ['Bank Name', emp.bankName || '—', 'hr'],
               ['Account Number', emp.bankAccountNo || '—', 'hr', { mask: emp.bankAccountNo ? 'XXXX XXXX ' + String(emp.bankAccountNo).slice(-4) : undefined }],
               ['IFSC Code', emp.bankIfscCode || '—', 'hr'],
-              ['Account Type', emp.bankAccountType || '—'],
+              ['Account Type', emp.accountType || emp.bankAccountType || '—'],
               ['UPI ID', emp.upiId || '—'],
             ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2], mask: f[3]?.mask })) as any}
           />
@@ -584,21 +639,45 @@ export default function EmployeeDetailPage() {
 
       {/* ─── Experience & Education tab ─── */}
       {tab === 'Experience & Education' && (
-        <PS icon="clock" title="Experience & Education" cols={2}
-          onEdit={handleEdit} locked={!canEdit}
-          fields={[
-            ['Previous Company', emp.previousCompany || emp.previousEmployer1 || '—'],
-            ['Previous Designation', emp.previousDesignation || emp.previousDesignation1 || '—'],
-            ['Previous Employment Period', emp.previousEmploymentPeriod || emp.previousDuration1 || '—'],
-            ['Total Experience (yrs)', emp.totalExperience || '—'],
-            ['Highest Qualification', emp.highestQualification || '—'],
-            ['Specialization', emp.specialization || '—'],
-            ['Institute / University', emp.institute || '—'],
-            ['Year of Passing', emp.yearOfPassing || '—'],
-            ['Score (% / CGPA)', emp.score || '—'],
-            ['Skills', emp.skills || emp.interests || '—'],
-          ].map((f: any) => ({ label: f[0], value: f[1] })) as any}
-        />
+        <>
+          <PS icon="clock" title="Experience Summary" cols={2}
+            onEdit={handleEdit} locked={!canEdit}
+            fields={[
+              ['Previous Company', emp.previousCompany || emp.previousEmployer1 || '—'],
+              ['Previous Designation', emp.previousDesignation || emp.previousDesignation1 || '—'],
+              ['Previous Employment Period', emp.previousEmploymentPeriod || emp.previousDuration1 || '—'],
+              ['Total Experience (yrs)', emp.totalExperience || '—'],
+              ['Highest Qualification', emp.highestQualification || '—'],
+              ['Specialization', emp.specialization || '—'],
+              ['Institute / University', emp.institute || '—'],
+              ['Year of Passing', emp.yearOfPassing || '—'],
+              ['Score (% / CGPA)', emp.score || '—'],
+              ['Skills', emp.skills || emp.interests || '—'],
+            ].map((f: any) => ({ label: f[0], value: f[1] })) as any}
+          />
+          {/* Structured rows — the onboarding wizard stores experience &
+              education here; previously only the (often empty) summary columns
+              were shown, so everything the joiner filled appeared as '—'. */}
+          {Array.isArray(emp.experiences) && emp.experiences.length > 0 && (
+            <PS icon="briefcase" title="Employment History" cols={1} locked={!canEdit}
+              fields={(emp.experiences as any[]).map((x: any, i: number) => [
+                x?.company || `Employer ${i + 1}`,
+                [x?.designation,
+                  [x?.startDate ? fmtDate(x.startDate) : null, (x?.endDate ? fmtDate(x.endDate) : (x?.isCurrent ? 'Present' : null))].filter(Boolean).join(' – ')]
+                  .filter(Boolean).join(' · '),
+              ]) as any}
+            />
+          )}
+          {Array.isArray(emp.qualifications) && emp.qualifications.length > 0 && (
+            <PS icon="list" title="Education History" cols={1} locked={!canEdit}
+              fields={(emp.qualifications as any[]).map((q: any, i: number) => [
+                q?.degree || `Qualification ${i + 1}`,
+                [q?.institution, q?.year != null ? String(q.year) : null, q?.percentage != null ? String(q.percentage) : null]
+                  .filter(Boolean).join(' · '),
+              ]) as any}
+            />
+          )}
+        </>
       )}
 
       {/* ─── Documents tab ─── */}

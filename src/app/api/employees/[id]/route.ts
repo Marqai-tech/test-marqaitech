@@ -9,6 +9,7 @@ import { profilePhotoPayloadError } from '@/lib/profile-photo';
 import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
+import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 import type { PrismaClient } from '@prisma/client';
 
 function corsHeaders() {
@@ -503,6 +504,23 @@ export async function GET(
       const mergedAvatar = employee.avatar || employee.user?.avatar || null;
       employee = { ...employee, ...optionalData, ...extras, avatar: mergedAvatar };
 
+      // Step 3: Hydrate from the onboarding wizard's section payloads — the
+      // joiner's submitted section JSON (EmployeeProfileSection.data) is the
+      // source of truth for everything they filled, and a subset was never
+      // written back to Employee columns (bank holder/type, current address,
+      // experience & education summaries, statutory ids). Fill ONLY empty
+      // columns so HR-set values always win. (User bug report: "Mohith filled
+      // all details, HR approved, but his records show empty from the list.")
+      try {
+        const sectionRows = await db.employeeProfileSection.findMany({
+          where: { employeeId: employee.id },
+          select: { sectionKey: true, data: true, submissionVersion: true, submittedAt: true },
+        });
+        employee = hydrateEmployeeFromSections(employee, sectionRows as any[]);
+      } catch (hydErr) {
+        console.warn('[Employee GET] section hydration skipped:', hydErr instanceof Error ? hydErr.message : hydErr);
+      }
+
       console.log(`[Employee GET] Found employee: ${employee.employeeId} (${employee.firstName} ${employee.lastName})`);
       return NextResponse.json(
         { employee },
@@ -589,6 +607,12 @@ export async function PUT(
         emergencyContactName, emergencyContactPhone, emergencyContactRelation,
         currentAddress, currentCity, currentState, currentZipCode, currentCountry, bankName, bankAccountNo,
         bankIfscCode, panNumber, aadhaarNumber, taxId, salary, salaryCurrency,
+        // Real bank columns (2026-12-21): the Edit Employee form previously
+        // sent bankAccountHolderName/bankAccountType, which only exist as raw
+        // extras — while onboarding, bulk import and My Profile all write the
+        // schema columns accountHolderName/accountType. Accept BOTH so the
+        // editor saves to the same place every other module reads.
+        accountHolderName, accountType,
         status, role, avatar, reportingManagerId,
         employeeStatus, employeeType, employeeId,
         isManagement,
@@ -669,6 +693,8 @@ export async function PUT(
       if (bankName !== undefined) updateData.bankName = bankName;
       if (bankAccountNo !== undefined) updateData.bankAccountNo = bankAccountNo;
       if (bankIfscCode !== undefined) updateData.bankIfscCode = bankIfscCode;
+      if (accountHolderName !== undefined) updateData.accountHolderName = accountHolderName || null;
+      if (accountType !== undefined) updateData.accountType = accountType || null;
       if (panNumber !== undefined) updateData.panNumber = panNumber;
       if (aadhaarNumber !== undefined) updateData.aadhaarNumber = aadhaarNumber;
       if (taxId !== undefined) updateData.taxId = taxId;

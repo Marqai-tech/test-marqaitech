@@ -1,3 +1,5 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- section payloads are free-form wizard JSON by design */
+
 /**
  * Onboarding wizard validation + field write-back mapping (BUG_366 / BUG_378).
  *
@@ -197,6 +199,120 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
       return {
         passportNumber: str(data.passportNumber),
         passportExpiry: dt(data.passportValidUntil),
+      };
+    }
+    default:
+      return {};
+  }
+}
+
+/**
+ * RAW-column write-back (2026-12-21) — the counterpart of buildEmployeeWriteBack
+ * for fields that live in runtime ALTER TABLE columns (EXTRA_PROFILE_KEYS) and
+ * therefore CANNOT go through db.employee.update (Prisma would reject the whole
+ * patch with P2009 "Unknown argument"). Apply the returned pairs with
+ * $executeRawUnsafe (ADD COLUMN IF NOT EXISTS guards first).
+ *
+ * Covers what BUG_378's write-back missed and what made HR see '—' on the
+ * employee detail page even though the joiner had filled everything:
+ *   • address → current-address raw columns (when "same as permanent" is off)
+ *   • experience → previous-company / total-experience / UAN / ESI summaries
+ *     and the education summary (highest qualification, institute, year, score)
+ *   • statutory → UAN / ESI / PF nominee / tax regime raw columns
+ */
+export function buildEmployeeExtraWriteBack(sectionKey: string, data: Record<string, any>): Record<string, string | null> {
+  const s = (v: unknown): string | null => {
+    const t = String(v ?? '').trim();
+    return t === '' ? null : t;
+  };
+
+  switch (sectionKey) {
+    case 'address': {
+      if (data.sameAsPermanent !== false) return {}; // current = permanent → nothing to store
+      const cur = [s(data.currAddress1), s(data.currAddress2), s(data.currAddress3)]
+        .filter(Boolean).join(', ');
+      return {
+        currentAddress: cur || null,
+        currentCity: s(data.currCity),
+        currentState: s(data.currState),
+        currentZipCode: s(data.currPincode),
+        currentCountry: s(data.currCountry),
+      };
+    }
+    case 'experience': {
+      const out: Record<string, string | null> = {};
+      const employers: any[] = Array.isArray(data.employers) ? data.employers : [];
+      const filled = employers.filter((r) => s(r?.company));
+      if (filled.length > 0) {
+        const dated = filled
+          .map((r) => ({ ...r, _j: r.joinDate ? new Date(String(r.joinDate)).getTime() : 0 }))
+          .sort((a, b) => b._j - a._j);
+        const latest = dated[0];
+        out.previousCompany = s(latest.company);
+        out.previousDesignation = s(latest.designation);
+        const j = latest.joinDate ? new Date(String(latest.joinDate)) : null;
+        const rs = latest.resignDate ? new Date(String(latest.resignDate)) : null;
+        if (j && !isNaN(j.getTime())) {
+          const jt = `${String(j.getMonth() + 1).padStart(2, '0')}/${j.getFullYear()}`;
+          const rt = rs && !isNaN(rs.getTime())
+            ? `${String(rs.getMonth() + 1).padStart(2, '0')}/${rs.getFullYear()}`
+            : 'Present';
+          out.previousEmploymentPeriod = `${jt} – ${rt}`;
+        }
+        let months = 0;
+        for (const r of filled) {
+          const a = r.joinDate ? new Date(String(r.joinDate)) : null;
+          const b = r.resignDate ? new Date(String(r.resignDate)) : null;
+          if (!a || !b || isNaN(a.getTime()) || isNaN(b.getTime()) || b < a) continue;
+          months += (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
+        }
+        out.totalExperience = months > 0 ? `${Math.floor(months / 12)} yrs ${months % 12} mos` : null;
+        out.uan = s(latest.uan);
+        out.esiNumber = s(latest.esi);
+      }
+      const edu: any[] = (Array.isArray(data.education) ? data.education : []).filter((r) => s(r?.degree));
+      if (edu.length > 0) {
+        const rank: Record<string, number> = {
+          'phd': 10, 'mba / pgdm': 9, 'm.e / m.tech': 8, 'm.sc': 8, 'm.com': 8, 'm.a': 8,
+          'b.e / b.tech': 6, 'b.sc': 6, 'b.com': 6, 'b.a': 6, 'diploma': 4, 'other': 3,
+        };
+        const top = edu
+          .map((r) => ({ r, sc: (rank[String(r.degree).toLowerCase()] ?? 0) * 100 + (Number(r.passYear) || 0) }))
+          .sort((a, b) => b.sc - a.sc)[0].r;
+        out.highestQualification = s(top.degree);
+        out.specialization = s(top.subject);
+        out.institute = s(top.institute) || s(top.university);
+        out.yearOfPassing = s(top.passYear);
+        out.score = s(top.percentage);
+      }
+      return out;
+    }
+    case 'statutory': {
+      return {
+        uan: s(data.uan ?? data.pfUAN),
+        esiNumber: s(data.esiNumber ?? data.esi),
+        pfNominee: s(data.pfNominee ?? data.pfNomineeName),
+        taxRegime: s(data.taxRegime),
+        professionalTaxNumber: s(data.professionalTaxNumber),
+      };
+    }
+    case 'health': {
+      return {
+        hasChronicIllness: s(data.hasChronicIllness),
+        chronicIllnessDetails: s(data.chronicIllnessDetails),
+        hasAllergies: s(data.hasAllergies),
+        allergyDetails: s(data.allergyDetails),
+        hasDisability: s(data.hasDisability),
+        disabilityDetails: s(data.disabilityDetails),
+        isOnMedication: s(data.isOnMedication),
+        medicationDetails: s(data.medicationDetails),
+        hasHadSurgery: s(data.hasHadSurgery),
+        surgeryDetails: s(data.surgeryDetails),
+        emergencyMedicalCondition: s(data.emergencyMedicalCondition),
+        primaryPhysicianName: s(data.primaryPhysicianName),
+        primaryPhysicianPhone: s(data.primaryPhysicianPhone),
+        healthInsuranceProvider: s(data.healthInsuranceProvider),
+        healthInsurancePolicyNo: s(data.healthInsurancePolicyNo),
       };
     }
     default:

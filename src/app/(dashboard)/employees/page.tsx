@@ -255,23 +255,54 @@ export default function EmployeeListPage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  // Fetch the full list once — the API supports a `limit` param; 500 keeps
-  // the round-trip small while still covering mid-size tenants. Lifecycle
-  // filtering is done client-side (per the task spec) because /api/employees
-  // does not currently filter by lifecycleStatus.
+  // Company switcher context (same localStorage source the shared apiUrl()
+  // helper uses to append &companyId= to every API call). When a company is
+  // selected, the list API silently narrows to it — new joiners created
+  // without/under another legal entity then "disappear" from this page.
+  const [companyCtxActive, setCompanyCtxActive] = useState(false);
+  const [companyCtxLabel, setCompanyCtxLabel] = useState('');
+  useEffect(() => {
+    try {
+      const st = JSON.parse(localStorage.getItem('tb_company_ctx_v3') || '{}')?.state;
+      if (st?.selectedCompanyId) {
+        setCompanyCtxActive(true);
+        setCompanyCtxLabel(st.selectedCompanyName || '');
+      } else {
+        setCompanyCtxActive(false);
+        setCompanyCtxLabel('');
+      }
+    } catch { /* ignore malformed context */ }
+  }, []);
+
+  // Fetch the FULL list by paging through the API. The endpoint caps each
+  // response at 100 rows even when a bigger `limit` is requested (a silent
+  // cap that made every employee past row 100 disappear from this page —
+  // the "new joiner approved but missing from the employee list" bug).
+  // We page until pagination.total is collected (hard cap 20 pages = 2000).
   useEffect(() => {
     let cancelled = false;
-    fetch(apiUrl('/api/employees?limit=500'), { headers: getAuthHeaders() })
-      .then((r) => r.json())
-      .then((d) => {
-        if (cancelled) return;
-        const list = d.employees || d.data || d.items || [];
-        setRaw(Array.isArray(list) ? list : []);
-        setLoading(false);
-      })
-      .catch(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const PAGE = 100;
+    const MAX_PAGES = 20;
+    (async () => {
+      const collected: any[] = [];
+      let total = Infinity;
+      for (let p = 1; p <= MAX_PAGES; p++) {
+        try {
+          const r = await fetch(apiUrl(`/api/employees?limit=${PAGE}&page=${p}`), { headers: getAuthHeaders() });
+          const d = await r.json().catch(() => ({}));
+          const list = d.employees || d.data || d.items || [];
+          const rows = Array.isArray(list) ? list : [];
+          collected.push(...rows);
+          total = Number(d?.pagination?.total ?? collected.length);
+          if (rows.length < PAGE || collected.length >= total) break;
+        } catch {
+          break;
+        }
+      }
+      if (cancelled) return;
+      setRaw(collected);
+      setLoading(false);
+    })();
     return () => {
       cancelled = true;
     };
@@ -408,6 +439,22 @@ export default function EmployeeListPage() {
           </button>
         ))}
       </div>
+
+      {/* Company-context hint — when a company is selected in the switcher the
+          list API silently narrows to that company, which looks like "the new
+          joiner disappeared from the employee list". Surface it so HR can
+          clear the selection instead of hunting for the record. */}
+      {companyCtxActive && (
+        <div className="info-b" style={{ marginBottom: 14 }}>
+          <Icon name="info" size={15} />
+          <div>
+            Showing employees for the selected company context
+            {companyCtxLabel ? <> (<b>{companyCtxLabel}</b>)</> : null}. If a newly approved joiner is
+            missing here, clear the company selection in the top company switcher —
+            joiners created without a legal entity (or under another entity) are hidden by this filter.
+          </div>
+        </div>
+      )}
 
       <Card pad={false}>
         {/* Filters toolbar */}
