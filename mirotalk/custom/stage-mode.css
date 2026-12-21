@@ -1,20 +1,21 @@
 /*==============================================================================
   3Boxes HRMS — Teams-style "Presentation Stage Mode" for MiroTalk SFU
   ------------------------------------------------------------------------------
-  When ANY screen share is live in the room, the shared screen expands to fill
-  the ENTIRE video viewport (100% of #videoMediaContainer, object-fit: contain
-  so nothing is cropped) and every participant's camera tile collapses into a
-  compact stack of boxes in the LEFT corner, overlaying the shared screen.
-  The bottom control bar (mic, camera, stop share, end call) stays above
-  everything.
+  When ANY screen share is live in the room — LOCAL or REMOTE — the shared
+  screen expands to fill the ENTIRE video viewport (100% of
+  #videoMediaContainer, object-fit: contain so nothing is cropped) and every
+  participant's camera tile collapses into a compact stack of boxes in the
+  LEFT corner, overlaying the shared screen. The bottom control bar (mic,
+  camera, stop share, end call) stays above everything.
 
-  HOW IT WORKS — zero JavaScript:
-    The single selector pattern  #videoMediaContainer:has(> .Camera[data-media-type='screenType'])
-    turns the layout ON the moment a screen tile enters the DOM and OFF the
-    moment it is removed — MiroTalk's own grid code (VideoGrid.js) keeps
-    running underneath, but every inline px size it applies is overridden
-    here with !important, and revert happens automatically. Nothing to clean
-    up when the share stops.
+  HOW IT WORKS — two redundant mechanisms:
+    1. `presentation-mode` class on <body> / #videoMediaContainer, toggled by
+       stage-mode.js's MutationObserver (class API requested by the spec).
+    2. The modern `:has()` selector below — zero-JS automatic toggling that
+       engages the instant a screen tile enters the DOM and reverts when it
+       leaves. MiroTalk's own grid code (VideoGrid.js) keeps running
+       underneath, but every inline px size it applies is overridden here
+       with !important.
 
   Selector facts (verified against public/js/RoomClient.js):
     - screen-share tile : div.Camera[data-media-type='screenType']  (local + remote)
@@ -23,7 +24,9 @@
     - bottom controls   : #bottomButtons  (position: fixed, z-index 3 upstream)
 ==============================================================================*/
 
-/* ─── Stage layout ON ────────────────────────────────────────────────────── */
+/* Stage-mode scope — class-driven (stage-mode.js) OR :has() driven (auto). */
+body.presentation-mode #videoMediaContainer,
+#videoMediaContainer.presentation-mode,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) {
     /* Column flex so the camera boxes stack automatically for any N people
        (flex + gap does the stacking — no nth-child bookkeeping needed). */
@@ -32,17 +35,22 @@
     align-items: flex-start;
     align-content: flex-start;
     justify-content: flex-start;
-    gap: 8px;
+    gap: 10px;
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior-y: contain;
     scrollbar-width: none;
+    background: #0b0f19;
 }
+body.presentation-mode #videoMediaContainer::-webkit-scrollbar,
+#videoMediaContainer.presentation-mode::-webkit-scrollbar,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType'])::-webkit-scrollbar {
     display: none;
 }
 
 /* ─── The shared screen: full-stage presentation ─────────────────────────── */
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='screenType'],
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='screenType'],
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='screenType'] {
     position: absolute !important;
     top: 0 !important;
@@ -53,10 +61,13 @@
     height: 100% !important;
     margin: 0 !important;
     border-radius: 0 !important;
+    background: #0b0f19;
     z-index: 1;
     order: 0;
     box-shadow: none;
 }
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='screenType'] > video,
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='screenType'] > video,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='screenType'] > video {
     width: 100% !important;
     height: 100% !important;
@@ -66,6 +77,8 @@
 }
 
 /* ─── Participant camera boxes — compact stack in the LEFT corner ────────── */
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'],
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'],
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
     position: relative !important;
     flex: 0 0 auto;
@@ -73,16 +86,20 @@
     height: 110px !important;
     margin: 0 !important;
     border-radius: 10px !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
     z-index: 10;
     order: 1;
     cursor: pointer;
     animation: hrmsStageTileIn 0.24s ease backwards;
 }
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType']:hover,
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType']:hover,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType']:hover {
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
     filter: brightness(1.06);
 }
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'] > video,
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'] > video,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] > video {
     width: 100% !important;
     height: 100% !important;
@@ -90,6 +107,8 @@
 }
 
 /* Whose-box nameplate stays legible on the small tile */
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'] > .username,
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'] > .username,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] > .username {
     font-size: 11px !important;
     line-height: 1.2 !important;
@@ -100,11 +119,15 @@
 }
 
 /* Camera-off tiles keep the avatar layout centered inside the small box */
+body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'][data-camera-off='true'],
+#videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'][data-camera-off='true'],
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'][data-camera-off='true'] {
     background: #101418;
 }
 
 /* Keep the presenter's camera overlay on the stage proportionate (not huge) */
+body.presentation-mode .screen-cam-overlay,
+#videoMediaContainer.presentation-mode .screen-cam-overlay,
 #videoMediaContainer:has(> .Camera[data-media-type='screenType']) .screen-cam-overlay {
     max-width: 150px;
     max-height: 92px;
@@ -122,16 +145,19 @@
 }
 
 /* ─── Bottom control bar always on top (mic / camera / share / end) ──────── */
-#videoMediaContainer:has(> .Camera[data-media-type='screenType']) ~ #bottomButtons,
 #bottomButtons {
     z-index: 20 !important;
 }
 
 /* ─── Small screens: tighter boxes, smaller offsets ──────────────────────── */
 @media (max-width: 640px) {
+    body.presentation-mode #videoMediaContainer,
+    #videoMediaContainer.presentation-mode,
     #videoMediaContainer:has(> .Camera[data-media-type='screenType']) {
         gap: 6px;
     }
+    body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'],
+    #videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'],
     #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
         width: 132px !important;
         height: 82px !important;
@@ -140,6 +166,8 @@
 
 /* Reduced motion — no slide-in animation */
 @media (prefers-reduced-motion: reduce) {
+    body.presentation-mode #videoMediaContainer > .Camera[data-media-type='videoType'],
+    #videoMediaContainer.presentation-mode > .Camera[data-media-type='videoType'],
     #videoMediaContainer:has(> .Camera[data-media-type='screenType']) > .Camera[data-media-type='videoType'] {
         animation: none;
     }

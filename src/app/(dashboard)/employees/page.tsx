@@ -7,6 +7,7 @@ import {
 } from '@/components/emp-ui';
 import './emp-styles.css';
 import { useEmpAccess } from './_empui/use-emp-access';
+import PresenceDot from '@/components/presence/PresenceDot';
 
 /* ────────────────────────────────────────────────────────────────────────────
  * Task 9 — §14 HR Admin Employee Management page
@@ -581,7 +582,9 @@ function RowPair({
         </td>
         <td>
           <div className="row g10">
-            <Avatar name={e._name} size={32} />
+            <PresenceDot employeeId={e.id}>
+              <Avatar name={e._name} size={32} />
+            </PresenceDot>
             <div style={{ minWidth: 0 }}>
               <div className="strong">{e._name}</div>
               <div className="muted xs" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>

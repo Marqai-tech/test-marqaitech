@@ -33,6 +33,7 @@ services:
       # container so it always matches the image version (zero skew).
       # Remove these two mounts to restore the stock MiroTalk grid layout.
       - ./custom/stage-mode.css:/src/public/css/stage-mode.css:ro
+      - ./custom/stage-mode.js:/src/public/js/stage-mode.js:ro
       - ./custom/Room.html:/src/public/views/Room.html:ro
     ports:
       # Meeting UI + REST API (what the HRMS backend calls and what the iframe loads)

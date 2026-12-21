@@ -61,10 +61,16 @@ async function verifyToken(token: string, handshakeEmployeeId?: string): Promise
 }
 
 function markOnline(employeeId: string, socketId: string) {
+  const wasOffline = !onlineUsers.has(employeeId) || onlineUsers.get(employeeId)!.size === 0;
   if (!onlineUsers.has(employeeId)) {
     onlineUsers.set(employeeId, new Set());
   }
   onlineUsers.get(employeeId)!.add(socketId);
+  // Presence transition semantics — broadcast `user:online` only when the
+  // user's FIRST tab/device connects (0 → 1), not on every tab.
+  if (wasOffline) {
+    io.emit('user:online', employeeId);
+  }
 }
 
 function markOffline(employeeId: string, socketId: string) {
@@ -74,7 +80,8 @@ function markOffline(employeeId: string, socketId: string) {
     if (sockets.size === 0) {
       onlineUsers.delete(employeeId);
       const lastSeenAt = new Date().toISOString();
-      // Notify everyone that this user went offline + when they were last seen
+      // Last tab closed / internet dropped (heartbeat timeout) → red dot for
+      // everyone. Fires ONLY on the → 0 transition.
       io.emit('user:offline', { employeeId, lastSeenAt });
     }
   }
@@ -99,6 +106,19 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', online: onlineUsers.size, port: PORT }));
+    return;
+  }
+
+  // Internal presence snapshot — GET /api/employees/presence proxies this.
+  if (req.method === 'GET' && req.url === '/presence') {
+    const secret = req.headers['x-internal-secret'];
+    if (secret !== BROADCAST_SECRET) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ online: Array.from(onlineUsers.keys()) }));
     return;
   }
 
@@ -147,6 +167,13 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
 
 const io = new Server(httpServer, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
+  // AGGRESSIVE HEARTBEATS (Feature: real-time Online/Offline presence):
+  // a dropped internet / killed tab is detected within ~15s (10s ping
+  // interval + 5s timeout), so the red dot reflects reality — not a stale
+  // login/logout DB flag. Each tab is its own socket; a user stays online
+  // until EVERY tab's heartbeat times out.
+  pingInterval: 10000,
+  pingTimeout: 5000,
   // Use default path (/socket.io/) — the gateway forwards all requests to the root,
   // and socket.io's engine.io protocol uses /socket.io/ internally.
   // The HTTP handler runs first for non-socket.io requests (health, broadcast).
@@ -177,9 +204,8 @@ io.on('connection', (socket: Socket) => {
   // (so they know who was already online before they connected)
   const onlineList = Array.from(onlineUsers.keys());
   socket.emit('online:list', onlineList);
-  // Broadcast to everyone else that this user is now online
-  // IMPORTANT: send the employeeId as a STRING, not an object
-  socket.broadcast.emit('user:online', myEmployeeId);
+  // NOTE: the user:online broadcast itself now lives inside markOnline() —
+  // it fires ONLY on the 0 → 1 transition (first tab/device), not per tab.
   console.log(`[chat-realtime] User connected: ${myEmployeeId} (${onlineUsers.size} online)`);
 
   // ─── Join a chat room ───

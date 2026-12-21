@@ -110,3 +110,24 @@ export async function unregisterIncomingCallPush(): Promise<void> {
     /* non-fatal */
   }
 }
+
+/**
+ * Cheap probe — does the backend have VAPID keys configured (i.e. can this
+ * deployment push at all)? Used by the opt-in banner before it offers the
+ * permission prompt. No subscription side effects.
+ */
+export async function checkPushConfigured(): Promise<boolean> {
+  try {
+    if (typeof window === 'undefined') return false;
+    const token = localStorage.getItem('tb_token');
+    if (!token) return false;
+    const res = await fetch('/api/push/config', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return false;
+    const cfg = (await res.json()) as { pushEnabled?: boolean; publicKey?: string | null };
+    return Boolean(cfg.pushEnabled && cfg.publicKey);
+  } catch {
+    return false;
+  }
+}

@@ -13,6 +13,8 @@ import { navSections, PICKER_ROUTES } from '@/lib/navData';
 import Header from '@/components/Header';
 import NotificationPopup from '@/components/NotificationPopup';
 import FloatingAIAssistant, { AI_ASSISTANT_TOGGLE_EVENT } from '@/components/FloatingAIAssistant';
+import CallNotificationsBanner from '@/components/collaboration/CallNotificationsBanner';
+import PresenceBridge from '@/components/presence/PresenceBridge';
 import WelcomeGreeting from '@/components/WelcomeGreeting';
 import OnboardingWalkthrough from '@/components/OnboardingWalkthrough';
 import SafeRender from '@/components/SafeRender';
@@ -465,6 +467,12 @@ export default function DashboardLayout({
             from app/layout, one in top-center from here, one in top-right from here). */}
         {/* <Toaster position="top-center" toastOptions={{ duration: 3000, style: { background: '#fff', color: '#0F172A', borderRadius: '12px', border: '1px solid #E2E8F0', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', padding: '10px 14px', fontSize: '13px', maxWidth: '90vw' } }} /> */}
         <NotificationPopup />
+        {/* One-time desktop-call-notification opt-in (Windows Action Center
+            popup + ringtone even when the HRMS tab is closed). */}
+        <CallNotificationsBanner />
+        {/* Real-time employee online/offline presence — one socket per tab,
+            multi-tab sets on the realtime service, green/red avatar dots. */}
+        <PresenceBridge />
         <header className="h-14 bg-white border-b border-slate-200 flex items-center px-3 gap-2 sticky top-0 z-30 shrink-0">
           <div className="flex items-center gap-2 flex-1 min-w-0">
             <div className="flex-shrink-0 w-8 h-8 rounded-lg bg-gradient-to-br from-green-500 via-emerald-500 to-teal-600 flex items-center justify-center shadow-sm">
@@ -580,6 +588,12 @@ export default function DashboardLayout({
       {/* Toaster removed — the global Toaster in src/app/layout.tsx handles all toasts. */}
       {/* <Toaster position="top-right" toastOptions={{ duration: 4000, style: { background: '#fff', color: '#0F172A', borderRadius: '12px', border: '1px solid #E2E8F0', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', padding: '12px 16px', fontSize: '14px' } }} /> */}
       <NotificationPopup />
+      {/* One-time desktop-call-notification opt-in (Windows Action Center
+          popup + ringtone even when the HRMS tab is closed). */}
+      <CallNotificationsBanner />
+      {/* Real-time employee online/offline presence — one socket per tab,
+          multi-tab sets on the realtime service, green/red avatar dots. */}
+      <PresenceBridge />
       {/* Task 152/153 — floating closable AI bot on every dashboard page
           (per-page dismissal: navigating or reloading always brings it back) */}
       <FloatingAIAssistant />

@@ -227,13 +227,13 @@ refresh_stage_mode_html() {
   local tmp="$(mktemp)"
   if docker cp mirotalksfu:/src/public/views/Room.html "$tmp" >/dev/null 2>&1; then
     if ! grep -q 'stage-mode.css' "$tmp"; then
-      sed 's#<link rel="stylesheet" href="../css/VideoGrid.css" />#<link rel="stylesheet" href="../css/VideoGrid.css" />\n        <link rel="stylesheet" href="../css/stage-mode.css" />#' \
+      sed 's#<link rel="stylesheet" href="../css/VideoGrid.css" />#<link rel="stylesheet" href="../css/VideoGrid.css" />\n        <link rel="stylesheet" href="../css/stage-mode.css" />\n        <script defer src="../js/stage-mode.js"></script>#' \
         "$tmp" > "${tmp}.patched" && mv "${tmp}.patched" "$tmp"
     fi
     mkdir -p custom
     cat "$tmp" > custom/Room.html
     rm -f "$tmp"
-    ok "custom/Room.html refreshed from the running container (stage-mode.css injected)"
+    ok "custom/Room.html refreshed from the running container (stage-mode.css + stage-mode.js injected)"
     return 0
   fi
   rm -f "$tmp"

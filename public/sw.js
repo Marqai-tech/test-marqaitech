@@ -146,12 +146,18 @@ self.addEventListener('message', (event) => {
              Decline →
                clients.openWindow('/meetings/room/<roomName>?decline=1') */
 
-const CALL_NOTIFICATION_TAG = 'incoming-call';
+const CALL_NOTIFICATION_TAG_PREFIX = 'incoming-call';
 // Mirrors RINGING_TTL_MS on the server (30s) — auto-dismiss so a missed call
 // does not linger on screen for hours.
 const CALL_RING_WINDOW_MS = 30_000;
 const NOTIFICATION_ICON = '/icons/icon-192x192.png';
 const NOTIFICATION_BADGE = '/icons/icon-192x192.png';
+
+/** Windows Action Center tag — per ROOM so a second call in the same room
+ *  replaces the first banner (Teams behavior); renotify re-alerts it. */
+function callNotificationTag(data) {
+  return `${CALL_NOTIFICATION_TAG_PREFIX}-${data.roomId || data.callId || 'unknown'}`;
+}
 
 function callRoomUrl(data, decline) {
   const room = encodeURIComponent(data.roomName || 'group-call-unknown');
@@ -205,7 +211,7 @@ async function showIncomingCallNotification(data) {
     body: `${callKind} from ${callerName}`,
     icon: NOTIFICATION_ICON,
     badge: NOTIFICATION_BADGE,
-    tag: CALL_NOTIFICATION_TAG,
+    tag: callNotificationTag(data),
     // re-alert when a NEW call replaces the old one under the same tag
     renotify: true,
     // stays on screen until the user accepts / declines / we auto-dismiss
@@ -214,7 +220,7 @@ async function showIncomingCallNotification(data) {
     // Chromium Android honors custom notification sound; desktop Chrome uses
     // the OS default — the Accept page + in-app modal play the full ringtone.
     sound: '/sounds/incoming-ringtone.mp3',
-    vibrate: [300, 120, 300, 120, 300, 800],
+    vibrate: [300, 100, 300, 100, 300],
     data,
     actions: [
       { action: 'accept', title: 'Accept Call' },
@@ -228,7 +234,7 @@ async function showIncomingCallNotification(data) {
   await new Promise((resolve) => {
     const tick = async () => {
       try {
-        const list = await self.registration.getNotifications({ tag: CALL_NOTIFICATION_TAG });
+        const list = await self.registration.getNotifications({ tag: callNotificationTag(data) });
         const mine = list.filter((n) => n.data && n.data.callId === data.callId);
         if (mine.length === 0) return resolve(); // handled (accepted/declined/closed)
         if (Date.now() >= dismissAt) {

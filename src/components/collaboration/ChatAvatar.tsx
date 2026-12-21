@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
+import { usePresenceStore } from '@/store/presenceStore';
 import { getToken as getStoredToken } from '@/lib/token-storage';
 
 /* ── Gradient + initials fallback (same palette the chat page already uses) ── */
@@ -98,6 +99,10 @@ interface ChatAvatarProps {
   seed?: string;
   /** Show the green presence dot. */
   online?: boolean;
+  /** Real-time presence dot from the global presence socket (green #22c55e
+   *  online / red #ef4444 offline, 2px white ring). When set, the dot is
+   *  driven by the presenceStore — no per-site wiring needed. */
+  showPresence?: boolean;
   title?: string;
 }
 
@@ -121,11 +126,15 @@ export function ChatAvatar({
   initialsClassName = 'text-xs',
   seed,
   online,
+  showPresence,
   title,
 }: ChatAvatarProps) {
   // Live version override — updated via socket `avatar:update` broadcasts and
   // local uploads so every mounted instance refetches without a page refresh.
   const liveVersion = useChatAvatarStore((s) => (employeeId ? s.versions[employeeId] : undefined));
+  // Real-time presence (Feature: Online/Offline status dots) — per-employee
+  // subscription so only the affected dots re-render on a flip.
+  const presenceOnline = usePresenceStore((s) => (employeeId ? Boolean(s.online[employeeId]) : false));
   const [failed, setFailed] = useState(false);
 
   const src = useMemo(
@@ -158,13 +167,15 @@ export function ChatAvatar({
     </div>
   );
 
-  if (online === undefined) return tile;
+  // Dot state: explicit `online` prop wins; otherwise the live presence socket.
+  const dotOnline = online !== undefined ? online : showPresence ? presenceOnline : undefined;
+  if (dotOnline === undefined) return tile;
   return (
-    <span className="relative inline-block shrink-0">
+    <span className="relative inline-block shrink-0 leading-none">
       {tile}
       <span
-        className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${online ? 'bg-[#22C55E]' : 'bg-[#9CA3AF]'}`}
-        title={online ? 'Online' : 'Offline'}
+        className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${dotOnline ? 'bg-[#22C55E]' : 'bg-[#EF4444]'}`}
+        title={dotOnline ? 'Online' : 'Offline'}
         aria-hidden="true"
       />
     </span>

@@ -15,8 +15,9 @@ import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useChatAvatarStore } from '@/store/chatAvatarStore';
-import { useMiroCall, MiroCallOverlay, type MiroIncomingEvent } from '@/components/collaboration/MiroCall';
+import { useMiroCall, MiroCallOverlay, type MiroIncomingEvent, type MiroCaption } from '@/components/collaboration/MiroCall';
 import { registerIncomingCallPush } from '@/lib/push-client';
+import { usePresenceStore } from '@/store/presenceStore';
 import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
 
@@ -561,11 +562,15 @@ export default function ChatPage() {
     },
     onUserOnline: (employeeId) => {
       setOnlineUsers(prev => { const next = new Set(prev); next.add(employeeId); return next; });
+      // Mirror into the global presence store (directory + avatars everywhere).
+      usePresenceStore.getState().setOnline(employeeId);
       // Clear last seen when user comes online
       setLastSeenMap(prev => { const next = new Map(prev); next.delete(employeeId); return next; });
     },
     onUserOffline: (employeeId, lastSeenAt) => {
       setOnlineUsers(prev => { const next = new Set(prev); next.delete(employeeId); return next; });
+      // Mirror into the global presence store (directory + avatars everywhere).
+      usePresenceStore.getState().setOffline(employeeId);
       // Store last seen timestamp
       if (lastSeenAt) {
         setLastSeenMap(prev => { const next = new Map(prev); next.set(employeeId, lastSeenAt); return next; });
@@ -618,6 +623,8 @@ export default function ChatPage() {
     onCallAccepted: (data) => miro.handleSocketAccepted(data),
     onCallRejected: (data) => miro.handleSocketRejected(data),
     onCallEnded: (data) => miro.handleSocketEnded(data),
+    // ─── Live voice captions (CC) — relayed by each speaker's own browser ──
+    onCallCaption: (data) => miro.handleCaptionEvent(data as MiroCaption),
   });
 
   // Join the room via socket when a room is selected
@@ -1402,7 +1409,17 @@ export default function ChatPage() {
   };
 
   // ─── Track online users (from real-time presence) ──
+  // Local set fed by THIS page's socket handlers + the global presenceStore
+  // (fed by PresenceBridge in the dashboard layout). OR-ing both means the
+  // chat list never misses a presence flip even if this page's socket is
+  // briefly disconnected while the bridge's socket is fine.
   const [onlineUsers, setOnlineUsers] = useState<Set<string>>(new Set());
+  const presenceMap = usePresenceStore((s) => s.online);
+  const isUserOnline = useCallback(
+    (employeeId: string | null | undefined) =>
+      Boolean(employeeId && (onlineUsers.has(employeeId) || presenceMap[employeeId])),
+    [onlineUsers, presenceMap],
+  );
 
   const getRoomIcon = (room: ChatRoom) => {
     if (room.roomType === 'direct') return <TbMessageCircle className="w-5 h-5" />;
@@ -1804,7 +1821,7 @@ export default function ChatPage() {
             const onlineMembers: Array<{ userId: string; name: string; avatar?: string | null; photoVersion?: string | null }> = [];
             for (const room of rooms) {
               for (const m of room.members || []) {
-                if (m.userId === myEmployeeId || seen.has(m.userId) || !onlineUsers.has(m.userId)) continue;
+                if (m.userId === myEmployeeId || seen.has(m.userId) || !isUserOnline(m.userId)) continue;
                 seen.add(m.userId);
                 onlineMembers.push({
                   userId: m.userId,
@@ -1928,10 +1945,10 @@ export default function ChatPage() {
                         {/* Online/offline presence dot — real status from socket.io */}
                         {(() => {
                           const other = room.members.find(m => m.userId !== myEmployeeId);
-                          const isOnline = other ? onlineUsers.has(other.userId) : false;
+                          const isOnline = other ? isUserOnline(other.userId) : false;
                           return (
                             <span
-                              className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${isOnline ? 'bg-[#22C55E]' : 'bg-[#9CA3AF]'}`}
+                              className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${isOnline ? 'bg-[#22C55E]' : 'bg-[#EF4444]'}`}
                               title={isOnline ? 'Online' : 'Offline'}
                               aria-hidden="true"
                             />
@@ -2084,10 +2101,10 @@ export default function ChatPage() {
                     })()}
                     {(() => {
                       const other = getOtherMember(selectedRoom);
-                      const isOnline = other ? onlineUsers.has(other.userId) : false;
+                      const isOnline = other ? isUserOnline(other.userId) : false;
                       return (
                         <span
-                          className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${isOnline ? 'bg-[#22C55E]' : 'bg-[#9CA3AF]'}`}
+                          className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${isOnline ? 'bg-[#22C55E]' : 'bg-[#EF4444]'}`}
                           title={isOnline ? 'Online' : 'Offline'}
                           aria-hidden="true"
                         />
@@ -2107,11 +2124,11 @@ export default function ChatPage() {
                   {selectedRoom.roomType === 'direct' ? (
                     (() => {
                       const other = getOtherMember(selectedRoom);
-                      const isOnline = other ? onlineUsers.has(other.userId) : false;
+                      const isOnline = other ? isUserOnline(other.userId) : false;
                       const lastSeen = other ? (lastSeenMap.get(other.userId) || other.employee?.lastSeenAt || null) : null;
                       return (
                         <p className={`flex items-center gap-1.5 text-xs ${isOnline ? 'text-[#22C55E]' : 'text-[#9CA3AF]'}`}>
-                          <span className={`h-1.5 w-1.5 rounded-full ${isOnline ? 'bg-[#22C55E]' : 'bg-[#9CA3AF]'}`} aria-hidden="true" />
+                          <span className={`h-1.5 w-1.5 rounded-full ${isOnline ? 'bg-[#22C55E]' : 'bg-[#EF4444]'}`} aria-hidden="true" />
                           {isOnline ? 'Online' : formatLastSeen(lastSeen)}
                         </p>
                       );
@@ -2591,7 +2608,7 @@ export default function ChatPage() {
                 <h4 className="mb-3 text-sm font-bold text-[#1A1A1A]">Members ({selectedRoom?.members.length || 0})</h4>
                 <div className="space-y-2">
                   {selectedRoom?.members.map(m => {
-                    const isOnline = onlineUsers.has(m.userId);
+                    const isOnline = isUserOnline(m.userId);
                     const isMe = m.userId === myEmployeeId;
                     return (
                       <div key={m.userId} className="flex cursor-pointer items-center gap-2 rounded-lg p-1 hover:bg-[#F5F6FA]" onClick={() => handleViewProfile(m.userId)}>
@@ -3106,7 +3123,7 @@ export default function ChatPage() {
             <div className="mb-4 text-center">
               <p className="text-lg font-bold text-[#1B1D21]">{profileEmployee.firstName} {profileEmployee.lastName}</p>
               <div className="mt-1 flex items-center justify-center gap-1.5 text-xs">
-                {onlineUsers.has(profileEmployee.id) ? (
+                {isUserOnline(profileEmployee.id) ? (
                   <>
                     <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
                     <span className="text-[#22C55E]">Online</span>

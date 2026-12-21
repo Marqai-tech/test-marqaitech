@@ -61,6 +61,7 @@ import {
   TbPhoneIncoming,
   TbPhoneOff,
   TbScreenShare,
+  TbSubtitles,
   TbUsers,
   TbVideo,
   TbVideoOff,
@@ -72,6 +73,7 @@ import {
   startIncomingRingtone,
   stopCallTones,
 } from '@/lib/call-tones';
+import { captionBroadcaster, captionsSupported } from '@/lib/call-captions';
 
 /* ─── Types ─── */
 export type MiroCallType = 'audio' | 'video';
@@ -131,6 +133,20 @@ export interface MiroIncomingEvent {
   provider?: 'native_webrtc' | 'mirotalksfu';
   createdAt?: string;
 }
+
+/** Live voice caption (Feature: real-time bottom subtitles) — one line shown
+ *  above the call controls; the last FINAL line auto-clears after 3.5s. */
+export interface MiroCaption {
+  callId: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  isFinal: boolean;
+  at: number;
+}
+
+/** How long a FINAL caption stays on screen before the line clears. */
+const CAPTION_FINAL_TTL_MS = 3_500;
 
 const IDLE_STATE: MiroCallState = {
   status: 'idle',
@@ -250,6 +266,54 @@ export function useMiroCall(options: UseMiroCallOptions) {
   const [state, setState] = useState<MiroCallState>(IDLE_STATE);
   const stateRef = useRef(state);
   useEffect(() => { stateRef.current = state; }, [state]);
+
+  /* ─── Feature: real-time voice subtitles (CC) ──
+     The LOCAL speaker's browser recognizes their own mic and relays JSON
+     captions; every other participant receives `call:caption` over the
+     realtime socket and renders the bottom caption bar. Enabled by default. */
+  const [captionsEnabled, setCaptionsEnabled] = useState(true);
+  useEffect(() => { /* state tracked for the recognition lifecycle below */ }, [captionsEnabled]);
+  const [caption, setCaption] = useState<MiroCaption | null>(null);
+  const captionClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearCaptionTimer = useCallback(() => {
+    if (captionClearTimerRef.current) { clearTimeout(captionClearTimerRef.current); captionClearTimerRef.current = null; }
+  }, []);
+
+  const toggleCaptions = useCallback(() => {
+    setCaptionsEnabled(prev => !prev);
+  }, []);
+
+  /** Recipient side — a `call:caption` broadcast arrived over the socket. */
+  const handleCaptionEvent = useCallback((data: MiroCaption) => {
+    if (!data?.callId || !data.text) return;
+    const current = stateRef.current;
+    if (current.callId !== data.callId) return; // caption for another call
+    clearCaptionTimer();
+    setCaption({ ...data });
+    if (data.isFinal) {
+      captionClearTimerRef.current = setTimeout(() => {
+        setCaption(null);
+        captionClearTimerRef.current = null;
+      }, CAPTION_FINAL_TTL_MS);
+    }
+  }, [clearCaptionTimer]);
+
+  /* Speaker-side recognizer lifecycle — runs ONLY while connected with CC on. */
+  useEffect(() => {
+    if (state.status === 'connected' && captionsEnabled && state.callId) {
+      captionBroadcaster.start({
+        callId: state.callId,
+        roomId: state.roomId,
+        senderName: options.displayName,
+        // Mesh engine knows the in-app mic state; the SFU runs its own mic
+        // inside the iframe (unknown here) so its captions always broadcast.
+        isMicMuted: () => stateRef.current.provider === 'native_webrtc' && !stateRef.current.micOn,
+      });
+    } else {
+      captionBroadcaster.stop();
+    }
+    return () => { /* keep the singleton running across re-renders; stopped below on teardown */ };
+  }, [state.status, state.callId, state.roomId, state.provider, captionsEnabled, options.displayName]);
 
   const optionsRef = useRef(options);
   useEffect(() => { optionsRef.current = options; }, [options]);
@@ -1307,6 +1371,8 @@ export function useMiroCall(options: UseMiroCallOptions) {
      server. sessionStorage keeps the snapshot so the next mount rejoins. */
   useEffect(() => () => {
     stopCallTones();
+    captionBroadcaster.stop();
+    clearCaptionTimer();
     clearPoll();
     clearRingPoll();
     clearMiroStatusPoll();
@@ -1314,7 +1380,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     peersRef.current.clear();
     localStreamRef.current?.getTracks().forEach(t => t.stop());
     screenStreamRef.current?.getTracks().forEach(t => t.stop());
-  }, [clearPoll, clearRingPoll, clearMiroStatusPoll]);
+  }, [clearPoll, clearRingPoll, clearMiroStatusPoll, clearCaptionTimer]);
 
   return {
     state,
@@ -1330,6 +1396,12 @@ export function useMiroCall(options: UseMiroCallOptions) {
     handleSocketAccepted,
     handleSocketRejected,
     handleSocketEnded,
+    // Voice captions (CC)
+    captionsEnabled,
+    captionsSupported: captionsSupported(),
+    toggleCaptions,
+    caption,
+    handleCaptionEvent,
   };
 }
 
@@ -1366,8 +1438,14 @@ function Avatar({ name, avatar, size = 'md' }: { name: string; avatar: string | 
   );
 }
 
-/** One participant tile — video when available, avatar + audio meter otherwise. */
-function MediaTile({ tile, mirrored }: { tile: MiroCallTile; mirrored?: boolean }) {
+/** One participant tile — video when available, avatar + audio meter otherwise.
+ *
+ * Variants:
+ *   default  — equal-grid tile (object-cover)
+ *   stage    — full-stage presentation tile (object-contain, name bar kept)
+ *   compact  — camera-rail box (denser name plate)
+ */
+function MediaTile({ tile, mirrored, stage, compact }: { tile: MiroCallTile; mirrored?: boolean; stage?: boolean; compact?: boolean }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hasVideo = Boolean(
     tile.stream &&
@@ -1382,27 +1460,27 @@ function MediaTile({ tile, mirrored }: { tile: MiroCallTile; mirrored?: boolean 
   }, [tile.stream, hasVideo]);
 
   return (
-    <div className="group relative flex items-center justify-center overflow-hidden rounded-2xl bg-[#221D31] ring-1 ring-white/10">
+    <div className={`group relative flex h-full w-full items-center justify-center overflow-hidden ${stage ? 'bg-[#0B0F19]' : 'rounded-2xl bg-[#221D31] ring-1 ring-white/10'} ${compact ? 'rounded-[10px]' : ''}`}>
       {/* The element carries audio too — kept mounted (opacity-guarded) even for audio-only tiles. */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
         muted={tile.isSelf}
-        className={`h-full w-full object-cover transition-opacity ${hasVideo ? 'opacity-100' : 'pointer-events-none absolute opacity-0'} ${mirrored && !tile.screenOn ? 'scale-x-[-1]' : ''}`}
-        aria-label={`${tile.name} video`}
+        className={`h-full w-full transition-opacity ${stage ? 'object-contain' : 'object-cover'} ${hasVideo ? 'opacity-100' : 'pointer-events-none absolute opacity-0'} ${mirrored && !tile.screenOn ? 'scale-x-[-1]' : ''}`}
+        aria-label={`${tile.name} ${tile.screenOn ? 'screen share' : 'video'}`}
       />
       {!hasVideo && (
-        <div className="flex flex-col items-center gap-3 p-4">
-          <Avatar name={tile.name} avatar={tile.avatar} size="tile" />
-          <span className="text-sm font-medium text-white/90">{tile.name}</span>
+        <div className={`flex flex-col items-center ${compact ? 'gap-1 p-2' : 'gap-3 p-4'}`}>
+          <Avatar name={tile.name} avatar={tile.avatar} size={compact ? 'md' : 'tile'} />
+          {!compact && <span className="text-sm font-medium text-white/90">{tile.name}</span>}
         </div>
       )}
       {/* Name + status badges */}
-      <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/55 px-2 py-1 backdrop-blur">
-        <span className="max-w-[10rem] truncate text-xs font-medium text-white">{tile.name}{tile.isSelf ? ' (You)' : ''}</span>
-        {!tile.micOn && <TbMicrophoneOff className="h-3.5 w-3.5 text-red-400" aria-label="muted" />}
-        {tile.screenOn && <TbScreenShare className="h-3.5 w-3.5 text-emerald-400" aria-label="sharing screen" />}
+      <div className={`absolute bottom-1.5 left-1.5 flex items-center gap-1.5 rounded-lg bg-black/55 px-2 py-1 backdrop-blur ${compact ? 'max-w-[95%]' : ''}`}>
+        <span className={`truncate font-medium text-white ${compact ? 'max-w-[9.5rem] text-[10px]' : 'max-w-[10rem] text-xs'}`}>{tile.name}{tile.isSelf ? ' (You)' : ''}</span>
+        {!tile.micOn && <TbMicrophoneOff className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} text-red-400`} aria-label="muted" />}
+        {tile.screenOn && <TbScreenShare className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} text-emerald-400`} aria-label="sharing screen" />}
       </div>
       {(tile.connState === 'connecting' || tile.connState === 'new') && !tile.isSelf && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/40">
@@ -1449,7 +1527,13 @@ function ControlButton({
 
 /**
  * Full-screen call overlay — incoming ring, waiting room, and the live mesh
- * grid with mic / camera / screen-share / hang-up controls.
+ * grid with mic / camera / screen-share / captions / hang-up controls.
+ *
+ * FEATURE — presentation stage mode: while ANY participant (local OR remote)
+ * shares a screen, that tile becomes the full-stage view and every camera
+ * tile collapses into a compact rail pinned to the LEFT corner — the remote
+ * receiver sees the presenter's screen edge-to-edge exactly like the local
+ * sharer does. The equal grid returns automatically when the share ends.
  */
 export function MiroCallOverlay({ controller }: { controller: MiroCallController }) {
   const { state } = controller;
@@ -1457,6 +1541,16 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
   const activeRemoteCount = useMemo(
     () => state.participants.filter(p => !p.isSelf).length,
     [state.participants],
+  );
+
+  /** The active presenter — local or REMOTE (any tile with a live screen). */
+  const presenterTile = useMemo(
+    () => state.participants.find(t => t.screenOn && t.stream) || null,
+    [state.participants],
+  );
+  const railTiles = useMemo(
+    () => state.participants.filter(t => t !== presenterTile),
+    [state.participants, presenterTile],
   );
 
   if (state.status === 'idle') return null;
@@ -1506,6 +1600,25 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
             </span>
           )}
           <DurationBadge connectedAt={state.connectedAt} />
+          {/* CC toggle lives in the top chrome for SFU calls (the SFU's own
+              toolbar owns the bottom of the screen there). */}
+          {miroMode && (isConnecting || meetingActive) && controller.captionsSupported && (
+            <button
+              type="button"
+              onClick={controller.toggleCaptions}
+              title={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+              aria-label={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+              aria-pressed={controller.captionsEnabled}
+              className={`flex h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold transition-all ${
+                controller.captionsEnabled
+                  ? 'bg-[#5B3FD4] text-white shadow-lg hover:bg-[#4C35B8]'
+                  : 'bg-white/10 text-white hover:bg-white/20'
+              }`}
+            >
+              <TbSubtitles className="h-5 w-5" />
+              <span className="hidden md:inline">CC</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => controller.endCall()}
@@ -1546,8 +1659,39 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
         </div>
       )}
 
-      {/* Live call area — participant grid */}
-      {showGrid && (
+      {/* Live call area — presentation stage OR equal participant grid.
+
+          FEATURE (Issue 1): while ANY participant (local or REMOTE) shares a
+          screen, the shared display fills the entire stage (object-fit:
+          contain — nothing cropped) and every camera tile docks into a
+          compact rail pinned to the LEFT corner overlaying the share. The
+          equal grid returns automatically when the share track ends. */}
+      {showGrid && presenterTile ? (
+        <div className="presentation-stage relative flex min-h-0 flex-1" role="region" aria-label="Presentation mode">
+          {/* STAGE — the shared screen, edge to edge */}
+          <div className="absolute inset-0 bg-[#0B0F19]">
+            <div className="h-full w-full">
+              <MediaTile key={presenterTile.userId} tile={presenterTile} stage />
+            </div>
+          </div>
+          {/* PiP CAMERA RAIL — left-corner vertical stack, scrollable */}
+          {railTiles.length > 0 && (
+            <div
+              className="pointer-events-auto absolute left-4 top-4 z-10 flex max-h-[75vh] flex-col gap-2.5 overflow-y-auto"
+              aria-label="Participant camera rail"
+            >
+              {railTiles.map(tile => (
+                <div
+                  key={tile.userId}
+                  className="h-[110px] w-[180px] shrink-0 overflow-hidden rounded-[10px] shadow-[0_4px_16px_rgba(0,0,0,0.5)] ring-1 ring-white/10"
+                >
+                  <MediaTile tile={tile} mirrored={tile.isSelf} compact />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : showGrid ? (
         <div className="flex-1 overflow-y-auto p-3 sm:p-5">
           <div className={`mx-auto grid h-full max-w-6xl gap-3 sm:gap-4 ${
             state.participants.length === 1
@@ -1567,6 +1711,20 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
               </div>
             )}
           </div>
+        </div>
+      ) : null}
+
+      {/* Live voice captions — sleek non-intrusive line above the controls.
+          Rendered for BOTH engines (mesh grid or SFU iframe) and dismissed
+          automatically 3.5s after the speaker's final fragment. */}
+      {meetingActive && controller.caption && controller.caption.text && (
+        <div
+          className="pointer-events-none fixed bottom-[84px] left-1/2 z-[25] max-w-[70vw] -translate-x-1/2 rounded-lg bg-[rgba(15,23,42,0.82)] px-[18px] py-2 text-center text-[15px] leading-snug text-white shadow-xl backdrop-blur-sm"
+          role="status"
+          aria-live="polite"
+        >
+          <strong className="font-semibold text-white">{controller.caption.senderName}:</strong>{' '}
+          <span className={controller.caption.isFinal ? 'opacity-100' : 'opacity-85 italic'}>{controller.caption.text}</span>
         </div>
       )}
 
@@ -1621,7 +1779,7 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
         </div>
       )}
 
-      {/* Controls — mic / camera / screen / end (visible from connecting onward) */}
+      {/* Controls — mic / camera / screen / CC / end (visible from connecting onward) */}
       {(isConnecting || meetingActive) && (
         <div className="z-30 flex items-center justify-center gap-3 bg-[#1C1826] px-4 py-4 sm:gap-4">
           <ControlButton
@@ -1648,6 +1806,16 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
           >
             <TbScreenShare className={`h-5 w-5 ${state.screenOn ? 'text-emerald-300' : ''}`} />
           </ControlButton>
+          {controller.captionsSupported && (
+            <ControlButton
+              onClick={controller.toggleCaptions}
+              active={controller.captionsEnabled}
+              title={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+              aria={controller.captionsEnabled ? 'Hide live subtitles' : 'Show live subtitles'}
+            >
+              <TbSubtitles className={`h-5 w-5 ${controller.captionsEnabled ? 'text-white' : 'text-white/70'}`} />
+            </ControlButton>
+          )}
           <ControlButton
             onClick={() => controller.endCall()}
             danger

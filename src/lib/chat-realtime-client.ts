@@ -55,6 +55,9 @@ interface UseChatRealtimeOptions {
   onCallIce?: (data: { callId: string; candidate: RTCIceCandidateInit }) => void;
   onCallMute?: (data: { callId: string; isMuted: boolean; kind: 'audio' | 'video' }) => void;
   onCallFailed?: (data: { callId: string; reason: string }) => void;
+  // Live voice captions (CC) — lightweight JSON relayed by the speakers' own
+  // browsers via POST /api/collaboration/chat/captions → `call:caption`.
+  onCallCaption?: (data: { callId: string; senderId: string; senderName: string; text: string; isFinal: boolean; at: number }) => void;
 }
 
 /**
@@ -232,6 +235,9 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     });
     socket.on('call:failed', (data) => {
       optionsRef.current.onCallFailed?.(data);
+    });
+    socket.on('call:caption', (data) => {
+      optionsRef.current.onCallCaption?.(data);
     });
 
     // Request browser notification permission
