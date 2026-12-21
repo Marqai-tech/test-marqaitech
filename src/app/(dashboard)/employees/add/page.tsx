@@ -35,13 +35,15 @@ const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staff
 
 // Client-side mirror of employmentTypeLabel() in
 // src/lib/employee-module-rules.ts — the SAME mapping the server uses when it
-// picks the Employee Code series for an employment type: Probation /
-// Permanent / Casual / Apprentice / Consultant follow the Full-time series,
-// Intern / Trainee the Intern series, Contract the Contractors series.
+// picks the Employee Code series for an employment type: Probation follows
+// the "Probation" series when the admin assigned one (else the Default
+// series), Intern / Trainee the Intern series, Contract the Contractors
+// series.
 function employmentTypeLabel(t?: string | null): string {
   const v = String(t || '').toLowerCase().replace(/[\s_-]+/g, '_');
   if (v.includes('contract') || v === 'contractor') return 'Contract';
   if (v.includes('intern') || v.includes('trainee')) return 'Intern';
+  if (v.includes('probation')) return 'Probation';
   if (v.includes('part')) return 'Part-time';
   return 'Full-time';
 }
@@ -394,7 +396,16 @@ export default function AddEmployeePage() {
       const branchObj = branchObjs.find(b => b.name === f.branch);
       const companyObj = companies.find(c => c.name === f.entity);
       const payload = {
-        employeeId: empId,
+        // DYNAMIC Employee ID assignment (Settings → Employee Code):
+        // Auto mode — the SERVER assigns the ID from the series configured for
+        // the selected employment type (Probation / Intern / Contract /
+        // Full-time) at the moment of creation. The preview shown above is
+        // display-only — sending it could collide with a code another HR was
+        // just handed. Manual mode — the typed ID is sent and uniqueness-
+        // checked server-side.
+        ...(f.idMode === 'manual'
+          ? { employeeId: f.manualId.trim().toUpperCase() }
+          : { employeeIdAuto: true }),
         salutation: f.salutation,
         firstName: f.first,
         middleName: f.middle,
@@ -733,7 +744,7 @@ export default function AddEmployeePage() {
               mirroring the server-side generator exactly. While the settings
               load the card shows a loading note instead of options that may
               contradict the tenant configuration. */}
-          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={matchedSeries ? (f.type ? <>Series: {matchedSeries.name} — assigned to &ldquo;{employmentTypeLabel(f.type)}&rdquo; types in Settings &gt; Employee Code</> : `Series: ${matchedSeries.name} — from Settings > Employee Code`) : 'Generated from the series configured in Employee Settings'}
+          <Card title={<><span className="ae-n"><Icon name="idcard" size={12} /></span>Employee ID</>} sub={matchedSeries ? (f.type ? <>Series: {matchedSeries.name} — assigned to &ldquo;{employmentTypeLabel(f.type)}&rdquo; types in Settings &gt; Employee Code · the final ID is assigned by the server on save</> : `Series: ${matchedSeries.name} — from Settings > Employee Code`) : 'Generated from the series configured in Employee Settings'}
             actions={!cfgLoaded ? <span className="muted xs"><span className="spin" style={{ display: 'inline-block', width: 11, height: 11, border: '2px solid #dbe7df', borderTopColor: '#16a34a', borderRadius: '50%', marginRight: 6 }} />Loading Employee Settings…</span>
             : <div className="radios">{(allowManualOverride ? [['auto', 'Auto (series)'], ['manual', 'Enter manually']] : [['auto', 'Auto (series)']]).map(([k, l]) =>
               <span key={k} className={`rad ${f.idMode === k ? 'on' : ''}`} onClick={() => set('idMode')(k)}><i />{l}</span>)}</div>}>

@@ -233,7 +233,7 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
           <Field label="Last Issued Number" hint="Counter of codes already issued"><Input value={sd.lastIssuedNumber} onChange={e => setSd({ ...sd, lastIssuedNumber: e.target.value.replace(/\D/g, '') })} /></Field>
         </Grid>
         <Grid cols={2}>
-          <Field label="Applies To" req><Select options={['All employees', 'Full-time, Part-time', 'Full-time', 'Part-time', 'Contract', 'Intern']} value={sd.appliesTo} onChange={e => setSd({ ...sd, appliesTo: e.target.value })} /></Field>
+          <Field label="Applies To" req hint="Probation covers the 'Probation' employment type; interns, contractors and confirmed (full-time) staff can each get their own series"><Select options={['All employees', 'Full-time, Part-time', 'Full-time', 'Part-time', 'Probation', 'Contract', 'Intern']} value={sd.appliesTo} onChange={e => setSd({ ...sd, appliesTo: e.target.value })} /></Field>
           <Field label="Sequence Scope" req><Select options={['Per company', 'Per department', 'Global (all companies)']} value={sd.scope} onChange={e => setSd({ ...sd, scope: e.target.value })} /></Field>
           <Field label="Reset Policy" req><Select options={['Never', 'Yearly', 'Fiscal year']} value={sd.resetPolicy} onChange={e => setSd({ ...sd, resetPolicy: e.target.value })} /></Field>
         </Grid>

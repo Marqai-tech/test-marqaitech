@@ -275,6 +275,10 @@ function employmentTypeLabel(t?: string | null): string {
   const v = String(t || '').toLowerCase().replace(/[\s_-]+/g, '_')
   if (v.includes('contract') || v === 'contractor') return 'Contract'
   if (v.includes('intern') || v.includes('trainee')) return 'Intern'
+  // Probation is its own series target (Settings → Employee Code → Applies To):
+  // when the admin assigns a "Probation" series it wins; otherwise pickSeries
+  // falls back to the Default series so behaviour is unchanged.
+  if (v.includes('probation')) return 'Probation'
   if (v.includes('part')) return 'Part-time'
   return 'Full-time'
 }

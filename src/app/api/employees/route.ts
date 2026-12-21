@@ -969,7 +969,17 @@ export async function POST(request: Request) {
     // Auto-generate employeeId if not provided — the NEW code series tables
     // (EmployeeCodeSeries, saved from the Employee Code settings screen) are
     // authoritative; the legacy §4.2 generator is the fallback.
+    //
+    // DYNAMIC ASSIGNMENT (Settings → Employee Code): the Add Employee form's
+    // Auto mode sends `employeeIdAuto: true` and NO employeeId — the SERVER
+    // generates the code from the tenant's configured series at the moment of
+    // creation, matching the series assigned to the employment type
+    // (Probation / Intern / Contract / Full-time). The client preview is
+    // display-only, so two HRs adding employees in parallel can never be
+    // handed the same code, and a stale preview can never win over the
+    // settings. Manual mode still sends the typed ID (uniqueness-checked).
     let resolvedEmployeeId = (body as any).employeeId;
+    if ((body as any).employeeIdAuto === true) resolvedEmployeeId = undefined;
     if (!resolvedEmployeeId) {
       // 4) Employee Code settings — generate from the active series
       if (empRules && decodedTenantId) {
@@ -1065,6 +1075,26 @@ export async function POST(request: Request) {
       if (noticeRow) {
         if ((body as any).noticePeriodDays === undefined && noticeRow.noticeAfter > 0) {
           (body as any).noticePeriodDays = noticeRow.noticeAfter;
+        }
+        // Confirmation date — dynamically assigned from the configured
+        // probation months for THIS employment type (Employee Configuration →
+        // Probation & Notice) when the form did not send one: DOJ + months.
+        // Intern / trainee / contract / consultant types have no probation.
+        const probExempt = /intern|trainee|contract|consultant/i.test(String(empType || ''));
+        if (
+          (body as any).probationEndDate === undefined &&
+          empRules.probationNotice.probEnabled &&
+          Number(noticeRow.probationMonths) > 0 &&
+          !probExempt
+        ) {
+          const dojV = (body as any).dateOfJoining;
+          if (dojV) {
+            const d = new Date(String(dojV));
+            if (!isNaN(d.getTime())) {
+              d.setMonth(d.getMonth() + Number(noticeRow.probationMonths));
+              (body as any).probationEndDate = d.toISOString().split('T')[0];
+            }
+          }
         }
         if ((body as any).employeeStatus === undefined || (body as any).employeeStatus === null || (body as any).employeeStatus === '') {
           const internish = /intern|trainee/i.test(String(empType || ''));
@@ -1740,16 +1770,37 @@ export async function POST(request: Request) {
       //   - probationStartDate = dateOfJoining
       //   - probationEndDate = from the form (editable, default = joining + 6 months)
       //   - status = 'pending' (goes to HR/Admin for review)
-      if (employeeStatus === 'probation' && dateOfJoining) {
+      //
+      // DYNAMIC ASSIGNMENT (Employee Configuration → Probation & Notice): a
+      // freshly added joiner whose employment type the configuration puts on
+      // probation (probEnabled + the type's probationMonths > 0, excluding
+      // intern/trainee/contract/consultant) gets the probation assigned at
+      // creation too — even though the record starts at 'pending_joining'.
+      // This is the "connect" between /employees/configuration and the
+      // particular employee being added.
+      const pnCfg = empRules?.probationNotice || null;
+      const pnTypeRaw = employeeType || (body as any).employmentType || null;
+      const pnRow = pnCfg ? probationForType(pnCfg, pnTypeRaw) : null;
+      const pnExempt = /intern|trainee|contract|consultant/i.test(String(pnTypeRaw || ''));
+      const willBeProbation = !!(
+        pnCfg && pnCfg.probEnabled && pnRow && Number(pnRow.probationMonths) > 0 &&
+        !pnExempt && employeeStatus !== 'confirmed'
+      );
+      if ((employeeStatus === 'probation' || willBeProbation) && dateOfJoining) {
         try {
           const onboardingConfig = await loadEmployeeSetting(db as Record<string, any>, request, 'employee_onboarding_config', {
             autoCreateProbationReview: true, defaultProbationMonths: 6, initialProbationStatus: 'pending',
           });
-          // Calculate the probation end date
+          // Calculate the probation end date — the configured probation months
+          // for the type win; the form-provided date and the generic default
+          // are the next fallbacks.
           // Use the form-provided probationEndDate if available, otherwise default to 6 months
           let endDate: Date;
           if (probationEndDate) {
             endDate = new Date(probationEndDate);
+          } else if (willBeProbation && pnRow && Number(pnRow.probationMonths) > 0) {
+            endDate = new Date(dateOfJoining);
+            endDate.setMonth(endDate.getMonth() + Number(pnRow.probationMonths));
           } else {
             endDate = new Date(dateOfJoining);
             endDate.setMonth(endDate.getMonth() + Number(onboardingConfig.defaultProbationMonths));
