@@ -252,14 +252,22 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         if (pn?.probEnabled && noticeRow && Number(noticeRow.noticeAfter) > 0 && blankStr(rec.noticePeriod)) {
           empData.noticePeriodDays = Number(noticeRow.noticeAfter);
         }
-        // Confirmation date = DOJ + configured probation months (skip exempt types)
+        // Probation end (confirmation) date = DOJ + configured probation months
+        // for the employment type (Employee Configuration → Probation & Notice).
+        // NOT an Employee column — it drives the auto-created probation review
+        // below, exactly like Add Employee.
+        let probationEndLocal: Date | null = null;
+        const willBeProbation = !!(
+          pn && pn.probEnabled && noticeRow && Number(noticeRow.probationMonths) > 0 &&
+          !probExempt && normStatus !== 'confirmed'
+        );
         if (pn?.probEnabled && noticeRow && Number(noticeRow.probationMonths) > 0 && !probExempt) {
           const d = new Date(dojDate);
           d.setMonth(d.getMonth() + Number(noticeRow.probationMonths));
-          empData.probationEndDate = d.toISOString().split('T')[0];
+          probationEndLocal = d;
         }
         if (normStatus) empData.employeeStatus = normStatus;
-        else if (pn?.probEnabled && noticeRow && Number(noticeRow.probationMonths) > 0 && !probExempt) empData.employeeStatus = 'probation';
+        else if (willBeProbation) empData.employeeStatus = 'probation';
         else empData.employeeStatus = 'confirmed';
 
         // ── Mode-specific write ──
@@ -302,7 +310,8 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
 
           // ── Related-table writers (education / experience / dependents) ──
           if (res.created) {
-            const empDbId = (await db.employee.findUnique({ where: { employeeId }, select: { id: true } }))?.id;
+            const empRow = await db.employee.findUnique({ where: { employeeId }, select: { id: true } });
+            const empDbId = empRow?.id;
             if (empDbId) {
               const q = qualificationFor(rec);
               if (q) await db.qualification.create({ data: { ...q, employeeId: empDbId } }).catch(() => null);
@@ -310,6 +319,51 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
               if (x) await db.experience.create({ data: { ...x, employeeId: empDbId } }).catch(() => null);
               const dep = dependentFor(rec);
               if (dep) await db.dependent.create({ data: { ...dep, employeeId: empDbId } }).catch(() => null);
+
+              // ── Auto-create the probation review (Add Employee parity) ──
+              // Employee Configuration → Probation & Notice drives both the
+              // employeeStatus above and this review; intern/trainee/contract/
+              // consultant types are exempt from probation.
+              if (willBeProbation && probationEndLocal) {
+                try {
+                  const startD = new Date(dojDate);
+                  const months = Math.round((probationEndLocal.getTime() - startD.getTime()) / (1000 * 60 * 60 * 24 * 30));
+                  const probationData = JSON.stringify({
+                    probationStartDate: startD.toISOString().split('T')[0],
+                    probationEndDate: probationEndLocal.toISOString().split('T')[0],
+                    probationPeriod: months || 6,
+                    extensionPeriod: 0,
+                    performanceRating: 0,
+                    reviewComments: 'Auto-created from Bulk Import. Employee status: Probation.',
+                    kpiStatus: 'pending',
+                    decision: 'pending',
+                    effectiveDate: probationEndLocal.toISOString().split('T')[0],
+                    confirmationLetter: null,
+                    autoCreated: true,
+                    workflowStage: 'hr_review',
+                    hrActionDate: null,
+                    mdActionDate: null,
+                    alertSent10Day: false, alertSent3Day: false, alertSent1Day: false, alertSentOverdue: false,
+                  });
+                  await db.performanceReview.create({
+                    data: {
+                      employeeId: empDbId,
+                      reviewCycle: 'Probation',
+                      reviewPeriod: `Probation (${months || 6} months)`,
+                      reviewerId: userId || null,
+                      rating: 0,
+                      overallRating: 0,
+                      comments: probationData,
+                      strengths: null,
+                      improvements: null,
+                      status: 'pending',
+                      reviewDate: probationEndLocal,
+                    },
+                  });
+                } catch (probErr) {
+                  console.warn('[bulk-import] probation review creation failed (non-fatal):', probErr);
+                }
+              }
             }
           }
         } else {
