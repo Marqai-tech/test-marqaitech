@@ -26,6 +26,7 @@ import {
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { getToken } from '@/lib/token-storage';
+import { DottedMap } from '@/components/ui/dotted-map';
 import FenceMapEditor from './FenceMapEditorLazy';
 
 type Fence = {
@@ -225,9 +226,13 @@ export default function GeoFencingPage() {
   return (
     <div className="space-y-4">
 
-      {/* ═══ HERO ═══ */}
-      <div className="thb-card overflow-hidden" style={{ background: 'linear-gradient(120deg, #0d9488 0%, #0891b2 60%, #2563eb 100%)', border: 'none' }}>
-        <div className="px-5 py-4 flex items-center gap-4 flex-wrap text-white">
+      {/* ═══ HERO — 108px tall, DottedMap world-dots background (magicui) ═══ */}
+      <div className="thb-card overflow-hidden relative" style={{ height: 108, background: 'linear-gradient(120deg, #0d9488 0%, #0891b2 60%, #2563eb 100%)', border: 'none' }}>
+        {/* dotted world map backdrop, faded into the teal→blue gradient */}
+        <div className="absolute inset-0 opacity-40 pointer-events-none select-none [&_svg]:h-[108px] [&_svg]:w-auto [&_svg]:max-w-none">
+          <DottedMap dotColor="rgba(255,255,255,0.55)" dotRadius={0.22} />
+        </div>
+        <div className="relative px-5 py-4 flex items-center gap-4 flex-wrap text-white h-full">
           <span className="w-11 h-11 rounded-[14px] grid place-items-center bg-white/15 border border-white/20 backdrop-blur-sm shrink-0">
             <FiMapPin className="w-5 h-5" />
           </span>
@@ -272,9 +277,6 @@ export default function GeoFencingPage() {
         <div className="px-5 py-4 border-b border-thb-border flex items-center gap-2 flex-wrap">
           <FiCrosshair className="w-4 h-4 text-teal-600" />
           <h3 className="text-sm font-bold text-thb-text-primary m-0">Fence map</h3>
-          <span className="text-[11px] text-thb-text-muted ml-auto">
-            Leaflet + OpenFreeMap + Nominatim · ₹0, no API keys · fences drawn live from the database
-          </span>
         </div>
         <div className="p-4">
           <FenceMapEditor

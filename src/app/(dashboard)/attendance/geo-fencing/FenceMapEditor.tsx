@@ -24,7 +24,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import toast from 'react-hot-toast';
-import { FiCrosshair, FiSearch, FiCircle, FiHexagon, FiInfo, FiTrash2 } from 'react-icons/fi';
+import { FiCrosshair, FiSearch, FiCircle, FiInfo } from 'react-icons/fi';
 
 export type MapFence = {
   id: string;
@@ -380,17 +380,7 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
               className={`inline-flex items-center gap-1.5 px-3 text-[11.5px] font-bold transition-colors ${drawMode === 'circle' ? 'bg-teal-50 text-teal-700 border-b-2 border-teal-600' : 'text-thb-text-secondary hover:bg-slate-50'}`}>
               <FiCircle className="w-3.5 h-3.5" /> Radius circle
             </button>
-            <button onClick={() => { setDrawMode('polygon'); }}
-              className={`inline-flex items-center gap-1.5 px-3 text-[11.5px] font-bold transition-colors border-l border-thb-border ${drawMode === 'polygon' ? 'bg-teal-50 text-teal-700 border-b-2 border-teal-600' : 'text-thb-text-secondary hover:bg-slate-50'}`}>
-              <FiHexagon className="w-3.5 h-3.5" /> Draw area
-            </button>
           </div>
-        )}
-        {editorOpen && drawMode === 'polygon' && vertices.length > 0 && (
-          <button onClick={() => setVertices([])}
-            className="inline-flex items-center gap-1.5 rounded-xl px-3 h-9 text-[11.5px] font-bold border border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100">
-            <FiTrash2 className="w-3.5 h-3.5" /> Clear {vertices.length} vertices
-          </button>
         )}
         <button onClick={() => mapRef.current?.locate({ setView: true, maxZoom: 16 })}
           title="Fly to my location"
