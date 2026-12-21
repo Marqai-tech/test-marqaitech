@@ -152,41 +152,31 @@ export async function PUT(request: Request) {
 
     /* the fence set: empty array clears the assignment (all fences apply again) */
     const fenceIds = Array.isArray(body.fenceIds) ? body.fenceIds.map(String) : [];
+    /* ── Stale-id tolerance ──────────────────────────────────────────
+     * Deleting a fence leaves its id behind in the stored assignment JSON
+     * and in already-rendered Fence Matrix UI (a stale browser tab). The
+     * old strict validation rejected the WHOLE request — "Some fences do
+     * not exist or are paused" — so the employee could not be assigned
+     * ANY fence until every dead id disappeared. Now: ids that exist in
+     * the DB are kept; ids that don't (deleted fences) are silently
+     * dropped, and the assignment proceeds with the live ones. An
+     * all-stale request clears the employee's assignment (the deleted
+     * fences had nothing left to validate against anyway). */
+    const validFenceIds: string[] = [];
     if (fenceIds.length > 0) {
-      /* Load the CURRENT assignments first: a fence id the employee already
-       * carries may reference a fence that was DELETED after assignment (the
-       * id lives on in this JSON). Removing such an id (toggling it off) must
-       * succeed — erroring here bricked the whole cell: every PUT for that
-       * employee failed with "Some fences do not exist or are paused" and no
-       * fence could be assigned anymore. Stale-but-currently-assigned ids are
-       * silently dropped; only ids that exist neither in the DB nor in any
-       * existing assignment are rejected as genuinely unknown. */
-      const priorAssignments = await readAssignments(db, tenantId);
-      const previouslyAssigned = new Set<string>();
-      for (const a of Object.values(priorAssignments)) {
-        for (const fid of a.fenceIds || []) previouslyAssigned.add(fid);
-      }
       const fences = await db.geofence.findMany({
         where: { id: { in: fenceIds }, isActive: true },
         select: { id: true },
       }).catch(() => [] as { id: string }[]);
       const foundIds = new Set(fences.map((f: { id: string }) => f.id));
-      const missing = fenceIds.filter(f => !foundIds.has(f) && !previouslyAssigned.has(f));
-      if (missing.length > 0) return fail(`Some fences do not exist or are paused: ${missing.join(', ')}`, 422);
-      /* persist only the ids that are real (drop the stale ones here) */
-      const validFenceIds = fenceIds.filter(f => foundIds.has(f));
-      if (validFenceIds.length !== fenceIds.length) {
-        body.fenceIds = validFenceIds;
-      }
+      for (const fid of fenceIds) if (foundIds.has(fid) && !validFenceIds.includes(fid)) validFenceIds.push(fid);
     }
 
     const assignments = await readAssignments(db, tenantId);
     const now = new Date().toISOString();
-    /* resolve the final fence set AFTER the stale-id cleanup above */
-    const finalFenceIds = Array.isArray(body.fenceIds) ? body.fenceIds.map(String) : fenceIds;
     for (const eid of employeeIds) {
-      if (finalFenceIds.length === 0) delete assignments[eid];
-      else assignments[eid] = { fenceIds: finalFenceIds, updatedAt: now };
+      if (validFenceIds.length === 0) delete assignments[eid];
+      else assignments[eid] = { fenceIds: validFenceIds, updatedAt: now };
     }
     await writeAssignments(db, tenantId, assignments);
 
@@ -195,10 +185,10 @@ export async function PUT(request: Request) {
       userId: user.userId || user.id,
       action: 'GEOFENCE_ASSIGNMENT_UPDATED',
       module: 'attendance',
-      details: `Fence assignment set for ${target}: ${finalFenceIds.length} fence(s)${finalFenceIds.length ? ` [${finalFenceIds.join(', ')}]` : ' (cleared — all active fences apply)'}`,
+      details: `Fence assignment set for ${target}: ${validFenceIds.length} fence(s)${validFenceIds.length ? ` [${validFenceIds.join(', ')}]` : ' (cleared — all active fences apply)'}`,
     }).catch(() => null);
 
-    return ok({ assignments, appliedTo: employeeIds.length, fenceIds: finalFenceIds });
+    return ok({ assignments, appliedTo: employeeIds.length, fenceIds: validFenceIds });
   } catch (e: unknown) {
     return fail(e instanceof Error ? e.message : 'Failed to update fence assignments', 500);
   }
