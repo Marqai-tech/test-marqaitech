@@ -57,7 +57,7 @@ export function DottedMap<M extends Marker = Marker>({
   markers = [],
   dotColor = '#000000',
   markerColor = '#FF6900',
-  dotRadius = 0.2,
+  dotRadius = 0.5,
   stagger = true,
   pulse = false,
   renderMarkerOverlay,
@@ -101,11 +101,11 @@ export function DottedMap<M extends Marker = Marker>({
 
   return (
     <svg
-       viewBox={`0 0 ${width} ${height}`}
-       className={cn('text-white', className)}
-       style={{ width: '100%', height: '100%', ...style }}
-       {...svgProps}
-   >
+  viewBox={`0 0 ${width} ${height}`}
+  className={cn('text-gray-900 dark:text-gray-300', className)}
+  style={{ width: '100%', height: '100%', ...style }}
+  {...svgProps}
+>
 
       {points.map((point, index) => {
         const rowIndex = yToRowIndex.get(point.y) ?? 0
