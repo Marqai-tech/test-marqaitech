@@ -279,3 +279,25 @@ table.t{width:100%;border-collapse:separate;border-spacing:0;font-size:12.3px}
 .jstep.done .jdot{background:var(--g);color:#fff}
 .jstep.cur .jdot{background:#fff;color:var(--g);box-shadow:0 0 0 2px var(--g)}
 @media print{.side,.top{display:none}}
+
+/* ─── Shell adjustments: top bar removed, onboarding-only sidebar ─── */
+.brandrow{display:flex;align-items:center;gap:8px;padding:14px 14px 4px}
+.brandrow .t{font-weight:800;color:#fff;font-size:15px;line-height:1.1}
+.brandrow .t small{display:block;font-weight:500;font-size:10px;color:#8fb3c8;letter-spacing:.2px}
+.brandrow .iconbtn{color:#9fb3c2;width:34px;height:34px}
+.brandrow .iconbtn:hover{background:rgba(255,255,255,.08);color:#fff}
+.side.mini .brandrow{justify-content:center;padding:14px 8px 4px}
+.sw{padding:10px 12px 2px}
+.side.mini .sw{padding:6px 8px 0}
+.side .rolesw{background:rgba(255,255,255,.08);width:100%}
+.side .rolesw button{flex:1;justify-content:center;color:#a9bccb;font-size:11.5px;padding:6px 8px}
+.side .rolesw button.on{background:#fff;color:var(--g)}
+.side .iconbtn.on{background:rgba(23,160,102,.22)}
+
+/* ─── Preboarding screens ─── */
+.idlock{background:var(--bg);border:1px solid var(--bd);border-radius:10px;padding:9px 12px;display:flex;align-items:center;gap:10px}
+.idlock input{border:0;background:transparent;font-weight:800;letter-spacing:.6px;flex:1;color:var(--ink);font-size:14px;outline:none}
+.pwbox{display:flex;align-items:center;gap:10px;background:var(--gL);border:1px dashed var(--gM);border-radius:10px;padding:12px 14px}
+.pwbox code{font-size:15px;font-weight:800;letter-spacing:1.2px;color:var(--gH);flex:1}
+.cred{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f7fbf9;border:1px solid var(--gM);border-radius:10px;padding:10px 14px;margin-top:8px}
+.mt4{margin-top:4px}

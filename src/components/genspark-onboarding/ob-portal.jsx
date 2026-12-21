@@ -13,7 +13,7 @@ function PortalPage({ s, nav, page }) {
   if (!o) return <Empty title="Joiner record not found" sub="Reset demo data from the profile menu." />;
   const P = { portal: PHome, 'p-tasks': PTasks, 'p-docs': PDocs, 'p-policy': PPolicy, 'p-training': PTraining, 'p-team': PTeam, 'p-assets': PAssets, 'p-payroll': PPayroll, 'p-feedback': PFeedback }[page] || PHome;
   return <div style={{ maxWidth: 1180, margin: '0 auto' }}>
-    <div className="note mb12" style={{ background: '#eef3ff' }}><Icon n="user" s={16} /><div>You're viewing the <b>Employee View</b> — what <b>{o.name}</b> sees on the joiner portal. Actions here update the Admin view instantly.</div></div>
+    <div className="note green mb12"><Icon n="user" s={16} /><div>You're viewing the <b>Employee View</b> — what <b>{o.name}</b> sees on the joiner portal. Actions here update the Admin view instantly.</div></div>
     <P s={s} o={o} nav={nav} />
   </div>;
 }

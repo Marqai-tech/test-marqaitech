@@ -159,6 +159,7 @@ const DEFAULT_SETTINGS = {
   },
   notif: { welcomeEmail: true, reminderBefore: 2, reminderRepeat: 2, escalateAfter: 3, escalateTo: 'Reporting Manager', channels: ['Email', 'In-app'], digest: 'Daily', calendarInvites: true, notifyManagerOnJoin: true },
   payroll: { cutoffDay: 20, basicPct: 40, hraPct: 50, pfApplicable: true, pfCap: true, defaultRegime: 'New Regime', ptState: 'Karnataka', approver: 'Payroll Manager' },
+  pbId: { prefix: 'Marq', pad: 2, next: 1 },
   training: { platforms: ['Microsoft Teams', 'Zoom', 'Google Meet'], defaultPlatform: 'Microsoft Teams', autoAssignInduction: true, attendanceThreshold: 80, linkReminderMins: 30 },
   bgv: { vendors: BGV_VENDORS, defaultVendor: 'AuthBridge', tat: 10, consentRequired: true },
   masters: { depts: DEPTS, locations: LOCATIONS, empTypes: EMP_TYPES, docTypes: DOC_TYPES.map(d => d.name), taskCats: CATS, assetCats: ['Laptop', 'Monitor', 'Accessory', 'Mobile'] },
@@ -208,7 +209,7 @@ function defaultPayroll(o, settings) {
 }
 
 function buildSeed() {
-  const st = { templates: SEED_TEMPLATES, policies: SEED_POLICIES, sessions: SEED_SESSIONS.map(s => ({ ...s, att: {}, parts: [] })), assets: SEED_ASSETS.map(a => ({ ...a })), candidates: SEED_CANDIDATES.map(c => ({ ...c })), settings: DEFAULT_SETTINGS, buddyPool: BUDDY_POOL.map(b => ({ ...b })), onb: [], tasks: [], it: [], checkins: [], notifs: [], survey: [], scheduled: [{ id: 'SCH-1', report: 'Onboarding Status Summary', freq: 'Weekly (Mon)', fmt: 'Excel', to: 'hr-leads@technova.com', next: '2026-12-21' }] };
+  const st = { templates: SEED_TEMPLATES, policies: SEED_POLICIES, sessions: SEED_SESSIONS.map(s => ({ ...s, att: {}, parts: [] })), assets: SEED_ASSETS.map(a => ({ ...a })), candidates: SEED_CANDIDATES.map(c => ({ ...c })), settings: DEFAULT_SETTINGS, buddyPool: BUDDY_POOL.map(b => ({ ...b })), onb: [], tasks: [], it: [], checkins: [], notifs: [], survey: [], pb: [], scheduled: [{ id: 'SCH-1', report: 'Onboarding Status Summary', freq: 'Weekly (Mon)', fmt: 'Excel', to: 'hr-leads@technova.com', next: '2026-12-21' }] };
   let tIdx = 1, empN = 3120, itN = 110, astPtr = 0;
   SEED_ONB.forEach(([name, dept, title, doj, manager, buddy, lv, loc, ctc, forced], i) => {
     const type = /Intern/.test(title) ? 'Intern' : 'Full-time';
@@ -284,6 +285,21 @@ function buildSeed() {
     { id: 2, t: '2 tasks are awaiting your approval', ts: '4h ago', page: 'tasks', read: false },
     { id: 3, t: 'BGV discrepancy reported for Vikram Das', ts: 'Yesterday', page: 'bgv', read: false },
   ];
+  // ─── Preboarding pipeline seed — only OFFER-ACCEPTED candidates enter ───
+  const mkPbDocs = sts => DOC_TYPES.map((d, i) => ({ name: d.name, mand: d.mand, status: sts[i] || 'Pending', file: sts[i] && sts[i] !== 'Pending' ? d.name.replace(/\s+/g, '_').toLowerCase() + '.pdf' : '', reason: sts[i] === 'Rejected' ? 'Blurry scan — please re-upload a clear copy.' : '', on: sts[i] && sts[i] !== 'Pending' ? addDays(TODAY, -3) : '' }));
+  const mkInv = (status, sent) => ({ status, sentOn: sent || '', by: sent ? 'Meera Bansal' : '', openedOn: status === 'Viewed' ? addDays(sent || TODAY, 1) : '' });
+  const mkBgv = (status, vendor, caseId, initiated, closed, checks) => ({ status, vendor, caseId, initiated, closed, checks: checks.map(c => ({ name: c, status: status === 'Clear' ? 'Verified' : 'In Progress', remarks: '' })), consent: status !== 'Not Started', report: status === 'Clear' });
+  const PB_SUB = ['Verified', 'Verified', 'Verified', 'Submitted', 'Submitted', 'Pending', 'Submitted', 'Submitted'];
+  const PB_VER = ['Verified', 'Verified', 'Verified', 'Verified', 'Verified', 'Verified', 'Verified', 'Verified'];
+  const mkPb = (cand, invite, docs, bgv, emp) => ({ cand, invite, docs, bgv, emp: emp || null, hist: [invite.sentOn ? { ts: fmtD(invite.sentOn), by: 'Meera Bansal', a: 'Preboarding invitation sent — joiner portal link emailed' } : null].filter(Boolean) });
+  st.pb = [
+    mkPb('CAN-2041', mkInv('Sent', addDays(TODAY, -4)), mkPbDocs(PB_SUB), mkBgv('Not Started', '', '', '', '', [])),
+    mkPb('CAN-2044', mkInv('Viewed', addDays(TODAY, -6)), mkPbDocs(['Verified', 'Verified', 'Verified', 'Verified', 'Verified', 'Pending', 'Submitted', 'Pending']), mkBgv('Not Started', '', '', '', '', [])),
+    mkPb('CAN-2047', mkInv('Viewed', addDays(TODAY, -8)), mkPbDocs(PB_VER), mkBgv('Clear', 'AuthBridge', 'BGV-7741', addDays(TODAY, -7), addDays(TODAY, -2), ['Identity', 'Address', 'Education', 'Employment', 'Criminal Record'])),
+    mkPb('CAN-2049', mkInv('Sent', addDays(TODAY, -3)), mkPbDocs(PB_SUB), mkBgv('In Progress', 'SpringVerify', 'BGV-7744', addDays(TODAY, -2), '', ['Identity', 'Address', 'Education', 'Employment'])),
+    mkPb('CAN-2052', mkInv('Sent', addDays(TODAY, -1)), mkPbDocs([]), mkBgv('Not Started', '', '', '', '', [])),
+    mkPb('CAN-2055', mkInv('Not Sent', ''), mkPbDocs([]), mkBgv('Not Started', '', '', '', '', [])),
+  ];
   return syncAll(st);
 }
 
@@ -333,6 +349,38 @@ function statusOf(st, o) {
   if (md.length && md.every(t => t.status === 'Completed')) return 'Ready for HR Review';
   return o.doj > TODAY ? 'Pre-boarding' : 'In Progress';
 }
+
+/* ---------- Preboarding pipeline helpers ----------
+   Flow: Send Invitation → Document Review → BGV Initiation → Employee Creation.
+   Only candidates whose offer is ACCEPTED participate. */
+const PB_EMPTY_INV = { status: 'Not Sent', sentOn: '', by: '', openedOn: '' };
+function pbOf(st, cand) {
+  return st.pb.find(x => x.cand === cand) || { cand, invite: PB_EMPTY_INV, docs: DOC_TYPES.map(x => ({ name: x.name, mand: x.mand, status: 'Pending', file: '', reason: '', on: '' })), bgv: { status: 'Not Started', vendor: '', caseId: '', initiated: '', closed: '', checks: [], consent: false, report: false }, emp: null, hist: [] };
+}
+function pbDocState(pb) {
+  const m = pb.docs.filter(d => d.mand);
+  if (m.some(d => d.status === 'Rejected')) return 'Rejected';
+  if (m.every(d => d.status === 'Verified')) return 'Verified';
+  if (m.every(d => d.status !== 'Pending')) return 'Submitted';
+  return 'Pending';
+}
+function pbReady(pb) { return !pb.emp && pbDocState(pb) === 'Verified' && pb.bgv.status === 'Clear'; }
+function pbBlockers(pb) {
+  const out = [];
+  if (pb.invite.status === 'Not Sent') out.push('Preboarding invitation not sent yet');
+  const sub = pb.docs.filter(d => d.mand && d.status === 'Submitted'); const pen = pb.docs.filter(d => d.mand && d.status === 'Pending'); const rej = pb.docs.filter(d => d.status === 'Rejected');
+  if (rej.length) out.push(`${rej.length} document(s) rejected — re-upload needed`);
+  if (sub.length) out.push(`${sub.length} document(s) awaiting HR review`);
+  if (pen.length) out.push(`${pen.length} mandatory document(s) not uploaded by the candidate yet`);
+  if (pb.bgv.status === 'Not Started') out.push('Background verification not initiated');
+  if (pb.bgv.status === 'In Progress') out.push('Background verification in progress');
+  if (pb.bgv.status === 'Discrepancy') out.push('BGV discrepancy — needs resolution');
+  return out;
+}
+function pbNextEmpId(st) {
+  const f = st.settings.pbId || { prefix: 'Marq', pad: 2, next: 1 };
+  return f.prefix + String(f.next || 1).padStart(f.pad || 2, '0');
+}
 const STAGES = ['Initiated', 'Documents', 'Verification', 'Day-1 Ready', 'Joined & Integrating', 'HR Review', 'Completed'];
 function stageOf(st, o) {
   const s = statusOf(st, o);
@@ -348,7 +396,7 @@ const STATUS_LABEL_TONE = { 'Pre-boarding': 'blue', 'In Progress': 'blue', 'Read
 function docStatus(o) { const m = o.docs.filter(d => d.mand); if (m.every(d => d.status === 'Verified')) return 'Verified'; if (o.docs.some(d => d.status === 'Rejected')) return 'Rejected'; if (m.every(d => d.status !== 'Pending')) return 'Submitted'; return 'Pending'; }
 
 /* ---------- Store ---------- */
-const LS_KEY = 'ob_state_v3';
+const LS_KEY = 'ob_state_v4';
 let _state = (() => { try { const s = JSON.parse(localStorage.getItem(LS_KEY)); if (s && s.onb) return s; } catch (e) { } return buildSeed(); })();
 const _subs = new Set();
 function getState() { return _state; }
@@ -468,6 +516,40 @@ const OB = {
   readNotifs() { mut(d => d.notifs.forEach(n => n.read = true)); },
   addSchedule(s) { mut(d => { d.scheduled.push({ id: 'SCH-' + (d.scheduled.length + 1), ...s }); }, 'Report scheduled'); },
   delSchedule(id) { mut(d => { d.scheduled = d.scheduled.filter(s => s.id !== id); }, 'Schedule removed'); },
+  // ─── Preboarding: Invitation → Document Review → BGV → Employee Creation ───
+  pbInvite(cand) { mut(d => { const r = pbRec(d, cand); const c = d.candidates.find(x => x.id === cand); r.invite = { status: 'Sent', sentOn: TODAY, by: ME, openedOn: '' }; r.hist.unshift({ ts: nowStamp(), by: ME, a: `Preboarding invitation sent to ${c ? c.email : 'candidate'} — joiner portal link + document checklist` }); notify(d, `Preboarding invitation sent to ${c ? c.name : 'candidate'}`, 'pbinvite'); }, 'Preboarding invitation sent — portal link emailed to the candidate'); },
+  pbResend(cand) { mut(d => { const r = pbRec(d, cand); r.hist.unshift({ ts: nowStamp(), by: ME, a: 'Preboarding invitation re-sent' }); }, 'Invitation re-sent to the candidate'); },
+  pbDoc(cand, name, status, reason) { mut(d => { const r = pbRec(d, cand); const doc = r.docs.find(x => x.name === name); doc.status = status; doc.reason = reason || ''; doc.on = TODAY; r.hist.unshift({ ts: nowStamp(), by: ME, a: `Document “${name}” ${status.toLowerCase()}${reason ? ' — ' + reason : ''}` }); }, `Document ${status.toLowerCase()}`); },
+  pbVerifyAll(cand) { mut(d => { const r = pbRec(d, cand); r.docs.forEach(x => { if (x.status === 'Submitted') x.status = 'Verified'; }); r.hist.unshift({ ts: nowStamp(), by: ME, a: 'All submitted documents verified in one action' }); }, 'All submitted documents verified'); },
+  pbSimulateUpload(cand, name) { mut(d => { const r = pbRec(d, cand); const doc = r.docs.find(x => x.name === name); doc.status = 'Submitted'; doc.file = name.replace(/\s+/g, '_').toLowerCase() + '.pdf'; doc.on = TODAY; doc.reason = ''; r.hist.unshift({ ts: nowStamp(), by: 'Candidate', a: `Uploaded “${name}” from the joiner portal` }); }, 'Upload received from the candidate portal (demo)'); },
+  pbRemind(cand, what) { mut(d => { const r = pbRec(d, cand); r.hist.unshift({ ts: nowStamp(), by: ME, a: `Reminder sent — ${what}` }); }, 'Reminder sent to the candidate'); },
+  pbBgv(cand, p) { mut(d => { const r = pbRec(d, cand); r.bgv = { status: 'In Progress', vendor: p.vendor, caseId: 'BGV-' + (7900 + Math.floor(Math.random() * 99)), initiated: TODAY, closed: '', checks: p.checks.map(c => ({ name: c, status: 'In Progress', remarks: '' })), consent: p.consent, report: false, tat: p.tat }; r.hist.unshift({ ts: nowStamp(), by: ME, a: `BGV initiated with ${p.vendor} (${p.checks.length} checks)` }); }, 'BGV initiated — consent request sent to the candidate'); },
+  pbCheck(cand, idx, status, remarks) { mut(d => { const r = pbRec(d, cand); Object.assign(r.bgv.checks[idx], { status, remarks: remarks || '' }); if (status === 'Discrepancy') r.bgv.status = 'Discrepancy'; else if (r.bgv.checks.every(c => c.status === 'Verified')) { r.bgv.status = 'Clear'; r.bgv.closed = TODAY; r.bgv.report = true; r.hist.unshift({ ts: nowStamp(), by: 'System', a: 'All BGV checks verified — case closed as Clear' }); } else if (!r.bgv.checks.some(c => c.status === 'Discrepancy')) r.bgv.status = 'In Progress'; r.hist.unshift({ ts: nowStamp(), by: ME, a: `BGV check “${r.bgv.checks[idx].name}” → ${status}` }); }, `Check marked ${status}`); },
+  pbCloseBgv(cand, status, remarks) { mut(d => { const r = pbRec(d, cand); r.bgv.status = status; r.bgv.closed = TODAY; if (status === 'Clear') r.bgv.checks.forEach(c => c.status = 'Verified'); r.hist.unshift({ ts: nowStamp(), by: ME, a: `BGV final verdict: ${status}${remarks ? ' — ' + remarks : ''}` }); }, `BGV case closed as ${status}`); },
+  pbSaveIdFormat(prefix, pad) { mut(d => { d.settings.pbId = { next: (d.settings.pbId && d.settings.pbId.next) || 1, prefix, pad }; }, 'Employee ID format saved — the next employee will follow this rule'); },
+  pbCreateEmp(cand, password, mode) {
+    return mut(d => {
+      const r = pbRec(d, cand); const c = d.candidates.find(x => x.id === cand);
+      const f = d.settings.pbId || { prefix: 'Marq', pad: 2, next: 1 };
+      const empId = f.prefix + String(f.next || 1).padStart(f.pad || 2, '0');
+      f.next = (f.next || 1) + 1;
+      r.emp = { empId, on: TODAY, by: ME, pwd: password, mode };
+      if (c) c.status = 'Employee Created';
+      r.hist.unshift({ ts: nowStamp(), by: ME, a: `Employee record created — ID ${empId}, credentials issued (${mode})` });
+      notify(d, `Employee account created for ${c ? c.name : 'candidate'} (${empId})`, 'pbcreate');
+      return empId;
+    }, null);
+  },
 };
 
-export { TODAY, addDays, diffDays, fmtD, fmtDS, inr, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, PHASES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, BGV_VENDORS, PLATFORMS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, useStore, getState, OB, resetDemo, ME };
+/** Locate (or lazily create inside a mutation) the preboarding record of a candidate. */
+function pbRec(d, cand) {
+  let r = d.pb.find(x => x.cand === cand);
+  if (!r) {
+    r = { cand, invite: { status: 'Not Sent', sentOn: '', by: '', openedOn: '' }, docs: DOC_TYPES.map(x => ({ name: x.name, mand: x.mand, status: 'Pending', file: '', reason: '', on: '' })), bgv: { status: 'Not Started', vendor: '', caseId: '', initiated: '', closed: '', checks: BGV_CHECKS.map(c => ({ name: c, status: 'Not Started', remarks: '' })), consent: false, report: false }, emp: null, hist: [] };
+    d.pb.push(r);
+  }
+  return r;
+}
+
+export { TODAY, addDays, diffDays, fmtD, fmtDS, inr, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, PHASES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, BGV_VENDORS, PLATFORMS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, useStore, getState, OB, resetDemo, ME, pbOf, pbDocState, pbReady, pbBlockers, pbNextEmpId };
