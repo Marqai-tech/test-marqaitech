@@ -6,10 +6,12 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
-  // CLI operations (db push / migrate) connect with this. The RUNTIME client
-  // (src/lib/db.ts) always uses driver adapters (PrismaPg / PrismaNeon) that
-  // supply their own connection string — the url here is never used at runtime.
-  url       = env("DATABASE_URL")
+  // NOTE (Prisma 7): the datasource `url` property is intentionally absent —
+  // Prisma 7 forbids it in schema files (connection config lives in
+  // prisma.config.ts / driver adapters). The RUNTIME client (src/lib/db.ts)
+  // always uses driver adapters (PrismaPg / PrismaNeon) that supply their own
+  // connection string. Schema sync to the database runs additively via
+  // scripts/schema-sync.js / scripts/create-push-subscriptions-table.cjs.
 }
 
 // ============ SaaS MULTI-TENANT CORE ============
