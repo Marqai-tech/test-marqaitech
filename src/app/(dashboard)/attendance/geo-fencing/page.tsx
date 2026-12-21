@@ -137,19 +137,29 @@ export default function GeoFencingPage() {
   const closeEditor = () => { setMode('closed'); setEditing(null); setDrawnPolygon(null); };
 
   /* "use my current location" — fills the center with the admin's GPS.
-   * maximumAge: 0 forbids the browser serving a stale cached fix (the old
-   * silent cause of "wrong location"): we always get a FRESH GPS read. */
+   * maximumAge: 0 forbids the browser serving a stale cached fix. A fix
+   * worse than ±GPS_LIMIT metres is a NETWORK/IP position, not real GPS
+   * (the "±50000 m" symptom — can be kilometres off, which is exactly a
+   * "wrong location" pin), so after one automatic GPS retry it is
+   * REJECTED: the fence center is only ever auto-filled from a
+   * GPS-grade fix. */
+  const GPS_LIMIT = 200; // metres — beyond this the browser gave an approximate network position
   const useMyLocation = async () => {
     setLocating(true);
     try {
-      const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+      const getFix = (timeout: number) => new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, maximumAge: 0, timeout });
       });
-      setForm(f => ({ ...f, centerLat: pos.coords.latitude.toFixed(6), centerLng: pos.coords.longitude.toFixed(6) }));
+      let pos = await getFix(8000);
+      /* GPS often locks on the 2nd attempt — retry once with a longer timeout */
+      if (pos.coords.accuracy > GPS_LIMIT) pos = await getFix(20000).catch(() => pos);
       const acc = pos.coords.accuracy;
-      const accNote = Number.isFinite(acc) && acc > 100
-        ? ` (±${Math.round(acc)} m — weak GPS, re-press outdoors for a tighter fix)` : '';
-      toast.success(`Center set to your location (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})${accNote} — walk to the office center and press again to pin it precisely.`);
+      if (acc > GPS_LIMIT) {
+        toast.error(`Location fix too imprecise (±${Math.round(acc)} m — an approximate NETWORK position, not real GPS, which can be kilometres off). Center NOT set from it — move outdoors or near a window (a phone with GPS on works best) and press again, or type/pick the coordinates.`);
+        return;
+      }
+      setForm(f => ({ ...f, centerLat: pos.coords.latitude.toFixed(6), centerLng: pos.coords.longitude.toFixed(6) }));
+      toast.success(`Center set to your GPS location (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}) (±${Math.round(acc)} m) — walk to the office center and press again to pin it precisely.`);
     } catch (err) {
       const ge = err as GeolocationPositionError;
       const why = ge && ge.code === ge.PERMISSION_DENIED

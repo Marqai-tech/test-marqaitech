@@ -360,7 +360,11 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
    * Leaflet's bare map.locate() can silently serve a cached / low-accuracy
    * fix (no maximumAge) and gives no user feedback when it fails. We ask the
    * browser directly for a FRESH high-accuracy fix instead (maximumAge: 0
-   * forbids caching), then fly there ourselves. */
+   * forbids caching), then fly there ourselves.
+   * A fix worse than ±200 m is a NETWORK/IP position (the "±50000 m"
+   * symptom) that can be kilometres off — flying there would send the view
+   * to a WRONG location. Retry once for real GPS; if still coarse, refuse
+   * to move and say why. */
   const [locating, setLocating] = useState(false);
   const gotoMyLocation = () => {
     if (!navigator.geolocation) {
@@ -368,10 +372,30 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
       return;
     }
     setLocating(true);
+    const fly = (lat: number, lng: number, acc: number) => {
+      setLocating(false);
+      mapRef.current?.flyTo([lat, lng], 16);
+      toast(`Map moved to your GPS location (${lat.toFixed(4)}, ${lng.toFixed(4)}) (±${Math.round(acc)} m)`, { icon: '📡' });
+    };
     navigator.geolocation.getCurrentPosition(
       pos => {
-        setLocating(false);
-        mapRef.current?.flyTo([pos.coords.latitude, pos.coords.longitude], 16);
+        const { latitude, longitude, accuracy } = pos.coords;
+        if (accuracy > 200) {
+          navigator.geolocation.getCurrentPosition(
+            p2 => {
+              if (p2.coords.accuracy > 200) {
+                setLocating(false);
+                toast(`Location fix too imprecise (±${Math.round(p2.coords.accuracy)} m — an approximate NETWORK position, not real GPS, which can be kilometres off). Map NOT moved to it — move outdoors or near a window and press again, or search the address.`, { icon: '📡' });
+              } else {
+                fly(p2.coords.latitude, p2.coords.longitude, p2.coords.accuracy);
+              }
+            },
+            () => { setLocating(false); toast('GPS timed out on the precision retry — press again outdoors or search an address.', { icon: '📡' }); },
+            { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+          );
+        } else {
+          fly(latitude, longitude, accuracy);
+        }
       },
       err => {
         setLocating(false);
