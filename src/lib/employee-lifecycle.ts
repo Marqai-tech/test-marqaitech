@@ -147,12 +147,16 @@ export function hashFileBuffer(buf: Buffer): string {
 const ALLOWED_TRANSITIONS: Record<LifecycleStatus, LifecycleStatus[]> = {
   draft: ['pending_joining'],
   pending_joining: ['invitation_sent', 'active'], // direct-activate shortcut for seeded employees
-  invitation_sent: ['profile_in_progress', 'pending_joining'],
-  profile_in_progress: ['submitted_for_verification', 'needs_correction'],
-  submitted_for_verification: ['verification_in_progress', 'needs_correction'],
-  verification_in_progress: ['needs_correction', 'pending_approval', 'resubmitted'],
-  needs_correction: ['resubmitted', 'profile_in_progress'],
-  resubmitted: ['verification_in_progress', 'needs_correction'],
+  invitation_sent: ['profile_in_progress', 'pending_joining', 'active'],
+  // Bug-sheet approval flow: HR can approve the profile directly from ANY
+  // pre-active stage via the Onboarding Tracker ('Approve & Activate',
+  // hrApproved flag 0 → 1) — e.g. when HR already entered all details at
+  // Add Employee and self-service filing is not required.
+  profile_in_progress: ['submitted_for_verification', 'needs_correction', 'active'],
+  submitted_for_verification: ['verification_in_progress', 'needs_correction', 'active'],
+  verification_in_progress: ['needs_correction', 'pending_approval', 'resubmitted', 'active'],
+  needs_correction: ['resubmitted', 'profile_in_progress', 'active'],
+  resubmitted: ['verification_in_progress', 'needs_correction', 'active'],
   pending_approval: ['active', 'needs_correction'],
   active: ['exited'],
   exited: [],
