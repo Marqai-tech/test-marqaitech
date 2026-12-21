@@ -480,9 +480,16 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     let prior: Record<string, unknown>[] = [];
     try { prior = batches[0] ? JSON.parse(batches[0].value) : []; } catch { prior = []; }
     const batchId = await nextBatchId(prior);
+    // Resolve the importing admin's name for the "Uploaded By" column
+    let importedBy = 'HR Admin';
+    try {
+      const u = userId ? await db.user.findUnique({ where: { id: userId }, select: { name: true, email: true } }) : null;
+      if (u?.name) importedBy = u.name;
+      else if (u?.email) importedBy = u.email.split('@')[0];
+    } catch { /* display-only */ }
     const status = success === 0 ? 'Failed' : failed ? 'Completed with errors' : 'Completed';
     const batch = {
-      id: batchId, file: fileName, mode, at: new Date().toISOString(),
+      id: batchId, file: fileName, mode, by: importedBy, at: new Date().toISOString(),
       total: records.length, success, failed, updated: mode === 'update' ? updated : 0, created,
       skipped: 0, warnings: 0, duplicates: 0, invites: invitationsSent, status,
       errors: errors.slice(0, 500), changes: changes.slice(0, 500), invitations: invitations.slice(0, 500),
