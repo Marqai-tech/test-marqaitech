@@ -653,7 +653,7 @@ function UploadStep(p: {
             <Btn small onClick={() => inp.current?.click()}>Replace</Btn>
             <Btn small variant="ghost" icon="trash" onClick={p.clear} />
           </div>
-          {mode === 'update' && (
+          {p.mode === 'update' && (
             <div className="bi-banner info">
               <Icon name="info" size={14} />
               <span><b>Update mode:</b> employees are matched by the <b>Employee ID</b> column — download the existing-employee file above to start from live data. Unmapped columns keep their current values.</span>
