@@ -411,9 +411,31 @@ export default function ChatPage() {
   const [showInChatSearch, setShowInChatSearch] = useState(false);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Typing indicator state
+  // Typing indicator state — Map key: `${conversationId}:${employeeId}` → name.
+  // Room-keyed so switching conversations can never leak a stale bubble
+  // (render filters by the open conversation — no reset effect needed).
   const [typingUsers, setTypingUsers] = useState<Map<string, string>>(new Map());
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Per-user staleness guard — a typer whose browser dies without a stop
+  // event is dropped after 6s instead of sticking on screen forever.
+  const typingExpiryRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const disarmTypingExpiry = useCallback((key: string) => {
+    const t = typingExpiryRef.current.get(key);
+    if (t) { clearTimeout(t); typingExpiryRef.current.delete(key); }
+  }, []);
+  const armTypingExpiry = useCallback((key: string) => {
+    disarmTypingExpiry(key);
+    const t = setTimeout(() => {
+      typingExpiryRef.current.delete(key);
+      setTypingUsers(prev => {
+        if (!prev.has(key)) return prev;
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
+      });
+    }, 6000);
+    typingExpiryRef.current.set(key, t);
+  }, [disarmTypingExpiry]);
   // Block/unblock state
   const [blockedUserIds, setBlockedUserIds] = useState<Set<string>>(new Set());
   // Last seen tracking — employeeId → ISO timestamp
@@ -578,17 +600,35 @@ export default function ChatPage() {
     },
     onTypingStart: (data) => {
       if (data.employeeId === myEmployeeId) return;
-      const currentRoom = selectedRoomRef.current;
-      if (currentRoom && data.roomId === currentRoom.id) {
-        const member = currentRoom.members.find(m => m.userId === data.employeeId);
-        const name = member?.employee
-          ? `${member.employee.firstName} ${member.employee.lastName}`.trim()
-          : 'Someone';
-        setTypingUsers(prev => { const next = new Map(prev); next.set(data.employeeId, name); return next; });
-      }
+      const member = selectedRoomRef.current?.members.find(m => m.userId === data.employeeId);
+      const name = member?.employee
+        ? `${member.employee.firstName} ${member.employee.lastName}`.trim()
+        : 'Someone';
+      setTypingUsers(prev => { const next = new Map(prev); next.set(`${data.roomId}:${data.employeeId}`, name); return next; });
+      armTypingExpiry(`${data.roomId}:${data.employeeId}`);
     },
     onTypingStop: (data) => {
-      setTypingUsers(prev => { const next = new Map(prev); next.delete(data.employeeId); return next; });
+      disarmTypingExpiry(`${data.roomId}:${data.employeeId}`);
+      setTypingUsers(prev => { const next = new Map(prev); next.delete(`${data.roomId}:${data.employeeId}`); return next; });
+    },
+    // CANONICAL typing protocol (`chat:typing`) — carries the sender's
+    // display name, and also delivers the SERVER-driven auto-clears: the
+    // service broadcasts isTyping:false when the typer sends a message,
+    // goes silent for 8s, or disconnects. The bubble can never stick.
+    onChatTyping: (data) => {
+      if (!data || data.userId === myEmployeeId) return;
+      const key = `${data.conversationId}:${data.userId}`;
+      if (data.isTyping) {
+        const member = selectedRoomRef.current?.members.find(m => m.userId === data.userId);
+        const name = data.userName?.trim()
+          || (member?.employee ? `${member.employee.firstName} ${member.employee.lastName}`.trim() : '')
+          || 'Someone';
+        setTypingUsers(prev => { const next = new Map(prev); next.set(key, name); return next; });
+        armTypingExpiry(key);
+      } else {
+        disarmTypingExpiry(key);
+        setTypingUsers(prev => { const next = new Map(prev); next.delete(key); return next; });
+      }
     },
     onMessageRead: (data) => {
       // The other person read these messages — mark them as read
@@ -626,6 +666,14 @@ export default function ChatPage() {
     // ─── Live voice captions (CC) — relayed by each speaker's own browser ──
     onCallCaption: (data) => miro.handleCaptionEvent(data as MiroCaption),
   });
+
+  /** Stop OUR OWN typing broadcast (Send button, Enter, empty composer).
+   *  Defined after the realtime hook — it reads its connection state. */
+  const stopOwnTyping = useCallback((roomId: string) => {
+    if (!roomId) return;
+    if (realtime.isConnected) realtime.sendChatTyping(roomId, myDisplayName, false);
+    if (typingTimeoutRef.current) { clearTimeout(typingTimeoutRef.current); typingTimeoutRef.current = null; }
+  }, [realtime.isConnected, realtime.sendChatTyping, myDisplayName]);
 
   // Join the room via socket when a room is selected
   useEffect(() => {
@@ -894,6 +942,10 @@ export default function ChatPage() {
     if (!selectedRoom) return;
     const text = newMessage.trim();
     if (!text && pendingAttachments.length === 0) return;
+    // Spec: the sender's typing status clears IMMEDIATELY when a message
+    // is sent (also enforced server-side on the message:new broadcast, so
+    // even a killed tab cannot leave “typing…” behind).
+    stopOwnTyping(selectedRoom.id);
     setSendingMessage(true);
     try {
       const r = await fetch(`/api/collaboration/chat/rooms/${selectedRoom.id}/messages`, {
@@ -2398,22 +2450,35 @@ export default function ChatPage() {
                     {messageRows}
                   </>
                 )}
-                {/* Typing indicator */}
-                {typingUsers.size > 0 && (
-                  <div className="flex items-center gap-2 px-2 py-1 text-xs text-[#6E7079]">
-                    <div className="flex gap-0.5">
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '0ms' }} />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '150ms' }} />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '300ms' }} />
-                    </div>
-                    <span>{Array.from(typingUsers.values()).join(', ')} {typingUsers.size === 1 ? 'is' : 'are'} typing...</span>
-                  </div>
-                )}
                 <div ref={messagesEndRef} />
               </div>
 
               {/* Composer — Jobie style: gray pill with Send button inside */}
               <footer className="px-4 pb-4 pt-2">
+                {/* Typing indicator — animated 3-dot bubble RIGHT ABOVE the
+                    message input bar (spec). Room-keyed entries: only typers
+                    in the OPEN conversation render, so switching chats never
+                    leaks a stale bubble. */}
+                {(() => {
+                  const typingNames = selectedRoom
+                    ? Array.from(typingUsers.entries())
+                        .filter(([k]) => k.startsWith(`${selectedRoom.id}:`))
+                        .map(([, name]) => name)
+                    : [];
+                  if (typingNames.length === 0) return null;
+                  return (
+                    <div className="mb-2 flex items-center gap-2 pl-1 text-xs text-[#6E7079]" role="status" aria-live="polite">
+                      <span className="flex gap-0.5" aria-hidden="true">
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '0ms' }} />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '150ms' }} />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" style={{ animationDelay: '300ms' }} />
+                      </span>
+                      <span className="truncate">
+                        {typingNames.join(', ')} {typingNames.length === 1 ? 'is' : 'are'} typing…
+                      </span>
+                    </div>
+                  );
+                })()}
                 {/* Reply preview */}
                 {replyToMessage && (
                   <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#5B3FD4]/30 bg-[#EDE9FB] px-3 py-2">
@@ -2489,15 +2554,17 @@ export default function ChatPage() {
                     onChange={e => {
                       setNewMessage(e.target.value);
                       if (selectedRoom && realtime.isConnected) {
-                        realtime.sendTypingStart(selectedRoom.id);
+                        // Spec: emit chat:typing (isTyping true) on change with
+                        // a 2000ms debounced stop when typing pauses.
+                        realtime.sendChatTyping(selectedRoom.id, myDisplayName, true);
                         if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-                        typingTimeoutRef.current = setTimeout(() => { realtime.sendTypingStop(selectedRoom.id); }, 2000);
+                        typingTimeoutRef.current = setTimeout(() => { realtime.sendChatTyping(selectedRoom.id, myDisplayName, false); }, 2000);
                       }
                     }}
                     onKeyDown={e => {
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
-                        if (selectedRoom && realtime.isConnected) { realtime.sendTypingStop(selectedRoom.id); if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current); }
+                        stopOwnTyping(selectedRoom?.id || '');
                         handleSendMessage();
                       }
                       // Shift+Enter: allow default behavior (new line in textarea)

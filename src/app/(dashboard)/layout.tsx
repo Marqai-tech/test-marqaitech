@@ -46,6 +46,11 @@ export default function DashboardLayout({
   const token = useAuthStore((state) => state.token);
   const user = useAuthStore((state) => state.user);
   const logout = useAuthStore((state) => state.logout);
+  /* Zero-login call accepts (Issue 1): /meetings/room/<room>?callToken=<3m JWT>
+   * is a special chrome-less join surface — the room page fast-joins the live
+   * meeting via POST /api/meetings/fast-join and restores the session itself,
+   * so the dashboard guard must neither redirect NOR blank it out. */
+  const callTokenJoin = Boolean(pathname && pathname.startsWith('/meetings/room/') && searchParams.get('callToken'));
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [, setMobileSidebarOpen] = useState(false);
@@ -193,6 +198,11 @@ export default function DashboardLayout({
   useEffect(() => {
     if (isLoading) return;
     if (!isAuthenticated && !token) {
+      // Issue 1: the callToken deep link joins WITHOUT a session — never
+      // bounce it to /login (that would kill the incoming call).
+      if (callTokenJoin) {
+        return;
+      }
       // Deep-link parking: an incoming-call push "Accept" opens a FRESH tab on
       // /meetings/room/<room>?autoJoin=true — the per-tab token is not set, so
       // we bounce to login. Park the intended URL (localStorage survives the
@@ -205,7 +215,7 @@ export default function DashboardLayout({
       } catch { /* ignore */ }
       router.push('/login');
     }
-  }, [token, isAuthenticated, isLoading, router]);
+  }, [token, isAuthenticated, isLoading, router, pathname, callTokenJoin]);
 
   useEffect(() => {
     if (!user?.role || !pathname || isLoading) return;
@@ -374,7 +384,9 @@ export default function DashboardLayout({
 
   // Only block the shell when we have no user yet. A stored token+user can
   // paint immediately while /api/auth/me refreshes in the background.
-  if (isLoading && !user) {
+  // Issue 1: on the callToken join surface the room page paints its OWN
+  // connecting state — never hold it behind the splash.
+  if (isLoading && !user && !callTokenJoin) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-thb-background">
         <div className="text-center">
@@ -388,6 +400,13 @@ export default function DashboardLayout({
         </div>
       </div>
     );
+  }
+
+  if (!isAuthenticated && callTokenJoin) {
+    // Chrome-less zero-login join: the room page handles everything (join
+    // UI, dark call backdrop, session restore). Once fast-join restores
+    // the session, the full dashboard shell takes over seamlessly.
+    return <>{children}</>;
   }
 
   if (!isAuthenticated) return null;

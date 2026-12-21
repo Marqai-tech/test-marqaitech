@@ -5,6 +5,7 @@ import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
 import { sendIncomingCallPush } from '@/lib/web-push';
+import { mintCallToken, callJoinUrl } from '@/lib/call-token';
 import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
@@ -176,6 +177,45 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    /* ── Pre-mint per-recipient zero-login call tokens ──
+     * Every invited member gets THEIR OWN 3-minute signed callToken; the
+     * push payload below embeds joinUrl = /meetings/room/<room>?callToken=…
+     * so clicking "Accept" on the Windows notification lands straight in
+     * the live MiroTalk meeting — no login prompt, no stuck loading — and
+     * the HRMS session is silently restored by /api/meetings/fast-join.
+     * Best-effort: a signing failure simply omits that recipient's joinUrl
+     * and the classic authenticated deep link takes over. */
+    const sharedRoomName = useMiroTalk ? roomNameForCall(call.id, isGroupCall) : null;
+    const callees = useMiroTalk && sharedRoomName
+      ? await db.employee.findMany({
+          where: { id: { in: reachableIds } },
+          select: { id: true, userId: true, firstName: true, lastName: true, email: true, avatar: true },
+        }).catch(() => [])
+      : [];
+    const joinUrlByEmployee = new Map<string, string>();
+    if (useMiroTalk && sharedRoomName) {
+      await Promise.all(callees.map(async (callee) => {
+        try {
+          const callToken = await mintCallToken({
+            userId: callee.userId,
+            employeeId: callee.id,
+            userName: `${callee.firstName} ${callee.lastName}`.trim() || 'Colleague',
+            userEmail: callee.email,
+            avatar: avatarRef(callee.avatar, callee.id, request.url).url,
+            callId: call.id,
+            roomId,
+            roomName: sharedRoomName,
+            callType,
+            presenter: false,
+            tenantId: (decoded.tenantId as string | undefined) || undefined,
+          });
+          joinUrlByEmployee.set(callee.id, callJoinUrl({ roomName: sharedRoomName, callToken, callType }));
+        } catch (err) {
+          console.warn('[chat/calls] callToken mint failed for a recipient — falling back to authenticated link', err);
+        }
+      }));
+    }
+
     // Best-effort instant ring — REST + polling remains the reliable path.
     broadcastCallEvent({
       event: 'call:incoming',
@@ -189,23 +229,23 @@ export async function POST(request: NextRequest) {
         roomId,
         provider: call.provider,
         // ISSUE-1 — the SHARED room name every invited member will join.
-        roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : null,
+        roomName: sharedRoomName,
         createdAt: call.startedAt.toISOString(),
       },
     });
 
     // Web Push — ring callees whose HRMS tab is CLOSED or minimized (Issue 2,
-    // Teams-style). Same payload shape the socket layer delivers; /sw.js
-    // either hands it to an open window (in-app modal ACK) or shows the OS
-    // notification with Accept / Decline actions. Fire-and-forget with an
-    // internal time budget — never slows the initiate response.
+    // Teams-style). Each recipient's payload carries their OWN joinUrl (3m
+    // callToken) — /sw.js opens it on Accept and the room page fast-joins
+    // with zero login. Fire-and-forget with an internal time budget — never
+    // slows the initiate response.
     void sendIncomingCallPush({
       db,
       userIds: reachableIds,
       payload: {
         type: 'incoming-call',
         callId: call.id,
-        roomName: useMiroTalk ? roomNameForCall(call.id, isGroupCall) : `call-${call.id}`,
+        roomName: sharedRoomName || `call-${call.id}`,
         roomId,
         callerId: caller.id,
         callerName,
@@ -213,6 +253,18 @@ export async function POST(request: NextRequest) {
         callType,
         createdAt: call.startedAt.toISOString(),
       },
+      payloadFor: (recipientEmployeeId) => ({
+        type: 'incoming-call' as const,
+        callId: call.id,
+        roomName: sharedRoomName || `call-${call.id}`,
+        roomId,
+        callerId: caller.id,
+        callerName,
+        callerAvatar,
+        callType,
+        createdAt: call.startedAt.toISOString(),
+        joinUrl: joinUrlByEmployee.get(recipientEmployeeId),
+      }),
     });
 
     return NextResponse.json({

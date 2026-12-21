@@ -7,8 +7,11 @@
 // clients drop any cached assets from before the export-filter fixes.
 // v1.3 — Enterprise call alerts: manifest start_url "/", new Teams-style
 // WAV ringtones, resilient push notification actions (Accept / Decline).
+// v1.4 — Zero-login call accepts: the push payload now carries the
+// recipient's own 3-minute callToken joinUrl — Accept opens the live
+// meeting DIRECTLY (no login redirect, no stuck loading).
 
-const CACHE_NAME = '3boxes-hrms-v9';
+const CACHE_NAME = '3boxes-hrms-v10';
 const STATIC_ASSETS = [
   '/login',
   '/icon.png',
@@ -137,13 +140,14 @@ self.addEventListener('message', (event) => {
 
    Flow:
      push event (payload: { type:'incoming-call', callId, roomName, roomId,
-     callerName, callerAvatar, callType, createdAt })
+     callerName, callerAvatar, callType, createdAt, joinUrl? })
        ├─ an HRMS window IS open and ACKs within 1.2s → the in-app incoming
        │  call modal takes over (rings + shows Accept/Decline) — NO OS popup.
        └─ no window (app/tab closed or minimized) → PERSISTENT system
           notification: requireInteraction, ringtone where supported,
           vibration, and "Accept Call" / "Decline" action buttons.
              Accept (or tapping the notification) →
+               joinUrl when present (zero-login callToken deep link), else
                clients.openWindow('/meetings/room/<roomName>?autoJoin=true')
              Decline →
                clients.openWindow('/meetings/room/<roomName>?decline=1') */
@@ -162,6 +166,13 @@ function callNotificationTag(data) {
 }
 
 function callRoomUrl(data, decline) {
+  // Zero-login fast path: the payload embeds the RECIPIENT's own
+  // callToken deep link (/meetings/room/<room>?callToken=…&callType=…).
+  // Accept → open it directly; the room page fast-joins the live MiroTalk
+  // meeting and restores the HRMS session with NO login prompt.
+  if (!decline && typeof data.joinUrl === 'string' && data.joinUrl.startsWith('/')) {
+    return data.joinUrl;
+  }
   const room = encodeURIComponent(data.roomName || 'group-call-unknown');
   const params = new URLSearchParams();
   if (data.callId) params.set('callId', data.callId);

@@ -43,6 +43,50 @@ const onlineUsers = new Map<string, Set<string>>();
 // Track active calls: callId → { callerId, calleeId, status, callType }
 const activeCalls = new Map<string, { callerId: string; calleeId: string; status: string; callType: string }>();
 
+/* ─── Typing indicator registry (Issue: real-time “…” in chat) ───
+ * conversationId → employeeId → { timer, userName }.
+ * The “X is typing…” bubble can NEVER stick on screen: the entry is
+ * cleared — and a final `chat:typing { isTyping:false }` broadcast — when
+ * the typer (a) emits stop, (b) SENDS A MESSAGE (server-side, via the
+ * /broadcast message:new path), (c) goes silent for 8s (auto-expiry), or
+ * (d) DISCONNECTS (every room the socket had joined is swept). */
+const typingByConversation = new Map<string, Map<string, { timer: ReturnType<typeof setTimeout>; userName: string }>>();
+const TYPING_AUTO_STOP_MS = 8000;
+
+function broadcastTyping(conversationId: string, userId: string, userName: string, isTyping: boolean) {
+  io.to(`room:${conversationId}`).emit('chat:typing', { conversationId, userId, userName, isTyping });
+}
+
+function clearTyping(conversationId: string, userId: string, opts: { broadcast?: boolean } = {}) {
+  const roomMap = typingByConversation.get(conversationId);
+  if (!roomMap) return;
+  const entry = roomMap.get(userId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    roomMap.delete(userId);
+  }
+  if (roomMap.size === 0) typingByConversation.delete(conversationId);
+  if (opts.broadcast !== false) {
+    broadcastTyping(conversationId, userId, entry?.userName || '', false);
+  }
+}
+
+function setTyping(conversationId: string, userId: string, userName: string) {
+  let roomMap = typingByConversation.get(conversationId);
+  if (!roomMap) {
+    roomMap = new Map();
+    typingByConversation.set(conversationId, roomMap);
+  }
+  const existing = roomMap.get(userId);
+  if (existing) clearTimeout(existing.timer);
+  const timer = setTimeout(() => {
+    // Keystroke burst went silent — clear WITHOUT waiting for the client's
+    // debounced stop (which may never arrive if the tab was killed).
+    clearTyping(conversationId, userId);
+  }, TYPING_AUTO_STOP_MS);
+  roomMap.set(userId, { timer, userName });
+}
+
 async function verifyToken(token: string, handshakeEmployeeId?: string): Promise<UserAuth | null> {
   try {
     const { payload } = await jwtVerify(token, secretKey);
@@ -145,6 +189,14 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
     try {
       const { event, roomId, payload, recipientIds } = JSON.parse(body);
 
+      // Typing auto-clear on SEND (Issue: “…” must never linger): the
+      // messages API broadcasts `message:new` through this endpoint after
+      // persisting — the sender's typing entry is cleared here, so every
+      // peer's bubble drops the instant the message lands.
+      if (event === 'message:new' && roomId && payload && typeof payload === 'object' && (payload as Record<string, unknown>).senderId) {
+        clearTyping(String(roomId), String((payload as Record<string, unknown>).senderId));
+      }
+
       if (recipientIds && Array.isArray(recipientIds)) {
         // Send to specific users (for notifications)
         for (const employeeId of recipientIds) {
@@ -230,6 +282,25 @@ io.on('connection', (socket: Socket) => {
   });
 
   // ─── Typing indicator ───
+  // CANONICAL (`chat:typing`) — { conversationId, userId, userName, isTyping }.
+  // Broadcast to everyone else in that chat room; the server ALSO tracks the
+  // state so a send / silence / disconnect clears it automatically.
+  socket.on('chat:typing', (data: { conversationId?: string; userId?: string; userName?: string; isTyping?: boolean }) => {
+    const conversationId = typeof data?.conversationId === 'string' ? data.conversationId.slice(0, 128) : '';
+    if (!conversationId) return;
+    // A socket may only type AS its own authenticated identity.
+    const userId = myEmployeeId;
+    const userName = typeof data?.userName === 'string' ? data.userName.slice(0, 120) : '';
+    const isTyping = data?.isTyping === true;
+    if (isTyping) {
+      setTyping(conversationId, userId, userName);
+    } else {
+      clearTyping(conversationId, userId, { broadcast: false });
+    }
+    socket.to(`room:${conversationId}`).emit('chat:typing', { conversationId, userId, userName, isTyping });
+  });
+
+  // LEGACY relay (older clients) — plain start/stop with employeeId only.
   socket.on('typing:start', (data: { roomId: string }) => {
     socket.to(`room:${data.roomId}`).emit('typing:start', { roomId: data.roomId, employeeId: myEmployeeId });
   });
@@ -355,6 +426,13 @@ io.on('connection', (socket: Socket) => {
   // ─── Disconnect ───
   socket.on('disconnect', () => {
     markOffline(myEmployeeId, socket.id);
+    // Typing cleanup — sweep EVERY conversation this socket had joined so
+    // peers never see a stuck “typing…” bubble after a crash / kill / netdrop.
+    for (const roomKey of socket.rooms) {
+      if (typeof roomKey === 'string' && roomKey.startsWith('room:')) {
+        clearTyping(roomKey.slice('room:'.length), myEmployeeId);
+      }
+    }
     // End any active calls involving this user
     for (const [callId, call] of activeCalls.entries()) {
       if (call.callerId === myEmployeeId || call.calleeId === myEmployeeId) {

@@ -32,6 +32,16 @@ interface AvatarUpdateEvent {
   photoVersion?: string;
 }
 
+interface ChatTypingEvent {
+  /** Conversation (chat room) id the typing is happening in. */
+  conversationId: string;
+  /** Employee.id of the person typing. */
+  userId: string;
+  /** Display name resolved client-side by the emitter (server relays it). */
+  userName?: string;
+  isTyping: boolean;
+}
+
 interface UseChatRealtimeOptions {
   onMessageNew?: (message: RealtimeMessage) => void;
   onNotification?: (notification: RealtimeNotification) => void;
@@ -39,6 +49,9 @@ interface UseChatRealtimeOptions {
   onUserOffline?: (employeeId: string, lastSeenAt?: string) => void;
   onTypingStart?: (data: { roomId: string; employeeId: string }) => void;
   onTypingStop?: (data: { roomId: string; employeeId: string }) => void;
+  // CANONICAL typing event (`chat:typing`) — emitted by the realtime service
+  // for both the new protocol AND auto-clears (send / silence / disconnect).
+  onChatTyping?: (data: ChatTypingEvent) => void;
   onMessageRead?: (data: { roomId: string; readerId: string; messageIds: string[] }) => void;
   onReactionAdd?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   onReactionRemove?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
@@ -188,6 +201,14 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
       optionsRef.current.onTypingStop?.(data);
     });
 
+    // CANONICAL typing protocol + server-driven auto-clears (send / 8s
+    // silence / disconnect all arrive as isTyping:false).
+    socket.on('chat:typing', (data: ChatTypingEvent) => {
+      if (data && typeof data.conversationId === 'string' && typeof data.userId === 'string') {
+        optionsRef.current.onChatTyping?.(data);
+      }
+    });
+
     socket.on('message:read', (data: { roomId: string; readerId: string; messageIds: string[] }) => {
       optionsRef.current.onMessageRead?.(data);
     });
@@ -270,6 +291,12 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     socketRef.current?.emit('typing:stop', { roomId });
   }, []);
 
+  /** CANONICAL typing emitter (`chat:typing`) — carries the display name so
+   *  receivers render “Rahul is typing…” without an extra lookup. */
+  const sendChatTyping = useCallback((conversationId: string, userName: string, isTyping: boolean) => {
+    socketRef.current?.emit('chat:typing', { conversationId, userName, isTyping });
+  }, []);
+
   const sendMessageRead = useCallback((roomId: string, messageIds: string[]) => {
     socketRef.current?.emit('message:read', { roomId, messageIds });
   }, []);
@@ -323,6 +350,7 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     leaveRoom,
     sendTypingStart,
     sendTypingStop,
+    sendChatTyping,
     sendMessageRead,
     sendReactionAdd,
     sendReactionRemove,

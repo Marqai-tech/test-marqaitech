@@ -62,6 +62,7 @@ import {
   TbPhoneOff,
   TbScreenShare,
   TbSubtitles,
+  TbUserPlus,
   TbUsers,
   TbVideo,
   TbVideoOff,
@@ -75,6 +76,7 @@ import {
 } from '@/lib/call-tones';
 import { CAPTION_LANGUAGES, type CaptionLanguage } from '@/lib/call-captions';
 import { useLiveCaptions } from '@/hooks/useLiveCaptions';
+import { AddTeammatesDrawer } from '@/components/collaboration/AddTeammatesDrawer';
 
 /* ─── Types ─── */
 export type MiroCallType = 'audio' | 'video';
@@ -1513,6 +1515,8 @@ function CaptionLanguageSelect({
  */
 export function MiroCallOverlay({ controller }: { controller: MiroCallController }) {
   const { state } = controller;
+  // Issue 3 — "Add Teammates" slide-over on the ACTIVE call screen.
+  const [showAddTeammates, setShowAddTeammates] = useState(false);
 
   const activeRemoteCount = useMemo(
     () => state.participants.filter(p => !p.isSelf).length,
@@ -1711,6 +1715,39 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
             <span className={controller.caption.isFinal ? 'text-white' : 'text-white/85 italic'}>{controller.caption.text}</span>
           </span>
         </div>
+      )}
+
+      {/* Issue 3 — "Add Teammates" floating action button: pinned to the
+          top-right of the ACTIVE call screen (16px below the chrome, 20px
+          from the right, z-index 40) so it stays visible ABOVE the MiroTalk
+          iframe and the mesh grid alike. */}
+      {(isConnecting || meetingActive) && state.callId && (
+        <button
+          type="button"
+          onClick={() => setShowAddTeammates(true)}
+          className="absolute right-[20px] top-[76px] z-40 flex h-11 items-center gap-2 rounded-full bg-[#5B3FD4] px-4 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(91,63,212,0.45)] ring-1 ring-white/20 transition-all hover:scale-[1.03] hover:bg-[#4C35B8]"
+          title="Add teammates to this call"
+          aria-label="Add teammates to this call"
+        >
+          <TbUserPlus className="h-5 w-5" />
+          <span className="hidden sm:inline">Add Teammates</span>
+        </button>
+      )}
+
+      {/* Issue 3 — slide-over employee inviter: searchable list with live
+          presence dots; "Ring / Add" dispatches the backend call dispatcher
+          with the CURRENT active roomId/callType (in-app modal + Windows Web
+          Push carrying the invitee's own zero-login callToken). Keyed by the
+          call id so every call opens a fresh drawer. */}
+      {state.callId && (
+        <AddTeammatesDrawer
+          key={state.callId}
+          open={showAddTeammates}
+          onClose={() => setShowAddTeammates(false)}
+          callId={state.callId}
+          callType={state.callType}
+          participantIds={state.participants.map(p => p.userId)}
+        />
       )}
 
       {/* Incoming call center card */}

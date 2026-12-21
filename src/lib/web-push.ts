@@ -54,6 +54,11 @@ export interface IncomingCallPushPayload {
   callerAvatar: string | null;
   callType: 'audio' | 'video';
   createdAt: string;
+  /** RECIPIENT-SPECIFIC zero-login deep link (their own 3m callToken):
+   *  /meetings/room/<room>?callToken=…&callType=… — /sw.js opens it on
+   *  Accept; the room page fast-joins the live meeting with NO login and
+   *  NO stuck loading. */
+  joinUrl?: string;
 }
 
 /** Hard cap so a huge group can never stall the initiate response. */
@@ -66,6 +71,10 @@ const SEND_BUDGET_MS = 2500;
  * Best-effort: expired/gone endpoints (404/410) are pruned; any other error
  * is logged and ignored. Resolves (or times out) quickly — callers may await
  * it safely.
+ *
+ * `payloadFor` (optional) — per-recipient payload factory. Call tokens are
+ * USER-SPECIFIC (each recipient's push carries their own 3-minute joinUrl),
+ * so the caller passes payloadFor(userId) instead of one shared payload.
  */
 export async function sendIncomingCallPush(params: {
   // Minimal structural typing — the tenant Prisma client type is generated.
@@ -78,16 +87,21 @@ export async function sendIncomingCallPush(params: {
     };
   };
   userIds: string[];
+  /** Shared payload (used when payloadFor is not provided). */
   payload: IncomingCallPushPayload;
+  /** Per-recipient payload — wins over `payload` for that user's devices. */
+  payloadFor?: (userId: string) => IncomingCallPushPayload;
 }): Promise<{ sent: number; pruned: number }> {
-  const { db, userIds, payload } = params;
+  const { db, userIds, payload, payloadFor } = params;
   if (!ensureVapid() || userIds.length === 0) return { sent: 0, pruned: 0 };
 
-  let subscriptions: Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
+  // Each subscription row carries its owner's id — every device of a user
+  // gets THAT user's payload (their personal callToken joinUrl).
+  let subscriptions: Array<{ id: string; userId: string; endpoint: string; p256dh: string; auth: string }>;
   try {
     subscriptions = await db.pushSubscription.findMany({
       where: { userId: { in: userIds } },
-      select: { id: true, endpoint: true, p256dh: true, auth: true },
+      select: { id: true, userId: true, endpoint: true, p256dh: true, auth: true },
       take: MAX_SUBSCRIPTIONS_PER_CALL,
     });
   } catch {
@@ -95,7 +109,6 @@ export async function sendIncomingCallPush(params: {
   }
   if (subscriptions.length === 0) return { sent: 0, pruned: 0 };
 
-  const body = JSON.stringify(payload);
   const gone: string[] = [];
   let sent = 0;
 
@@ -103,6 +116,7 @@ export async function sendIncomingCallPush(params: {
     Promise.allSettled(
       subscriptions.map(async (sub) => {
         try {
+          const body = JSON.stringify(payloadFor ? payloadFor(sub.userId) : payload);
           await sendNotification(
             { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
             body,

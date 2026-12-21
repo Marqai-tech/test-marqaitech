@@ -4,11 +4,18 @@
  * /meetings/room/[roomName] — Teams-style deep link into a LIVE call.
  *
  * Opened from:
- *   - the Web Push "Accept Call" action  → /meetings/room/<room>?autoJoin=true
+ *   - the Web Push "Accept Call" action with the recipient's OWN 3-minute
+ *     callToken  → /meetings/room/<room>?callToken=…&callType=…
+ *     (zero-login fast path — Issue 1)
+ *   - the Web Push "Accept Call" action (classic) → ?autoJoin=true
  *   - the Web Push "Decline" action      → /meetings/room/<room>?decline=1
  *   - in-app links / rejoin flows.
  *
  * Behavior on mount:
+ *   callToken  → POST /api/meetings/fast-join { callToken }: verifies the
+ *                signed 3-minute token, joins the LIVE MiroTalk meeting and
+ *                restores the HRMS session — NO login redirect, and the
+ *                iframe mounts directly with zero blocking overlay.
  *   decline=1  → POST /api/collaboration/chat/calls/[id]/reject, show a
  *                confirmation and try to close the launcher tab.
  *   otherwise  → resolve the call from the room name (`group-call-<callId>` /
@@ -24,8 +31,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
-import { TbPhoneOff, TbPhoneIncoming } from 'react-icons/tb';
-import { getAuthHeaders, getToken } from '@/lib/token-storage';
+import { TbPhoneOff, TbPhoneIncoming, TbUserPlus } from 'react-icons/tb';
+import { getAuthHeaders, getToken, setToken } from '@/lib/token-storage';
+import { useAuthStore } from '@/store/authStore';
+import { AddTeammatesDrawer } from '@/components/collaboration/AddTeammatesDrawer';
 
 type Phase = 'idle' | 'connecting' | 'declined' | 'in-meeting' | 'ended' | 'error' | 'open-chat';
 
@@ -40,6 +49,21 @@ interface CallResponse {
   error?: string;
 }
 
+interface FastJoinResponse {
+  call?: {
+    id: string;
+    status: string;
+    callType: 'audio' | 'video';
+    provider: string;
+    roomId: string | null;
+    roomName: string;
+    meetingUrl: string | null;
+  };
+  authToken?: string | null;
+  employee?: { id: string; name: string };
+  error?: string;
+}
+
 export default function MeetingRoomPage() {
   const router = useRouter();
   const params = useParams<{ roomName: string }>();
@@ -48,15 +72,24 @@ export default function MeetingRoomPage() {
   const callIdParam = search?.get('callId') || '';
   const autoJoin = search?.get('autoJoin') === 'true';
   const isDecline = search?.get('decline') === '1';
+  // Zero-login fast path (Issue 1): the push notification embeds the
+  // recipient's OWN 3-minute callToken. When present, the page NEVER
+  // redirects to /login — it fast-joins the live meeting directly.
+  const callTokenParam = search?.get('callToken') || '';
+  const callTypeParam = search?.get('callType') === 'audio' ? 'audio' as const : search?.get('callType') === 'video' ? 'video' as const : null;
 
   const callId = callIdParam || callIdFromRoom(roomName) || '';
 
-  const [phase, setPhase] = useState<Phase>(isDecline ? 'declined' : autoJoin ? 'connecting' : 'idle');
+  const [phase, setPhase] = useState<Phase>(isDecline ? 'declined' : (autoJoin || callTokenParam) ? 'connecting' : 'idle');
   const [error, setError] = useState('');
   const [meetingUrl, setMeetingUrl] = useState<string | null>(null);
-  const [callType, setCallType] = useState<'audio' | 'video'>('video');
+  const [callType, setCallType] = useState<'audio' | 'video'>(callTypeParam || 'video');
   const resolvedCallId = useRef<string>(callId);
+  // Render-safe mirror of resolvedCallId — refs must not be read in JSX.
+  const [activeCallId, setActiveCallId] = useState<string>(callId);
   const enteredRef = useRef(false);
+  // Issue 3 — "Add Teammates" slide-over on the active call screen.
+  const [showAddTeammates, setShowAddTeammates] = useState(false);
 
   /** Dismiss the OS notification(s) for this call — we are handling it now. */
   const dismissNotifications = useCallback(async () => {
@@ -110,6 +143,7 @@ export default function MeetingRoomPage() {
         const d = (await r.json().catch(() => ({}))) as CallResponse;
         if (r.ok && d.call?.meetingUrl) {
           resolvedCallId.current = callId;
+          setActiveCallId(callId);
           setCallType(d.call.callType === 'video' ? 'video' : 'audio');
           setMeetingUrl(d.call.meetingUrl);
           setPhase('in-meeting');
@@ -121,6 +155,7 @@ export default function MeetingRoomPage() {
         // URL. The accept DID work (status flipped); guide the user back.
         if (r.ok && d.call) {
           resolvedCallId.current = callId;
+          setActiveCallId(callId);
           void dismissNotifications();
           setPhase('open-chat');
           return;
@@ -138,6 +173,62 @@ export default function MeetingRoomPage() {
     }
   }, [callId, dismissNotifications]);
 
+  /**
+   * ZERO-LOGIN FAST PATH (Issue 1) — join straight from the Windows
+   * notification. The 3-minute callToken is the only credential needed:
+   * fast-join verifies it, joins the live meeting and returns a freshly
+   * minted HRMS session token which we install per-tab (so the user stays
+   * logged in). The iframe mounts the moment the join URL arrives — no
+   * login redirect, and no blocking overlay once it loads.
+   */
+  const fastJoinWithToken = useCallback(async (token: string) => {
+    setPhase('connecting');
+    setError('');
+    try {
+      const r = await fetch('/api/meetings/fast-join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callToken: token }),
+      });
+      const d = (await r.json().catch(() => ({}))) as FastJoinResponse;
+      if (!r.ok || !d.call) {
+        // Token expired / call ended — degrade to the classic flows: an
+        // existing session re-enters through rejoin/accept; otherwise the
+        // login park (the URL stays parked for after sign-in).
+        if (getToken()) { void enterCall(); return; }
+        try {
+          localStorage.setItem('tb3x_auth_redirect', window.location.pathname + window.location.search);
+        } catch { /* ignore */ }
+        setError(d.error || 'This call link has expired.');
+        setPhase('error');
+        setTimeout(() => { try { router.replace('/login'); } catch { /* ignore */ } }, 2500);
+        return;
+      }
+      // Restore the HRMS session FIRST so every subsequent call (end call,
+      // Add Teammates drawer, chat, …) is authenticated in this tab.
+      if (d.authToken) {
+        setToken(d.authToken);
+        void useAuthStore.getState().fetchUser();
+      }
+      resolvedCallId.current = d.call.id;
+      setActiveCallId(d.call.id);
+      setCallType(d.call.callType === 'video' ? 'video' : 'audio');
+      if (d.call.meetingUrl) {
+        setMeetingUrl(d.call.meetingUrl);
+        setPhase('in-meeting');
+      } else {
+        // Native mesh call (no SFU) — accepted server-side; the mesh lives
+        // inside the chat. Guide the user there (existing open-chat phase).
+        setPhase('open-chat');
+      }
+      void dismissNotifications();
+    } catch {
+      if (getToken()) { void enterCall(); return; }
+      setError('Could not reach the call service. Check your connection and try again.');
+      setPhase('error');
+    }
+  }, [dismissNotifications, enterCall, router]);
+
   /* Mount flow: decline → reject; autoJoin → enter immediately; otherwise
      wait for the Join button. The SW can also NAVIGATE this window when the
      user clicks a fresh notification while this tab is already open.
@@ -147,6 +238,12 @@ export default function MeetingRoomPage() {
     if (enteredRef.current) return;
     enteredRef.current = true;
     const t = setTimeout(() => {
+      // ISSUE 1 — callToken present: bypass the login guard entirely and
+      // fast-join the live meeting (session is restored server-side).
+      if (callTokenParam) {
+        void fastJoinWithToken(callTokenParam);
+        return;
+      }
       // Fresh tab from the push "Accept" action: the per-tab token is not set
       // yet. Park the intended URL (localStorage survives the tab hop) and
       // bounce to login — after sign-in the login page honors the parked
@@ -162,7 +259,7 @@ export default function MeetingRoomPage() {
       else if (autoJoin) void enterCall();
     }, 0);
     return () => clearTimeout(t);
-  }, [isDecline, autoJoin, declineCall, enterCall, router]);
+  }, [isDecline, autoJoin, callTokenParam, declineCall, enterCall, fastJoinWithToken, router]);
 
   /* SW-driven navigation (notification clicked while this window is open). */
   useEffect(() => {
@@ -228,13 +325,29 @@ export default function MeetingRoomPage() {
       {/* Body */}
       <div className="relative min-h-0 flex-1">
         {phase === 'in-meeting' && meetingUrl && (
-          <iframe
-            src={meetingUrl}
-            title="MiroTalk SFU meeting"
-            className="h-full w-full"
-            style={{ width: '100%', height: '100%', border: 0 }}
-            allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
-          />
+          <>
+            <iframe
+              src={meetingUrl}
+              title="MiroTalk SFU meeting"
+              className="h-full w-full"
+              style={{ width: '100%', height: '100%', border: 0 }}
+              allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
+            />
+            {/* Issue 3 — "Add Teammates" floating action button: pinned to
+                the top-right of the ACTIVE call screen (top 16px / right
+                20px, above the MiroTalk iframe) so participants can ring
+                more colleagues into this live meeting with one click. */}
+            <button
+              type="button"
+              onClick={() => setShowAddTeammates(true)}
+              className="absolute right-[20px] top-[16px] z-40 flex h-11 items-center gap-2 rounded-full bg-[#5B3FD4] px-4 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(91,63,212,0.45)] ring-1 ring-white/20 transition-all hover:scale-[1.03] hover:bg-[#4C35B8]"
+              title="Add teammates to this call"
+              aria-label="Add teammates to this call"
+            >
+              <TbUserPlus className="h-5 w-5" />
+              <span className="hidden sm:inline">Add Teammates</span>
+            </button>
+          </>
         )}
 
         {phase === 'connecting' && (
@@ -345,6 +458,18 @@ export default function MeetingRoomPage() {
           </div>
         )}
       </div>
+
+      {/* Issue 3 — slide-over employee inviter for this LIVE call. Keyed by
+          the active call id so every new call starts a fresh drawer. */}
+      {phase === 'in-meeting' && activeCallId && (
+        <AddTeammatesDrawer
+          key={activeCallId}
+          open={showAddTeammates}
+          onClose={() => setShowAddTeammates(false)}
+          callId={activeCallId}
+          callType={callType}
+        />
+      )}
     </div>
   );
 }
