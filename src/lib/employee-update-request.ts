@@ -70,6 +70,26 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   bankName:            { sensitivity: 'high', category: 'financial',  label: 'Bank Name' },
   bankAccountNo:       { sensitivity: 'high', category: 'financial',  label: 'Bank Account Number' },
   bankIfscCode:        { sensitivity: 'high', category: 'financial',  label: 'Bank IFSC Code' },
+  accountHolderName:   { sensitivity: 'high', category: 'financial',  label: 'Account Holder Name' },
+  accountType:         { sensitivity: 'high', category: 'financial',  label: 'Account Type' },
+  // Bug-sheet BUG_382/386 — remaining onboarding Personal / Contact / KYC columns
+  middleName:          { sensitivity: 'high', category: 'personal',   label: 'Middle Name' },
+  spouseName:          { sensitivity: 'high', category: 'personal',   label: 'Spouse Name' },
+  fatherName:          { sensitivity: 'high', category: 'personal',   label: 'Father / Husband Name' },
+  motherName:          { sensitivity: 'high', category: 'personal',   label: 'Mother Name' },
+  childrenCount:       { sensitivity: 'high', category: 'personal',   label: 'No. of Children' },
+  religion:            { sensitivity: 'high', category: 'personal',   label: 'Religion' },
+  bloodGroup:          { sensitivity: 'high', category: 'personal',   label: 'Blood Group' },
+  alternatePhone:      { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
+  emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relationship' },
+  currentAddress:      { sensitivity: 'low',  category: 'contact',    label: 'Current Address Line 1' },
+  currentCity:         { sensitivity: 'low',  category: 'contact',    label: 'Current City' },
+  currentState:        { sensitivity: 'low',  category: 'contact',    label: 'Current State' },
+  currentZipCode:      { sensitivity: 'low',  category: 'contact',    label: 'Current PIN Code' },
+  currentCountry:      { sensitivity: 'low',  category: 'contact',    label: 'Current Country' },
+  physicallyChallenged: { sensitivity: 'high', category: 'personal',  label: 'Physically Challenged' },
+  passportNumber:      { sensitivity: 'high', category: 'kyc',        label: 'Passport Number' },
+  passportExpiry:      { sensitivity: 'high', category: 'kyc',        label: 'Passport Expiry Date' },
   panNumber:           { sensitivity: 'high', category: 'kyc',        label: 'PAN Number' },
   aadhaarNumber:       { sensitivity: 'high', category: 'kyc',        label: 'Aadhaar Number' },
   taxId:               { sensitivity: 'high', category: 'kyc',        label: 'Tax ID' },
@@ -94,8 +114,89 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   salaryStructureId:   { sensitivity: 'restricted', category: 'system', label: 'Salary Structure' },
   dateOfJoining:       { sensitivity: 'restricted', category: 'system', label: 'Date of Joining' },
   status:              { sensitivity: 'restricted', category: 'system', label: 'Employee Status' },
-  companyId:           { sensitivity: 'restricted', category: 'system', label: 'Company' },
+  // BUG_385 — master-data field requestable through a company-masters dropdown
+  companyId:           { sensitivity: 'high', category: 'employment', label: 'Company / Legal Entity' },
 };
+
+/**
+ * Master-data (relation) fields — the employee sends the requested value as
+ * the master NAME (readable in the diff/emails); the approve step resolves
+ * the name back to the real foreign-key ID before writing.
+ */
+export const RELATION_FIELD_LABELS: Record<string, { model: string; labelColumn: string }> = {
+  departmentId: { model: 'department', labelColumn: 'name' },
+  designationId: { model: 'designation', labelColumn: 'title' },
+  branchId: { model: 'branch', labelColumn: 'name' },
+  companyId: { model: 'company', labelColumn: 'name' },
+};
+
+/**
+ * Resolve the current foreign-key ID of a relation field into the master's
+ * readable name. reportingManagerId resolves through the Employee row.
+ */
+export async function relationValueToLabel(
+  db: Record<string, any>,
+  fieldName: string,
+  value: string,
+): Promise<string> {
+  if (!value) return '';
+  try {
+    if (fieldName === 'reportingManagerId') {
+      const mgr = await db.employee.findUnique({ where: { id: value }, select: { firstName: true, lastName: true } });
+      return mgr ? `${mgr.firstName || ''} ${mgr.lastName || ''}`.trim() : value;
+    }
+    const rel = RELATION_FIELD_LABELS[fieldName];
+    if (!rel) return value;
+    const row = await (db as any)[rel.model].findUnique({ where: { id: value }, select: { [rel.labelColumn]: true } });
+    return row?.[rel.labelColumn] ? String(row[rel.labelColumn]) : value;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Resolve a requested master value (an ID or a NAME) into the real
+ * foreign-key ID for a relation field. Exact ID match first, then exact
+ * name, then a case-insensitive prefix match. reportingManagerId resolves
+ * against Employee firstName + lastName.
+ */
+export async function resolveRelationValueToId(
+  db: Record<string, any>,
+  fieldName: string,
+  value: string,
+): Promise<string | null> {
+  const v = String(value || '').trim();
+  if (!v) return null;
+  try {
+    if (fieldName === 'reportingManagerId') {
+      const byId = await db.employee.findUnique({ where: { id: v }, select: { id: true } });
+      if (byId) return v;
+      const employees = await db.employee.findMany({
+        where: { status: 'active' },
+        select: { id: true, firstName: true, lastName: true },
+        take: 500,
+      });
+      const lower = v.toLowerCase();
+      const exact = employees.find((e: any) => `${e.firstName || ''} ${e.lastName || ''}`.trim().toLowerCase() === lower);
+      const partial = exact || employees.find((e: any) => `${e.firstName || ''} ${e.lastName || ''}`.trim().toLowerCase().startsWith(lower));
+      return partial?.id || null;
+    }
+    const rel = RELATION_FIELD_LABELS[fieldName];
+    if (!rel) return v;
+    const model = (db as any)[rel.model];
+    const byId = await model.findUnique({ where: { id: v }, select: { id: true } });
+    if (byId) return v;
+    const byName = await model.findFirst({ where: { [rel.labelColumn]: v }, select: { id: true } });
+    if (byName) return byName.id;
+    const byPrefix = await model.findFirst({
+      where: { [rel.labelColumn]: { contains: v, mode: 'insensitive' as const } },
+      select: { id: true },
+    });
+    return byPrefix?.id || null;
+  } catch {
+    return null;
+  }
+}
 
 export interface RequesterAuth {
   userId: string;
@@ -190,7 +291,13 @@ export async function applyEmployeeFieldChange(
 
   const emp = await db.employee.findUnique({ where: { id: employeeId }, select: { [fieldName]: true } });
   if (!emp) return { ok: false, status: 404, error: 'Employee not found', applied: false };
-  const oldValue = String((emp as Record<string, unknown>)[fieldName] ?? '');
+  // Relation (master-data) fields store the OLD value as the readable master
+  // NAME so request rows, diff tables and emails stay human-readable — the
+  // approve step resolves the requested NAME back to the foreign-key ID.
+  let oldValue = String((emp as Record<string, unknown>)[fieldName] ?? '');
+  if (RELATION_FIELD_LABELS[fieldName]) {
+    oldValue = await relationValueToLabel(db, fieldName, oldValue);
+  }
   if (oldValue === String(opts.newValue)) {
     return { ok: false, status: 400, error: 'The new value is the same as the current value.', applied: false };
   }
@@ -409,6 +516,8 @@ export const PROFILE_SECTION_REQUESTS = {
   documents:    { label: 'Documents',    category: 'profile_section' },
   verification: { label: 'Verification', category: 'profile_section' },
   health:       { label: 'Health',       category: 'profile_section' },
+  // BUG_386 — Family & Dependents was missing from Update Requests.
+  family:       { label: 'Family & Dependents', category: 'profile_section' },
 } as const;
 
 export type ProfileSectionKey = keyof typeof PROFILE_SECTION_REQUESTS;
@@ -511,6 +620,28 @@ export function sanitizeSectionPayload(
         });
       }
     }
+    // BUG_386 — optional education qualification rows submitted alongside the
+    // experience entries (multiple entries supported).
+    if (section === 'experience' && Array.isArray((input as Record<string, unknown>).educationEntries)) {
+      const eduRaw = (input as Record<string, unknown>).educationEntries as unknown[];
+      if (eduRaw.length > 30) return { ok: false, error: 'A section request can include at most 30 entries' };
+      const eduEntries: Record<string, unknown>[] = [];
+      for (const q of eduRaw) {
+        if (!q || typeof q !== 'object') return { ok: false, error: 'Each education entry must be an object' };
+        const degree = asTrimmedString((q as Record<string, unknown>).degree, 160);
+        if (!degree) return { ok: false, error: 'Every education entry needs a degree / course' };
+        eduEntries.push({
+          degree,
+          institute: asTrimmedString((q as Record<string, unknown>).institute, 160),
+          university: asTrimmedString((q as Record<string, unknown>).university, 160),
+          passMonth: asTrimmedString((q as Record<string, unknown>).passMonth, 20),
+          passYear: asTrimmedString((q as Record<string, unknown>).passYear, 8),
+          percentage: asTrimmedString((q as Record<string, unknown>).percentage, 20),
+          division: asTrimmedString((q as Record<string, unknown>).division, 40),
+        });
+      }
+      return { ok: true, payload: { entries, educationEntries: eduEntries } };
+    }
     return { ok: true, payload: { entries } };
   }
 
@@ -525,6 +656,30 @@ export function sanitizeSectionPayload(
     else if (!ID_TYPES.has(String(payload.idType))) return { ok: false, error: 'ID type must be one of: aadhaar, pan, passport, voter_id, driving_license, other' };
     if (!payload.idNumber) return { ok: false, error: 'ID number is required' };
     return { ok: true, payload };
+  }
+
+  if (section === 'family') {
+    const list = input.entries;
+    if (!Array.isArray(list)) return { ok: false, error: 'entries array is required' };
+    if (list.length > 20) return { ok: false, error: 'A family request can include at most 20 dependants' };
+    const entries: Record<string, unknown>[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') return { ok: false, error: 'Each dependant must be an object' };
+      const e = item as Record<string, unknown>;
+      const name = asTrimmedString(e.name, 120);
+      if (!name) return { ok: false, error: 'Every dependant needs a name' };
+      const relation = asTrimmedString(e.relation, 60);
+      if (!relation) return { ok: false, error: `Dependant "${name}" needs a relationship` };
+      entries.push({
+        name,
+        relation,
+        gender: asTrimmedString(e.gender, 20),
+        occupation: asTrimmedString(e.occupation, 120),
+        dob: coerceDate(e.dob)?.toISOString() || null,
+        illness: asTrimmedString(e.illness, 300),
+      });
+    }
+    return { ok: true, payload: { entries } };
   }
 
   // health
@@ -553,6 +708,12 @@ export async function snapshotProfileSection(
     if (section === 'experience') {
       const rows = await db.experience.findMany({ where: { employeeId }, orderBy: { startDate: 'desc' } });
       return JSON.stringify({ entries: rows });
+    }
+    if (section === 'family') {
+      const row = await (db as any).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'family' } });
+      let dependents: unknown = [];
+      try { dependents = row?.data ? JSON.parse(row.data).dependents ?? [] : []; } catch { dependents = []; }
+      return JSON.stringify({ entries: dependents });
     }
     if (section === 'achievements') {
       const rows = await db.employeeAchievement.findMany({ where: { employeeId }, orderBy: { createdAt: 'desc' } });
@@ -747,21 +908,54 @@ export async function applyProfileSectionChange(
 
   if (section === 'experience') {
     const entries = payload.entries as Array<Record<string, unknown>>;
-    await db.$transaction([
-      db.experience.deleteMany({ where: { employeeId } }),
-      db.experience.createMany({
-        data: entries.map((e) => ({
-          employeeId,
-          company: String(e.company),
-          designation: String(e.designation),
-          startDate: new Date(String(e.startDate)),
-          endDate: e.endDate ? new Date(String(e.endDate)) : null,
-          isCurrent: Boolean(e.isCurrent),
-          description: (e.description as string) || null,
-        })),
-      }),
-    ]);
-    return { applied: entries.length };
+    const statements: Array<Promise<unknown>> = [];
+    if (entries.length) {
+      statements.push(
+        db.experience.deleteMany({ where: { employeeId } }),
+        db.experience.createMany({
+          data: entries.map((e) => ({
+            employeeId,
+            company: String(e.company),
+            designation: String(e.designation),
+            startDate: new Date(String(e.startDate)),
+            endDate: e.endDate ? new Date(String(e.endDate)) : null,
+            isCurrent: Boolean(e.isCurrent),
+            description: (e.description as string) || null,
+          })),
+        }),
+      );
+    }
+    // BUG_386 — education qualifications are stored on the onboarding
+    // 'experience' section row (no dedicated table), so merge them there.
+    const eduEntries = payload.educationEntries as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(eduEntries)) {
+      statements.push((async () => {
+        const row = await (db as any).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'experience' } });
+        let current: Record<string, unknown> = {};
+        try { current = row?.data ? JSON.parse(row.data) : {}; } catch { current = {}; }
+        const merged = { ...current, education: eduEntries };
+        if (row) {
+          await (db as any).employeeProfileSection.update({
+            where: { id: row.id },
+            data: { data: JSON.stringify(merged), previousData: row.data || null, submissionVersion: { increment: 1 }, resubmittedAt: new Date() },
+          });
+        } else {
+          await (db as any).employeeProfileSection.create({
+            data: {
+              employeeId,
+              sectionKey: 'experience',
+              sectionName: 'Experience',
+              status: 'resubmitted',
+              data: JSON.stringify(merged),
+              submissionVersion: 1,
+            },
+          });
+        }
+      })());
+    }
+    if (!statements.length) return { applied: 0 };
+    await db.$transaction(statements);
+    return { applied: entries.length || (eduEntries?.length || 0) };
   }
 
   if (section === 'achievements') {
@@ -808,6 +1002,40 @@ export async function applyProfileSectionChange(
       }
     }
     return { applied };
+  }
+
+  if (section === 'family') {
+    // BUG_386 — replace the onboarding 'family' section's dependents list.
+    // The EmployeeProfileSection row is the onboarding source of truth that
+    // My Profile renders, so both stay in sync after HR approves.
+    const entries = payload.entries as Array<Record<string, unknown>>;
+    const row = await (db as any).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'family' } });
+    let current: Record<string, unknown> = {};
+    try { current = row?.data ? JSON.parse(row.data) : {}; } catch { current = {}; }
+    const merged = { ...current, dependents: entries };
+    if (row) {
+      await (db as any).employeeProfileSection.update({
+        where: { id: row.id },
+        data: {
+          data: JSON.stringify(merged),
+          previousData: row.data || null,
+          submissionVersion: { increment: 1 },
+          resubmittedAt: new Date(),
+        },
+      });
+    } else {
+      await (db as any).employeeProfileSection.create({
+        data: {
+          employeeId,
+          sectionKey: 'family',
+          sectionName: 'Family',
+          status: 'resubmitted',
+          data: JSON.stringify(merged),
+          submissionVersion: 1,
+        },
+      });
+    }
+    return { applied: entries.length };
   }
 
   if (section === 'verification') {

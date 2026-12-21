@@ -20,6 +20,8 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { PROFILE_SECTIONS, LIFECYCLE_STATUS_LABELS, type LifecycleStatus } from '@/lib/employee-lifecycle';
+import { getTokenFromHeaders } from '@/lib/auth';
+import { employeeIdsWithStoredPhoto, employeePhotoApiPath } from '@/lib/profile-photo';
 
 function corsHeaders() {
   return {
@@ -165,6 +167,13 @@ export async function GET(request: Request) {
     }
 
     // Map to the joiner format expected by the UI
+    // Photo URLs (bug-sheet request: show the real profile pic wherever the
+    // joiner appears) + HR approval flag (flag 0/1).
+    let photoMap = new Set<string>();
+    try {
+      photoMap = await employeeIdsWithStoredPhoto(db as any, employees.map((e: any) => e.id));
+    } catch { /* non-fatal — fall back to initials avatars */ }
+    const reqToken = getTokenFromHeaders(request);
     const joiners = employees.map((e: any) => {
       const dept = e.department?.name || e.dept_name || '—';
       const desig = e.designation?.title || e.designation?.name || e.desig_title || '—';
@@ -191,6 +200,8 @@ export async function GET(request: Request) {
         lastName: e.lastName,
         email: e.email,
         personalEmail: e.personalEmail,
+        photoUrl: photoMap.has(e.id) ? employeePhotoApiPath(e.id, request.url, reqToken) : null,
+        hrApproved: e.hrApproved === true,
         desig,
         dept,
         branch,

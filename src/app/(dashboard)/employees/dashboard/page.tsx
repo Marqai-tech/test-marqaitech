@@ -106,6 +106,7 @@ function mapEmployee(e: any): any {
   return {
     id: e.employeeId || e.id,
     name: fullName,
+    photo: e.avatar || e._raw?.avatar || null,
     role: e.designation?.title || e.employeeType || '—',
     dept: e.department?.name || '—',
     loc: e.branch?.name || '—',
@@ -790,7 +791,7 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
             )}
             {upList.map((u: any) => (
               <div className="mini" key={u.name + u.when}>
-                <Avatar name={u.name} size={30} />
+                <Avatar name={u.name} size={30} photo={u.photo} />
                 <div className="t">
                   <b>{u.name}</b>
                   <span>{u.meta}</span>
@@ -1052,7 +1053,7 @@ function DirectoryTab({ openEmp, toast, go, employees }: any) {
                 </td>
                 <td>
                   <div className="who">
-                    <Avatar name={e.name} size={32} />
+                    <Avatar name={e.name} size={32} photo={e.photo} />
                     <div>
                       <b>{e.name}</b>
                       <span>
@@ -1101,7 +1102,7 @@ function DirectoryTab({ openEmp, toast, go, employees }: any) {
           {list.map((e: any) => (
             <div className="ecard" key={e.id} onClick={() => openEmp(e)}>
               <span className="id">{e.id}</span>
-              <Avatar name={e.name} size={44} ring />
+              <Avatar name={e.name} size={44} ring photo={e.photo} />
               <h5>{e.name}</h5>
               <p>{e.role}</p>
               <p style={{ marginTop: 2 }}>
@@ -1143,7 +1144,7 @@ function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
             <Icon name="x" />
           </button>
           <div style={{ display: 'flex', gap: 14, alignItems: 'center', position: 'relative', zIndex: 1 }}>
-            <Avatar name={emp.name} size={56} />
+            <Avatar name={emp.name} size={56} photo={emp.photo} />
             <div>
               <h3 style={{ margin: 0 }}>{emp.name}</h3>
               <p>

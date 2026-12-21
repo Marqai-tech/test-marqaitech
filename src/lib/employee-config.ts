@@ -27,6 +27,27 @@ export const DEFAULT_EMPLOYEE_FIELD_RULES: Record<string, EmployeeFieldRule> = {
   bankName: { sensitivity: 'high', category: 'financial', label: 'Bank Name' },
   bankAccountNo: { sensitivity: 'high', category: 'financial', label: 'Bank Account Number' },
   bankIfscCode: { sensitivity: 'high', category: 'financial', label: 'Bank IFSC Code' },
+  accountHolderName: { sensitivity: 'high', category: 'financial', label: 'Account Holder Name' },
+  accountType: { sensitivity: 'high', category: 'financial', label: 'Account Type' },
+  // Bug-sheet BUG_382/386 — the remaining onboarding Personal / Contact /
+  // Bank / Overseas columns are requestable through Update Requests.
+  middleName: { sensitivity: 'high', category: 'personal', label: 'Middle Name' },
+  spouseName: { sensitivity: 'high', category: 'personal', label: 'Spouse Name' },
+  fatherName: { sensitivity: 'high', category: 'personal', label: 'Father / Husband Name' },
+  motherName: { sensitivity: 'high', category: 'personal', label: 'Mother Name' },
+  childrenCount: { sensitivity: 'high', category: 'personal', label: 'No. of Children' },
+  religion: { sensitivity: 'high', category: 'personal', label: 'Religion' },
+  bloodGroup: { sensitivity: 'high', category: 'personal', label: 'Blood Group' },
+  alternatePhone: { sensitivity: 'low', category: 'contact', label: 'Alternate Phone' },
+  emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relationship' },
+  currentAddress: { sensitivity: 'low', category: 'contact', label: 'Current Address Line 1' },
+  currentCity: { sensitivity: 'low', category: 'contact', label: 'Current City' },
+  currentState: { sensitivity: 'low', category: 'contact', label: 'Current State' },
+  currentZipCode: { sensitivity: 'low', category: 'contact', label: 'Current PIN Code' },
+  currentCountry: { sensitivity: 'low', category: 'contact', label: 'Current Country' },
+  physicallyChallenged: { sensitivity: 'high', category: 'personal', label: 'Physically Challenged' },
+  passportNumber: { sensitivity: 'high', category: 'kyc', label: 'Passport Number' },
+  passportExpiry: { sensitivity: 'high', category: 'kyc', label: 'Passport Expiry Date' },
   panNumber: { sensitivity: 'high', category: 'kyc', label: 'PAN Number' },
   aadhaarNumber: { sensitivity: 'high', category: 'kyc', label: 'Aadhaar Number' },
   taxId: { sensitivity: 'high', category: 'kyc', label: 'Tax ID' },
@@ -38,7 +59,10 @@ export const DEFAULT_EMPLOYEE_FIELD_RULES: Record<string, EmployeeFieldRule> = {
   salaryStructureId: { sensitivity: 'restricted', category: 'system', label: 'Salary Structure' },
   dateOfJoining: { sensitivity: 'restricted', category: 'system', label: 'Date of Joining' },
   status: { sensitivity: 'restricted', category: 'system', label: 'Employee Status' },
-  companyId: { sensitivity: 'restricted', category: 'system', label: 'Company' },
+  // BUG_385 — Company / Legal Entity is a master-data field the employee can
+  // request a change to (dropdown fed from the company masters). It was
+  // 'restricted' before the bug sheet; the request still needs HR approval.
+  companyId: { sensitivity: 'high', category: 'employment', label: 'Company / Legal Entity' },
 };
 
 export async function loadEmployeeFieldRules(db: Record<string, any>, req: Request): Promise<Record<string, EmployeeFieldRule>> {
@@ -51,7 +75,12 @@ export async function loadEmployeeFieldRules(db: Record<string, any>, req: Reque
       return DEFAULT_EMPLOYEE_FIELD_RULES;
     }
     const parsed = JSON.parse(row.value);
-    return parsed && typeof parsed === 'object' ? parsed : DEFAULT_EMPLOYEE_FIELD_RULES;
+    // Merge so tenants with a saved snapshot still pick up newly added
+    // requestable fields (bug-sheet BUG_382/386 additions) — tenant values
+    // keep precedence for fields they have explicitly tuned.
+    return parsed && typeof parsed === 'object'
+      ? { ...DEFAULT_EMPLOYEE_FIELD_RULES, ...(parsed as Record<string, EmployeeFieldRule>) }
+      : DEFAULT_EMPLOYEE_FIELD_RULES;
   } catch { return DEFAULT_EMPLOYEE_FIELD_RULES; }
 }
 

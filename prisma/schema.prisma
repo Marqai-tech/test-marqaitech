@@ -768,6 +768,11 @@ model Employee {
   // §9.3 — Timestamp when the employee was activated (ESS access enabled)
   activatedAt               DateTime?
   onboardingCompletedAt     DateTime?
+  // HR approval flag (bug sheet "flag 0 / flag 1"): 0 (false) while the
+  // joiner's profile is with the employee / awaiting HR verification,
+  // 1 (true) once HR approves the profile in the Onboarding Tracker.
+  // Set by transitionLifecycle() when the lifecycle reaches 'active'.
+  hrApproved                Boolean @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

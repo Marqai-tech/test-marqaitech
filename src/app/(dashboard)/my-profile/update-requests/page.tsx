@@ -1,179 +1,544 @@
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+/**
+ * Update Requests (ESS) — bug-sheet fixes HRMS_BUG_379–389.
+ *
+ *  • BUG_379/380 — Health and Statutory sections are REMOVED (they were
+ *    removed from onboarding, so they are not editable here either).
+ *  • BUG_381 — Driving Licence removed from Identification; Voter ID stays
+ *    because it is part of the onboarding Identification block.
+ *  • BUG_382 — Personal Details now lists exactly the editable onboarding
+ *    Personal fields (Middle Name, DOB, Gender, Marital Status, Suffix, Alias,
+ *    Nationality, Place of Birth, Religion, Father/Husband Name, Mother Name,
+ *    No. of Children). Mobile moved to the Contact section; Spouse to Family.
+ *  • BUG_383 — "Value on record" shows the ACTUAL saved value from the
+ *    employee record / onboarding sections ('Not provided' when empty).
+ *  • BUG_384 — "Set by HR" lists every HR-entered value (Employee ID,
+ *    Salutation, DOJ, Manager, Company, Branch, Grade…) exactly as in Add
+ *    Employee, read-only where HR owns the field.
+ *  • BUG_385 — master-data fields (Department, Designation, Reporting
+ *    Manager, Company / Legal Entity, Branch) are dropdowns fed live from the
+ *    company masters — free text can no longer be requested.
+ *  • BUG_386 — Family & Dependents, Contact and Documents sections are now
+ *    available; Experience & Education support multiple entries.
+ *  • BUG_387 — every section shows a consistent approval badge
+ *    (HR approval vs auto-applied).
+ *  • BUG_388 — the proof-document rule is explicit per section and Submit is
+ *    blocked (with a message) when a required proof is not uploaded.
+ *  • BUG_389 — dates are entered/displayed as dd/mm/yyyy.
+ */
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Check, Tabs, Table, Timeline, LockedInput, Dropzone, toast,
-  getAuthHeaders, apiUrl,
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
+  Section, Grid, Tabs, Timeline, Dropzone, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
+import { gradeCode } from '@/components/company/useCompanyData';
 import '../portal-me-styles.css';
 import '../portal-styles.css';
 
-// ─── Constants from zip 9 reference ───
-const STATES = ['Andhra Pradesh', 'Karnataka', 'Kerala', 'Maharashtra', 'Tamil Nadu', 'Telangana', 'Delhi', 'Gujarat', 'West Bengal', 'Uttar Pradesh'];
-const BANKS = ['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank', 'Kotak Mahindra Bank', 'Yes Bank', 'Canara Bank', 'Bank of Baroda'];
-const RELATIONS = ['Father', 'Mother', 'Spouse', 'Sibling', 'Son', 'Daughter', 'Friend', 'Other'];
+// ─── Helpers ───────────────────────────────────────────────────────────────
 
-type FieldDef = { f: string; v: string; by: 'HR' | 'You'; major?: boolean; opts?: string[] };
-type CatDef = { k: string; ic: string; by: 'HR' | 'You'; src: string; note?: string; doc?: string; fields: FieldDef[]; major?: boolean };
-const F = (f: string, v: string, by: 'HR' | 'You', o: Partial<FieldDef> = {}): FieldDef => ({ f, v, by, ...o });
+function fmtDMY(d: any): string {
+  if (!d) return '';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(dt.getDate())}/${p(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+}
 
-// ─── Build REQ_CATS dynamically from the employee's own record ───
-function buildReqCats(me: any): CatDef[] {
+function isoFromDMY(s: string): string | null {
+  const str = String(s || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10); // already ISO (onboarding saved dates)
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(str);
+  if (!m) return null;
+  const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+// Display helper: shows dd/mm/yyyy whether the stored value is ISO or already d/m/y
+function dispDate(v: any): string {
+  if (!v) return '';
+  return /^\d{2}\/\d{2}\/\d{4}$/.test(String(v)) ? String(v) : fmtDMY(v);
+}
+
+function isDateField(col: string): boolean {
+  return ['dateOfBirth', 'passportExpiry', 'originalBirthday', 'dateOfJoining'].includes(col);
+}
+
+const EMP_TYPE_LABELS: Record<string, string> = {
+  full_time: 'Permanent (Full-time)', permanent: 'Permanent', probation: 'Probation',
+  part_time: 'Part-time', contract: 'Contract', casual: 'Casual', apprentice: 'Apprentice',
+  intern: 'Intern', trainee: 'Trainee', consultant: 'Consultant',
+};
+
+const CATEGORY_POST: Record<string, string> = {
+  set_by_hr: 'employment',
+  personal: 'personal',
+  identification: 'kyc',
+  contact: 'contact',
+  address: 'contact',
+  emergency: 'contact',
+  bank: 'financial',
+  overseas: 'kyc',
+};
+
+const CATEGORY_LABELS: Record<string, string> = {
+  contact: 'Contact & Address',
+  personal: 'Personal Details',
+  employment: 'Job & Employment',
+  financial: 'Bank Details',
+  kyc: 'Identification & KYC',
+  system: 'HR-owned record',
+  profile_section: 'Profile section edit',
+};
+
+// ─── Field / category model ────────────────────────────────────────────────
+
+type Opt = { value: string; label: string };
+type FieldDef = {
+  label: string;          // display label
+  col: string | null;     // real Employee column key — null ⇒ display-only row
+  v: string;              // value on record (already formatted)
+  major?: boolean;        // change needs HR approval + proof
+  opts?: Opt[];           // dropdown options (value = what is sent)
+  type?: 'text' | 'date' | 'number';
+  lockNote?: string;      // shown when the field is intentionally not requestable
+};
+type CatDef = {
+  k: string;              // internal key
+  name: string;           // display name
+  ic: string;
+  by: 'HR' | 'You';
+  src: string;
+  note?: string;
+  doc?: { text: string; requiredFor: 'any' | 'major' | 'none' };
+  section?: 'family' | 'experience';   // section-request categories
+  fields: FieldDef[];
+};
+
+const PROVIDER = (v: unknown): string => {
+  const s = v === undefined || v === null ? '' : String(v).trim();
+  return s === '' ? 'Not provided' : s;
+};
+
+function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[] {
   const fullName = `${me?.firstName || ''} ${me?.lastName || ''}`.trim();
-  const dept = me?.department?.name || me?.department || '—';
-  const desig = me?.designation?.title || me?.designation || '—';
-  const branch = me?.branch?.name || me?.branch || '—';
-  const mgr = me?.reportingManager ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() : '—';
-  const email = me?.email || '—';
-  const phone = me?.phone || '—';
-  const personalEmail = me?.personalEmail || email;
-  const doj = me?.dateOfJoining ? new Date(me.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
-  const bloodGroup = me?.bloodGroup || '—';
-  const bankName = me?.bankName || '—';
-  const bankAccountNo = me?.bankAccountNo || '—';
-  const bankIfscCode = me?.bankIfscCode || '—';
-  const panNumber = me?.panNumber || '—';
-  const aadhaarNumber = me?.aadhaarNumber || '—';
-  const empId = me?.employeeId || me?.id || '—';
+  const personal = secMap.personal || {};
+  const address = secMap.address || {};
+  const bank = secMap.bank || {};
+  const emergency = secMap.emergency || {};
+  const overseas = secMap.overseas || {};
+
+  const deptName = me?.department?.name || PROVIDER(null);
+  const desigTitle = me?.designation?.title || PROVIDER(null);
+  const branchName = me?.branch?.name || PROVIDER(null);
+  const mgrName = me?.reportingManager
+    ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() || 'Not provided'
+    : 'Not provided';
+  const companyName = me?.companyMappings?.[0]?.company?.name || PROVIDER(null);
+  const desigLevel = Number(me?.designation?.level ?? me?.designation?.lvl ?? NaN);
+  const grade = !isNaN(desigLevel) ? gradeCode(desigLevel) : '';
+
+  const empTypeVal = String(me?.employeeType || 'full_time');
 
   const cats: CatDef[] = [
-    { k: 'Set by HR', ic: 'briefcase', by: 'HR', src: `Add Employee · entered by HR · Employee ID ${empId}`,
-      note: 'Corrections only — HR checks the change against your offer letter and appointment records.', doc: 'Offer letter or supporting proof (optional)',
+    {
+      k: 'set_by_hr', name: 'Set by HR', ic: 'briefcase', by: 'HR',
+      src: `Add Employee · entered by HR · Employee ID ${PROVIDER(me?.employeeId)}`,
+      note: 'Corrections only — HR checks the change against your offer letter and appointment records.',
+      doc: { text: 'Offer letter or supporting proof (optional)', requiredFor: 'major' },
       fields: [
-        F('First Name', me?.firstName || '—', 'HR', { major: true }), F('Last Name', me?.lastName || '—', 'HR', { major: true }),
-        F('Personal Email ID', personalEmail, 'HR', { major: true }), F('Date of Joining', doj, 'HR', { major: true }),
-        F('Employment Type', me?.employmentType || 'Full-time', 'HR', { major: true, opts: ['Permanent', 'Contract', 'Intern', 'Trainee', 'Consultant', 'Part-time'] }),
-        F('Department', dept, 'HR', { major: true }), F('Designation', desig, 'HR', { major: true }),
-        F('Reporting Manager', mgr, 'HR', { major: true }), F('Company / Legal Entity', me?.company?.name || '—', 'HR', { major: true }),
-        F('Branch / Work Location', branch, 'HR', { major: true }), F('Work Email ID', email, 'HR', { major: true }),
-        F('Grade', me?.grade || '—', 'HR', { major: true }),
-      ] },
-    { k: 'Personal Details', ic: 'user', by: 'You', src: 'ESS onboarding · Personal section',
-      doc: 'Proof for DOB / marital status / nationality changes (required if those are changed)',
+        { label: 'Employee ID', col: null, v: PROVIDER(me?.employeeId), lockNote: 'Assigned by HR from the employee ID series' },
+        { label: 'Salutation', col: null, v: PROVIDER(me?.salutation || personal.salutation), lockNote: 'Part of your HR record' },
+        { label: 'First Name', col: null, v: PROVIDER(me?.firstName), lockNote: 'Locked for self-service — contact HR to change' },
+        { label: 'Last Name', col: null, v: PROVIDER(me?.lastName), lockNote: 'Locked for self-service — contact HR to change' },
+        { label: 'Date of Joining', col: null, v: fmtDMY(me?.dateOfJoining) || 'Not provided', lockNote: 'Owned by HR' },
+        { label: 'Work Email ID', col: null, v: PROVIDER(me?.email), lockNote: 'Managed by IT/HR' },
+        { label: 'Grade', col: null, v: grade || 'Not provided', lockNote: 'Derived from your designation level' },
+        {
+          label: 'Employment Type', col: 'employeeType', v: EMP_TYPE_LABELS[empTypeVal] || empTypeVal, major: true,
+          opts: Object.entries(EMP_TYPE_LABELS).filter(([k]) => k !== empTypeVal).map(([value, label]) => ({ value, label })),
+        },
+        {
+          label: 'Department', col: 'departmentId', v: deptName, major: true,
+          opts: (masters.departments || []).filter((d: any) => d.name !== deptName).map((d: any) => ({ value: d.name, label: d.name })),
+        },
+        {
+          label: 'Designation', col: 'designationId', v: desigTitle, major: true,
+          opts: (masters.designations || []).filter((d: any) => (d.title || d.name) !== desigTitle).map((d: any) => ({ value: d.title || d.name, label: d.title || d.name })),
+        },
+        {
+          label: 'Reporting Manager', col: 'reportingManagerId', v: mgrName, major: true,
+          opts: (masters.employees || [])
+            .filter((e: any) => e.id !== me?.id)
+            .map((e: any) => ({ value: `${e.firstName || ''} ${e.lastName || ''}`.trim(), label: `${e.firstName || ''} ${e.lastName || ''}`.trim() }))
+            .filter((o: Opt) => o.value && o.value !== mgrName),
+        },
+        {
+          label: 'Company / Legal Entity', col: 'companyId', v: companyName, major: true,
+          opts: (masters.companies || []).filter((c: any) => c.name !== companyName).map((c: any) => ({ value: c.name, label: c.name })),
+        },
+        {
+          label: 'Branch / Work Location', col: 'branchId', v: branchName, major: true,
+          opts: (masters.branches || []).filter((b: any) => b.name !== branchName).map((b: any) => ({ value: b.name, label: b.name })),
+        },
+      ],
+    },
+    {
+      k: 'personal', name: 'Personal Details', ic: 'user', by: 'You',
+      src: 'ESS onboarding · Personal section',
+      doc: { text: 'Proof for DOB / marital status / nationality changes (required if those are changed)', requiredFor: 'major' },
       fields: [
-        F('Middle Name', me?.middleName || '—', 'You'), F('Date of Birth', me?.dateOfBirth ? new Date(me.dateOfBirth).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—', 'You', { major: true }),
-        F('Gender', me?.gender || '—', 'You', { opts: ['Female', 'Male', 'Non-binary', 'Prefer not to say'] }),
-        F('Marital Status', me?.maritalStatus || '—', 'You', { major: true, opts: ['Single', 'Married', 'Divorced', 'Widowed'] }),
-        F('Spouse Name', me?.spouseName || '—', 'You'), F('Nationality', me?.nationality || 'Indian', 'You', { major: true, opts: ['Indian', 'Other'] }),
-        F("Father's Name", me?.fatherName || '—', 'You'), F('Mobile Number', phone, 'You'),
-      ] },
-    { k: 'Identification', ic: 'idcard', by: 'You', src: 'ESS onboarding · Personal section · Identification details',
-      doc: 'Updated Aadhaar / PAN card copy (required)',
+        { label: 'Middle Name', col: 'middleName', v: PROVIDER(me?.middleName || personal.middleName) },
+        { label: 'Date of Birth', col: null, v: fmtDMY(me?.dateOfBirth || personal.dob) || 'Not provided', lockNote: 'Locked for self-service — contact HR to change' },
+        {
+          label: 'Gender', col: 'gender', v: PROVIDER(me?.gender || personal.gender), major: true,
+          opts: ['Female', 'Male', 'Other'].filter(x => x !== PROVIDER(me?.gender || personal.gender)).map(x => ({ value: x, label: x })),
+        },
+        {
+          label: 'Marital Status', col: 'maritalStatus', v: PROVIDER(me?.maritalStatus || personal.maritalStatus), major: true,
+          opts: ['Single', 'Married', 'Divorced', 'Widowed'].filter(x => x !== PROVIDER(me?.maritalStatus || personal.maritalStatus)).map(x => ({ value: x, label: x })),
+        },
+        { label: 'Suffix', col: null, v: PROVIDER(personal.suffix), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Alias', col: null, v: PROVIDER(personal.alias), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        {
+          label: 'Nationality', col: 'nationality', v: PROVIDER(me?.nationality || personal.nationality), major: true,
+          opts: ['Indian', 'Other'].filter(x => x !== PROVIDER(me?.nationality || personal.nationality)).map(x => ({ value: x, label: x })),
+        },
+        { label: 'Place of Birth', col: null, v: PROVIDER(personal.placeOfBirth), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        {
+          label: 'Religion', col: 'religion', v: PROVIDER(me?.religion || personal.religion),
+          opts: ['Hinduism', 'Islam', 'Christianity', 'Sikhism', 'Buddhism', 'Jainism', 'Other', 'Prefer not to say'].filter(x => x !== PROVIDER(me?.religion || personal.religion)).map(x => ({ value: x, label: x })),
+        },
+        { label: 'Father / Husband Name', col: 'fatherName', v: PROVIDER(me?.fatherName || personal.fatherName) },
+        { label: 'Mother Name', col: 'motherName', v: PROVIDER(me?.motherName || personal.motherName) },
+        { label: 'No. of Children', col: 'childrenCount', v: PROVIDER(me?.childrenCount ?? personal.childrenCount), type: 'number' },
+        { label: 'Blood Group', col: 'bloodGroup', v: PROVIDER(me?.bloodGroup), opts: ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'].filter(x => x !== PROVIDER(me?.bloodGroup)).map(x => ({ value: x, label: x })) },
+      ],
+    },
+    {
+      k: 'identification', name: 'Identification', ic: 'idcard', by: 'You',
+      src: 'ESS onboarding · Personal section · Identification details',
+      doc: { text: 'Updated Aadhaar / PAN card copy — REQUIRED for Aadhaar / PAN changes', requiredFor: 'any' },
       fields: [
-        F('Aadhaar Number', aadhaarNumber, 'You', { major: true }), F('Name as on Aadhaar', fullName.toUpperCase(), 'You', { major: true }),
-        F('PAN Number', panNumber, 'You', { major: true }), F('Name as on PAN', fullName.toUpperCase(), 'You', { major: true }),
-        F('Voter ID', me?.voterId || '—', 'You'), F('Driving Licence', me?.drivingLicence || '—', 'You'),
-      ] },
-    { k: 'Address', ic: 'building', by: 'You', src: 'ESS onboarding · Address section',
-      doc: 'Address proof — rent agreement / utility bill',
+        { label: 'Aadhaar Number', col: 'aadhaarNumber', v: PROVIDER(me?.aadhaarNumber || personal.aadhaar), major: true },
+        { label: 'Name as on Aadhaar', col: null, v: PROVIDER(personal.aadhaarName), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'PAN Number', col: 'panNumber', v: PROVIDER(me?.panNumber || personal.pan), major: true },
+        { label: 'Name as on PAN', col: null, v: PROVIDER(personal.panName), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Voter ID', col: null, v: PROVIDER(personal.voterId), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+      ],
+    },
+    {
+      k: 'contact', name: 'Contact', ic: 'phone', by: 'You',
+      src: 'ESS onboarding · Address section · Contact fields',
       fields: [
-        F('Current Address Line 1', me?.currentAddress || me?.address || '—', 'You'), F('Current Address Line 2', me?.currentAddressLine2 || '—', 'You'),
-        F('City', me?.currentCity || me?.city || '—', 'You'), F('State', me?.currentState || me?.state || '—', 'You', { opts: STATES }), F('PIN Code', me?.currentZipCode || me?.zipCode || '—', 'You'),
-        F('Residence Type', me?.residenceType || '—', 'You', { opts: ['Owned', 'Rented', 'With family', 'PG / Hostel'] }),
-        F('Permanent Address', me?.permanentAddress || '—', 'You'),
-      ] },
-    { k: 'Bank Details', ic: 'briefcase', by: 'You', src: 'ESS onboarding · Bank section',
-      doc: 'Cancelled cheque / passbook (required)',
+        { label: 'Mobile Number', col: 'phone', v: PROVIDER(me?.phone || address.mobile) },
+        { label: 'Alternate Phone', col: 'alternatePhone', v: PROVIDER(me?.alternatePhone) },
+        { label: 'Personal Email ID', col: 'personalEmail', v: PROVIDER(me?.personalEmail || address.personalEmail) },
+      ],
+    },
+    {
+      k: 'address', name: 'Address', ic: 'building', by: 'You',
+      src: 'ESS onboarding · Address section',
+      doc: { text: 'Address proof — rent agreement / utility bill (optional)', requiredFor: 'none' },
       fields: [
-        F('Account Holder Name', fullName.toUpperCase(), 'You', { major: true }), F('Bank Name', bankName, 'You', { major: true, opts: BANKS }),
-        F('Account Type', me?.bankAccountType || 'Savings', 'You', { major: true, opts: ['Savings', 'Salary', 'Current'] }),
-        F('Account Number', bankAccountNo, 'You', { major: true }), F('IFSC Code', bankIfscCode, 'You', { major: true }),
-        F('UPI ID', me?.upiId || '—', 'You'),
-      ] },
-    { k: 'Emergency Contact', ic: 'phone', by: 'You', src: 'ESS onboarding · Emergency section',
+        { label: 'Current Address Line 1', col: 'currentAddress', v: PROVIDER(me?.currentAddress || address.currAddress1) },
+        { label: 'Current City', col: 'currentCity', v: PROVIDER(me?.currentCity || address.currCity) },
+        { label: 'Current State', col: 'currentState', v: PROVIDER(me?.currentState || address.currState) },
+        { label: 'Current PIN Code', col: 'currentZipCode', v: PROVIDER(me?.currentZipCode || address.currPincode), type: 'number' },
+        { label: 'Current Country', col: 'currentCountry', v: PROVIDER(me?.currentCountry || address.currCountry) },
+        { label: 'Permanent Address', col: null, v: PROVIDER([address.permAddress1, address.permAddress2, address.permAddress3].filter(Boolean).join(', ') || me?.address), lockNote: 'Stored with your onboarding profile — include the corrected address in Remarks' },
+      ],
+    },
+    {
+      k: 'bank', name: 'Bank Details', ic: 'briefcase', by: 'You',
+      src: 'ESS onboarding · Bank section',
+      doc: { text: 'Cancelled cheque / passbook — REQUIRED for any bank change', requiredFor: 'any' },
       fields: [
-        F('Contact Name', me?.emergencyContactName || '—', 'You'), F('Relationship', me?.emergencyContactRelation || '—', 'You', { opts: RELATIONS }),
-        F('Phone Number', me?.emergencyContactPhone || '—', 'You'), F('Alternate Phone', me?.emergencyAlternatePhone || '—', 'You'),
-      ] },
-    { k: 'Health', ic: 'shield', by: 'You', src: 'ESS onboarding · Health section',
+        { label: 'Account Holder Name', col: 'accountHolderName', v: PROVIDER(me?.accountHolderName || bank.accountHolderName).toUpperCase(), major: true },
+        { label: 'Bank Name', col: 'bankName', v: PROVIDER(me?.bankName || bank.bankName), major: true },
+        {
+          label: 'Account Type', col: 'accountType', v: PROVIDER(me?.accountType || bank.accountType), major: true,
+          opts: ['Savings', 'Current', 'Salary'].filter(x => x.toLowerCase() !== PROVIDER(me?.accountType || bank.accountType).toLowerCase()).map(x => ({ value: x, label: x })),
+        },
+        { label: 'Account Number', col: 'bankAccountNo', v: PROVIDER(me?.bankAccountNo || bank.accountNumber), major: true },
+        { label: 'IFSC Code', col: 'bankIfscCode', v: PROVIDER(me?.bankIfscCode || bank.ifsc).toUpperCase(), major: true },
+      ],
+    },
+    {
+      k: 'emergency', name: 'Emergency Contact', ic: 'phone', by: 'You',
+      src: 'ESS onboarding · Emergency section',
       fields: [
-        F('Blood Group', bloodGroup, 'You', { opts: ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'] }),
-        F('Height (cm)', me?.height || '—', 'You'), F('Weight (kg)', me?.weight || '—', 'You'),
-        F('Physically Challenged', me?.physicallyChallenged || 'No', 'You', { opts: ['No', 'Yes'] }), F('Known Allergies', me?.knownAllergies || 'None declared', 'You'),
-      ] },
-    { k: 'Statutory', ic: 'file', by: 'You', src: 'ESS onboarding · Statutory section · verified by Payroll',
-      doc: 'Previous PF statement / nomination form',
+        { label: 'Contact Name', col: 'emergencyContactName', v: PROVIDER(me?.emergencyContactName || emergency.contacts?.[0]?.name) },
+        {
+          label: 'Relationship', col: 'emergencyContactRelation', v: PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship),
+          opts: ['Father', 'Mother', 'Spouse', 'Sibling', 'Son', 'Daughter', 'Friend', 'Other'].filter(x => x !== PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship)).map(x => ({ value: x, label: x })),
+        },
+        { label: 'Phone Number', col: 'emergencyContactPhone', v: PROVIDER(me?.emergencyContactPhone || emergency.contacts?.[0]?.phone) },
+      ],
+    },
+    {
+      k: 'family', name: 'Family & Dependents', ic: 'users', by: 'You',
+      src: 'ESS onboarding · Family section · multiple entries supported',
+      note: 'Edit your spouse and dependants — add, remove or correct each entry.',
+      doc: { text: 'Marriage / birth certificate for Spouse & dependant changes (optional)', requiredFor: 'none' },
+      section: 'family',
       fields: [
-        F('UAN', me?.uan || '—', 'You', { major: true }), F('Previous PF Account No.', me?.previousPfAccount || '—', 'You', { major: true }),
-        F('ESI IP Number', me?.esiNumber || 'Not applicable', 'You'), F('Professional Tax State', me?.ptState || me?.state || '—', 'You', { opts: STATES }),
-        F('Tax Regime', me?.taxRegime || 'New Regime', 'You', { opts: ['New Regime', 'Old Regime'] }),
-        F('PF / Gratuity Nominee', me?.pfNominee || '—', 'You', { major: true }),
-      ] },
-    { k: 'Overseas', ic: 'link', by: 'You', src: 'ESS onboarding · Overseas section (optional)',
-      doc: 'Passport first & last page',
+        { label: 'Spouse Name', col: 'spouseName', v: PROVIDER(me?.spouseName || personal.spouseName) },
+      ],
+    },
+    {
+      k: 'overseas', name: 'Overseas', ic: 'link', by: 'You',
+      src: 'ESS onboarding · Overseas section (optional)',
+      doc: { text: 'Passport first & last page (optional)', requiredFor: 'none' },
       fields: [
-        F('Passport Number', me?.passportNumber || '—', 'You', { major: true }), F('Passport Expiry Date', me?.passportExpiry || '—', 'You'),
-        F('Place of Issue', me?.passportPlaceOfIssue || '—', 'You'), F('Visa / Work Permit', me?.visa || 'None on record', 'You'),
-      ] },
-    { k: 'Experience & Education', ic: 'clock', by: 'You', src: 'ESS onboarding · Experience section',
-      doc: 'Relieving letter / degree certificate',
-      fields: [
-        F('Previous Company', me?.previousCompany || '—', 'You'), F('Previous Designation', me?.previousDesignation || '—', 'You'),
-        F('Previous Employment Period', me?.previousEmploymentPeriod || '—', 'You'),
-        F('Highest Qualification', me?.highestQualification || '—', 'You'), F('Institute / University', me?.institute || '—', 'You'),
-        F('Year of Passing', me?.yearOfPassing || '—', 'You'), F('Score (% / CGPA)', me?.score || '—', 'You'),
-      ] },
+        { label: 'Passport Number', col: 'passportNumber', v: PROVIDER(me?.passportNumber || overseas.passportNumber), major: true },
+        { label: 'Passport Expiry Date', col: 'passportExpiry', v: fmtDMY(me?.passportExpiry || overseas.passportValidUntil), type: 'date', major: true },
+        { label: 'Visa / Work Permit', col: null, v: PROVIDER(overseas.visaType || 'None on record'), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+      ],
+    },
+    {
+      k: 'experience', name: 'Experience & Education', ic: 'clock', by: 'You',
+      src: 'ESS onboarding · Experience section · multiple entries supported',
+      note: 'Employment history and education qualifications support multiple entries — add, remove or correct each row.',
+      doc: { text: 'Relieving letter / degree certificate (optional)', requiredFor: 'none' },
+      section: 'experience',
+      fields: [],
+    },
+    {
+      k: 'documents', name: 'Documents', ic: 'file', by: 'You',
+      src: 'ESS onboarding · Documents section',
+      note: 'Request a re-upload, a metadata correction (name / expiry) or add a missing document. Existing files are never deleted by a request.',
+      doc: { text: 'The corrected document file itself (optional — HR may ask for it)', requiredFor: 'none' },
+      section: 'documents',
+      fields: [],
+    },
   ];
-  cats.forEach(c => { c.major = c.fields.some(x => x.major); });
   return cats;
 }
 
-function fmtDate(d: any): string {
-  if (!d) return '—';
-  const dt = new Date(d);
-  if (isNaN(dt.getTime())) return String(d);
-  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+const EMPTY_MASTERS = { departments: [], designations: [], companies: [], branches: [], employees: [] };
+
+// ─── Section editors (multi-entry) ─────────────────────────────────────────
+
+function FamilyEditor({ initial, setEntries }: { initial: any[]; setEntries: (rows: any[]) => void }) {
+  const rows: any[] = Array.isArray(initial) && initial.length ? initial : [{ name: '', relation: '', gender: '', occupation: '', dob: '', illness: '' }];
+  const upd = (i: number, k: string, v: string) => setEntries(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
+  return (
+    <div className="req-entries">
+      {rows.map((r, i) => (
+        <div key={i} className="req-entry">
+          <div className="req-entry-head">
+            <b className="sm">Dependant {i + 1}</b>
+            {rows.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries(rows.filter((_, j) => j !== i))} />}
+          </div>
+          <div className="obw-fgrid">
+            <Field label="Name" req><input className="inp" value={r.name || ''} onChange={e => upd(i, 'name', e.target.value)} /></Field>
+            <Field label="Relationship" req><input className="inp" value={r.relation || ''} onChange={e => upd(i, 'relation', e.target.value)} placeholder="Father / Mother / Spouse / Son…" /></Field>
+            <Field label="Gender"><input className="inp" value={r.gender || ''} onChange={e => upd(i, 'gender', e.target.value)} /></Field>
+            <Field label="Occupation"><input className="inp" value={r.occupation || ''} onChange={e => upd(i, 'occupation', e.target.value)} /></Field>
+            <Field label="Date of birth" hint="dd/mm/yyyy"><input className="inp" value={dispDate(r.dob)} onChange={e => upd(i, 'dob', e.target.value)} placeholder="dd/mm/yyyy" /></Field>
+            <Field label="Known illness (optional)"><input className="inp" value={r.illness || ''} onChange={e => upd(i, 'illness', e.target.value)} /></Field>
+          </div>
+        </div>
+      ))}
+      <Btn small variant="ghost" icon="plus" onClick={() => setEntries([...rows, { name: '', relation: '', gender: '', occupation: '', dob: '', illness: '' }])}>Add dependant</Btn>
+    </div>
+  );
 }
 
-// ─── NewRequest component (matches zip 9 reference) ───
-function NewRequest({ cats, employeeId, onCancel, onSubmitted }: { cats: CatDef[]; employeeId: string; onCancel: () => void; onSubmitted: () => void }) {
-  const router = useRouter();
-  const [cat, setCat] = useState(cats[0]?.k || 'Bank Details');
+function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (val: any) => void }) {
+  const employers: any[] = Array.isArray(initial?.employers) && initial.employers.length ? initial.employers : [{ company: '', designation: '', joinDate: '', resignDate: '', isCurrent: false }];
+  const education: any[] = Array.isArray(initial?.education) && initial.education.length ? initial.education : [{ degree: '', institute: '', university: '', passMonth: '', passYear: '', percentage: '', division: '' }];
+  const updEmp = (i: number, k: string, v: any) => setEntries({ ...initial, employers: employers.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
+  const updEdu = (i: number, k: string, v: any) => setEntries({ ...initial, education: education.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
+  return (
+    <div className="req-entries">
+      <div className="obw-subhead" style={{ gridColumn: '1/-1', margin: '4px 0 8px' }}>Employment history</div>
+      {employers.map((r, i) => (
+        <div key={i} className="req-entry">
+          <div className="req-entry-head">
+            <b className="sm">Employer {i + 1}</b>
+            <label className="chk"><input type="checkbox" checked={!!r.isCurrent} onChange={e => updEmp(i, 'isCurrent', e.target.checked)} /> Currently working here</label>
+            {employers.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries({ ...initial, employers: employers.filter((_, j) => j !== i) })} />}
+          </div>
+          <div className="obw-fgrid">
+            <Field label="Company" req><input className="inp" value={r.company || ''} onChange={e => updEmp(i, 'company', e.target.value)} /></Field>
+            <Field label="Designation" req><input className="inp" value={r.designation || ''} onChange={e => updEmp(i, 'designation', e.target.value)} /></Field>
+            <Field label="Joining date" hint="dd/mm/yyyy"><input className="inp" value={dispDate(r.joinDate)} onChange={e => updEmp(i, 'joinDate', e.target.value)} placeholder="dd/mm/yyyy" /></Field>
+            {!r.isCurrent && <Field label="Resignation date" hint="dd/mm/yyyy"><input className="inp" value={dispDate(r.resignDate)} onChange={e => updEmp(i, 'resignDate', e.target.value)} placeholder="dd/mm/yyyy" /></Field>}
+          </div>
+        </div>
+      ))}
+      <Btn small variant="ghost" icon="plus" onClick={() => setEntries({ ...initial, employers: [...employers, { company: '', designation: '', joinDate: '', resignDate: '', isCurrent: false }] })}>Add employer</Btn>
+
+      <div className="obw-subhead" style={{ gridColumn: '1/-1', margin: '16px 0 8px' }}>Education qualifications</div>
+      {education.map((r, i) => (
+        <div key={i} className="req-entry">
+          <div className="req-entry-head">
+            <b className="sm">Qualification {i + 1}</b>
+            {education.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries({ ...initial, education: education.filter((_, j) => j !== i) })} />}
+          </div>
+          <div className="obw-fgrid">
+            <Field label="Degree / Course" req><input className="inp" value={r.degree || ''} onChange={e => updEdu(i, 'degree', e.target.value)} /></Field>
+            <Field label="Institute" req><input className="inp" value={r.institute || ''} onChange={e => updEdu(i, 'institute', e.target.value)} /></Field>
+            <Field label="University / Board"><input className="inp" value={r.university || ''} onChange={e => updEdu(i, 'university', e.target.value)} /></Field>
+            <Field label="Passing month / year"><input className="inp" value={`${r.passMonth || ''} ${r.passYear || ''}`.trim()} onChange={e => { const parts = e.target.value.split(' '); updEdu(i, 'passMonth', parts[0] || ''); updEdu(i, 'passYear', (parts[1] || '').replace(/\D/g, '').slice(0, 4)); }} placeholder="May 2020" /></Field>
+            <Field label="Percentage / CGPA" req><input className="inp" value={r.percentage || ''} onChange={e => updEdu(i, 'percentage', e.target.value)} /></Field>
+            <Field label="Division / Class"><input className="inp" value={r.division || ''} onChange={e => updEdu(i, 'division', e.target.value)} /></Field>
+          </div>
+        </div>
+      ))}
+      <Btn small variant="ghost" icon="plus" onClick={() => setEntries({ ...initial, education: [...education, { degree: '', institute: '', university: '', passMonth: '', passYear: '', percentage: '', division: '' }] })}>Add qualification</Btn>
+    </div>
+  );
+}
+
+// ─── NewRequest ────────────────────────────────────────────────────────────
+
+function NewRequest({
+  cats, employeeId, documents, sectionInitial, onCancel, onSubmitted,
+}: {
+  cats: CatDef[]; employeeId: string; documents: any[];
+  sectionInitial: { family: any[]; employers: any[]; education: any[]; documents: any[] };
+  onCancel: () => void; onSubmitted: () => void;
+}) {
+  const [cat, setCat] = useState(cats[0]?.k || 'personal');
   const c = cats.find(x => x.k === cat) || cats[0];
   const [vals, setVals] = useState<Record<string, { on?: boolean; v?: string }>>({});
-  const [doc, setDoc] = useState<string | null>(null);
+  const [familyRows, setFamilyRows] = useState<any[] | null>(null);
+  const [expVal, setExpVal] = useState<any>(null);
+  const [docId, setDocId] = useState<string | null>(null);
+  const [docName, setDocName] = useState<string | null>(null);
+  const [docErr, setDocErr] = useState('');
   const [rem, setRem] = useState('');
   const [ack, setAck] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [docUploading, setDocUploading] = useState(false);
 
-  // Reset when category changes
-  useEffect(() => { setVals({}); setDoc(null); }, [cat]);
+  useEffect(() => { setVals({}); setDocId(null); setDocName(null); setDocErr(''); }, [cat]);
 
-  const picked = c.fields.filter(x => vals[x.f]?.on && vals[x.f]?.v);
-  const changes = picked.map(x => [x.f, x.v, vals[x.f].v] as [string, string, string]);
+  const picked = c.fields.filter(x => x.col && vals[x.label]?.on && (vals[x.label]?.v || '').trim());
+  const sectionMode = !!c.section;
+  const sectionChanged =
+    (c.section === 'family' && familyRows !== null && familyRows.some(r => (r.name || '').trim())) ||
+    (c.section === 'experience' && expVal !== null) ||
+    (c.section === 'documents' && expVal?.entries?.some((r: any) => (r.name || '').trim()));
   const major = picked.some(x => x.major) || c.by === 'HR';
-  const docReq = !!c.doc && picked.some(x => x.major) && c.by !== 'HR';
-  const ok = changes.length > 0 && (!docReq || doc) && ack;
+  const docRequired = sectionMode
+    ? false
+    : !!c.doc && (c.doc.requiredFor === 'any' || (c.doc.requiredFor === 'major' && picked.some(x => x.major)));
+  const ok = (sectionMode ? sectionChanged : (picked.length > 0 && (!docRequired || docId))) && ack;
 
-  const set = (f: string, patch: any) => setVals(v => ({ ...v, [f]: { ...v[f], ...patch } }));
+  const set = (label: string, patch: any) => setVals(v => ({ ...v, [label]: { ...v[label], ...patch } }));
 
-  const hrCats = cats.filter(x => x.by === 'HR');
-  const youCats = cats.filter(x => x.by === 'You');
+  const uploadProof = async (file: File) => {
+    setDocUploading(true);
+    setDocErr('');
+    try {
+      if (file.size > 5 * 1024 * 1024) {
+        setDocErr('File is larger than 5 MB — please upload a smaller file.');
+        return;
+      }
+      const dataUrl: string = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Could not read the file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch(apiUrl(`/api/employees/${employeeId}/documents`), {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({
+          name: `Update request proof · ${c.name}`,
+          category: 'other', type: 'other',
+          fileUrl: dataUrl,
+          description: `Supporting document for a ${c.name} change request`,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { setDocErr(d.error || 'Upload failed'); return; }
+      setDocId(d.document?.id || d.id || null);
+      setDocName(file.name);
+      toast('Proof uploaded', 'green');
+    } catch (e: any) {
+      setDocErr(e?.message || 'Upload failed');
+    } finally {
+      setDocUploading(false);
+    }
+  };
 
   const submit = async () => {
     if (!ok || submitting) return;
     setSubmitting(true);
     try {
       const headers = getAuthHeaders();
-      // POST each changed field as its own request
-      const results = await Promise.all(changes.map(([f, , v]) =>
-        fetch(apiUrl('/api/employees/update-requests'), {
+      let posts: Promise<any>[] = [];
+      if (sectionMode) {
+        if (c.section === 'family' && familyRows) {
+          const entries = familyRows
+            .filter(r => (r.name || '').trim())
+            .map(r => ({ ...r, dob: isoFromDMY(r.dob) || null }));
+          if (!entries.length) { toast('Add at least one dependant with a name', 'red'); setSubmitting(false); return; }
+          posts = [fetch(apiUrl('/api/employees/update-requests'), {
+            method: 'POST', headers,
+            body: JSON.stringify({ employeeId, fieldName: 'family', fieldLabel: 'Family & Dependents', newValue: JSON.stringify({ entries }), reason: rem || '—', category: 'profile_section', documentId: docId || undefined }),
+          })];
+        } else if (c.section === 'documents' && expVal) {
+          // documents — metadata corrections / additions
+          const entries = (expVal?.entries || []).filter((r: any) => (r.name || '').trim());
+          if (!entries.length) { toast('List at least one document', 'red'); setSubmitting(false); return; }
+          posts = [fetch(apiUrl('/api/employees/update-requests'), {
+            method: 'POST', headers,
+            body: JSON.stringify({ employeeId, fieldName: 'documents', fieldLabel: 'Documents', newValue: JSON.stringify({ entries }), reason: rem || '—', category: 'profile_section', documentId: docId || undefined }),
+          })];
+        } else if (c.section === 'experience' && expVal) {
+          const employers = (expVal.employers || []).filter((r: any) => (r.company || '').trim());
+          const education = (expVal.education || []).filter((r: any) => (r.degree || '').trim());
+          if (!employers.length && !education.length) { toast('Add at least one employer or qualification', 'red'); setSubmitting(false); return; }
+          const toIso = (s: string) => isoFromDMY(s);
+          const badDate = employers.find((r: any) => !r.isCurrent && (!toIso(r.joinDate || '') || !toIso(r.resignDate || '')));
+          if (badDate) { toast('Employment dates must be dd/mm/yyyy — e.g. 15/01/2030', 'red'); setSubmitting(false); return; }
+          posts = [fetch(apiUrl('/api/employees/update-requests'), {
+            method: 'POST', headers,
+            body: JSON.stringify({
+              employeeId, fieldName: 'experience', fieldLabel: 'Experience & Education',
+              newValue: JSON.stringify({
+                entries: employers.map((r: any) => ({
+                  company: r.company, designation: r.designation,
+                  startDate: toIso(r.joinDate) || new Date().toISOString(),
+                  endDate: r.isCurrent ? null : toIso(r.resignDate),
+                  isCurrent: !!r.isCurrent,
+                })),
+                educationEntries: education.map((r: any) => ({
+                  degree: r.degree, institute: r.institute, university: r.university,
+                  passMonth: r.passMonth, passYear: r.passYear, percentage: r.percentage, division: r.division,
+                })),
+              }),
+              reason: rem || '—', category: 'profile_section', documentId: docId || undefined,
+            }),
+          })];
+        }
+      } else {
+        // Block invalid dates before any POST goes out (BUG_389)
+        const badDateField = picked.find(x => x.type === 'date' && !isoFromDMY(vals[x.label].v || ''));
+        if (badDateField) { toast(`${badDateField.label} must be dd/mm/yyyy — e.g. 15/01/2030`, 'red'); setSubmitting(false); return; }
+        posts = picked.map(x => fetch(apiUrl('/api/employees/update-requests'), {
           method: 'POST', headers,
           body: JSON.stringify({
             employeeId,
-            fieldName: f,
-            fieldLabel: f,
-            newValue: v,
+            fieldName: x.col,
+            fieldLabel: x.label,
+            newValue: x.type === 'date' ? isoFromDMY(vals[x.label].v || '') || vals[x.label].v : (vals[x.label].v || ''),
             reason: rem || '—',
-            category: cat,
-            supportingDocument: doc || undefined,
+            category: CATEGORY_POST[c.k] || 'personal',
+            documentId: docId || undefined,
           }),
-        }).then(r => r.json().catch(() => ({}))).catch(() => ({})),
-      ));
-      const okCount = results.filter((r: any) => r.request || r.id).length;
+        }));
+      }
+      const results = await Promise.all(posts.map(p => p.then(r => r.json().catch(() => ({}))).catch(() => ({}))));
+      const okCount = results.filter((r: any) => r.request || r.id || r.applied).length;
       if (okCount > 0) {
-        toast(`Request submitted · ${okCount} field${okCount > 1 ? 's' : ''} · ${major ? 'sent for HR approval' : 'sent to your manager'}`);
+        toast(`Request submitted · ${okCount} change${okCount > 1 ? 's' : ''} · sent for HR approval`);
         onSubmitted();
       } else {
         toast((results[0]?.error) || 'Could not submit request', 'red');
@@ -185,56 +550,93 @@ function NewRequest({ cats, employeeId, onCancel, onSubmitted }: { cats: CatDef[
     }
   };
 
+  const hrCats = cats.filter(x => x.by === 'HR');
+  const youCats = cats.filter(x => x.by === 'You');
+
   return (
     <Card title="New update request" sub="Only the details captured during your onboarding are shown — pick a section, tick the fields to change and enter the new value">
       <Section title="1 · What do you want to change?">
         <div className="src-h"><span className="src-tag hr">HR</span>Entered by HR when your record was created</div>
         <div className="req-pick" style={{ marginBottom: 14 }}>{hrCats.map(x => (
           <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => setCat(x.k)}>
-            <div className="row jb"><Icon name={x.ic} size={17} />{x.major && <span className="appr-badge"><Icon name="shield" size={10} />HR approval</span>}</div>
-            <b>{x.k}</b><span>{x.fields.length} fields · {x.fields.map(f => f.f).slice(0, 2).join(', ')}…</span>
+            <div className="row jb"><Icon name={x.ic} size={17} /><span className="appr-badge"><Icon name="shield" size={10} />HR approval</span></div>
+            <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
           </button>
         ))}</div>
         <div className="src-h"><span className="src-tag you">You</span>Filled by you in the onboarding profile (ESS)</div>
         <div className="req-pick">{youCats.map(x => (
           <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => setCat(x.k)}>
-            <div className="row jb"><Icon name={x.ic} size={17} />{x.major && <span className="appr-badge"><Icon name="shield" size={10} />HR approval</span>}</div>
-            <b>{x.k}</b><span>{x.fields.length} fields · {x.fields.map(f => f.f).slice(0, 2).join(', ')}…</span>
+            <div className="row jb"><Icon name={x.ic} size={17} />
+              <span className={'appr-badge ' + (x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
+                {x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
+              </span>
+            </div>
+            <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
           </button>
         ))}</div>
       </Section>
 
-      <Section title={'2 · ' + c.k} sub={c.src}
+      <Section title={'2 · ' + c.name} sub={c.src}
         right={<span className={'src-tag ' + (c.by === 'HR' ? 'hr' : 'you')}>{c.by === 'HR' ? 'Entered by HR' : 'Filled by you'}</span>}>
-        {c.by === 'HR' && <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>These were set by HR during onboarding.</b> {c.note}</div></div>}
-        <div className="chg-wrap">
-          <div className="chg-row h"><span /><span>Field</span><span>Value on record (onboarding)</span><span>Requested Value</span></div>
-          {c.fields.map(x => {
-            const s = vals[x.f] || {};
-            return (
-              <div key={x.f} className={'chg-row ' + (s.on ? 'on' : '')}>
-                <span className={'cbx ' + (s.on ? 'on' : '')} onClick={() => set(x.f, { on: !s.on })} style={{ cursor: 'pointer' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
-                <b className="sm row g6">{x.f}{x.major && <span className="hr-tag" title="Change needs HR approval"><Icon name="shield" size={9} />HR</span>}</b>
-                <span className="cur">{x.v}</span>
-                {x.opts
-                  ? <div className="sel"><select className="inp" value={s.v || ''} disabled={!s.on} onChange={e => set(x.f, { v: e.target.value })}><option value="" disabled>Select</option>{x.opts.filter(o => o !== x.v).map(o => <option key={o}>{o}</option>)}</select><Icon name="down" size={14} /></div>
-                  : <input className="inp" disabled={!s.on} type={/Date of|Expiry/.test(x.f) ? 'date' : 'text'} value={s.v || ''} placeholder={s.on ? 'New value' : '—'} onChange={e => set(x.f, { v: /IFSC|PAN|Name as on/.test(x.f) ? e.target.value.toUpperCase() : e.target.value })} />}
-              </div>
-            );
-          })}
-        </div>
-        {cat === 'Bank Details' && <div className="info-b mt12"><Icon name="info" size={15} /><div>Enter the full account number — it's masked after submission. Account holder name must match your PAN. Requests approved after the 25th apply from next month's payroll.</div></div>}
+        {c.by === 'HR' && c.note && <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>These were set by HR during onboarding.</b> {c.note}</div></div>}
+        {c.by !== 'HR' && c.note && <div className="info-b mb12"><Icon name="info" size={15} /><div>{c.note}</div></div>}
+
+        {sectionMode ? (
+          c.section === 'family'
+            ? <FamilyEditor initial={familyRows || sectionInitial.family} setEntries={setFamilyRows} />
+            : c.section === 'experience'
+              ? <ExperienceEditor initial={expVal || { employers: sectionInitial.employers, education: sectionInitial.education }} setEntries={setExpVal} />
+              : <DocumentsEditor documents={documents} onChange={setExpVal} initial={expVal?.entries || sectionInitial.documents} />
+        ) : (
+          <div className="chg-wrap">
+            <div className="chg-row h"><span /><span>Field</span><span>Value on record</span><span>Requested Value</span></div>
+            {c.fields.map(x => {
+              const s = vals[x.label] || {};
+              const dmy = x.type === 'date';
+              return (
+                <div key={x.label} className={'chg-row ' + (s.on ? 'on' : '')}>
+                  <span className={'cbx ' + (s.on ? 'on' : '')} onClick={() => !x.lockNote && set(x.label, { on: !s.on })} style={{ cursor: x.lockNote ? 'not-allowed' : 'pointer' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
+                  <b className="sm row g6">{x.label}{x.major && <span className="hr-tag" title="Change needs HR approval"><Icon name="shield" size={9} />HR</span>}</b>
+                  <span className="cur">{x.v}</span>
+                  {x.lockNote
+                    ? <span className="muted xs" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Icon name="lock" size={12} />{x.lockNote}</span>
+                    : x.opts
+                      ? <div className="sel"><select className="inp" value={s.v || ''} disabled={!s.on} onChange={e => set(x.label, { v: e.target.value })}><option value="" disabled>Select</option>{x.opts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select><Icon name="down" size={14} /></div>
+                      : <input
+                          className="inp"
+                          disabled={!s.on}
+                          type={x.type === 'number' ? 'number' : 'text'}
+                          value={s.v || ''}
+                          placeholder={s.on ? (dmy ? 'dd/mm/yyyy' : 'New value') : '—'}
+                          onChange={e => set(x.label, { v: /IFSC|PAN Number/i.test(x.label) ? e.target.value.toUpperCase() : e.target.value })}
+                          onBlur={e => { if (dmy && e.target.value && !isoFromDMY(e.target.value)) toast('Enter the date as dd/mm/yyyy', 'red'); }}
+                        />}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {c.k === 'bank' && <div className="info-b mt12"><Icon name="info" size={15} /><div>Enter the full account number — it&apos;s masked after submission. Account holder name must match your PAN. Requests approved after the 25th apply from next month&apos;s payroll.</div></div>}
       </Section>
 
-      {c.doc && (
-        <Section title="3 · Supporting document" sub={c.doc + (docReq ? '' : ' · optional for the fields you picked')}>
-          {doc
-            ? <div className="att" style={{ marginTop: 0 }}><Icon name="paperclip" size={14} /><a>{doc}</a><span className="muted xs">Uploaded</span><div className="f1" /><Btn small variant="ghost" icon="trash" onClick={() => setDoc(null)} /></div>
-            : <div onClick={() => setDoc(cat.toLowerCase().replace(/[^a-z]+/g, '_') + '_proof.pdf')}><Dropzone label="Upload proof" sub="PDF, JPG, PNG up to 5 MB" /></div>}
-        </Section>
-      )}
+      <Section title="3 · Supporting document"
+        sub={sectionMode
+          ? (c.doc?.text || 'Optional for this section')
+          : docRequired
+            ? `${c.doc?.text || 'Proof required'} — required for: ${picked.filter(x => x.major || c.doc?.requiredFor === 'any').map(x => x.label).join(', ') || '—'}`
+            : 'Optional for the fields you picked'}>
+        {docId && docName ? (
+          <div className="att" style={{ marginTop: 0 }}><Icon name="paperclip" size={14} /><a>{docName}</a><span className="muted xs">Uploaded</span><div className="f1" /><Btn small variant="ghost" icon="trash" onClick={() => { setDocId(null); setDocName(null); }} /></div>
+        ) : (
+          <div onClick={(e: any) => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.pdf,.jpg,.jpeg,.png'; inp.onchange = () => { const f = inp.files?.[0]; if (f) uploadProof(f); }; inp.click(); e.preventDefault(); }}>
+            <Dropzone label={docUploading ? 'Uploading…' : 'Upload proof'} sub="PDF, JPG, PNG up to 5 MB — uploaded to your Documents" />
+          </div>
+        )}
+        {docErr && <div className="warn mt8" style={{ color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {docErr}</div>}
+        {docRequired && !docId && <div className="warn mt8" style={{ color: '#b45309', fontSize: 12 }}><Icon name="alert" size={13} /> Submit stays blocked until the required proof is uploaded.</div>}
+      </Section>
 
-      <Section title={(c.doc ? 4 : 3) + ' · Remarks for the reviewer'}>
+      <Section title="4 · Remarks for the reviewer">
         <Grid cols={2}>
           <Field label="Remarks" span={2}><Textarea value={rem} onChange={(e: any) => setRem(e.target.value)} placeholder="Why is this change needed?" /></Field>
         </Grid>
@@ -242,7 +644,7 @@ function NewRequest({ cats, employeeId, onCancel, onSubmitted }: { cats: CatDef[
       </Section>
 
       <div className="ffoot">
-        <span className="muted xs">{changes.length ? <><b>{changes.length}</b> field{changes.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> Manager → applied on approval</>}</span>
+        <span className="muted xs">{sectionMode ? <><b>Multi-entry section</b> · goes to HR for approval</> : <>{picked.length ? <><b>{picked.length}</b> field{picked.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> applied on approval</>}</>}</span>
         <div className="row g8">
           <Btn onClick={onCancel}>Cancel</Btn>
           <Btn variant="primary" icon="send" disabled={!ok || submitting} onClick={submit}>
@@ -254,11 +656,43 @@ function NewRequest({ cats, employeeId, onCancel, onSubmitted }: { cats: CatDef[
   );
 }
 
-// ─── Main page ───
+// Family / experience / document section initial values are passed in from
+// the main page via the `sectionInitial` prop (see Main page below).
+
+function DocumentsEditor({ documents, initial, onChange }: { documents: any[]; initial: any[] | null; onChange: (v: any) => void }) {
+  const rows: any[] = initial && initial.length ? initial : [{ name: '', type: 'other', category: 'other', description: '', existingId: null }];
+  const upd = (i: number, k: string, v: any) => onChange({ entries: rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
+  return (
+    <div className="req-entries">
+      {documents.length > 0 && (
+        <div className="info-b mb12"><Icon name="file" size={14} /><div><b>On record:</b> {documents.slice(0, 6).map(d => d.name).join(', ')}{documents.length > 6 ? ` +${documents.length - 6} more` : ''}</div></div>
+      )}
+      {rows.map((r, i) => (
+        <div key={i} className="req-entry">
+          <div className="req-entry-head">
+            <b className="sm">Document {i + 1}</b>
+            {rows.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => onChange({ entries: rows.filter((_, j) => j !== i) })} />}
+          </div>
+          <div className="obw-fgrid">
+            <Field label="Document name" req><input className="inp" value={r.name || ''} onChange={e => upd(i, 'name', e.target.value)} /></Field>
+            <Field label="Correction / action"><input className="inp" value={r.description || ''} onChange={e => upd(i, 'description', e.target.value)} placeholder="Re-upload with corrected name / new expiry…" /></Field>
+          </div>
+        </div>
+      ))}
+      <Btn small variant="ghost" icon="plus" onClick={() => onChange({ entries: [...rows, { name: '', type: 'other', category: 'other', description: '', existingId: null }] })}>Add document request</Btn>
+    </div>
+  );
+}
+
+// ─── Main page ─────────────────────────────────────────────────────────────
+
 export default function UpdateRequestsPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [me, setMe] = useState<any>(null);
+  const [secMap, setSecMap] = useState<Record<string, any>>({});
+  const [documents, setDocuments] = useState<any[]>([]);
+  const [masters, setMasters] = useState<any>(EMPTY_MASTERS);
   const [reqs, setReqs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [mode, setMode] = useState<'list' | 'new'>(searchParams.get('mode') === 'new' ? 'new' : 'list');
@@ -272,11 +706,34 @@ export default function UpdateRequestsPage() {
       setLoading(true);
       try {
         const headers = getAuthHeaders();
-        const empRes = await fetch(apiUrl('/api/employees?own=1&limit=1'), { headers });
-        const empJson = await empRes.json().catch(() => ({}));
+        const mpRes = await fetch(apiUrl('/api/my-profile'), { headers });
+        const mp = mpRes.ok ? await mpRes.json().catch(() => ({})) : {};
         if (cancelled) return;
-        const emp = (empJson.employees || empJson.data || [])[0] || null;
-        if (emp) setMe(emp);
+        const emp = mp.employee || null;
+        setMe(emp);
+        const map: Record<string, any> = {};
+        for (const s of mp.sections || []) {
+          try { map[s.sectionKey] = typeof s.data === 'string' ? JSON.parse(s.data) : (s.data || {}); } catch { map[s.sectionKey] = {}; }
+        }
+        setSecMap(map);
+        setDocuments(mp.documents || []);
+
+        // BUG_385 — company masters for the master-data dropdowns
+        const [dep, des, com, br, emps] = await Promise.all([
+          fetch(apiUrl('/api/departments?limit=200'), { headers }).then(r => r.json()).catch(() => ({})),
+          fetch(apiUrl('/api/designations?limit=500'), { headers }).then(r => r.json()).catch(() => ({})),
+          fetch(apiUrl('/api/companies?limit=200'), { headers }).then(r => r.json()).catch(() => ({})),
+          fetch(apiUrl('/api/branches?limit=200'), { headers }).then(r => r.json()).catch(() => ({})),
+          fetch(apiUrl('/api/employees?limit=500'), { headers }).then(r => r.json()).catch(() => ({})),
+        ]);
+        if (cancelled) return;
+        setMasters({
+          departments: dep.departments || dep.data || [],
+          designations: des.designations || des.data || [],
+          companies: com.companies || com.data || [],
+          branches: br.branches || br.data || [],
+          employees: emps.employees || emps.data || [],
+        });
 
         const reqRes = await fetch(apiUrl('/api/employees/update-requests?scope=mine&limit=50'), { headers });
         const reqJson = reqRes.ok ? await reqRes.json().catch(() => ({})) : {};
@@ -291,26 +748,41 @@ export default function UpdateRequestsPage() {
     return () => { cancelled = true; };
   }, [refreshKey]);
 
-  const cats = useMemo(() => me ? buildReqCats(me) : [], [me]);
+  const cats = useMemo(() => me ? buildCats(me, secMap, masters) : [], [me, secMap, masters]);
 
-  // Normalize requests for display
+  // Normalize requests for display — read fieldLabel (human) and resolve
+  // section-edit payloads into readable change rows.
   const norm = useMemo(() => reqs.map((r: any) => {
-    const changes = Array.isArray(r.changes)
-      ? r.changes.map((c: any) => Array.isArray(c) ? c : [c.field || c.fieldName, c.oldValue || c.old || '—', c.newValue || c.new || '—'])
-      : r.fieldName ? [[r.fieldName, r.oldValue || '—', r.newValue || '—']] : [];
-    const s = r.status || 'Pending';
+    const SECTION_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
+    let changes: [string, string, string][] = [];
+    if (SECTION_KEYS.includes(String(r.fieldName))) {
+      const parseEntries = (raw: any, label: string): [string, string, string][] => {
+        try {
+          const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          const entries = parsed?.entries || [];
+          if (Array.isArray(entries) && entries.length) {
+            return [[label, `${entries.length} entr${entries.length > 1 ? 'ies' : 'y'} on record`, entries.map((e: any) => e.name || e.title || e.company || '?').join(', ')]];
+          }
+          return [[label, 'No entries on record', 'Submitted (see request)']];
+        } catch { return [[label, '—', '—']]; }
+      };
+      changes = parseEntries(r.newValue, r.fieldLabel || r.fieldName);
+    } else {
+      changes = [[r.fieldLabel || r.fieldName, r.oldValue || 'Not provided', r.newValue || '—']];
+    }
+    const s = r.status === 'applied' ? 'Approved' : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1);
     return {
       id: r.id,
-      cat: r.category || r.type || r.fieldName || 'Profile Update',
-      date: fmtDate(r.requestedAt || r.createdAt || r.date),
+      cat: CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update',
+      date: fmtDMY(r.requestedAt || r.createdAt),
       s,
-      major: r.majorChange || r.requiresApproval || false,
+      major: r.currentTier > 0 || false,
       changes,
-      doc: r.supportingDocument || r.document || r.doc || '',
-      remarks: r.remarks || r.reason || '',
-      reviewer: r.reviewer || (r.reviewedBy ? `${r.reviewedBy.firstName || ''} ${r.reviewedBy.lastName || ''}`.trim() : null),
+      doc: r.documentId || '',
+      remarks: r.reason || r.remarks || '',
+      reviewer: r.reviewedBy ? `${r.reviewedBy.firstName || ''} ${r.reviewedBy.lastName || ''}`.trim() : null,
       comment: r.approverComments || r.comment || '',
-      eff: r.effectiveDate ? fmtDate(r.effectiveDate) : '',
+      eff: r.appliedAt ? fmtDMY(r.appliedAt) : '',
       flow: r.flow || [],
     };
   }), [reqs]);
@@ -334,7 +806,7 @@ export default function UpdateRequestsPage() {
     return (
       <div className="content-in">
         <PageHeader icon="inbox" title="Update Requests" sub="Ask HR to change your profile details and track each request" />
-        <Card><div className="empty-st">We couldn't load your employee record. Please contact HR if this looks wrong.</div></Card>
+        <Card><div className="empty-st">We couldn&apos;t load your employee record. Please contact HR if this looks wrong.</div></Card>
       </div>
     );
   }
@@ -345,6 +817,13 @@ export default function UpdateRequestsPage() {
         <NewRequest
           cats={cats}
           employeeId={me.id}
+          documents={documents}
+          sectionInitial={{
+            family: Array.isArray(secMap.family?.dependents) ? secMap.family.dependents : [],
+            employers: Array.isArray(secMap.experience?.employers) ? secMap.experience.employers : [],
+            education: Array.isArray(secMap.experience?.education) ? secMap.experience.education : [],
+            documents: [],
+          }}
           onCancel={() => { setMode('list'); router.replace('/my-profile/update-requests'); }}
           onSubmitted={() => { setMode('list'); setRefreshKey(k => k + 1); router.replace('/my-profile/update-requests'); }}
         />
@@ -362,18 +841,18 @@ export default function UpdateRequestsPage() {
           </div>
           <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
           {!r ? (
-            <Card><div className="empty-st">No requests here. Click "New Request" to ask HR to change your profile details.</div></Card>
+            <Card><div className="empty-st">No requests here. Click &quot;New Request&quot; to ask HR to change your profile details.</div></Card>
           ) : (
             <div className="cols-split">
               <Card pad={false}>
                 <div>
                   {list.map((q, i) => (
                     <div key={q.id || i} className={`my-req ${r === q ? 'on' : ''}`} onClick={() => setSel(i)} style={{ cursor: 'pointer' }}>
-                      <span className="ic-sq"><Icon name={(cats.find(c => c.k === q.cat) || {}).ic || 'edit'} size={14} /></span>
+                      <span className="ic-sq"><Icon name="edit" size={14} /></span>
                       <div className="f1">
                         <div className="row jb"><b>{q.cat}</b><span className="muted xs">{q.date}</span></div>
                         <div className="row jb mt4">
-                          <span className="muted xs mono">{q.id} · {q.changes.length} field{q.changes.length > 1 ? 's' : ''}</span>
+                          <span className="muted xs mono">{q.id} · {q.changes.length} change{q.changes.length > 1 ? 's' : ''}</span>
                           <div className="row g6">{q.major && <span className="appr-badge"><Icon name="shield" size={10} />HR</span>}<Status s={q.s} /></div>
                         </div>
                       </div>
@@ -384,17 +863,17 @@ export default function UpdateRequestsPage() {
               <Card title={`${r.cat} change request`} sub={`${r.id} · raised ${r.date}`}
                 actions={<div className="row g6">{r.major && <span className="appr-badge"><Icon name="shield" size={10} />Requires HR approval</span>}<Status s={r.s} /></div>}>
                 <table className="diff">
-                  <thead><tr><th>Field</th><th>Current Value</th><th>Requested Value</th></tr></thead>
+                  <thead><tr><th>Field</th><th>Value on record</th><th>Requested Value</th></tr></thead>
                   <tbody>
                     {r.changes.length > 0 ? r.changes.map((c: any, i: number) => (
-                      <tr key={i}><td className="strong">{c[0]}</td><td><s>{c[1]}</s></td><td className="new">{c[2]}</td></tr>
+                      <tr key={i}><td className="strong">{c[0]}</td><td>{c[1]}</td><td className="new">{c[2]}</td></tr>
                     )) : <tr><td colSpan={3} className="muted center">No field-level changes recorded.</td></tr>}
                   </tbody>
                 </table>
-                {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document: <a>{r.doc}</a><Btn small variant="ghost" icon="eye">Preview</Btn></div>}
+                {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document attached</div>}
                 <Section title="Your remarks"><div className="quote">{r.remarks || 'No remarks provided.'}</div></Section>
                 {r.reviewer && (
-                  <Section title="Reviewer response" right={r.eff && <span className="muted xs">Effective from <b>{r.eff}</b></span>}>
+                  <Section title="Reviewer response" right={r.eff && <span className="muted xs">Applied on <b>{r.eff}</b></span>}>
                     <div className={`info-b ${r.s === 'Rejected' ? 'a' : 'g'}`}><Avatar name={r.reviewer} size={24} /><div><b>{r.reviewer}</b> · {r.s}<div>{r.comment}</div></div></div>
                   </Section>
                 )}
@@ -407,9 +886,9 @@ export default function UpdateRequestsPage() {
                   ]} />
                 </Section>
                 <div className="ffoot">
-                  <span className="muted xs">{r.s === 'Pending' || r.s === 'applied' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : 'Changes are now on your profile and in your edit log'}</span>
+                  <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : 'Changes are now on your profile and in your edit log'}</span>
                   <div className="row g8">
-                    {(r.s === 'Pending' || r.s === 'applied') && (
+                    {r.s === 'Pending' && (
                       <Btn icon="x" onClick={async () => {
                         try {
                           const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), {

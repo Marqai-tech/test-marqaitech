@@ -195,6 +195,9 @@ export async function transitionLifecycle(
         lifecycleStatus: toStatus,
         activatedAt: toStatus === 'active' ? new Date() : undefined,
         onboardingCompletedAt: toStatus === 'active' ? new Date() : undefined,
+        // HR approval flag (bug sheet flag 0 → 1): the moment HR approves the
+        // profile the employee is activated, so flip hrApproved to true.
+        hrApproved: toStatus === 'active' ? true : undefined,
         // Keep legacy employeeStatus field in sync for back-compat
         employeeStatus: toStatus === 'active' ? 'confirmed' : toStatus === 'exited' ? 'resigned' : (fromStatus || 'pending_joining'),
         status: toStatus === 'active' ? 'active' : toStatus === 'exited' ? 'resigned' : 'active',

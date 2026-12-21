@@ -583,7 +583,7 @@ function RowPair({
         <td>
           <div className="row g10">
             <PresenceDot employeeId={e.id}>
-              <Avatar name={e._name} size={32} />
+              <Avatar name={e._name} size={32} photo={e.avatar} />
             </PresenceDot>
             <div style={{ minWidth: 0 }}>
               <div className="strong">{e._name}</div>

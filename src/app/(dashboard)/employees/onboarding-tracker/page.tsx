@@ -567,7 +567,7 @@ export default function OnboardingTrackerPage() {
                     >
                       <td>
                         <div className="row g10">
-                          <Avatar name={j.name} />
+                          <Avatar name={j.name} photo={typeof j.photoUrl === 'string' ? j.photoUrl : undefined} />
                           <div>
                             <div className="strong">{j.name}</div>
                             <div className="muted xs mono">{j.employeeId}</div>
@@ -582,6 +582,20 @@ export default function OnboardingTrackerPage() {
                       <td className="xs">{j.mgr}</td>
                       <td>
                         <Badge tone={LIFECYCLE_TONES[lc]}>{LIFECYCLE_LABELS[lc]}</Badge>
+                        <div className="mt4">
+                          <span
+                            className="ot-hrflag"
+                            title={j.hrApproved ? 'HR approved (flag 1) — ESS access enabled' : 'Awaiting HR approval (flag 0)'}
+                            style={{
+                              display: 'inline-flex', alignItems: 'center', gap: 4,
+                              fontSize: 10, fontWeight: 600, padding: '1px 7px', borderRadius: 999,
+                              background: j.hrApproved ? '#dcfce7' : '#f1f5f3',
+                              color: j.hrApproved ? '#15803d' : '#64748b',
+                            }}
+                          >
+                            HR flag {j.hrApproved ? '1' : '0'}
+                          </span>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -816,6 +830,37 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     }
   };
 
+  /** PATCH /api/employees/onboarding-tracker — direct HR approval (flag 0 → 1).
+   *  Activates the joiner: lifecycleStatus → 'active', hrApproved → true and
+   *  ESS access is enabled immediately (used when HR approves from here). */
+  const approveAndActivate = async () => {
+    setActionLoading(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/onboarding-tracker'), {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          employeeId: joiner.id,
+          action: 'activate',
+          comments: 'HR approved the profile from the Onboarding Tracker',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(`Failed: ${data.error || res.statusText}`, 'red');
+        return;
+      }
+      toast('Profile approved by HR (flag 1) — employee activated, ESS access enabled', 'green');
+      onRefresh();
+      setDetail(null);
+      setActivation(null);
+    } catch {
+      toast('Network error', 'red');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   /** POST /api/employees/invitations — resend the onboarding invitation */
   const resendInvitation = async () => {
     setActionLoading(true);
@@ -920,6 +965,17 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         sub={`${verifiedCount}/${sections.length} verified · ${submittedCount} submitted · ${correctionCount} needs correction`}
         actions={
           <div className="row g8 wrap">
+            {lifecycleStatus !== 'active' && (
+              <Btn
+                small
+                variant="primary"
+                icon="shield"
+                disabled={actionLoading}
+                onClick={approveAndActivate}
+              >
+                Approve &amp; Activate (flag 0 → 1)
+              </Btn>
+            )}
             <Btn
               small
               icon="file"
@@ -1103,7 +1159,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         <Card title="Employee Summary">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="row g10">
-              <Avatar name={employeeName} size={44} />
+              <Avatar name={employeeName} size={44} photo={typeof joiner.photoUrl === 'string' ? joiner.photoUrl : undefined} />
               <div style={{ minWidth: 0 }}>
                 <div className="strong" style={{ fontSize: 14 }}>
                   {employeeName}

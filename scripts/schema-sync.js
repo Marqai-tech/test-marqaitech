@@ -503,6 +503,12 @@ async function main() {
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "preboardingCandidateId" TEXT`,
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "linkedApplicationId" TEXT`,
     `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "linkedOfferId" TEXT`,
+    // ─── Employee Module bug-sheet fix: HR approval flag (flag 0 → 1) ───
+    // hrApproved flips to true when HR approves the joiner's profile in the
+    // Onboarding Tracker (lifecycleStatus → 'active'). Backfill employees
+    // that were activated before the column existed.
+    `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "hrApproved" BOOLEAN NOT NULL DEFAULT false`,
+    `UPDATE "Employee" SET "hrApproved" = true WHERE "lifecycleStatus" = 'active' AND "hrApproved" = false`,
     `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "jobApplicationId" TEXT`,
 
     // ─── BRD 5.3 Preboarding Initiation ───

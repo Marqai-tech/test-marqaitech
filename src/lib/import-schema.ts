@@ -64,7 +64,7 @@ export const DEFAULT_MASTERS: Record<string, string[]> = {
   visaTypes: ['Not applicable', 'H-1B', 'L-1', 'Schengen', 'UK Skilled Worker', 'Business'],
   qualifications: ['10th', '12th', 'Diploma', "Bachelor's", "Master's", 'PhD'],
   bgvStatus: ['Not initiated', 'Initiated', 'Cleared', 'Discrepancy'],
-  idProofTypes: ['Aadhaar', 'Passport', 'Voter ID', 'Driving License'],
+  idProofTypes: ['Aadhaar', 'Passport', 'Voter ID'],
   yesNo: ['Yes', 'No'],
 };
 
@@ -165,12 +165,15 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('taxRegime', 'Tax Regime', 'select', 0, 'taxRegimes'),
   ]),
   S('Bank Details', [
-    F('accountHolder', 'Account Holder Name', 'text', 0, null, { cond: { f: 'paymentMode', in: ['Bank Transfer'] } }),
-    F('bankName', 'Bank Name', 'select', 0, 'banks', { cond: { f: 'paymentMode', in: ['Bank Transfer'] }, aliases: ['bank'] }),
+    // BUG_397 — bank details are filled by the employee in onboarding; in bulk
+    // import they are OPTIONAL (never conditionally required on Payment Mode).
+    F('accountHolder', 'Account Holder Name', 'text', 0, null, { aliases: ['account holder'] }),
+    F('bankName', 'Bank Name', 'select', 0, 'banks', { aliases: ['bank'] }),
     F('accountType', 'Account Type', 'select', 0, 'accountTypes'),
-    F('accountNumber', 'Account Number', 'account', 0, null, { aliases: ['bank account', 'account no', 'a/c no'], cond: { f: 'paymentMode', in: ['Bank Transfer'] }, example: '50100234567890' }),
-    F('ifsc', 'IFSC Code', 'ifsc', 0, null, { aliases: ['ifsc'], cond: { f: 'paymentMode', in: ['Bank Transfer'] }, example: 'HDFC0001234' }),
-    F('upi', 'UPI ID', 'text', 0),
+    F('accountNumber', 'Account Number', 'account', 0, null, { aliases: ['bank account', 'account no', 'a/c no'], example: '50100234567890' }),
+    F('ifsc', 'IFSC Code', 'ifsc', 0, null, { aliases: ['ifsc'], example: 'HDFC0001234' }),
+    // BUG_360/393 — UPI ID removed from the import registry (removed from
+    // onboarding; not an HR field).
   ]),
   S('Emergency Contact', [
     F('ecName', 'Emergency Contact Name', 'text', 0, null, { aliases: ['emergency contact', 'emergency name'] }),
@@ -186,24 +189,12 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('dep1Relation', 'Dependent 1 Relationship', 'select', 0, 'relationships'),
     F('dep1Dob', 'Dependent 1 Date of Birth', 'date', 0),
   ]),
-  S('Nominees', [
-    F('nom1Name', 'Nominee 1 Name', 'text', 0),
-    F('nom1Relation', 'Nominee 1 Relationship', 'select', 0, 'relationships'),
-    F('nom1Dob', 'Nominee 1 Date of Birth', 'date', 0),
-    F('nom1Share', 'Nominee 1 Share (%)', 'number', 0, null, { min: 0, max: 100, example: '100' }),
-  ]),
-  S('PF, ESI, UAN & Professional Tax', [
-    F('pan', 'PAN', 'pan', 0, null, { aliases: ['pan number', 'pan no'], example: 'ABCDE1234F' }),
-    F('aadhaar', 'Aadhaar Number', 'aadhaar', 0, null, { aliases: ['aadhaar', 'aadhar', 'uid'], example: '234567890123' }),
-    F('nameAsAadhaar', 'Name as per Aadhaar', 'text', 0),
-    F('pfApplicable', 'PF Applicable', 'select', 0, 'yesNo'),
-    F('uan', 'UAN', 'uan', 0, null, { aliases: ['uan number', 'uan pf'], example: '100234567890' }),
-    F('prevPf', 'Previous PF Number', 'text', 0),
-    F('esiApplicable', 'ESI Applicable', 'select', 0, 'yesNo'),
-    F('esiNumber', 'ESI Number', 'esi', 0, null, { cond: { f: 'esiApplicable', in: ['Yes'] }, example: '31000123450001001' }),
-    F('ptApplicable', 'Professional Tax Applicable', 'select', 0, 'yesNo'),
-    F('ptState', 'Professional Tax State', 'select', 0, 'ptStates', { cond: { f: 'ptApplicable', in: ['Yes'] } }),
-  ]),
+  // BUG_362/393 — the Nominees section was removed from onboarding and does
+  // not appear in the HR import registry.
+  // BUG_363/392/397 — the Statutory (PF / ESI / UAN / Professional Tax)
+  // section was removed from onboarding; PAN / Aadhaar / UAN / ESI are
+  // employee-owned identity data and must not be in the HR bulk template,
+  // sample, export or mapping (privacy).
   S('Overseas / Passport Information', [
     F('passportNumber', 'Passport Number', 'passport', 0, null, { example: 'N1234567' }),
     F('passportExpiry', 'Passport Expiry', 'date', 0, null, { cond: { f: 'passportNumber', filled: true } }),

@@ -11,7 +11,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
-import { PROFILE_SECTION_REQUESTS, applyProfileSectionChange } from '@/lib/employee-update-request';
+import { PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId } from '@/lib/employee-update-request';
 
 function corsHeaders() {
   return {
@@ -314,9 +314,28 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         let parsedValue: unknown = newValue;
         try { parsedValue = JSON.parse(newValue); } catch { /* keep as string */ }
         // Task 139 — date fields must land as Date objects (Prisma timestamp columns)
-        if (typeof parsedValue === 'string' && ['originalBirthday', 'dateOfBirth'].includes(updateRequest.fieldName)) {
+        if (typeof parsedValue === 'string' && ['originalBirthday', 'dateOfBirth', 'passportExpiry'].includes(updateRequest.fieldName)) {
           const d = new Date(parsedValue);
           if (!isNaN(d.getTime())) parsedValue = d;
+        }
+        // Bug-sheet BUG_385 — master-data (relation) fields: the request stores
+        // the readable master NAME; resolve it back to the foreign-key ID.
+        if (RELATION_FIELD_LABELS[updateRequest.fieldName] || updateRequest.fieldName === 'reportingManagerId') {
+          if (typeof parsedValue === 'string') {
+            const resolvedId = await resolveRelationValueToId(db as any, updateRequest.fieldName, parsedValue);
+            if (!resolvedId) {
+              return NextResponse.json(
+                { error: `Could not resolve "${parsedValue}" to a valid ${updateRequest.fieldLabel || updateRequest.fieldName}. Pick the value from the dropdown again.` },
+                { status: 400, headers: corsHeaders() },
+              );
+            }
+            parsedValue = resolvedId;
+          }
+        }
+        // Integer columns must receive numbers, not strings
+        if (updateRequest.fieldName === 'childrenCount' && typeof parsedValue === 'string') {
+          const n = Number(parsedValue.replace(/\D/g, ''));
+          parsedValue = isNaN(n) ? parsedValue : n;
         }
 
         await db.employee.update({

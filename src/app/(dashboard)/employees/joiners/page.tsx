@@ -1,23 +1,24 @@
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+/**
+ * New Joiners & Invites — REAL invite flow (bug sheet HRMS_BUG_400/401/402).
+ *
+ * Previous version simulated account creation with setTimeout. This version:
+ *   • lists upcoming/recent joiners from /api/employees with their REAL
+ *     employee ID (auto-generated from the Employee Settings series), photo,
+ *     credentials status and lifecycle stage;
+ *   • "Send Invites" calls POST /api/employees/invite (creates the login
+ *     account with a policy-compliant password and emails the login details
+ *     per the Access & Invitation settings — Send-now behaviour);
+ *   • "Resend" re-invites an already-invited joiner (new password is issued);
+ *   • invitation status badges: Not invited / Invited (sent) / Accepted
+ *     (credentials active) / Activated (ESS access enabled), driven by the
+ *     credentialsStatus + lifecycleStatus fields returned by the API.
+ */
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Modal, Stat, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
-
-const ACCOUNT_STEPS: [string, string][] = [
-  ['Employee ID', 'idcard'],
-  ['Official mailbox', 'mail'],
-  ['ESS login', 'key'],
-  ['Biometric / Attendance', 'clock'],
-  ['Welcome email', 'send'],
-];
-
-function mkEmail(name: string): string {
-  const p = (name || '').toLowerCase().split(' ');
-  if (!p.length) return '';
-  return `${p[0]}.${p[p.length - 1][0] || 'x'}@marqaitech.com`;
-}
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -26,115 +27,165 @@ function fmtDate(d: any): string {
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+type InviteState = 'not_invited' | 'invited' | 'active';
+
+function inviteStateOf(e: any): InviteState {
+  const cs = String(e.credentialsStatus || 'not_invited');
+  if (cs === 'active' || cs === 'inactive') return 'active';
+  if (cs === 'invited') return 'invited';
+  return 'not_invited';
+}
+
+function inviteBadge(s: InviteState, e: any) {
+  if (e.lifecycleStatus === 'active' && s === 'active') return <Badge tone="green">Activated</Badge>;
+  if (s === 'active') return <Badge tone="green">Accepted</Badge>;
+  if (s === 'invited') return <Badge tone="blue">Sent</Badge>;
+  return <Badge tone="gray">Not invited</Badge>;
+}
+
 export default function JoinersPage() {
   const [emps, setEmps] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [ids, setIds] = useState<any>({});
-  const [genning, setGenning] = useState(false);
-  const [sel, setSel] = useState<Set<number>>(new Set());
+  const [sel, setSel] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState(false);
-  const [sending, setSending] = useState<any>(null);
-  const [sent, setSent] = useState<any>({});
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [window, setWindow] = useState<'upcoming' | 'recent' | 'all'>('upcoming');
 
   useEffect(() => {
-    fetch(apiUrl('/api/employees?limit=100'), { headers: getAuthHeaders() })
+    let cancelled = false;
+    setLoading(true);
+    fetch(apiUrl('/api/employees?limit=100&sort=dateOfJoining:desc'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
+        if (cancelled) return;
         const list = d.employees || d.data || d.items || [];
-        // Treat anyone joining within the next ~60 days as an "upcoming joiner"
-        const upcoming = list.filter((e: any) => {
-          const d = e.dateOfJoining || e.doj;
-          if (!d) return false;
-          const dt = new Date(d).getTime();
-          if (isNaN(dt)) return false;
-          return dt >= Date.now() - 7 * 86400000;
-        });
-        setEmps(upcoming.length > 0 ? upcoming : list.slice(0, 8));
-        setLoading(false);
+        setEmps(list);
       })
-      .catch(() => setLoading(false));
-  }, []);
+      .catch(() => { if (!cancelled) setEmps([]); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [refreshKey]);
 
-  const joiners = useMemo(() => emps.map((e: any) => {
-    const name = e.name || `${e.firstName || ''} ${e.lastName || ''}`.trim() || '—';
-    return {
-      name,
-      aadhaarName: (e.aadhaarName || name).toUpperCase(),
-      dept: e.department?.name || e.department || '—',
-      desig: e.designation?.title || e.designation || '—',
-      doj: fmtDate(e.dateOfJoining || e.doj),
-      branch: e.branch?.name || e.branch || '—',
-      mgr: e.reportingManager
-        ? `${e.reportingManager.firstName || ''} ${e.reportingManager.lastName || ''}`.trim()
-        : (e.manager || '—'),
-      personal: e.email || e.personalEmail || 'joiner@example.com',
-    };
-  }), [emps]);
+  const joiners = useMemo(() => {
+    const now = Date.now();
+    const mapped = emps.map((e: any) => {
+      const name = e.name || `${e.firstName || ''} ${e.lastName || ''}`.trim() || '—';
+      const dojMs = e.dateOfJoining ? new Date(e.dateOfJoining).getTime() : NaN;
+      return {
+        id: e.id,
+        empCode: e.employeeId || '—',
+        name,
+        photo: e.avatar || null,
+        dept: e.department?.name || e.department || '—',
+        desig: e.designation?.title || e.designation || '—',
+        dojMs,
+        doj: fmtDate(e.dateOfJoining),
+        branch: e.branch?.name || e.branch || '—',
+        personal: e.personalEmail || e.email || '—',
+        official: e.email || '—',
+        state: inviteStateOf(e),
+        lifecycle: e.lifecycleStatus || 'pending_joining',
+        invitedAt: e.credentialsInvitedAt ? fmtDate(e.credentialsInvitedAt) : null,
+      };
+    });
+    const withDoj = mapped.filter(j => !isNaN(j.dojMs));
+    if (window === 'upcoming') {
+      const list = withDoj.filter(j => j.dojMs >= now - 7 * 86400000);
+      return list.length > 0 ? list : withDoj.slice(0, 8);
+    }
+    if (window === 'recent') {
+      const list = withDoj.filter(j => j.dojMs >= now - 30 * 86400000);
+      return list.length > 0 ? list : withDoj.slice(0, 8);
+    }
+    return withDoj.length > 0 ? withDoj : mapped.slice(0, 8);
+  }, [emps, window]);
 
-  const allSel = sel.size === joiners.length && joiners.length > 0;
-  const toggle = (i: number) => setSel(s => {
+  const stats = useMemo(() => ({
+    total: joiners.length,
+    invited: joiners.filter(j => j.state === 'invited').length,
+    accepted: joiners.filter(j => j.state === 'active').length,
+    pending: joiners.filter(j => j.state === 'not_invited').length,
+  }), [joiners]);
+
+  const allSel = sel.size > 0 && joiners.every(j => sel.has(j.id));
+  const toggle = (id: string) => setSel(s => {
     const n = new Set(s);
-    if (n.has(i)) { n.delete(i); } else { n.add(i); }
+    if (n.has(id)) { n.delete(id); } else { n.add(id); }
     return n;
   });
 
-  const genIds = () => {
-    setGenning(true);
-    joiners.forEach((_, i) => setTimeout(() => {
-      setIds((m: any) => ({ ...m, [i]: `MQ-${String(49 + i).padStart(4, '0')}` }));
-      if (i === joiners.length - 1) {
-        setGenning(false);
-        toast(`${joiners.length} Employee IDs generated from series MQ-####`);
+  const sendInvites = useCallback(async (ids: string[]) => {
+    if (!ids.length) return;
+    setBusyIds(new Set(ids));
+    try {
+      const res = await fetch(apiUrl('/api/employees/invite'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ employeeIds: ids, mode: 'selected' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(`Failed: ${d.error || res.statusText}`, 'red');
+        return;
       }
-    }, 280 * (i + 1)));
-  };
+      const sum = d.summary || {};
+      if (d.adminWarning) toast(d.adminWarning, 'red');
+      if (sum.succeeded > 0) {
+        toast(`${d.message || `Invites sent to ${sum.succeeded} joiner(s)`}`, 'green');
+        setSel(new Set());
+        setRefreshKey(k => k + 1);
+      } else {
+        const firstErr = (d.results || []).find((r: any) => r.error)?.error;
+        toast(firstErr || d.error || 'No invites could be sent', 'red');
+      }
+    } catch {
+      toast('Network error — please try again', 'red');
+    } finally {
+      setBusyIds(new Set());
+    }
+  }, []);
 
-  const sendAll = () => {
+  const sendSelected = () => {
     setPreview(false);
-    const list = [...sel].sort();
-    if (!Object.keys(ids).length) genIds();
-    let t = 400;
-    list.forEach((i) => {
-      ACCOUNT_STEPS.forEach((_, s) => { setTimeout(() => setSending({ i, step: s }), t); t += 260; });
-      setTimeout(() => setSent((m: any) => ({ ...m, [i]: true })), t); t += 120;
-    });
-    setTimeout(() => {
-      setSending(null);
-      toast(`Welcome emails & credentials sent to ${list.length} new joiner${list.length > 1 ? 's' : ''}`);
-      setSel(new Set());
-    }, t + 100);
+    sendInvites([...sel]);
   };
 
-  const first = [...sel][0] ?? 0;
-  const J = joiners[first] || joiners[0];
-  const sentCount = Object.keys(sent).length;
+  const first = [...sel][0];
+  const J = joiners.find(j => j.id === first) || joiners[0];
 
   return (
     <div className="content-in">
       <PageHeader icon="send" title="New Joiners & Invites"
-        sub="Generate employee IDs, create accounts and send welcome emails with login credentials in one go"
+        sub="Send invitation emails with ESS login details to new joiners — statuses, resend and onboarding access in one place"
         actions={<>
-          <Btn icon="idcard" onClick={genIds} disabled={genning || Object.keys(ids).length === joiners.length}>
-            {genning ? 'Generating…' : 'Generate IDs'}
-          </Btn>
-          <Btn variant="primary" icon="send" disabled={!sel.size || !!sending} onClick={() => setPreview(true)}>
+          <Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn>
+          <Btn variant="primary" icon="send" disabled={!sel.size} onClick={() => setPreview(true)}>
             Send Invites{sel.size ? ` (${sel.size})` : ''}
           </Btn>
         </>} />
       <div className="stats4">
-        <Stat label="Joining this month" value={joiners.length} />
-        <Stat label="IDs generated" value={Object.keys(ids).length} tone="blue" sub="Series MQ-####" />
-        <Stat label="Invites sent" value={sentCount} tone="green" sub="Mail + ESS credentials" />
-        <Stat label="Pending invites" value={Math.max(0, joiners.length - sentCount)} tone="amber" />
+        <Stat label="Joiners" value={stats.total} sub={window === 'upcoming' ? 'Joining in the next period' : window === 'recent' ? 'Joined last 30 days' : 'All employees'} />
+        <Stat label="Invites sent" value={stats.invited} tone="blue" sub="Login details emailed" />
+        <Stat label="Accepted" value={stats.accepted} tone="green" sub="Credentials active" />
+        <Stat label="Pending invites" value={stats.pending} tone="amber" />
       </div>
       <div className="cols-2-1">
-        <Card pad={false} title="Upcoming joiners"
-          sub="Select joiners and send invites — each person receives their own credentials automatically"
+        <Card pad={false} title="New joiners"
+          sub="Select joiners and send invites — each person receives their own login credentials by email"
           actions={
-            <span className="chk" onClick={() => setSel(allSel ? new Set() : new Set(joiners.map((_, i) => i)))}>
-              <span className={`cbx ${allSel ? 'on' : ''}`}>{allSel && <Icon name="check" size={11} stroke={3} />}</span>
-              Select all
-            </span>
+            <div className="row g10">
+              {(['upcoming', 'recent', 'all'] as const).map(w => (
+                <button key={w} className={`pill ${window === w ? 'on' : ''}`} onClick={() => { setWindow(w); setSel(new Set()); }}
+                  style={{ fontSize: 12, padding: '3px 10px', borderRadius: 999, border: '1px solid #dbe3df', background: window === w ? '#16a34a' : '#fff', color: window === w ? '#fff' : '#475569', cursor: 'pointer' }}>
+                  {w === 'upcoming' ? 'Upcoming' : w === 'recent' ? 'Last 30 days' : 'All'}
+                </button>
+              ))}
+              <span className="chk" onClick={() => setSel(allSel ? new Set() : new Set(joiners.map(j => j.id)))}>
+                <span className={`cbx ${allSel ? 'on' : ''}`}>{allSel && <Icon name="check" size={11} stroke={3} />}</span>
+                Select all
+              </span>
+            </div>
           }>
           {loading ? (
             <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
@@ -143,7 +194,7 @@ export default function JoinersPage() {
           ) : joiners.length === 0 ? (
             <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
               <Icon name="send" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
-              <div>No upcoming joiners.</div>
+              <div>No new joiners in this window.</div>
             </div>
           ) : (
             <div className="tbl-wrap">
@@ -151,43 +202,41 @@ export default function JoinersPage() {
                 <thead>
                   <tr>
                     <th style={{ width: 30 }} />
-                    <th>Joiner (name as per Aadhaar)</th>
+                    <th>Joiner</th>
                     <th>Employee ID</th>
-                    <th>Official Email</th>
+                    <th>Email</th>
                     <th>Joining</th>
-                    <th>Account</th>
+                    <th>Invite status</th>
+                    <th style={{ width: 90 }} />
                   </tr>
                 </thead>
                 <tbody>
-                  {joiners.map((j, i) => {
-                    const busy = sending && sending.i === i;
+                  {joiners.map(j => {
+                    const busy = busyIds.has(j.id);
                     return (
-                      <tr key={i} className={`click ${sel.has(i) ? 'sel' : ''}`} onClick={() => toggle(i)}>
-                        <td><span className={`cbx ${sel.has(i) ? 'on' : ''}`}>{sel.has(i) && <Icon name="check" size={11} stroke={3} />}</span></td>
+                      <tr key={j.id} className={`click ${sel.has(j.id) ? 'sel' : ''}`} onClick={() => toggle(j.id)}>
+                        <td><span className={`cbx ${sel.has(j.id) ? 'on' : ''}`}>{sel.has(j.id) && <Icon name="check" size={11} stroke={3} />}</span></td>
                         <td>
                           <div className="row g10">
-                            <Avatar name={j.name} />
+                            <Avatar name={j.name} photo={j.photo} />
                             <div>
-                              <div className="strong">{j.aadhaarName}</div>
+                              <div className="strong">{j.name}</div>
                               <div className="muted xs">{j.desig} · {j.dept}</div>
                             </div>
                           </div>
                         </td>
-                        <td>
-                          {ids[i]
-                            ? <span className="mono strong" style={{ color: '#15803d', animation: 'popIn .3s' }}>{ids[i]}</span>
-                            : genning
-                              ? <span className="spin" />
-                              : <span className="muted xs">Not generated</span>}
-                        </td>
-                        <td><span className="mono xs">{mkEmail(j.name)}</span></td>
+                        <td><span className="mono strong">{j.empCode}</span></td>
+                        <td><span className="mono xs">{j.personal}</span></td>
                         <td className="xs">{j.doj}</td>
                         <td>
-                          {sent[i]
-                            ? <Badge tone="green">Invited</Badge>
-                            : busy
-                              ? <span className="row g6 xs muted"><span className="spin" />{ACCOUNT_STEPS[sending.step][0]}</span>
-                              : <Badge tone="gray">Not invited</Badge>}
+                          {busy
+                            ? <span className="row g6 xs muted"><span className="spin" />Sending…</span>
+                            : <div className="row g6">{inviteBadge(j.state, j)}{j.invitedAt && <span className="muted xs">{j.invitedAt}</span>}</div>}
+                        </td>
+                        <td onClick={ev => ev.stopPropagation()}>
+                          {j.state === 'not_invited'
+                            ? <Btn small variant="ghost" icon="send" disabled={busy} onClick={() => sendInvites([j.id])}>Invite</Btn>
+                            : <Btn small variant="ghost" icon="refresh" disabled={busy} onClick={() => sendInvites([j.id])}>Resend</Btn>}
                         </td>
                       </tr>
                     );
@@ -198,51 +247,41 @@ export default function JoinersPage() {
           )}
         </Card>
         <div className="stack">
-          <Card title="Account creation pipeline"
-            sub={sending ? `Provisioning ${joiners[sending.i]?.name || ''}` : 'Runs automatically per joiner'}>
-            <div className="send-prog">
-              {ACCOUNT_STEPS.map(([l, ic], s) => {
-                const st = !sending ? 'idle' : s < sending.step ? 'done' : s === sending.step ? 'run' : 'idle';
-                return (
-                  <div key={l} className="sp-row">
-                    <span className="ic-sq" style={st === 'idle' ? { background: '#f3f5f4', color: '#94a39e' } : {}}>
-                      <Icon name={ic} size={14} />
-                    </span>
-                    <b className="sm">{l}</b>
-                    {st === 'done'
-                      ? <Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} />
-                      : st === 'run'
-                        ? <span className="spin" />
-                        : <span className="muted xs">Queued</span>}
-                  </div>
-                );
-              })}
+          <Card title="How invites work"
+            sub="Per the Access & Invitation settings on Employee Settings">
+            <dl className="mini" style={{ marginTop: 0 }}>
+              <dt>Login account</dt><dd>Created with a policy-compliant temporary password</dd>
+              <dt>Email</dt><dd>Branded welcome email with ESS login details</dd>
+              <dt>Onboarding</dt><dd>Joiner completes their profile, then HR approves</dd>
+              <dt>After approval</dt><dd>HR flag 0 → 1 · full ESS access enabled</dd>
+              <dt>Status</dt><dd>Not invited → Sent → Accepted → Activated</dd>
+            </dl>
+            <div className="info-b mt12">
+              <Icon name="shield" size={15} />
+              <div>Passwords are generated per employee and never shown to HR. Only the invite event is recorded.</div>
             </div>
           </Card>
           <Card title="ID series">
             <dl className="mini" style={{ marginTop: 0 }}>
-              <dt>Format</dt><dd className="mono">MQ-####</dd>
-              <dt>Next number</dt>
-              <dd className="mono">{`MQ-${String(49 + Object.keys(ids).length).padStart(4, '0')}`}</dd>
-              <dt>Rejoiners</dt><dd>Always get a new ID</dd>
-              <dt>Email rule</dt><dd>firstname.l@ · locked</dd>
+              <dt>Employee IDs</dt><dd>Auto-generated from the Employee Settings series when the record is created</dd>
+              <dt>Shown here</dt><dd>The real ID stored on the employee record</dd>
             </dl>
           </Card>
         </div>
       </div>
 
       <Modal open={preview} onClose={() => setPreview(false)} w={620}
-        title={`Send welcome email to ${sel.size} joiner${sel.size > 1 ? 's' : ''}`}
-        sub="Each email is personalised with the joiner's own ID and credentials"
+        title={`Send invite email to ${sel.size} joiner${sel.size > 1 ? 's' : ''}`}
+        sub="Each email is personalised with the joiner's own login details"
         footer={<>
           <Btn onClick={() => setPreview(false)}>Cancel</Btn>
-          <Btn variant="primary" icon="send" onClick={sendAll}>Create accounts & send</Btn>
+          <Btn variant="primary" icon="send" onClick={sendSelected}>Create accounts &amp; send</Btn>
         </>}>
         {J && (
           <div className="mail-prev">
             <div className="mail-top">
               <span>To</span><b>{J.personal}</b>
-              <span>Cc</span><span>{mkEmail(J.name)}, {J.mgr}</span>
+              <span>Cc</span><span>{J.official}</span>
               <span>Subject</span><b>Welcome to Marqaitech, {J.name.split(' ')[0]}! Your login details inside</b>
             </div>
             <div className="mail-hero">
@@ -251,20 +290,19 @@ export default function JoinersPage() {
               <p>We&apos;re excited to have you join {J.dept} on {J.doj}.</p>
             </div>
             <div className="mail-body">
-              Your employee account has been created. Use the credentials below to sign in to the Employee Self-Service portal and complete your onboarding tasks before Day 1.
+              Your employee account has been created. Use the credentials below to sign in to the Employee Self-Service portal and complete your onboarding before Day 1.
               <dl className="cred">
-                <div><dt>Employee ID</dt><dd>{ids[first] || 'MQ-00' + (49 + first)}</dd></div>
-                <div><dt>Official email</dt><dd>{mkEmail(J.name)}</dd></div>
-                <div><dt>ESS username</dt><dd>{mkEmail(J.name)}</dd></div>
+                <div><dt>Employee ID</dt><dd>{J.empCode}</dd></div>
+                <div><dt>Official email</dt><dd>{J.official}</dd></div>
+                <div><dt>ESS username</dt><dd>{J.personal}</dd></div>
                 <div><dt>Temporary password</dt><dd>•••••••••• <span className="muted">(auto-generated, reset on first login)</span></dd></div>
-                <div><dt>Reporting manager</dt><dd style={{ fontFamily: 'inherit' }}>{J.mgr}</dd></div>
               </dl>
               Your reporting location is <b>{J.branch}</b>. Please carry original documents for verification.
             </div>
           </div>
         )}
         <div className="info-b mt16">
-          <Icon name="shield" size={15} />Passwords are generated per employee and never shown to HR. Only the issue event is recorded in Assets & Access.
+          <Icon name="shield" size={15} />Sending is real: the API creates each login account and emails the credentials per your invitation settings.
         </div>
       </Modal>
     </div>

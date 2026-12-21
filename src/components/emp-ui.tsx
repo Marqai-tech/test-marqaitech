@@ -104,10 +104,30 @@ export function Icon({ name, size = 16, stroke = 1.8, style, className, ...p }: 
 
 // ─── Primitives ───
 const AVC = ['#16a34a', '#0ea5e9', '#8b5cf6', '#f59e0b', '#ef4444', '#14b8a6', '#ec4899', '#6366f1'];
-export function Avatar({ name, size = 30 }: any) {
+// Avatar renders the employee's real profile photo when one is available
+// (bug-sheet request: "where the profile pic is required to show it, show it
+// there") and falls back to colour-coded initials otherwise. `photo` accepts
+// a data URL or the /api/employees/{id}/photo URL returned by the list APIs.
+export function Avatar({ name, size = 30, photo, style, className }: any) {
+  const [broken, setBroken] = useState(false);
   const s = name || '?'; const ini = s.split(' ').map((x: string) => x[0]).slice(0, 2).join('').toUpperCase();
   const c = AVC[s.charCodeAt(0) % AVC.length];
-  return <span className="av" style={{ width: size, height: size, fontSize: size * 0.38, background: c + '1f', color: c }}>{ini}</span>;
+  const src = typeof photo === 'string' && photo.trim() !== '' ? photo : null;
+  if (src && !broken) {
+    return (
+      <img
+        src={src}
+        alt={s}
+        className={className}
+        onError={() => setBroken(true)}
+        style={{
+          width: size, height: size, borderRadius: '50%', objectFit: 'cover',
+          display: 'inline-block', flexShrink: 0, background: c + '1f', ...style,
+        }}
+      />
+    );
+  }
+  return <span className={`av ${className || ''}`} style={{ width: size, height: size, fontSize: size * 0.38, background: c + '1f', color: c, ...style }}>{ini}</span>;
 }
 // ─── Profile photo avatar with real upload (client-side compressed) ───
 // Renders the employee's photo when one exists, initials otherwise. The

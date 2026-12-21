@@ -1632,6 +1632,10 @@ export const REFERRAL_HEAL_STATEMENTS: string[] = [
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "lifecycleStatus" TEXT`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "activatedAt" TIMESTAMP(3)`,
   `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingCompletedAt" TIMESTAMP(3)`,
+  // HR approval flag (bug sheet flag 0/1) — backfill employees that were
+  // already activated before the column existed.
+  `ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "hrApproved" BOOLEAN NOT NULL DEFAULT false`,
+  `UPDATE "Employee" SET "hrApproved" = true WHERE "lifecycleStatus" = 'active' AND ("hrApproved" = false)`,
 
   // §15 — structured audit columns on AuditLog
   `ALTER TABLE "AuditLog" ADD COLUMN IF NOT EXISTS "targetEmployeeId" TEXT`,
