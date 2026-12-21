@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
+import { DEFAULT_MASTERS, hrFields, type ImportField } from '@/lib/import-schema';
 
 function corsHeaders() {
   return {
@@ -13,7 +14,24 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
 
-// ── Module template definitions ────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/import/template?module=employees[&sample=1]
+//
+// Employees module (BUG_390–399): the workbook is generated from the shared
+// field registry and contains ONLY HR-owned fields (the fields HR enters in
+// Add Employee). Employee-owned details (DOB, gender, addresses, bank details,
+// passport, experience & education, documents, PAN/Aadhaar…) are filled by the
+// employee in onboarding and are intentionally excluded.
+//
+//   Sheet 1 "Employee Import Template" — HR field headers + 2 sample rows
+//     (row 1 leaves Employee ID blank to demonstrate auto-generation from the
+//      Employee Settings series; row 2 is a partial row with an explicit ID)
+//   Sheet 2 "Instructions"             — Column | Required | Type | Description | Example
+//   Sheet 3 "Dropdown Values"          — allowed values for every dropdown column
+//
+// Other modules (departments / designations / branches / leave-types /
+// salary-structures) keep the legacy static template below.
+// ─────────────────────────────────────────────────────────────────────────────
 
 interface TemplateColumn {
   header: string;
@@ -25,35 +43,6 @@ interface TemplateColumn {
 }
 
 const MODULE_TEMPLATES: Record<string, TemplateColumn[]> = {
-  employees: [
-    { header: 'Employee ID', key: 'employeeId', required: true, type: 'Text', description: 'Unique employee identifier (e.g., EMP001)', example: 'EMP001' },
-    { header: 'First Name', key: 'firstName', required: true, type: 'Text', description: 'Employee first name', example: 'John' },
-    { header: 'Last Name', key: 'lastName', required: true, type: 'Text', description: 'Employee last name', example: 'Doe' },
-    { header: 'Email', key: 'email', required: true, type: 'Email', description: 'Work email address (must be unique)', example: 'john.doe@company.com' },
-    { header: 'Phone', key: 'phone', required: false, type: 'Text', description: 'Phone number with country code', example: '+91 9876543210' },
-    { header: 'Date of Joining', key: 'dateOfJoining', required: false, type: 'Date', description: 'Joining date in YYYY-MM-DD format', example: '2024-01-15' },
-    { header: 'Date of Birth', key: 'dateOfBirth', required: false, type: 'Date', description: 'Birth date in YYYY-MM-DD format', example: '1990-05-20' },
-    { header: 'Gender', key: 'gender', required: false, type: 'Text', description: 'Male, Female, or Other', example: 'Male' },
-    { header: 'Marital Status', key: 'maritalStatus', required: false, type: 'Text', description: 'Marital status (Single, Married, etc.)', example: 'Single' },
-    { header: 'Nationality', key: 'nationality', required: false, type: 'Text', description: 'Nationality', example: 'Indian' },
-    { header: 'Address', key: 'address', required: false, type: 'Text', description: 'Street address', example: '123 Main St' },
-    { header: 'City', key: 'city', required: false, type: 'Text', description: 'City name', example: 'Mumbai' },
-    { header: 'State', key: 'state', required: false, type: 'Text', description: 'State or province', example: 'Maharashtra' },
-    { header: 'Zip Code', key: 'zipCode', required: false, type: 'Text', description: 'Postal / ZIP code', example: '400001' },
-    { header: 'Country', key: 'country', required: false, type: 'Text', description: 'Country name', example: 'India' },
-    { header: 'Blood Group', key: 'bloodGroup', required: false, type: 'Text', description: 'Blood group (A+, B+, O+, etc.)', example: 'O+' },
-    { header: 'Bank Name', key: 'bankName', required: false, type: 'Text', description: 'Bank name for salary deposit', example: 'HDFC Bank' },
-    { header: 'Bank Account No', key: 'bankAccountNo', required: false, type: 'Text', description: 'Bank account number', example: '12345678901234' },
-    { header: 'Bank IFSC Code', key: 'bankIfscCode', required: false, type: 'Text', description: 'Bank IFSC code', example: 'HDFC0001234' },
-    { header: 'PAN Number', key: 'panNumber', required: false, type: 'Text', description: 'PAN card number', example: 'ABCDE1234F' },
-    { header: 'Aadhaar Number', key: 'aadhaarNumber', required: false, type: 'Text', description: 'Aadhaar card number', example: '123456789012' },
-    { header: 'Salary', key: 'salary', required: false, type: 'Number', description: 'Annual CTC / salary amount', example: '600000' },
-    { header: 'Salary Currency', key: 'salaryCurrency', required: false, type: 'Text', description: 'Currency code (INR, USD, etc.)', example: 'INR' },
-    { header: 'Department Name', key: 'departmentName', required: false, type: 'Lookup', description: 'Existing department name to link to', example: 'Engineering' },
-    { header: 'Designation Title', key: 'designationTitle', required: false, type: 'Lookup', description: 'Existing designation title to link to', example: 'Software Engineer' },
-    { header: 'Role', key: 'role', required: false, type: 'Text', description: 'System role: employee, manager, hr_admin, finance_admin, travel_admin, crm_admin', example: 'employee' },
-    { header: 'Is Management', key: 'isManagement', required: false, type: 'Boolean', description: 'Designate as management? true/false, yes/no, or 1/0. Flagged employees appear in the Management List page.', example: 'false' },
-  ],
   departments: [
     { header: 'Name', key: 'name', required: true, type: 'Text', description: 'Department name', example: 'Engineering' },
     { header: 'Code', key: 'code', required: true, type: 'Text', description: 'Unique department code', example: 'ENG' },
@@ -92,7 +81,112 @@ const MODULE_TEMPLATES: Record<string, TemplateColumn[]> = {
   ],
 };
 
-const VALID_MODULES = Object.keys(MODULE_TEMPLATES);
+const VALID_MODULES = [...Object.keys(MODULE_TEMPLATES), 'employees'];
+
+// ── Employees workbook helpers (registry-driven, HR-owned fields only) ──────
+
+const TYPE_LABEL: Record<ImportField['type'], string> = {
+  text: 'Text', select: 'Dropdown', date: 'Date', number: 'Number', email: 'Email',
+  mobile: 'Phone', employee: 'Employee lookup', pin: 'PIN code', pan: 'PAN', aadhaar: 'Aadhaar',
+  uan: 'UAN', esi: 'ESI', passport: 'Passport', ifsc: 'IFSC', account: 'Bank account', empid: 'Employee ID',
+};
+
+// Demo values for the few lookup columns whose masters live in the DB (they
+// cannot be listed statically). Everything else uses field.example or the
+// first value of the static DEFAULT_MASTERS list.
+const DEMO_LOOKUPS: Record<string, string> = {
+  legalEntities: 'Marq AI Tech Pvt Ltd',
+  departments: 'Engineering',
+  designations: 'Software Engineer',
+};
+
+/** Row 1 — filled with valid values; Employee ID blank (auto-generated). */
+function sampleRow1(fields: ImportField[]): string[] {
+  return fields.map((f) => {
+    if (f.key === 'employeeId') return ''; // demonstrate auto-generation from the Employee ID series
+    if (f.example) return f.example;
+    if (f.type === 'select' && f.src) {
+      const staticList = DEFAULT_MASTERS[f.src];
+      if (staticList?.length) return staticList[0];
+      if (DEMO_LOOKUPS[f.src]) return DEMO_LOOKUPS[f.src];
+    }
+    return '';
+  });
+}
+
+/** Row 2 — partial row with an explicit Employee ID. */
+const SAMPLE_ROW_2_KEYS: Record<string, string> = {
+  employeeId: 'MARQ-001',
+  firstName: 'Aarav',
+  lastName: 'Sharma',
+  personalEmail: 'aarav.sharma@gmail.com',
+  officialEmail: 'aarav.s@marqaitech.com',
+  doj: '2027-02-01',
+  employmentType: 'Full-time',
+  legalEntity: 'Marq AI Tech Pvt Ltd',
+  department: 'Engineering',
+  designation: 'Software Engineer',
+};
+
+function sampleRow2(fields: ImportField[]): string[] {
+  return fields.map((f) => SAMPLE_ROW_2_KEYS[f.key] || '');
+}
+
+function employeesWorkbook(sample: boolean): NextResponse {
+  const fields = hrFields(); // HR-owned fields only (BUG_390–399)
+
+  // ── Sheet 1: Employee Import Template ──
+  const headers = fields.map((f) => (f.req ? `${f.label} *` : f.label));
+  const ws1 = xlsx.utils.aoa_to_sheet([headers, sampleRow1(fields), sampleRow2(fields)]);
+  ws1['!cols'] = fields.map((f) => ({ wch: Math.max(f.label.length + 4, 14) }));
+  const wb = xlsx.utils.book_new();
+  xlsx.utils.book_append_sheet(wb, ws1, 'Employee Import Template');
+
+  // ── Sheet 2: Instructions ──
+  const instr: unknown[][] = [
+    ['EMPLOYEE BULK IMPORT — INSTRUCTIONS'],
+    [''],
+    ['Required columns must have a value in every row.'],
+    ['Dates: YYYY-MM-DD'],
+    ['Leave Employee ID blank to auto-generate the next ID from the Employee ID series configured in Employee Settings'],
+    ['Employee-owned details (DOB, address, bank, ID proofs, experience...) are filled by the employee in onboarding and are intentionally excluded'],
+    ['Rows with errors can be downloaded as a validation report and valid rows imported'],
+    ['Lookup columns (Legal Entity, Department, Designation, Reporting Manager...) must match existing records in the system.'],
+    [''],
+    ['Column', 'Required', 'Type', 'Description', 'Example'],
+    ...fields.map((f) => [
+      f.label,
+      f.req ? 'Yes' : 'No',
+      TYPE_LABEL[f.type] || 'Text',
+      f.desc || '',
+      f.example || '',
+    ]),
+  ];
+  const ws2 = xlsx.utils.aoa_to_sheet(instr);
+  ws2['!cols'] = [{ wch: 28 }, { wch: 10 }, { wch: 16 }, { wch: 70 }, { wch: 30 }];
+  xlsx.utils.book_append_sheet(wb, ws2, 'Instructions');
+
+  // ── Sheet 3: Dropdown Values ──
+  const ddRows: unknown[][] = [['Field', 'Allowed Values']];
+  for (const f of fields) {
+    if (f.type === 'select' && f.src && DEFAULT_MASTERS[f.src]?.length) {
+      ddRows.push([f.label, DEFAULT_MASTERS[f.src].join(', ')]);
+    }
+  }
+  const ws3 = xlsx.utils.aoa_to_sheet(ddRows);
+  ws3['!cols'] = [{ wch: 28 }, { wch: 90 }];
+  xlsx.utils.book_append_sheet(wb, ws3, 'Dropdown Values');
+
+  const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  return new NextResponse(buf, {
+    status: 200,
+    headers: {
+      ...corsHeaders(),
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${sample ? 'Employee_Import_Sample' : 'Employee_Import_Template'}.xlsx"`,
+    },
+  });
+}
 
 // ── GET handler ────────────────────────────────────────────────────────────
 
@@ -106,6 +200,10 @@ export async function GET(req: NextRequest) {
         { error: `Invalid module. Must be one of: ${VALID_MODULES.join(', ')}` },
         { status: 400, headers: corsHeaders() }
       );
+    }
+
+    if (templateModule === 'employees') {
+      return employeesWorkbook(searchParams.get('sample') === '1');
     }
 
     const columns = MODULE_TEMPLATES[templateModule];

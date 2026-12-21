@@ -1,5 +1,7 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import * as xlsx from 'xlsx';
 import {
   Icon, Badge, Btn, PageHeader, Card, Field, Select, Grid, Check, Table,
   Stat, Status, Dropzone, toast,
@@ -8,142 +10,905 @@ import {
 import '../emp-styles.css';
 
 const STEPS = ['Upload File', 'Map Fields', 'Validate', 'Import'];
-const MAPS = [
-  ['Emp Code', 'Employee ID', 'ok'],
-  ['Full Name', 'First Name + Last Name', 'ok'],
-  ['DOB', 'Date of Birth', 'ok'],
-  ['Mail', 'Official Email', 'ok'],
-  ['Dept', 'Department', 'ok'],
-  ['Role', 'Designation', 'warn'],
-  ['Manager', 'Reporting Manager', 'ok'],
-  ['Joining', 'Date of Joining', 'ok'],
-  ['CTC', 'Annual CTC', 'ok'],
-  ['Blood', '— Skip column —', 'skip'],
-];
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const MAX_ROWS = 5000;
+const MAX_BYTES = 10 * 1024 * 1024;
+
+// ─── Types (mirror the /api/import/* route contracts) ────────────────────────
+
+type FieldOwner = 'hr' | 'employee';
+
+interface SchemaField {
+  key: string;
+  label: string;
+  type: string;
+  req: boolean;
+  owner?: FieldOwner;
+  section?: string;
+  src?: string | null;
+  cond?: { f: string; in?: string[]; filled?: boolean };
+  aliases?: string[];
+  example?: string;
+  desc?: string;
+}
+
+interface SchemaSection { title: string; fields: SchemaField[]; }
+
+interface SchemaCounts { fields: number; sections: number; mandatory: number; conditional: number; }
+
+interface ImportSchema {
+  version: number;
+  sections: SchemaSection[];
+  counts: SchemaCounts;
+  hrCounts?: SchemaCounts;
+  masters?: Record<string, string[]>;
+}
+
+interface CompanyRow { id: string; name: string; code?: string | null; employeeCount?: number; isPrimary?: boolean; }
+
+interface Issue {
+  field?: string;
+  type?: string;
+  sev?: string;
+  value?: string;
+  error: string;
+  expected?: string;
+  fix?: string;
+}
+
+interface RowResult {
+  row: number;
+  employeeId: string;
+  name: string;
+  status: string;
+  issues: Issue[];
+  include?: boolean;
+}
+
+interface ValidateSum { total: number; valid: number; errors: number; warnings: number; duplicates: number; unchanged?: number; }
+
+interface ValidateResponse { mode: string; results: RowResult[]; sum: ValidateSum; existingCount?: number; error?: string; }
+
+interface CredentialRow { row: number; employeeId: string; name: string; email: string; role?: string; emailSent: boolean; emailError?: string; }
+
+interface InvitationRow { id?: string; name: string; email: string; status: string; reason?: string; }
+
+interface BulkResponse {
+  batchId: string;
+  mode: string;
+  success: number;
+  created: number;
+  updated: number;
+  failed: number;
+  total: number;
+  credentials: CredentialRow[];
+  invitations: InvitationRow[];
+  companyName?: string | null;
+  error?: string;
+}
+
+interface BatchRow {
+  id: string;
+  file: string;
+  mode: string;
+  by: string;
+  at: string;
+  total: number;
+  success: number;
+  failed: number;
+  invites: number;
+  status: string;
+  errors: Issue[];
+}
+
+interface ParsedFile { name: string; headers: string[]; rawRows: Record<string, string>[]; rowCount: number; }
+
+interface ColMapping { col: number; header: string; key: string; status: 'matched' | 'attention' | 'unmatched' | 'skipped'; how: string; }
+
+interface TblCol<T> { k: string; h: string; w?: number; align?: string; r?: (row: T) => React.ReactNode; }
+
+// ─── Header → field auto-mapping helpers ────────────────────────────────────
+
+const cleanHeader = (h: string) => String(h || '').replace(/\*+/g, ' ').trim();
+const normFlat = (s: unknown) => String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, '');
+const words = (s: unknown) => String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+
+function jaccard(a: string[], b: string[]): number {
+  if (!a.length || !b.length) return 0;
+  const A = new Set(a);
+  const B = new Set(b);
+  let inter = 0;
+  A.forEach((x) => { if (B.has(x)) inter += 1; });
+  return inter / (A.size + B.size - inter);
+}
+
+/** Exact label → alias → fuzzy token overlap (≥ 0.6) — mirrors the wizard rules. */
+function autoMatchColumn(header: string, fields: SchemaField[], taken: Set<string>): { key: string; status: ColMapping['status']; how: string } {
+  const label = cleanHeader(header);
+  const hn = normFlat(label);
+  if (!hn) return { key: '', status: 'unmatched', how: 'No matching HRMS field found' };
+  for (const f of fields) {
+    if (!taken.has(f.key) && (normFlat(f.label) === hn || normFlat(f.key) === hn)) {
+      return { key: f.key, status: 'matched', how: 'Exact field name' };
+    }
+  }
+  for (const f of fields) {
+    if (!taken.has(f.key) && (f.aliases || []).some((a) => normFlat(a) === hn)) {
+      return { key: f.key, status: 'matched', how: 'Known alias' };
+    }
+  }
+  let best: SchemaField | null = null;
+  let bestTaken: SchemaField | null = null;
+  let score = 0;
+  let scoreTaken = 0;
+  for (const f of fields) {
+    const s = Math.max(jaccard(words(label), words(f.label)), ...(f.aliases || []).map((a) => jaccard(words(label), words(a))));
+    if (s > score && !taken.has(f.key)) { score = s; best = f; }
+    if (s > scoreTaken) { scoreTaken = s; bestTaken = f; }
+  }
+  if (best && score >= 0.6) {
+    return { key: best.key, status: 'attention', how: `Closest match (${Math.round(score * 100)}%) — please confirm` };
+  }
+  if (bestTaken && scoreTaken >= 0.6 && bestTaken.label) {
+    return { key: '', status: 'unmatched', how: `Also looks like "${bestTaken.label}" — already mapped to another column` };
+  }
+  return { key: '', status: 'unmatched', how: 'No matching HRMS field found' };
+}
+
+function autoMatchAll(headers: string[], fields: SchemaField[]): ColMapping[] {
+  const taken = new Set<string>();
+  const out: ColMapping[] = [];
+  headers.forEach((raw, col) => {
+    const header = cleanHeader(raw) || `Column ${col + 1}`;
+    const m = autoMatchColumn(header, fields, taken);
+    if (m.key) taken.add(m.key);
+    out.push({ col, header, key: m.key, status: m.status, how: m.how });
+  });
+  return out;
+}
+
+// ─── Download helpers ────────────────────────────────────────────────────────
+
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 0);
+}
+
+function fmtWhen(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const day = String(d.getDate()).padStart(2, '0');
+  const mon = d.toLocaleString('en-GB', { month: 'short' });
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${day} ${mon} ${d.getFullYear()}, ${hh}:${mm}`;
+}
+
+function batchStatusBadge(s: string) {
+  const v = s || 'Completed';
+  if (/error/i.test(v)) return <Badge tone="amber">{v}</Badge>;
+  if (/fail/i.test(v)) return <Badge tone="red">{v}</Badge>;
+  return <Status s={v} />;
+}
+
+function trunc(v: string, n: number): string {
+  const s = String(v || '');
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s || '—';
+}
+
+// ─── Grouped select for the Map Fields step (HR-owned fields only) ──────────
+
+function GroupedSelect({ groups, value, onChange }: {
+  groups: { title: string; fields: SchemaField[] }[];
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div className="sel">
+      <select className="inp" value={value} onChange={(e) => onChange(e.target.value)} aria-label="Map to HRMS field">
+        <option value="">-- Skip column --</option>
+        {groups.map((g) => (
+          <optgroup key={g.title} label={g.title}>
+            {g.fields.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+          </optgroup>
+        ))}
+      </select>
+      <Icon name="down" size={14} />
+    </div>
+  );
+}
+
+// ─── Page ────────────────────────────────────────────────────────────────────
 
 export default function BulkImportPage() {
-  const [step, setStep] = useState(0);
-  const [history, setHistory] = useState<any[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(true);
+  const router = useRouter();
   const { companyName } = useCompanyInfo();
 
+  const [step, setStep] = useState(0);
+  const [importMode, setImportMode] = useState('Add New Employees');
+  const mode: 'new' | 'update' = importMode === 'Update Existing Employees' ? 'update' : 'new';
+
+  // companies (legal entity)
+  const [companies, setCompanies] = useState<CompanyRow[]>([]);
+  const [companiesLoading, setCompaniesLoading] = useState(true);
+  const [companyId, setCompanyId] = useState('');
+
+  // schema (cached once)
+  const [schema, setSchema] = useState<ImportSchema | null>(null);
+  const [schemaLoading, setSchemaLoading] = useState(false);
+  // file
+  const [file, setFile] = useState<ParsedFile | null>(null);
+  const [parsing, setParsing] = useState(false);
+  const fileRef = useRef<ParsedFile | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // mapping
+  const [mappings, setMappings] = useState<ColMapping[]>([]);
+
+  // validate
+  const [validating, setValidating] = useState(false);
+  const [validateResult, setValidateResult] = useState<ValidateResponse | null>(null);
+  const [validOnly, setValidOnly] = useState(true);
+
+  // import
+  const [importing, setImporting] = useState(false);
+  const [bulkResult, setBulkResult] = useState<BulkResponse | null>(null);
+
+  // history
+  const [history, setHistory] = useState<BatchRow[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+
+  // header downloads / refresh
+  const [dl, setDl] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  const hrFlat = useMemo<SchemaField[]>(
+    () => (schema?.sections || []).flatMap((s) => s.fields.filter((f) => f.owner === 'hr').map((f) => ({ ...f, section: s.title }))),
+    [schema],
+  );
+
+  const hrGroups = useMemo<{ title: string; fields: SchemaField[] }[]>(
+    () => (schema?.sections || [])
+      .map((s) => ({ title: s.title, fields: s.fields.filter((f) => f.owner === 'hr') }))
+      .filter((g) => g.fields.length > 0),
+    [schema],
+  );
+
+  const records = useMemo<Record<string, string>[]>(() => {
+    if (!file) return [];
+    const keyByCol = new Map<number, string>();
+    const used = new Set<string>();
+    for (const m of mappings) {
+      if (m.key && !used.has(m.key)) { used.add(m.key); keyByCol.set(m.col, m.key); }
+    }
+    return file.rawRows.map((r, i) => {
+      const rec: Record<string, string> = { __row: String(i + 1) };
+      keyByCol.forEach((key, col) => { rec[key] = String(r[file.headers[col]] ?? '').trim(); });
+      return rec;
+    });
+  }, [file, mappings]);
+
+  const mappedCount = mappings.filter((m) => m.key).length;
+
+  const unmappedReq = useMemo(() => {
+    const mappedKeys = new Set(mappings.map((m) => m.key).filter(Boolean));
+    return hrFlat.filter((f) => f.req && !f.cond && !mappedKeys.has(f.key));
+  }, [hrFlat, mappings]);
+
+  const errorRowCount = useMemo(
+    () => (validateResult ? validateResult.results.filter((r) => (r.issues || []).some((i) => i.sev === 'Error')).length : 0),
+    [validateResult],
+  );
+  const importableCount = validateResult
+    ? (validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
+    : 0;
+
+  const selectedCompany = companies.find((c) => c.id === companyId) || null;
+  const targetCompany = selectedCompany?.name || companyName || 'the selected legal entity';
+
+  // ── Data loaders ──
+  // setState happens inside promise callbacks (never synchronously in the
+  // effect body) so mount-time loading cannot trigger cascading renders
+  // (react-hooks/set-state-in-effect). Event handlers set the spinner flags.
+
+  const loadCompanies = () => fetch(apiUrl('/api/import/companies'), { headers: getAuthHeaders() })
+    .then((r) => r.json())
+    .then((d) => {
+      const list: CompanyRow[] = Array.isArray(d.companies) ? d.companies : [];
+      setCompanies(list);
+      setCompanyId((cur) => cur || d.defaultCompanyId || list[0]?.id || '');
+      setCompaniesLoading(false);
+    })
+    .catch(() => {
+      setCompaniesLoading(false);
+      toast('Could not load legal entities', 'red');
+    });
+
+  const loadHistory = () => fetch(apiUrl('/api/import/batch?limit=20'), { headers: getAuthHeaders() })
+    .then((r) => r.json())
+    .then((d) => {
+      setHistory(Array.isArray(d.imports) ? d.imports : []);
+      setHistoryLoading(false);
+    })
+    .catch(() => {
+      setHistory([]);
+      setHistoryLoading(false);
+    });
+
+  const loadSchema = () => fetch(apiUrl('/api/import/schema'), { headers: getAuthHeaders() })
+    .then((r) => r.json())
+    .then((d) => {
+      if (!Array.isArray(d.sections)) throw new Error(d.error || 'Could not load the field schema');
+      const loaded = d as ImportSchema;
+      setSchema(loaded);
+      // If the file was parsed before the schema arrived, auto-match now.
+      const hrFieldsOf = loaded.sections.flatMap((s) => s.fields.filter((f) => f.owner === 'hr').map((f) => ({ ...f, section: s.title })));
+      setMappings((prev) => {
+        if (prev.length || !fileRef.current) return prev;
+        return autoMatchAll(fileRef.current.headers, hrFieldsOf);
+      });
+      setSchemaLoading(false);
+    })
+    .catch((e: unknown) => {
+      setSchemaLoading(false);
+      toast(e instanceof Error ? e.message : 'Could not load the field schema', 'red');
+    });
+
   useEffect(() => {
-    fetch(apiUrl('/api/employees/bulk-import?limit=20'), { headers: getAuthHeaders() })
-      .then(r => r.json())
-      .then(d => {
-        const list = d.imports || d.history || d.data || d.items || [];
-        setHistory(Array.isArray(list) ? list : []);
-        setHistoryLoading(false);
-      })
-      .catch(() => { setHistory([]); setHistoryLoading(false); });
+    loadCompanies();
+    loadHistory();
+    loadSchema();
   }, []);
+
+  // ── Header actions ──
+
+  const downloadImport = async (path: string, fallback: string, kind: string) => {
+    setDl(kind);
+    try {
+      const res = await fetch(apiUrl(path), { headers: getAuthHeaders() });
+      if (!res.ok) { toast('Download failed — please retry', 'red'); return; }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/);
+      saveBlob(blob, m ? m[1] : fallback);
+      toast('Download started');
+    } catch {
+      toast('Download failed — please retry', 'red');
+    } finally {
+      setDl('');
+    }
+  };
+
+  const refreshAll = () => {
+    setRefreshing(true);
+    setCompaniesLoading(true);
+    setHistoryLoading(true);
+    setSchemaLoading(true);
+    setSchema(null);
+    Promise.all([loadCompanies(), loadHistory(), loadSchema()]).then(() => {
+      setRefreshing(false);
+      toast('Refreshed');
+    });
+  };
+
+  // ── File parsing (step 1) ──
+
+  const handleFile = async (f: File) => {
+    if (f.size > MAX_BYTES) { toast('File exceeds the 10 MB limit', 'red'); return; }
+    setParsing(true);
+    try {
+      const buf = await f.arrayBuffer();
+      const wb = xlsx.read(new Uint8Array(buf), { type: 'array' });
+      const sheetName = wb.SheetNames[0];
+      const ws = sheetName ? wb.Sheets[sheetName] : null;
+      if (!ws) throw new Error('The file has no readable sheet');
+      const aoa = xlsx.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: false, defval: '' });
+      const clean = aoa.filter((row) => (row || []).some((c) => String(c ?? '').trim() !== ''));
+      if (clean.length < 2) throw new Error('The file has no data rows below the header');
+      const headers = (clean[0] as unknown[]).map((h, i) => cleanHeader(String(h ?? '')) || `Column ${i + 1}`);
+      const rawRows = clean.slice(1).map((row) => {
+        const o: Record<string, string> = {};
+        headers.forEach((h, i) => { o[h] = String((row as unknown[])[i] ?? '').trim(); });
+        return o;
+      });
+      if (rawRows.length > MAX_ROWS) {
+        toast(`File has ${rawRows.length} rows — maximum is ${MAX_ROWS.toLocaleString('en-IN')} per import`, 'red');
+        return;
+      }
+      const parsed: ParsedFile = { name: f.name, headers, rawRows, rowCount: rawRows.length };
+      fileRef.current = parsed;
+      setFile(parsed);
+      setMappings(schema ? autoMatchAll(headers, hrFlat) : []);
+      setValidateResult(null);
+      setBulkResult(null);
+      toast(`Loaded ${f.name} — ${rawRows.length} rows, ${headers.length} columns`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not parse the file', 'red');
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const removeFile = () => {
+    fileRef.current = null;
+    setFile(null);
+    setMappings([]);
+    setValidateResult(null);
+    setBulkResult(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // ── Mapping (step 2) ──
+
+  const setMapping = (col: number, key: string) => {
+    setMappings((prev) => prev.map((m) => (m.col === col
+      ? {
+        ...m,
+        key,
+        status: key ? 'matched' : 'skipped',
+        how: key ? 'Mapped manually' : 'Column skipped',
+      }
+      : m)));
+    setValidateResult(null);
+    setBulkResult(null);
+  };
+
+  const sampleFor = (header: string): string => {
+    if (!file) return '—';
+    const hit = file.rawRows.find((r) => String(r[header] ?? '').trim() !== '');
+    return hit ? (String(hit[header] ?? '').trim() || '—') : '—';
+  };
+
+  const mappingBadge = (m: ColMapping) => {
+    if (m.status === 'matched') return <Badge tone="green">Matched</Badge>;
+    if (m.status === 'attention') return <Badge tone="amber">Check</Badge>;
+    if (m.status === 'skipped') return <Badge>Skipped</Badge>;
+    return <Badge>Unmapped</Badge>;
+  };
+
+  // ── Validate (step 3) ──
+
+  const runValidate = async (): Promise<boolean> => {
+    if (!records.length || !schema) return false;
+    setValidating(true);
+    try {
+      const res = await fetch(apiUrl('/api/import/validate'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ mode, records, schema: schema.sections, masters: schema.masters || {} }),
+      });
+      const d = await res.json();
+      if (!res.ok) { toast(d.error || 'Validation failed', 'red'); return false; }
+      setValidateResult(d as ValidateResponse);
+      return true;
+    } catch {
+      toast('Validation failed — please retry', 'red');
+      return false;
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const downloadValidationReport = () => {
+    if (!validateResult) return;
+    const rows = validateResult.results
+      .filter((r) => (r.issues || []).some((i) => i.sev === 'Error'))
+      .flatMap((r) => (r.issues || [])
+        .filter((i) => i.sev === 'Error')
+        .map((i) => [r.row, r.employeeId || '', r.name || '', i.field || '', i.value || '', i.error || '', i.fix || i.expected || '']));
+    if (!rows.length) { toast('No error rows to report', 'red'); return; }
+    const wb = xlsx.utils.book_new();
+    const ws = xlsx.utils.aoa_to_sheet([['Row', 'Employee ID', 'Name', 'Field', 'Value', 'Error', 'Fix'], ...rows]);
+    ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 20 }, { wch: 48 }, { wch: 48 }];
+    xlsx.utils.book_append_sheet(wb, ws, 'Validation Report');
+    const out = xlsx.write(wb, { type: 'array', bookType: 'xlsx' });
+    saveBlob(new Blob([out], { type: XLSX_MIME }), 'Employee_Import_Validation_Report.xlsx');
+    toast('Validation report downloaded');
+  };
+
+  // ── Import (step 4) ──
+
+  const runImport = async () => {
+    if (!validateResult || !file) return;
+    const selected = validOnly
+      ? validateResult.results.filter((r) => !(r.issues || []).some((i) => i.sev === 'Error')).map((r) => r.row)
+      : null;
+    if (validOnly && (!selected || selected.length === 0)) { toast('No error-free rows to import', 'red'); return; }
+    setImporting(true);
+    try {
+      const res = await fetch(apiUrl('/api/import/bulk'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ mode, fileName: file.name, records, selected, companyId }),
+      });
+      const d = await res.json();
+      if (!res.ok) { toast(d.error || 'Import failed', 'red'); return; }
+      setBulkResult(d as BulkResponse);
+      loadHistory();
+    } catch {
+      toast('Import failed — please retry', 'red');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  // ── Navigation ──
+
+  const canProceed = (s: number): boolean => {
+    if (s === 0) return !!file && !!companyId;
+    if (s === 1) return mappedCount > 0 && records.length > 0;
+    if (s === 2) return !!validateResult && importableCount > 0;
+    return true;
+  };
+
+  const handleContinue = async () => {
+    if (!canProceed(step)) return;
+    if (step === 1) {
+      const ok = await runValidate();
+      if (ok) setStep(2);
+      return;
+    }
+    if (step === 2) { setStep(3); return; }
+    if (step === 3) { await runImport(); return; }
+    setStep(step + 1);
+  };
+
+  const handleStepClick = (i: number) => {
+    if (i <= step) { setStep(i); return; }
+    if (i === step + 1) handleContinue();
+  };
+
+  const busy = validating || importing || parsing;
+  const continueLabel = ['Continue', 'Validate', 'Import', 'Import Now'][step];
+  const showContinue = step < 3 || !bulkResult;
+
+  // ── Render helpers ──
+
+  const issueRows = useMemo(
+    () => (validateResult
+      ? validateResult.results.flatMap((r) => (r.issues || []).map((i) => ({ row: r.row, name: r.name, employeeId: r.employeeId, ...i })))
+      : []),
+    [validateResult],
+  );
+
+  const issueCols: TblCol<{ row: number; name: string; employeeId: string; field?: string; type?: string; value?: string; error: string; expected?: string; fix?: string }>[] = [
+    { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
+    { k: 'emp', h: 'Employee', w: 170, r: (x) => x.name || x.employeeId || `Row ${x.row}` },
+    { k: 'field', h: 'Field', w: 160, r: (x) => x.field || '—' },
+    { k: 'error', h: 'Error', r: (x) => (
+      <div>
+        <div>{x.error}</div>
+        {x.type ? <span className="muted xs">{x.type}{x.value ? ` · ${trunc(x.value, 40)}` : ''}</span> : null}
+      </div>
+    ) },
+    { k: 'fix', h: 'Expected / Fix', w: 260, r: (x) => x.fix || x.expected || '—' },
+  ];
+
+  const credCols: TblCol<CredentialRow>[] = [
+    { k: 'name', h: 'Name', r: (c) => c.name || '—' },
+    { k: 'email', h: 'Email', r: (c) => c.email || '—' },
+    { k: 'empid', h: 'Employee ID', r: (c) => c.employeeId || '—' },
+    { k: 'invite', h: 'Invitation', r: (c) => (c.emailSent
+      ? <Badge tone="green">Sent</Badge>
+      : <Badge tone="red">Failed{c.emailError ? ` — ${trunc(c.emailError, 40)}` : ''}</Badge>) },
+  ];
+
+  const historyCols: TblCol<BatchRow>[] = [
+    { k: 'file', h: 'File', r: (b) => <b>{b.file || '—'}</b> },
+    { k: 'type', h: 'Type', w: 90, r: (b) => (b.mode === 'update' ? 'Update' : 'New') },
+    { k: 'by', h: 'Uploaded By', w: 130, r: (b) => b.by || '—' },
+    { k: 'date', h: 'Date', w: 150, r: (b) => fmtWhen(b.at) },
+    { k: 'result', h: 'Result', w: 90, r: (b) => `${b.success ?? 0} / ${b.total ?? 0}` },
+    { k: 'invites', h: 'Invites', w: 80, r: (b) => String(b.invites ?? 0) },
+    { k: 'errors', h: 'Errors', w: 80, r: (b) => String(Array.isArray(b.errors) ? b.errors.length : (b.failed ?? 0)) },
+    { k: 'status', h: 'Status', w: 170, r: (b) => batchStatusBadge(b.status) },
+  ];
+
+  // ── Panels ──
+
+  const renderStep1 = () => (
+    <>
+      <Grid cols={3}>
+        <Field label="Import Mode" req>
+          <Select
+            options={['Add New Employees', 'Update Existing Employees']}
+            value={importMode}
+            onChange={(e: React.ChangeEvent<HTMLSelectElement>) => { setImportMode(e.target.value); setValidateResult(null); setBulkResult(null); }}
+          />
+        </Field>
+        <Field label="Legal Entity" req hint={companiesLoading ? 'Loading companies…' : 'Employees are imported into this company'}>
+          <div className="sel">
+            <select className="inp" value={companyId} onChange={(e) => { setCompanyId(e.target.value); setBulkResult(null); }} aria-label="Legal entity" disabled={companiesLoading}>
+              <option value="" disabled>Select legal entity</option>
+              {companies.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}{c.employeeCount ? ` (${c.employeeCount} employees)` : ''}
+                </option>
+              ))}
+            </select>
+            <Icon name="down" size={14} />
+          </div>
+        </Field>
+        <Field label="Employee ID" hint="Blank in the file auto-generates the next ID from the Employee ID series in Employee Settings">
+          <div className="locked"><Icon name="lock" size={13} /><span>Auto-generate from series</span></div>
+        </Field>
+      </Grid>
+      <div className="mt16">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".xlsx,.csv,.xls"
+          style={{ display: 'none' }}
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }}
+        />
+        <div
+          onClick={() => fileInputRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click(); }}
+          aria-label="Upload import file"
+        >
+          <Dropzone label="Drop your .xlsx or .csv here, or click to browse" sub="HR-owned fields only · max 5,000 rows · 10 MB" />
+        </div>
+      </div>
+      {parsing ? (
+        <div className="empty-note muted sm" style={{ padding: 20, textAlign: 'center', marginTop: 12 }}>
+          <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Parsing file…
+        </div>
+      ) : file ? (
+        <div className="row jb" style={{ border: '1px solid var(--bd)', borderRadius: 10, padding: '12px 14px', marginTop: 12 }}>
+          <div className="row g10">
+            <Icon name="file" size={18} />
+            <div>
+              <div className="strong sm">{file.name}</div>
+              <div className="muted xs">{file.rowCount.toLocaleString('en-IN')} rows · {file.headers.length} columns</div>
+            </div>
+          </div>
+          <Btn small icon="x" onClick={removeFile}>Remove file</Btn>
+        </div>
+      ) : (
+        <div className="muted sm empty-note" style={{ padding: 20, textAlign: 'center', marginTop: 12 }}>
+          <Icon name="info" size={16} style={{ opacity: 0.4, marginBottom: 6 }} />
+          <div>Upload a file to begin — the columns will be mapped to HR fields in the next step.</div>
+        </div>
+      )}
+    </>
+  );
+
+  const renderStep2 = () => (
+    <>
+      <div className="row jb mb12">
+        <span className="muted sm">Match columns in your file to HR fields. Only HR-owned fields are offered — employee-owned details (DOB, address, bank, ID proofs…) are filled by the employee in onboarding.</span>
+      </div>
+      {schemaLoading ? (
+        <div className="empty-note muted sm" style={{ padding: 30, textAlign: 'center' }}>
+          <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading HR field schema…
+        </div>
+      ) : mappings.length === 0 ? (
+        <div className="empty-note muted sm" style={{ padding: 30, textAlign: 'center' }}>No columns to map — go back and upload a file.</div>
+      ) : (
+        <div style={{ maxHeight: 420, overflowY: 'auto', borderRadius: 10 }}>
+          <table className="diff">
+            <thead><tr><th>File Column</th><th style={{ width: 180 }}>Sample</th><th style={{ width: 280 }}>HRMS Field</th><th style={{ width: 110 }} /></tr></thead>
+            <tbody>
+              {mappings.map((m) => (
+                <Fragment key={m.col}>
+                  <tr>
+                    <td className="mono">{m.header}</td>
+                    <td className="muted xs">{trunc(sampleFor(m.header), 34)}</td>
+                    <td><GroupedSelect groups={hrGroups} value={m.key} onChange={(v) => setMapping(m.col, v)} /></td>
+                    <td>{mappingBadge(m)}</td>
+                  </tr>
+                  <tr>
+                    <td colSpan={4} className="muted xs" style={{ borderTop: 0, paddingTop: 0 }}>
+                      {m.how || 'No matching HRMS field found'}
+                    </td>
+                  </tr>
+                </Fragment>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="mt16">
+        <span className="sm"><b>{mappedCount}</b> of <b>{mappings.length}</b> columns mapped</span>
+      </div>
+      {unmappedReq.length > 0 && (
+        <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
+          <b>{unmappedReq.length} required HR field{unmappedReq.length > 1 ? 's' : ''} not mapped:</b>{' '}
+          {unmappedReq.map((f) => (f.key === 'employeeId' && mode === 'new' ? 'Employee ID (blank = auto-generate)' : f.label)).join(', ')}
+        </div>
+      )}
+    </>
+  );
+
+  const renderStep3 = () => {
+    const sum = validateResult?.sum;
+    return (
+      <>
+        <div className="stats4">
+          <Stat label="Total Rows" value={sum ? sum.total : 0} />
+          <Stat label="Valid" value={sum ? sum.valid : 0} tone="green" />
+          <Stat label="Warnings" value={sum ? sum.warnings : 0} tone="amber" />
+          <Stat label="Errors" value={sum ? sum.errors + sum.duplicates : 0} tone="red" />
+        </div>
+        {validating ? (
+          <div className="empty-note muted sm" style={{ padding: 30, textAlign: 'center' }}>
+            <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Validating rows against the HRMS…
+          </div>
+        ) : !validateResult ? (
+          <div className="muted sm empty-note" style={{ padding: 30, textAlign: 'center' }}>
+            <Icon name="info" size={18} style={{ opacity: 0.4, marginBottom: 8 }} />
+            <div>No validation results yet — go back and run validation.</div>
+          </div>
+        ) : issueRows.length === 0 ? (
+          <div className="empty-note" style={{ padding: 30, textAlign: 'center', background: '#f0fdf4', borderRadius: 8 }}>
+            <Icon name="check" size={18} style={{ color: '#15803d', marginBottom: 8 }} />
+            <div className="strong sm">All rows passed validation — no issues found.</div>
+          </div>
+        ) : (
+          <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+            <Table cols={issueCols} rows={issueRows} />
+          </div>
+        )}
+        <div className="row g8 mt16" style={{ flexWrap: 'wrap' }}>
+          <Btn icon="download" onClick={downloadValidationReport} disabled={!validateResult}>Download Validation Report</Btn>
+          <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
+        </div>
+        {validateResult && (
+          <div className="muted xs mt16">
+            {validOnly
+              ? `${importableCount} of ${validateResult.results.length} rows will be imported (rows with errors are skipped — partial import).`
+              : `All ${validateResult.results.length} rows will be attempted — rows with errors will be reported in Import History.`}
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderStep4 = () => {
+    if (importing) {
+      return (
+        <div className="empty-note muted sm" style={{ padding: 40, textAlign: 'center' }}>
+          <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Importing {importableCount} row{importableCount === 1 ? '' : 's'}…
+        </div>
+      );
+    }
+    if (!bulkResult) {
+      return (
+        <div className="empty-note" style={{ padding: 24, borderRadius: 8 }}>
+          <div className="row g10">
+            <Icon name="info" size={18} />
+            <div>
+              <div className="strong sm">
+                {importableCount} row{importableCount === 1 ? '' : 's'} will be imported into {targetCompany}
+              </div>
+              <div className="muted xs mt16" style={{ marginTop: 4 }}>
+                Invitations follow Employee Settings → Invite. {validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
+              </div>
+              <div className="mt16" style={{ marginTop: 14 }}>
+                <Btn variant="primary" icon="upload" onClick={runImport} disabled={!canProceed(2) || busy}>Import Now</Btn>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <>
+        <div className="done-state">
+          <span className="big-ic"><Icon name="check" size={28} stroke={2.5} /></span>
+          <h2>Import complete</h2>
+          <p className="muted">
+            Batch {bulkResult.batchId} recorded in Import History — {bulkResult.companyName || targetCompany}.
+          </p>
+        </div>
+        <div className="stats4" style={{ marginTop: 8 }}>
+          <Stat label="Total Rows" value={bulkResult.total} />
+          <Stat label="Created" value={bulkResult.created} tone="green" />
+          <Stat label="Updated" value={bulkResult.updated} tone="blue" />
+          <Stat label="Failed" value={bulkResult.failed} tone="red" />
+        </div>
+        {bulkResult.failed > 0 && (
+          <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', fontSize: 12 }}>
+            <b>{bulkResult.failed} row{bulkResult.failed > 1 ? 's' : ''} failed</b> — fix them in the validation report and re-import; details are stored on batch {bulkResult.batchId}.
+          </div>
+        )}
+        <div className="mt16">
+          <div className="strong sm" style={{ marginBottom: 8 }}>Employee IDs assigned &amp; invitations</div>
+          {bulkResult.credentials?.length ? (
+            <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+              <Table cols={credCols} rows={bulkResult.credentials} />
+            </div>
+          ) : (
+            <div className="muted xs empty-note" style={{ padding: 16 }}>
+              No employee account invitations in this batch{mode === 'update' ? ' (update mode — existing accounts are unchanged)' : ''}.
+            </div>
+          )}
+          {bulkResult.invitations?.length ? (
+            <div className="muted xs mt16" style={{ marginTop: 8 }}>
+              Invitations sent: {bulkResult.invitations.filter((i) => i.status === 'Sent').length} of {bulkResult.invitations.length}
+            </div>
+          ) : null}
+        </div>
+        <div className="row g8 mt16" style={{ justifyContent: 'center' }}>
+          <Btn variant="primary" icon="users" onClick={() => router.push('/employees')}>View Employees</Btn>
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="content-in">
-      <PageHeader icon="upload" title="Bulk Import"
-        sub="Create or update employees in bulk from Excel / CSV"
-        actions={<Btn icon="download" onClick={() => toast('Template downloaded')}>Download Template</Btn>} />
+      <PageHeader
+        icon="upload"
+        title="Bulk Import"
+        sub="Create or update employees in bulk from Excel / CSV — HR-owned fields only"
+        actions={
+          <div className="row g8" style={{ flexWrap: 'wrap' }}>
+            <Btn icon="download" disabled={!!dl} onClick={() => downloadImport('/api/import/template?module=employees', 'Employee_Import_Template.xlsx', 'template')}>
+              Download Template
+            </Btn>
+            <Btn icon="download" disabled={!!dl} onClick={() => downloadImport('/api/import/template?module=employees&sample=1', 'Employee_Import_Sample.xlsx', 'sample')}>
+              Download Sample
+            </Btn>
+            <Btn icon="download" disabled={!!dl} onClick={() => downloadImport('/api/import/existing?module=employees', 'Existing_Employees.xlsx', 'existing')}>
+              Update Existing Employees
+            </Btn>
+            <Btn icon="refresh" disabled={refreshing} onClick={refreshAll} aria-label="Refresh">Refresh</Btn>
+          </div>
+        }
+      />
       <div className="steps">
         {STEPS.map((s, i) => (
-          <div key={s} className={`stp ${i === step ? 'on' : ''} ${i < step ? 'done' : ''}`} onClick={() => setStep(i)}>
+          <div
+            key={s}
+            className={`stp ${i === step ? 'on' : ''} ${i < step ? 'done' : ''}`}
+            onClick={() => handleStepClick(i)}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter') handleStepClick(i); }}
+          >
             <span>{i < step ? <Icon name="check" size={12} stroke={3} /> : i + 1}</span>
             {s}
           </div>
         ))}
       </div>
       <Card>
-        {step === 0 && <>
-          <Grid cols={3}>
-            <Field label="Import Type" req><Select options={['New employees', 'Update existing', 'Salary revision', 'Bank details', 'Reporting manager change']} defaultValue="New employees" /></Field>
-            <Field label="Legal Entity" req><Select options={companyName ? [companyName] : []} defaultValue={companyName || undefined} /></Field>
-            <Field label="On Duplicate"><Select options={['Skip row', 'Overwrite', 'Stop import']} defaultValue="Skip row" /></Field>
-          </Grid>
-          <div className="mt16"><Dropzone label="Drop your .xlsx or .csv here" sub="Max 5,000 rows · 10 MB" /></div>
-          <div className="muted sm empty-note" style={{ padding: 20, textAlign: 'center', marginTop: 12 }}>
-            <Icon name="file" size={16} style={{ opacity: 0.4, marginBottom: 6 }} />
-            <div>Upload a file to begin — the parsed preview will appear here.</div>
-          </div>
-        </>}
-        {step === 1 && <>
-          <div className="row jb mb12">
-            <span className="muted sm">Match columns in your file to HRMS fields.</span>
-            <Check label="Save mapping as preset" />
-          </div>
-          <table className="diff">
-            <thead><tr><th>File Column</th><th>Sample</th><th>HRMS Field</th><th /></tr></thead>
-            <tbody>
-              {MAPS.map(([a, b, s]) => (
-                <tr key={a}>
-                  <td className="mono">{a}</td>
-                  <td className="muted xs">—</td>
-                  <td><Select options={[b, 'Designation', 'Department', '— Skip column —']} defaultValue={b} /></td>
-                  <td>{s === 'ok' ? <Badge tone="green">Matched</Badge> : s === 'warn' ? <Badge tone="amber">Check</Badge> : <Badge>Skipped</Badge>}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>}
-        {step === 2 && <>
-          <div className="stats4">
-            <Stat label="Total Rows" value="0" />
-            <Stat label="Valid" value="0" tone="green" />
-            <Stat label="Warnings" value="0" tone="amber" />
-            <Stat label="Errors" value="0" tone="red" />
-          </div>
-          <div className="muted sm empty-note" style={{ padding: 40, textAlign: 'center' }}>
-            <Icon name="info" size={18} style={{ opacity: 0.4, marginBottom: 8 }} />
-            <div>No validation issues yet — upload and map a file to see validation results.</div>
-          </div>
-          <div className="row g8 mt16">
-            <Btn icon="download" onClick={() => toast('Error report downloaded')}>Download Error Report</Btn>
-            <Check label="Import valid rows only" def />
-          </div>
-        </>}
-        {step === 3 && (
-          <div className="done-state">
-            <span className="big-ic"><Icon name="check" size={28} stroke={2.5} /></span>
-            <h2>Import complete</h2>
-            <p className="muted">Your import has been processed. Welcome emails are queued for new employees.</p>
-            <div className="row g8">
-              <Btn icon="download" onClick={() => toast('Error report downloaded')}>Error Report</Btn>
-              <Btn variant="primary" icon="users" onClick={() => toast('Open employee list')}>View Employees</Btn>
-            </div>
-          </div>
-        )}
+        {step === 0 && renderStep1()}
+        {step === 1 && renderStep2()}
+        {step === 2 && renderStep3()}
+        {step === 3 && renderStep4()}
         <div className="ffoot">
-          <Btn icon="left" disabled={step === 0} onClick={() => setStep(step - 1)}>Back</Btn>
-          {step < 3 && (
-            <Btn variant="primary" onClick={() => setStep(step + 1)}>
-              {['Continue', 'Validate', 'Import'][step]}<Icon name="right" size={14} />
+          <Btn icon="left" disabled={step === 0 || busy} onClick={() => setStep(step - 1)}>Back</Btn>
+          {showContinue && (
+            <Btn variant="primary" disabled={!canProceed(step) || busy} onClick={handleContinue}>
+              {continueLabel}<Icon name="right" size={14} />
             </Btn>
           )}
         </div>
       </Card>
-      <Card title="Import History" pad={false} style={{ marginTop: 16 }}>
+      <Card title="Import History" sub="Every bulk import is recorded with its batch result and invitation count" pad={false} style={{ marginTop: 16 }}>
         {historyLoading ? (
-          <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
+          <div className="p4 center muted" style={{ padding: 40, textAlign: 'center' }}>
             <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading import history…
           </div>
         ) : history.length === 0 ? (
-          <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
+          <div className="p4 center muted" style={{ padding: 40, textAlign: 'center' }}>
             <Icon name="upload" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
             <div>No import history yet.</div>
             <div className="muted xs">Your past bulk imports will be listed here.</div>
           </div>
         ) : (
-          <Table cols={[
-            { k: 'file', h: 'File', r: (r: any) => <b>{r.file || r.fileName || r.name}</b> },
-            { k: 'type', h: 'Type', r: (r: any) => r.type || r.importType || '—' },
-            { k: 'by', h: 'By', r: (r: any) => {
-                const u = r.user || r.createdBy;
-                return u ? (u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email || '—') : (r.by || '—');
-              }
-            },
-            { k: 'date', h: 'Date', r: (r: any) => r.date || r.createdAt || '—' },
-            { k: 'result', h: 'Result', r: (r: any) => r.result || `${r.successful || 0} / ${r.total || 0}` },
-            { k: 'status', h: 'Status', r: (r: any) => <Status s={r.status || 'Completed'} /> },
-          ]}
-          rows={history} />
+          <div style={{ maxHeight: 384, overflowY: 'auto' }}>
+            <Table cols={historyCols} rows={history} />
+          </div>
         )}
       </Card>
     </div>

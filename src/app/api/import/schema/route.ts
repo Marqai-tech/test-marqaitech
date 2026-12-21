@@ -29,8 +29,9 @@ export async function OPTIONS() {
 // module (companies, branches, departments, designations, grades) + policies.
 //
 // Powers: template card counts ("N fields in 17 sections · N mandatory ·
-// N conditional"), the Map Fields dropdown (grouped by section), server-side
-// validation and the final import.
+// N conditional" + the HR-only hrCounts mirror), the Map Fields dropdown
+// (grouped by section, HR-owner fields only), server-side validation and the
+// final import.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
@@ -128,11 +129,21 @@ export async function GET(req: NextRequest) {
 
     const counts = schemaCounts(sections);
 
+    // HR-owned subset (BUG_390–399) — same shape as `counts` but computed over
+    // the owner==='hr' fields only, so the UI can show the HR-facing template
+    // size ("N HR fields in N sections · N mandatory · N conditional") next to
+    // the full-registry counts.
+    const hrSections = sections
+      .map((s) => ({ title: s.title, fields: s.fields.filter((f) => f.owner === 'hr') }))
+      .filter((s) => s.fields.length > 0);
+    const hrCounts = schemaCounts(hrSections);
+
     return NextResponse.json(
       {
         version: 1,
         sections,
         counts,
+        hrCounts,
         masters,
       },
       { headers: corsHeaders() }

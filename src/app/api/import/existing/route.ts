@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { BASE_SECTIONS, type ImportField } from '@/lib/import-schema';
+import { hrFields, type ImportField } from '@/lib/import-schema';
 
 function corsHeaders() {
   return {
@@ -19,10 +19,13 @@ export async function OPTIONS() {
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/import/existing?department=…&status=…
 //
-// "Update Existing Employees" mode: exports the LIVE employee records with all
-// Add Employee field columns (same registry as the import template). HR edits
-// the sheet in Excel and uploads it — employees are matched by Employee ID and
-// every change is shown old → new before anything is saved.
+// "Update Existing Employees" mode: exports the LIVE employee records with
+// the HR-editable Add Employee field columns only (BUG_390–399) — the same
+// HR-owned registry as the import template. Employee-owned sensitive details
+// (DOB, gender, family, addresses, bank details, PAN/Aadhaar/UPI, emergency
+// contacts…) are filled by the employee in onboarding and are NOT exported.
+// HR edits the sheet in Excel and uploads it — employees are matched by
+// Employee ID and every change is shown old → new before anything is saved.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function fmtDate(d: Date | null): string {
@@ -48,29 +51,23 @@ export async function GET(req: NextRequest) {
     const deptFilter = searchParams.get('department');
     const statusFilter = searchParams.get('status');
 
-    // Map Employee columns → registry field labels for the export
-    const flat: (ImportField & { section: string })[] = BASE_SECTIONS.flatMap((s) =>
-      s.fields.map((f) => ({ ...f, section: s.title }))
-    );
+    // HR-owned registry fields only (BUG_390–399) — drives the export headers
+    // so the workbook matches the import template exactly.
+    const flat: (ImportField & { section: string })[] = hrFields();
 
-    // DB→label export map (inverse of FIELD_TO_DB for the columns we can read)
+    // DB→label export map (inverse of FIELD_TO_DB) — HR-editable columns only:
+    // Employee ID (for matching) + every field HR maintains in Add Employee.
+    // Employee-owned columns (DOB, gender, family, addresses, bank details,
+    // PAN, Aadhaar, UPI, emergency contacts, passport…) are intentionally
+    // absent — they are filled by the employee in onboarding.
     const EXPORT_COLS: Record<string, string> = {
       employeeId: 'Employee ID', salutation: 'Salutation', firstName: 'First Name', middleName: 'Middle Name',
       lastName: 'Last Name', displayName: 'Alias / Display Name', personalEmail: 'Personal Email',
-      phone: 'Mobile Number', dateOfBirth: 'Date of Birth', gender: 'Gender', bloodGroup: 'Blood Group',
-      maritalStatus: 'Marital Status', marriageAnniversary: 'Marriage Anniversary', nationality: 'Nationality',
-      religion: 'Religion', fatherName: "Father's Name", motherName: "Mother's Name", spouseName: 'Spouse Name',
-      childrenCount: 'No. of Children', physicallyChallenged: 'Physically Challenged', languagesKnown: 'Languages Known',
-      address: 'Current Address Line 1', city: 'Current City', state: 'Current State', zipCode: 'Current PIN Code',
-      country: 'Current Country', dateOfJoining: 'Date of Joining', employeeType: 'Employee Type',
+      phone: 'Mobile Number', dateOfJoining: 'Date of Joining', employeeType: 'Employee Type',
       shift: 'Shift', workMode: 'Work Mode', employeeStatus: 'Employment Status', costCenter: 'Cost Center',
       sourceOfHire: 'Source of Hire', noticePeriodDays: 'Notice Period (days)', email: 'Official Email',
       workPhone: 'Work Phone / Extension', linkedinUrl: 'LinkedIn Profile', salary: 'Annual CTC (INR)',
-      variablePayPercentage: 'Variable Pay (%)', taxRegime: 'Tax Regime', accountHolderName: 'Account Holder Name',
-      bankName: 'Bank Name', accountType: 'Account Type', bankAccountNo: 'Account Number', bankIfscCode: 'IFSC Code',
-      upiId: 'UPI ID', emergencyContactName: 'Emergency Contact Name', emergencyContactRelation: 'Emergency Contact Relationship',
-      emergencyContactPhone: 'Emergency Contact Phone', passportNumber: 'Passport Number', passportExpiry: 'Passport Expiry',
-      panNumber: 'PAN', aadhaarNumber: 'Aadhaar Number',
+      variablePayPercentage: 'Variable Pay (%)', taxRegime: 'Tax Regime',
     };
 
     const employees = await db.employee.findMany({
@@ -151,7 +148,7 @@ export async function GET(req: NextRequest) {
 
     const instr: unknown[][] = [
       ['EXISTING EMPLOYEES — UPDATE EXPORT'], [''],
-      [`${rows.length} employee records exported with all ${flat.length} Add Employee fields.`],
+      [`${rows.length} employee records exported with the ${flat.length} HR-editable fields (Employee ID + every field HR maintains in Add Employee).`],
       [''],
       ['HOW TO USE'],
       ['1. Edit values in Excel — keep the header row exactly as provided.'],
@@ -159,6 +156,8 @@ export async function GET(req: NextRequest) {
       ['3. Upload on Employees → Bulk Import → Update Existing Employees.'],
       ['4. Every change is shown old → new for review before anything is saved.'],
       ['5. Blank cells keep the current value unless "Clear HRMS values where Excel cell is blank" is ticked.'],
+      [''],
+      ['Employee-owned details (DOB, gender, family, addresses, bank details, PAN/Aadhaar/UPI, emergency contacts, passport, experience & education, documents) are filled by the employee in onboarding and are intentionally excluded from this export.'],
     ];
     const ws2 = xlsx.utils.aoa_to_sheet(instr);
     ws2['!cols'] = [{ wch: 90 }, { wch: 20 }, { wch: 20 }];

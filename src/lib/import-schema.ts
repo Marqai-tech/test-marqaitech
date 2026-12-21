@@ -19,6 +19,16 @@ export interface ImportField {
   label: string;
   type: 'text' | 'select' | 'date' | 'number' | 'email' | 'mobile' | 'employee' | 'pin' | 'pan' | 'aadhaar' | 'uan' | 'esi' | 'passport' | 'ifsc' | 'account' | 'empid';
   req: boolean;
+  /**
+   * Field ownership (BUG_390–399):
+   *  • 'hr'       — fields HR enters in Add Employee; ONLY these appear in the
+   *                 bulk-import template, sample file, existing-employees export
+   *                 and the Map Fields step.
+   *  • 'employee' — employee-owned details the employee fills in onboarding
+   *                 (DOB, gender, family, addresses, bank details, passport,
+   *                 experience & education, documents, PAN/Aadhaar…).
+   */
+  owner?: 'hr' | 'employee';
   /** section title the field belongs to (filled by fieldByKey / baseFields) */
   section?: string;
   /** master list key (DEFAULT_MASTERS / DB-sourced) for select fields */
@@ -93,7 +103,9 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('displayName', 'Alias / Display Name', 'text', 0, null, { aliases: ['display name', 'alias', 'nick name'] }),
     F('employeeType', 'Employee Type', 'select', 1, 'employeeTypes', { aliases: ['employee category', 'category', 'employment type'] }),
     F('personalEmail', 'Personal Email', 'email', 1, null, { aliases: ['personal mail', 'email personal', 'private email'], example: 'sneha.reddy@gmail.com', desc: 'Invitation & password setup link are sent here.' }),
-    F('mobile', 'Mobile Number', 'mobile', 1, null, { aliases: ['mobile', 'phone', 'contact number', 'mobile no'], example: '9876543210' }),
+    // BUG_397 — only fields HR is REQUIRED to enter in Add Employee are
+    // mandatory in bulk import; mobile is optional there, so req = 0.
+    F('mobile', 'Mobile Number', 'mobile', 0, null, { aliases: ['mobile', 'phone', 'contact number', 'mobile no'], example: '9876543210' }),
     F('dob', 'Date of Birth', 'date', 1, null, { aliases: ['dob', 'birth date'], example: '2001-04-14' }),
     F('gender', 'Gender', 'select', 1, 'genders', { aliases: ['sex'] }),
   ]),
@@ -229,6 +241,31 @@ export const BASE_SECTIONS: ImportSection[] = [
   ]),
 ];
 
+// ─── Field ownership (BUG_390–399) ──────────────────────────────────────────
+// Employee-owned keys are tagged 'employee'; every other registry field is
+// HR-owned ('hr'). Employee-owned fields stay in the registry — validate and
+// bulk still ACCEPT them when a file contains them — but they are excluded
+// from the HR template, sample, existing-employees export and Map Fields.
+const EMPLOYEE_OWNER_KEYS = new Set([
+  'dob', 'gender', 'bloodGroup', 'maritalStatus', 'anniversary', 'nationality', 'religion',
+  'fatherName', 'physicallyChallenged', 'languages',
+  'curAddress1', 'curAddress2', 'curCity', 'curState', 'curPin', 'curCountry',
+  'permAddress1', 'permCity', 'permState', 'permPin',
+  'accountHolder', 'bankName', 'accountType', 'accountNumber', 'ifsc',
+  'ecName', 'ecRelation', 'ecPhone', 'ecEmail',
+  'motherName', 'spouseName', 'childrenCount', 'dep1Name', 'dep1Relation', 'dep1Dob',
+  'passportNumber', 'passportExpiry', 'passportCountry', 'visaType', 'visaExpiry',
+  'qualification', 'specialization', 'institute', 'yearOfPassing', 'score',
+  'prevCompany', 'prevDesignation', 'prevFrom', 'prevTo', 'totalExperience', 'bgvStatus',
+  'idProofType', 'idProofNumber', 'offerLetterRef', 'documentsLink',
+]);
+
+for (const s of BASE_SECTIONS) {
+  for (const f of s.fields) {
+    f.owner = EMPLOYEE_OWNER_KEYS.has(f.key) ? 'employee' : 'hr';
+  }
+}
+
 // ─── Registry helpers ────────────────────────────────────────────────────────
 
 export function baseSections(): ImportSection[] {
@@ -237,6 +274,27 @@ export function baseSections(): ImportSection[] {
 
 export function baseFields(): ImportField[] {
   return BASE_SECTIONS.flatMap((s) => s.fields.map((f) => ({ ...f, section: s.title }))) as ImportField[];
+}
+
+/**
+ * HR-owned sections (BUG_390–399) — deep-copied like baseSections().
+ * These are the ONLY fields exposed to HR in the bulk-import template,
+ * sample file, existing-employees export and the Map Fields step.
+ */
+export function hrSections(): ImportSection[] {
+  return BASE_SECTIONS
+    .map((s) => ({
+      title: s.title,
+      fields: s.fields.filter((f) => f.owner === 'hr').map((f) => ({ ...f, section: s.title })),
+    }))
+    .filter((s) => s.fields.length > 0);
+}
+
+/** Flat HR-owned field list, section titles set (BUG_390–399). */
+export function hrFields(): ImportField[] {
+  return BASE_SECTIONS.flatMap((s) =>
+    s.fields.filter((f) => f.owner === 'hr').map((f) => ({ ...f, section: s.title })),
+  );
 }
 
 export function fieldByKey(key: string): ImportField | undefined {
