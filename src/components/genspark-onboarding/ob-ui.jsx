@@ -1,7 +1,7 @@
 'use client';
 
 /* Ported 1:1 from the approved Genspark prototype — do not hand-edit formatting. */
-/* eslint-disable react/no-unescaped-entities, react-hooks/exhaustive-deps, react-hooks/static-components, react-hooks/set-state-in-effect, react-hooks/immutability, react-hooks/globals, @typescript-eslint/no-unused-vars */
+/* eslint-disable react-hooks/exhaustive-deps, react-hooks/set-state-in-effect */
 import { useState, useEffect, useRef, Fragment } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -177,13 +177,14 @@ function Menu({ trigger, items, up, align = 'right' }) {
     <span onClick={e => { e.stopPropagation(); setOpen(o => !o); }}>{trigger}</span>
     {open && <div className={`menu ${up ? 'up' : ''}`} style={align === 'left' ? { left: 0, right: 'auto' } : null}>
       {items.filter(Boolean).map((it, i) => it === '-' ? <div key={i} className="msep" /> :
-        <div key={i} className={`mi ${it.danger ? 'red' : ''} ${it.disabled ? 'dis' : ''}`} onClick={e => { e.stopPropagation(); setOpen(false); it.onClick && it.onClick(); }}><Icon n={it.icon || 'chevRight'} s={15} />{it.label}</div>)}
+        <div key={i} className={`mi ${it.danger ? 'red' : ''} ${it.disabled ? 'dis' : ''}`} onClick={e => { e.stopPropagation(); setOpen(false); it.onClick?.(); }}><Icon n={it.icon || 'chevRight'} s={15} />{it.label}</div>)}
     </div>}
   </div>;
 }
 function RowMenu({ items, up }) { return <Menu up={up} items={items} trigger={<button className="btn xs secondary" style={{ padding: '0 7px' }}><Icon n="more" s={15} /></button>} />; }
 
 /* Modal & Drawer */
+function onboardingPortalRoot() { return document.querySelector(".genspark-workspace") || document.body; }
 function Modal({ title, sub, icon, onClose, children, footer, w = 560 }) {
   useEffect(() => { const h = e => e.key === 'Escape' && onClose(); window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h); }, []);
   return createPortal(<div className="ov" onMouseDown={e => e.target === e.currentTarget && onClose()}>
@@ -191,7 +192,7 @@ function Modal({ title, sub, icon, onClose, children, footer, w = 560 }) {
       <div className="mh">{icon && <IconCircle n={icon} s={38} is={18} />}<div style={{ flex: 1 }}><h3>{title}</h3>{sub && <p>{sub}</p>}</div><button className="iconbtn" onClick={onClose}><Icon n="x" s={18} /></button></div>
       <div className="mb">{children}</div>
       {footer && <div className="mf">{footer}</div>}
-    </div></div>, document.body);
+    </div></div>, onboardingPortalRoot());
 }
 function Drawer({ title, sub, icon, onClose, children, footer, w = 760, head }) {
   useEffect(() => { const h = e => e.key === 'Escape' && onClose(); window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h); }, []);
@@ -200,7 +201,7 @@ function Drawer({ title, sub, icon, onClose, children, footer, w = 760, head }) 
       <div className="mh">{head || <>{icon && <IconCircle n={icon} s={38} is={18} />}<div style={{ flex: 1 }}><h3>{title}</h3>{sub && <p>{sub}</p>}</div></>}<button className="iconbtn" onClick={onClose}><Icon n="x" s={18} /></button></div>
       <div className="mb">{children}</div>
       {footer && <div className="mf">{footer}</div>}
-    </div></div>, document.body);
+    </div></div>, onboardingPortalRoot());
 }
 function Confirm({ title, msg, okLabel = 'Confirm', danger, onOk, onClose, withReason, reasonLabel = 'Reason' }) {
   const [r, setR] = useState(''); const [err, setErr] = useState('');
@@ -212,7 +213,7 @@ function Confirm({ title, msg, okLabel = 'Confirm', danger, onOk, onClose, withR
 
 /* Toasts */
 let _toastSet = null;
-function toast(msg, type = 'ok') { _toastSet && _toastSet(t => [...t, { id: Math.random(), msg, type }]); }
+function toast(msg, type = 'ok') { _toastSet?.(t => [...t, { id: Math.random(), msg, type }]); }
 function Toasts() {
   const [list, setList] = useState([]);
   useEffect(() => { _toastSet = setList; return () => { if (_toastSet === setList) _toastSet = null; }; }, []);
