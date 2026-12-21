@@ -27,7 +27,7 @@ import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { TbPhoneOff, TbPhoneIncoming } from 'react-icons/tb';
 import { getAuthHeaders, getToken } from '@/lib/token-storage';
 
-type Phase = 'idle' | 'connecting' | 'declined' | 'in-meeting' | 'ended' | 'error';
+type Phase = 'idle' | 'connecting' | 'declined' | 'in-meeting' | 'ended' | 'error' | 'open-chat';
 
 function callIdFromRoom(roomName: string | undefined): string | null {
   if (!roomName) return null;
@@ -116,6 +116,15 @@ export default function MeetingRoomPage() {
           void dismissNotifications();
           return;
         }
+        // Native WebRTC calls (no SFU configured) run inside the chat — the
+        // mesh roster keys off CallLog membership, there is no separate room
+        // URL. The accept DID work (status flipped); guide the user back.
+        if (r.ok && d.call) {
+          resolvedCallId.current = callId;
+          void dismissNotifications();
+          setPhase('open-chat');
+          return;
+        }
         lastError = d.error || lastError;
         // 401 → session expired; no point trying the second endpoint.
         if (r.status === 401) break;
@@ -189,7 +198,8 @@ export default function MeetingRoomPage() {
         : phase === 'error' ? 'Call unavailable'
           : phase === 'declined' ? 'Call declined'
             : phase === 'ended' ? 'You left the call'
-              : `${callType === 'video' ? 'Video' : 'Audio'} call — ${roomName}`;
+              : phase === 'open-chat' ? 'Call accepted'
+                : `${callType === 'video' ? 'Video' : 'Audio'} call — ${roomName}`;
 
   return (
     <div className="flex h-[calc(100vh-64px)] min-h-0 w-full flex-col bg-[#16131F]">
@@ -263,6 +273,26 @@ export default function MeetingRoomPage() {
               className="rounded-xl bg-[#5B3FD4] px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-[#4C35B8]"
             >
               Back to chat
+            </button>
+          </div>
+        )}
+
+        {phase === 'open-chat' && (
+          <div className="flex h-full flex-col items-center justify-center gap-5 px-6 text-center">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-green-500/15">
+              <TbPhoneIncoming className="h-8 w-8 text-green-400" aria-hidden="true" />
+            </div>
+            <p className="text-lg font-semibold text-white">You joined the call</p>
+            <p className="max-w-sm text-sm text-white/60">
+              This call runs peer-to-peer inside the HRMS chat. Open the
+              conversation to see the participants and media controls.
+            </p>
+            <button
+              type="button"
+              onClick={() => router.push('/collaboration/chat')}
+              className="rounded-xl bg-[#5B3FD4] px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-[#4C35B8]"
+            >
+              Open the call in chat
             </button>
           </div>
         )}
