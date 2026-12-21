@@ -51,7 +51,7 @@ export interface DottedMapProps<
 }
 
 export function DottedMap<M extends Marker = Marker>({
-  width = 150,
+  width = 400,
   height = 75,
   mapSamples = 5000,
   markers = [],
@@ -101,11 +101,12 @@ export function DottedMap<M extends Marker = Marker>({
 
   return (
     <svg
-      viewBox={`0 0 ${width} ${height}`}
-      className={cn('text-gray-500 dark:text-gray-500', className)}
-      style={{ width: '100%', height: '100%', ...style }}
-      {...svgProps}
-    >
+       viewBox={`0 0 ${width} ${height}`}
+       className={cn('text-white', className)}
+       style={{ width: '100%', height: '100%', ...style }}
+       {...svgProps}
+   >
+
       {points.map((point, index) => {
         const rowIndex = yToRowIndex.get(point.y) ?? 0
         const offsetX = stagger && rowIndex % 2 === 1 ? xStep / 2 : 0
