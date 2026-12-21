@@ -13,7 +13,7 @@
  *   1. Custom Punch Type            → ./punch-types      (the 4 punch-type
  *                                     cards + selfie face-training approvals)
  *   2. Employee Punch Configuration → ./employee-access  (who can punch
- *                                     with Web / Mobile / Biometric / QR)
+ *                                     with Web / Selfie Punch / Biometric / QR)
  *   3. Employee Geo Fence           → ./geo-fences       (the Fence Matrix —
  *                                     which fences validate which employees)
  *
@@ -56,7 +56,7 @@ const CARDS: CardDef[] = [
     key: 'employees',
     step: '02',
     title: 'Employee Punch Configuration',
-    desc: 'Give every employee the punch types they may use — Web, Mobile app, Biometric device or QR — and how strictly their selfie is required. Changes apply on their very next punch.',
+    desc: 'Give every employee the punch types they may use — Web, Selfie Punch, Biometric device or QR — and how strictly their selfie is required. Changes apply on their very next punch.',
     href: '/attendance/punch-configuration/employee-access',
     image: '/images/punch-config/employee-punch.png',
     icon: <FiUserCheck className="w-5 h-5" />,

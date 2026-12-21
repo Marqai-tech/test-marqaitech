@@ -237,15 +237,18 @@ export default function GeoFencingPage() {
   return (
     <div className="space-y-4">
 
-      {/* ═══ HERO — 108px tall, DottedMap world-dots over the left half (magicui) ═══ */}
-      <div className="thb-card overflow-hidden relative" style={{ height: 108, background: 'linear-gradient(120deg, #0d9488 0%, #0891b2 60%, #2563eb 100%)', border: 'none' }}>
-        {/* dotted world map: left HALF of the block width, 1:1 pixel dots
-         * (viewBox 331×54 = exactly half of 662×108), dark dots fading out
-         * toward the right edge where the buttons sit */}
-        <div className="absolute inset-y-0 left-0 w-1/2 pointer-events-none select-none">
-          <DottedMap width={331} height={54} mapSamples={9000} dotColor="rgba(6,34,51,0.85)" dotRadius={1.1} />
+      {/* ═══ HERO — 108px tall, DottedMap world-dots over ¾ of the width (magicui),
+       *       theme-green gradient background ═══ */}
+      <div className="thb-card overflow-hidden relative" style={{ height: 108, background: 'linear-gradient(120deg, #059669 0%, #10B981 55%, #22C55E 100%)', border: 'none' }}>
+        {/* dotted world map: covers ¾ of the block width at 1:1 pixel scale
+         * (viewBox 497×54 = ¾ of 662×108), medium-dark dots that fade out
+         * SMOOTHLY over the last quarter — one continuous finish, no seam */}
+        <div className="absolute inset-y-0 left-0 w-3/4 pointer-events-none select-none">
+          <DottedMap width={497} height={54} mapSamples={11000} dotColor="rgba(6,44,30,0.55)" dotRadius={1.05} />
         </div>
-        <div className="absolute inset-y-0 left-1/2 w-1/2 pointer-events-none" style={{ background: 'linear-gradient(90deg, rgba(6,34,51,0.35), transparent 55%)' }} />
+        {/* the smooth fade: the dots' tail dissolves into the green gradient —
+         * no hard edge at the ¾ mark */}
+        <div className="absolute inset-y-0 left-1/2 w-1/2 pointer-events-none" style={{ background: 'linear-gradient(90deg, transparent 0%, rgba(16,185,129,0.5) 55%, #10B981 100%)' }} />
         <div className="relative px-5 py-4 flex items-center gap-4 flex-wrap text-white h-full">
           <span className="w-11 h-11 rounded-[14px] grid place-items-center bg-white/15 border border-white/20 backdrop-blur-sm shrink-0">
             <FiMapPin className="w-5 h-5" />

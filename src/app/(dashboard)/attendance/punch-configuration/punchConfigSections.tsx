@@ -616,7 +616,7 @@ export function EmployeePunchList() {
         setPerms(prev);
         toast.error(String(data.error || 'Update failed').slice(0, 130));
       } else {
-        const label = { webCheckInEnabled: 'Web punch', mobileCheckInEnabled: 'Mobile punch', biometricPunchEnabled: 'Biometric punch', qrPunchEnabled: 'QR punch' }[field];
+        const label = { webCheckInEnabled: 'Web punch', mobileCheckInEnabled: 'Selfie Punch', biometricPunchEnabled: 'Biometric punch', qrPunchEnabled: 'QR punch' }[field];
         toast.success(`${row.firstName} ${row.lastName}: ${label} ${value ? 'enabled' : 'disabled'}`);
       }
     } catch {
@@ -679,7 +679,7 @@ export function EmployeePunchList() {
             </span>
             <span className="text-[11px] text-thb-text-muted">{perms.length} employees</span>
           </div>
-          <p className="text-xs text-thb-text-muted mt-0.5 mb-0">Who can punch with Web / Mobile / Biometric / QR — changes apply instantly.</p>
+          <p className="text-xs text-thb-text-muted mt-0.5 mb-0">Who can punch with Web / Selfie Punch / Biometric / QR — the Selfie Punch toggle governs the live-camera punch on BOTH the web and the mobile app. Changes apply instantly.</p>
         </div>
         <div className="flex gap-2 items-center">
           <div className="relative">
@@ -697,7 +697,7 @@ export function EmployeePunchList() {
 
       <div className="px-5 py-2.5 border-b border-thb-border flex gap-2 flex-wrap text-[11px] font-semibold">
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 border border-sky-100"><FiWifi className="w-3 h-3" /> Web: {stats.web}</span>
-        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100"><FiMapPin className="w-3 h-3" /> Mobile: {stats.mobile}</span>
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100"><FiCamera className="w-3 h-3" /> Selfie Punch: {stats.mobile}</span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-teal-50 text-teal-700 border border-teal-100"><FiKey className="w-3 h-3" /> Biometric: {stats.biometric}</span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-100"><FiGrid className="w-3 h-3" /> QR: {stats.qr}</span>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-50 text-violet-700 border border-violet-100"><FiCamera className="w-3 h-3" /> Selfie mandatory: {stats.selfie}</span>
@@ -707,7 +707,7 @@ export function EmployeePunchList() {
         <table className="w-full text-left border-collapse" style={{ minWidth: 760 }}>
           <thead>
             <tr className="bg-slate-50/70">
-              {['Employee', 'Web punch', 'Mobile app', 'Biometric device', 'QR code punch', 'Selfie required'].map(h => (
+              {['Employee', 'Web punch', 'Selfie Punch', 'Biometric device', 'QR code punch', 'Selfie required'].map(h => (
                 <th key={h} className="px-4 py-2.5 text-[10.5px] font-extrabold uppercase tracking-wider text-thb-text-muted border-b border-thb-border whitespace-nowrap">{h}</th>
               ))}
             </tr>
@@ -723,7 +723,7 @@ export function EmployeePunchList() {
                     <span className="block text-[10.5px] text-thb-text-muted">{p.employeeId || '—'} · {p.department || p.designation || '—'}</span>
                   </td>
                   <td className="px-4 py-3"><Toggle on={p.webCheckInEnabled} small label={`Web punch for ${fullName}`} onChange={v => patchPerm(p, 'webCheckInEnabled', v)} /></td>
-                  <td className="px-4 py-3"><Toggle on={p.mobileCheckInEnabled} small label={`Mobile punch for ${fullName}`} onChange={v => patchPerm(p, 'mobileCheckInEnabled', v)} /></td>
+                  <td className="px-4 py-3"><Toggle on={p.mobileCheckInEnabled} small label={`Selfie Punch for ${fullName}`} onChange={v => patchPerm(p, 'mobileCheckInEnabled', v)} /></td>
                   <td className="px-4 py-3"><Toggle on={p.biometricPunchEnabled} small label={`Biometric punch for ${fullName}`} onChange={v => patchPerm(p, 'biometricPunchEnabled', v)} /></td>
                   <td className="px-4 py-3"><Toggle on={p.qrPunchEnabled} small label={`QR punch for ${fullName}`} onChange={v => patchPerm(p, 'qrPunchEnabled', v)} /></td>
                   <td className="px-4 py-3 whitespace-nowrap">
