@@ -136,17 +136,28 @@ export default function GeoFencingPage() {
   };
   const closeEditor = () => { setMode('closed'); setEditing(null); setDrawnPolygon(null); };
 
-  /* "use my current location" — fills the center with the admin's GPS */
+  /* "use my current location" — fills the center with the admin's GPS.
+   * maximumAge: 0 forbids the browser serving a stale cached fix (the old
+   * silent cause of "wrong location"): we always get a FRESH GPS read. */
   const useMyLocation = async () => {
     setLocating(true);
     try {
       const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 12000 });
+        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
       });
       setForm(f => ({ ...f, centerLat: pos.coords.latitude.toFixed(6), centerLng: pos.coords.longitude.toFixed(6) }));
-      toast.success(`Center set to your location (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}) — walk to the office center and press again to pin it precisely.`);
-    } catch {
-      toast.error('Could not read your location — allow location access or type the coordinates.');
+      const acc = pos.coords.accuracy;
+      const accNote = Number.isFinite(acc) && acc > 100
+        ? ` (±${Math.round(acc)} m — weak GPS, re-press outdoors for a tighter fix)` : '';
+      toast.success(`Center set to your location (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})${accNote} — walk to the office center and press again to pin it precisely.`);
+    } catch (err) {
+      const ge = err as GeolocationPositionError;
+      const why = ge && ge.code === ge.PERMISSION_DENIED
+        ? 'Location permission denied — allow access in the browser address bar.'
+        : ge && ge.code === ge.TIMEOUT
+          ? 'GPS timed out — move to open sky / check device location settings.'
+          : 'Could not read your location — allow location access or type the coordinates.';
+      toast.error(why);
     } finally {
       setLocating(false);
     }
@@ -226,12 +237,15 @@ export default function GeoFencingPage() {
   return (
     <div className="space-y-4">
 
-      {/* ═══ HERO — 108px tall, DottedMap world-dots background (magicui) ═══ */}
+      {/* ═══ HERO — 108px tall, DottedMap world-dots over the left half (magicui) ═══ */}
       <div className="thb-card overflow-hidden relative" style={{ height: 108, background: 'linear-gradient(120deg, #0d9488 0%, #0891b2 60%, #2563eb 100%)', border: 'none' }}>
-        {/* dotted world map backdrop, faded into the teal→blue gradient */}
-        <div className="absolute inset-0 opacity-40 pointer-events-none select-none [&_svg]:h-[108px] [&_svg]:w-auto [&_svg]:max-w-none">
-          <DottedMap dotColor="rgba(255,255,255,0.55)" dotRadius={0.22} />
+        {/* dotted world map: left HALF of the block width, 1:1 pixel dots
+         * (viewBox 331×54 = exactly half of 662×108), dark dots fading out
+         * toward the right edge where the buttons sit */}
+        <div className="absolute inset-y-0 left-0 w-1/2 pointer-events-none select-none">
+          <DottedMap width={331} height={54} mapSamples={9000} dotColor="rgba(6,34,51,0.85)" dotRadius={1.1} />
         </div>
+        <div className="absolute inset-y-0 left-1/2 w-1/2 pointer-events-none" style={{ background: 'linear-gradient(90deg, rgba(6,34,51,0.35), transparent 55%)' }} />
         <div className="relative px-5 py-4 flex items-center gap-4 flex-wrap text-white h-full">
           <span className="w-11 h-11 rounded-[14px] grid place-items-center bg-white/15 border border-white/20 backdrop-blur-sm shrink-0">
             <FiMapPin className="w-5 h-5" />

@@ -356,6 +356,36 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
     }
   };
 
+  /* ── "My view": fly the map to the user's REAL GPS position ──
+   * Leaflet's bare map.locate() can silently serve a cached / low-accuracy
+   * fix (no maximumAge) and gives no user feedback when it fails. We ask the
+   * browser directly for a FRESH high-accuracy fix instead (maximumAge: 0
+   * forbids caching), then fly there ourselves. */
+  const [locating, setLocating] = useState(false);
+  const gotoMyLocation = () => {
+    if (!navigator.geolocation) {
+      toast('GPS is not available in this browser — search an address instead.', { icon: '📡' });
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        setLocating(false);
+        mapRef.current?.flyTo([pos.coords.latitude, pos.coords.longitude], 16);
+      },
+      err => {
+        setLocating(false);
+        const why = err.code === err.PERMISSION_DENIED
+          ? 'Location permission denied — allow access in the browser address bar.'
+          : err.code === err.TIMEOUT
+            ? 'GPS timed out — move to open sky / check device location settings.'
+            : 'GPS position unavailable — try again or search an address.';
+        toast(why, { icon: '📡' });
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 },
+    );
+  };
+
   return (
     <div className="space-y-2.5">
       {/* toolbar: search + mode */}
@@ -382,10 +412,10 @@ export default function FenceMapEditor({ fences, form, setForm, editingId, edito
             </button>
           </div>
         )}
-        <button onClick={() => mapRef.current?.locate({ setView: true, maxZoom: 16 })}
+        <button onClick={gotoMyLocation} disabled={locating}
           title="Fly to my location"
-          className="inline-flex items-center gap-1.5 rounded-xl px-3 h-9 text-[11.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-teal-200 hover:text-teal-600">
-          <FiCrosshair className="w-3.5 h-3.5" /> My view
+          className="inline-flex items-center gap-1.5 rounded-xl px-3 h-9 text-[11.5px] font-bold border border-thb-border bg-white text-thb-text-secondary hover:border-teal-200 hover:text-teal-600 disabled:opacity-60 transition-colors">
+          <FiCrosshair className={`w-3.5 h-3.5 ${locating ? 'animate-pulse' : ''}`} /> {locating ? 'Locating…' : 'My view'}
         </button>
       </div>
 
