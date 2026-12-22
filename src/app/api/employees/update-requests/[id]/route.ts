@@ -199,6 +199,14 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       return NextResponse.json({ error: `This request is already ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
     }
 
+    // BUG_403: self-approval guard — the requester can NEVER approve or reject
+    // their own request, even when the workflow assigned them as the current
+    // tier approver (e.g. reporting manager = themselves) or they are an admin.
+    // Own requests stay read-only for the requester.
+    if (updateRequest.requestedById === auth.userId) {
+      return NextResponse.json({ error: 'You cannot approve or reject your own request' }, { status: 403, headers: corsHeaders() });
+    }
+
     // Task 88: include the decision-maker's name in employee notifications.
     const actor = await db.user.findUnique({ where: { id: auth.userId }, select: { name: true, email: true } }).catch(() => null);
     const approverName = (actor as { name?: string | null; email?: string | null } | null)?.name

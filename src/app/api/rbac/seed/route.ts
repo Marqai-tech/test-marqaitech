@@ -269,6 +269,46 @@ async function seedRBACData(userId?: string, dbClient?: PrismaClient) {
     }
   }
 
+  // 2026-12 DUPLICATE CLEANUP — the pre-idempotency bug left multiple copies of
+  // every system role in existing databases (5+ rows per key, each visible in
+  // every role dropdown). The lookup above resolves to the keeper (oldest row
+  // per key) but never removed the extra copies. Re-point references to the
+  // keeper, then delete the extras so repeated seeds CONVERGE to one row per key.
+  let duplicateRolesRemoved = 0;
+  for (const roleDef of SYSTEM_ROLES) {
+    const keeperId = createdRoles[roleDef.key];
+    if (!keeperId) continue;
+    const dupes = await db.role.findMany({
+      where: { key: roleDef.key, tenantId: null, companyId: null, id: { not: keeperId } },
+      orderBy: { createdAt: 'asc' },
+    });
+    for (const dupe of dupes) {
+      // Re-point assignments so no user loses their role. Where a user already
+      // holds the keeper assignment (unique constraint), drop the dupe's copy.
+      try {
+        await db.userRoleAssignment.updateMany({ where: { roleId: dupe.id }, data: { roleId: keeperId } });
+      } catch {
+        try {
+          const dupeAssignments = await db.userRoleAssignment.findMany({ where: { roleId: dupe.id }, select: { id: true, userId: true } });
+          for (const ua of dupeAssignments) {
+            try {
+              await db.userRoleAssignment.update({ where: { id: ua.id }, data: { roleId: keeperId } });
+            } catch {
+              await db.userRoleAssignment.delete({ where: { id: ua.id } });
+            }
+          }
+        } catch { /* best-effort */ }
+      }
+      try {
+        // Keeper permissions are re-created below by assignPermissions; drop
+        // the dupe's set before deleting the row.
+        await db.rolePermission.deleteMany({ where: { roleId: dupe.id } });
+        await db.role.delete({ where: { id: dupe.id } });
+        duplicateRolesRemoved++;
+      } catch { /* still referenced elsewhere — leave it, the roles GET dedup hides it in UI */ }
+    }
+  }
+
   // Step 3: Assign permissions to roles
   const allModules = await db.module.findMany({ include: { permissions: true } });
   const moduleMap = new Map(allModules.map((m) => [m.key, m]));
@@ -497,7 +537,7 @@ async function seedRBACData(userId?: string, dbClient?: PrismaClient) {
     } catch { /* skip */ }
   }
 
-  return { modulesCreated, permissionsCreated, rolesCreated, rolePermissionsCreated, userRoleAssignmentsCreated, nonStandardRolesRemoved: nonStandardRoles.length };
+  return { modulesCreated, permissionsCreated, rolesCreated, rolePermissionsCreated, userRoleAssignmentsCreated, nonStandardRolesRemoved: nonStandardRoles.length, duplicateRolesRemoved };
 }
 
 export async function GET(request: Request) {

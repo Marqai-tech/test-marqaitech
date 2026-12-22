@@ -419,7 +419,15 @@ export default function DashboardLayout({
   if (profileGateActive) {
     const onGateScreen =
       pathname === PROFILE_GATE_ALLOWED_PREFIX || pathname.startsWith(PROFILE_GATE_ALLOWED_PREFIX + '/');
-    if (onGateScreen) {
+    // RENDER-SIDE BUG FIX: the effect above lets the onboarding WIZARD stay
+    // open (complete-profile hands Add-Employee joiners over to it), but this
+    // render branch only allowed /complete-profile through — the wizard route
+    // still rendered THIS card. The two branches then fought (form → wizard →
+    // card → click → form …), so the button looked dead and the joiner was
+    // stuck on the card forever. The wizard path must render children too.
+    const onWizardPath =
+      pathname === ONBOARDING_PORTAL_PREFIX || pathname.startsWith(ONBOARDING_PORTAL_PREFIX + '/');
+    if (onGateScreen || onWizardPath) {
       return <>{children}</>;
     }
     return (

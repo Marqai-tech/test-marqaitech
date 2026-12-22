@@ -164,8 +164,30 @@ export async function GET(request: Request) {
       updatedAt: role.updatedAt,
     }));
 
+    // 2026-12 DEDUP (display guarantee) — legacy databases still carry multiple
+    // registry rows per role key (5+ copies from the pre-idempotency seed bug,
+    // fixed in the seed route). Until the cleanup converges, every dropdown fed
+    // by this endpoint showed the same role once per copy. Dedupe by key within
+    // the same tenant/company scope: keep the row with the most assignments
+    // (most meaningful), tie-break on the oldest row (what the seed resolves to).
+    type FormattedRole = (typeof formattedRoles)[number];
+    const byScope = new Map<string, FormattedRole>();
+    for (const role of formattedRoles) {
+      const scope = `${role.tenantId || ''}|${role.companyId || ''}|${role.key}`;
+      const prev = byScope.get(scope);
+      if (!prev) {
+        byScope.set(scope, role);
+        continue;
+      }
+      const better =
+        role._count.userRoles > prev._count.userRoles ||
+        (role._count.userRoles === prev._count.userRoles && role.createdAt < prev.createdAt);
+      if (better) byScope.set(scope, role);
+    }
+    const dedupedRoles = [...byScope.values()];
+
     return NextResponse.json(
-      { roles: formattedRoles, total: formattedRoles.length },
+      { roles: dedupedRoles, total: dedupedRoles.length },
       {
         headers: {
           ...corsHeaders(),

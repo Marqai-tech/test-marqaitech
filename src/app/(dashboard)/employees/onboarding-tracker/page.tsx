@@ -585,7 +585,10 @@ export default function OnboardingTrackerPage() {
                         <div className="mt4">
                           <span
                             className="ot-hrflag"
-                            title={j.hrApproved ? 'HR approved (flag 1) — ESS access enabled' : 'Awaiting HR approval (flag 0)'}
+                            // BUG_062: internal flag wording ("HR flag 0/1") removed from the
+                            // UI — show the business meaning instead. The flag itself still
+                            // drives ESS access and is visible via the tooltip.
+                            title={j.hrApproved ? 'HR approved — ESS access enabled' : 'Awaiting HR approval — ESS access not enabled yet'}
                             style={{
                               display: 'inline-flex', alignItems: 'center', gap: 4,
                               fontSize: 10, fontWeight: 600, padding: '1px 7px', borderRadius: 999,
@@ -593,7 +596,7 @@ export default function OnboardingTrackerPage() {
                               color: j.hrApproved ? '#15803d' : '#64748b',
                             }}
                           >
-                            HR flag {j.hrApproved ? '1' : '0'}
+                            {j.hrApproved ? 'Activated' : 'Not Activated'}
                           </span>
                         </div>
                       </td>

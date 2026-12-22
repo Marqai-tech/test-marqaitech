@@ -4,6 +4,7 @@ import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
   Grid, Section, Radio, Check, Tabs, SearchBox, Dropzone, Timeline, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
+import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
 
 function fmtName(e: any): string {
@@ -31,20 +32,19 @@ const REQ_CATS = [
     fields: [F('Middle Name','—','You'),F('Date of Birth','—','You',{major:true}),F('Gender','—','You',{opts:['Female','Male','Non-binary','Prefer not to say']}),F('Marital Status','—','You',{major:true,opts:['Single','Married','Divorced','Widowed']}),F('Spouse Name','—','You'),F('Nationality','Indian','You',{major:true,opts:['Indian','Other']}),F("Father's Name",'—','You'),F('Mobile Number','—','You')] },
   { k: 'Identification', ic: 'idcard', by: 'You', src: 'ESS onboarding · Identification details',
     doc: 'Updated Aadhaar / PAN card copy (required)',
-    fields: [F('Aadhaar Number','—','You',{major:true}),F('Name as on Aadhaar','—','You',{major:true}),F('PAN Number','—','You',{major:true}),F('Name as on PAN','—','You',{major:true}),F('Voter ID','—','You'),F('Driving Licence','—','You')] },
+    // BUG_381: Driving Licence removed (also removed from onboarding).
+    fields: [F('Aadhaar Number','—','You',{major:true}),F('Name as on Aadhaar','—','You',{major:true}),F('PAN Number','—','You',{major:true}),F('Name as on PAN','—','You',{major:true})] },
   { k: 'Address', ic: 'building', by: 'You', src: 'ESS onboarding · Address section',
     doc: 'Address proof — rent agreement / utility bill',
     fields: [F('Current Address Line 1','—','You'),F('Current Address Line 2','—','You'),F('City','—','You'),F('State','—','You',{opts:STATES}),F('PIN Code','—','You'),F('Residence Type','—','You',{opts:['Owned','Rented','With family','PG / Hostel']}),F('Permanent Address','—','You')] },
   { k: 'Bank Details', ic: 'briefcase', by: 'You', src: 'ESS onboarding · Bank section',
     doc: 'Cancelled cheque / passbook (required)',
-    fields: [F('Account Holder Name','—','You',{major:true}),F('Bank Name','—','You',{major:true,opts:BANKS}),F('Account Type','Savings','You',{major:true,opts:['Savings','Salary','Current']}),F('Account Number','—','You',{major:true}),F('IFSC Code','—','You',{major:true}),F('UPI ID','—','You')] },
+    // BUG_381/BUG_360: UPI ID removed — bank screen keeps account details only.
+    fields: [F('Account Holder Name','—','You',{major:true}),F('Bank Name','—','You',{major:true,opts:BANKS}),F('Account Type','Savings','You',{major:true,opts:['Savings','Salary','Current']}),F('Account Number','—','You',{major:true}),F('IFSC Code','—','You',{major:true})] },
   { k: 'Emergency Contact', ic: 'phone', by: 'You', src: 'ESS onboarding · Emergency section',
     fields: [F('Contact Name','—','You'),F('Relationship','—','You',{opts:RELATIONS}),F('Phone Number','—','You'),F('Alternate Phone','—','You')] },
-  { k: 'Health', ic: 'shield', by: 'You', src: 'ESS onboarding · Health section',
-    fields: [F('Blood Group','—','You',{opts:['A+','A−','B+','B−','O+','O−','AB+','AB−']}),F('Height (cm)','—','You'),F('Weight (kg)','—','You'),F('Physically Challenged','No','You',{opts:['No','Yes']}),F('Known Allergies','None declared','You')] },
-  { k: 'Statutory', ic: 'file', by: 'You', src: 'ESS onboarding · Statutory section',
-    doc: 'Previous PF statement / nomination form',
-    fields: [F('UAN','—','You',{major:true}),F('Previous PF Account No.','—','You',{major:true}),F('ESI IP Number','Not applicable','You'),F('Professional Tax State','—','You',{opts:STATES}),F('Tax Regime','New Regime','You',{opts:['New Regime','Old Regime']}),F('PF / Gratuity Nominee','—','You',{major:true})] },
+  // BUG_379/BUG_380/BUG_413: Health and Statutory sections removed from the
+  // request catalogue — they no longer exist in onboarding either.
   { k: 'Overseas', ic: 'link', by: 'You', src: 'ESS onboarding · Overseas section (optional)',
     doc: 'Passport first & last page',
     fields: [F('Passport Number','—','You',{major:true}),F('Passport Expiry Date','—','You'),F('Place of Issue','—','You'),F('Visa / Work Permit','None on record','You')] },
@@ -133,6 +133,8 @@ function NewRequestForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
 }
 
 export default function UpdateRequestsPage() {
+  const me = useAuthStore((s) => s.user);
+  const myUserId = (me as { id?: string } | null)?.id || '';
   const [tab, setTab] = useState('All');
   const [sel, setSel] = useState(0);
   const [search, setSearch] = useState('');
@@ -217,12 +219,16 @@ export default function UpdateRequestsPage() {
       changes,
       doc: r.documentId || r.supportingDocument || r.document || r.doc || '',
       remarks: r.reason || r.remarks || '',
+      // BUG_403: carry the requester so own requests render read-only.
+      requestedById: r.requestedById || '',
     };
   }), [reqs]);
 
   const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending','pending','applied'].includes(r.s)).length, Approved: norm.filter(r => ['Approved','approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected','rejected'].includes(r.s)).length, All: norm.length }), [norm]);
   const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => { const ls = x.s.toLowerCase(); if (tab === 'Pending') return ls === 'pending' || ls === 'applied'; return ls === tab.toLowerCase(); }); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
   const r = list[sel] || list[0];
+  // BUG_403: the requester can never act on their own request — read-only.
+  const isOwnPendingRequest = !!(r && r.requestedById && myUserId && r.requestedById === myUserId);
 
   const submitDecision = async () => {
     if (!r) return; if (!decision) { toast('Please select a decision', 'red'); return; }
@@ -246,6 +252,7 @@ export default function UpdateRequestsPage() {
           // The API accepts one fieldName + newValue per request
           let successCount = 0;
           let failCount = 0;
+          let lastError = '';
           for (const change of q.changes) {
             try {
               const res = await fetch(apiUrl('/api/employees/update-requests'), {
@@ -259,14 +266,16 @@ export default function UpdateRequestsPage() {
                   category: q.cat,
                 }),
               });
-              if (res.ok) successCount++; else failCount++;
+              // BUG_406: surface the server's reason instead of a bare "failed to submit".
+              if (res.ok) successCount++;
+              else { failCount++; const d = await res.json().catch(() => ({})); if (d?.error) lastError = String(d.error); }
             } catch { failCount++; }
           }
           if (successCount > 0) {
             toast(`Request submitted · ${successCount} field(s) ${q.major ? 'sent for HR approval' : 'sent to your manager'}`);
           }
           if (failCount > 0) {
-            toast(`${failCount} field(s) failed to submit`, 'red');
+            toast(`${failCount} field(s) failed to submit${lastError ? ` — ${lastError}` : ''}`, 'red');
           }
           setMode(null);
           setTab('All');
@@ -345,7 +354,7 @@ export default function UpdateRequestsPage() {
                   </table>
                   {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document: <a>{r.doc}</a><Btn small variant="ghost" icon="eye">Preview</Btn></div>}
                   <Section title="Employee remarks"><div className="quote">{r.remarks || 'No remarks provided.'}</div></Section>
-                  {['pending', 'Pending', 'applied'].includes(r.s) && (
+                  {['pending', 'Pending', 'applied'].includes(r.s) && !isOwnPendingRequest && (
                     <Section title="Reviewer action">
                       <Grid cols={2}>
                         <Field label="Decision" req><Radio options={['Approve', 'Reject']} def={decision} onChange={(v: string) => setDecision(v)} /></Field>
@@ -353,6 +362,9 @@ export default function UpdateRequestsPage() {
                         <Field label="Reviewer Comments" span={2}><Textarea value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder="Add a comment visible to the employee" /></Field>
                       </Grid>
                     </Section>
+                  )}
+                  {['pending', 'Pending', 'applied'].includes(r.s) && isOwnPendingRequest && (
+                    <div className="info-b mt12"><Icon name="info" size={15} /><div><b>Awaiting reviewer decision.</b> You cannot approve or reject your own request — it is read-only until HR or your reporting manager acts on it.</div></div>
                   )}
                   <div className="ffoot">
                     <span className="muted xs">{r.major ? 'Major change — only HR can approve' : 'Approved changes update the employee master instantly'}</span>

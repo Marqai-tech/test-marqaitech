@@ -65,6 +65,23 @@ export async function POST(request: Request) {
       reason: 'Employee submitted completed profile for HR verification',
     });
 
+    // GATE RELEASE: for Add-Employee joiners the wizard IS their profile
+    // completion screen (BUG_340). Their User row starts with
+    // profileCompleted=false, which keeps the dashboard gate locked even
+    // after this submit — the joiner would bounce back to the gate forever.
+    // Setting it here releases the gate; module access then follows the
+    // role-based rules stored in EmployeeModuleSetting like any other account.
+    try {
+      await db.user.update({
+        where: { id: auth.userId },
+        data: { profileCompleted: true } as any,
+      });
+    } catch (gateErr) {
+      // Column not present on a not-yet-synced schema — schema-sync adds it on
+      // the next build; the login/me routes self-heal it too.
+      console.warn('[onboarding-portal/submit POST] profileCompleted release skipped:', (gateErr as Error)?.message);
+    }
+
     await writeAuditLog(db, {
       userId: auth.userId,
       action: 'EMPLOYEE_PROFILE_SUBMITTED',
