@@ -55,6 +55,30 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
     }
 
+    // BUG_368/384 — several HR-entered fields (grade, sub-dept, posting, bank
+    // holder & type, etc.) live in RAW Employee columns outside the Prisma
+    // model. findFirst never returns them, so My Profile showed '—' even when
+    // HR had set them. Read the raw columns and merge them into the payload.
+    try {
+      const RAW_PROFILE_COLS = [
+        'grade', 'subDept', 'skill', 'plant', 'posting',
+        'bankAccountHolderName', 'bankAccountType',
+        'sourceOfHire', 'totalExperience', 'noticePeriodDays',
+      ];
+      const rawRows = await (db as any).$queryRawUnsafe(
+        `SELECT ${RAW_PROFILE_COLS.map((c) => `"${c}"`).join(', ')} FROM "Employee" WHERE id = $1 LIMIT 1`,
+        emp.id,
+      );
+      if (Array.isArray(rawRows) && rawRows[0]) {
+        for (const c of RAW_PROFILE_COLS) {
+          const v = (rawRows[0] as Record<string, unknown>)[c];
+          if (v !== undefined && (emp as Record<string, unknown>)[c] === undefined) {
+            (emp as Record<string, unknown>)[c] = v;
+          }
+        }
+      }
+    } catch { /* raw columns may not exist on a tenant yet — harmless */ }
+
     // ── Manager chain (solid + dotted/project/functional) — BUG_372 ──
     let dottedManagers: { id: string; name: string; managerType: string; notes: string | null }[] = [];
     try {

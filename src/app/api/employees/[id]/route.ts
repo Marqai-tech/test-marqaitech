@@ -10,6 +10,7 @@ import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
 import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
+import { writeAuditLog } from '@/lib/employee-lifecycle';
 import type { PrismaClient } from '@prisma/client';
 
 function corsHeaders() {
@@ -970,27 +971,25 @@ export async function PUT(
           }
         }
 
-        // Create EmployeeUpdateRequest entries for each changed field
+        // BUG_447 — direct HR/admin edits are recorded in the AUDIT LOG (who,
+        // what, old → new, when). They must NOT appear in the employee's
+        // Update Requests list as if the employee had raised them, and raw
+        // API text is never shown to users.
         if (auditEntries.length > 0 && actorTenantId) {
           for (const entry of auditEntries) {
             try {
-              await db.employeeUpdateRequest.create({
-                data: {
-                  employeeId: actualId,
-                  fieldName: entry.fieldName,
-                  fieldLabel: entry.fieldLabel,
-                  category: entry.category,
-                  oldValue: entry.oldValue || '',
-                  newValue: entry.newValue || '',
-                  reason: `Admin edit via PUT /api/employees/[id]`,
-                  status: 'applied',
-                  currentTier: 0,
-                  requestedById: actorUserId || 'system',
-                  requestedAt: new Date(),
-                  appliedAt: new Date(),
-                  documentId: null,
-                },
-              }).catch(() => null); // non-critical — don't block the update if logging fails
+              await writeAuditLog(db as unknown as PrismaClient, {
+                userId: actorUserId,
+                action: 'admin_edit',
+                module: 'employees',
+                details: `HR/admin edited ${entry.fieldLabel} (${entry.oldValue || 'empty'} → ${entry.newValue || 'empty'})`,
+                targetEmployeeId: actualId,
+                section: entry.category,
+                fieldName: entry.fieldName,
+                oldValue: entry.oldValue || null,
+                newValue: entry.newValue || null,
+                approvalStatus: 'applied',
+              });
             } catch { /* per-field — continue to next */ }
           }
           console.log(`[Employee PUT] Audit log: ${auditEntries.length} field change(s) logged for employee ${actualId}`);

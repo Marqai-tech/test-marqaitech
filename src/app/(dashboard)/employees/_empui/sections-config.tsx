@@ -128,7 +128,10 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || 'Failed')
       ctx.setSeries(sdEdit ? ctx.series.map(s => s.id === data.series.id ? data.series : s) : [...ctx.series, data.series])
-      toast.success(sdEdit ? `Series "${data.series.name}" updated` : `Series "${data.series.name}" added`)
+      // BUG_434 — make the save flow unambiguous: the series is persisted
+      // right here (the page-level "Save Changes" applies only to the other
+      // settings sections, and stays disabled while there is nothing to save).
+      toast.success(sdEdit ? `Series "${data.series.name}" updated and saved — no page-level Save Changes needed` : `Series "${data.series.name}" added and saved — no page-level Save Changes needed`)
       setSdOpen(false)
     } catch (e: any) { toast.error(e.message || 'Failed to save series') } finally { setSdBusy(false) }
   }

@@ -33,13 +33,21 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       },
     });
 
+    // BUG_423/425 — fileUrl may be a full base64 data URI (uploads are stored
+    // inline). Shipping every version's bytes in this JSON made the Document
+    // Versions popup crawl. Strip the payloads here and let the modal stream
+    // each file on demand from /api/employees/[id]/documents/[docId]/file.
+    const leanUrl = (u: string | null | undefined): string =>
+      u && !u.startsWith('data:') ? u : '';
+
     return NextResponse.json({
       documents: documents.map((d) => ({
         id: d.id,
         name: d.name,
         type: d.type,
         category: d.category,
-        fileUrl: d.fileUrl,
+        fileUrl: leanUrl(d.fileUrl),
+        hasFile: !!d.fileUrl,
         status: d.status,
         uploadedAt: d.uploadedAt,
         uploadedById: d.uploadedById,
@@ -48,7 +56,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
           id: v.id,
           versionNumber: v.versionNumber,
           fileName: v.fileName,
-          fileUrl: v.fileUrl,
+          fileUrl: leanUrl(v.fileUrl),
+          hasFile: !!v.fileUrl,
           mimeType: v.mimeType,
           fileSize: v.fileSize,
           fileHash: v.fileHash,

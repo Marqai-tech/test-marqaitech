@@ -252,9 +252,10 @@ export default function UpdateRequestsPage() {
       emp: { name: empName, id: empId, dept: empDept },
       cat: catLabel(r.category || r.type || r.fieldName || ''),
       date: fmtDate(r.requestedAt || r.createdAt || r.date),
-      // BUG_405 — a withdrawn/cancelled request shows as 'Withdrawn', not
-      // the internal DB status 'cancelled'.
-      s: r.status === 'cancelled' ? 'Withdrawn' : (r.status || 'Pending'),
+      // BUG_445 — one status vocabulary: Pending | Approved | Rejected |
+      // Withdrawn | Auto-applied. 'applied' (changes already written to the
+      // master by a completed approval or an admin edit) is NEVER pending.
+      s: r.status === 'cancelled' ? 'Withdrawn' : r.status === 'applied' ? 'Auto-applied' : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1),
       major: r.majorChange || r.requiresApproval || false,
       changes,
       doc: r.documentId || r.supportingDocument || r.document || r.doc || '',
@@ -264,11 +265,15 @@ export default function UpdateRequestsPage() {
     };
   }), [reqs]);
 
-  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending','pending','applied'].includes(r.s)).length, Approved: norm.filter(r => ['Approved','approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected','rejected'].includes(r.s)).length, Withdrawn: norm.filter(r => r.s === 'Withdrawn').length, All: norm.length }), [norm]);
-  const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => { const ls = x.s.toLowerCase(); if (tab === 'Pending') return ls === 'pending' || ls === 'applied'; return ls === tab.toLowerCase(); }); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
+  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending', 'pending'].includes(r.s)).length, Applied: norm.filter(r => r.s === 'Auto-applied').length, Approved: norm.filter(r => ['Approved', 'approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected', 'rejected'].includes(r.s)).length, Withdrawn: norm.filter(r => r.s === 'Withdrawn').length, All: norm.length }), [norm]);
+  const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => x.s === tab); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
   const r = list[sel] || list[0];
-  // BUG_403: the requester can never act on their own request — read-only.
-  const isOwnPendingRequest = !!(r && r.requestedById && myUserId && r.requestedById === myUserId);
+  // BUG_403/BUG_444 — buttons depend ONLY on (a) the logged-in user's role
+  // relation to THIS request and (b) its status: the requester sees Withdraw
+  // while Pending and nothing else; reviewers see Approve / Reject / Cancel
+  // while Pending; every non-pending status is read-only — for every request.
+  const isOwnPendingRequest = !!(r && r.requestedById && myUserId && r.requestedById === myUserId && r.s === 'Pending');
+  const isFinalized = !!r && ['Approved', 'Rejected', 'Withdrawn', 'Auto-applied', 'approved', 'rejected', 'cancelled', 'applied'].includes(r.s);
 
   const submitDecision = async () => {
     if (!r) return; if (!decision) { toast('Please select a decision', 'red'); return; }
@@ -283,9 +288,9 @@ export default function UpdateRequestsPage() {
 
   return (
     <div className="content-in">
-      <PageHeader icon="inbox" title="Update Requests" sub="Ask HR to change your profile details and track each request"
-        actions={<>{mode !== 'new' && <Btn variant="primary" icon="plus" onClick={() => setMode('new')}>New Request</Btn>}<Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn></>} />
-      <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div></div>
+      <PageHeader icon="inbox" title="Update Requests" sub="Review employee profile change requests — approve, reject or send back with comments"
+        actions={<Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn>} />
+      <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>Review queue.</b> Requests marked HR need proof and approval before they touch the employee master; low-risk details apply automatically. Raise your own changes from My Profile → Update Requests.</div></div>
       {/* BUG_440 — one update-request form for both entry points. The old local
           form showed '—' for every current value, accepted free text for
           master-data fields and posted display labels as fieldName (which the
@@ -296,7 +301,7 @@ export default function UpdateRequestsPage() {
         <RedirectToProfileForm />
       ) : (
         <>
-          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Photos', photoReqs.length], ['Approved', counts.Approved], ['Rejected', counts.Rejected], ['Withdrawn', counts.Withdrawn]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Photos', photoReqs.length], ['Auto-applied', counts.Applied], ['Approved', counts.Approved], ['Rejected', counts.Rejected], ['Withdrawn', counts.Withdrawn]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
           {tab === 'Photos' ? (
             photoLoading ? (
               <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading photo approvals…</div></Card>
@@ -366,7 +371,7 @@ export default function UpdateRequestsPage() {
                   </table>
                   {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document: <a>{r.doc}</a><Btn small variant="ghost" icon="eye">Preview</Btn></div>}
                   <Section title="Employee remarks"><div className="quote">{r.remarks || 'No remarks provided.'}</div></Section>
-                  {['pending', 'Pending', 'applied'].includes(r.s) && !isOwnPendingRequest && (
+                  {r.s === 'Pending' && !isOwnPendingRequest && (
                     <Section title="Reviewer action">
                       <Grid cols={2}>
                         <Field label="Decision" req><Radio options={['Approve', 'Reject']} def={decision} onChange={(v: string) => setDecision(v)} /></Field>
@@ -375,13 +380,16 @@ export default function UpdateRequestsPage() {
                       </Grid>
                     </Section>
                   )}
-                  {['pending', 'Pending', 'applied'].includes(r.s) && isOwnPendingRequest && (
+                  {r.s === 'Pending' && isOwnPendingRequest && (
                     <div className="info-b mt12"><Icon name="info" size={15} /><div><b>Awaiting reviewer decision.</b> You cannot approve or reject your own request — it is read-only until HR or your reporting manager acts on it.</div></div>
                   )}
+                  {r.s === 'Auto-applied' && (
+                    <div className="info-b g mt12"><Icon name="check" size={15} /><div><b>Changes applied.</b> These values are already on the employee record — no reviewer decision is pending.</div></div>
+                  )}
                   <div className="ffoot">
-                    <span className="muted xs">{r.major ? 'Major change — only HR can approve' : 'Approved changes update the employee master instantly'}</span>
+                    <span className="muted xs">{r.s === 'Pending' ? (r.major ? 'Major change — only HR can approve' : 'Low-risk change — applies on approval') : isFinalized ? 'This request has been finalized.' : ''}</span>
                     <div className="row g8">
-                      {['approved','rejected','cancelled','Withdrawn','Approved','Rejected','Cancelled','Withdrawn'].includes(r.s) ? <span className="muted xs">This request has been finalized.</span> : isOwnPendingRequest ? (
+                      {isFinalized ? null : isOwnPendingRequest ? (
                       <Btn disabled={acting} onClick={async () => {
                         setActing(true);
                         try {

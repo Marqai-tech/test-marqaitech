@@ -137,7 +137,9 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
     : 'Not provided';
   const companyName = me?.companyMappings?.[0]?.company?.name || PROVIDER(null);
   const desigLevel = Number(me?.designation?.level ?? me?.designation?.lvl ?? NaN);
-  const grade = !isNaN(desigLevel) ? gradeCode(desigLevel) : '';
+  // BUG_384 — Grade is whatever HR entered in Add Employee (raw column);
+  // the designation-level code is only a fallback when no grade was set.
+  const grade = String(me?.grade || '').trim() || (!isNaN(desigLevel) ? gradeCode(desigLevel) : '');
 
   const empTypeVal = String(me?.employeeType || 'full_time');
 
@@ -154,7 +156,7 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
         { label: 'Last Name', col: null, v: PROVIDER(me?.lastName), lockNote: 'Locked for self-service — contact HR to change' },
         { label: 'Date of Joining', col: null, v: fmtDMY(me?.dateOfJoining) || 'Not provided', lockNote: 'Owned by HR' },
         { label: 'Work Email ID', col: null, v: PROVIDER(me?.email), lockNote: 'Managed by IT/HR' },
-        { label: 'Grade', col: null, v: grade || 'Not provided', lockNote: 'Derived from your designation level' },
+        { label: 'Grade', col: null, v: grade || 'Not provided', lockNote: 'As set by HR in Add Employee' },
         {
           label: 'Employment Type', col: 'employeeType', v: EMP_TYPE_LABELS[empTypeVal] || empTypeVal, major: true,
           opts: Object.entries(EMP_TYPE_LABELS).filter(([k]) => k !== empTypeVal).map(([value, label]) => ({ value, label })),
@@ -190,7 +192,7 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       doc: { text: 'Proof for DOB / marital status / nationality changes (required if those are changed)', requiredFor: 'major' },
       fields: [
         { label: 'Middle Name', col: 'middleName', v: PROVIDER(me?.middleName || personal.middleName) },
-        { label: 'Date of Birth', col: null, v: fmtDMY(me?.dateOfBirth || personal.dob) || 'Not provided', lockNote: 'Locked for self-service — contact HR to change' },
+        { label: 'Date of Birth', col: 'dateOfBirth', v: fmtDMY(me?.dateOfBirth || personal.dob) || 'Not provided', major: true, type: 'date' },
         {
           label: 'Gender', col: 'gender', v: PROVIDER(me?.gender || personal.gender), major: true,
           opts: ['Female', 'Male', 'Other'].filter(x => x !== PROVIDER(me?.gender || personal.gender)).map(x => ({ value: x, label: x })),
@@ -199,13 +201,13 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
           label: 'Marital Status', col: 'maritalStatus', v: PROVIDER(me?.maritalStatus || personal.maritalStatus), major: true,
           opts: ['Single', 'Married', 'Divorced', 'Widowed'].filter(x => x !== PROVIDER(me?.maritalStatus || personal.maritalStatus)).map(x => ({ value: x, label: x })),
         },
-        { label: 'Suffix', col: null, v: PROVIDER(personal.suffix), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
-        { label: 'Alias', col: null, v: PROVIDER(personal.alias), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Suffix', col: 'suffix', v: PROVIDER(personal.suffix) },
+        { label: 'Alias', col: 'alias', v: PROVIDER(personal.alias) },
         {
           label: 'Nationality', col: 'nationality', v: PROVIDER(me?.nationality || personal.nationality), major: true,
           opts: ['Indian', 'Other'].filter(x => x !== PROVIDER(me?.nationality || personal.nationality)).map(x => ({ value: x, label: x })),
         },
-        { label: 'Place of Birth', col: null, v: PROVIDER(personal.placeOfBirth), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Place of Birth', col: 'placeOfBirth', v: PROVIDER(personal.placeOfBirth) },
         {
           label: 'Religion', col: 'religion', v: PROVIDER(me?.religion || personal.religion),
           opts: ['Hinduism', 'Islam', 'Christianity', 'Sikhism', 'Buddhism', 'Jainism', 'Other', 'Prefer not to say'].filter(x => x !== PROVIDER(me?.religion || personal.religion)).map(x => ({ value: x, label: x })),
@@ -213,7 +215,6 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
         { label: 'Father / Husband Name', col: 'fatherName', v: PROVIDER(me?.fatherName || personal.fatherName) },
         { label: 'Mother Name', col: 'motherName', v: PROVIDER(me?.motherName || personal.motherName) },
         { label: 'No. of Children', col: 'childrenCount', v: PROVIDER(me?.childrenCount ?? personal.childrenCount), type: 'number' },
-        { label: 'Blood Group', col: 'bloodGroup', v: PROVIDER(me?.bloodGroup), opts: ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'].filter(x => x !== PROVIDER(me?.bloodGroup)).map(x => ({ value: x, label: x })) },
       ],
     },
     {
@@ -314,6 +315,13 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       fields: [],
     },
   ];
+  // BUG_412 — "Set by HR" lists only the fields HR actually entered, with
+  // the values HR entered. Fields HR left empty are hidden, not shown as '—'.
+  for (const c of cats) {
+    if (c.k === 'set_by_hr') {
+      c.fields = c.fields.filter(f => (String(f.v).trim() !== '' && String(f.v) !== 'Not provided') || f.label === 'Employee ID');
+    }
+  }
   return cats;
 }
 
@@ -567,8 +575,11 @@ function NewRequest({
         <div className="req-pick">{youCats.map(x => (
           <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => setCat(x.k)}>
             <div className="row jb"><Icon name={x.ic} size={17} />
-              <span className={'appr-badge ' + (x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
-                {x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
+              {/* BUG_387 — a consistent badge on EVERY section: multi-entry
+                  section requests and major fields need HR approval; only
+                  genuinely low-risk field sets are auto-applied. */}
+              <span className={'appr-badge ' + (x.section || x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
+                {x.section || x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
               </span>
             </div>
             <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
@@ -770,7 +781,7 @@ export default function UpdateRequestsPage() {
     } else {
       changes = [[r.fieldLabel || r.fieldName, r.oldValue || 'Not provided', r.newValue || '—']];
     }
-    const s = r.status === 'applied' ? 'Approved' : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1);
+    const s = r.status === 'applied' ? 'Auto-applied' : r.status === 'cancelled' ? 'Withdrawn' : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1);
     return {
       id: r.id,
       cat: CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update',
@@ -839,7 +850,7 @@ export default function UpdateRequestsPage() {
             <Icon name="shield" size={15} />
             <div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div>
           </div>
-          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Auto-applied', cnt('Auto-applied')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')], ['Withdrawn', cnt('Withdrawn')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
           {!r ? (
             <Card><div className="empty-st">No requests here. Click &quot;New Request&quot; to ask HR to change your profile details.</div></Card>
           ) : (
@@ -882,11 +893,11 @@ export default function UpdateRequestsPage() {
                     { t: 'Submitted by you', s: r.date, state: 'done' },
                     { t: 'Manager review', s: r.s === 'Pending' ? 'Pending' : 'Reviewed', state: r.s === 'Pending' ? 'cur' : 'done' },
                     ...(r.major ? [{ t: 'HR approval', s: r.s === 'Pending' ? 'Pending' : r.s, state: r.s === 'Pending' ? '' : 'done' }] : []),
-                    { t: 'Applied to your profile', s: r.s === 'Approved' ? 'Applied' : 'On approval', state: r.s === 'Approved' ? 'done' : '' },
+                    { t: 'Applied to your profile', s: ['Approved', 'Auto-applied'].includes(r.s) ? 'Applied' : 'On approval', state: ['Approved', 'Auto-applied'].includes(r.s) ? 'done' : '' },
                   ]} />
                 </Section>
                 <div className="ffoot">
-                  <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : 'Changes are now on your profile and in your edit log'}</span>
+                  <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : r.s === 'Withdrawn' ? 'You withdrew this request — raise a fresh one any time' : 'Changes are now on your profile and in your edit log'}</span>
                   <div className="row g8">
                     {r.s === 'Pending' && (
                       <Btn icon="x" onClick={async () => {

@@ -280,6 +280,22 @@ export async function PATCH(request: Request) {
       if (!['admin', 'hr_admin', 'hr_head', 'tenant_admin', 'super_admin'].includes(auth.role)) {
         return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
       }
+      // BUG_454 — an Active employee must have the mandatory Branch / Work
+      // Location and Reporting Manager set (QA: Active rows with '—' manager).
+      try {
+        const empRow = await db.employee.findUnique({
+          where: { id: employeeId },
+          select: { branchId: true, reportingManagerId: true, firstName: true, lastName: true },
+        });
+        if (empRow && (!empRow.branchId || !empRow.reportingManagerId)) {
+          const missing = [!empRow.branchId ? 'Branch / Work Location' : null, !empRow.reportingManagerId ? 'Reporting Manager' : null].filter(Boolean).join(' and ');
+          return NextResponse.json({
+            error: `Cannot activate ${empRow.firstName || 'this employee'} — set the mandatory ${missing} on the employee record first (Edit Employee).`,
+          }, { status: 400, headers: corsHeaders() });
+        }
+      } catch (e) {
+        console.warn('[onboarding-tracker] activate guard failed (non-fatal):', e);
+      }
       try {
         await transitionLifecycle(db, employeeId, 'active', {
           actorUserId: auth.userId,

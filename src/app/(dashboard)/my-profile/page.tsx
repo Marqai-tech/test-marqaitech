@@ -192,7 +192,39 @@ export default function MyProfilePage() {
     finally { setPhotoBusy(false); }
   };
 
-  if (loading) return <div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading profile…</div>;
+  if (loading) {
+    // BUG_442 — skeleton loader instead of a bare spinner; the profile shell
+    // renders immediately so the perceived load time drops.
+    return (
+      <EssAccessGate bypassForAdmins>
+        <div className="content-in">
+          <div className="pf-head">
+            <div className="pf-cover" />
+            <div className="pf-body">
+              <div className="sk sk-avatar" />
+              <div className="pf-id">
+                <div className="sk" style={{ width: 220, height: 22 }} />
+                <div className="sk" style={{ width: 160, height: 14, marginTop: 8 }} />
+                <div className="row g12" style={{ marginTop: 12 }}>
+                  {[140, 120, 160, 180, 130].map((w, i) => <div key={i} className="sk" style={{ width: w, height: 12 }} />)}
+                </div>
+              </div>
+            </div>
+            <div className="pf-tabs">
+              {PF_TABS.map(t => <span key={t} className="sk" style={{ width: 90, height: 14, display: 'inline-block', marginRight: 14 }} />)}
+            </div>
+          </div>
+          <div className="pf-grid" style={{ marginTop: 18 }}>
+            {[0, 1, 2, 3].map(i => (
+              <div key={i} className="pf-col">
+                {Array.from({ length: 6 }).map((_, j) => <div key={j} className="sk" style={{ height: 30, marginBottom: 8 }} />)}
+              </div>
+            ))}
+          </div>
+        </div>
+      </EssAccessGate>
+    );
+  }
   if (!data?.employee) return <div style={{ padding: 40, textAlign: 'center' }}>Unable to load your profile.</div>;
 
   const me = data.employee;
@@ -290,7 +322,7 @@ export default function MyProfilePage() {
         {tab === 'Family & Dependents' && (
           <FamilyTab familySec={familySec} setEdit={setEdit} />
         )}
-        {tab === 'Bank' && <BankTab me={me} setEdit={setEdit} />}
+        {tab === 'Bank' && <BankTab me={me} bankSec={secData('bank')} setEdit={setEdit} />}
         {tab === 'Education' && <EducationTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Experience' && <ExperienceTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
@@ -649,19 +681,20 @@ function FamilyTab({ familySec, setEdit }: any) {
   );
 }
 
-function BankTab({ me, setEdit }: any) {
-  // BUG_371 — HR-entered bank details with a masked account number.
+function BankTab({ me, bankSec, setEdit }: any) {
+  // BUG_371 — HR-entered bank details with a masked account number; falls
+  // back to what the employee filled in onboarding (Bank section).
   // BUG_376 — UPI ID is never shown.
-  const acc = me.bankAccountNo || '';
+  const acc = me.bankAccountNo || bankSec?.accountNumber || '';
   return (
     <div className="pf-2">
       <div className="pf-col">
         <PS icon="briefcase" title="Salary account" onEdit={() => setEdit('Bank account')} fields={[
-          ['Account holder', me.accountHolderName || dash, 'hr'],
-          ['Bank', me.bankName || dash, 'hr'],
-          ['Account type', me.accountType || dash, 'hr'],
+          ['Account holder', me.accountHolderName || me.bankAccountHolderName || bankSec?.accountHolderName || dash, 'hr'],
+          ['Bank', me.bankName || bankSec?.bankName || dash, 'hr'],
+          ['Account type', me.accountType || me.bankAccountType || bankSec?.accountType || dash, 'hr'],
           ['Account number', acc || dash, 'hr', { mask: maskAccount(acc) || dash, mono: true }],
-          ['IFSC', me.bankIfscCode || dash, 'hr', { mono: true }],
+          ['IFSC', me.bankIfscCode || bankSec?.ifsc || dash, 'hr', { mono: true }],
         ]} />
       </div>
       <div className="pf-col">

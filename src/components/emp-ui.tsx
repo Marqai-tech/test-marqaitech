@@ -174,7 +174,7 @@ export function ProfileAvatar({
 }
 
 export function Badge({ tone = 'gray', children }: any) { return <span className={`badge b-${tone}`}>{children}</span>; }
-const ST: Record<string, string> = { Active: 'green', Probation: 'amber', 'Notice Period': 'red', Pending: 'amber', Approved: 'green', Rejected: 'red', Draft: 'gray', Completed: 'green', Scheduled: 'blue', 'In Review': 'blue', Extended: 'purple', Confirmed: 'green', Inactive: 'gray', applied: 'amber', approved: 'green', rejected: 'red', cancelled: 'gray', pending: 'amber',
+const ST: Record<string, string> = { Active: 'green', Probation: 'amber', 'Notice Period': 'red', Pending: 'amber', Approved: 'green', Rejected: 'red', Draft: 'gray', Completed: 'green', Scheduled: 'blue', 'In Review': 'blue', Extended: 'purple', Confirmed: 'green', Inactive: 'gray', applied: 'amber', approved: 'green', rejected: 'red', cancelled: 'gray', pending: 'amber', Withdrawn: 'gray', 'Auto-applied': 'blue',
   // BUG_424 — document-version + section statuses rendered gray before
   active: 'green', superseded: 'gray', verified: 'green', needs_correction: 'red', submitted: 'amber', under_review: 'amber', resubmitted: 'purple', not_started: 'gray', in_progress: 'blue', withdrawn: 'gray', Withdrawn: 'gray' };
 export function Status({ s }: any) { return <Badge tone={ST[s] || 'gray'}>{s}</Badge>; }

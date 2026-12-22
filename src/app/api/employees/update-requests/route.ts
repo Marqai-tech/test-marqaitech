@@ -42,6 +42,12 @@ export async function GET(req: NextRequest) {
     // includes it; the scope check forgot it).
     const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);
 
+    // BUG_447 — direct HR/admin edits are recorded in the Audit Log, NOT as
+    // employee update requests. Older rows created by
+    // `PUT /api/employees/[id]` carry the raw-API reason text and are hidden
+    // from every list scope (they are not the employee's own requests).
+    const NOT_ADMIN_EDIT = { reason: { not: { startsWith: 'Admin edit via' } } };
+
     let where: Record<string, unknown> = {};
     // Optional client-side filters (edit-log page dropdowns)
     const statusFilter = url.searchParams.get('status');
@@ -54,9 +60,10 @@ export async function GET(req: NextRequest) {
         take: 200,
       }) || [];
       const ids = [...new Set(pendingSteps.map((s: { updateRequestId: string }) => s.updateRequestId))];
-      where = { id: { in: ids }, status: 'pending' };
+      where = { id: { in: ids }, status: 'pending', ...NOT_ADMIN_EDIT };
     } else if (scope === 'all' && isAdmin) {
       // All requests (admin) — apply optional status/category filters
+      where = { ...NOT_ADMIN_EDIT };
       if (statusFilter) where.status = statusFilter;
       if (categoryFilter) where.category = categoryFilter;
     } else {
@@ -64,7 +71,7 @@ export async function GET(req: NextRequest) {
       // Find the employee record by userId
       const emp = await db.employee.findFirst({ where: { userId: auth.userId }, select: { id: true } });
       if (!emp) return NextResponse.json({ requests: [] }, { headers: corsHeaders() });
-      where = { employeeId: emp.id };
+      where = { employeeId: emp.id, ...NOT_ADMIN_EDIT };
       if (statusFilter) where.status = statusFilter;
       if (categoryFilter) where.category = categoryFilter;
     }

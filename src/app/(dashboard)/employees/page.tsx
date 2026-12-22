@@ -101,6 +101,12 @@ const EMPLOYEE_TYPES: { value: string; label: string }[] = [
   { value: 'consultant', label: 'Consultant' },
   { value: 'intern', label: 'Intern' },
   { value: 'trainee', label: 'Trainee' },
+  // BUG_454 — values Add Employee stores (Permanent / Probation / Casual /
+  // Apprentice) normalize to the same display labels instead of raw text.
+  { value: 'permanent', label: 'Permanent' },
+  { value: 'probation', label: 'Probation' },
+  { value: 'casual', label: 'Casual' },
+  { value: 'apprentice', label: 'Apprentice' },
 ];
 
 const EMPLOYEE_TYPE_LABELS: Record<string, string> = Object.fromEntries(
@@ -325,6 +331,10 @@ export default function EmployeeListPage() {
         _typeRaw: e.employeeType || e.type || '',
         _statusRaw: (e.status || '').toLowerCase(),
         _email: e.email || e.officialEmail || '',
+        // BUG_452 — extra HR-entered columns for the column selector
+        _company: e.company?.name || (e.companyMappings || []).find((m: any) => m.isPrimary)?.company?.name || (e.companyMappings || [])[0]?.company?.name || '—',
+        _grade: e.grade || '—',
+        _statusLabel: (e.status || '').toLowerCase() === 'active' ? 'Active' : (e.status || '—'),
       })),
     [raw],
   );
@@ -363,6 +373,23 @@ export default function EmployeeListPage() {
     rows.forEach((r) => { if (r._typeRaw) s.add(r._typeRaw); });
     return Array.from(s).sort();
   }, [rows]);
+
+  // BUG_452 — column selector: every HR-entered field can be shown as a list
+  // column (Company / Legal Entity, Grade, Work Email, Status). Persisted in
+  // localStorage so HR keeps their view between visits.
+  const EXTRA_LIST_COLS: { key: string; label: string }[] = [
+    { key: 'company', label: 'Company / Legal Entity' },
+    { key: 'grade', label: 'Grade' },
+    { key: 'workEmail', label: 'Work Email' },
+    { key: 'status', label: 'Status' },
+  ];
+  const [extraCols, setExtraCols] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('emp_list_cols') || '["company"]'); } catch { return ['company']; }
+  });
+  useEffect(() => { try { localStorage.setItem('emp_list_cols', JSON.stringify(extraCols)); } catch { /* ignore */ } }, [extraCols]);
+  const toggleCol = (k: string) => setExtraCols((c) => (c.includes(k) ? c.filter((x) => x !== k) : [...c, k]));
+  const cellFor = (r: any, key: string): string =>
+    key === 'company' ? r._company : key === 'grade' ? r._grade : key === 'workEmail' ? r._email || '—' : key === 'status' ? r._statusLabel : '—';
 
   // Combined filter: tab → filters → search.
   const filtered = useMemo(() => {
@@ -502,6 +529,20 @@ export default function EmployeeListPage() {
               Clear
             </Btn>
           )}
+          {/* BUG_452 — column selector (all HR-entered fields available) */}
+          <details className="emp-colsel">
+            <summary>
+              <Icon name="sliders" size={13} /> Columns
+            </summary>
+            <div className="emp-colsel-pop">
+              {EXTRA_LIST_COLS.map((c) => (
+                <label key={c.key} className="chk" onClick={(ev: any) => { ev.preventDefault(); toggleCol(c.key); }}>
+                  <span className={`cbx ${extraCols.includes(c.key) ? 'on' : ''}`}>{extraCols.includes(c.key) && <Icon name="check" size={11} stroke={3} />}</span>
+                  {c.label}
+                </label>
+              ))}
+            </div>
+          </details>
           <div className="f1" />
           <span className="muted xs" style={{ alignSelf: 'center' }}>
             Showing <b style={{ color: 'var(--tx)' }}>{filtered.length}</b> of {rows.length}
@@ -532,8 +573,12 @@ export default function EmployeeListPage() {
                   <th>Designation</th>
                   <th>Branch</th>
                   <th>Reporting Manager</th>
+                  {extraCols.includes('company') && <th>Company / Legal Entity</th>}
+                  {extraCols.includes('grade') && <th>Grade</th>}
+                  {extraCols.includes('workEmail') && <th>Work Email</th>}
                   <th>Emp Type</th>
                   <th>Joined</th>
+                  {extraCols.includes('status') && <th>Status</th>}
                   <th>Lifecycle</th>
                   <th style={{ width: 110, textAlign: 'right' }}>Actions</th>
                 </tr>
@@ -545,6 +590,7 @@ export default function EmployeeListPage() {
                     <RowPair
                       key={e.id}
                       e={e}
+                      extraCols={extraCols}
                       open={open}
                       onToggle={() => toggleExpand(e.id)}
                       onView={() => router.push(`/employees/${e.id}`)}
@@ -610,15 +656,19 @@ function FilterSelect({
 // ─── Row + expandable detail pair ────────────────────────────────────────────
 function RowPair({
   e,
+  extraCols,
   open,
   onToggle,
   onView,
 }: {
   e: any;
+  extraCols: string[];
   open: boolean;
   onToggle: () => void;
   onView: () => void;
 }) {
+  const cellFor = (key: string): string =>
+    key === 'company' ? (e._company || '—') : key === 'grade' ? (e._grade || '—') : key === 'workEmail' ? (e._email || '—') : key === 'status' ? (e._statusLabel || '—') : '—';
   return (
     <>
       <tr className={`emp-row ${open ? 'sel' : ''}`} onClick={onToggle}>
@@ -645,10 +695,14 @@ function RowPair({
         <td>{e._desig}</td>
         <td>{e._branch}</td>
         <td>{e._mgr}</td>
+        {extraCols.includes('company') && <td className="xs">{cellFor('company')}</td>}
+        {extraCols.includes('grade') && <td className="xs">{cellFor('grade')}</td>}
+        {extraCols.includes('workEmail') && <td className="xs">{cellFor('workEmail')}</td>}
         <td>
           <Badge tone="gray">{e._type}</Badge>
         </td>
         <td className="xs">{e._doj}</td>
+        {extraCols.includes('status') && <td className="xs">{cellFor('status')}</td>}
         <td>{lifecycleBadge(e._lifecycle)}</td>
         <td style={{ textAlign: 'right' }}>
           <div className="row g6" style={{ justifyContent: 'flex-end' }} onClick={(ev) => ev.stopPropagation()}>
@@ -663,7 +717,7 @@ function RowPair({
       </tr>
       {open && (
         <tr className="emp-exp">
-          <td colSpan={11}>
+          <td colSpan={11 + extraCols.length}>
             <ExpandedDetails employee={e} />
           </td>
         </tr>

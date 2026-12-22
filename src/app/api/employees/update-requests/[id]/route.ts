@@ -11,7 +11,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
-import { PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId } from '@/lib/employee-update-request';
+import { PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId, PERSONAL_SECTION_JSON_FIELDS } from '@/lib/employee-update-request';
+import { writeAuditLog } from '@/lib/employee-lifecycle';
 
 function corsHeaders() {
   return {
@@ -109,6 +110,24 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         where: { updateRequestId: id, status: 'pending' },
         data: { status: 'skipped', comments: 'Request cancelled', actedAt: new Date() },
       });
+      // BUG_450 — withdrawn requests land in the audit log so the employee
+      // and HR can see who withdrew what and when.
+      try {
+        await writeAuditLog(db as any, {
+          userId: auth.userId,
+          action: 'update_request_withdrawn',
+          module: 'employees',
+          details: `Withdrawn: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
+          targetEmployeeId: updateRequest.employeeId,
+          section: updateRequest.category,
+          fieldName: updateRequest.fieldName,
+          oldValue: updateRequest.oldValue || null,
+          newValue: updateRequest.newValue || null,
+          reason: comments || 'Withdrawn by employee',
+          requestId: id,
+          approvalStatus: 'withdrawn',
+        });
+      } catch { /* non-fatal */ }
       return NextResponse.json({ message: 'Request cancelled' }, { headers: corsHeaders() });
     }
 
@@ -239,6 +258,23 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         where: { id },
         data: { status: 'rejected', approverUserId: auth.userId, approverComments: comments, approvedAt: new Date() },
       });
+      // BUG_450 — rejections land in the audit log (who, what, why).
+      try {
+        await writeAuditLog(db as any, {
+          userId: auth.userId,
+          action: 'update_request_rejected',
+          module: 'employees',
+          details: `Rejected by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
+          targetEmployeeId: updateRequest.employeeId,
+          section: updateRequest.category,
+          fieldName: updateRequest.fieldName,
+          oldValue: updateRequest.oldValue || null,
+          newValue: updateRequest.newValue || null,
+          reason: comments || null,
+          requestId: id,
+          approvalStatus: 'rejected',
+        });
+      } catch { /* non-fatal */ }
       // Notify the requester — multi-channel (Task 36)
       try {
         if (auth.tenantId) {
@@ -319,6 +355,66 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         }
 
         // Handle JSON-encoded values
+        // BUG_382 — suffix / alias / place of birth have no Employee column;
+        // they live in the onboarding Personal section JSON. Approved values
+        // are merged into that section instead of a column write.
+        if (PERSONAL_SECTION_JSON_FIELDS.includes(updateRequest.fieldName as (typeof PERSONAL_SECTION_JSON_FIELDS)[number])) {
+          const secRow = await (db as any).employeeProfileSection.findFirst({
+            where: { employeeId: updateRequest.employeeId, sectionKey: 'personal' },
+          });
+          let secData: Record<string, unknown> = {};
+          try { secData = secRow?.data ? (typeof secRow.data === 'string' ? JSON.parse(secRow.data) : secRow.data) : {}; } catch { secData = {}; }
+          secData = { ...secData, [updateRequest.fieldName]: newValue };
+          if (secRow) {
+            await (db as any).employeeProfileSection.update({ where: { id: secRow.id }, data: { data: JSON.stringify(secData) } });
+          } else {
+            await (db as any).employeeProfileSection.create({
+              data: {
+                employeeId: updateRequest.employeeId,
+                sectionKey: 'personal',
+                sectionName: 'Personal',
+                status: 'in_progress',
+                data: JSON.stringify(secData),
+              },
+            });
+          }
+          await db.employeeUpdateRequest.update({ where: { id }, data: { status: 'applied', appliedAt: new Date() } });
+          try {
+            await writeAuditLog(db as any, {
+              userId: auth.userId,
+              action: 'update_request_applied',
+              module: 'employees',
+              details: `Approved & applied: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
+              targetEmployeeId: updateRequest.employeeId,
+              section: updateRequest.category,
+              fieldName: updateRequest.fieldName,
+              oldValue: updateRequest.oldValue || null,
+              newValue: updateRequest.newValue || null,
+              requestId: id,
+              approvalStatus: 'applied',
+            });
+          } catch { /* non-fatal */ }
+          try {
+            if (auth.tenantId) {
+              const { dispatchNotification } = await import('@/lib/notification-center');
+              await dispatchNotification({
+                tenantId: auth.tenantId,
+                module: 'core_hr',
+                eventKey: 'core_hr.profile.update_result',
+                recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
+                vars: {
+                  Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
+                  Status: 'APPROVED & APPLIED',
+                  Approver_Name: approverName,
+                  Comment: comments ? `Comments: ${comments}` : '',
+                },
+                entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
+                origin: req.headers.get('origin') || undefined,
+              });
+            }
+          } catch { /* non-fatal */ }
+          return NextResponse.json({ message: 'Request approved and applied to employee record', finalized: true }, { headers: corsHeaders() });
+        }
         let parsedValue: unknown = newValue;
         try { parsedValue = JSON.parse(newValue); } catch { /* keep as string */ }
         // Task 139 — date fields must land as Date objects (Prisma timestamp columns)
@@ -354,6 +450,23 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           where: { id },
           data: { status: 'applied', appliedAt: new Date() },
         });
+        // BUG_450 — approved+applied changes land in the audit log so the
+        // employee's Edit Log shows every applied request (who/what/old→new).
+        try {
+          await writeAuditLog(db as any, {
+            userId: auth.userId,
+            action: 'update_request_applied',
+            module: 'employees',
+            details: `Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
+            targetEmployeeId: updateRequest.employeeId,
+            section: updateRequest.category,
+            fieldName: updateRequest.fieldName,
+            oldValue: updateRequest.oldValue || null,
+            newValue: updateRequest.newValue || null,
+            requestId: id,
+            approvalStatus: 'applied',
+          });
+        } catch { /* non-fatal */ }
         // Task 86: keep the login account's display name in sync when an
         // approved change alters the employee's first/last name.
         if (['firstName', 'lastName'].includes(updateRequest.fieldName)) {

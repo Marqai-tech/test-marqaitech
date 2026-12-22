@@ -28,8 +28,18 @@ export type FieldSensitivity = 'low' | 'high' | 'restricted';
  * Profile editor renders them locked/read-only and the server rejects any
  * attempt, even when a tenant's saved field-rules still mark them 'high').
  * HR/Admin edits through /api/employees/[id] are NOT affected.
+ * BUG_382 — dateOfBirth is requestable again (proof + HR approval required,
+ * sensitivity stays 'high'); first/last name remain locked.
  */
-export const SELF_SERVICE_LOCKED_FIELDS = new Set(['firstName', 'lastName', 'dateOfBirth']);
+export const SELF_SERVICE_LOCKED_FIELDS = new Set(['firstName', 'lastName']);
+
+/**
+ * BUG_382 — Suffix / Alias / Place of Birth have no Employee column; they are
+ * stored inside the onboarding Personal section JSON. Approved requests for
+ * these field names are written back into that section (see PATCH
+ * /api/employees/update-requests/[id] apply step).
+ */
+export const PERSONAL_SECTION_JSON_FIELDS = ['suffix', 'alias', 'placeOfBirth'] as const;
 
 export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; category: string; label: string }> = {
   // Contact (low-risk — direct update)
@@ -57,6 +67,10 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   gender:              { sensitivity: 'high', category: 'personal',   label: 'Gender' },
   maritalStatus:       { sensitivity: 'high', category: 'personal',   label: 'Marital Status' },
   nationality:         { sensitivity: 'high', category: 'personal',   label: 'Nationality' },
+  // BUG_382 — the remaining onboarding Personal fields are requestable
+  suffix:              { sensitivity: 'high', category: 'personal',   label: 'Suffix' },
+  alias:               { sensitivity: 'high', category: 'personal',   label: 'Alias' },
+  placeOfBirth:        { sensitivity: 'high', category: 'personal',   label: 'Place of Birth' },
 
   // Employment (high-risk)
   departmentId:        { sensitivity: 'high', category: 'employment', label: 'Department' },

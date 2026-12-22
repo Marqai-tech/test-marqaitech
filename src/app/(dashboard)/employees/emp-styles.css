@@ -675,4 +675,23 @@ fieldset.xf.off .inp,fieldset.xf.off .locked{background:#f3f5f4}
 /* Onboarding tracker: anchor for the detail panel below the list — when an
    employee row is clicked the page scrolls here (scrollIntoView). Keep the
    card top clear of the sticky dashboard topbar (56px) + breathing room. */
-.ot-detail-anchor{scroll-margin-top:72px}
+/* BUG_416 — selecting a joiner opens their Profile Sections in a slide-over
+   drawer with an explicit "Back to list" action (no more scrolling down the
+   page to find the inline panel). */
+.ot-drawer-wrap{position:fixed;inset:0;z-index:90}
+.ot-drawer-bg{position:absolute;inset:0;background:rgba(15,23,42,.38);animation:otfadeIn .18s ease}
+.ot-drawer{position:absolute;top:0;right:0;bottom:0;width:min(780px,94vw);background:#fafcfa;box-shadow:-24px 0 60px -30px rgba(15,23,42,.45);border-left:1px solid var(--bd,#e5e7eb);display:flex;flex-direction:column;animation:otslideIn .22s ease}
+@keyframes otfadeIn{from{opacity:0}to{opacity:1}}
+@keyframes otslideIn{from{transform:translateX(40px);opacity:.6}to{transform:translateX(0);opacity:1}}
+.ot-drawer-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--bd,#e5e7eb);background:#fff;position:sticky;top:0}
+.ot-drawer-b{flex:1;overflow:auto;padding:16px 18px}
+@media (max-width:640px){.ot-drawer{width:100vw;border-left:none}}
+@media (prefers-reduced-motion:reduce){.ot-drawer,.ot-drawer-bg{animation:none}}
+
+/* BUG_452 — column selector on the employee list */
+.emp-colsel{position:relative}
+.emp-colsel>summary{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid var(--bd,#e5e7eb);border-radius:8px;background:#fff;font-size:12px;font-weight:600;color:var(--tx,#0f172a);cursor:pointer;list-style:none;user-select:none}
+.emp-colsel>summary::-webkit-details-marker{display:none}
+.emp-colsel>summary:hover{background:#f6f8f7}
+.emp-colsel-pop{position:absolute;top:38px;right:0;z-index:60;min-width:210px;background:#fff;border:1px solid var(--bd,#e5e7eb);border-radius:10px;box-shadow:0 18px 40px -18px rgba(15,23,42,.35);padding:10px;display:grid;gap:8px}
+.emp-colsel-pop .chk{display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;white-space:nowrap}

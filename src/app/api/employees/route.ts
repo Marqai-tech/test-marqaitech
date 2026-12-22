@@ -290,9 +290,23 @@ export async function GET(request: Request) {
                 designation: { select: { id: true, title: true } },
                 branch: { select: { id: true, name: true } },
                 reportingManager: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
+                // BUG_452 — Company / Legal Entity is an HR-entered list column
+                company: { select: { id: true, name: true } },
               },
               take: 500,
             });
+            // BUG_452 — grade lives in a raw (non-Prisma) column; merge it in
+            try {
+              const ids = tenantEmps.map((e: any) => e.id).filter(Boolean);
+              if (ids.length) {
+                const gradeRows: any[] = await (tenantDb as any).$queryRawUnsafe(
+                  `SELECT id, "grade" FROM "Employee" WHERE id = ANY($1::text[])`,
+                  ids,
+                );
+                const gm = new Map(gradeRows.map((g) => [g.id, g.grade]));
+                for (const e of tenantEmps) { if (gm.get(e.id)) (e as any).grade = gm.get(e.id); }
+              }
+            } catch { /* grade column may not exist yet — harmless */ }
             totalEmployees += tenantEmps.length;
             activeEmployees += tenantEmps.filter((e: any) => e.status === 'active').length;
             onLeaveEmployees += tenantEmps.filter((e: any) => e.status === 'on_leave').length;
@@ -659,6 +673,8 @@ export async function GET(request: Request) {
             department: { select: { id: true, name: true } },
             designation: { select: { id: true, title: true } },
             branch: { select: { id: true, name: true } },
+            // BUG_452 — Company / Legal Entity list column
+            company: { select: { id: true, name: true } },
             user: { select: { id: true, email: true, role: true } }, isManagement: true,
             reportingManager: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
             // Task 137 — spans only (stripped after experienceYears is computed)
@@ -670,6 +686,18 @@ export async function GET(request: Request) {
         }),
         queryDb.employee.count({ where }),
       ]);
+      // BUG_452 — grade is a raw (non-Prisma) column; merge it into the rows
+      try {
+        const gIds = employeesRaw.map((e: any) => e.id).filter(Boolean);
+        if (gIds.length) {
+          const gradeRows: any[] = await (queryDb as any).$queryRawUnsafe(
+            `SELECT id, "grade" FROM "Employee" WHERE id = ANY($1::text[])`,
+            gIds,
+          );
+          const gm = new Map(gradeRows.map((g) => [g.id, g.grade]));
+          for (const e of employeesRaw) { if (gm.get(e.id)) (e as any).grade = gm.get(e.id); }
+        }
+      } catch { /* grade column may not exist yet — harmless */ }
       const employees = await attachListPhotoUrls(queryDb, employeesRaw, request.url, getTokenFromHeaders(request));
       // 2026-12: surface recruiters whose login hasn't been created yet —
       // the Assign-Recruiter dropdown lists them with loginPending: true so

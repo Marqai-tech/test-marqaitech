@@ -38,13 +38,20 @@ const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staff
 // picks the Employee Code series for an employment type: Probation follows
 // the "Probation" series when the admin assigned one (else the Default
 // series), Intern / Trainee the Intern series, Contract the Contractors
-// series.
+// series. BUG_435 — this MUST mirror the server labeler in
+// employee-module-rules.ts exactly (it maps permanent → 'Permanent', casual
+// → 'Casual', apprentice → 'Apprentice', consultant → 'Consultant'), or the
+// preview promises the wrong series and the saved ID comes out different.
 function employmentTypeLabel(t?: string | null): string {
   const v = String(t || '').toLowerCase().replace(/[\s_-]+/g, '_');
   if (v.includes('contract') || v === 'contractor') return 'Contract';
   if (v.includes('intern') || v.includes('trainee')) return 'Intern';
   if (v.includes('probation')) return 'Probation';
   if (v.includes('part')) return 'Part-time';
+  if (v === 'permanent') return 'Permanent';
+  if (v === 'casual') return 'Casual';
+  if (v === 'apprentice') return 'Apprentice';
+  if (v === 'consultant') return 'Consultant';
   return 'Full-time';
 }
 

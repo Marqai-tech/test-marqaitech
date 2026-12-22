@@ -38,6 +38,11 @@ export const DEFAULT_EMPLOYEE_FIELD_RULES: Record<string, EmployeeFieldRule> = {
   childrenCount: { sensitivity: 'high', category: 'personal', label: 'No. of Children' },
   religion: { sensitivity: 'high', category: 'personal', label: 'Religion' },
   bloodGroup: { sensitivity: 'high', category: 'personal', label: 'Blood Group' },
+  // BUG_382 — Suffix / Alias / Place of Birth are requestable; approved
+  // values are written into the onboarding Personal section JSON.
+  suffix: { sensitivity: 'high', category: 'personal', label: 'Suffix' },
+  alias: { sensitivity: 'high', category: 'personal', label: 'Alias' },
+  placeOfBirth: { sensitivity: 'high', category: 'personal', label: 'Place of Birth' },
   alternatePhone: { sensitivity: 'low', category: 'contact', label: 'Alternate Phone' },
   emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relationship' },
   currentAddress: { sensitivity: 'low', category: 'contact', label: 'Current Address Line 1' },

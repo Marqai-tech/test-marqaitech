@@ -521,15 +521,22 @@ export default function EmployeeDetailPage() {
         <div className="pf-ov">
           <Card title="About" sub="Employee summary">
             <div className="kv c2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px' }}>
+              {/* BUG_453 — every field HR entered in Add Employee shows here */}
               <div><dt>Employee ID</dt><dd className="mono">{emp.employeeId || '—'}</dd></div>
               <div><dt>Status</dt><dd><Badge tone="green">{empStatus}</Badge></dd></div>
+              <div><dt>Salutation</dt><dd>{emp.salutation || '—'}</dd></div>
+              <div><dt>Employment Type</dt><dd>{emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—'}</dd></div>
+              <div><dt>Employment Status</dt><dd>{emp.employeeStatus || '—'}</dd></div>
               <div><dt>Department</dt><dd>{dept}</dd></div>
               <div><dt>Designation</dt><dd>{desig}</dd></div>
+              <div><dt>Grade / Level</dt><dd>{emp.grade || '—'}</dd></div>
+              <div><dt>Company / Legal Entity</dt><dd>{(emp as any).company?.name || (emp as any).companyName || '—'}</dd></div>
               <div><dt>Branch</dt><dd>{branch}</dd></div>
               <div><dt>Reporting Manager</dt><dd>{mgr}</dd></div>
               <div><dt>Date of Joining</dt><dd>{fmtDate(emp.dateOfJoining)}</dd></div>
               <div><dt>Login Role</dt><dd><Badge tone="blue">{role}</Badge></dd></div>
-              <div><dt>Email</dt><dd>{emp.email || '—'}</dd></div>
+              <div><dt>Work Email</dt><dd>{emp.email || '—'}</dd></div>
+              <div><dt>Personal Email</dt><dd>{emp.personalEmail || '—'}</dd></div>
               <div><dt>Phone</dt><dd>{emp.phone || '—'}</dd></div>
               <div><dt>Date of Birth</dt><dd>{fmtDate(emp.dateOfBirth)}</dd></div>
             </div>

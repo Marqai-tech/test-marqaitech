@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import type { ReactNode, ChangeEvent } from 'react';
 import {
@@ -219,6 +219,7 @@ interface DocumentVersionRow {
   versionNumber: number;
   fileName: string;
   fileUrl: string | null;
+  hasFile?: boolean;
   uploadedByName: string | null;
   status: string;
   remarks: string | null;
@@ -231,6 +232,7 @@ interface DocumentRow {
   type: string;
   category: string;
   fileUrl: string | null;
+  hasFile?: boolean;
   status: string;
   versions: DocumentVersionRow[];
 }
@@ -403,15 +405,13 @@ export default function OnboardingTrackerPage() {
   const [sel, setSel] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
-  // Anchor for the detail panel below the list — clicking an employee row
-  // scrolls down to their "Profile Sections" card.
-  const detailRef = useRef<HTMLDivElement | null>(null);
-  const selectAndScroll = (id: string) => {
+  // BUG_416 — selecting an employee opens their Profile Sections in a
+  // slide-over drawer with an explicit "Back to list" action (QA: the inline
+  // panel below the list made HR scroll and gave no cue that it opened).
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const openDetail = (id: string) => {
     setSel(id);
-    // Let React render the (re)mounted detail panel first, then scroll.
-    window.setTimeout(() => {
-      detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 120);
+    setDrawerOpen(true);
   };
 
   // Fetch joiners whenever refreshKey changes
@@ -523,11 +523,9 @@ export default function OnboardingTrackerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [joinersWithLc, bucket, filter, search]);
 
-  const J: Joiner =
-    joinersWithLc.find((j) => j.id === sel) ||
-    filteredList[0] ||
-    joinersWithLc[0] ||
-    EMPTY_JOINER;
+  // BUG_416 — the drawer renders the selected joiner directly; no default
+  // selection fallback is needed anymore.
+  const D: Joiner | undefined = joinersWithLc.find((j) => j.id === sel) || undefined;
 
   return (
     <div className="content-in">
@@ -622,7 +620,7 @@ export default function OnboardingTrackerPage() {
                     <tr
                       key={j.id}
                       className={`click ${sel === j.id ? 'sel' : ''}`}
-                      onClick={() => selectAndScroll(j.id)}
+                      onClick={() => openDetail(j.id)}
                     >
                       <td>
                         <div className="row g10">
@@ -668,15 +666,27 @@ export default function OnboardingTrackerPage() {
         )}
       </Card>
 
-      {J.id && (
-        <div ref={detailRef} className="ot-detail-anchor">
-          <OnboardDetail
-            key={J.id + '-' + refreshKey}
-            joiner={J}
-            onRefresh={() => setRefreshKey((k) => k + 1)}
-            go={(p: string) => router.push(p)}
-          />
-        </div>
+      {drawerOpen && D && (
+          <div className="ot-drawer-wrap open">
+            <div className="ot-drawer-bg" onClick={() => setDrawerOpen(false)} />
+            <aside className="ot-drawer" role="dialog" aria-modal="true">
+              <div className="ot-drawer-h">
+                <div>
+                  <b>{D.name}</b>
+                  <div className="muted xs mono">{D.employeeId} · {D.desig || D.dept || 'Profile Sections'}</div>
+                </div>
+                <Btn icon="left" onClick={() => setDrawerOpen(false)}>Back to list</Btn>
+              </div>
+              <div className="ot-drawer-b">
+                <OnboardDetail
+                  key={D.id + '-' + refreshKey}
+                  joiner={D}
+                  onRefresh={() => setRefreshKey((k) => k + 1)}
+                  go={(p: string) => router.push(p)}
+                />
+              </div>
+            </aside>
+          </div>
       )}
     </div>
   );
@@ -1759,9 +1769,9 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                         <Status s={d.status || 'active'} />
                       </div>
                     </div>
-                    {d.fileUrl && (
+                    {(d.fileUrl || d.hasFile) && (
                       <a
-                        href={d.fileUrl}
+                        href={d.fileUrl || apiUrl(`/api/employees/${joiner.id}/documents/${d.id}/file`)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="btn btn-sm"
@@ -1796,9 +1806,9 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                             <td><Status s={v.status} /></td>
                             <td className="xs">{v.remarks || '—'}</td>
                             <td>
-                              {v.fileUrl && (
+                              {(v.fileUrl || v.hasFile) && (
                                 <a
-                                  href={v.fileUrl}
+                                  href={v.fileUrl || apiUrl(`/api/employees/${joiner.id}/documents/${d.id}/file?version=${v.id}`)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="btn btn-sm"
