@@ -16,6 +16,11 @@ export interface ChannelEmailResult {
   success: boolean;
   error?: string;
   usedFallback?: boolean;
+  /** Present when the global sender (email.ts) delivered via the Resend
+   *  sandbox — the intended recipient did NOT receive the message. */
+  usedFallbackFrom?: boolean;
+  /** Human-readable sandbox limitation warning, when applicable. */
+  sandboxWarning?: string;
 }
 
 async function loadTenantMailSettings(db: PrismaClient, tenantId: string): Promise<Record<string, unknown> | null> {

@@ -53,19 +53,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
     }
 
-    const { token, expiresAt } = await createInvitation(db, employeeId, {
-      sentById: auth.userId,
-      sentByName: actorName || auth.email || null,
-      expiryDays: inviteExpiry,
-      emailTarget: emailTarget || employee.personalEmail || employee.email || undefined,
-    });
-
-    // Mark invitation as sent
-    await db.employeeInvitation.update({
-      where: { token },
-      data: { status: 'sent', sentAt: new Date(), deliveryStatus: 'queued' },
-    });
-
     // Transition employee lifecycle to invitation_sent (if currently pending_joining)
     if (employee.lifecycleStatus === 'pending_joining' || !employee.lifecycleStatus) {
       const { transitionLifecycle } = await import('@/lib/employee-lifecycle');
@@ -80,28 +67,143 @@ export async function POST(request: Request) {
       }
     }
 
-    // Build the onboarding link (sent in the email)
+    const { token, expiresAt } = await createInvitation(db, employeeId, {
+      sentById: auth.userId,
+      sentByName: actorName || auth.email || null,
+      expiryDays: inviteExpiry,
+      emailTarget: emailTarget || employee.personalEmail || employee.email || undefined,
+    });
+
+    // Mark invitation as sent
+    await db.employeeInvitation.update({
+      where: { token },
+      data: { status: 'sent', sentAt: new Date(), deliveryStatus: 'queued' },
+    });
+
+    // ─── EMAIL DELIVERY FIX (user bug report: "adding a new employee does not
+    // send the email"). This route historically NEVER emailed anyone — it only
+    // marked deliveryStatus 'queued' and returned the link (no queue consumer
+    // existed), so HR's "Resend Invitation" silently delivered nothing. It now
+    // actually dispatches the invitation email through the same provider chain
+    // as the Add Employee flow and records an honest delivery result.
+    const emailTargetResolved = emailTarget || employee.personalEmail || employee.email || '';
+    let emailSent = false;
+    let emailError: string | undefined;
     const origin = new URL(request.url).origin;
     const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
+    if (emailTargetResolved) {
+      const loginUrl = `${origin}/login`;
+      let tenantName = '3Boxes HRMS';
+      try {
+        const tenantRow = tenantId
+          ? await db.tenant.findUnique({ where: { id: tenantId }, select: { name: true } })
+          : null;
+        if (tenantRow?.name) tenantName = tenantRow.name;
+      } catch { /* cosmetic only */ }
 
+      try {
+        const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
+        const emailHtml = buildInvitationEmailHtml({
+          tenantName,
+          firstName: employee.firstName,
+          lastName: employee.lastName,
+          employeeId: employee.employeeId,
+          username: emailTargetResolved,
+          // No tempPassword here — the temporary credentials were shared once
+          // (Add Employee "Send now") and are never re-emailed. The joiner gets
+          // the onboarding link + login URL and can use "Forgot Password".
+          onboardingLink,
+          loginUrl,
+          credentialExpiryDays: inviteExpiry,
+        });
+        const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
+
+        try {
+          const { sendEmail } = await import('@/lib/email');
+          const result = await sendEmail({
+            to: emailTargetResolved,
+            subject: inviteSubject,
+            html: emailHtml,
+          });
+          // Honesty fix: the Resend sandbox only delivers to the Resend account
+          // owner — usedFallbackFrom success must NOT count as delivered.
+          const sandboxFallback = Boolean(result.usedFallbackFrom);
+          emailSent = result.success && !sandboxFallback;
+          if (!result.success) {
+            emailError = result.error || 'Email service failed to deliver';
+            if (result.sandboxWarning) emailError += ' — ' + result.sandboxWarning;
+          } else if (sandboxFallback) {
+            emailError = result.sandboxWarning
+              || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
+          }
+        } catch (primaryErr) {
+          console.warn('[invitations POST] primary sendEmail threw:', primaryErr);
+        }
+
+        // Tenant-branded channel fallback when the primary did not deliver.
+        if (!emailSent) {
+          try {
+            const { sendTenantEmail } = await import('@/lib/notification-channels');
+            const alt = await sendTenantEmail(db, tenantId || '', {
+              to: emailTargetResolved,
+              subject: INVITATION_EMAIL_SUBJECT(tenantName),
+              html: buildInvitationEmailHtml({
+                tenantName,
+                firstName: employee.firstName,
+                lastName: employee.lastName,
+                employeeId: employee.employeeId,
+                username: emailTargetResolved,
+                onboardingLink,
+                loginUrl,
+                credentialExpiryDays: inviteExpiry,
+              }),
+            });
+            const altSandbox = Boolean(alt.usedFallbackFrom);
+            if (alt.success && !altSandbox) {
+              emailSent = true;
+              emailError = undefined;
+            } else if (!emailError) {
+              emailError = alt.error || (altSandbox ? alt.sandboxWarning : undefined) || 'Email delivery failed';
+            }
+          } catch { /* keep the primary error */ }
+        }
+      } catch (buildErr) {
+        console.error('[invitations POST] email build/send failed:', buildErr);
+        emailError = 'Email sending failed';
+      }
+
+      await db.employeeInvitation.update({
+        where: { token },
+        data: {
+          deliveryStatus: emailSent ? 'delivered' : 'failed',
+          deliveryError: emailError || null,
+        },
+      }).catch(() => { /* non-fatal */ });
+    } else {
+      emailError = 'No email address on the employee record — nothing was sent';
+    }
     await writeAuditLog(db, {
       userId: auth.userId,
       action: resend ? 'EMPLOYEE_INVITATION_RESENT' : 'EMPLOYEE_INVITATION_SENT',
       module: 'employees',
-      details: `Invitation ${resend ? 'resent' : 'sent'} to ${emailTarget || employee.personalEmail || employee.email}`,
+      details: `Invitation ${resend ? 'resent' : 'sent'} to ${emailTargetResolved}${emailSent ? ' (email delivered)' : emailError ? ` (email NOT delivered: ${emailError})` : ' (no email attempted)'}`,
       targetEmployeeId: employeeId,
       reason: `Expires at ${expiresAt.toISOString()}`,
     });
 
-    // In production, an email-sending job would pick this up.  For now, return
-    // the link so HR can copy it (or the email service will dispatch it).
+    // Return the link so HR can copy it, plus an honest email delivery result
+    // so the UI can warn when the invitation did NOT actually reach the joiner.
     return NextResponse.json({
       ok: true,
       token,
       expiresAt,
       onboardingLink,
-      emailTarget: emailTarget || employee.personalEmail || employee.email,
-      message: `Invitation ${resend ? 'resent' : 'sent'} successfully`,
+      emailTarget: emailTargetResolved,
+      emailSent,
+      ...(emailError ? { emailError } : {}),
+      message: emailSent
+        ? `Invitation ${resend ? 'resent' : 'sent'} successfully — email delivered to ${emailTargetResolved}`
+        : `Invitation recorded, but the email was NOT delivered${emailError ? `: ${emailError}` : ''}`,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

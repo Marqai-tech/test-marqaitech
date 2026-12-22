@@ -94,8 +94,12 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
       try {
         const { sendEmail } = await import('@/lib/email');
         const r = await sendEmail({ to, subject, html });
-        emailSent = r.success;
+        // Honesty fix: Resend-sandbox "success" only reaches the Resend account
+        // owner — the joiner never gets the mail. Count it as failed.
+        const sandboxFallback = Boolean(r.usedFallbackFrom);
+        emailSent = r.success && !sandboxFallback;
         if (!r.success) emailError = r.error || 'Email service failed to deliver';
+        else if (sandboxFallback) emailError = r.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
       } catch (e: any) {
         emailError = e?.message || 'Email send threw';
       }
@@ -103,8 +107,10 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
         try {
           const { sendTenantEmail } = await import('@/lib/notification-channels');
           const alt = await sendTenantEmail(db, '', { to, subject, html });
-          emailSent = alt.success;
+          const altSandbox = Boolean(alt.usedFallbackFrom);
+          emailSent = alt.success && !altSandbox;
           if (!alt.success) emailError = alt.error || emailError;
+          else if (altSandbox) emailError = alt.sandboxWarning || emailError;
         } catch { /* keep primary error */ }
       }
 

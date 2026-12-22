@@ -2096,13 +2096,23 @@ export async function POST(request: Request) {
                   subject: inviteSubject,
                   html: emailHtml,
                 });
-                emailSent = result.success;
+                // EMAIL DELIVERY HONESTY FIX (user bug report: "adding a new
+                // employee does not send the email"). sendEmail reports
+                // success:true when the Resend SANDBOX sender accepted the
+                // message — but the sandbox (onboarding@resend.dev) can only
+                // deliver to the Resend account owner's mailbox, so the
+                // employee NEVER receives it. usedFallbackFrom flags exactly
+                // that case. Treat it as a delivery failure for HR purposes:
+                // the red banner + guidance shows instead of a false
+                // "Invitation email delivered".
+                const sandboxFallback = Boolean(result.usedFallbackFrom);
+                emailSent = result.success && !sandboxFallback;
                 if (!result.success) {
                   // Surface the REAL provider error so HR can act on it
                   // (e.g. "verify your Resend domain", "invalid API key").
                   emailError = result.error || 'Email service failed to deliver';
-                  if ((result as any).sandboxWarning) {
-                    emailError += ' — ' + (result as any).sandboxWarning;
+                  if (result.sandboxWarning) {
+                    emailError += ' — ' + result.sandboxWarning;
                   }
                   console.warn('[Employees POST] sendEmail failed:', emailError);
                   // Fallback: try the tenant-branded channel as a second attempt
@@ -2113,11 +2123,28 @@ export async function POST(request: Request) {
                       subject: inviteSubject,
                       html: emailHtml,
                     });
-                    if (alt.success) {
+                    if (alt.success && !alt.usedFallbackFrom) {
                       emailSent = true;
                       emailError = undefined;
                     }
                   } catch { /* keep the primary error */ }
+                } else if (sandboxFallback) {
+                  emailError = result.sandboxWarning
+                    || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
+                  console.warn('[Employees POST] sendEmail reached the Resend sandbox only:', emailError);
+                  // Fallback: try the tenant-branded channel as a second attempt
+                  try {
+                    const { sendTenantEmail } = await import('@/lib/notification-channels');
+                    const alt = await sendTenantEmail(db, decodedTenantId || '', {
+                      to: personalEmail || email,
+                      subject: inviteSubject,
+                      html: emailHtml,
+                    });
+                    if (alt.success && !alt.usedFallbackFrom) {
+                      emailSent = true;
+                      emailError = undefined;
+                    }
+                  } catch { /* keep the sandbox warning */ }
                 }
               } catch (emailSvcErr) {
                 console.warn('[Employees POST] sendEmail threw, trying sendTenantEmail:', emailSvcErr);
@@ -2128,9 +2155,12 @@ export async function POST(request: Request) {
                     subject: inviteSubject,
                     html: emailHtml,
                   });
-                  emailSent = result.success;
+                  const sandboxFallback = Boolean(result.usedFallbackFrom);
+                  emailSent = result.success && !sandboxFallback;
                   if (!result.success) {
                     emailError = result.error || 'Email delivery failed';
+                  } else if (sandboxFallback) {
+                    emailError = result.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
                   }
                 } catch (altErr) {
                   console.error('[Employees POST] All email methods failed:', altErr);

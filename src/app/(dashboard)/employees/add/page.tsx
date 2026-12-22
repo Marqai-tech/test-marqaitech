@@ -1071,10 +1071,15 @@ export default function AddEmployeePage() {
                         body: JSON.stringify({ employeeId: done.dbId, resend: true }),
                       });
                       const data = await res.json().catch(() => ({}));
-                      if (res.ok) {
-                        toast('Invitation resent successfully', 'blue');
+                      // EMAIL DELIVERY HONESTY: the resend endpoint now really
+                      // sends and reports emailSent/emailError — surface both,
+                      // never claim success when the joiner got nothing.
+                      if (res.ok && data.emailSent) {
+                        toast(`Invitation email delivered to ${data.emailTarget || 'the employee'}`, 'blue');
+                      } else if (res.ok) {
+                        toast(`Resend did NOT deliver: ${data.emailError || data.message || 'unknown reason'}`, 'red');
                       } else {
-                        toast(`Resend failed: ${data.error || 'Unknown error'}`, 'red');
+                        toast(`Resend failed: ${data.error || data.message || 'Unknown error'}`, 'red');
                       }
                     } catch (e: any) {
                       toast(`Resend failed: ${e.message}`, 'red');

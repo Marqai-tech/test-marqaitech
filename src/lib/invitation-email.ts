@@ -1,6 +1,7 @@
 /**
  * Onboarding invitation email builder — shared by:
  *   - POST /api/employees           (immediate "Send now" invitations)
+ *   - POST /api/employees/invitations (HR "Resend Invitation" — no password re-shared)
  *   - /api/cron/scheduled-invitations (scheduled invitations, bug sheet issue 6)
  *
  * Single source of truth so an invitation email looks the same no matter
@@ -13,7 +14,10 @@ export interface InvitationEmailParams {
   lastName: string;
   employeeId: string;
   username: string;
-  tempPassword: string;
+  /** REQUIRED when the email carries fresh credentials (Add Employee "Send now",
+   *  scheduled sends). OMITTED for HR resends — the temp password was already
+   *  shared once and is never re-emailed; the joiner gets the onboarding link. */
+  tempPassword?: string;
   onboardingLink: string;
   loginUrl: string;
   credentialExpiryDays: number;
@@ -31,14 +35,14 @@ export function buildInvitationEmailHtml(p: InvitationEmailParams): string {
 </td></tr>
 <tr><td style="padding:28px;">
 <p style="font-size:16px;color:#065f46;font-weight:700;">Dear ${p.firstName} ${p.lastName},</p>
-<p style="font-size:14px;color:#334155;line-height:1.6;">Your employee record has been created. Please use the credentials below to log in to the Employee Self-Service portal and complete your onboarding profile.</p>
+<p style="font-size:14px;color:#334155;line-height:1.6;">${p.tempPassword ? 'Your employee record has been created. Please use the credentials below to log in to the Employee Self-Service portal and complete your onboarding profile.' : 'Your employee record has been created. Please open the onboarding link below to complete your profile. To sign in later, use the username shown below with the temporary password shared by HR (or use “Forgot Password” on the login page).'}</p>
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#ecfdf5;border:1px solid #10b981;border-radius:10px;margin:16px 0;">
 <tr><td style="padding:16px 20px;">
-<p style="margin:0 0 10px;font-size:11px;font-weight:700;color:#065f46;text-transform:uppercase;letter-spacing:1px;">Your Login Credentials</p>
+<p style="margin:0 0 10px;font-size:11px;font-weight:700;color:#065f46;text-transform:uppercase;letter-spacing:1px;">${p.tempPassword ? 'Your Login Credentials' : 'Your Login Details'}</p>
 <table cellpadding="0" cellspacing="0" width="100%">
 <tr><td style="padding:4px 0;font-size:13px;color:#64748b;width:100px;text-align:right;padding-right:12px;">Employee ID:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${p.employeeId}</td></tr>
 <tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Username:</td><td style="padding:4px 0;font-size:14px;color:#0f172a;font-weight:600;font-family:monospace;">${p.username}</td></tr>
-<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Password:</td><td style="padding:4px 0;"><span style="font-size:14px;color:#0f172a;font-weight:700;font-family:monospace;background:#d1fae5;padding:3px 10px;border-radius:6px;border:1px solid #10b981;">${p.tempPassword}</span></td></tr>
+${p.tempPassword ? `<tr><td style="padding:4px 0;font-size:13px;color:#64748b;text-align:right;padding-right:12px;">Password:</td><td style="padding:4px 0;"><span style="font-size:14px;color:#0f172a;font-weight:700;font-family:monospace;background:#d1fae5;padding:3px 10px;border-radius:6px;border:1px solid #10b981;">${p.tempPassword}</span></td></tr>` : ''}
 </table>
 </td></tr>
 </table>
