@@ -3,7 +3,7 @@
 /* Ported 1:1 from the approved Genspark prototype — do not hand-edit formatting. */
 /* eslint-disable react/no-unescaped-entities, react-hooks/exhaustive-deps, react-hooks/static-components, react-hooks/set-state-in-effect, react-hooks/immutability, react-hooks/globals, @typescript-eslint/no-unused-vars */
 import { useState, useEffect } from 'react';
-import { TODAY, addDays, fmtD, fmtDS, inr, moduleDone, OB } from './ob-store';
+import { TODAY, addDays, fmtD, fmtDS, inr, moduleDone, DEPTS, PEOPLE, OB } from './ob-store';
 import { Icon, IconCircle, Emp, Btn, Pill, Field, Inp, Sel, TA, Toggle, Check, Seg, Tabs, FSel, SearchBox, RowMenu, Modal, Drawer, Confirm, toast, DataTable, PageHead, Kpi2, HowTo, Empty, Stepper, ExportBtn, validate } from './ob-ui';
 import { activeOnb } from './ob-pages2';
 
