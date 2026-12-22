@@ -280,6 +280,13 @@ function employmentTypeLabel(t?: string | null): string {
   // falls back to the Default series so behaviour is unchanged.
   if (v.includes('probation')) return 'Probation'
   if (v.includes('part')) return 'Part-time'
+  // BUG_436 — the types Add Employee offers (Permanent / Casual / Apprentice /
+  // Consultant) now target their own series label when the admin creates one;
+  // with no matching series pickSeries still falls back to Default.
+  if (v === 'permanent') return 'Permanent'
+  if (v === 'casual') return 'Casual'
+  if (v === 'apprentice') return 'Apprentice'
+  if (v === 'consultant') return 'Consultant'
   return 'Full-time'
 }
 

@@ -76,22 +76,30 @@ const SECTION_TONES: Record<SectionStatus, string> = {
   resubmitted: 'purple',
 };
 
-// ─── 13 onboarding sections (mirrors PROFILE_SECTIONS) ───────────────────
-const PROFILE_SECTIONS: { key: string; name: string }[] = [
-  { key: 'overview', name: 'Overview' },
+// ─── Section groups (BUG_418/BUG_419) ────────────────────────────────────────
+// Employee-filled sections — the only ones HR verifies. Overview is HR-owned
+// (BUG_418: it appears only after approval) and Health / Nominees / Statutory
+// were removed from onboarding (BUG_361/362/363), so they no longer belong in
+// the verification list.
+const EMPLOYEE_SECTIONS: { key: string; name: string }[] = [
   { key: 'personal', name: 'Personal Details' },
   { key: 'address', name: 'Address' },
-  { key: 'employment', name: 'Employment' },
   { key: 'bank', name: 'Bank Details' },
   { key: 'emergency', name: 'Emergency Contact' },
-  { key: 'health', name: 'Health' },
-  { key: 'statutory', name: 'Statutory' },
+  { key: 'family', name: 'Family & Dependents' },
   { key: 'overseas', name: 'Overseas' },
-  { key: 'experience', name: 'Experience' },
+  { key: 'experience', name: 'Experience & Education' },
   { key: 'documents', name: 'Documents' },
+];
+const HR_SECTIONS: { key: string; name: string }[] = [
+  { key: 'overview', name: 'Overview' },
+  { key: 'employment', name: 'Employment' },
   { key: 'policies', name: 'Policies' },
   { key: 'company_mapping', name: 'Company Mapping' },
 ];
+// Sections the employee may legitimately leave untouched — they must not
+// block activation (BUG_422).
+const OPTIONAL_SECTIONS = new Set(['overseas']);
 
 // ─── Activation approval status meta ──────────────────────────────────────
 const APPROVAL_TONES: Record<string, string> = {
@@ -279,7 +287,45 @@ function getActorName(): string {
 }
 
 /** Prettify a camelCase / snake_case key into a human-readable label. */
+// BUG_427 — wizard payloads store raw field keys (permAddress1, ifsc,
+// sameAsPermanent…). Map the common ones to readable labels.
+const PRETTY_LABELS: Record<string, string> = {
+  dob: 'Date of Birth', pan: 'PAN Number', panName: 'Name as on PAN',
+  aadhaar: 'Aadhaar Number', aadhaarName: 'Name as on Aadhaar',
+  ifsc: 'IFSC Code', voterId: 'Voter ID', uan: 'UAN (PF)', esi: 'ESI Number',
+  permAddress1: 'Permanent Address Line 1', permAddress2: 'Permanent Address Line 2',
+  permAddress3: 'Permanent Address Line 3', permCity: 'Permanent City',
+  permState: 'Permanent State', permPincode: 'Permanent PIN Code',
+  permCountry: 'Permanent Country', permTaluka: 'Taluka', permDistrict: 'District',
+  currAddress1: 'Current Address Line 1', currAddress2: 'Current Address Line 2',
+  currAddress3: 'Current Address Line 3', currCity: 'Current City',
+  currState: 'Current State', currPincode: 'Current PIN Code',
+  currCountry: 'Current Country', sameAsPermanent: 'Current same as permanent',
+  mobile: 'Mobile Number', altPhone: 'Alternate Phone', personalEmail: 'Personal Email',
+  companyEmail: 'Work Email', holdsPassport: 'Holds Passport',
+  passportNumber: 'Passport Number', passportValidUntil: 'Passport Valid Until',
+  visaType: 'Visa Type', workPermitDetails: 'Work Permit Details',
+  isFresher: 'Fresher (no prior employment)', lastCTC: 'Last CTC',
+  joinDate: 'Joining Date', resignDate: 'Resignation Date', relieving: 'Relieving Date',
+  passMonth: 'Passing Month', passYear: 'Passing Year',
+  bloodGroupQuick: 'Blood Group', childrenCount: 'No. of Children',
+  confirmAccountNumber: 'Confirm Account Number', bankProofName: 'Bank Proof',
+  accountHolderName: 'Account Holder Name', accountNumber: 'Account Number',
+  accountType: 'Account Type', bankName: 'Bank Name', upiId: 'UPI ID',
+  reason: 'Reason for Leaving', notes: 'Notes', achievements: 'Achievements',
+  subject: 'Specialization', division: 'Division', percentage: 'Score (% / CGPA)',
+  degree: 'Degree', institute: 'Institute / University', university: 'University',
+  employers: 'Employment History', education: 'Education', contacts: 'Contacts',
+  dependents: 'Dependents', relation: 'Relation', relationship: 'Relationship',
+  occupation: 'Occupation', illness: 'Illness / Condition', gender: 'Gender',
+  maritalStatus: 'Marital Status', nationality: 'Nationality', religion: 'Religion',
+  fatherName: 'Father / Husband Name', motherName: 'Mother Name',
+  spouseName: 'Spouse Name', middleName: 'Middle Name', salutation: 'Salutation',
+  taxId: 'Tax ID', taxRegime: 'Tax Regime', pfNominee: 'PF Nominee',
+  sal: 'Salutation', fname: 'First Name', lname: 'Last Name',
+};
 function prettyKey(k: string): string {
+  if (PRETTY_LABELS[k]) return PRETTY_LABELS[k];
   return k
     .replace(/_/g, ' ')
     .replace(/([A-Z])/g, ' $1')
@@ -304,6 +350,8 @@ const EMPTY_JOINER: Joiner = {
  */
 function renderSectionData(data: unknown, depth = 0): ReactNode {
   if (data == null || data === '') return <span className="muted xs">—</span>;
+  // BUG_427 — booleans read as Yes/No instead of raw true/false.
+  if (typeof data === 'boolean') return <span>{data ? 'Yes' : 'No'}</span>;
   if (typeof data !== 'object') return <span>{String(data)}</span>;
 
   if (Array.isArray(data)) {
@@ -710,11 +758,12 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
 
   // ─── Derived data ─────────────────────────────────────────────────────
 
-  // Always render all 13 sections — backfill missing ones with not_started.
+  // BUG_418/419 — verify only employee-filled sections; HR-owned and removed
+  // sections render separately below (never dropped silently if rows exist).
   const sections: SectionRow[] = useMemo(() => {
     const fromApi = detail?.sections || [];
     const map = new Map(fromApi.map((s) => [s.sectionKey, s]));
-    return PROFILE_SECTIONS.map((s) =>
+    return EMPLOYEE_SECTIONS.map((s) =>
       map.get(s.key) || {
         sectionKey: s.key,
         sectionName: s.name,
@@ -729,6 +778,16 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         submissionVersion: 0,
       },
     );
+  }, [detail]);
+
+  const hrSections: SectionRow[] = useMemo(() => {
+    const fromApi = detail?.sections || [];
+    const known = new Set([...EMPLOYEE_SECTIONS, ...HR_SECTIONS].map((s) => s.key));
+    const map = new Map(fromApi.map((s) => [s.sectionKey, s]));
+    return [
+      ...HR_SECTIONS.map((s) => map.get(s.key)).filter(Boolean) as SectionRow[],
+      ...fromApi.filter((s: any) => !known.has(s.sectionKey)) as SectionRow[],
+    ];
   }, [detail]);
 
   const employee: EmployeeSummary = activation?.employee || detail?.employee || {
@@ -758,11 +817,32 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     (s) => s.status === 'needs_correction',
   ).length;
 
+  // BUG_420 — dismissible action result banner
+  const [actionBanner, setActionBanner] = useState<{
+    msg: string;
+    tone: 'green' | 'red';
+  } | null>(null);
+
   // Action availability
   const canVerifyAll = sections.some(
     (s) => s.status !== 'verified' && s.status !== 'not_started',
   );
   const canReturnAll = sections.some((s) => s.status !== 'not_started');
+  // BUG_415 — anchor verify_all on the first section that actually needs HR
+  // action (it used to anchor on sections[0] which is often not_started and
+  // has no DB row, so the API threw "Profile section overview not found").
+  const SUBMITTABLE = ['submitted', 'under_review', 'needs_correction', 'resubmitted'];
+  const verifyAllAnchor =
+    sections.find((s) => SUBMITTABLE.includes(s.status)) || sections[0];
+  // BUG_422 — activation must wait until every required employee section is
+  // verified (optional overseas may stay untouched).
+  const pendingForActivation = sections.filter(
+    (s) => !OPTIONAL_SECTIONS.has(s.sectionKey) && s.status !== 'verified',
+  );
+  const canActivate = pendingForActivation.length === 0;
+  const activationTooltip = canActivate
+    ? 'All sections verified — safe to activate'
+    : `Waiting for: ${pendingForActivation.map((s) => s.sectionName).join(', ')}`;
   const canResendInvitation = ['pending_joining', 'invitation_sent'].includes(
     lifecycleStatus,
   );
@@ -791,9 +871,25 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast(`Failed: ${data.error || res.statusText}`, 'red');
+        setActionBanner({ msg: data.error || 'Action failed — nothing was changed', tone: 'red' });
         return;
       }
-      toast(`Section ${action.replace(/_/g, ' ')} applied`, 'green');
+      // BUG_420 — persistent summary banner at the top of the card (the old
+      // toast vanished before HR noticed, especially after Needs Correction).
+      const row = sections.find((s) => s.sectionKey === sectionKey);
+      const label = row?.sectionName || sectionKey;
+      const verb =
+        action === 'needs_correction' ? 'sent back for correction'
+        : action === 'send_back' ? 'sent back to employee'
+        : action === 'verify_all'
+          ? 'All submitted sections verified'
+          : action === 'return_all'
+            ? 'Entire profile returned to employee'
+            : action === 'verify' ? 'verified' : action.replace(/_/g, ' ');
+      const msg = action === 'verify_all' || action === 'return_all'
+        ? `${verb}. ${verifiedCount}/${sections.length} sections verified.`
+        : `${label} ${verb} — ${verifiedCount}/${sections.length} sections verified.`;
+      setActionBanner({ msg, tone: 'green' });
       onRefresh();
       // Trigger detail refetch by toggling a local state — we use a key prop on
       // the component to force remount, but to refresh without losing scroll,
@@ -982,15 +1078,17 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         actions={
           <div className="row g8 wrap">
             {lifecycleStatus !== 'active' && (
-              <Btn
-                small
-                variant="primary"
-                icon="shield"
-                disabled={actionLoading}
-                onClick={approveAndActivate}
-              >
-                Active
-              </Btn>
+              <span title={activationTooltip} style={{ display: 'inline-flex' }}>
+                <Btn
+                  small
+                  variant="primary"
+                  icon="shield"
+                  disabled={!canActivate || actionLoading}
+                  onClick={approveAndActivate}
+                >
+                  Active
+                </Btn>
+              </span>
             )}
             <Btn
               small
@@ -1015,7 +1113,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
               variant="primary"
               icon="check"
               disabled={!canVerifyAll || actionLoading}
-              onClick={() => sectionAction(sections[0].sectionKey, 'verify_all')}
+              onClick={() => verifyAllAnchor && sectionAction(verifyAllAnchor.sectionKey, 'verify_all')}
             >
               Verify All Sections
             </Btn>
@@ -1039,6 +1137,20 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
           </div>
         ) : (
           <div className="stack g10">
+            {actionBanner && (
+              <div
+                className="info-b"
+                style={{
+                  marginBottom: 4,
+                  borderColor: actionBanner.tone === 'green' ? '#bbf7d0' : '#fecaca',
+                  background: actionBanner.tone === 'green' ? '#f0fdf4' : '#fef2f2',
+                }}
+              >
+                <Icon name={actionBanner.tone === 'green' ? 'check' : 'x'} size={15} />
+                <div style={{ flex: 1 }}>{actionBanner.msg}</div>
+                <Btn small onClick={() => setActionBanner(null)}>Dismiss</Btn>
+              </div>
+            )}
             {sections.map((s) => {
               const status = s.status;
               const expanded = !!expandedSections[s.sectionKey];
@@ -1165,6 +1277,39 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                 </div>
               );
             })}
+
+            {/* BUG_418/419 — HR-owned + legacy/removed sections shown separately,
+                read-only: they are not part of employee verification. */}
+            {hrSections.length > 0 && (
+              <div className="ot-seccard" style={{ background: '#f8fafc' }}>
+                <div className="ot-sechead">
+                  <div className="row g10">
+                    <div>
+                      <div className="strong xs">HR-owned &amp; legacy sections</div>
+                      <div className="muted xs">
+                        Overview, employment, policies and removed sections — managed by HR, not part of employee verification.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div style={{ padding: '4px 12px 10px' }}>
+                  {hrSections.map((s) => (
+                    <div
+                      key={s.sectionKey}
+                      className="row g10"
+                      style={{ alignItems: 'center', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid var(--bd2)' }}
+                    >
+                      <div className="strong xs">{s.sectionName}</div>
+                      <div className="row g10" style={{ alignItems: 'center' }}>
+                        <Badge tone={SECTION_TONES[s.status]}>{SECTION_LABELS[s.status]}</Badge>
+                        {s.submittedAt && <span className="muted xs">Submitted {fmtDateTime(s.submittedAt)}</span>}
+                        {s.verifiedAt && <span className="muted xs">Verified {fmtDateTime(s.verifiedAt)}</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Card>
@@ -1559,6 +1704,12 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         sub={`${joiner.name} · ${docsData?.documents?.length || 0} documents`}
         footer={<Btn onClick={() => setDocsModal(false)}>Close</Btn>}
       >
+        {/* BUG_424 — status legend so HR never has to guess what a version state means */}
+        <div className="muted xs" style={{ marginBottom: 10, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+          <span><Status s="active" /> current file in use</span>
+          <span><Status s="superseded" /> replaced by a newer upload (kept for audit)</span>
+          <span><Status s="needs_correction" /> rejected by HR — re-upload needed</span>
+        </div>
         {docsLoading ? (
           <div className="center muted" style={{ padding: 40, textAlign: 'center' }}>
             <div

@@ -10,7 +10,7 @@ import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
 import '../emp-me-styles.css';
 
-const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Statutory', 'Experience & Education', 'Documents', 'Assets'];
+const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Identification', 'Experience & Education', 'Documents', 'Assets'];
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -531,7 +531,6 @@ export default function EmployeeDetailPage() {
               <div><dt>Login Role</dt><dd><Badge tone="blue">{role}</Badge></dd></div>
               <div><dt>Email</dt><dd>{emp.email || '—'}</dd></div>
               <div><dt>Phone</dt><dd>{emp.phone || '—'}</dd></div>
-              <div><dt>Blood Group</dt><dd>{emp.bloodGroup || '—'}</dd></div>
               <div><dt>Date of Birth</dt><dd>{fmtDate(emp.dateOfBirth)}</dd></div>
             </div>
           </Card>
@@ -550,7 +549,7 @@ export default function EmployeeDetailPage() {
             ['Gender', emp.gender || '—'],
             ['Marital Status', emp.maritalStatus || '—', 'hr'],
             ['Nationality', emp.nationality || '—', 'hr'],
-            ['Blood Group', emp.bloodGroup || '—'],
+            // BUG_439 — Blood Group is Health data; Health was removed from onboarding
             ['Father\'s Name', emp.fatherName || '—'],
             ['Mother\'s Name', emp.motherName || '—'],
             ['Spouse Name', emp.spouseName || '—'],
@@ -619,8 +618,8 @@ export default function EmployeeDetailPage() {
         </>
       )}
 
-      {/* ─── Bank & Statutory tab ─── */}
-      {tab === 'Bank & Statutory' && (
+      {/* ─── Bank & Identification tab (BUG_439: statutory fields removed) ─── */}
+      {tab === 'Bank & Identification' && (
         <>
           <PS icon="briefcase" title="Bank Account" cols={2}
             onEdit={handleEdit} locked={!canEdit}
@@ -630,18 +629,13 @@ export default function EmployeeDetailPage() {
               ['Account Number', emp.bankAccountNo || '—', 'hr', { mask: emp.bankAccountNo ? 'XXXX XXXX ' + String(emp.bankAccountNo).slice(-4) : undefined }],
               ['IFSC Code', emp.bankIfscCode || '—', 'hr'],
               ['Account Type', emp.accountType || emp.bankAccountType || '—'],
-              ['UPI ID', emp.upiId || '—'],
             ]}
           />
-          <PS icon="file" title="Identity & Statutory" cols={2}
+          <PS icon="file" title="Identification" cols={2}
             onEdit={handleEdit} locked={!canEdit}
             fields={[
               ['PAN Number', emp.panNumber || '—', 'hr'],
               ['Aadhaar Number', emp.aadhaarNumber || '—', 'hr', { mask: emp.aadhaarNumber ? 'XXXX XXXX ' + String(emp.aadhaarNumber).slice(-4) : undefined }],
-              ['UAN (PF)', emp.uan || emp.pfUAN || '—'],
-              ['ESI Number', emp.esiNumber || '—'],
-              ['Tax Regime', emp.taxRegime || 'New Regime'],
-              ['PF Nominee', emp.pfNominee || '—'],
             ]}
           />
         </>

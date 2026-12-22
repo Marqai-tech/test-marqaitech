@@ -58,6 +58,20 @@ export async function POST(request: Request) {
       }, { status: 400 });
     }
 
+    // BUG_431 — a section HR sent back for correction blocks re-submission:
+    // its submittedAt is still set (audit trail), but status is
+    // needs_correction, so the profile is NOT complete until it is fixed.
+    const correctionKeys = requiredKeys.filter((k) => {
+      const row = sections.find((s) => s.sectionKey === k);
+      return row && row.status === 'needs_correction';
+    });
+    if (correctionKeys.length > 0) {
+      return NextResponse.json({
+        error: `HR sent ${correctionKeys.length} section${correctionKeys.length > 1 ? 's' : ''} back for correction (${correctionKeys.join(', ')}). Fix ${correctionKeys.length > 1 ? 'them' : 'it'} before submitting again.`,
+        missingSections: correctionKeys,
+      }, { status: 400 });
+    }
+
     // Transition to submitted_for_verification
     await transitionLifecycle(db, employee.id, 'submitted_for_verification', {
       actorUserId: auth.userId,

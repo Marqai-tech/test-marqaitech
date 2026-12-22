@@ -38,7 +38,9 @@ export async function GET(req: NextRequest) {
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const url = new URL(req.url);
     const scope = url.searchParams.get('scope') || 'mine';
-    const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role);
+    // BUG_414 — 'hrhead' can see the inbox too (canEditEmployeeRecords
+    // includes it; the scope check forgot it).
+    const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);
 
     let where: Record<string, unknown> = {};
     // Optional client-side filters (edit-log page dropdowns)
@@ -70,7 +72,8 @@ export async function GET(req: NextRequest) {
     const requests = await db.employeeUpdateRequest.findMany({
       where,
       include: {
-        employee: { select: { id: true, firstName: true, lastName: true, employeeId: true, email: true } },
+        // BUG_414 — department name for the request sub-text ('Name · ID · —')
+        employee: { select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, department: { select: { name: true } } } },
         approvalSteps: { orderBy: { tier: 'asc' } },
       },
       orderBy: { createdAt: 'desc' },

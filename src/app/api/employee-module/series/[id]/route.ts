@@ -57,6 +57,32 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         return NextResponse.json({ error: `A series named "${name}" already exists` }, { status: 409, headers: corsHeaders() });
       }
     }
+    // BUG_433 — the counter never goes backwards: a blank or smaller
+    // Last Issued Number must not reset the series (TECH-078 → TECH-003
+    // produced duplicate IDs).
+    if (body?.lastIssuedNumber !== undefined) {
+      const parsed = parseInt(String(body.lastIssuedNumber), 10);
+      if (!Number.isFinite(parsed) || parsed < (existing.lastIssuedNumber || 0)) {
+        return NextResponse.json({ error: `Last Issued Number cannot go below ${existing.lastIssuedNumber || 0} — the counter never moves backwards (duplicate-ID protection)` }, { status: 400, headers: corsHeaders() });
+      }
+    }
+    // BUG_437 — prefix overlap guard: two active series must not share (or
+    // nest) prefixes, otherwise generated codes collide across series.
+    if (body?.prefix !== undefined) {
+      const newPrefix = String(body.prefix).toUpperCase().trim();
+      if (newPrefix) {
+        const others = await db.employeeCodeSeries.findMany({ where: { tenantId, id: { not: id } } }).catch(() => [] as any[]);
+        const clash = (others as any[]).find((s) => {
+          const p = String(s.prefix || '').toUpperCase().trim();
+          if (!p) return false;
+          if (!s.isActive && !(body?.isActive ?? existing.isActive)) return false;
+          return p === newPrefix || p.startsWith(newPrefix) || newPrefix.startsWith(p);
+        });
+        if (clash) {
+          return NextResponse.json({ error: `Prefix "${newPrefix}" overlaps series "${clash.name}" (prefix "${clash.prefix}") — codes would collide. Choose a distinct prefix.` }, { status: 409, headers: corsHeaders() });
+        }
+      }
+    }
 
     const series = await db.employeeCodeSeries.update({
       where: { id },

@@ -1,5 +1,6 @@
 'use client';
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
   Grid, Section, Radio, Check, Tabs, SearchBox, Dropzone, Timeline, toast, getAuthHeaders, apiUrl,
@@ -16,6 +17,23 @@ function fmtDate(d: any): string {
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+// BUG_414 — proper section titles instead of raw lowercase categories
+// ('personal change request' → 'Personal Details change request').
+const CATEGORY_LABELS: Record<string, string> = {
+  personal: 'Personal Details', identification: 'Identification', address: 'Address',
+  bank: 'Bank Details', emergency: 'Emergency Contact', contact: 'Contact Details',
+  family: 'Family & Dependents', overseas: 'Overseas', experience: 'Experience & Education',
+  documents: 'Documents', profile_photo: 'Profile Photo', profilePhoto: 'Profile Photo',
+  employment: 'Employment', education: 'Education', set_by_hr: 'Set by HR',
+};
+function catLabel(c: string): string {
+  if (!c) return 'Profile Update';
+  if (CATEGORY_LABELS[c]) return CATEGORY_LABELS[c];
+  // humanize camelCase field-name fallbacks (firstName → First Name)
+  const spaced = c.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
 // ─── New Request categories (from zip design) ───
@@ -132,7 +150,24 @@ function NewRequestForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
   );
 }
 
+// BUG_440 — both entry points open the same live My Profile request form.
+function RedirectToProfileForm() {
+  const router = useRouter();
+  useEffect(() => {
+    router.replace('/my-profile/update-requests?mode=new');
+  }, [router]);
+  return (
+    <Card title="Opening the update request form…">
+      <div style={{ padding: 24, textAlign: 'center', color: '#64748b' }}>
+        <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />
+        Redirecting to the full request form (live values on record, dropdown masters and document upload)…
+      </div>
+    </Card>
+  );
+}
+
 export default function UpdateRequestsPage() {
+  const router = useRouter();
   const me = useAuthStore((s) => s.user);
   const myUserId = (me as { id?: string } | null)?.id || '';
   const [tab, setTab] = useState('All');
@@ -170,6 +205,9 @@ export default function UpdateRequestsPage() {
   }, []);
 
   useEffect(() => { fetchReqs(); }, [fetchReqs, refreshKey]);
+  // BUG_411 — the Photos tab count showed 0 until the tab was opened; fetch
+  // the approval queue on mount so the badge is always accurate.
+  useEffect(() => { fetchPhotos(); }, [fetchPhotos, refreshKey]);
   useEffect(() => { setDecision(''); setComments(''); setEffectiveFrom(''); }, [sel]);
   // Open directly on the Photos tab when the link says so (e.g. the
   // core_hr.profile.photo_submitted notification).
@@ -180,7 +218,7 @@ export default function UpdateRequestsPage() {
       if (q.get('mode') === 'new') setMode('new');
     } catch { /* ignore */ }
   }, []);
-  useEffect(() => { if (tab === 'Photos') fetchPhotos(); }, [tab, refreshKey, fetchPhotos]);
+  useEffect(() => { if (tab === 'Photos') fetchPhotos(); }, [tab, fetchPhotos]);
 
   const reviewPhoto = async (employeeId: string, action: 'approve' | 'reject') => {
     setPhotoActing(`${employeeId}:${action}`);
@@ -212,9 +250,11 @@ export default function UpdateRequestsPage() {
     return {
       id: r.id,
       emp: { name: empName, id: empId, dept: empDept },
-      cat: r.category || r.type || r.fieldName || 'Profile Update',
+      cat: catLabel(r.category || r.type || r.fieldName || ''),
       date: fmtDate(r.requestedAt || r.createdAt || r.date),
-      s: r.status || 'Pending',
+      // BUG_405 — a withdrawn/cancelled request shows as 'Withdrawn', not
+      // the internal DB status 'cancelled'.
+      s: r.status === 'cancelled' ? 'Withdrawn' : (r.status || 'Pending'),
       major: r.majorChange || r.requiresApproval || false,
       changes,
       doc: r.documentId || r.supportingDocument || r.document || r.doc || '',
@@ -224,7 +264,7 @@ export default function UpdateRequestsPage() {
     };
   }), [reqs]);
 
-  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending','pending','applied'].includes(r.s)).length, Approved: norm.filter(r => ['Approved','approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected','rejected'].includes(r.s)).length, All: norm.length }), [norm]);
+  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending','pending','applied'].includes(r.s)).length, Approved: norm.filter(r => ['Approved','approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected','rejected'].includes(r.s)).length, Withdrawn: norm.filter(r => r.s === 'Withdrawn').length, All: norm.length }), [norm]);
   const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => { const ls = x.s.toLowerCase(); if (tab === 'Pending') return ls === 'pending' || ls === 'applied'; return ls === tab.toLowerCase(); }); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
   const r = list[sel] || list[0];
   // BUG_403: the requester can never act on their own request — read-only.
@@ -246,45 +286,17 @@ export default function UpdateRequestsPage() {
       <PageHeader icon="inbox" title="Update Requests" sub="Ask HR to change your profile details and track each request"
         actions={<>{mode !== 'new' && <Btn variant="primary" icon="plus" onClick={() => setMode('new')}>New Request</Btn>}<Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn></>} />
       <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div></div>
+      {/* BUG_440 — one update-request form for both entry points. The old local
+          form showed '—' for every current value, accepted free text for
+          master-data fields and posted display labels as fieldName (which the
+          API rejected with 'Unknown field', so Submit always failed — BUG_406
+          / BUG_407). It is retired: route to the My Profile form which loads
+          real values, masters-backed dropdowns and dd/mm/yyyy date inputs. */}
       {mode === 'new' ? (
-        <NewRequestForm onCancel={() => setMode(null)} onSubmit={async (q) => {
-          // Submit each field change to the API individually
-          // The API accepts one fieldName + newValue per request
-          let successCount = 0;
-          let failCount = 0;
-          let lastError = '';
-          for (const change of q.changes) {
-            try {
-              const res = await fetch(apiUrl('/api/employees/update-requests'), {
-                method: 'POST',
-                headers: getAuthHeaders(),
-                body: JSON.stringify({
-                  fieldName: change[0],
-                  fieldLabel: change[0],
-                  newValue: change[2],
-                  reason: q.remarks || `Change request for ${q.cat}`,
-                  category: q.cat,
-                }),
-              });
-              // BUG_406: surface the server's reason instead of a bare "failed to submit".
-              if (res.ok) successCount++;
-              else { failCount++; const d = await res.json().catch(() => ({})); if (d?.error) lastError = String(d.error); }
-            } catch { failCount++; }
-          }
-          if (successCount > 0) {
-            toast(`Request submitted · ${successCount} field(s) ${q.major ? 'sent for HR approval' : 'sent to your manager'}`);
-          }
-          if (failCount > 0) {
-            toast(`${failCount} field(s) failed to submit${lastError ? ` — ${lastError}` : ''}`, 'red');
-          }
-          setMode(null);
-          setTab('All');
-          setSel(0);
-          setRefreshKey(k => k + 1); // refresh the list from the API
-        }} />
+        <RedirectToProfileForm />
       ) : (
         <>
-          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Photos', photoReqs.length], ['Approved', counts.Approved], ['Rejected', counts.Rejected]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          <Tabs tabs={[['All', counts.All], ['Pending', counts.Pending], ['Photos', photoReqs.length], ['Approved', counts.Approved], ['Rejected', counts.Rejected], ['Withdrawn', counts.Withdrawn]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
           {tab === 'Photos' ? (
             photoLoading ? (
               <Card><div style={{ padding: 40, textAlign: 'center', color: '#94a3b8' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading photo approvals…</div></Card>
@@ -369,7 +381,17 @@ export default function UpdateRequestsPage() {
                   <div className="ffoot">
                     <span className="muted xs">{r.major ? 'Major change — only HR can approve' : 'Approved changes update the employee master instantly'}</span>
                     <div className="row g8">
-                      {['approved','rejected','cancelled','Approved','Rejected','Cancelled'].includes(r.s) ? <span className="muted xs">This request has been finalized.</span> : <>
+                      {['approved','rejected','cancelled','Withdrawn','Approved','Rejected','Cancelled','Withdrawn'].includes(r.s) ? <span className="muted xs">This request has been finalized.</span> : isOwnPendingRequest ? (
+                      <Btn disabled={acting} onClick={async () => {
+                        setActing(true);
+                        try {
+                          const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'cancel', comments: 'Withdrawn by employee' }) });
+                          if (!res.ok) { const d = await res.json().catch(() => ({})); toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
+                          toast('Request withdrawn');
+                          setRefreshKey(k => k + 1);
+                        } catch { toast('Withdraw failed', 'red'); } finally { setActing(false); }
+                      }}>Withdraw Request</Btn>
+                    ) : <>
                       <Btn disabled={acting} onClick={async () => {
                         setActing(true);
                         try {

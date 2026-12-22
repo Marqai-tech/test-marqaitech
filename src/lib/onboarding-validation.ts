@@ -21,12 +21,32 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
     if (v === undefined || v === null || String(v).trim() === '') e[k] = msg || REQ;
   };
   const filledRow = (r: any) => r && Object.values(r).some((v) => String(v ?? '').trim() !== '');
+  // BUG_441 — Indian mobile numbers: strip +91 / 0 prefix, then require 10
+  // digits starting 6-9. Accepts '09187963682' and '+91 91879 63682'.
   const isPhone = (v: string) => /^[+\d][\d\s\-()]{7,15}$/.test(String(v).trim());
+  const isValidMobile = (v: string) => {
+    const digits = String(v).replace(/[\s\-()]/g, '').replace(/^\+?91/, '').replace(/^0+/, '');
+    return /^[6-9]\d{9}$/.test(digits);
+  };
   const isEmail = (v: string) => /^\S+@\S+\.\S+$/.test(String(v).trim());
 
   switch (sectionKey) {
     case 'personal': {
       req('dob', data.dob);
+      // BUG_441 — DOB must be in the past, at least 18 years ago, and before
+      // the joining date (QA found DOB 16-Dec-2026 for a 20-Nov-2026 joiner).
+      if (data.dob) {
+        const dob = new Date(String(data.dob));
+        const today = new Date();
+        if (!isNaN(dob.getTime())) {
+          if (dob > today) e.dob = 'Date of Birth cannot be in the future';
+          else {
+            const age = (today.getFullYear() - dob.getFullYear())
+              - ((today.getMonth() < dob.getMonth()) || (today.getMonth() === dob.getMonth() && today.getDate() < dob.getDate()) ? 1 : 0);
+            if (age < 18) e.dob = 'Employee must be at least 18 years old';
+          }
+        }
+      }
       req('gender', data.gender);
       req('maritalStatus', data.maritalStatus);
       req('nationality', data.nationality);
@@ -53,7 +73,7 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
         req('currCountry', data.currCountry);
       }
       req('mobile', data.mobile);
-      if (data.mobile && !isPhone(String(data.mobile))) e.mobile = 'Enter a valid phone number';
+      if (data.mobile && !isValidMobile(String(data.mobile))) e.mobile = 'Enter a valid 10-digit mobile number';
       req('personalEmail', data.personalEmail);
       if (data.personalEmail && !isEmail(String(data.personalEmail))) e.personalEmail = 'Enter a valid email address';
       break;

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
-import { getEmpModuleRules, bulkImportGuard, probationForType } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, bulkImportGuard, probationForType, nextEmployeeCode } from '@/lib/employee-module-rules';
 import { generateEmployeeId } from '@/lib/employee-id-format';
 import {
   FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
@@ -279,12 +279,29 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
             const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
             if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
           } else {
-            employeeId = await generateEmployeeId(db, {
+            // BUG_395/396 + BUG_432 — generate from the configured Employee Code
+            // series (same engine as Add Employee). The old path called the
+            // legacy MARQ generator whose settings key is never written, so
+            // imported joiners got MARQ-00X codes outside any configured series.
+            let deptCode: string | null = null;
+            if (departmentId) {
+              const dep = await (db as any).department.findUnique({ where: { id: departmentId }, select: { code: true, name: true } }).catch(() => null);
+              deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+            }
+            let gen: { code: string; seriesName?: string } | null = null;
+            try {
+              gen = await nextEmployeeCode(db as any, tenantId, {
+                employmentType: empTypeKey || empData.employeeType || null,
+                departmentCode: deptCode,
+              });
+            } catch { /* fall through to the legacy generator */ }
+            employeeId = gen?.code || await generateEmployeeId(db, {
               employmentType: empTypeKey,
               departmentName: rec.department || null,
               companyName: companyMaster.find((c) => c.id === finalCompanyId)?.name || null,
               tenantId,
             });
+            if (gen?.code) console.log(`[Import] code from series "${gen.seriesName}": ${gen.code}`);
           }
           empData.employeeId = employeeId;
           empData.status = 'active';

@@ -343,10 +343,18 @@ export async function applySectionAction(
 /**
  * Check whether all profile sections for an employee are verified.
  * Used by §9 to decide if the employee can move to pending_approval.
+ * BUG_418/419 — only the employee-filled sections count here: overview /
+ * employment / policies / company_mapping are HR-owned, and health /
+ * nominees / statutory were removed from onboarding. Ghost rows from the
+ * removed sections must never block activation.
  */
+const ACTIVATION_SECTION_KEYS = [
+  'personal', 'address', 'bank', 'emergency', 'family', 'overseas',
+  'experience', 'documents',
+];
 export async function allSectionsVerified(prisma: PrismaClient, employeeId: string): Promise<boolean> {
   const sections = await prisma.employeeProfileSection.findMany({
-    where: { employeeId },
+    where: { employeeId, sectionKey: { in: ACTIVATION_SECTION_KEYS } },
     select: { sectionKey: true, status: true },
   });
   if (sections.length === 0) return false;

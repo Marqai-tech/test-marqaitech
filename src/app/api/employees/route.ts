@@ -1288,6 +1288,18 @@ export async function POST(request: Request) {
       const matchingPhone = await db.employee.findFirst({ where: { phone }, select: { id: true } });
       if (matchingPhone) return NextResponse.json({ error: 'This phone number is already registered.' }, { status: 409, headers: corsHeaders() });
     }
+    // BUG_428 — duplicate joiners: the invite goes to personalEmail, but it
+    // was never checked, so the same person could be added twice (QA saw
+    // 'Rhea Kapoor' as MARQ-005 AND MARQ-006). Block on personalEmail too.
+    if (personalEmail && typeof personalEmail === 'string') {
+      const pe = personalEmail.trim().toLowerCase();
+      if (pe) {
+        const matchingPe = await db.employee.findFirst({ where: { personalEmail: { in: [pe, personalEmail.trim()] } }, select: { id: true, firstName: true, lastName: true, employeeId: true } }).catch(() => null);
+        if (matchingPe) {
+          return NextResponse.json({ error: `A duplicate employee was found: ${matchingPe.firstName || ''} ${matchingPe.lastName || ''} (${matchingPe.employeeId || 'existing record'}) already uses personal email ${pe}.` }, { status: 409, headers: corsHeaders() });
+        }
+      }
+    }
     if (email && typeof email === 'string') {
       // Validate email format AND ensure it's an official email (not personal)
       const emailResult = validateOfficialEmail(email);

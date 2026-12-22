@@ -58,12 +58,50 @@ export async function PATCH(request: Request) {
       );
     }
 
-    await applySectionAction(db, employeeId, sectionKey, action, {
-      remarks: remarks || null,
-      actorUserId: auth.userId,
-      actorName: actorName || auth.email || null,
-      actorRole: auth.role,
-    });
+    // §6.2 — verify_all / return_all fan out across every employee-filled
+    // section. BUG_415: the old code first applied the action to the anchor
+    // section (often 'overview', which has no DB row) and threw
+    // "Profile section overview not found"; the fan-out also verified even
+    // not_started rows. Now: no anchor write for *_all, and the fan-out only
+    // touches employee-filled sections with a meaningful status.
+    const EMPLOYEE_SECTION_KEYS = [
+      'personal', 'address', 'bank', 'emergency', 'family', 'overseas',
+      'experience', 'documents',
+    ];
+    if (action === 'verify_all' || action === 'return_all') {
+      const sections = await db.employeeProfileSection.findMany({
+        where: { employeeId, sectionKey: { in: EMPLOYEE_SECTION_KEYS } },
+        select: { sectionKey: true, status: true },
+      });
+      for (const s of sections) {
+        if (
+          action === 'verify_all' &&
+          ['submitted', 'under_review', 'needs_correction', 'resubmitted'].includes(s.status)
+        ) {
+          await applySectionAction(db, employeeId, s.sectionKey, 'verify', {
+            remarks: remarks || null,
+            actorUserId: auth.userId,
+            actorName: actorName || auth.email || null,
+            actorRole: auth.role,
+          });
+        }
+        if (action === 'return_all' && s.status !== 'not_started') {
+          await applySectionAction(db, employeeId, s.sectionKey, 'send_back', {
+            remarks: remarks || null,
+            actorUserId: auth.userId,
+            actorName: actorName || auth.email || null,
+            actorRole: auth.role,
+          });
+        }
+      }
+    } else {
+      await applySectionAction(db, employeeId, sectionKey, action, {
+        remarks: remarks || null,
+        actorUserId: auth.userId,
+        actorName: actorName || auth.email || null,
+        actorRole: auth.role,
+      });
+    }
 
     // §7 — if any section was sent back for correction, move employee lifecycle to needs_correction
     if (action === 'needs_correction' || action === 'send_back' || action === 'return_all') {
@@ -95,32 +133,6 @@ export async function PATCH(request: Request) {
           });
         } catch {
           // Non-fatal
-        }
-      }
-    }
-
-    // §6.2 — verify_all / return_all acts on all sections at once
-    if (action === 'verify_all' || action === 'return_all') {
-      const sections = await db.employeeProfileSection.findMany({
-        where: { employeeId, sectionKey: { not: sectionKey } },
-        select: { sectionKey: true, status: true },
-      });
-      for (const s of sections) {
-        if (action === 'verify_all' && s.status !== 'verified') {
-          await applySectionAction(db, employeeId, s.sectionKey, 'verify', {
-            remarks: remarks || null,
-            actorUserId: auth.userId,
-            actorName: actorName || auth.email || null,
-            actorRole: auth.role,
-          });
-        }
-        if (action === 'return_all') {
-          await applySectionAction(db, employeeId, s.sectionKey, 'send_back', {
-            remarks: remarks || null,
-            actorUserId: auth.userId,
-            actorName: actorName || auth.email || null,
-            actorRole: auth.role,
-          });
         }
       }
     }

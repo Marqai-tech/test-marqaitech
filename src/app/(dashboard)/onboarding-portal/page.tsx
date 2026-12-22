@@ -600,8 +600,14 @@ function OnboardingWizard({
 
   // Progress: submitted required sections (Overseas is optional and excluded).
   // BUG_365: only the sections that remain in the wizard are counted.
+  // BUG_431: a section HR sent back for correction no longer counts as done —
+  // submittedAt stays set on needs_correction rows, so it must be excluded or
+  // the banner shows 100% and Submit stays enabled.
   const requiredSteps = steps.filter(s => s.key !== 'review' && !s.optional);
-  const doneCount = requiredSteps.filter(s => rowFor(s.key)?.submittedAt).length;
+  const doneCount = requiredSteps.filter(s => {
+    const r = rowFor(s.key);
+    return !!r?.submittedAt && r.status !== 'needs_correction';
+  }).length;
   const requiredTotal = requiredSteps.length;
   const allRequiredDone = requiredTotal > 0 && doneCount >= requiredTotal;
   const pct = requiredTotal ? Math.round((doneCount / requiredTotal) * 100) : 0;
@@ -787,7 +793,8 @@ function OnboardingWizard({
         <nav className="obw-steps" aria-label="Onboarding sections">
           {steps.map((s, i) => {
             const row = s.key === 'review' ? null : rowFor(s.key);
-            const done = s.key === 'review' ? allRequiredDone : !!row?.submittedAt;
+            // BUG_431 — needs_correction is not done, even though submittedAt is set
+            const done = s.key === 'review' ? allRequiredDone : (!!row?.submittedAt && row.status !== 'needs_correction');
             const isOn = s.key === activeKey;
             const isOpt = s.optional;
             return (
@@ -826,7 +833,8 @@ function OnboardingWizard({
               <div className="obw-body">
                 {steps.filter(s => s.key !== 'review').map((s) => {
                   const row = rowFor(s.key);
-                  const done = !!row?.submittedAt;
+                  // BUG_431 — needs_correction is not done (submittedAt stays set)
+                  const done = !!row?.submittedAt && row.status !== 'needs_correction';
                   const fixNeeded = row?.status === 'needs_correction';
                   // BUG_367 — real per-section status, never a blanket "Completed"
                   const label = fixNeeded ? 'Fix needed' : done ? 'Completed' : 'Pending';
@@ -1789,6 +1797,12 @@ function DocumentsFields({ employeeId }: { employeeId: string }) {
 
   const upload = async (file: File, slot: { category: string; type: string; label: string }) => {
     if (file.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
+    // BUG_430 — instant client-side type feedback (server already whitelists
+    // pdf/jpeg/png; accept="" alone lets unrelated files through).
+    if (file.type && !/^image\/(png|jpe?g)$|^application\/pdf$/.test(file.type)) {
+      toast('Only PDF, JPG or PNG files are accepted', 'red');
+      return;
+    }
     setUploading(`${slot.category}/${slot.type}`);
     try {
       const dataUrl = await fileToDataUrl(file);

@@ -111,9 +111,17 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   }
   const saveSeries = async () => {
     if (!sd.name.trim() || !sd.prefix.trim()) { toast.error('Series Name and Prefix are required'); return }
+    // BUG_433 — a blank / smaller Last Issued Number used to silently reset the
+    // counter to 0 (TECH-078 preview became TECH-003). The counter can only
+    // move forward when editing an existing series.
+    const parsedLast = parseInt(sd.lastIssuedNumber, 10)
+    if (sdEdit && (!Number.isFinite(parsedLast) || parsedLast < (sdEdit.lastIssuedNumber || 0))) {
+      toast.error(`Last Issued Number must stay at ${sdEdit.lastIssuedNumber || 0} or higher — the counter never goes backwards (duplicate-ID protection)`)
+      return
+    }
     setSdBusy(true)
     try {
-      const payload = { name: sd.name.trim(), prefix: sd.prefix.trim().toUpperCase(), startNumber: parseInt(sd.startNumber) || 1, digits: sd.digits, suffix: sd.suffix.trim().toUpperCase(), separator: sd.separator, includeDepartmentCode: sd.includeDepartmentCode, appliesTo: sd.appliesTo, scope: sd.scope, resetPolicy: sd.resetPolicy, allowManual: sd.allowManual, lastIssuedNumber: parseInt(sd.lastIssuedNumber) || 0 }
+      const payload = { name: sd.name.trim(), prefix: sd.prefix.trim().toUpperCase(), startNumber: parseInt(sd.startNumber) || 1, digits: sd.digits, suffix: sd.suffix.trim().toUpperCase(), separator: sd.separator, includeDepartmentCode: sd.includeDepartmentCode, appliesTo: sd.appliesTo, scope: sd.scope, resetPolicy: sd.resetPolicy, allowManual: sd.allowManual, lastIssuedNumber: Number.isFinite(parsedLast) ? parsedLast : 0 }
       const res = await fetch(sdEdit ? `/api/employee-module/series/${sdEdit.id}` : '/api/employee-module/series', {
         method: sdEdit ? 'PUT' : 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload),
       })
@@ -233,7 +241,10 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
           <Field label="Last Issued Number" hint="Counter of codes already issued"><Input value={sd.lastIssuedNumber} onChange={e => setSd({ ...sd, lastIssuedNumber: e.target.value.replace(/\D/g, '') })} /></Field>
         </Grid>
         <Grid cols={2}>
-          <Field label="Applies To" req hint="Probation covers the 'Probation' employment type; interns, contractors and confirmed (full-time) staff can each get their own series"><Select options={['All employees', 'Full-time, Part-time', 'Full-time', 'Part-time', 'Probation', 'Contract', 'Intern']} value={sd.appliesTo} onChange={e => setSd({ ...sd, appliesTo: e.target.value })} /></Field>
+          {/* BUG_436 — every employment type Add Employee offers must be targetable:
+              Permanent / Casual / Apprentice / Trainee / Consultant were missing.
+              Types without a dedicated series keep falling back to Default. */}
+          <Field label="Applies To" req hint="Types without their own series automatically use the Default series. 'All employees' series are reserved — avoid them to prevent overlaps"><Select options={['All employees', 'Full-time, Part-time', 'Full-time', 'Part-time', 'Probation', 'Contract', 'Intern', 'Permanent', 'Casual', 'Apprentice', 'Trainee', 'Consultant']} value={sd.appliesTo} onChange={e => setSd({ ...sd, appliesTo: e.target.value })} /></Field>
           <Field label="Sequence Scope" req><Select options={['Per company', 'Per department', 'Global (all companies)']} value={sd.scope} onChange={e => setSd({ ...sd, scope: e.target.value })} /></Field>
           <Field label="Reset Policy" req><Select options={['Never', 'Yearly', 'Fiscal year']} value={sd.resetPolicy} onChange={e => setSd({ ...sd, resetPolicy: e.target.value })} /></Field>
         </Grid>

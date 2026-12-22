@@ -277,7 +277,9 @@ export default function MyProfilePage() {
           <PersonalTab me={me} personalSec={personalSec} setEdit={setEdit} />
         )}
         {tab === 'Job & Employment' && (
-          <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch} mappings={data.companyMappings || []} />
+          <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch}
+            mappings={me.companyMappings || []}
+            dotted={data.dottedManagers || []} reports={data.directReports || []} approvers={data.approvers || []} />
         )}
         {tab === 'Contact & Address' && (
           <ContactTab me={me} addressSec={addressSec} setEdit={setEdit} />
@@ -474,7 +476,7 @@ function PersonalTab({ me, personalSec, setEdit }: any) {
   );
 }
 
-function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings }: any) {
+function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, reports, approvers }: any) {
   const isProbation = String(me.employeeStatus || '').toLowerCase() === 'probation';
   return (
     <div className="pf-grid">
@@ -490,6 +492,7 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings }: any) {
           ['Work mode', me.workMode ? me.workMode.charAt(0).toUpperCase() + me.workMode.slice(1) : dash, 'lock'],
           ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
           ['Work location', branch, 'lock'],
+          ['Grade', me.grade || dash, 'lock'],
           ['Reporting manager', mgr, 'lock'],
           ['Notice period', me.noticePeriodDays ? `${me.noticePeriodDays} days` : dash, 'lock'],
         ]} />
@@ -524,6 +527,31 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings }: any) {
           ) : (
             <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No additional company mappings. Job details are maintained by HR — use <b>Request a change</b> if something looks wrong.</div></div>
           )}
+        </PS>
+        {/* BUG_372 — reporting manager chain + approver configuration, as set by HR */}
+        <PS icon="shield" title="Reporting & Approvers" locked sub="Set by HR — drives approvals and escalation">
+          <div style={{ display: 'grid', gap: 8 }}>
+            {Array.isArray(dotted) && dotted.length > 0 && dotted.map((d: any, i: number) => (
+              <div key={`dm-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px' }}>
+                <b style={{ fontSize: 13 }}>{d.name}</b>
+                <div className="muted xs">
+                  {d.managerType === 'dotted' ? 'Dotted-line / functional manager' : (d.managerType || 'Manager')}{d.notes ? ` · ${d.notes}` : ''}
+                </div>
+              </div>
+            ))}
+            {Array.isArray(approvers) && approvers.length > 0 && approvers.map((a: any, i: number) => (
+              <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <b style={{ fontSize: 13 }}>Approval tier {i + 1}</b>
+                <div className="muted xs">{a.approverName || '—'} · {String(a.approverType || '').replace(/_/g, ' ')}</div>
+              </div>
+            ))}
+            {Array.isArray(reports) && reports.length > 0 && (
+              <div className="muted xs"><b>Direct reports:</b> {reports.map((r: any) => r.name).filter(Boolean).join(', ')}</div>
+            )}
+            {!(Array.isArray(dotted) && dotted.length) && !(Array.isArray(approvers) && approvers.length) && !(Array.isArray(reports) && reports.length) && (
+              <div className="info-b" style={{ marginTop: 4 }}><Icon name="info" size={15} /><div>No approver chain configured yet — requests currently go straight to HR.</div></div>
+            )}
+          </div>
         </PS>
         <div className="info-b"><Icon name="info" size={15} /><div>Job details are maintained by HR. If something looks wrong, use <b>Request a change</b>.</div></div>
       </div>
