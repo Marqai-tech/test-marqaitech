@@ -240,21 +240,23 @@ async function seedRBACData(userId?: string, dbClient?: PrismaClient) {
 
   const createdRoles: Record<string, string> = {};
   for (const roleDef of SYSTEM_ROLES) {
-    let existingRole;
-    if (roleDef.tenantId === null) {
-      existingRole = await db.role.findFirst({ where: { key: roleDef.key, tenantId: null, companyId: null } });
-    } else {
-      const tenants = await db.tenant.findMany({ take: 1 });
-      if (tenants.length === 0) continue;
-      existingRole = await db.role.findFirst({ where: { key: roleDef.key, tenantId: tenants[0].id, companyId: null } });
-    }
+    // 2026-12 IDEMPOTENCY FIX — every system role is a TENANT-AGNOSTIC
+    // registry row (tenantId null): the roles list ORs `tenantId: null` for
+    // visibility, so null-tenant rows are what every tenant's RBAC screens
+    // read. The old code LOOKED UP tenant-level roles by
+    // `tenantId: tenants[0].id` but CREATED them with `tenantId: undefined`
+    // (the defs carry no tenantId → Prisma stores NULL) — the lookup could
+    // never match its own writes, so every seed run duplicated the entire
+    // role set. Lookup now matches what we create; one row per key, ever.
+    const existingRole = await db.role.findFirst({
+      where: { key: roleDef.key, tenantId: null, companyId: null },
+      // Deterministic keeper: the OLDEST row per key. Legacy databases carry
+      // duplicate sets from the pre-idempotency bug; cleanup keeps the oldest
+      // row per key, so the seed must resolve to the same row.
+      orderBy: { createdAt: 'asc' },
+    });
     if (!existingRole) {
-      let roleTenantId = roleDef.tenantId;
-      if (roleTenantId === null && roleDef.key !== 'super_admin' && (roleDef.key !== 'tenant_admin' && roleDef.key !== 'ceo')) {
-        const tenants = await db.tenant.findMany({ take: 1 });
-        roleTenantId = tenants.length > 0 ? tenants[0].id : null;
-      }
-      const role = await db.role.create({ data: { name: roleDef.name, key: roleDef.key, description: roleDef.description, isSystem: roleDef.isSystem, level: roleDef.level, tenantId: roleTenantId, status: 'active', createdBy: userId || null } });
+      const role = await db.role.create({ data: { name: roleDef.name, key: roleDef.key, description: roleDef.description, isSystem: roleDef.isSystem, level: roleDef.level, tenantId: null, status: 'active', createdBy: userId || null } });
       createdRoles[roleDef.key] = role.id;
       rolesCreated++;
     } else {
