@@ -508,7 +508,7 @@ const OB = {
   rescheduleReview(id, type, date) { mut(d => { const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); r.due = date; hist(o, `${type}-day review rescheduled to ${fmtD(date)}`); }, 'Review rescheduled'); },
   addSurvey(s) { mut(d => { d.survey.unshift(s); }, 'Thanks for your feedback!'); },
   // templates & settings
-  saveTemplate(t) { mut(d => { t.updated = TODAY; t.by = ME; const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } }, 'Template saved'); },
+  saveTemplate(t) { mut(d => { t.updated = TODAY; t.by = ME; if (!t.tasks || !t.tasks.length) t.tasks = withIds(BASE_TASKS, 'ts' + Date.now()); const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } }, 'Template saved'); },
   delTemplate(id) { mut(d => { d.templates = d.templates.filter(t => t.id !== id); }, 'Template deleted'); },
   saveSettings(s) { mut(d => { d.settings = s; }, 'Settings saved'); },
   addCandidate(c) { mut(d => { d.candidates.unshift({ id: 'CAN-' + (2100 + d.candidates.length), status: 'Offer Accepted', accepted: TODAY, offer: TODAY, ...c }); }, 'Joiner added to Ready to Onboard'); },
@@ -516,6 +516,28 @@ const OB = {
   readNotifs() { mut(d => d.notifs.forEach(n => n.read = true)); },
   addSchedule(s) { mut(d => { d.scheduled.push({ id: 'SCH-' + (d.scheduled.length + 1), ...s }); }, 'Report scheduled'); },
   delSchedule(id) { mut(d => { d.scheduled = d.scheduled.filter(s => s.id !== id); }, 'Schedule removed'); },
+  // ─── Live sync from other modules (Employee / Leave / Attendance) ───
+  // Departments come from the Employee module master; leave policies from
+  // Leave → Leave Setup → Create Policy; attendance policies from
+  // Attendance → Policy Rules → Add Policy. Synced policies are merged into
+  // the policy list (tagged with .synced) so templates can attach them and
+  // onboardings auto-assign them exactly like module-native policies.
+  setSync(data) {
+    const d = structuredClone(_state);
+    d.sync = { departments: data.departments || [], leavePolicies: data.leavePolicies || [], attendancePolicies: data.attendancePolicies || [], at: nowStamp() };
+    const manual = (d.policies || []).filter(p => !p.synced);
+    const leaveMapped = (d.sync.leavePolicies || [])
+      .filter(p => String(p.status || 'active').toLowerCase() === 'active')
+      .map(p => ({ id: 'LP-' + p.id, name: p.title || 'Leave policy', cat: 'Leave', ver: p.version || 'v1', eff: p.effectiveDate || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Leave policy — synced from Leave → Leave Setup', file: '', pages: 1, synced: 'Leave' }));
+    const attMapped = (d.sync.attendancePolicies || [])
+      .filter(p => String(p.policyStatus || 'Active').toLowerCase() === 'active')
+      .map(p => ({ id: 'AP-' + p.id, name: p.name || 'Attendance policy', cat: 'Attendance', ver: p.version || 'v1', eff: p.effectiveFrom || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Attendance policy — synced from Attendance → Policy Rules', file: '', pages: 1, synced: 'Attendance' }));
+    d.policies = [...manual, ...leaveMapped, ...attMapped];
+    if ((d.sync.departments || []).length) d.settings.masters.depts = d.sync.departments;
+    _state = d;
+    try { localStorage.setItem(LS_KEY, JSON.stringify(_state)); } catch (e) { }
+    _subs.forEach(f => f(_state));
+  },
   // ─── Preboarding: Invitation → Document Review → BGV → Employee Creation ───
   pbInvite(cand) { mut(d => { const r = pbRec(d, cand); const c = d.candidates.find(x => x.id === cand); r.invite = { status: 'Sent', sentOn: TODAY, by: ME, openedOn: '' }; r.hist.unshift({ ts: nowStamp(), by: ME, a: `Preboarding invitation sent to ${c ? c.email : 'candidate'} — joiner portal link + document checklist` }); notify(d, `Preboarding invitation sent to ${c ? c.name : 'candidate'}`, 'pbinvite'); }, 'Preboarding invitation sent — portal link emailed to the candidate'); },
   pbResend(cand) { mut(d => { const r = pbRec(d, cand); r.hist.unshift({ ts: nowStamp(), by: ME, a: 'Preboarding invitation re-sent' }); }, 'Invitation re-sent to the candidate'); },

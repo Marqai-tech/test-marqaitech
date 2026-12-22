@@ -252,7 +252,7 @@ function StartWizard({ s, cand, onCancel, onDone }) {
             <Field label="Full Name" req err={e.name}><Inp value={f.name} bad={e.name} onChange={x => u('name', x.target.value)} /></Field>
             <Field label="Personal Email" req err={e.email} hint="Portal invite is sent here"><Inp value={f.email} bad={e.email} onChange={x => u('email', x.target.value)} /></Field>
             <Field label="Mobile Number" req err={e.phone}><Inp value={f.phone} bad={e.phone} onChange={x => u('phone', x.target.value.replace(/\D/g, '').slice(0, 10))} /></Field>
-            <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => { u('dept', v); setF(p => ({ ...p, tpl: '', manager: (PEOPLE.managers.find(m => m.dept === v) || {}).name || '' })); }} options={DEPTS} placeholder="Select department" /></Field>
+            <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => { u('dept', v); setF(p => ({ ...p, tpl: '', manager: (PEOPLE.managers.find(m => m.dept === v) || {}).name || '' })); }} options={(s.settings.masters?.depts?.length ? s.settings.masters.depts : DEPTS)} placeholder="Select department" /></Field>
             <Field label="Designation" req err={e.title}><Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} /></Field>
             <Field label="Employment Type" req><Sel value={f.type} onChange={v => { u('type', v); setF(p => ({ ...p, tpl: '' })); }} options={EMP_TYPES} /></Field>
             <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>

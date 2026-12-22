@@ -1,9 +1,12 @@
 'use client';
 
-import { Suspense } from 'react';
+import { Suspense, useEffect } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { App } from './ob-shell';
+import { OB } from './ob-store';
+import { getAuthHeaders } from '@/lib/token-storage';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 import './ob-styles.css';
 
 const preScreens = {
@@ -38,6 +41,32 @@ function EmbeddedOnboarding() {
   const page = screens.has(requested) ? requested : 'dashboard';
   const PreScreen = Object.prototype.hasOwnProperty.call(preScreens, requested)
     ? preScreens[requested] : null;
+
+  // ── Live sync from other modules (single source of truth) ──────────
+  // On mount, pull departments (Employee module), leave policies (Leave
+  // → Leave Setup) and attendance policies (Attendance → Policy Rules)
+  // into the store so Templates picks from live data. Runs once, silent
+  // on failure — the module keeps working on local data if the call fails.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        let cid = null;
+        try { cid = useCompanyContextStore.getState().effectiveCompanyId?.() || null; } catch (e) { /* context not hydrated yet */ }
+        const url = '/api/genspark-onboarding/sync-data' + (cid ? `?companyId=${encodeURIComponent(cid)}` : '');
+        const res = await fetch(url, { headers: getAuthHeaders(), credentials: 'include' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!alive || !data || typeof data !== 'object') return;
+        if ((data.departments && data.departments.length) ||
+            (data.leavePolicies && data.leavePolicies.length) ||
+            (data.attendancePolicies && data.attendancePolicies.length)) {
+          OB.setSync(data);
+        }
+      } catch (e) { /* silent — local demo data stays */ }
+    })();
+    return () => { alive = false; };
+  }, []);
 
   function handlePreNavigation(event) {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

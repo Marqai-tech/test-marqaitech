@@ -19,7 +19,7 @@ function TemplatesPage({ s }) {
   if (edit) return <TemplateEditor s={s} t={edit} onClose={() => setEdit(null)} />;
   return <div>
     <PageHead crumbs={['Templates']} icon="layers" title="Onboarding Template Configuration" sub="Templates are reusable onboarding plans. The right one is auto-picked when you start onboarding, based on department & employment type." right={<Btn v="primary" icon="plus" onClick={() => setEdit(blank)}>Create Template</Btn>} />
-    <HowTo storageKey="tpl" title="How templates drive the whole module" steps={[{ t: 'Define rules', d: 'Which departments / employment types it applies to', who: 'HR Admin' }, { t: 'Build task plan', d: 'Tasks with owner role, due offset from DOJ, approval', who: 'HR Admin' }, { t: 'Attach content', d: 'Documents, BGV checks, policies, sessions, reviews', who: 'HR Admin' }, { t: 'Auto-match', d: 'Start Onboarding recommends the best match', who: 'System' }, { t: 'Generate', d: 'Real tasks with dates are created per joiner', who: 'System' }]} />
+    <HowTo storageKey="tpl" title="How templates drive the whole module" steps={[{ t: 'Define rules', d: 'Which departments / employment types it applies to', who: 'HR Admin' }, { t: 'Attach policies', d: 'Leave & attendance policies sync from their own modules', who: 'HR Admin' }, { t: 'Add induction', d: 'Pick training sessions and follow-up review milestones', who: 'HR Admin' }, { t: 'Auto-match', d: 'Start Onboarding recommends the best match', who: 'System' }, { t: 'Auto-assign', d: 'Policies & sessions are assigned to joiners automatically', who: 'System' }]} />
     <div className="filterbar"><SearchBox value={q} onChange={setQ} placeholder="Search templates…" style={{ flex: 1 }} /><FSel icon="flag" label="Status" value={fs} onChange={setFs} options={['Active', 'Inactive']} /></div>
     <div className="grid g3">{rows.map(t => <div key={t.id} className="card" style={{ opacity: t.active ? 1 : .7 }}>
       <div className="cb">
@@ -27,7 +27,7 @@ function TemplatesPage({ s }) {
           <RowMenu items={[{ label: 'View', icon: 'eye', onClick: () => setView(t) }, { label: 'Edit', icon: 'edit', onClick: () => setEdit(structuredClone(t)) }, { label: 'Duplicate', icon: 'copy', onClick: () => setEdit({ ...structuredClone(t), id: undefined, name: t.name + ' (Copy)', isDefault: false }) }, { label: t.active ? 'Deactivate' : 'Activate', icon: t.active ? 'pause2' : 'play', disabled: t.isDefault, onClick: () => OB.saveTemplate({ ...t, active: !t.active }) }, !t.isDefault && { label: 'Set as default', icon: 'star', onClick: () => OB.saveTemplate({ ...t, isDefault: true, active: true }) }, '-', { label: 'Delete', icon: 'trash', danger: true, disabled: usage(t.id) > 0 || t.isDefault, onClick: () => setDel(t) }]} /></div>
         <div className="sm mut mt12" style={{ minHeight: 36 }}>{t.desc}</div>
         <div className="row mt12" style={{ gap: 5, flexWrap: 'wrap' }}>{t.isDefault && <Pill tone="dark">Default</Pill>}<Pill s={t.active ? 'Active' : 'Inactive'} />{(t.depts.length ? t.depts : ['All departments']).map(d => <span key={d} className="tag">{d}</span>)}{t.types.map(d => <span key={d} className="tag">{d}</span>)}</div>
-        <div className="grid g4 mt12" style={{ gap: 6, textAlign: 'center' }}>{[[t.tasks.length, 'Tasks'], [t.duration + 'd', 'Duration'], [t.policies.length, 'Policies'], [usage(t.id), 'In use']].map(([v, l]) => <div key={l} style={{ background: '#f5f8fa', borderRadius: 8, padding: '7px 4px' }}><div className="b">{v}</div><div className="xs mut">{l}</div></div>)}</div>
+        <div className="grid g4 mt12" style={{ gap: 6, textAlign: 'center' }}>{[[t.policies.length, 'Policies'], [t.sessions.length, 'Sessions'], [t.duration + 'd', 'Duration'], [usage(t.id), 'In use']].map(([v, l]) => <div key={l} style={{ background: '#f5f8fa', borderRadius: 8, padding: '7px 4px' }}><div className="b">{v}</div><div className="xs mut">{l}</div></div>)}</div>
       </div>
       <div className="row" style={{ padding: '10px 16px', borderTop: '1px solid var(--bd2)' }}><button className="lnk" onClick={() => setView(t)}><Icon n="eye" s={13} />Preview plan</button><span className="sp" /><Btn size="xs" icon="edit" onClick={() => setEdit(structuredClone(t))}>Configure</Btn></div>
     </div>)}
@@ -35,62 +35,57 @@ function TemplatesPage({ s }) {
     </div>
     {del && <Confirm danger title="Delete template" msg={`“${del.name}” will be permanently deleted. Existing onboardings are not affected.`} okLabel="Delete" onClose={() => setDel(null)} onOk={() => OB.delTemplate(del.id)} />}
     {view && <Modal title={view.name} sub={view.desc} icon="layers" w={820} onClose={() => setView(null)} footer={<><Btn onClick={() => setView(null)}>Close</Btn><Btn v="primary" icon="edit" onClick={() => { setEdit(structuredClone(view)); setView(null); }}>Edit</Btn></>}>
-      {PHASES.map(ph => { const ts = view.tasks.filter(t => phaseLbl(t.offset) === ph); return ts.length ? <div key={ph} className="mb16"><div className="sect-t">{ph} <span className="tag">{ts.length}</span></div>{ts.map(t => <div key={t.id} className="list-row sm"><span className="tag" style={{ width: 66, textAlign: 'center' }}>DOJ{t.offset >= 0 ? '+' : ''}{t.offset}</span><b style={{ flex: 1 }}>{t.title}</b><span className="mut">{t.owner}</span>{t.key && <Icon n="zap" s={13} c="#15965f" />}{t.mandatory && <Pill tone="red">M</Pill>}</div>)}</div> : null; })}
+      <div className="mb16"><div className="sect-t">Policies to acknowledge <span className="tag">{view.policies.length}</span></div>
+        {view.policies.map(pid => { const p = s.policies.find(x => x.id === pid); return p ? <div key={pid} className="list-row sm"><b style={{ flex: 1 }}>{p.name}</b>{p.synced && <Pill tone="teal">{p.synced}</Pill>}<span className="mut">{p.cat}</span>{p.mand && <Pill tone="red">M</Pill>}</div> : null; })}
+        {!view.policies.length && <Empty title="No policies attached" sub="Attach policies on the Policies tab." />}
+      </div>
+      <div className="mb16"><div className="sect-t">Induction & training sessions <span className="tag">{view.sessions.length}</span></div>
+        {view.sessions.map(sid => { const x = s.sessions.find(y => y.id === sid); return x ? <div key={sid} className="list-row sm"><b style={{ flex: 1 }}>{x.title}</b><span className="mut">{fmtD(x.date)} · {x.time} · {x.mode}</span>{x.mand && <Pill tone="red">M</Pill>}</div> : null; })}
+        {!view.sessions.length && <Empty title="No sessions attached" sub="Attach sessions on the Induction & Reviews tab." />}
+      </div>
+      <div><div className="sect-t">Follow-up reviews <span className="tag">{view.reviews.length}</span></div>
+        <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>{view.reviews.map(r => <span key={r} className="tag">{r}-day</span>)}{!view.reviews.length && <span className="xs mut">No review milestones</span>}</div>
+      </div>
     </Modal>}
   </div>;
 }
 function TemplateEditor({ s, t, onClose }) {
-  const [f, setF] = useState(t); const [tab, setTab] = useState('basic'); const [e, setE] = useState({}); const [te, setTe] = useState(null);
+  const [f, setF] = useState(t); const [tab, setTab] = useState('basic'); const [e, setE] = useState({});
   const u = (k, v) => { setF(p => ({ ...p, [k]: v })); setE(p => ({ ...p, [k]: '' })); };
-  const save = () => { const er = validate(f, { name: { req: 1, label: 'Template name', fn: v => s.templates.some(x => x.name.toLowerCase() === v.toLowerCase() && x.id !== f.id) ? 'A template with this name exists' : '' }, types: { req: 1, label: 'At least one employment type' }, duration: { req: 1, min: 15, label: 'Duration' }, tasks: { req: 1, label: 'At least one task' } }); setE(er); if (Object.keys(er).length) { if (er.tasks) setTab('tasks'); else setTab('basic'); toast('Please fix the highlighted fields', 'err'); return; } OB.saveTemplate(f); onClose(); };
-  const sorted = [...f.tasks].sort((a, b) => a.offset - b.offset);
+  const save = () => { const er = validate(f, { name: { req: 1, label: 'Template name', fn: v => s.templates.some(x => x.name.toLowerCase() === v.toLowerCase() && x.id !== f.id) ? 'A template with this name exists' : '' }, types: { req: 1, label: 'At least one employment type' }, duration: { req: 1, min: 15, label: 'Duration' } }); setE(er); if (Object.keys(er).length) { setTab('basic'); toast('Please fix the highlighted fields', 'err'); return; } OB.saveTemplate(f); onClose(); };
   const conflict = s.templates.find(x => x.id !== f.id && x.active && f.active && x.types.some(y => f.types.includes(y)) && x.depts.length === f.depts.length && x.depts.every(d => f.depts.includes(d)));
+  const liveDepts = (s.settings.masters?.depts?.length ? s.settings.masters.depts : DEPTS);
   return <div>
     <PageHead crumbs={['Templates', f.id ? 'Edit' : 'New']} icon="layers" title={f.id ? `Edit Template — ${t.name}` : 'Create Onboarding Template'} sub="Changes apply to new onboardings only. Running onboardings keep their original plan." right={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="save" onClick={save}>Save Template</Btn></>} />
-    <Tabs value={tab} onChange={setTab} tabs={[{ id: 'basic', label: '1. Basics & Applicability', icon: 'sliders' }, { id: 'tasks', label: '2. Task Plan', icon: 'clipboard', count: f.tasks.length }, { id: 'content', label: '3. Documents, BGV & Policies', icon: 'fileCheck' }, { id: 'more', label: '4. Induction & Reviews', icon: 'cap' }]} />
+    <Tabs value={tab} onChange={setTab} tabs={[{ id: 'basic', label: '1. Basics & Applicability', icon: 'sliders' }, { id: 'content', label: '2. Policies', icon: 'fileCheck', count: f.policies.length }, { id: 'more', label: '3. Induction & Reviews', icon: 'cap' }]} />
     {tab === 'basic' && <div className="card pad"><div className="fgrid f3">
       <Field label="Template Name" req err={e.name} className="span2"><Inp value={f.name} bad={e.name} onChange={x => u('name', x.target.value)} placeholder="e.g. Engineering Onboarding" /></Field>
       <Field label="Onboarding Duration (days)" req err={e.duration} hint="Target completion = DOJ + duration"><Inp type="number" value={f.duration} bad={e.duration} onChange={x => u('duration', +x.target.value)} /></Field>
       <Field label="Description" className="spanAll"><TA value={f.desc} onChange={x => u('desc', x.target.value)} /></Field>
-      <Field label="Applies to Departments" hint="Leave empty for all departments" className="spanAll"><ChipSel value={f.depts} options={s.settings.masters.depts} onChange={v => u('depts', v)} /></Field>
+      <Field label="Applies to Departments" hint="Synced live from the Employee module — leave empty for all departments" className="spanAll"><ChipSel value={f.depts} options={liveDepts} onChange={v => u('depts', v)} /></Field>
       <Field label="Employment Types" req err={e.types} className="span2"><ChipSel value={f.types} options={s.settings.masters.empTypes} onChange={v => u('types', v)} /></Field>
       <Field label="Locations" hint="Empty = all"><ChipSel value={f.locations} options={s.settings.masters.locations} onChange={v => u('locations', v)} /></Field>
       <div className="row spanAll" style={{ gap: 26 }}><span className="row sm"><Toggle on={f.active} onChange={v => u('active', v)} />Active</span><span className="row sm"><Toggle on={f.isDefault} onChange={v => u('isDefault', v)} />Default (fallback when no rule matches)</span><span className="row sm"><Toggle on={f.buddy} onChange={v => u('buddy', v)} />Buddy mandatory</span></div>
       {conflict && <div className="note amber spanAll"><Icon n="alert" s={16} />“{conflict.name}” has the same applicability. The most specific template is recommended first — consider narrowing the rules.</div>}
     </div></div>}
-    {tab === 'tasks' && <div className="card">
-      <div className="row" style={{ padding: 12 }}><div className="sm mut">Offsets are relative to the date of joining (DOJ). Negative = before joining. <Icon n="zap" s={12} c="#15965f" /> = auto-completes from a linked screen.</div><span className="sp" /><Btn size="sm" v="primary" icon="plus" onClick={() => setTe({ title: '', cat: 'General', offset: 1, owner: 'HR', mandatory: true, approval: false, approver: '', key: '' })}>Add Task</Btn></div>
-      {e.tasks && <div className="note red" style={{ margin: '0 12px 12px' }}><Icon n="alert" s={16} />{e.tasks}</div>}
-      <table className="t"><thead><tr><th>Phase</th><th>Due (DOJ ±)</th><th>Task</th><th>Category</th><th>Owner Role</th><th>Linked Module</th><th>Rules</th><th /></tr></thead><tbody>
-        {sorted.map(x => <tr key={x.id}><td><span className="tag">{phaseLbl(x.offset)}</span></td><td className="sb">{x.offset >= 0 ? '+' : ''}{x.offset} days</td><td className="sb">{x.title}</td><td>{x.cat}</td><td>{x.owner}</td><td className="sm">{x.key ? <span className="row" style={{ gap: 4, color: 'var(--g)' }}><Icon n="zap" s={12} />{MODULE_KEYS[x.key].mod}</span> : <span className="mut">Manual</span>}</td><td>{x.mandatory && <Pill tone="red">Mandatory</Pill>} {x.approval && <Pill tone="amber">Approval</Pill>}</td>
-          <td><div className="row" style={{ gap: 3 }}><button className="iconbtn" style={{ width: 28, height: 28 }} onClick={() => setTe(x)}><Icon n="edit" s={14} /></button><button className="iconbtn" style={{ width: 28, height: 28 }} onClick={() => u('tasks', f.tasks.filter(y => y.id !== x.id))}><Icon n="trash" s={14} /></button></div></td></tr>)}
-        {!f.tasks.length && <tr><td colSpan={8}><Empty title="No tasks yet" sub="Add the steps every joiner on this template should go through." /></td></tr>}
-      </tbody></table></div>}
-    {tab === 'content' && <div className="grid g3">
-      <div className="card pad"><div className="sect-t">Documents to collect</div><div className="col" style={{ gap: 9 }}>{DOC_TYPES.map(d => <Check key={d.name} on={f.docs.includes(d.name)} onChange={v => u('docs', v ? [...f.docs, d.name] : f.docs.filter(x => x !== d.name))}>{d.name}</Check>)}</div></div>
-      <div className="card pad"><div className="sect-t">BGV check package</div><div className="col" style={{ gap: 9 }}>{BGV_CHECKS.map(c => <Check key={c} on={f.bgvPkg.includes(c)} onChange={v => u('bgvPkg', v ? [...f.bgvPkg, c] : f.bgvPkg.filter(x => x !== c))}>{c}</Check>)}</div></div>
-      <div className="card pad"><div className="sect-t">Policies to acknowledge</div><div className="col" style={{ gap: 9 }}>{s.policies.filter(p => p.status === 'Active').map(p => <Check key={p.id} on={f.policies.includes(p.id)} onChange={v => u('policies', v ? [...f.policies, p.id] : f.policies.filter(x => x !== p.id))}>{p.name} {p.mand && <span className="xs mut">(mandatory)</span>}</Check>)}</div></div>
+    {tab === 'content' && <div className="grid g2">
+      <div className="card pad"><div className="row"><div className="sect-t">Policies to acknowledge</div><span className="sp" /><Pill tone="teal">Synced</Pill></div>
+        <div className="sm mut mb12">Leave policies sync from <b>Leave → Leave Setup → Create Policy</b> and attendance policies from <b>Attendance → Policy Rules → Add Policy</b>. Create them there — they appear here automatically.</div>
+        <div className="col" style={{ gap: 9, maxHeight: 430, overflow: 'auto', paddingRight: 4 }}>{s.policies.filter(p => p.status === 'Active').map(p => <Check key={p.id} on={f.policies.includes(p.id)} onChange={v => u('policies', v ? [...f.policies, p.id] : f.policies.filter(x => x !== p.id))}>{p.name} {p.synced && <Pill tone="teal">{p.synced}</Pill>} {p.mand && <span className="xs mut">(mandatory)</span>}</Check>)}</div>
+        {!s.policies.filter(p => p.status === 'Active').length && <Empty title="No policies yet" sub="Create leave / attendance policies in their modules — they sync here automatically." />}
+      </div>
+      <div className="card pad"><div className="sect-t">Selected policies <span className="tag">{f.policies.length}</span></div>
+        <div className="sm mut mb12">These are auto-assigned for acknowledgement to every joiner on this template.</div>
+        <div className="col" style={{ gap: 9 }}>{f.policies.map(pid => { const p = s.policies.find(x => x.id === pid); return p ? <div key={pid} className="list-row sm"><b style={{ flex: 1 }}>{p.name}</b>{p.synced && <Pill tone="teal">{p.synced}</Pill>}<button className="iconbtn" style={{ width: 26, height: 26 }} onClick={() => u('policies', f.policies.filter(x => x !== pid))}><Icon n="trash" s={13} /></button></div> : null; })}</div>
+        {!f.policies.length && <Empty title="No policies selected" sub="Pick policies from the left — they will be auto-assigned to joiners." />}
+      </div>
     </div>}
     {tab === 'more' && <div className="grid g2">
       <div className="card pad"><div className="sect-t">Induction & training sessions</div><div className="sm mut mb12">Joiners are auto-invited to the next scheduled occurrence.</div><div className="col" style={{ gap: 9 }}>{s.sessions.filter(x => !x.past).map(x => <Check key={x.id} on={f.sessions.includes(x.id)} onChange={v => u('sessions', v ? [...f.sessions, x.id] : f.sessions.filter(y => y !== x.id))}>{x.title} <Pill tone={x.mode === 'Virtual' ? 'purple' : 'blue'}>{x.mode}</Pill></Check>)}</div></div>
       <div className="card pad"><div className="sect-t">Follow-up reviews</div><div className="sm mut mb12">Review tasks are scheduled at these offsets after joining, owned by the reporting manager.</div><ChipSel value={f.reviews.map(String)} options={['30', '45', '60', '90', '180']} onChange={v => u('reviews', v.map(Number).sort((a, b) => a - b))} />
         {f.reviews.some(r => r > f.duration) && <div className="note amber mt12"><Icon n="alert" s={16} />Some reviews fall after the {f.duration}-day duration. Consider increasing the duration.</div>}</div>
     </div>}
-    {te && <TplTaskModal t={te} onClose={() => setTe(null)} onSave={x => { u('tasks', x.id ? f.tasks.map(y => y.id === x.id ? x : y) : [...f.tasks, { ...x, id: 'n' + Date.now() }]); setTe(null); }} />}
   </div>;
-}
-function TplTaskModal({ t, onClose, onSave }) {
-  const [f, setF] = useState(t); const [e, setE] = useState({});
-  return <Modal title={t.id ? 'Edit Template Task' : 'Add Template Task'} icon="clipboard" w={620} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate(f, { title: { req: 1, label: 'Task title' }, offset: { req: 1, label: 'Due offset', fn: v => isNaN(+v) ? 'Enter a number' : '' }, approver: { fn: (v, o) => o.approval && !v ? 'Select approver' : '' } }); setE(er); if (Object.keys(er).length) return; onSave({ ...f, offset: +f.offset }); }}>Save Task</Btn></>}>
-    <div className="fgrid f2">
-      <Field label="Task Title" req err={e.title} className="spanAll"><Inp value={f.title} bad={e.title} onChange={x => setF({ ...f, title: x.target.value })} /></Field>
-      <Field label="Due (days from DOJ)" req err={e.offset} hint={`Phase: ${phaseLbl(+f.offset || 0)}`}><Inp type="number" value={f.offset} bad={e.offset} onChange={x => setF({ ...f, offset: x.target.value })} /></Field>
-      <Field label="Owner Role" req><Sel value={f.owner} onChange={v => setF({ ...f, owner: v })} options={OWNER_ROLES} /></Field>
-      <Field label="Category"><Sel value={f.cat} onChange={v => setF({ ...f, cat: v })} options={CATS} /></Field>
-      <Field label="Auto-complete when… (optional)" hint="Links the task to another screen"><Sel value={f.key} onChange={v => setF({ ...f, key: v })} options={Object.entries(MODULE_KEYS).map(([k, m]) => ({ value: k, label: m.label }))} placeholder="Manual — owner marks done" /></Field>
-      <div className="row spanAll" style={{ gap: 22 }}><Check on={f.mandatory} onChange={v => setF({ ...f, mandatory: v })}>Mandatory</Check><Check on={f.approval} onChange={v => setF({ ...f, approval: v, approver: v ? 'HR Manager' : '' })}>Requires approval</Check>{f.approval && <Sel value={f.approver} onChange={v => setF({ ...f, approver: v })} options={['HR Manager', 'Reporting Manager', 'HR Head']} style={{ width: 180 }} />}</div>
-    </div>
-  </Modal>;
 }
 
 /* ---------------- SETTINGS ---------------- */
