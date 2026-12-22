@@ -36,13 +36,84 @@ interface ChatTypingEvent {
   /** Conversation (chat room) id the typing is happening in (legacy shape). */
   conversationId?: string;
   /** ISSUE-3 — deterministic room key (`dm_<sorted-ids>` / `group_<id>`)
-   *  when the event was emitted on the keyed channel. */
+   *  when the event was emitted on the keyed channel.
+   *  teams-chat — `conv_<conversationId>` room keys emitted by the
+   *  /broadcast service for the new Teams-style chat. */
   roomKey?: string;
   /** Employee.id of the person typing. */
   userId: string;
   /** Display name resolved client-side by the emitter (server relays it). */
   userName?: string;
   isTyping: boolean;
+}
+
+/* ─── teams-chat protocol payloads (contract: agent-ctx/teams-chat-contract.md) ─── */
+
+/** Hydrated MessageDTO relayed on the `conv_<id>` room (`chat:message`). */
+export interface ChatMessageEvent {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  content: string;
+  messageType: 'text' | 'file' | 'image' | 'call_log';
+  fileUrl: string | null;
+  fileName: string | null;
+  replyToMessageId: string | null;
+  parentMessage: {
+    id: string;
+    content: string;
+    senderId: string;
+    senderName: string;
+    messageType: string;
+    fileName: string | null;
+  } | null;
+  status: 'sent' | 'delivered' | 'seen';
+  isDeleted: boolean;
+  createdAt: string;
+  sender: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    avatar: string | null;
+    photoVersion: string;
+  } | null;
+  /** Echoed back when the POST supplied one (dedupe optimistic sends). */
+  clientId?: string;
+}
+
+/** Targeted sidebar refresh (`chat:inbox_update`, recipientIds = other members). */
+export interface ChatInboxUpdateEvent {
+  conversationId: string;
+  lastMessage: {
+    id: string;
+    body: string;
+    senderId: string;
+    senderName: string;
+    senderAvatar?: string | null;
+    senderPhotoVersion?: string | null;
+    messageType: string;
+    fileUrl: string | null;
+    fileName: string | null;
+    createdAt: string;
+  } | null;
+  /** Per-recipient unread count keyed by Employee.id. */
+  unreadCounts?: Record<string, number>;
+}
+
+/** Read receipts (`chat:seen_update`, conv_ room). */
+export interface ChatSeenUpdateEvent {
+  conversationId: string;
+  seenByUserId: string;
+  seenAt?: string;
+}
+
+/** A new conversation the recipient was added to (`chat:new_conversation`). */
+export interface ChatNewConversationEvent {
+  conversationId: string;
+  name?: string | null;
+  createdBy?: string;
+  creatorName?: string;
 }
 
 interface UseChatRealtimeOptions {
@@ -56,6 +127,12 @@ interface UseChatRealtimeOptions {
   // for both the new protocol AND auto-clears (send / silence / disconnect).
   onChatTyping?: (data: ChatTypingEvent) => void;
   onMessageRead?: (data: { roomId: string; readerId: string; messageIds: string[] }) => void;
+  // teams-chat protocol (`chat:*` events emitted by the realtime service for
+  // the Teams-style chat). All optional — legacy listeners stay untouched.
+  onChatMessage?: (message: ChatMessageEvent) => void;
+  onInboxUpdate?: (data: ChatInboxUpdateEvent) => void;
+  onSeenUpdate?: (data: ChatSeenUpdateEvent) => void;
+  onNewConversation?: (data: ChatNewConversationEvent) => void;
   onReactionAdd?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   onReactionRemove?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   // Profile photo sync — fired when any employee's picture changes so every
@@ -96,7 +173,10 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
   const [isConnected, setIsConnected] = useState(false);
   const { user } = useAuthStore();
   const optionsRef = useRef(options);
-  optionsRef.current = options;
+  // react-hooks/refs — options are mirrored to the ref AFTER render (effects),
+  // so socket callbacks always observe the latest listeners without ever
+  // touching a ref during render.
+  useEffect(() => { optionsRef.current = options; });
   // Chat identity (Employee.id). Sent in the socket handshake so the realtime
   // service keys presence / notifications / calls by Employee.id even for
   // tokens issued before the employeeId JWT claim was added.
@@ -206,9 +286,40 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
 
     // CANONICAL typing protocol + server-driven auto-clears (send / 8s
     // silence / disconnect all arrive as isTyping:false).
+    // teams-chat: the conv_-keyed auto-clears ride ONLY a `roomKey`
+    // (`conv_<id>`) — accept events that carry either identifier.
     socket.on('chat:typing', (data: ChatTypingEvent) => {
-      if (data && typeof data.conversationId === 'string' && typeof data.userId === 'string') {
+      if (
+        data &&
+        typeof data.userId === 'string' &&
+        (typeof data.conversationId === 'string' || typeof data.roomKey === 'string')
+      ) {
         optionsRef.current.onChatTyping?.(data);
+      }
+    });
+
+    // ─── teams-chat protocol ───
+    socket.on('chat:message', (message: ChatMessageEvent) => {
+      if (message && typeof message.id === 'string' && typeof message.conversationId === 'string') {
+        optionsRef.current.onChatMessage?.(message);
+      }
+    });
+
+    socket.on('chat:inbox_update', (data: ChatInboxUpdateEvent) => {
+      if (data && typeof data.conversationId === 'string') {
+        optionsRef.current.onInboxUpdate?.(data);
+      }
+    });
+
+    socket.on('chat:seen_update', (data: ChatSeenUpdateEvent) => {
+      if (data && typeof data.conversationId === 'string' && typeof data.seenByUserId === 'string') {
+        optionsRef.current.onSeenUpdate?.(data);
+      }
+    });
+
+    socket.on('chat:new_conversation', (data: ChatNewConversationEvent) => {
+      if (data && typeof data.conversationId === 'string') {
+        optionsRef.current.onNewConversation?.(data);
       }
     });
 
@@ -318,6 +429,13 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     if (roomKey) socketRef.current?.emit('chat:join_room', { roomKey });
   }, []);
 
+  /** teams-chat — join the `conv_<id>` broadcast room. Called on conversation
+   *  open AND on every socket (re)connect so `chat:message` /
+   *  `chat:seen_update` deliveries survive network blips. */
+  const joinConversation = useCallback((conversationId: string) => {
+    if (conversationId) socketRef.current?.emit('chat:join', { conversationId });
+  }, []);
+
   const sendMessageRead = useCallback((roomId: string, messageIds: string[]) => {
     socketRef.current?.emit('message:read', { roomId, messageIds });
   }, []);
@@ -365,11 +483,14 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
   }, []);
 
   return {
-    socket: socketRef.current,
+    /** Live socket — exposed via a lazy getter so no ref is READ during
+     *  render (react-hooks/refs); consumers touch it in handlers/effects. */
+    get socket() { return socketRef.current; },
     isConnected,
     joinRoom,
     leaveRoom,
     joinChatRoom,
+    joinConversation,
     sendTypingStart,
     sendTypingStop,
     sendChatTyping,

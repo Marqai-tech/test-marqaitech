@@ -1,22 +1,58 @@
-import { NextResponse } from "next/server";
-import { db } from "@/lib/db";
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb } from '@/lib/tenant-db';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { ensureChatSchema } from '@/lib/chat-schema';
+import { avatarRef } from '@/lib/chat-avatar';
 
-export const dynamic = "force-dynamic";
+/**
+ * GET /api/chat/employees — lightweight employee directory for the
+ * Teams-style chat sidebar (teams-chat contract). Payload-safe avatar
+ * references only; `jobTitle` is mapped from the Designation relation
+ * (Employee has no jobTitle column). Capped at 500 rows — the sidebar is
+ * a directory, not a full HR export.
+ */
+export async function GET(request: NextRequest) {
+  const db = await getDb(request);
+  try {
+    await ensureChatSchema(db);
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401 });
+    const employee = await db.employee.findFirst({ where: { userId: decoded.userId as string } });
+    if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
 
-export async function GET() {
-  const employees = await db.employee.findMany({
-    orderBy: [{ firstName: "asc" }],
-    select: {
-      id: true,
-      firstName: true,
-      lastName: true,
-      email: true,
-      avatar: true,
-      title: true,
-      department: true,
-      role: true,
-      lastSeenAt: true,
-    },
-  });
-  return NextResponse.json({ employees });
+    const rows = await db.employee.findMany({
+      orderBy: [{ firstName: 'asc' }],
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        avatar: true,
+        status: true,
+        designation: { select: { title: true } },
+      },
+      take: 500,
+    });
+
+    const employees = rows.map((e) => {
+      const ref = avatarRef(e.avatar, e.id, request.url);
+      return {
+        id: e.id,
+        firstName: e.firstName,
+        lastName: e.lastName,
+        email: e.email,
+        avatar: ref.url,
+        photoVersion: ref.version,
+        status: e.status,
+        jobTitle: e.designation?.title ?? null,
+      };
+    });
+
+    return NextResponse.json({ viewerId: employee.id, employees });
+  } catch (error) {
+    console.error('GET chat employees error:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
 }

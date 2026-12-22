@@ -5615,6 +5615,18 @@ model ChatMessage {
   editedAt      DateTime?
   isDeleted     Boolean  @default(false)
   deletedAt     DateTime?
+  // Teams-style chat (teams-chat contract): message kind discriminator —
+  // 'text' (plain body) | 'file' (document/attachment card) | 'image'
+  // (inline picture) | 'call_log' (system call summary).
+  messageType   String   @default("text")
+  // Payload-light file reference: '/api/chat/files/<ChatFile.id>' (or an
+  // external URL). Never a base64 blob — binary content lives in ChatFile.
+  fileUrl       String?
+  // Original filename shown on the file card / download button.
+  fileName      String?
+  // Delivery status powering Teams-style seen ticks:
+  // 'sent' | 'delivered' | 'seen'.
+  status        String   @default("sent")
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -5622,6 +5634,24 @@ model ChatMessage {
   @@index([roomId, createdAt])
   @@index([parentMessageId])
   @@index([senderId])
+}
+
+// ─── ChatFile — uploaded chat attachments (Teams-style file sharing) ────
+// Binary content is stored as a base64 data URL (same convention as employee
+// photos and chat attachments) so it survives Vercel's read-only filesystem
+// and needs no object storage. ChatMessage rows reference the row via
+// fileUrl '/api/chat/files/<id>'; GET /api/chat/files/[id] streams the bytes
+// back with a JWT (query `?token=` or Bearer header).
+model ChatFile {
+  id         String   @id @default(cuid())
+  uploaderId String   // Employee.id — who uploaded the attachment
+  fileName   String   // sanitized original filename (≤200 chars)
+  mimeType   String   // exact MIME type served by /api/chat/files/[id]
+  sizeBytes  Int      // decoded byte size of the stored file
+  dataUrl    String   // base64 data URL (data:<mime>;base64,<payload>)
+  createdAt  DateTime @default(now())
+
+  @@index([uploaderId])
 }
 
 // ─── ChatMessageRead — per-message, per-user read tracking (Teams-style read receipts) ──

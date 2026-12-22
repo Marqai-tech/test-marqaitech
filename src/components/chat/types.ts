@@ -1,112 +1,238 @@
-export interface EmployeeLite {
+/**
+ * teams-chat — client types + pure helpers (Task 3-c).
+ *
+ * Mirrors the REST contract in agent-ctx/teams-chat-contract.md
+ * (Task 3-a implements the routes; this module is the single client-side
+ * source of truth for their DTO shapes). Also hosts the small pure helpers
+ * the page and sub-components share: authorized file/image URL builders,
+ * optimistic-message merging and conversation sorting.
+ *
+ * Everything here must stay isomorphic-safe EXCEPT the *Token helpers which
+ * read localStorage (browser only — they are only ever called from client
+ * components).
+ */
+
+/* ─── DTOs (server contract) ─── */
+
+export interface ConversationMemberDTO {
+  id: string;
+  userId: string; // Employee.id
+  role: 'admin' | 'member';
+  lastReadAt: string | null;
+  joinedAt: string;
+  employee: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    avatar: string | null;
+    photoVersion: string;
+    status: string;
+  } | null;
+}
+
+export interface ConversationLastMessageDTO {
+  id: string;
+  body: string;
+  senderId: string;
+  createdAt: string;
+  messageType: string;
+  fileUrl: string | null;
+  fileName: string | null;
+  isDeleted: boolean;
+}
+
+export interface ConversationDTO {
+  id: string;
+  type: 'direct' | 'group';
+  name: string | null; // null for direct — resolved via members[].employee
+  avatarUrl: string | null;
+  createdBy: string;
+  lastMessageAt: string | null;
+  createdAt: string;
+  members: ConversationMemberDTO[];
+  lastMessage: ConversationLastMessageDTO | null;
+  unreadCount: number;
+  myLastReadAt: string | null;
+}
+
+/** Client-side extensions carried by optimistic rows only. */
+export interface MessageDTOLocalFlags {
+  /** Present while the POST is in flight / failed (id === clientId until replaced). */
+  clientId?: string;
+  /** True while the POST is in flight. */
+  pending?: boolean;
+  /** True when the POST failed — red failed state + retry affordance. */
+  failed?: boolean;
+}
+
+export type MessageDTOType = 'text' | 'file' | 'image' | 'call_log';
+
+export interface MessageDTO extends MessageDTOLocalFlags {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  content: string;
+  messageType: MessageDTOType;
+  fileUrl: string | null;
+  fileName: string | null;
+  replyToMessageId: string | null;
+  parentMessage: {
+    id: string;
+    content: string;
+    senderId: string;
+    senderName: string;
+    messageType: string;
+    fileName: string | null;
+  } | null;
+  status: 'sent' | 'delivered' | 'seen';
+  isDeleted: boolean;
+  createdAt: string;
+  sender: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    avatar: string | null;
+    photoVersion: string;
+  } | null;
+}
+
+/** GET /api/chat/employees — lightweight directory for the sidebar. */
+export interface EmployeeDirectoryEntry {
   id: string;
   firstName: string;
   lastName: string;
+  email: string;
   avatar: string | null;
-  title?: string | null;
-  department?: string | null;
-  lastSeenAt?: string | null;
+  photoVersion: string;
+  status: string;
+  jobTitle?: string | null;
 }
 
-export interface Attachment {
-  id: string;
-  name: string;
-  type: string;
-  size?: number;
-  dataUrl?: string;
-  // meeting-type attachments
-  url?: string;
-  code?: string;
-  method?: "google" | "fallback";
-}
+/* ─── Authorized URL builders ─── */
 
-export interface ChatMessage {
-  id: string;
-  roomId: string;
-  senderId: string;
-  sender: EmployeeLite;
-  body: string | null;
-  attachments: string | null; // JSON string of Attachment[]
-  isEdited: boolean;
-  isDeleted: boolean;
-  createdAt: string;
-}
-
-export interface Room {
-  id: string;
-  type: "direct" | "group";
-  name: string | null;
-  members: EmployeeLite[];
-  others: EmployeeLite[];
-  lastMessage: {
-    id: string;
-    body: string | null;
-    attachments: string | null;
-    senderId: string;
-    createdAt: string;
-    isDeleted: boolean;
-  } | null;
-  unreadCount: number;
-}
-
-export function parseAttachments(raw: string | null): Attachment[] {
-  if (!raw) return [];
+/** Viewer JWT for query-token endpoints (files). Browser only. */
+function viewerToken(): string {
+  if (typeof window === 'undefined') return '';
   try {
-    const v = JSON.parse(raw);
-    return Array.isArray(v) ? (v as Attachment[]) : [];
+    return window.localStorage.getItem('tb_token') || '';
   } catch {
-    return [];
+    return '';
   }
 }
 
-export function fullName(e: { firstName: string; lastName: string }): string {
-  return `${e.firstName} ${e.lastName}`.trim();
+function appendQuery(url: string, params: string[]): string {
+  if (params.length === 0) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}${params.join('&')}`;
 }
 
-export function initials(e: { firstName: string; lastName: string }): string {
-  return `${e.firstName?.[0] ?? ""}${e.lastName?.[0] ?? ""}`.toUpperCase();
+/** Image message src — appends the viewer token + optional cache-busting version. */
+export function withFileToken(fileUrl: string | null | undefined, version?: string | null): string {
+  const url = (fileUrl || '').trim();
+  if (!url) return '';
+  if (/^data:/i.test(url) || /^https?:\/\//i.test(url)) return url;
+  const params: string[] = [];
+  const token = viewerToken();
+  if (token) params.push(`token=${encodeURIComponent(token)}`);
+  const v = (version || '').trim();
+  if (v) params.push(`v=${encodeURIComponent(v)}`);
+  return appendQuery(url, params);
 }
 
-// Deterministic color from a name, for the initials fallback.
-export function avatarColor(name: string): string {
-  const palette = [
-    "#5B3FD4", "#0EA5E9", "#F59E0B", "#10B981", "#EF4444",
-    "#EC4899", "#8B5CF6", "#14B8A6", "#F97316", "#6366F1",
-  ];
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
-  return palette[Math.abs(hash) % palette.length];
+/** File download anchor src — token + forced attachment disposition. */
+export function fileDownloadSrc(fileUrl: string | null | undefined): string {
+  const url = (fileUrl || '').trim();
+  if (!url) return '';
+  if (/^data:/i.test(url)) return url;
+  const params: string[] = [];
+  const token = viewerToken();
+  if (token) params.push(`token=${encodeURIComponent(token)}`);
+  params.push('download=1');
+  return appendQuery(url, params);
 }
 
-export function isOnline(lastSeenAt?: string | null): boolean {
-  if (!lastSeenAt) return false;
-  const diff = Date.now() - new Date(lastSeenAt).getTime();
-  return diff < 60_000;
+/* ─── Merging / sorting ─── */
+
+function isLocalRow(m: MessageDTO): boolean {
+  return m.pending === true || m.failed === true;
 }
 
-export function formatTime(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/**
+ * Merge message lists (existing + incoming), deduping across BOTH identity
+ * axes: server `id` and the optimistic `clientId`. A server row always wins
+ * over a local pending/failed row sharing the same clientId, so the
+ * optimistic bubble is replaced by its persisted twin exactly once.
+ * Result is ordered oldest → newest.
+ */
+export function mergeMessages(existing: MessageDTO[], incoming: MessageDTO[]): MessageDTO[] {
+  type Slot = { key: string; msg: MessageDTO };
+  const slots = new Map<string, Slot>();
+
+  const put = (msg: MessageDTO) => {
+    const keys = [msg.clientId ? `cid:${msg.clientId}` : null, `id:${msg.id}`].filter(
+      (k): k is string => Boolean(k),
+    );
+    // Locate an existing slot this message belongs to.
+    let target: Slot | null = null;
+    for (const k of keys) {
+      const hit = slots.get(k);
+      if (hit) {
+        target = hit;
+        break;
+      }
+    }
+    if (!target) {
+      const slot: Slot = { key: keys[0], msg };
+      for (const k of keys) slots.set(k, slot);
+      return;
+    }
+    // Prefer the persisted (non-local) row over a pending/failed twin.
+    const replaceSlot = (updated: Slot) => {
+      for (const [k, slot] of slots) if (slot === target) slots.set(k, updated);
+      for (const k of keys) slots.set(k, updated);
+    };
+    if (isLocalRow(target.msg) && !isLocalRow(msg)) {
+      replaceSlot({ key: target.key, msg });
+    } else if (!isLocalRow(target.msg) && !isLocalRow(msg) && target.msg.id !== msg.id) {
+      // Same clientId but distinct server ids (defensive) — keep the first.
+      return;
+    } else {
+      replaceSlot({ key: target.key, msg });
+    }
+  };
+
+  for (const m of existing) put(m);
+  for (const m of incoming) put(m);
+
+  // Collapse aliased slots, sort by createdAt (tiebreak on id for stability).
+  const seen = new Set<string>();
+  const out: MessageDTO[] = [];
+  const rows = Array.from(new Set(Array.from(slots.values()).map((s) => s.msg)));
+  rows.sort((a, b) => {
+    const at = new Date(a.createdAt).getTime();
+    const bt = new Date(b.createdAt).getTime();
+    if (at !== bt) return at - bt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  for (const m of rows) {
+    const identity = m.clientId || m.id;
+    if (seen.has(m.id) || seen.has(identity)) continue;
+    seen.add(m.id);
+    seen.add(identity);
+    out.push(m);
+  }
+  return out;
 }
 
-export function formatLastSeen(lastSeenAt?: string | null): string {
-  if (!lastSeenAt) return "offline";
-  const diff = Date.now() - new Date(lastSeenAt).getTime();
-  if (diff < 60_000) return "online";
-  if (diff < 3_600_000) return `last seen ${Math.floor(diff / 60_000)}m ago`;
-  if (diff < 86_400_000) return `last seen ${Math.floor(diff / 3_600_000)}h ago`;
-  return `last seen ${new Date(lastSeenAt).toLocaleDateString()}`;
-}
-
-// Returns "Today" | "Yesterday" | a formatted date, for message date separators.
-export function dateLabel(iso: string): string {
-  const d = new Date(iso);
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const diffDays = Math.round((startOfToday.getTime() - startOfDay.getTime()) / 86_400_000);
-  if (diffDays === 0) return "Today";
-  if (diffDays === 1) return "Yesterday";
-  if (diffDays < 7) return d.toLocaleDateString([], { weekday: "long" });
-  return d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+/** Inbox order — most recent activity first, never-messaged rooms last (newest first). */
+export function sortConversations(list: ConversationDTO[]): ConversationDTO[] {
+  return [...list].sort((a, b) => {
+    const at = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : null;
+    const bt = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : null;
+    if (at !== null && bt !== null) return bt - at;
+    if (at !== null) return -1;
+    if (bt !== null) return 1;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
 }

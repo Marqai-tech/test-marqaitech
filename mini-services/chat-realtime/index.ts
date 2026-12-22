@@ -9,6 +9,8 @@
  *   - Presence (user:online, user:offline)
  *   - Typing indicators (typing:start, typing:stop)
  *   - Read receipts (message:read)
+ *   - Teams conversation rooms (chat:join) + authenticated relays
+ *     (chat:send, chat:mark_seen) that forward to the Next.js API
  *   - Call signaling (call:initiate, call:accept, call:reject, call:end,
  *     call:offer, call:answer, call:ice, call:mute)
  *
@@ -18,7 +20,10 @@
  * Internal broadcast endpoint:
  *   POST /broadcast
  *   Headers: { x-internal-secret: <CHAT_BROADCAST_SECRET> }
- *   Body: { event, roomId, payload }
+ *   Body: { event, roomKey? | roomId? | recipientIds?, payload }
+ *   roomKey targets a RAW socket.io room (e.g. `conv_<id>` joined via
+ *   chat:join); roomId keeps the legacy `room:<id>` prefixing; recipientIds
+ *   fans out per-user. roomKey wins when several are supplied.
  *   This is called by Next.js API routes after saving a message to the DB.
  */
 
@@ -29,6 +34,9 @@ import { jwtVerify } from 'jose';
 const PORT = 3003;
 const JWT_SECRET = process.env.JWT_SECRET || '3boxes-hrms-fallback-secret';
 const BROADCAST_SECRET = process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev';
+// Origin of the Next.js app — `chat:send` / `chat:mark_seen` RELAY
+// authenticated HTTP calls here (this service never touches the DB).
+const APP_ORIGIN = process.env.APP_ORIGIN || 'http://localhost:3000';
 const secretKey = new TextEncoder().encode(JWT_SECRET);
 
 interface UserAuth {
@@ -55,6 +63,14 @@ const TYPING_AUTO_STOP_MS = 8000;
 
 function broadcastTyping(conversationId: string, userId: string, userName: string, isTyping: boolean) {
   io.to(`room:${conversationId}`).emit('chat:typing', { conversationId, userId, userName, isTyping });
+  // Server-side auto-clears must ALSO reach members who joined through the
+  // new `chat:join` — their room is the raw `conv_<id>` name, not the legacy
+  // `room:<id>` shape, so re-emit with the roomKey payload for that room.
+  // Without this a "…" bubble would stick on every Teams chat screen where
+  // nobody happens to hold the legacy join.
+  if (conversationId.startsWith('conv_')) {
+    io.to(conversationId).emit('chat:typing', { roomKey: conversationId, userId, userName, isTyping });
+  }
 }
 
 function clearTyping(conversationId: string, userId: string, opts: { broadcast?: boolean } = {}) {
@@ -186,7 +202,7 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
     }
 
     try {
-      const { event, roomId, payload, recipientIds } = JSON.parse(body);
+      const { event, roomId, payload, recipientIds, roomKey } = JSON.parse(body);
 
       // Typing auto-clear on SEND (Issue: “…” must never linger): the
       // messages API broadcasts `message:new` through this endpoint after
@@ -196,7 +212,26 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
         clearTyping(String(roomId), String((payload as Record<string, unknown>).senderId));
       }
 
-      if (recipientIds && Array.isArray(recipientIds)) {
+      // Same guarantee for the Teams chat: the messages API broadcasts
+      // `chat:message` (roomKey `conv_<id>` shape) after persisting. The
+      // typing registry may hold the typer under the bare conversation id OR
+      // the conv_-prefixed roomKey, so BOTH are cleared.
+      if (event === 'chat:message' && payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).conversationId === 'string' && typeof (payload as Record<string, unknown>).senderId === 'string') {
+        const messageConversationId = String((payload as Record<string, unknown>).conversationId);
+        const messageSenderId = String((payload as Record<string, unknown>).senderId);
+        clearTyping(messageConversationId, messageSenderId);
+        if ('conv_' + messageConversationId !== messageConversationId) {
+          clearTyping('conv_' + messageConversationId, messageSenderId);
+        }
+      }
+
+      // Room-targeted broadcast (NEW) — RAW socket.io room name, used for the
+      // Teams conversation rooms (`conv_<id>` joined via `chat:join`). Checked
+      // BEFORE the recipientIds/roomId branches: when present it wins, so
+      // legacy callers without roomKey are unaffected.
+      if (roomKey && typeof roomKey === 'string') {
+        io.to(roomKey.slice(0, 160)).emit(event, payload);
+      } else if (recipientIds && Array.isArray(recipientIds)) {
         // Send to specific users (for notifications)
         for (const employeeId of recipientIds) {
           emitToUser(employeeId, event, payload);
@@ -248,6 +283,10 @@ io.use(async (socket: Socket, next) => {
     return next(new Error('Invalid token'));
   }
   (socket.data as UserAuth) = auth;
+  // Keep the RAW JWT too: `chat:send` / `chat:mark_seen` relay authenticated
+  // calls to the Next.js API with `Authorization: Bearer <rawToken>` so the
+  // REST layer can re-verify identity + tenant itself.
+  (socket.data as UserAuth & { rawToken?: string }).rawToken = token;
   next();
 });
 
@@ -255,6 +294,8 @@ io.on('connection', (socket: Socket) => {
   const auth = socket.data as UserAuth;
   // ISSUE-1 — the connection identity is normalized exactly like the map keys.
   const myEmployeeId = String(auth.employeeId);
+  // RAW JWT (stored by the auth middleware above) — used by the chat relays.
+  const rawToken = (socket.data as UserAuth & { rawToken?: string }).rawToken || '';
 
   // ─── Presence: mark online ───
   markOnline(myEmployeeId, socket.id);
@@ -293,6 +334,120 @@ io.on('connection', (socket: Socket) => {
     const roomKey = typeof data === 'string' ? data : data?.roomKey;
     if (!roomKey || typeof roomKey !== 'string') return;
     socket.join(roomKey.slice(0, 160));
+  });
+
+  // ─── Join a Teams conversation room (`conv_<id>`) ───
+  // The new chat page announces which conversation it is viewing with this
+  // event; the server derives the SAME deterministic room name the REST API
+  // broadcasts use (`roomKey: 'conv_<id>'`), so /broadcast messages land
+  // here. Tolerates a bare string payload, like `chat:join_room`.
+  socket.on('chat:join', (data: { conversationId?: string } | string) => {
+    const conversationId = typeof data === 'string' ? data : data?.conversationId;
+    if (!conversationId || typeof conversationId !== 'string') return;
+    const room = 'conv_' + conversationId.slice(0, 120);
+    socket.join(room);
+    console.log(`[chat-realtime] ${myEmployeeId} joined conversation room ${room}`);
+  });
+
+  // ═══ TEAMS CHAT RELAYS (`chat:send` / `chat:mark_seen`) ═══
+  // RELAY ONLY — this service NEVER persists anything. Both handlers forward
+  // the call to the Next.js API (which owns validation, DLP, persistence and
+  // the resulting /broadcast fan-out) with the socket's RAW JWT, then return
+  // the outcome either through the optional ack callback or, when the client
+  // passed none, via the `chat:sent` / `chat:seen_ack` fallback events.
+  // A failed relay is ALWAYS reported as ok:false — never thrown.
+
+  socket.on('chat:send', async (data: {
+    conversationId?: string;
+    content?: string;
+    messageType?: string;
+    fileUrl?: string | null;
+    fileName?: string | null;
+    replyToMessageId?: string | null;
+    clientId?: string;
+  }, callback?: (response: { ok: boolean; clientId?: string; message?: unknown; error?: string }) => void) => {
+    const conversationId = typeof data?.conversationId === 'string' ? data.conversationId : '';
+    const clientId = typeof data?.clientId === 'string' ? data.clientId : undefined;
+    const ack = (response: { ok: boolean; clientId?: string; message?: unknown; error?: string }) => {
+      if (typeof callback === 'function') {
+        try {
+          callback(response);
+        } catch {
+          // A misbehaving client ack must never take the service down.
+        }
+      } else {
+        socket.emit('chat:sent', response);
+      }
+    };
+    if (!conversationId || !rawToken) {
+      ack({ ok: false, clientId, error: !conversationId ? 'conversationId is required' : 'Missing auth token on socket' });
+      return;
+    }
+    try {
+      const res = await fetch(`${APP_ORIGIN}/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + rawToken,
+        },
+        // All six fields pass straight through — the REST layer validates.
+        body: JSON.stringify({
+          content: typeof data?.content === 'string' ? data.content : '',
+          messageType: typeof data?.messageType === 'string' ? data.messageType : 'text',
+          fileUrl: typeof data?.fileUrl === 'string' ? data.fileUrl : null,
+          fileName: typeof data?.fileName === 'string' ? data.fileName : null,
+          replyToMessageId: typeof data?.replyToMessageId === 'string' ? data.replyToMessageId : null,
+          clientId: clientId ?? null,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const json = (await res.json().catch(() => null)) as { message?: unknown; error?: string } | null;
+      if (res.ok) {
+        ack({ ok: true, clientId, message: json?.message });
+      } else {
+        ack({ ok: false, clientId, error: (json && typeof json.error === 'string' && json.error) || `Message relay failed (${res.status})` });
+      }
+    } catch (err) {
+      ack({ ok: false, clientId, error: err instanceof Error ? err.message : 'Message relay failed' });
+    }
+  });
+
+  socket.on('chat:mark_seen', async (data: { conversationId?: string }, callback?: (response: { ok: boolean; markedCount?: number; error?: string }) => void) => {
+    const conversationId = typeof data?.conversationId === 'string' ? data.conversationId : '';
+    const ack = (response: { ok: boolean; markedCount?: number; error?: string }) => {
+      if (typeof callback === 'function') {
+        try {
+          callback(response);
+        } catch {
+          // A misbehaving client ack must never take the service down.
+        }
+      } else {
+        socket.emit('chat:seen_ack', response);
+      }
+    };
+    if (!conversationId || !rawToken) {
+      ack({ ok: false, error: !conversationId ? 'conversationId is required' : 'Missing auth token on socket' });
+      return;
+    }
+    try {
+      const res = await fetch(`${APP_ORIGIN}/api/chat/conversations/${encodeURIComponent(conversationId)}/seen`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + rawToken,
+        },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(8000),
+      });
+      const json = (await res.json().catch(() => null)) as { markedCount?: number; error?: string } | null;
+      if (res.ok) {
+        ack({ ok: true, markedCount: typeof json?.markedCount === 'number' ? json.markedCount : 0 });
+      } else {
+        ack({ ok: false, error: (json && typeof json.error === 'string' && json.error) || `Seen relay failed (${res.status})` });
+      }
+    } catch (err) {
+      ack({ ok: false, error: err instanceof Error ? err.message : 'Seen relay failed' });
+    }
   });
 
   // ─── Typing indicator ───
@@ -461,6 +616,13 @@ io.on('connection', (socket: Socket) => {
         clearTyping(roomKey.slice('room:'.length), myEmployeeId);
       } else if (roomKey.startsWith('dm_') || roomKey.startsWith('group_')) {
         clearTyping(roomKey, myEmployeeId);
+      } else if (roomKey.startsWith('conv_')) {
+        // Teams conversation rooms (`conv_<id>` via `chat:join`) — the typing
+        // registry may hold the typer under EITHER shape (the raw conv_-
+        // prefixed roomKey from the new page OR the bare conversation id from
+        // the legacy one), so sweep BOTH.
+        clearTyping(roomKey, myEmployeeId);
+        clearTyping(roomKey.slice('conv_'.length), myEmployeeId);
       }
     }
     // End any active calls involving this user

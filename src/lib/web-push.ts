@@ -1,6 +1,6 @@
 /**
- * Web Push (server) — delivers the incoming-call notification to HRMS users
- * whose browser tab is CLOSED or minimized (Issue 2, Teams-style).
+ * Web Push (server) — delivers notifications to HRMS users whose browser tab
+ * is CLOSED or minimized (Issue 2, Teams-style).
  *
  * HOW IT WORKS
  *   1. The browser (push-client.ts) registers /sw.js and grants a
@@ -9,9 +9,12 @@
  *   2. When a call starts, /api/collaboration/chat/calls calls
  *      sendIncomingCallPush(): every stored subscription of every invited
  *      member (except the initiator) receives the encrypted push payload.
+ *      When a chat message lands, POST /api/chat/conversations/[id]/messages
+ *      calls sendMessagePush(): recipients WITHOUT a live socket (per the
+ *      realtime service's presence endpoint) receive the notification.
  *   3. /sw.js 'push' handler either hands the event to an OPEN window
  *      (in-app modal) or shows the persistent system notification with
- *      Accept / Decline actions.
+ *      Accept / Decline actions (calls) or a click-through deep link (chat).
  *
  * ENV
  *   VAPID_PUBLIC_KEY   Base64url P-256 public key (generate once:
@@ -61,52 +64,70 @@ export interface IncomingCallPushPayload {
   joinUrl?: string;
 }
 
-/** Hard cap so a huge group can never stall the initiate response. */
-const MAX_SUBSCRIPTIONS_PER_CALL = 50;
-/** Overall time budget — push must never hold the call API hostage. */
+export interface NewMessagePushPayload {
+  type: 'new-message';
+  title: string;
+  body: string;
+  conversationId: string;
+  /** Deep link into the conversation, e.g. /collaboration/chat?conversation=<id>. */
+  url: string;
+  /** System-notification tag — identical tags collapse/dedupe per conversation. */
+  tag?: string;
+}
+
+type PushPayload = IncomingCallPushPayload | NewMessagePushPayload;
+
+/**
+ * Minimal structural typing — the tenant Prisma client type is generated and
+ * callers pass their real client; the shape below is all we touch.
+ * Methods are declared with shorthand syntax on purpose: Prisma's deeply
+ * generic findMany/deleteMany signatures stay assignable to them.
+ */
+interface PushDb {
+  pushSubscription: {
+    findMany(args: unknown): Promise<
+      Array<{ id: string; userId: string; endpoint: string; p256dh: string; auth: string }>
+    >;
+    deleteMany(args: unknown): Promise<{ count: number }>;
+  };
+}
+
+/** Hard cap so a huge group can never stall the API response. */
+const MAX_SUBSCRIPTIONS_PER_SEND = 50;
+/** Overall time budget — push must never hold an API hostage. */
 const SEND_BUDGET_MS = 2500;
 
 /**
- * Fire the incoming-call push to every subscription of the given employees.
- * Best-effort: expired/gone endpoints (404/410) are pruned; any other error
- * is logged and ignored. Resolves (or times out) quickly — callers may await
- * it safely.
+ * Shared delivery engine for every push path (calls + chat messages).
+ * Fire the given payload(s) to every stored subscription of the given
+ * employees. Best-effort: expired/gone endpoints (404/410) are pruned; any
+ * other error is logged and ignored. Resolves (or times out) within
+ * SEND_BUDGET_MS — callers may await it safely.
  *
  * `payloadFor` (optional) — per-recipient payload factory. Call tokens are
  * USER-SPECIFIC (each recipient's push carries their own 3-minute joinUrl),
- * so the caller passes payloadFor(userId) instead of one shared payload.
+ * so the call path passes payloadFor(userId) instead of one shared payload.
  */
-export async function sendIncomingCallPush(params: {
-  // Minimal structural typing — the tenant Prisma client type is generated.
-  db: {
-    pushSubscription: {
-      findMany: (args: unknown) => Promise<
-        Array<{ id: string; endpoint: string; p256dh: string; auth: string }>
-      >;
-      deleteMany: (args: unknown) => Promise<{ count: number }>;
-    };
-  };
+async function deliverPush(params: {
+  db: PushDb;
   userIds: string[];
   /** Shared payload (used when payloadFor is not provided). */
-  payload: IncomingCallPushPayload;
+  payload?: PushPayload;
   /** Per-recipient payload — wins over `payload` for that user's devices. */
-  payloadFor?: (userId: string) => IncomingCallPushPayload;
+  payloadFor?: (userId: string) => PushPayload;
+  /** Push-service TTL in seconds (calls ring 30s; chat messages 1h). */
+  ttl: number;
 }): Promise<{ sent: number; pruned: number }> {
-  const { db, userIds, payload, payloadFor } = params;
+  const { db, userIds, payload, payloadFor, ttl } = params;
   if (!ensureVapid() || userIds.length === 0) return { sent: 0, pruned: 0 };
 
   // Each subscription row carries its owner's id — every device of a user
   // gets THAT user's payload (their personal callToken joinUrl).
-  let subscriptions: Array<{ id: string; userId: string; endpoint: string; p256dh: string; auth: string }>;
-  try {
-    subscriptions = await db.pushSubscription.findMany({
-      where: { userId: { in: userIds } },
-      select: { id: true, userId: true, endpoint: true, p256dh: true, auth: true },
-      take: MAX_SUBSCRIPTIONS_PER_CALL,
-    });
-  } catch {
-    return { sent: 0, pruned: 0 };
-  }
+  const subscriptions = await db.pushSubscription.findMany({
+    where: { userId: { in: userIds } },
+    select: { id: true, userId: true, endpoint: true, p256dh: true, auth: true },
+    take: MAX_SUBSCRIPTIONS_PER_SEND,
+  }).catch(() => []);
   if (subscriptions.length === 0) return { sent: 0, pruned: 0 };
 
   const gone: string[] = [];
@@ -122,7 +143,7 @@ export async function sendIncomingCallPush(params: {
             body,
             {
               urgency: 'high',
-              TTL: 30, // matches the 30s ringing window — no stale call pops
+              TTL: ttl,
             },
           );
           sent += 1;
@@ -146,4 +167,65 @@ export async function sendIncomingCallPush(params: {
     await db.pushSubscription.deleteMany({ where: { endpoint: { in: gone } } }).catch(() => null);
   }
   return { sent, pruned: gone.length };
+}
+
+/**
+ * Fire the incoming-call push to every subscription of the given employees.
+ * Same behavior as before the refactor — calls ring for 30s, so the push
+ * TTL matches the ringing window and stale call pops never appear.
+ */
+export async function sendIncomingCallPush(params: {
+  db: PushDb;
+  userIds: string[];
+  /** Shared payload (used when payloadFor is not provided). */
+  payload: IncomingCallPushPayload;
+  /** Per-recipient payload — wins over `payload` for that user's devices. */
+  payloadFor?: (userId: string) => IncomingCallPushPayload;
+}): Promise<{ sent: number; pruned: number }> {
+  const { db, userIds, payload, payloadFor } = params;
+  return deliverPush({
+    db,
+    userIds,
+    payload,
+    ...(payloadFor ? { payloadFor } : {}),
+    ttl: 30, // matches the 30s ringing window — no stale call pops
+  });
+}
+
+/**
+ * Fire the new-message push for a chat conversation. Recipients that hold a
+ * live socket (their Employee.id appears in `onlineIds`) are SKIPPED — they
+ * already got the message in-app; only likely-offline members get notified.
+ * When `onlineIds` is null/undefined (presence service unreachable) every
+ * recipient is pushed — harmless duplicates are deduped by the sw tag.
+ * TTL 3600 so a notification arriving while the phone is offline still
+ * clicks through to the conversation when the user comes back.
+ */
+export async function sendMessagePush(params: {
+  db: PushDb;
+  recipientIds: string[];
+  /** Employee.ids currently holding a live socket; null = presence unknown. */
+  onlineIds?: string[] | null;
+  title: string;
+  body: string;
+  url: string;
+  conversationId: string;
+  tag?: string;
+}): Promise<{ sent: number; pruned: number }> {
+  const { db, recipientIds, onlineIds, title, body, url, conversationId, tag } = params;
+  if (!Array.isArray(recipientIds) || recipientIds.length === 0) return { sent: 0, pruned: 0 };
+
+  const online = Array.isArray(onlineIds) ? new Set(onlineIds.map(String)) : null;
+  const targets = online ? recipientIds.filter((id) => !online.has(String(id))) : recipientIds;
+  if (targets.length === 0) return { sent: 0, pruned: 0 };
+
+  const payload: NewMessagePushPayload = {
+    type: 'new-message',
+    title,
+    body,
+    conversationId,
+    url,
+    ...(tag ? { tag } : {}),
+  };
+  return deliverPush({ db, userIds: targets, payload, ttl: 3600 });
 }

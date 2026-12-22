@@ -35,6 +35,14 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "deletedAt" TIMESTAMP(3)`,
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "isEdited" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "editedAt" TIMESTAMP(3)`,
+  // Teams-style chat (teams-chat contract) — ChatMessage kind/file/delivery
+  // columns. 'messageType' discriminates text vs file/image/call_log cards;
+  // 'fileUrl' points at /api/chat/files/<ChatFile.id>; 'status' drives the
+  // seen ticks ('sent' | 'delivered' | 'seen').
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "messageType" TEXT NOT NULL DEFAULT 'text'`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "fileUrl" TEXT`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "fileName" TEXT`,
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'sent'`,
   `CREATE INDEX IF NOT EXISTS "ChatMessage_roomId_createdAt_idx" ON "ChatMessage"("roomId", "createdAt")`,
   // ChatBlock table — for block/unblock feature
   `CREATE TABLE IF NOT EXISTS "ChatBlock" (
@@ -47,6 +55,21 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS "ChatBlock_blockerId_blockedId_key" ON "ChatBlock"("blockerId", "blockedId")`,
   `CREATE INDEX IF NOT EXISTS "ChatBlock_blockerId_idx" ON "ChatBlock"("blockerId")`,
   `CREATE INDEX IF NOT EXISTS "ChatBlock_blockedId_idx" ON "ChatBlock"("blockedId")`,
+  // ChatFile table — Teams-style chat attachments (teams-chat contract).
+  // Binary content is stored as a base64 data URL (same convention as
+  // employee photos) so uploads survive Vercel's read-only filesystem;
+  // messages reference rows via fileUrl '/api/chat/files/<id>'.
+  `CREATE TABLE IF NOT EXISTS "ChatFile" (
+    "id" TEXT NOT NULL,
+    "uploaderId" TEXT NOT NULL,
+    "fileName" TEXT NOT NULL,
+    "mimeType" TEXT NOT NULL,
+    "sizeBytes" INTEGER NOT NULL,
+    "dataUrl" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "ChatFile_pkey" PRIMARY KEY ("id")
+  )`,
+  `CREATE INDEX IF NOT EXISTS "ChatFile_uploaderId_idx" ON "ChatFile"("uploaderId")`,
   // ChatMessageRead table — per-message read receipts
   `CREATE TABLE IF NOT EXISTS "ChatMessageRead" (
     "id" TEXT NOT NULL,
