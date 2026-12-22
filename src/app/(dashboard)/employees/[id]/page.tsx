@@ -55,7 +55,17 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, children, fields }: an
       </div>
       <div className="ps-b">
         {fields && <dl className="fv-grid" style={{ gridTemplateColumns: `repeat(${cols},minmax(0,1fr))`, margin: 0 }}>
-          {fields.map((f: any, i: number) => <FV key={i} label={f[0]} value={f[1]} kind={f[2]} span={f[3]?.span} mask={f[3]?.mask} mono={f[3]?.mono} sub={f[3]?.sub} />)}
+          {fields.map((f: any, i: number) => {
+            // Fields arrive either as positional tuples [label, value, kind, opts]
+            // or as pre-mapped {label, value, kind, …} objects — accept BOTH.
+            // (Regression: the tab field lists were pre-mapped to objects while
+            // PS still indexed f[0]/f[1], so every label rendered empty and
+            // every value fell back to '—' even when the record had data.)
+            const p: any = Array.isArray(f)
+              ? { label: f[0], value: f[1], kind: f[2], span: f[3]?.span, mask: f[3]?.mask, mono: f[3]?.mono, sub: f[3]?.sub }
+              : { label: f.label, value: f.value, kind: f.kind, span: f.span, mask: f.mask, mono: f.mono, sub: f.sub };
+            return <FV key={i} {...p} />;
+          })}
         </dl>}
         {children}
       </div>
@@ -545,7 +555,7 @@ export default function EmployeeDetailPage() {
             ['Mother\'s Name', emp.motherName || '—'],
             ['Spouse Name', emp.spouseName || '—'],
             ['Physically Challenged', emp.physicallyChallenged || 'No'],
-          ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+          ]}
         />
       )}
 
@@ -572,7 +582,7 @@ export default function EmployeeDetailPage() {
             ['Notice Period (days)', emp.noticePeriodDays || '30'],
             ['Login Role', role, 'hr'],
             ['Is Management', emp.isManagement ? 'Yes' : 'No'],
-          ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+          ]}
         />
       )}
 
@@ -594,7 +604,7 @@ export default function EmployeeDetailPage() {
               ['Emergency Contact Name', emp.emergencyContactName || '—'],
               ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
               ['Emergency Contact Relation', emp.emergencyContactRelation || '—'],
-            ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2] })) as any}
+            ]}
           />
           {/* Family members captured in the onboarding wizard (Dependents rows) —
               previously invisible on the HR side entirely. */}
@@ -621,7 +631,7 @@ export default function EmployeeDetailPage() {
               ['IFSC Code', emp.bankIfscCode || '—', 'hr'],
               ['Account Type', emp.accountType || emp.bankAccountType || '—'],
               ['UPI ID', emp.upiId || '—'],
-            ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2], mask: f[3]?.mask })) as any}
+            ]}
           />
           <PS icon="file" title="Identity & Statutory" cols={2}
             onEdit={handleEdit} locked={!canEdit}
@@ -632,7 +642,7 @@ export default function EmployeeDetailPage() {
               ['ESI Number', emp.esiNumber || '—'],
               ['Tax Regime', emp.taxRegime || 'New Regime'],
               ['PF Nominee', emp.pfNominee || '—'],
-            ].map((f: any) => ({ label: f[0], value: f[1], kind: f[2], mask: f[3]?.mask })) as any}
+            ]}
           />
         </>
       )}
@@ -653,7 +663,7 @@ export default function EmployeeDetailPage() {
               ['Year of Passing', emp.yearOfPassing || '—'],
               ['Score (% / CGPA)', emp.score || '—'],
               ['Skills', emp.skills || emp.interests || '—'],
-            ].map((f: any) => ({ label: f[0], value: f[1] })) as any}
+            ]}
           />
           {/* Structured rows — the onboarding wizard stores experience &
               education here; previously only the (often empty) summary columns
