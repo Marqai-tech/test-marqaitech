@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
+import type { PrismaClient } from '@/generated/prisma/client';
 
 function corsHeaders() {
   return {
@@ -198,7 +199,16 @@ const EMPLOYEE_SELF_SERVICE_MODULES: Record<string, string[]> = {
   performance: ['view', 'create'],
 };
 
-async function seedRBACData(userId?: string) {
+async function seedRBACData(userId?: string, dbClient?: PrismaClient) {
+  // 2026-12 FIX — the seed MUST run against the database the caller's tenant
+  // actually uses. The old implementation referenced the bare global `db`
+  // (src/lib/db.ts — the PLATFORM database) regardless of who called it, so
+  // tenants routed to a dedicated database (e.g. the QA tenant's copied DB via
+  // the TenantDatabase registry) never received the seeded roles: the writes
+  // silently landed in the platform DB while the tenant's RBAC screens kept
+  // reading their own DB. Handlers now resolve the request-scoped client via
+  // getDb(request) and pass it in; getPlatformDb() remains the safe default.
+  const db = dbClient ?? getPlatformDb();
   let modulesCreated = 0, permissionsCreated = 0, rolesCreated = 0, rolePermissionsCreated = 0, userRoleAssignmentsCreated = 0;
 
   // Step 1: Create/update modules and permissions
@@ -234,14 +244,14 @@ async function seedRBACData(userId?: string) {
     if (roleDef.tenantId === null) {
       existingRole = await db.role.findFirst({ where: { key: roleDef.key, tenantId: null, companyId: null } });
     } else {
-      const tenants = await getPlatformDb().tenant.findMany({ take: 1 });
+      const tenants = await db.tenant.findMany({ take: 1 });
       if (tenants.length === 0) continue;
       existingRole = await db.role.findFirst({ where: { key: roleDef.key, tenantId: tenants[0].id, companyId: null } });
     }
     if (!existingRole) {
       let roleTenantId = roleDef.tenantId;
       if (roleTenantId === null && roleDef.key !== 'super_admin' && (roleDef.key !== 'tenant_admin' && roleDef.key !== 'ceo')) {
-        const tenants = await getPlatformDb().tenant.findMany({ take: 1 });
+        const tenants = await db.tenant.findMany({ take: 1 });
         roleTenantId = tenants.length > 0 ? tenants[0].id : null;
       }
       const role = await db.role.create({ data: { name: roleDef.name, key: roleDef.key, description: roleDef.description, isSystem: roleDef.isSystem, level: roleDef.level, tenantId: roleTenantId, status: 'active', createdBy: userId || null } });
@@ -488,9 +498,13 @@ async function seedRBACData(userId?: string) {
   return { modulesCreated, permissionsCreated, rolesCreated, rolePermissionsCreated, userRoleAssignmentsCreated, nonStandardRolesRemoved: nonStandardRoles.length };
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    const result = await seedRBACData();
+    // 2026-12 FIX — resolve the request's tenant database (test-platform hosts
+    // route to TEST_TENANT_SLUG's dedicated DB; the real platform site stays
+    // on the platform DB) so the bootstrap seed lands where callers read.
+    const db = await getDb(request);
+    const result = await seedRBACData(undefined, db);
     return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 10 predefined roles', data: result }, { headers: corsHeaders() });
   } catch (error) {
     console.error('RBAC seed error:', error);
@@ -511,12 +525,15 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const db = await getDb(request);
   try {
     const { user } = await resolveAuthenticatedUser(request);
     if (!user || (user.role !== 'super_admin' && (user.role !== 'tenant_admin' && user.role !== 'ceo'))) return NextResponse.json({ error: 'Only administrators can seed RBAC data' }, { status: 403, headers: corsHeaders() });
-    
-    const result = await seedRBACData(user.id);
+
+    // 2026-12 FIX — the resolved request client is now actually passed into
+    // the seeder (previously resolved and then ignored — the seed always ran
+    // against the platform DB and the tenant never received the roles).
+    const db = await getDb(request);
+    const result = await seedRBACData(user.id, db);
     return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 10 predefined roles', data: result }, { headers: corsHeaders() });
   } catch (error) {
     console.error('RBAC seed error:', error);
