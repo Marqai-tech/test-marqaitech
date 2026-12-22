@@ -82,9 +82,14 @@ export default function EmployeeAvatar({
   hidePresence = false,
 }: EmployeeAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
-  // Subscribe PER-EMPLOYEE so only the affected dots re-render on a flip —
-  // and ALWAYS from the global store (never stale props).
-  const isOnline = usePresenceStore((s) => (userId ? Boolean(s.online[userId]) : false));
+  // ISSUE-1 FIX — the presence lookup normalizes the id EXACTLY like the
+  // backend (`String(userId)`), and reads ALWAYS from the global store —
+  // so yourself AND every other employee's dot flips from the same
+  // WebSocket-driven Set<string>, whether callers pass `employee.id`,
+  // `user_id` or `employee_id` (they all resolve to the same employee id).
+  // Subscribe PER-EMPLOYEE so only affected dots re-render on a flip.
+  const normalizedUserId = userId != null ? String(userId) : '';
+  const isOnline = usePresenceStore((s) => (normalizedUserId ? Boolean(s.online[normalizedUserId]) : false));
 
   const displayName = (name || '').trim() || '?';
   const initials = initialsOf(displayName);
@@ -104,7 +109,7 @@ export default function EmployeeAvatar({
         />
       ) : (
         <span
-          className={`${sizeClass} flex items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(userId || displayName)} ring-1 ring-black/5`}
+          className={`${sizeClass} flex items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(normalizedUserId || displayName)} ring-1 ring-black/5`}
           aria-hidden="true"
         >
           <span className="text-[42%] font-bold text-white">{initials}</span>

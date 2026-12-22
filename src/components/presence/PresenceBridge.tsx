@@ -40,24 +40,25 @@ function resolveSocketUrl(): string | null {
   return null;
 }
 
-/** Initial-load snapshot (page load) — canonical GET /api/presence/online. */
+/** Initial-load snapshot (page load) — canonical GET /api/presence. */
 async function fetchPresenceSnapshot(): Promise<string[]> {
   try {
     const token = getToken() || localStorage.getItem('tb_token');
     if (!token) return [];
-    const res = await fetch('/api/presence/online', {
+    const res = await fetch('/api/presence', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return [];
     const data = (await res.json()) as { online?: string[] };
-    return Array.isArray(data.online) ? data.online : [];
+    // ISSUE-1 — normalize EVERY id to a string before it enters the store.
+    return Array.isArray(data.online) ? data.online.map(String) : [];
   } catch {
     return [];
   }
 }
 
 export default function PresenceBridge() {
-  const myEmployeeId = useAuthStore((s) => s.user?.employee?.id || undefined);
+  const myEmployeeId = useAuthStore((s) => (s.user?.employee?.id != null ? String(s.user.employee.id) : undefined));
 
   useEffect(() => {
     const socketUrl = resolveSocketUrl();
@@ -94,33 +95,39 @@ export default function PresenceBridge() {
         if (myEmployeeId) usePresenceStore.getState().setOnline(myEmployeeId);
       });
 
-      /* ─── Canonical events ─── */
-      socket.on('presence:init', (employeeIds: string[]) => {
+      /* ─── Canonical events (ids normalized to strings on arrival) ─── */
+      const applySnapshot = (employeeIds: unknown) => {
         if (Array.isArray(employeeIds)) {
-          usePresenceStore.getState().applyList(employeeIds);
+          usePresenceStore.getState().applyList(employeeIds.map(String));
           // Self is definitionally online — own socket just connected.
           if (myEmployeeId) usePresenceStore.getState().setOnline(myEmployeeId);
         }
-      });
+      };
+
+      socket.on('presence:init', applySnapshot);
+      // ISSUE-1 — the spec-named sync event (same payload as presence:init).
+      socket.on('presence:sync', applySnapshot);
 
       socket.on('presence:update', (data: { userId?: string; status?: string }) => {
         if (!data || typeof data.userId !== 'string') return;
-        if (data.status === 'online') usePresenceStore.getState().setOnline(data.userId);
-        else if (data.status === 'offline') usePresenceStore.getState().setOffline(data.userId);
+        const id = String(data.userId);
+        if (data.status === 'online') usePresenceStore.getState().setOnline(id);
+        else if (data.status === 'offline') usePresenceStore.getState().setOffline(id);
       });
 
       /* ─── Legacy events (backward-compatible wire format) ─── */
+      /* ─── Legacy events (backward-compatible wire format) ─── */
       socket.on('online:list', (employeeIds: string[]) => {
-        if (Array.isArray(employeeIds)) usePresenceStore.getState().applyList(employeeIds);
+        if (Array.isArray(employeeIds)) usePresenceStore.getState().applyList(employeeIds.map(String));
       });
 
       socket.on('user:online', (employeeId: string) => {
-        if (typeof employeeId === 'string') usePresenceStore.getState().setOnline(employeeId);
+        if (typeof employeeId === 'string') usePresenceStore.getState().setOnline(String(employeeId));
       });
 
       socket.on('user:offline', (data: string | { employeeId: string; lastSeenAt?: string }) => {
         const id = typeof data === 'string' ? data : data?.employeeId;
-        if (id) usePresenceStore.getState().setOffline(id);
+        if (id) usePresenceStore.getState().setOffline(String(id));
       });
     }
 

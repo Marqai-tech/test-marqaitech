@@ -5,6 +5,7 @@ import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
 import { verifyCallToken } from '@/lib/call-token';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 import {
   mintMiroTalkJoinUrl,
   joinUrlForClient,
@@ -112,7 +113,8 @@ export async function POST(request: NextRequest) {
     let meetingUrl: string | null = null;
     if (call.provider === 'mirotalksfu') {
       const miroRoom = roomNameFromMiroTalkUrl(call.meetingUrl) || claims.roomName;
-      const joinerName = `${employee.firstName} ${employee.lastName}`.trim() || claims.userName || 'Colleague';
+      // ISSUE-4 — canonical display name (helper first, token fallback).
+      const joinerName = getEmployeeDisplayName(employee) || claims.userName || 'Colleague';
       const rawJoin = await mintMiroTalkJoinUrl({
         room: miroRoom,
         name: joinerName,
@@ -186,7 +188,7 @@ export async function POST(request: NextRequest) {
         id: employee.id,
         firstName: employee.firstName,
         lastName: employee.lastName,
-        name: `${employee.firstName} ${employee.lastName}`.trim() || 'Colleague',
+        name: getEmployeeDisplayName(employee) || 'Colleague',
       },
       viewerId: employee.id,
     });

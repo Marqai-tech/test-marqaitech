@@ -20,10 +20,32 @@ import { registerIncomingCallPush } from '@/lib/push-client';
 import { usePresenceStore } from '@/store/presenceStore';
 import { ChatAvatar, chatAvatarSrc } from '@/components/collaboration/ChatAvatar';
 import { useChatRealtime } from '@/lib/chat-realtime-client';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 
 function getAuthHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+}
+
+/* ─── ISSUE-3 — deterministic Socket.io typing room keys ───
+   1-on-1:  `dm_${[String(userA), String(userB)].sort().join('_')}`
+   group:   `group_${String(groupId)}`
+   Both ends derive the IDENTICAL key with zero server lookups, so a typing
+   event typed by the sender is always routed into the exact room the
+   receiver explicitly joined (`chat:join_room`) — including reconnects.
+   The legacy conversation id still rides along so the server registry and
+   the message-send auto-clear keep working. */
+function dmTypingRoomKey(userA: string | null | undefined, userB: string | null | undefined): string {
+  return `dm_${[String(userA || ''), String(userB || '')].sort().join('_')}`;
+}
+function typingRoomKeyFor(
+  room: { roomType: string; id: string; members: Array<{ userId: string }> } | null,
+  myEmployeeId: string,
+): string {
+  if (!room) return '';
+  if (room.roomType !== 'direct') return `group_${String(room.id || '')}`;
+  const other = room.members.find(m => String(m.userId) !== String(myEmployeeId));
+  return dmTypingRoomKey(myEmployeeId, other?.userId);
 }
 
 /* ── Types ── */
@@ -415,6 +437,9 @@ export default function ChatPage() {
   // Room-keyed so switching conversations can never leak a stale bubble
   // (render filters by the open conversation — no reset effect needed).
   const [typingUsers, setTypingUsers] = useState<Map<string, string>>(new Map());
+  // ISSUE-3 — the DETERMINISTIC typing room key of the open conversation
+  // (dm_<sorted-ids> / group_<id>); guards incoming chat:typing events.
+  const typingRoomKeyRef = useRef<string>('');
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Per-user staleness guard — a typer whose browser dies without a stop
   // event is dropped after 6s instead of sticking on screen forever.
@@ -465,7 +490,16 @@ export default function ChatPage() {
   // overlay UI + the MiroTalk iframe via authenticated join URLs minted
   // server-side — client-side room names are never trusted.
   const fetchCallsRef = useRef<(roomId: string) => Promise<void>>(async () => {});
-  const myDisplayName = user?.name || (user?.employee ? `${user.employee.firstName} ${user.employee.lastName}`.trim() : '') || 'Me';
+  // ISSUE-4 — one canonical display-name helper for the self tile, the
+  // typing indicator and every outgoing call payload.
+  const myDisplayName =
+    getEmployeeDisplayName({
+      fullName: user?.name || null,
+      firstName: user?.employee?.firstName ?? null,
+      lastName: user?.employee?.lastName ?? null,
+      name: user?.name || null,
+      email: user?.email || null,
+    }) || 'Me';
   // Chat identity — prefer the server-derived viewerId returned by the chat
   // APIs (resolved from the JWT's employee record, so it is authoritative).
   // Falling back to user.employee.id, then user.id. Without this, a missing
@@ -616,8 +650,17 @@ export default function ChatPage() {
     // service broadcasts isTyping:false when the typer sends a message,
     // goes silent for 8s, or disconnects. The bubble can never stick.
     onChatTyping: (data) => {
-      if (!data || data.userId === myEmployeeId) return;
-      const key = `${data.conversationId}:${data.userId}`;
+      if (!data || String(data.userId) === String(myEmployeeId)) return;
+      // ISSUE-3 — accept BOTH shapes: the deterministic roomKey events AND
+      // the legacy conversationId events; guard to the OPEN conversation.
+      const currentKey = typingRoomKeyRef.current;
+      const currentRoomId = selectedRoomRef.current?.id || '';
+      if (data.roomKey) {
+        if (!currentKey || data.roomKey !== currentKey) return;
+      } else if (data.conversationId && currentRoomId && data.conversationId !== currentRoomId) {
+        return;
+      }
+      const key = `${data.roomKey || data.conversationId}:${data.userId}`;
       if (data.isTyping) {
         const member = selectedRoomRef.current?.members.find(m => m.userId === data.userId);
         const name = data.userName?.trim()
@@ -671,7 +714,12 @@ export default function ChatPage() {
    *  Defined after the realtime hook — it reads its connection state. */
   const stopOwnTyping = useCallback((roomId: string) => {
     if (!roomId) return;
-    if (realtime.isConnected) realtime.sendChatTyping(roomId, myDisplayName, false);
+    // ISSUE-3 — stop on BOTH channels (deterministic key + legacy id).
+    if (realtime.isConnected) {
+      const roomKey = typingRoomKeyRef.current
+        || typingRoomKeyFor(selectedRoomRef.current, myEmployeeIdRef.current);
+      realtime.sendChatTyping(roomId, myDisplayName, false, roomKey || undefined);
+    }
     if (typingTimeoutRef.current) { clearTimeout(typingTimeoutRef.current); typingTimeoutRef.current = null; }
   }, [realtime.isConnected, realtime.sendChatTyping, myDisplayName]);
 
@@ -679,8 +727,19 @@ export default function ChatPage() {
   useEffect(() => {
     if (selectedRoom && realtime.isConnected) {
       realtime.joinRoom(selectedRoom.id);
+      // ISSUE-3 — ALSO join the DETERMINISTIC typing room. Re-asserted on
+      // every socket (re)connect and every room switch, so membership in
+      // `dm_<sorted-ids>` / `group_<id>` never lapses after a network blip.
+      const roomKey = typingRoomKeyFor(selectedRoom, myEmployeeIdRef.current);
+      typingRoomKeyRef.current = roomKey;
+      if (roomKey) realtime.joinChatRoom(roomKey);
+      // A fresh conversation must not inherit the previous room's indicator
+      // (deferred microtask — never a synchronous setState in the effect).
+      queueMicrotask(() => setTypingUsers(new Map()));
+    } else if (!selectedRoom) {
+      typingRoomKeyRef.current = '';
     }
-  }, [selectedRoom, realtime.isConnected]);
+  }, [selectedRoom, realtime.isConnected, realtime.joinRoom, realtime.joinChatRoom]);
 
   // ─── Fetch Chat Rooms ──────────────────────────
   const fetchRooms = useCallback(async () => {
@@ -2555,10 +2614,14 @@ export default function ChatPage() {
                       setNewMessage(e.target.value);
                       if (selectedRoom && realtime.isConnected) {
                         // Spec: emit chat:typing (isTyping true) on change with
-                        // a 2000ms debounced stop when typing pauses.
-                        realtime.sendChatTyping(selectedRoom.id, myDisplayName, true);
+                        // a 2000ms debounced stop when typing pauses. Rides the
+                        // DETERMINISTIC room key (dm_/group_) with the legacy
+                        // conversation id alongside (server registry + send-clear).
+                        const roomKey = typingRoomKeyFor(selectedRoom, myEmployeeIdRef.current)
+                          || typingRoomKeyRef.current;
+                        realtime.sendChatTyping(selectedRoom.id, myDisplayName, true, roomKey || undefined);
                         if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-                        typingTimeoutRef.current = setTimeout(() => { realtime.sendChatTyping(selectedRoom.id, myDisplayName, false); }, 2000);
+                        typingTimeoutRef.current = setTimeout(() => { realtime.sendChatTyping(selectedRoom.id, myDisplayName, false, roomKey || undefined); }, 2000);
                       }
                     }}
                     onKeyDown={e => {

@@ -27,8 +27,12 @@ interface PresenceDotProps {
 }
 
 export function PresenceDot({ employeeId, children, sizeClass = 'h-3 w-3', online, title }: PresenceDotProps) {
+  // ISSUE-1 — same String() normalization as the store/backend keys, so the
+  // dot matches the global online Set regardless of the id field the caller
+  // passes (employee.id / user_id / employee_id all resolve identically).
   // Subscribe per-employee so only affected dots re-render on a flip.
-  const storeOnline = usePresenceStore((s) => (employeeId ? Boolean(s.online[employeeId]) : false));
+  const normalizedId = employeeId != null ? String(employeeId) : '';
+  const storeOnline = usePresenceStore((s) => (normalizedId ? Boolean(s.online[normalizedId]) : false));
   const isOnline = online === undefined ? storeOnline : online;
 
   return (

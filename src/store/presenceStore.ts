@@ -31,29 +31,40 @@ interface PresenceState {
   count: () => number;
 }
 
+/** ISSUE-1 — the ONE normalization point: every id entering (or leaving)
+ *  the store becomes a strict string, so `String(employee.id)` on the
+ *  backend, the socket wire and every avatar selector always match — even
+ *  when a payload sneaks in a numeric id from a legacy caller. */
+function normId(id: unknown): string {
+  return typeof id === 'string' ? id : id == null ? '' : String(id);
+}
+
 export const usePresenceStore = create<PresenceState>((set, get) => ({
   online: {},
   applyList: (employeeIds) => {
     const next: Record<string, true> = {};
-    for (const id of employeeIds) {
+    for (const raw of employeeIds) {
+      const id = normId(raw);
       if (id) next[id] = true;
     }
     set({ online: next });
   },
   setOnline: (employeeId) => {
-    if (!employeeId) return;
-    set((prev) => (prev.online[employeeId] ? prev : { online: { ...prev.online, [employeeId]: true } }));
+    const id = normId(employeeId);
+    if (!id) return;
+    set((prev) => (prev.online[id] ? prev : { online: { ...prev.online, [id]: true } }));
   },
   setOffline: (employeeId) => {
-    if (!employeeId) return;
+    const id = normId(employeeId);
+    if (!id) return;
     set((prev) => {
-      if (!prev.online[employeeId]) return prev;
+      if (!prev.online[id]) return prev;
       const next = { ...prev.online };
-      delete next[employeeId];
+      delete next[id];
       return { online: next };
     });
   },
-  isOnline: (employeeId) => Boolean(employeeId && get().online[employeeId]),
+  isOnline: (employeeId) => Boolean(employeeId && get().online[normId(employeeId)]),
   count: () => Object.keys(get().online).length,
 }));
 

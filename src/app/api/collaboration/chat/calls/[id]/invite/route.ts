@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
 import { sendIncomingCallPush } from '@/lib/web-push';
 import { mintCallToken, callJoinUrl } from '@/lib/call-token';
@@ -116,7 +117,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       ? (roomNameFromMiroTalkUrl(call.meetingUrl) || roomNameForCall(call.id, isGroupish))
       : null;
 
-    const inviterName = `${inviter.firstName} ${inviter.lastName}`.trim() || 'Colleague';
+    // ISSUE-4 — canonical display names for ring modal + push title.
+    const inviterName = getEmployeeDisplayName(inviter) || 'Colleague';
     const inviterAvatar = avatarRef(inviter.avatar, inviter.id, request.url).url;
     const nowIso = new Date().toISOString();
 
@@ -128,7 +130,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           const callToken = await mintCallToken({
             userId: invitee.userId,
             employeeId: invitee.id,
-            userName: `${invitee.firstName} ${invitee.lastName}`.trim() || 'Colleague',
+            userName: getEmployeeDisplayName(invitee) || 'Colleague',
             userEmail: invitee.email,
             avatar: avatarRef(invitee.avatar, invitee.id, request.url).url,
             callId: call.id,

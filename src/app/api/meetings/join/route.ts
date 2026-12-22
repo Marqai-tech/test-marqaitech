@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { ONB2_HR_ADMIN_ROLES } from '@/lib/onboarding2';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 
 /**
  * POST /api/meetings/join — resolve a native WebRTC meeting room by code.
@@ -124,7 +125,8 @@ export async function POST(request: NextRequest) {
       callId: call.id,
       callType: call.callType,
       presenter,
-      name: `${employee.firstName} ${employee.lastName}`.trim() || 'Colleague',
+      // ISSUE-4 — canonical display name (never "Colleague"/email/raw id).
+      name: getEmployeeDisplayName(employee) || 'Colleague',
       email: employee.email || null,
     });
   } catch (err) {

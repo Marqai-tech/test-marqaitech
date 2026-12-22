@@ -5,6 +5,7 @@ import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { broadcastCallEvent } from '@/lib/call-broadcast';
 import { sendIncomingCallPush } from '@/lib/web-push';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 import { mintCallToken, callJoinUrl } from '@/lib/call-token';
 import {
   mintMiroTalkJoinUrl,
@@ -112,7 +113,10 @@ export async function POST(request: NextRequest) {
       data: { status: 'missed', endedAt: new Date() },
     }).catch(() => null);
 
-    const callerName = `${caller.firstName} ${caller.lastName}`.trim() || 'Colleague';
+    // ISSUE-4 — one canonical display-name helper everywhere (MiroTalk
+    // tiles, callToken payloads, push titles, modals). Never an email,
+    // raw id or "Guest".
+    const callerName = getEmployeeDisplayName(caller) || 'Colleague';
     const callerAvatar = avatarRef(caller.avatar, caller.id, request.url).url;
 
     /* ── Engine selection ──
@@ -199,7 +203,7 @@ export async function POST(request: NextRequest) {
           const callToken = await mintCallToken({
             userId: callee.userId,
             employeeId: callee.id,
-            userName: `${callee.firstName} ${callee.lastName}`.trim() || 'Colleague',
+            userName: getEmployeeDisplayName(callee) || 'Colleague',
             userEmail: callee.email,
             avatar: avatarRef(callee.avatar, callee.id, request.url).url,
             callId: call.id,

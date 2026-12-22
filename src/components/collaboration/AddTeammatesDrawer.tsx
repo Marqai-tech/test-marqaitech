@@ -26,6 +26,7 @@ import toast from 'react-hot-toast';
 import { getAuthHeaders } from '@/lib/token-storage';
 import { usePresenceStore } from '@/store/presenceStore';
 import { PresenceDot } from '@/components/presence/PresenceDot';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 
 export interface DrawerEmployee {
   id: string;
@@ -120,7 +121,8 @@ export function AddTeammatesDrawer({ open, onClose, callId, callType, participan
 
   if (!open) return null;
 
-  const nameOf = (e: DrawerEmployee) => `${e.firstName || ''} ${e.lastName || ''}`.trim() || 'Teammate';
+  // ISSUE-4 — canonical display-name helper (safe against emails/ids).
+  const nameOf = (e: DrawerEmployee) => getEmployeeDisplayName(e) || 'Teammate';
 
   return (
     <div className="fixed inset-0 z-[110]" role="dialog" aria-label="Add teammates to this call">

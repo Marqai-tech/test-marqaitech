@@ -33,8 +33,11 @@ interface AvatarUpdateEvent {
 }
 
 interface ChatTypingEvent {
-  /** Conversation (chat room) id the typing is happening in. */
-  conversationId: string;
+  /** Conversation (chat room) id the typing is happening in (legacy shape). */
+  conversationId?: string;
+  /** ISSUE-3 — deterministic room key (`dm_<sorted-ids>` / `group_<id>`)
+   *  when the event was emitted on the keyed channel. */
+  roomKey?: string;
   /** Employee.id of the person typing. */
   userId: string;
   /** Display name resolved client-side by the emitter (server relays it). */
@@ -292,9 +295,27 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
   }, []);
 
   /** CANONICAL typing emitter (`chat:typing`) — carries the display name so
-   *  receivers render “Rahul is typing…” without an extra lookup. */
-  const sendChatTyping = useCallback((conversationId: string, userName: string, isTyping: boolean) => {
-    socketRef.current?.emit('chat:typing', { conversationId, userName, isTyping });
+   *  receivers render “Rahul is typing…” without an extra lookup.
+   *  ISSUE-3 — when `roomKey` is provided (deterministic dm_/group_ key),
+   *  the event rides the explicit `chat:join_room` channel instead of the
+   *  legacy per-conversation `room:<id>` room; BOTH identifiers are sent so
+   *  the server registry + message-send auto-clear keep working. */
+  const sendChatTyping = useCallback(
+    (conversationId: string, userName: string, isTyping: boolean, roomKey?: string) => {
+      if (roomKey) {
+        socketRef.current?.emit('chat:typing', { roomKey, conversationId, userName, isTyping });
+      } else {
+        socketRef.current?.emit('chat:typing', { conversationId, userName, isTyping });
+      }
+    },
+    [],
+  );
+
+  /** ISSUE-3 — explicitly join the DETERMINISTIC typing room. Called on
+   *  conversation open AND on every socket (re)connect so membership in
+   *  `dm_<sorted-ids>` / `group_<id>` survives network blips. */
+  const joinChatRoom = useCallback((roomKey: string) => {
+    if (roomKey) socketRef.current?.emit('chat:join_room', { roomKey });
   }, []);
 
   const sendMessageRead = useCallback((roomId: string, messageIds: string[]) => {
@@ -348,6 +369,7 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     isConnected,
     joinRoom,
     leaveRoom,
+    joinChatRoom,
     sendTypingStart,
     sendTypingStop,
     sendChatTyping,

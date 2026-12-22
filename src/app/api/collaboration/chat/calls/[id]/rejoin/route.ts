@@ -4,6 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureChatSchema } from '@/lib/chat-schema';
 import { avatarRef } from '@/lib/chat-avatar';
 import { ONB2_HR_ADMIN_ROLES } from '@/lib/onboarding2';
+import { getEmployeeDisplayName } from '@/lib/display-name';
 import {
   mintMiroTalkJoinUrl,
   mirotalkConfigured,
@@ -100,7 +101,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       const role = String(decoded.role || '').toLowerCase();
       const isHrAdmin = ONB2_HR_ADMIN_ROLES.map(r => r.toLowerCase()).includes(role);
-      const rejoinerName = `${rejoiner.firstName} ${rejoiner.lastName}`.trim() || 'Colleague';
+      // ISSUE-4 — canonical display name on every MiroTalk video tile.
+      const rejoinerName = getEmployeeDisplayName(rejoiner) || 'Colleague';
       joinUrl = await mintMiroTalkJoinUrl({
         room: miroRoom,
         name: rejoinerName,

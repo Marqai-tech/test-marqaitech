@@ -104,24 +104,23 @@ async function verifyToken(token: string, handshakeEmployeeId?: string): Promise
   }
 }
 
-function markOnline(employeeId: string, socketId: string) {
-  const wasOffline = !onlineUsers.has(employeeId) || onlineUsers.get(employeeId)!.size === 0;
+function markOnline(rawEmployeeId: string, socketId: string) {
+  // ISSUE-1 — every key entering the map is normalized once, here.
+  const employeeId = String(rawEmployeeId);
   if (!onlineUsers.has(employeeId)) {
     onlineUsers.set(employeeId, new Set());
   }
   onlineUsers.get(employeeId)!.add(socketId);
-  // Presence transition semantics — broadcast only when the user's FIRST
-  // tab/device connects (0 → 1), not on every tab. Two event names are
-  // emitted for the same fact:
-  //   `user:online`     — legacy wire format (plain employeeId string)
-  //   `presence:update` — canonical { userId, status } object
+  // Legacy wire format (plain employeeId string) stays transition-only so
+  // listeners can distinguish "went online" from "another tab connected".
+  const wasOffline = !onlineUsers.has(employeeId) || onlineUsers.get(employeeId)!.size === 1;
   if (wasOffline) {
     io.emit('user:online', employeeId);
-    io.emit('presence:update', { userId: employeeId, status: 'online' });
   }
 }
 
-function markOffline(employeeId: string, socketId: string) {
+function markOffline(rawEmployeeId: string, socketId: string) {
+  const employeeId = String(rawEmployeeId);
   const sockets = onlineUsers.get(employeeId);
   if (sockets) {
     sockets.delete(socketId);
@@ -142,8 +141,8 @@ function isOnline(employeeId: string): boolean {
   return !!sockets && sockets.size > 0;
 }
 
-function emitToUser(employeeId: string, event: string, data: unknown) {
-  const sockets = onlineUsers.get(employeeId);
+function emitToUser(rawEmployeeId: string, event: string, data: unknown) {
+  const sockets = onlineUsers.get(String(rawEmployeeId));
   if (sockets) {
     for (const socketId of sockets) {
       io.to(socketId).emit(event, data);
@@ -254,20 +253,23 @@ io.use(async (socket: Socket, next) => {
 
 io.on('connection', (socket: Socket) => {
   const auth = socket.data as UserAuth;
-  const myEmployeeId = auth.employeeId;
+  // ISSUE-1 — the connection identity is normalized exactly like the map keys.
+  const myEmployeeId = String(auth.employeeId);
 
   // ─── Presence: mark online ───
   markOnline(myEmployeeId, socket.id);
-  // Send the FULL array of currently-online employeeIds to the newly connected
-  // user so their UI immediately shows everyone who is online — INCLUDING
-  // themselves (their own socket was added above). Two event names:
-  //   `online:list`    — legacy wire format (plain array)
-  //   `presence:init`  — canonical initial snapshot
-  const onlineList = Array.from(onlineUsers.keys());
+  // ISSUE-1 — the FULL snapshot of currently-online ids (ALL strings), sent
+  // to the newly connected socket under BOTH the canonical and the spec
+  // event names. It includes SELF (the socket above was added first).
+  const onlineList = Array.from(onlineUsers.keys()).map(String);
   socket.emit('online:list', onlineList);
   socket.emit('presence:init', onlineList);
-  // NOTE: the user:online / presence:update broadcasts live inside markOnline()
-  // — they fire ONLY on the 0 → 1 transition (first tab/device), not per tab.
+  socket.emit('presence:sync', onlineList);
+  // ISSUE-1 — EVERY successful connect re-asserts this user as online to ALL
+  // connected sockets (io.emit). Clients apply it idempotently, so this
+  // heals any missed/dropped update (mobile network flap, desktop sleep)
+  // without depending on transition-only semantics.
+  io.emit('presence:update', { userId: myEmployeeId, status: 'online' });
   console.log(`[chat-realtime] User connected: ${myEmployeeId} (${onlineUsers.size} online)`);
 
   // ─── Join a chat room ───
@@ -281,14 +283,31 @@ io.on('connection', (socket: Socket) => {
     socket.leave(`room:${roomId}`);
   });
 
+  // ═══ ISSUE-3 — deterministic typing rooms ═══
+  // Room keys are computed CLIENT-SIDE with one deterministic rule:
+  //   1-on-1:  `dm_${[String(userA), String(userB)].sort().join('_')}`
+  //   group:   `group_${String(groupId)}`
+  // Both sides derive the SAME key without any server lookup; the explicit
+  // `chat:join_room` makes membership survive reconnects.
+  socket.on('chat:join_room', (data: { roomKey?: string } | string) => {
+    const roomKey = typeof data === 'string' ? data : data?.roomKey;
+    if (!roomKey || typeof roomKey !== 'string') return;
+    socket.join(roomKey.slice(0, 160));
+  });
+
   // ─── Typing indicator ───
-  // CANONICAL (`chat:typing`) — { conversationId, userId, userName, isTyping }.
-  // Broadcast to everyone else in that chat room; the server ALSO tracks the
-  // state so a send / silence / disconnect clears it automatically.
-  socket.on('chat:typing', (data: { conversationId?: string; userId?: string; userName?: string; isTyping?: boolean }) => {
-    const conversationId = typeof data?.conversationId === 'string' ? data.conversationId.slice(0, 128) : '';
+  // CANONICAL (`chat:typing`) — keyed either by the DETERMINISTIC roomKey
+  // (dm_/group_, preferred) or the legacy conversationId. Broadcast to
+  // everyone else in that room; the server ALSO tracks the state so a
+  // silence / disconnect clears it automatically (8s auto-expiry below;
+  // clients additionally stop on send, covering the send case for the
+  // roomKey shape, which the /broadcast path cannot derive server-side).
+  socket.on('chat:typing', (data: { roomKey?: string; conversationId?: string; userId?: string; userName?: string; isTyping?: boolean }) => {
+    const roomKey = typeof data?.roomKey === 'string' && data.roomKey ? data.roomKey.slice(0, 128) : '';
+    const conversationId = roomKey || (typeof data?.conversationId === 'string' ? data.conversationId.slice(0, 128) : '');
     if (!conversationId) return;
-    // A socket may only type AS its own authenticated identity.
+    // A socket may only type AS its own authenticated identity (ISSUE-1:
+    // normalized to a string, exactly like the presence keys).
     const userId = myEmployeeId;
     const userName = typeof data?.userName === 'string' ? data.userName.slice(0, 120) : '';
     const isTyping = data?.isTyping === true;
@@ -297,7 +316,13 @@ io.on('connection', (socket: Socket) => {
     } else {
       clearTyping(conversationId, userId, { broadcast: false });
     }
-    socket.to(`room:${conversationId}`).emit('chat:typing', { conversationId, userId, userName, isTyping });
+    // Broadcast target: the raw deterministic room key when given, else the
+    // legacy `room:<conversationId>` joined via room:join.
+    const target = roomKey || `room:${conversationId}`;
+    const payload = roomKey
+      ? { roomKey, userId, userName, isTyping }
+      : { conversationId, userId, userName, isTyping };
+    socket.to(target).emit('chat:typing', payload);
   });
 
   // LEGACY relay (older clients) — plain start/stop with employeeId only.
@@ -426,11 +451,16 @@ io.on('connection', (socket: Socket) => {
   // ─── Disconnect ───
   socket.on('disconnect', () => {
     markOffline(myEmployeeId, socket.id);
-    // Typing cleanup — sweep EVERY conversation this socket had joined so
-    // peers never see a stuck “typing…” bubble after a crash / kill / netdrop.
+    // Typing cleanup — sweep EVERY room this socket had joined (both the
+    // legacy `room:<conversationId>` shape AND the deterministic dm_/group_
+    // keys) so peers never see a stuck "typing…" bubble after a crash /
+    // kill / netdrop.
     for (const roomKey of socket.rooms) {
-      if (typeof roomKey === 'string' && roomKey.startsWith('room:')) {
+      if (typeof roomKey !== 'string') continue;
+      if (roomKey.startsWith('room:')) {
         clearTyping(roomKey.slice('room:'.length), myEmployeeId);
+      } else if (roomKey.startsWith('dm_') || roomKey.startsWith('group_')) {
+        clearTyping(roomKey, myEmployeeId);
       }
     }
     // End any active calls involving this user

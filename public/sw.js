@@ -241,7 +241,11 @@ async function showIncomingCallNotification(data) {
       { action: 'decline', title: 'Decline' },
     ],
   };
-  await self.registration.showNotification(`${callKind} — ${callerName}`, options);
+  // ISSUE-4 — Windows push title follows the enterprise convention:
+  // "Incoming Audio Call from <Full Name>" (callerName is produced by the
+  // backend's getEmployeeDisplayName helper — never an email or raw id).
+  const title = `Incoming ${callKind} from ${callerName}`;
+  await self.registration.showNotification(title, options);
 
   // Auto-dismiss after the ringing window unless already handled.
   const dismissAt = Date.now() + CALL_RING_WINDOW_MS + 2000;
