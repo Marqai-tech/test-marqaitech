@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import type { ReactNode, ChangeEvent } from 'react';
 import {
@@ -355,6 +355,17 @@ export default function OnboardingTrackerPage() {
   const [sel, setSel] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
+  // Anchor for the detail panel below the list — clicking an employee row
+  // scrolls down to their "Profile Sections" card.
+  const detailRef = useRef<HTMLDivElement | null>(null);
+  const selectAndScroll = (id: string) => {
+    setSel(id);
+    // Let React render the (re)mounted detail panel first, then scroll.
+    window.setTimeout(() => {
+      detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  };
+
   // Fetch joiners whenever refreshKey changes
   useEffect(() => {
     let cancelled = false;
@@ -563,7 +574,7 @@ export default function OnboardingTrackerPage() {
                     <tr
                       key={j.id}
                       className={`click ${sel === j.id ? 'sel' : ''}`}
-                      onClick={() => setSel(j.id)}
+                      onClick={() => selectAndScroll(j.id)}
                     >
                       <td>
                         <div className="row g10">
@@ -610,12 +621,14 @@ export default function OnboardingTrackerPage() {
       </Card>
 
       {J.id && (
-        <OnboardDetail
-          key={J.id + '-' + refreshKey}
-          joiner={J}
-          onRefresh={() => setRefreshKey((k) => k + 1)}
-          go={(p: string) => router.push(p)}
-        />
+        <div ref={detailRef} className="ot-detail-anchor">
+          <OnboardDetail
+            key={J.id + '-' + refreshKey}
+            joiner={J}
+            onRefresh={() => setRefreshKey((k) => k + 1)}
+            go={(p: string) => router.push(p)}
+          />
+        </div>
       )}
     </div>
   );
@@ -853,7 +866,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         toast(`Failed: ${data.error || res.statusText}`, 'red');
         return;
       }
-      toast('Profile approved by HR (flag 1) — employee activated, ESS access enabled', 'green');
+      toast('Profile approved by HR — employee activated, ESS access enabled', 'green');
       onRefresh();
       setDetail(null);
       setActivation(null);
@@ -976,7 +989,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                 disabled={actionLoading}
                 onClick={approveAndActivate}
               >
-                Approve &amp; Activate (flag 0 → 1)
+                Active
               </Btn>
             )}
             <Btn

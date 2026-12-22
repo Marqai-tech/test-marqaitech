@@ -671,3 +671,8 @@ fieldset.xf.off .inp,fieldset.xf.off .locked{background:#f3f5f4}
 .ph-cmp-c img,.ph-cmp-c .av{width:84px;height:84px;border-radius:22px;object-fit:cover;border:3px solid #eef2f0}
 .ph-lbl{font-size:10.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.04em}
 .pend-chip{position:absolute;left:50%;bottom:-10px;transform:translateX(-50%);white-space:nowrap;display:inline-flex;align-items:center;gap:4px;background:#fffbeb;color:#b45309;border:1px solid #fde68a;font-size:10px;font-weight:700;padding:3px 9px;border-radius:20px;box-shadow:0 4px 10px -6px #0003}
+
+/* Onboarding tracker: anchor for the detail panel below the list — when an
+   employee row is clicked the page scrolls here (scrollIntoView). Keep the
+   card top clear of the sticky dashboard topbar (56px) + breathing room. */
+.ot-detail-anchor{scroll-margin-top:72px}
