@@ -528,63 +528,7 @@ export const navSections: NavSection[] = [
     ],
   },
 
-  // ─── 8. ONBOARDING MODULE ───
-  // Reports / Settings → dashboardTabs
-  {
-    key: 'onboarding',
-    label: 'Onboarding',
-    sectionIcon: FiUserPlus,
-    sectionColor: C.onboarding,
-    description: 'New hire onboarding & induction',
-    dashboardTabs: [
-      { label: 'Overview', key: 'overview', icon: <FiGrid className="w-4 h-4" /> },
-      { label: 'Reports', key: 'reports', icon: <FiFileText className="w-4 h-4" />, isNew: true },
-      { label: 'Settings', key: 'settings', icon: <FiSettings className="w-4 h-4" />, isNew: true },
-    ],
-    items: [
-      { label: 'Onboarding Dashboard', href: '/onboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Self-service (BRD §9.4 / §9.6) — no moduleKey so the module gate
-      // doesn't hide them for self-service roles; APIs scope rows server-side.
-      { label: 'My Onboarding', href: '/onboarding/my', icon: <FiUserCheck className="w-4 h-4" />, roles: ['employee', 'finance', 'it_admin'], isNew: true },
-      { label: 'New Hire IT Provisioning', href: '/it-admin/provisioning', icon: <FiMonitor className="w-4 h-4" />, roles: ['it_admin'], isNew: true },
-
-      // ── Candidate Onboarding ──
-      { label: 'Candidate Onboarding', href: '#candidate-onboarding-divider', icon: <FiUserPlus className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Employee Onboarding List', href: '/onboarding/list', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'BGV Cases', href: '/onboarding/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Joining & provisioning ──
-      { label: 'Joining & provisioning', href: '#joining-provisioning-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Joining Documents', href: '/onboarding/joining-documents', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Assets & IT', href: '/onboarding/assets', icon: <FiMonitor className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── People & content ──
-      { label: 'People & content', href: '#people-content-divider', icon: <FiHeart className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Manager & Buddy', href: '/onboarding/manager-buddy', icon: <FiHeart className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Training', href: '/onboarding/training', icon: <FiBookOpen className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Policies', href: '/onboarding/policies', icon: <FiCheckCircle className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Journey ──
-      { label: 'Journey', href: '#journey-divider', icon: <FiCalendar className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Follow-ups', href: '/onboarding/follow-ups', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Tasks ──
-      { label: 'Tasks', href: '#tasks-divider', icon: <FiCheckSquare className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Onboarding Tasks', href: '/onboarding/tasks', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Onboarding Templates', href: '/onboarding/templates', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Settings ──
-      { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Onboarding Settings', href: '/onboarding/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Reports ──
-      { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Onboarding Reports', href: '/onboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-    ],
-  },
-
-  // ─── 9. PREBOARDING MODULE ───
+  // ─── 8. PREBOARDING MODULE ───
   // Reports → dashboardTabs
   {
     key: 'preboarding',
@@ -614,38 +558,18 @@ export const navSections: NavSection[] = [
     ],
   },
 
-  // ─── 9b. VENDOR MANAGEMENT MODULE (BGV vendors — separate module per BRD) ───
-  // HR-side management of background-verification vendor companies,
-  // their portal users (invites/passwords) and BGV request tracking.
-  {
-    key: 'vendor-management',
-    label: 'Vendor Management',
-    sectionIcon: FiShield,
-    sectionColor: C.onboarding,
-    description: 'BGV vendor partners, portal users & verification tracking',
-    items: [
-      { label: 'Vendor Management Dashboard', href: '/vendor-management', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-
-      // ── Vendors ──
-      { label: 'Vendors', href: '#vm-vendors-divider', icon: <FiShield className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'BGV Vendors', href: '/vendor-management/vendors', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'BGV Requests', href: '/vendor-management/requests', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-    ],
-  },
-
-  // ─── 9c. GENSPARK ONBOARDING MODULE (standalone app ported 1:1 from the
-  // approved Genspark prototype "On-boarding module workflow and UI design
-  // request" — Admin View (Dashboard, Start Onboarding, Onboarding List,
-  // Documents & BGV, Assets & IT, Payroll Setup, Task Management, Policy
-  // Acknowledgement, Training & Induction, Manager & Buddy, Follow-up
-  // Reviews, Templates, Reports, Settings) + Employee (New Joiner) portal
-  // in one self-contained shell with its own sidebar & topbar.) ───
+  // ─── 9. ONBOARDING MODULE (the single onboarding module — Admin View:
+  // Dashboard, Start Onboarding, Onboarding List, Documents & BGV, Assets
+  // & IT, Payroll Setup, Task Management, Policy Acknowledgement, Training
+  // & Induction, Manager & Buddy, Follow-up Reviews, Templates, Reports,
+  // Settings) + Employee (New Joiner) portal in one self-contained shell
+  // with its own sidebar & topbar.) ───
   {
     key: 'genspark-onboarding',
-    label: 'Genspark Onboarding',
+    label: 'Onboarding',
     sectionIcon: FiUserCheck,
     sectionColor: C.onboarding,
-    description: 'Full onboarding module — complete Genspark prototype with Admin & Employee views',
+    description: 'Full onboarding module — Admin & Employee portal in one shell',
     items: [
       { label: "Preboarding", href: "/genspark-onboarding?tab=pre-dashboard", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding", children: [
         { label: "Dashboard", href: "/genspark-onboarding?tab=pre-dashboard", icon: <FiGrid className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
@@ -672,6 +596,25 @@ export const navSections: NavSection[] = [
         { label: "Reports", href: "/genspark-onboarding?tab=reports", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Settings", href: "/genspark-onboarding?tab=settings", icon: <FiSettings className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
       ] },
+    ],
+  },
+
+  // ─── 9b. VENDOR MANAGEMENT MODULE (BGV vendors — separate module per BRD) ───
+  // HR-side management of background-verification vendor companies,
+  // their portal users (invites/passwords) and BGV request tracking.
+  {
+    key: 'vendor-management',
+    label: 'Vendor Management',
+    sectionIcon: FiShield,
+    sectionColor: C.onboarding,
+    description: 'BGV vendor partners, portal users & verification tracking',
+    items: [
+      { label: 'Vendor Management Dashboard', href: '/vendor-management', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+
+      // ── Vendors ──
+      { label: 'Vendors', href: '#vm-vendors-divider', icon: <FiShield className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
+      { label: 'BGV Vendors', href: '/vendor-management/vendors', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+      { label: 'BGV Requests', href: '/vendor-management/requests', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
     ],
   },
 
@@ -1150,9 +1093,9 @@ export const MODULE_GROUPS: ModuleGroup[] = [
   },
   {
     groupLabel: 'Talent',
-    groupDescription: 'Recruitment, onboarding, preboarding, vendor mgmt & learning',
+    groupDescription: 'Onboarding, preboarding, recruitment, vendor mgmt & learning',
     groupIcon: FiUserPlus,
-    sections: navSections.filter(s => ['recruitment', 'onboarding', 'genspark-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
+    sections: navSections.filter(s => ['recruitment', 'genspark-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
   },
   {
     groupLabel: 'Operations',

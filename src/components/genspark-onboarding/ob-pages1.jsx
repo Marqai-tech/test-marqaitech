@@ -207,7 +207,6 @@ function AddJoinerModal({ onClose }) {
       <Field label="Designation" req err={e.title}><Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} placeholder="e.g. Software Engineer" /></Field>
       <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>
       <Field label="Employment Type" req><Sel value={f.type} onChange={v => u('type', v)} options={EMP_TYPES} /></Field>
-      <Field label="Company / Legal Entity" req><Sel value={f.company} onChange={v => u('company', v)} options={COMPANIES} /></Field>
       <Field label="Annual CTC (₹)"><Inp value={f.ctc} onChange={x => u('ctc', x.target.value.replace(/\D/g, ''))} placeholder="e.g. 1200000" /></Field>
     </div>
   </Modal>;
@@ -221,13 +220,6 @@ function StartWizard({ s, cand, onCancel, onDone }) {
   const mgrs = (s.sync?.managers?.length ? s.sync.managers : PEOPLE.managers.map(m => ({ name: m.name, departmentName: m.dept, title: m.title, isHead: false })));
   const liveEmps = s.sync?.employees || [];
   const liveDesigs = s.sync?.designations || [];
-  const desigOpts = (f.dept && liveDesigs.length ? liveDesigs.filter(x => x.departmentId && liveEmps.find(e => e.id && e.departmentName === f.dept && e.departmentId === x.departmentId)) : []).map(x => x.title);
-  const deptDesigs = (s.sync?.designations || []).filter(x => {
-    if (!f.dept) return false;
-    const deptRow = (s.sync?.departmentsFull || []).find(d => d.name === f.dept);
-    return deptRow ? x.departmentId === deptRow.id : true;
-  }).map(x => x.title);
-  const desigList = [...new Set([...(deptDesigs.length ? deptDesigs : desigOpts)])].filter(Boolean);
   const reqOpts = (s.sync?.requisitions || []).map(r => ({ value: r.code, label: `${r.code} — ${r.designation || r.department}${r.openings ? ` · ${r.openings} opening${r.openings > 1 ? 's' : ''}` : ''}` }));
   const hrOpts = (s.sync?.hrTeam?.length ? s.sync.hrTeam.map(h => h.name) : PEOPLE.hr);
   const itOpts = (s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it);
@@ -243,6 +235,14 @@ function StartWizard({ s, cand, onCancel, onDone }) {
   }));
   const [e, setE] = useState({});
   const u = (k, v) => { setF(p => ({ ...p, [k]: v })); setE(p => ({ ...p, [k]: '' })); };
+  // Designation options for the joiner's department (live masters, dept-scoped)
+  const desigOpts = (f.dept && liveDesigs.length ? liveDesigs.filter(x => x.departmentId && liveEmps.find(e2 => e2.id && e2.departmentName === f.dept && e2.departmentId === x.departmentId)) : []).map(x => x.title);
+  const deptDesigs = (s.sync?.designations || []).filter(x => {
+    if (!f.dept) return false;
+    const deptRow = (s.sync?.departmentsFull || []).find(d => d.name === f.dept);
+    return deptRow ? x.departmentId === deptRow.id : true;
+  }).map(x => x.title);
+  const desigList = [...new Set([...(deptDesigs.length ? deptDesigs : desigOpts)])].filter(Boolean);
   const tpl = s.templates.find(t => t.id === f.tpl);
   const setTpl = id => { const t = s.templates.find(x => x.id === id); setF(p => ({ ...p, tpl: id, duration: t.duration, docs: t.docs })); setE(p => ({ ...p, tpl: '' })); };
   useEffect(() => { if (f.dept && f.type && !f.tpl) { const t = pickTemplate(s.templates, f.dept, f.type); if (t) setTpl(t.id); } }, [f.dept, f.type]);
@@ -279,7 +279,6 @@ function StartWizard({ s, cand, onCancel, onDone }) {
             <Field label="Designation" req err={e.title} hint={desigList.length ? 'From Designation master' : ''}>{desigList.length ? <Sel value={f.title} bad={e.title} onChange={v => u('title', v)} options={desigList} placeholder="Select designation" /> : <Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} />}</Field>
             <Field label="Employment Type" req><Sel value={f.type} onChange={v => { u('type', v); setF(p => ({ ...p, tpl: '' })); }} options={EMP_TYPES} /></Field>
             <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>
-            <Field label="Company / Legal Entity" req><Sel value={f.company} onChange={v => u('company', v)} options={COMPANIES} /></Field>
             <Field label="Date of Joining" req err={e.doj} hint={f.doj && !e.doj ? `${diffDays(f.doj, TODAY)} days from today` : ''}><Inp type="date" value={f.doj} bad={e.doj} onChange={x => u('doj', x.target.value)} /></Field>
             <Field label="Official Email (to be created)" req err={e.workEmail} hint="HR suggests it here — the mailbox itself is created by IT"><Inp value={f.workEmail} bad={e.workEmail} onChange={x => u('workEmail', x.target.value.toLowerCase())} /></Field>
             <Field label="Annual CTC (₹)" hint="Carried to Payroll Setup"><Inp value={f.ctc} onChange={x => u('ctc', x.target.value.replace(/\D/g, ''))} /></Field>

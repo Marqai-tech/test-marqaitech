@@ -145,7 +145,7 @@ export async function PUT(req: NextRequest) {
       await db.setting.create({
         data: {
           tenantId, companyId: companyId ?? null, category: CATEGORY, key: KEY,
-          value: serialized, dataType: 'json', description: 'Genspark Onboarding start-approval workflow (dynamic tiers)',
+          value: serialized, dataType: 'json', description: 'Onboarding start-approval workflow (dynamic tiers)',
         },
       });
     }
