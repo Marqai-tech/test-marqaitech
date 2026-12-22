@@ -53,8 +53,8 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   // BUG-REC-NO-MODULES (QA 2026-12): 'recruiter' added — recruiters log in to
   // /dashboard (dashboardHrefForRole) and the Dashboard pinned item vanished
   // without this, leaving an empty sidebar with no navigation at all.
-  dashboard: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'recruiter'],
-  employees: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  dashboard: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'recruiter', 'it_admin'],
+  employees: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'it_admin'],
   company: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   recruitment: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'recruiter', 'recruiter_admin'],
   // BRD §3.1: IT Admin (IT provisioning / asset allocation) and Finance
@@ -79,7 +79,7 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   settings: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   docs: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   helpdesk: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
-  assets: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  assets: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'it_admin'],
   projects: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   invoices: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   expenses: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
@@ -94,9 +94,9 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   rbac: ['super_admin', 'tenant_admin', 'ceo'],
   workflows: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   timesheets: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
-  documents: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  documents: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'it_admin'],
   ai_assistant: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
-  notifications: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  notifications: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'it_admin', 'finance'],
   // Collaboration suite (Chat, Calls, Calendar, Email inbox, To Do, Notes,
   // Social Feed, File Manager, Kanban) is available to every role — employees
   // receive mirrored HR notification emails in the internal Email inbox.
@@ -184,6 +184,28 @@ export const ROLE_ACCESS_DETAILS: Record<string, {
   employee: {
     label: 'Employee',
     description: 'Self-service access — sees own records across employee, leave, attendance, payroll, performance, and travel modules. Can raise requests but cannot view other employees\' data.',
+    dashboardAccess: 'self',
+    employeeAccess: 'self',
+    reportAccess: 'self',
+    settingsAccess: 'none',
+  },
+  // 2026-12: first-class IT Admin — owns the IT suite (/it-admin console,
+  // devices, network, security, software, tickets) and new-hire provisioning.
+  // Needs company-wide employee visibility to allocate assets to joiners.
+  it_admin: {
+    label: 'IT Admin',
+    description: 'IT administration — manages the IT console (devices, network, security, software, tickets), allocates assets to new hires during onboarding, and resolves IT helpdesk tickets.',
+    dashboardAccess: 'self',
+    employeeAccess: 'all',
+    reportAccess: 'self',
+    settingsAccess: 'none',
+  },
+  // 2026-12: first-class Finance (self-service tier, distinct from Finance
+  // Manager) — finance-domain read access + expense submission + the BRD §9.3
+  // onboarding payroll setup queue.
+  finance: {
+    label: 'Finance',
+    description: 'Finance self-service — views payroll and salary structures, submits and tracks expenses and claims, and completes new-hire payroll setup during onboarding.',
     dashboardAccess: 'self',
     employeeAccess: 'self',
     reportAccess: 'self',
@@ -482,7 +504,9 @@ export function canAccessAIReports(role: string): boolean {
 export function canSeeAllEmployees(role: string): boolean {
   const r = (role || '').toLowerCase();
   if (SELF_SERVICE_ROLE_KEYS.includes(r)) return false;
-  return ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(r);
+  // 'it_admin' included — IT Admin needs company-wide employee visibility to
+  // allocate assets and resolve IT tickets (data scope is 'all' below).
+  return ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'it_admin'].includes(r);
 }
 
 /** Employee Settings / company mapping management — not employees or HR-only roles. */
@@ -510,8 +534,15 @@ export const LEGACY_ROLE_MAP: Record<string, string> = {
   hr_admin: 'admin',
   company_hr_admin: 'admin',
   finance_admin: 'admin',
+  // 2026-12: 'it_admin' is a FIRST-CLASS role now — do not collapse it to
+  // 'employee' here. The Sidebar/layout derive effective nav roles from this
+  // map; the old collapse hid the entire IT suite (/it-admin) from IT admins
+  // and locked them behind the self-service path guard.
+  it_admin: 'it_admin',
+  // 'finance' stays a self-service role BY DESIGN (SELF_SERVICE_ROLE_KEYS
+  // above): it rides the employee menu set + the BRD §9.3 payroll-setup
+  // allowlist entry, so its migration target remains 'employee'.
   finance: 'employee',
-  it_admin: 'employee',
   manager: 'manager',
   employee: 'employee',
   // 2026-12: 'recruiter' is a first-class scoped role now (was previously

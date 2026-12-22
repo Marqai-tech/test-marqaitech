@@ -78,7 +78,7 @@ const DEFAULT_ACTIONS = ['view', 'create', 'edit', 'delete', 'export', 'approve'
 const LIMITED_ACTION_MODULES = ['dashboard', 'notifications', 'docs'];
 const ADMIN_ONLY_MODULES = ['super_admin', 'ai_admin'];
 
-// 8 predefined roles
+// 10 predefined roles
 const SYSTEM_ROLES = [
   { key: 'super_admin', name: 'Super Administrator', description: 'Full system access across all tenants — manages platform configuration, RBAC, audit logs, and all tenant operations', level: 0, isSystem: true, tenantId: null as string | null },
   { key: 'tenant_admin', name: 'Tenant Administrator', description: 'Full access within their tenant — manages company RBAC, organization settings, and all HR operations', level: 1, isSystem: true, tenantId: null as string | null },
@@ -87,6 +87,13 @@ const SYSTEM_ROLES = [
   { key: 'manager', name: 'Manager', description: 'Manages team operations — view employees, approve leaves/expenses/travel, manage performance reviews, and assign tasks', level: 3, isSystem: true },
   { key: 'travel_admin', name: 'Travel Admin', description: 'Manages travel requests, approvals, policies, and travel expense settlements', level: 3, isSystem: true },
   { key: 'crm_admin', name: 'CRM Admin', description: 'Manages clients, vendors, CRM operations, and external relationship management', level: 3, isSystem: true },
+  // BRD §3.1 — IT Admin: IT provisioning / asset allocation stakeholder with
+  // its own console (/it-admin) and onboarding provisioning queue.
+  { key: 'it_admin', name: 'IT Admin', description: 'Manages IT provisioning, devices, network, security, software licenses, IT tickets, and new-hire asset allocation', level: 3, isSystem: true },
+  // Finance: self-service finance role (distinct from Finance Manager) —
+  // views payroll/salary data, submits expenses, and runs the onboarding
+  // payroll setup queue per BRD §9.3.
+  { key: 'finance', name: 'Finance', description: 'Finance self-service — view payroll and salary structures, submit and track expenses, and complete new-hire payroll setup during onboarding', level: 4, isSystem: true },
   { key: 'employee', name: 'Employee', description: 'Self-service access — view own profile, apply leave/expenses/travel, submit timesheets, access helpdesk and documents', level: 4, isSystem: true },
 ];
 
@@ -146,6 +153,39 @@ const CRM_ADMIN_LIMITED_MODULES: Record<string, string[]> = {
   documents: ['view', 'create', 'edit'],
 };
 
+// IT Admin: full control of the IT suite (mirrors roleAccess MODULE_ACCESS
+// it_admin_module) plus view/operate access on the modules it provisions for.
+const IT_ADMIN_FULL_MODULES = ['it_admin_module', 'assets', 'helpdesk'];
+const IT_ADMIN_LIMITED_MODULES: Record<string, string[]> = {
+  dashboard: ['view'],
+  employees: ['view', 'edit', 'export'],
+  onboarding: ['view', 'create', 'edit'],
+  company: ['view'],
+  documents: ['view', 'create', 'edit'],
+  notifications: ['view'],
+  reports: ['view'],
+};
+
+// Finance: self-service (mirrors roleAccess SELF_SERVICE_ROLE_KEYS) plus
+// read access to the finance domain and the BRD §9.3 payroll setup queue.
+const FINANCE_FULL_MODULES = ['expenses'];
+const FINANCE_LIMITED_MODULES: Record<string, string[]> = {
+  dashboard: ['view'],
+  payroll: ['view'],
+  salary_structures: ['view'],
+  invoices: ['view', 'create', 'edit'],
+  accounts: ['view'],
+  loans: ['view'],
+  claims: ['view'],
+  onboarding: ['view', 'edit'],
+  leave: ['view', 'create'],
+  attendance: ['view', 'create'],
+  timesheets: ['view', 'create'],
+  travel: ['view', 'create'],
+  documents: ['view'],
+  notifications: ['view'],
+};
+
 const EMPLOYEE_VIEW_ONLY_MODULES = ['dashboard', 'company', 'insurance', 'helpdesk', 'grievances', 'documents', 'notifications', 'docs'];
 const EMPLOYEE_SELF_SERVICE_MODULES: Record<string, string[]> = {
   leave: ['view', 'create'],
@@ -176,7 +216,7 @@ async function seedRBACData(userId?: string) {
   }
 
   // Step 2: Create standard roles — remove any non-standard roles
-  // First, delete all existing roles that are NOT in the standard 8
+  // First, delete all existing roles that are NOT in the standard 10
   const standardKeys = SYSTEM_ROLES.map(r => r.key);
   const nonStandardRoles = await db.role.findMany({
     where: { key: { notIn: standardKeys } }
@@ -335,6 +375,38 @@ async function seedRBACData(userId?: string) {
     }
   }
 
+  // it_admin: Full access on IT modules, limited view/operate elsewhere
+  if (createdRoles.it_admin) {
+    await assignPermissions(createdRoles.it_admin, IT_ADMIN_FULL_MODULES, ['view', 'create', 'edit', 'delete', 'export', 'approve']);
+    for (const [moduleKey, actions] of Object.entries(IT_ADMIN_LIMITED_MODULES)) {
+      const mod = moduleMap.get(moduleKey);
+      if (!mod) continue;
+      for (const perm of mod.permissions) {
+        if (!actions.includes(perm.action)) continue;
+        try {
+          await db.rolePermission.create({ data: { roleId: createdRoles.it_admin, permissionId: perm.id, granted: true } });
+          rolePermissionsCreated++;
+        } catch { /* skip duplicates */ }
+      }
+    }
+  }
+
+  // finance: self-service expense submission + finance-domain read access
+  if (createdRoles.finance) {
+    await assignPermissions(createdRoles.finance, FINANCE_FULL_MODULES, ['view', 'create', 'edit', 'delete', 'export']);
+    for (const [moduleKey, actions] of Object.entries(FINANCE_LIMITED_MODULES)) {
+      const mod = moduleMap.get(moduleKey);
+      if (!mod) continue;
+      for (const perm of mod.permissions) {
+        if (!actions.includes(perm.action)) continue;
+        try {
+          await db.rolePermission.create({ data: { roleId: createdRoles.finance, permissionId: perm.id, granted: true } });
+          rolePermissionsCreated++;
+        } catch { /* skip duplicates */ }
+      }
+    }
+  }
+
   // employee: View only + self-service create
   if (createdRoles.employee) {
     for (const moduleKey of EMPLOYEE_VIEW_ONLY_MODULES) {
@@ -370,8 +442,10 @@ async function seedRBACData(userId?: string) {
     hrhead: 'hr_admin',
     recruitmenthead: 'hr_admin',
     finance_admin: 'finance_admin',
-    finance: 'finance_admin',
-    it_admin: 'hr_admin',
+    // 2026-12: 'finance' and 'it_admin' are first-class system roles now —
+    // keep their identity instead of collapsing them into finance_admin/hr_admin.
+    finance: 'finance',
+    it_admin: 'it_admin',
     manager: 'manager',
     travel_admin: 'travel_admin',
     crm_admin: 'crm_admin',
@@ -417,7 +491,7 @@ async function seedRBACData(userId?: string) {
 export async function GET() {
   try {
     const result = await seedRBACData();
-    return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 8 predefined roles', data: result }, { headers: corsHeaders() });
+    return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 10 predefined roles', data: result }, { headers: corsHeaders() });
   } catch (error) {
     console.error('RBAC seed error:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -443,7 +517,7 @@ export async function POST(request: Request) {
     if (!user || (user.role !== 'super_admin' && (user.role !== 'tenant_admin' && user.role !== 'ceo'))) return NextResponse.json({ error: 'Only administrators can seed RBAC data' }, { status: 403, headers: corsHeaders() });
     
     const result = await seedRBACData(user.id);
-    return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 8 predefined roles', data: result }, { headers: corsHeaders() });
+    return NextResponse.json({ success: true, message: 'RBAC data seeded successfully with 10 predefined roles', data: result }, { headers: corsHeaders() });
   } catch (error) {
     console.error('RBAC seed error:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';

@@ -281,8 +281,12 @@ async function seedRBACData(userId?: string) {
     hr_admin: 'admin',
     company_hr_admin: 'admin',
     finance_admin: 'admin',
-    finance: 'admin',
-    it_admin: 'admin',
+    // 2026-12: 'finance' and 'it_admin' are first-class system roles now
+    // (created by /api/rbac/seed). force-sync only guarantees the 3 core
+    // roles, so map them to themselves — the `createdRoles` guard below
+    // then leaves those users untouched instead of promoting them to 'admin'.
+    finance: 'finance',
+    it_admin: 'it_admin',
     manager: 'admin',
     employee: 'admin',
     recruiter: 'admin',
