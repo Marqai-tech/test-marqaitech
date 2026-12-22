@@ -124,11 +124,33 @@ function PolicyPage({ s }) {
 }
 function PolicyModal({ p, onClose }) {
   const [f, setF] = useState({ ...p }); const [e, setE] = useState({}); const u = (k, v) => { setF({ ...f, [k]: v }); setE({ ...e, [k]: '' }); };
+  const CATS_ALL = ['HR', 'Ethics', 'Compliance', 'IT & Security', 'Legal', 'Finance', 'Leave', 'Attendance'];
+  // Leave & Attendance categories AUTO-SYNC from their own modules — picking
+  // them shows the live policy list instead of the manual entry form.
+  const syncedMode = f.cat === 'Leave' || f.cat === 'Attendance';
+  const liveList = f.cat === 'Leave' ? (s.sync?.leavePolicies || []) : (s.sync?.attendancePolicies || []);
+  const existingSynced = (s.policies || []).filter(x => x.synced === f.cat).map(x => String(x.id).replace(/^(LP|AP)-/, ''));
+  const syncOne = (pol) => {
+    const id = (f.cat === 'Leave' ? 'LP-' : 'AP-') + pol.id;
+    OB.savePolicy({ id, name: f.cat === 'Leave' ? (pol.title || 'Leave policy') : (pol.name || 'Attendance policy'), cat: f.cat, ver: pol.version || 'v1', eff: (f.cat === 'Leave' ? pol.effectiveDate : pol.effectiveFrom) || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: pol.description || `${f.cat} policy — synced from ${f.cat === 'Leave' ? 'Leave → Leave Setup' : 'Attendance → Policy Rules'}`, file: '', pages: 1, synced: f.cat });
+  };
   const save = st => { const er = validate(f, { name: { req: 1, label: 'Policy name' }, ver: { req: 1, label: 'Version', pattern: /^v\d+(\.\d+)?$/, msg: 'Use format v1.0' }, eff: { req: 1, label: 'Effective date' }, due: { req: 1, min: 1, label: 'Due days' }, file: { req: 1, label: 'Policy document' } }); setE(er); if (Object.keys(er).length) return; OB.savePolicy({ ...f, status: st || f.status, due: +f.due }); onClose(); };
-  return <Modal title={p.id ? 'Edit Policy' : 'Add Policy'} icon="fileCheck" w={680} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn onClick={() => save('Draft')}>Save as Draft</Btn><Btn v="primary" icon="check" onClick={() => save('Active')}>Publish</Btn></>}>
+  return <Modal title={p.id ? 'Edit Policy' : 'Add Policy'} icon="fileCheck" w={680} onClose={onClose} footer={syncedMode ? <Btn v="primary" icon="check" onClick={onClose}>Done</Btn> : <><Btn onClick={onClose}>Cancel</Btn><Btn onClick={() => save('Draft')}>Save as Draft</Btn><Btn v="primary" icon="check" onClick={() => save('Active')}>Publish</Btn></>}>
     <div className="fgrid f3">
+      <Field label="Category" className={syncedMode ? '' : 'span2'} err={e.cat}><Sel value={f.cat} onChange={v => u('cat', v)} options={CATS_ALL} /></Field>
+      {syncedMode && <div className="spanAll">
+        <div className="note green mb12"><Icon n="refresh" s={16} />{f.cat === 'Leave' ? 'Leave policies auto-sync from Leave → Leave Setup → Leave Policy.' : 'Attendance policies auto-sync from Attendance → Policy Rules.'} Pick one to add it to the onboarding policy library — filling is automatic, no manual entry needed.</div>
+        <div className="col" style={{ gap: 8, maxHeight: 320, overflow: 'auto' }}>
+          {liveList.length ? liveList.map(pol => { const already = existingSynced.includes(String(pol.id)); return <div key={pol.id} className="row card" style={{ padding: 10 }}>
+            <div style={{ flex: 1 }}><div className="sb sm">{f.cat === 'Leave' ? pol.title : pol.name} {pol.version && <span className="tag">{pol.version}</span>}{already && <Pill tone="teal">In library</Pill>}</div>
+              <div className="xs mut">{pol.description || (f.cat === 'Leave' ? `Effective ${pol.effectiveDate || '—'}` : `${pol.policyCode || ''} · effective ${pol.effectiveFrom || '—'}`)}</div></div>
+            <Btn size="xs" v={already ? 'secondary' : 'primary'} icon={already ? 'check' : 'plus'} onClick={() => syncOne(pol)}>{already ? 'Sync again' : 'Sync here'}</Btn>
+          </div>; }) : <Empty title={`No ${f.cat.toLowerCase()} policies found in their module`} sub={f.cat === 'Leave' ? 'Create one in Leave → Leave Setup → Leave Policy first.' : 'Create one in Attendance → Policy Rules first.'} />}
+        </div>
+        {liveList.length > 1 && <Btn className="mt12" icon="refresh" onClick={() => liveList.forEach(pol => syncOne(pol))}>Sync all {f.cat.toLowerCase()} policies ({liveList.length})</Btn>}
+      </div>}
+      {!syncedMode && <>
       <Field label="Policy Name" req err={e.name} className="span2"><Inp value={f.name} bad={e.name} onChange={x => u('name', x.target.value)} /></Field>
-      <Field label="Category"><Sel value={f.cat} onChange={v => u('cat', v)} options={['HR', 'Ethics', 'Compliance', 'IT & Security', 'Legal', 'Finance']} /></Field>
       <Field label="Version" req err={e.ver}><Inp value={f.ver} bad={e.ver} onChange={x => u('ver', x.target.value)} /></Field>
       <Field label="Effective Date" req err={e.eff}><Inp type="date" value={f.eff} onChange={x => u('eff', x.target.value)} /></Field>
       <Field label="Acknowledge within (days from DOJ)" req err={e.due}><Inp type="number" value={f.due} bad={e.due} onChange={x => u('due', x.target.value)} /></Field>
@@ -136,7 +158,8 @@ function PolicyModal({ p, onClose }) {
       <Field label="Description" className="span2"><Inp value={f.desc} onChange={x => u('desc', x.target.value)} /></Field>
       <Field label="Policy Document (PDF)" req err={e.file} className="spanAll">{f.file ? <div className="row card" style={{ padding: 10 }}><Icon n="file" s={18} c="#cf3434" /><b className="sm">{f.file}</b><span className="sp" /><button className="lnk" onClick={() => u('file', '')}>Replace</button></div> : <div className="dropz" onClick={() => u('file', (f.name || 'Policy').replace(/\s+/g, '_') + '_' + f.ver + '.pdf')}><Icon n="upload" s={20} /><div className="mt8">Click to upload PDF (max 10 MB)</div></div>}</Field>
       <div className="row spanAll" style={{ gap: 24 }}><Check on={f.mand} onChange={v => u('mand', v)}>Mandatory (blocks onboarding completion)</Check><Check on={f.sign} onChange={v => u('sign', v)}>Require typed e-signature</Check></div>
-      {p.id && <div className="note amber spanAll"><Icon n="info" s={16} />Publishing a new version asks existing joiners to re-acknowledge.</div>}
+      </>}
+      {p.id && !syncedMode && <div className="note amber spanAll"><Icon n="info" s={16} />Publishing a new version asks existing joiners to re-acknowledge.</div>}
     </div>
   </Modal>;
 }
@@ -189,9 +212,19 @@ function TrainingPage({ s }) {
 function SessionModal({ s, x, onClose }) {
   const [f, setF] = useState({ ...x, parts: [...x.parts] }); const [e, setE] = useState({}); const u = (k, v) => { setF(p => ({ ...p, [k]: v })); setE(p => ({ ...p, [k]: '' })); };
   const virt = f.mode !== 'In-person', phys = f.mode !== 'Virtual';
+  // Trainer / Facilitator = department managers & HODs (live from Employee module)
+  const trainerOpts = [...new Set([
+    ...(s.sync?.managers?.length ? s.sync.managers.map(m => `${m.name}${m.isHead ? ' (HOD)' : ''}`).filter(n => !n.includes(' (HOD)')) : []),
+    ...(s.sync?.managers || []).filter(m => m.isHead).map(m => m.name),
+    ...(s.sync?.hrTeam || []).map(h => h.name),
+    ...((s.sync?.managers?.length || s.sync?.hrTeam?.length) ? [] : [...PEOPLE.hr, ...PEOPLE.it, 'Vikram Singh', 'Nikhil Bose']),
+    'External Trainer',
+  ])].filter(Boolean);
   const genLink = () => { const m = { 'Microsoft Teams': 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_', 'Zoom': 'https://zoom.us/j/', 'Google Meet': 'https://meet.google.com/' }; const id = Math.random().toString(36).slice(2, 12); u('link', (m[f.platform] || 'https://meet.example.com/') + id); setF(p => ({ ...p, link: (m[f.platform] || 'https://meet.example.com/') + id, meetingId: String(Math.floor(1e9 + Math.random() * 9e9)).replace(/(\d{3})(\d{3})(\d+)/, '$1 $2 $3'), pass: Math.random().toString(36).slice(2, 8) })); toast('Meeting link generated', 'info'); };
-  const save = () => { const er = validate(f, { title: { req: 1, label: 'Session title' }, date: { req: 1, label: 'Date', fn: v => !x.id && v < TODAY ? 'Date cannot be in the past' : '' }, time: { req: 1, label: 'Start time' }, dur: { req: 1, min: 15, label: 'Duration' }, trainer: { req: 1, label: 'Trainer' }, venue: { fn: v => phys && !v ? 'Venue is required for in-person / hybrid' : '' }, platform: { fn: v => virt && !v ? 'Select meeting platform' : '' }, link: { fn: v => virt && !v ? 'Meeting link is required for virtual / hybrid sessions' : virt && !/^https?:\/\/\S+\.\S+/.test(v) ? 'Enter a valid meeting URL (https://…)' : '' }, cap: { min: 1, label: 'Capacity', fn: v => f.parts.length > +v ? `Capacity is less than ${f.parts.length} invited joiners` : '' } }); setE(er); if (Object.keys(er).length) return; OB.saveSession({ ...f, dur: +f.dur, cap: +f.cap }); onClose(); };
+  const save = () => { const er = validate(f, { title: { req: 1, label: 'Session title' }, date: { req: 1, label: 'Date', fn: v => !x.id && v < TODAY ? 'Date cannot be in the past' : '' }, time: { req: 1, label: 'Start time' }, dur: { req: 1, min: 15, label: 'Duration' }, trainer: { req: 1, label: 'Trainer' }, venue: { fn: v => phys && !v ? 'Venue is required for in-person / hybrid' : '' }, platform: { fn: v => virt && !v ? 'Select meeting platform' : '' }, link: { fn: v => virt && !v ? 'Meeting link is required for virtual / hybrid sessions' : virt && !/^https?:\/\/\S+\.\S+/.test(v) ? 'Enter a valid meeting URL (https://…)' : '' }, cap: { min: 1, label: 'Capacity', fn: v => f.parts.length > +v ? `Capacity is less than ${f.parts.length} invited joiners` : '' } }); setE(er); if (Object.keys(er).length) return; OB.saveSession({ ...f, dur: +f.dur, cap: +f.cap, trainer: f.trainer.replace(' (HOD)', '') }); onClose(); };
   const cands = activeOnb(s);
+  const invitedEverywhere = new Set(s.sessions.filter(y => y.id !== x.id && !y.past).flatMap(y => y.parts));
+  const sentN = f.parts.length, notSentN = cands.length - f.parts.length;
   return <Modal title={x.id ? 'Edit Session' : 'Schedule Training / Induction Session'} icon="cap" w={760} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="send" onClick={save}>{x.id ? 'Save Changes' : 'Schedule & Send Invites'}</Btn></>}>
     <div className="fgrid f3">
       <Field label="Session Title" req err={e.title} className="span2"><Inp value={f.title} bad={e.title} onChange={v => u('title', v.target.value)} placeholder="e.g. Company Orientation – January Batch" /></Field>
@@ -200,7 +233,7 @@ function SessionModal({ s, x, onClose }) {
       <Field label="Date" req err={e.date}><Inp type="date" value={f.date} bad={e.date} onChange={v => u('date', v.target.value)} /></Field>
       <Field label="Start Time" req err={e.time}><Inp type="time" value={f.time} onChange={v => u('time', v.target.value)} /></Field>
       <Field label="Duration (minutes)" req err={e.dur}><Inp type="number" value={f.dur} bad={e.dur} onChange={v => u('dur', v.target.value)} /></Field>
-      <Field label="Trainer / Facilitator" req err={e.trainer}><Sel value={f.trainer} bad={e.trainer} onChange={v => u('trainer', v)} options={[...PEOPLE.hr, ...PEOPLE.it, 'Vikram Singh', 'Nikhil Bose', 'External Trainer']} placeholder="Select trainer" /></Field>
+      <Field label="Trainer / Facilitator" req err={e.trainer} hint="Department managers & HODs (live)"><Sel value={f.trainer} bad={e.trainer} onChange={v => u('trainer', v)} options={trainerOpts} placeholder="Select manager / HOD" /></Field>
       <Field label="Capacity" err={e.cap}><Inp type="number" value={f.cap} bad={e.cap} onChange={v => u('cap', v.target.value)} /></Field>
       <Field label=" "><Check on={f.mand} onChange={v => u('mand', v)} style={{ height: 36 }}>Mandatory for induction</Check></Field>
       {phys && <Field label="Venue / Room" req err={e.venue} className="spanAll"><Inp value={f.venue} bad={e.venue} onChange={v => u('venue', v.target.value)} placeholder="e.g. Bengaluru HQ – Board Room 3F" /></Field>}
@@ -214,7 +247,10 @@ function SessionModal({ s, x, onClose }) {
           <Field label="Reminder"><Inp readOnly value={`${s.settings.training.linkReminderMins} min before (Settings)`} /></Field>
         </div></div>}
       <Field label="Agenda / Notes" className="spanAll"><TA value={f.agenda || ''} onChange={v => u('agenda', v.target.value)} placeholder="What will be covered…" /></Field>
-      <Field label={`Invite Joiners (${f.parts.length})`} className="spanAll"><div className="chipsel">{cands.map(o => { const on = f.parts.includes(o.id); return <span key={o.id} className={on ? 'on' : ''} onClick={() => u('parts', on ? f.parts.filter(y => y !== o.id) : [...f.parts, o.id])}>{on && <Icon n="check" s={11} w={3} />}{o.name}</span>; })}</div></Field>
+      <Field label={`Invite Joiners — invites sent: ${sentN} · not sent: ${notSentN}`} className="spanAll">
+        <div className="row xs mut mb8" style={{ gap: 14 }}><span><span className="dot" style={{ background: 'var(--g)', width: 8, height: 8, borderRadius: 4, display: 'inline-block', marginRight: 5 }} />Selected = invite will be sent</span><span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 4, border: '1.5px solid #9fb6c4', marginRight: 5 }} />Unselected = not sent</span><span className="sp" /><span>· marked with <Pill tone="amber">already invited</Pill> have a pending invite in another upcoming session</span></div>
+        <div className="chipsel">{cands.map(o => { const on = f.parts.includes(o.id); const elsewhere = !on && invitedEverywhere.has(o.id); return <span key={o.id} className={on ? 'on' : ''} onClick={() => u('parts', on ? f.parts.filter(y => y !== o.id) : [...f.parts, o.id])}>{on && <Icon n="check" s={11} w={3} />}{o.name}{elsewhere && <span className="xs" style={{ marginLeft: 4, opacity: .75 }}>·invited</span>}</span>; })}</div>
+      </Field>
     </div>
   </Modal>;
 }

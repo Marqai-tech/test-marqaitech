@@ -3,7 +3,7 @@
 /* Ported 1:1 from the approved Genspark prototype — do not hand-edit formatting. */
 /* eslint-disable react/no-unescaped-entities, react-hooks/exhaustive-deps, react-hooks/static-components, react-hooks/set-state-in-effect, react-hooks/immutability, react-hooks/globals, @typescript-eslint/no-unused-vars */
 import { useState, useEffect, Fragment } from 'react';
-import { TODAY, addDays, diffDays, fmtD, fmtDS, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, OB, ME } from './ob-store';
+import { TODAY, addDays, diffDays, fmtD, fmtDS, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, OB, ME, tier1Label } from './ob-store';
 import { Icon, Avatar, Emp, Btn, Pill, Field, Inp, Sel, TA, Toggle, Check, Seg, ChipSel, Tabs, FSel, SearchBox, Menu, RowMenu, Modal, Drawer, Confirm, toast, DataTable, Donut, Bars, LineChart, PBar, PageHead, Card, Kpi, Kpi2, HowTo, Empty, Stepper, exportData, ExportBtn, validate } from './ob-ui';
 
 /* ===== Dashboard · Start Onboarding · Onboarding List · Profile ===== */
@@ -151,8 +151,8 @@ function StartPage({ s, nav, params }) {
   return <div>
     <PageHead crumbs={['Start Onboarding']} icon="userPlus" title="Start Onboarding" sub="Turn accepted offers into an onboarding journey in 5 guided steps" right={<><Btn icon="plus" onClick={() => setAdd(true)}>Add Joiner Manually</Btn><Btn v="primary" icon="rocket" onClick={() => setWiz({})}>Start New Onboarding</Btn></>} />
     <HowTo storageKey="start" title="How Start Onboarding works" steps={[
-      { t: 'Offer accepted', d: 'Joiner lands in “Ready to Onboard” from Recruitment', who: 'Recruiter' }, { t: 'Start', d: 'HR opens the 5-step wizard', who: 'HR Executive' },
-      { t: 'Template auto-selected', d: 'Based on department & employment type', who: 'System' }, { t: 'Approval', d: s.settings.workflow.approvalToStart ? `${s.settings.workflow.startApprover} approves the plan` : 'Not required (Settings)', who: 'HR Head' },
+      { t: 'Offer accepted', d: 'Joiner lands in “Ready to Onboard” from Recruitment', who: 'Recruiter' }, { t: 'Preboarding completes', d: 'Documents + BGV done → employee ID & account created', who: 'Preboarding' }, { t: 'Start', d: 'HR opens the 5-step wizard (details auto-fetched)', who: 'HR Executive' },
+      { t: 'Template auto-selected', d: 'Based on department & employment type', who: 'System' }, { t: 'Approval', d: s.settings.workflow.approvalToStart ? `Dynamic workflow — ${s.sync?.approvalWorkflow?.tiers?.map(t => t.label || t.approverType).join(' → ') || s.settings.workflow.startApprover}` : 'Not required (Settings)', who: 'Approver' },
       { t: 'Kick-off', d: 'Tasks, invites, portal access and welcome email go out', who: 'System' }]} />
     <div className="grid g4 mb16">
       <Kpi2 icon="userCheck" tone="teal" l="Ready to Onboard" v={s.candidates.filter(c => c.status === 'Offer Accepted').length} onClick={() => setTab('ready')} />
@@ -162,16 +162,17 @@ function StartPage({ s, nav, params }) {
     </div>
     <Tabs value={tab} onChange={setTab} tabs={[{ id: 'ready', label: 'Ready to Onboard', icon: 'userCheck', count: s.candidates.filter(c => c.status === 'Offer Accepted').length }, { id: 'approval', label: 'Pending Start Approval', icon: 'clock', count: pendA.length }, { id: 'recent', label: 'Recently Started', icon: 'history', count: recent.length }, { id: 'other', label: 'Deferred / Withdrawn', icon: 'pause2', count: other.length }]} />
     {tab === 'ready' && <div className="card">
-      <div className="row" style={{ padding: 12 }}><SearchBox value={q} onChange={setQ} placeholder="Search by name, role or department…" /><span className="sp" /><span className="sm mut">Joiners whose offer is accepted but onboarding hasn't started yet</span></div>
+      <div className="row" style={{ padding: 12 }}><SearchBox value={q} onChange={setQ} placeholder="Search by name, role or department…" /><span className="sp" /><span className="sm mut">Only employees whose preboarding is complete (employee ID &amp; account created) enter onboarding</span></div>
       <DataTable rows={ready} cols={[
-        { k: 'name', label: 'Candidate', r: c => <Emp name={c.name} sub={c.id + ' · ' + c.email} /> },
-        { k: 'title', label: 'Role', r: c => <div><div className="sb">{c.title}</div><div className="xs mut">{c.dept} · {c.type}</div></div> },
-        { k: 'loc', label: 'Location' }, { k: 'accepted', label: 'Offer Accepted', r: c => fmtD(c.accepted) },
-        { k: 'doj', label: 'Date of Joining', r: c => { const d = diffDays(c.doj, TODAY); return <div><div className="sb">{fmtD(c.doj)}</div><div className="xs" style={{ color: d < 14 ? 'var(--red)' : 'var(--mut)' }}>{d} days away{d < 14 ? ' · urgent' : ''}</div></div>; } },
-        { k: 'recruiter', label: 'Recruiter' }, { k: 'tpl', label: 'Suggested Template', nosort: true, r: c => <span className="tag">{pickTemplate(s.templates, c.dept, c.type).name}</span> },
+        { k: 'name', label: 'Joiner', r: c => <Emp name={c.name} sub={[c.empCode || c.id, c.email].filter(Boolean).join(' · ')} /> },
+        { k: 'src', label: 'Source', nosort: true, r: c => c.portal ? <Pill tone="teal">Preboarding done</Pill> : <Pill tone="gray">Manual</Pill> },
+        { k: 'title', label: 'Role', r: c => <div><div className="sb">{c.title || '—'}</div><div className="xs mut">{c.dept || '—'} · {c.type}</div></div> },
+        { k: 'loc', label: 'Location', r: c => c.loc || '—' }, { k: 'accepted', label: 'Offer Accepted', r: c => c.accepted ? fmtD(c.accepted) : '—' },
+        { k: 'doj', label: 'Date of Joining', r: c => { if (!c.doj) return '—'; const d = diffDays(c.doj, TODAY); return <div><div className="sb">{fmtD(c.doj)}</div><div className="xs" style={{ color: d < 14 ? 'var(--red)' : 'var(--mut)' }}>{d} days away{d < 14 ? ' · urgent' : ''}</div></div>; } },
+        { k: 'req', label: 'Requisition', r: c => c.req || '—' }, { k: 'tpl', label: 'Suggested Template', nosort: true, r: c => <span className="tag">{pickTemplate(s.templates, c.dept, c.type).name}</span> },
         { k: 'act', label: 'Actions', nosort: true, stop: true, r: c => <div className="row" style={{ gap: 6 }}><Btn size="xs" v="primary" icon="rocket" onClick={() => setWiz({ cand: c.id })}>Start Onboarding</Btn>
           <RowMenu items={[{ label: 'Defer joining', icon: 'pause2', onClick: () => setRej({ c, st: 'Deferred' }) }, { label: 'Mark offer withdrawn / no-show', icon: 'xCircle', danger: true, onClick: () => setRej({ c, st: 'Withdrawn' }) }]} /></div> }]}
-        empty="No joiners waiting. Accepted offers from Recruitment appear here automatically." />
+        empty="No joiners waiting. Employees appear here automatically once their preboarding completes (offer accepted → documents & BGV done → employee ID created)." />
     </div>}
     {tab === 'approval' && <div className="card">
       <DataTable rows={pendA} cols={[
@@ -216,51 +217,73 @@ const WSTEPS = ['Joiner Details', 'Template & Timeline', 'Owners & Team', 'Pre-b
 function StartWizard({ s, cand, onCancel, onDone }) {
   const [step, setStep] = useState(0); const [max, setMax] = useState(0);
   const initTpl = cand ? pickTemplate(s.templates, cand.dept, cand.type) : null;
+  // ── Live masters (from sync-data; graceful demo fallbacks) ──
+  const mgrs = (s.sync?.managers?.length ? s.sync.managers : PEOPLE.managers.map(m => ({ name: m.name, departmentName: m.dept, title: m.title, isHead: false })));
+  const liveEmps = s.sync?.employees || [];
+  const liveDesigs = s.sync?.designations || [];
+  const desigOpts = (f.dept && liveDesigs.length ? liveDesigs.filter(x => x.departmentId && liveEmps.find(e => e.id && e.departmentName === f.dept && e.departmentId === x.departmentId)) : []).map(x => x.title);
+  const deptDesigs = (s.sync?.designations || []).filter(x => {
+    if (!f.dept) return false;
+    const deptRow = (s.sync?.departmentsFull || []).find(d => d.name === f.dept);
+    return deptRow ? x.departmentId === deptRow.id : true;
+  }).map(x => x.title);
+  const desigList = [...new Set([...(deptDesigs.length ? deptDesigs : desigOpts)])].filter(Boolean);
+  const reqOpts = (s.sync?.requisitions || []).map(r => ({ value: r.code, label: `${r.code} — ${r.designation || r.department}${r.openings ? ` · ${r.openings} opening${r.openings > 1 ? 's' : ''}` : ''}` }));
+  const hrOpts = (s.sync?.hrTeam?.length ? s.sync.hrTeam.map(h => h.name) : PEOPLE.hr);
+  const itOpts = (s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it);
+  const mgrsForDept = dept => { const m = dept ? mgrs.filter(x => x.departmentName === dept) : []; return m.length ? m : mgrs; };
   const [f, setF] = useState(() => ({
     cand: cand?.id || '', name: cand?.name || '', email: cand?.email || '', phone: cand?.phone || '', dept: cand?.dept || '', title: cand?.title || '', loc: cand?.loc || '', type: cand?.type || 'Full-time', company: cand?.company || COMPANIES[0], doj: cand?.doj || '', ctc: cand?.ctc || '', recruiter: cand?.recruiter || '', req: cand?.req || '',
+    empCode: cand?.empCode || '', employeeDbId: cand?.employeeDbId || '',
     workEmail: cand ? cand.name.toLowerCase().replace(/[^a-z ]/g, '').split(' ').filter(Boolean).join('.') + '@technova.com' : '',
     tpl: initTpl?.id || '', duration: initTpl?.duration || s.settings.general.duration,
-    manager: cand ? (PEOPLE.managers.find(m => m.dept === cand.dept) || {}).name : '', buddy: '', hr: ME, itOwner: 'Ramesh K',
-    docs: initTpl?.docs || DOC_TYPES.map(d => d.name), bgvNow: true, bgvVendor: s.settings.bgv.defaultVendor, bgvChecks: initTpl?.bgvPkg || BGV_CHECKS.slice(0, 5), itNow: true, apps: ['Microsoft 365', 'Slack'], welcome: true,
-    dayOne: { time: '09:30', venue: (cand?.loc || 'Bengaluru') + ' Office – Reception', contact: ME }, extraTasks: [],
+    manager: cand ? (mgrsForDept(cand.dept)[0] || {}).name || '' : '', buddy: '', hr: hrOpts[0] || ME, itOwner: itOpts[0] || 'Ramesh K',
+    docs: initTpl?.docs || DOC_TYPES.map(d => d.name), itNow: true, apps: ['Microsoft 365', 'Slack'], welcome: true,
+    dayOne: { time: '09:30', venue: (cand?.loc || 'Bengaluru') + ' Office – Reception', contact: cand ? (mgrsForDept(cand.dept)[0] || {}).name || ME : ME }, extraTasks: [],
   }));
   const [e, setE] = useState({});
   const u = (k, v) => { setF(p => ({ ...p, [k]: v })); setE(p => ({ ...p, [k]: '' })); };
   const tpl = s.templates.find(t => t.id === f.tpl);
-  const setTpl = id => { const t = s.templates.find(x => x.id === id); setF(p => ({ ...p, tpl: id, duration: t.duration, docs: t.docs, bgvChecks: t.bgvPkg })); setE(p => ({ ...p, tpl: '' })); };
+  const setTpl = id => { const t = s.templates.find(x => x.id === id); setF(p => ({ ...p, tpl: id, duration: t.duration, docs: t.docs })); setE(p => ({ ...p, tpl: '' })); };
   useEffect(() => { if (f.dept && f.type && !f.tpl) { const t = pickTemplate(s.templates, f.dept, f.type); if (t) setTpl(t.id); } }, [f.dept, f.type]);
   const rules = [
-    { name: { req: 1, label: 'Full name' }, email: { req: 1, email: 1, label: 'Personal email' }, phone: { req: 1, phone: 1, label: 'Mobile number' }, dept: { req: 1, label: 'Department' }, title: { req: 1, label: 'Designation' }, loc: { req: 1, label: 'Work location' }, doj: { req: 1, label: 'Date of joining', fn: v => v < TODAY ? 'Date of joining cannot be in the past' : '' }, workEmail: { req: 1, email: 1, label: 'Official email', fn: v => v && !v.endsWith('@technova.com') ? 'Official email must use @technova.com' : '' } },
+    { name: { req: 1, label: 'Full name' }, email: { req: 1, email: 1, label: 'Personal email' }, phone: { req: 1, phone: 1, label: 'Mobile number' }, dept: { req: 1, label: 'Department' }, title: { req: 1, label: 'Designation' }, loc: { req: 1, label: 'Work location' }, doj: { req: 1, label: 'Date of joining', fn: v => v < TODAY ? 'Date of joining cannot be in the past' : '' }, workEmail: { req: 1, email: 1, label: 'Official email' } },
     { tpl: { req: 1, label: 'Onboarding template' }, duration: { req: 1, min: 15, label: 'Duration' } },
     { manager: { req: 1, label: 'Reporting manager' }, hr: { req: 1, label: 'HR SPOC' }, itOwner: { req: 1, label: 'IT owner' }, buddy: { fn: v => tpl?.buddy && !v ? 'This template requires a buddy — pick one or choose “Assign later”' : '' } },
-    { docs: { req: 1, label: 'At least one document' }, bgvChecks: { fn: (v, o) => o.bgvNow && !v.length ? 'Select at least one BGV check' : '' } },
+    { docs: { req: 1, label: 'At least one document' } },
     {},
   ];
   const next = () => { const er = validate(f, rules[step]); setE(er); if (Object.keys(er).length) { toast('Please fix the highlighted fields', 'err'); return; } const n = step + 1; setStep(n); setMax(Math.max(max, n)); };
-  const submit = () => { const o = OB.startOnboarding({ ...f, buddy: f.buddy === '__later' ? '' : f.buddy }); onDone(o); };
+  const submit = () => { const er = validate(f, rules[0]); const er2 = validate(f, rules[2]); if (Object.keys(er).length || Object.keys(er2).length || !f.tpl) { toast('Please review earlier steps — some fields need attention', 'err'); setStep(0); return; } const o = OB.startOnboarding({ ...f, buddy: f.buddy === '__later' ? '' : f.buddy }); onDone(o); };
   const tplTasks = tpl ? tpl.tasks.filter(t => !t.key || !/^r\d+$/.test(t.key) || tpl.reviews.includes(+t.key.slice(1))) : [];
-  const buddies = s.buddyPool.filter(b => b.active && (!f.dept || b.dept === f.dept)).map(b => ({ ...b, load: s.onb.filter(o => o.buddy === b.name && o.status !== 'Completed').length }));
+  // ── Buddy candidates: same-department employees (live) + buddy pool ──
+  const poolBuddies = s.buddyPool.filter(b => b.active && (!f.dept || b.dept === f.dept)).map(b => ({ ...b, load: s.onb.filter(o => o.buddy === b.name && o.status !== 'Completed').length }));
+  const liveBuddies = liveEmps.filter(x => f.dept && x.departmentName === f.dept && x.name !== f.name && x.name !== f.manager && !poolBuddies.some(b => b.name === x.name))
+    .map(x => ({ name: x.name, dept: x.departmentName, title: x.designation || x.title || 'Employee', tenure: x.dateOfJoining ? Math.max(0, Math.round(diffDays(TODAY, x.dateOfJoining) / 365)) + ' yrs' : '—', cap: 2, active: true, rating: '—', load: s.onb.filter(o => o.buddy === x.name && o.status !== 'Completed').length }));
+  const buddies = [...poolBuddies, ...liveBuddies];
+  const pocOpts = [...new Set([...liveEmps.filter(x => f.dept && x.departmentName === f.dept).map(x => x.name), ...mgrsForDept(f.dept).map(m => m.name)])].filter(Boolean);
+  const pocFor = dept => [...new Set([...liveEmps.filter(x => dept && x.departmentName === dept).map(x => x.name), ...mgrsForDept(dept).map(m => m.name)])].filter(Boolean);
   return <div>
-    <PageHead crumbs={['Start Onboarding', 'New']} icon="rocket" title={cand ? `Start Onboarding — ${cand.name}` : 'Start New Onboarding'} sub={cand ? `${cand.id} · Offer accepted on ${fmtD(cand.accepted)} · Recruiter ${cand.recruiter}` : 'Fill in the joiner details to create an onboarding journey'} right={<Btn icon="x" onClick={onCancel}>Cancel</Btn>} />
+    <PageHead crumbs={['Start Onboarding', 'New']} icon="rocket" title={cand ? `Start Onboarding — ${cand.name}` : 'Start New Onboarding'} sub={cand ? [cand.empCode ? `Employee ID ${cand.empCode}` : cand.id, 'Preboarding completed — employee ID & account ready', cand.doj ? `Joins ${fmtD(cand.doj)}` : '', cand.req ? `Requisition ${cand.req}` : ''].filter(Boolean).join(' · ') : 'Fill in the joiner details to create an onboarding journey'} right={<Btn icon="x" onClick={onCancel}>Cancel</Btn>} />
     <div className="card pad mb16"><Stepper steps={WSTEPS} cur={step} maxReached={max} onStep={setStep} /></div>
     <div className="grid" style={{ gridTemplateColumns: '1fr 320px', alignItems: 'start' }}>
       <div className="card">
         <div className="ch"><span className="pill dark">Step {step + 1} of 5</span>{WSTEPS[step]}</div>
         <div className="cb" style={{ padding: 20 }}>
           {step === 0 && <div className="fgrid f3">
-            {cand && <div className="note green spanAll"><Icon n="info" s={16} />Details are pre-filled from the accepted offer. Edit only if something has changed.</div>}
+            {cand && <div className="note green spanAll"><Icon n="info" s={16} />{cand.empCode ? <>Preboarding completed — employee ID <b>{cand.empCode}</b> created. Personal email & mobile are auto-fetched from the candidate portal.</> : 'Details are pre-filled from the accepted offer. Edit only if something has changed.'}</div>}
             <Field label="Full Name" req err={e.name}><Inp value={f.name} bad={e.name} onChange={x => u('name', x.target.value)} /></Field>
-            <Field label="Personal Email" req err={e.email} hint="Portal invite is sent here"><Inp value={f.email} bad={e.email} onChange={x => u('email', x.target.value)} /></Field>
-            <Field label="Mobile Number" req err={e.phone}><Inp value={f.phone} bad={e.phone} onChange={x => u('phone', x.target.value.replace(/\D/g, '').slice(0, 10))} /></Field>
-            <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => { u('dept', v); setF(p => ({ ...p, tpl: '', manager: (PEOPLE.managers.find(m => m.dept === v) || {}).name || '' })); }} options={(s.settings.masters?.depts?.length ? s.settings.masters.depts : DEPTS)} placeholder="Select department" /></Field>
-            <Field label="Designation" req err={e.title}><Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} /></Field>
+            <Field label="Personal Email" req err={e.email} hint={cand?.portal ? 'Auto-fetched from candidate portal' : 'Portal invite is sent here'}><Inp value={f.email} bad={e.email} onChange={x => u('email', x.target.value)} /></Field>
+            <Field label="Mobile Number" req err={e.phone} hint={cand?.portal ? 'Auto-fetched from candidate portal' : ''}><Inp value={f.phone} bad={e.phone} onChange={x => u('phone', x.target.value.replace(/\D/g, '').slice(0, 10))} /></Field>
+            <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => { u('dept', v); setF(p => ({ ...p, tpl: '', title: '', manager: (mgrsForDept(v)[0] || {}).name || '', dayOne: { ...p.dayOne, contact: pocFor(v)[0] || p.dayOne.contact } })); }} options={(s.settings.masters?.depts?.length ? s.settings.masters.depts : DEPTS)} placeholder="Select department" /></Field>
+            <Field label="Designation" req err={e.title} hint={desigList.length ? 'From Designation master' : ''}>{desigList.length ? <Sel value={f.title} bad={e.title} onChange={v => u('title', v)} options={desigList} placeholder="Select designation" /> : <Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} />}</Field>
             <Field label="Employment Type" req><Sel value={f.type} onChange={v => { u('type', v); setF(p => ({ ...p, tpl: '' })); }} options={EMP_TYPES} /></Field>
             <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>
             <Field label="Company / Legal Entity" req><Sel value={f.company} onChange={v => u('company', v)} options={COMPANIES} /></Field>
             <Field label="Date of Joining" req err={e.doj} hint={f.doj && !e.doj ? `${diffDays(f.doj, TODAY)} days from today` : ''}><Inp type="date" value={f.doj} bad={e.doj} onChange={x => u('doj', x.target.value)} /></Field>
-            <Field label="Official Email (to be created)" req err={e.workEmail} hint="IT will create this mailbox"><Inp value={f.workEmail} bad={e.workEmail} onChange={x => u('workEmail', x.target.value.toLowerCase())} /></Field>
+            <Field label="Official Email (to be created)" req err={e.workEmail} hint="HR suggests it here — the mailbox itself is created by IT"><Inp value={f.workEmail} bad={e.workEmail} onChange={x => u('workEmail', x.target.value.toLowerCase())} /></Field>
             <Field label="Annual CTC (₹)" hint="Carried to Payroll Setup"><Inp value={f.ctc} onChange={x => u('ctc', x.target.value.replace(/\D/g, ''))} /></Field>
-            <Field label="Requisition / Job ID"><Inp value={f.req} onChange={x => u('req', x.target.value)} placeholder="REQ-XXX-000" /></Field>
+            <Field label="Requisition / Job ID" hint={reqOpts.length ? 'Live from Recruitment requisitions' : ''}>{reqOpts.length ? <Sel value={f.req} onChange={v => u('req', v)} options={[...reqOpts, ...(f.req && !reqOpts.some(r => r.value === f.req) ? [{ value: f.req, label: f.req }] : [])]} placeholder="Select requisition" /> : <Inp value={f.req} onChange={x => u('req', x.target.value)} placeholder="REQ-XXX-000" />}</Field>
           </div>}
           {step === 1 && <div>
             <div className="sect-t">Choose onboarding template</div>
@@ -274,7 +297,13 @@ function StartWizard({ s, cand, onCancel, onDone }) {
               <Field label="Pre-boarding starts"><Inp readOnly value={f.doj ? fmtD(addDays(f.doj, -s.settings.general.preboard)) + ` (DOJ − ${s.settings.general.preboard}d)` : '—'} /></Field>
               <Field label="Target Completion Date"><Inp readOnly value={f.doj ? fmtD(addDays(f.doj, +f.duration || 0)) : '—'} /></Field>
             </div>
-            {tpl && <><div className="sect-t mt16">Tasks that will be generated ({tplTasks.length})</div>
+            {tpl && <><div className="sect-t mt16">What this template assigns automatically</div>
+              <div className="grid g3 mb16">
+                <div className="card" style={{ padding: 12 }}><div className="row xs sb mut mb8">POLICIES ({tpl.policies.length})</div><div className="col" style={{ gap: 4, maxHeight: 110, overflow: 'auto' }}>{tpl.policies.map(pid => { const p = s.policies.find(x => x.id === pid); return p ? <div key={pid} className="xs">• {p.name}{p.synced ? <Pill tone="teal">{p.synced}</Pill> : null}</div> : null; })}{!tpl.policies.length && <span className="xs mut">None</span>}</div></div>
+                <div className="card" style={{ padding: 12 }}><div className="row xs sb mut mb8">TRAINING & INDUCTION ({tpl.sessions.length})</div><div className="col" style={{ gap: 4, maxHeight: 110, overflow: 'auto' }}>{tpl.sessions.map(sid => { const x = s.sessions.find(y => y.id === sid); return x ? <div key={sid} className="xs">• {x.title}</div> : null; })}{!tpl.sessions.length && <span className="xs mut">None</span>}</div></div>
+                <div className="card" style={{ padding: 12 }}><div className="row xs sb mut mb8">FOLLOW-UP REVIEWS ({tpl.reviews.length})</div><div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>{tpl.reviews.map(r => <span key={r} className="tag">{r}-day</span>)}{!tpl.reviews.length && <span className="xs mut">None</span>}</div><div className="xs mut mt8">Auto-scheduled from the joining date — only these reviews are created.</div></div>
+              </div>
+              <div className="sect-t">Tasks that will be generated ({tplTasks.length})</div>
               <div className="card" style={{ maxHeight: 280, overflow: 'auto' }}><table className="t"><thead><tr><th>Phase</th><th>Task</th><th>Owner</th><th>Due</th><th>Type</th></tr></thead><tbody>
                 {tplTasks.map(t => <tr key={t.id}><td><Pill tone="gray">{phaseLbl(t.offset)}</Pill></td><td className="sb">{t.title}</td><td>{t.owner}</td><td className="sm">{f.doj ? fmtD(addDays(f.doj, t.offset)) : `DOJ ${t.offset >= 0 ? '+' : ''}${t.offset}d`}</td><td>{t.mandatory ? <Pill tone="red">Mandatory</Pill> : <Pill tone="gray">Optional</Pill>}{t.approval && <> <Pill tone="amber">Approval</Pill></>}</td></tr>)}
               </tbody></table></div>
@@ -285,12 +314,12 @@ function StartWizard({ s, cand, onCancel, onDone }) {
           {step === 2 && <div>
             <div className="note mb16"><Icon n="info" s={16} />Each template task is owned by a <b>&nbsp;role&nbsp;</b>. Here you decide <b>&nbsp;who&nbsp;</b> fills that role for this joiner — tasks are routed to them automatically.</div>
             <div className="fgrid f2">
-              <Field label="Reporting Manager" req err={e.manager} hint="Owns Day-1 welcome, goals and 30-60-90 reviews"><Sel value={f.manager} bad={e.manager} onChange={v => u('manager', v)} options={PEOPLE.managers.map(m => ({ value: m.name, label: `${m.name} — ${m.title}` }))} placeholder="Select manager" /></Field>
-              <Field label="HR SPOC" req err={e.hr} hint="Owns documents, BGV and closure"><Sel value={f.hr} onChange={v => u('hr', v)} options={PEOPLE.hr} /></Field>
-              <Field label="IT Owner" req err={e.itOwner} hint="Owns accounts & laptop"><Sel value={f.itOwner} onChange={v => u('itOwner', v)} options={PEOPLE.it} /></Field>
+              <Field label="Reporting Manager" req err={e.manager} hint={f.dept ? `Managers & HODs of ${f.dept}` : 'Owns Day-1 welcome, goals and 30-60-90 reviews'}><Sel value={f.manager} bad={e.manager} onChange={v => u('manager', v)} options={mgrsForDept(f.dept).map(m => ({ value: m.name, label: `${m.name} — ${m.title || 'Manager'}${m.isHead ? ' (HOD)' : ''}` }))} placeholder="Select manager" /></Field>
+              <Field label="HR SPOC" req err={e.hr} hint="Owns documents and closure"><Sel value={f.hr} onChange={v => u('hr', v)} options={hrOpts} /></Field>
+              <Field label="IT Owner" req err={e.itOwner} hint="IT Admins — roles are managed in Company module"><Sel value={f.itOwner} onChange={v => u('itOwner', v)} options={itOpts} /></Field>
               <Field label="Payroll Owner"><Inp readOnly value="Kavya Nair (from Settings)" /></Field>
             </div>
-            <div className="sect-t mt16">Onboarding Buddy {tpl?.buddy && <Pill tone="amber">Required by template</Pill>}</div>
+            <div className="sect-t mt16">Onboarding Buddy {tpl?.buddy && <Pill tone="amber">Required by template</Pill>} <span className="xs mut">· same-department employees only</span></div>
             {e.buddy && <div className="note red mb12"><Icon n="alert" s={16} />{e.buddy}</div>}
             <div className="grid g3">{buddies.map(b => { const full = b.load >= b.cap; return <div key={b.name} className="card" onClick={() => !full && u('buddy', b.name)} style={{ padding: 12, cursor: full ? 'not-allowed' : 'pointer', opacity: full ? .5 : 1, borderColor: f.buddy === b.name ? 'var(--g)' : null, boxShadow: f.buddy === b.name ? '0 0 0 3px rgba(21,150,95,.12)' : null }}>
               <Emp name={b.name} sub={b.title} /><div className="row mt8 xs" style={{ gap: 6 }}><span className="tag">{b.tenure}</span><span className="tag">★ {b.rating}</span><span className="sp" /><span className={full ? 'sb' : 'mut'} style={{ color: full ? 'var(--red)' : null }}>{b.load}/{b.cap} joiners</span></div></div>; })}
@@ -298,31 +327,27 @@ function StartWizard({ s, cand, onCancel, onDone }) {
             {!buddies.length && <div className="note amber mt12"><Icon n="alert" s={16} />No active buddies in {f.dept}. Add buddies in Manager & Buddy → Buddy Pool, or choose “Assign later”.</div>}
           </div>}
           {step === 3 && <div>
+            <div className="note green mb16"><Icon n="checkCircle" s={16} />Background verification is completed in <b>&nbsp;Preboarding&nbsp;</b> before employees enter onboarding — it is no longer part of this wizard{f.employeeDbId ? ' (this joiner\'s BGV is already Clear)' : '. Direct hires can initiate it later from Documents & BGV.'}</div>
             <div className="sect-t">1 · Documents to collect from joiner</div>
             {e.docs && <div className="note red mb12"><Icon n="alert" s={16} />{e.docs}</div>}
             <div className="grid g2 mb16" style={{ gap: 8 }}>{DOC_TYPES.map(d => <Check key={d.name} on={f.docs.includes(d.name)} onChange={v => u('docs', v ? [...f.docs, d.name] : f.docs.filter(x => x !== d.name))}>{d.name} {d.mand && <span className="xs mut">(mandatory)</span>}</Check>)}</div>
             <div className="divider" />
-            <div className="row mb12"><div className="sect-t" style={{ margin: 0 }}>2 · Background verification</div><span className="sp" /><span className="sm">Initiate BGV now</span><Toggle on={f.bgvNow} onChange={v => u('bgvNow', v)} /></div>
-            {f.bgvNow && <div className="fgrid f3 mb16"><Field label="BGV Vendor" req><Sel value={f.bgvVendor} onChange={v => u('bgvVendor', v)} options={s.settings.bgv.vendors} /></Field>
-              <Field label="Checks" req err={e.bgvChecks} className="span2"><ChipSel value={f.bgvChecks} options={BGV_CHECKS} onChange={v => u('bgvChecks', v)} /></Field></div>}
-            {!f.bgvNow && <div className="note amber mb16"><Icon n="info" s={16} />BGV will stay “Not Started”. You can initiate it later from Documents & BGV.</div>}
-            <div className="divider" />
-            <div className="row mb12"><div className="sect-t" style={{ margin: 0 }}>3 · IT account request</div><span className="sp" /><span className="sm">Auto-raise to IT</span><Toggle on={f.itNow} onChange={v => u('itNow', v)} /></div>
+            <div className="row mb12"><div className="sect-t" style={{ margin: 0 }}>2 · IT account request</div><span className="sp" /><span className="sm">Auto-raise to IT</span><Toggle on={f.itNow} onChange={v => u('itNow', v)} /></div>
             {f.itNow && <Field label="Applications" className="mb16"><ChipSel value={f.apps} options={['Microsoft 365', 'Google Workspace', 'Slack', 'Jira', 'GitHub', 'Salesforce', 'HubSpot', 'Zoho Books', 'Figma']} onChange={v => u('apps', v)} /></Field>}
             <div className="divider" />
-            <div className="sect-t">4 · Day-1 joining instructions (shown on joiner portal)</div>
+            <div className="sect-t">3 · Day-1 joining instructions (shown on joiner portal)</div>
             <div className="fgrid f3"><Field label="Reporting Time"><Inp type="time" value={f.dayOne.time} onChange={x => u('dayOne', { ...f.dayOne, time: x.target.value })} /></Field>
               <Field label="Reporting Venue"><Inp value={f.dayOne.venue} onChange={x => u('dayOne', { ...f.dayOne, venue: x.target.value })} /></Field>
-              <Field label="Point of Contact"><Sel value={f.dayOne.contact} onChange={v => u('dayOne', { ...f.dayOne, contact: v })} options={PEOPLE.hr} /></Field></div>
+              <Field label="Point of Contact" hint={f.dept ? `${f.dept} employees & managers` : ''}><Sel value={f.dayOne.contact} onChange={v => u('dayOne', { ...f.dayOne, contact: v })} options={pocOpts.length ? pocOpts : [f.dayOne.contact || ME].filter(Boolean)} /></Field></div>
             <Check on={f.welcome} onChange={v => u('welcome', v)} style={{ marginTop: 14 }}>Send welcome email & joiner portal invite {s.settings.workflow.approvalToStart ? 'after approval' : 'immediately'}</Check>
           </div>}
           {step === 4 && <div>
-            {s.settings.workflow.approvalToStart ? <div className="note amber mb16"><Icon n="info" s={16} />As per Settings, this onboarding goes to <b>&nbsp;{s.settings.workflow.startApprover}&nbsp;</b> for approval. Tasks are created now; invites go out after approval.</div> : <div className="note green mb16"><Icon n="checkCircle" s={16} />Onboarding becomes active immediately after you submit.</div>}
+            {s.settings.workflow.approvalToStart ? <div className="note amber mb16"><Icon n="info" s={16} />As per the approval workflow (Settings), this onboarding goes to <b>&nbsp;{tier1Label(s)}&nbsp;</b> for approval. Tasks are created now; invites go out after approval.</div> : <div className="note green mb16"><Icon n="checkCircle" s={16} />Onboarding becomes active immediately after you submit.</div>}
             <div className="grid g2">
               {[['Joiner', [['Name', f.name], ['Role', `${f.title} · ${f.dept}`], ['Type / Location', `${f.type} · ${f.loc}`], ['DOJ', fmtD(f.doj)], ['Official email', f.workEmail]], 0],
                 ['Plan', [['Template', tpl?.name], ['Duration', f.duration + ' days'], ['Target completion', fmtD(addDays(f.doj, +f.duration))], ['Tasks', tplTasks.length + f.extraTasks.length], ['Reviews', tpl?.reviews.map(r => r + '-day').join(', ')]], 1],
                 ['Owners', [['Manager', f.manager], ['Buddy', f.buddy === '__later' ? 'Assign later' : f.buddy || '—'], ['HR SPOC', f.hr], ['IT owner', f.itOwner]], 2],
-                ['Pre-boarding', [['Documents', f.docs.length + ' to collect'], ['BGV', f.bgvNow ? `${f.bgvVendor} · ${f.bgvChecks.length} checks` : 'Later'], ['IT request', f.itNow ? f.apps.join(', ') : 'Later'], ['Day 1', `${f.dayOne.time} · ${f.dayOne.venue}`]], 3]].map(([t, kv, st]) =>
+                ['Pre-boarding', [['Documents', f.docs.length + ' to collect'], ['BGV', f.employeeDbId ? 'Clear — completed in preboarding' : 'Later (Documents & BGV)'], ['IT request', f.itNow ? f.apps.join(', ') : 'Later'], ['Day 1', `${f.dayOne.time} · ${f.dayOne.venue}`]], 3]].map(([t, kv, st]) =>
                 <div key={t} className="card" style={{ padding: 14 }}><div className="row mb12"><b>{t}</b><span className="sp" /><button className="lnk" onClick={() => setStep(st)}><Icon n="edit" s={12} />Edit</button></div><dl className="kv" style={{ margin: 0 }}>{kv.map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v || '—'}</dd></Fragment>)}</dl></div>)}
             </div>
           </div>}
@@ -331,9 +356,9 @@ function StartWizard({ s, cand, onCancel, onDone }) {
           {step < 4 ? <Btn v="primary" iconR="arrowRight" onClick={next}>Continue</Btn> : <Btn v="primary" icon="rocket" onClick={submit}>{s.settings.workflow.approvalToStart ? 'Submit for Approval' : 'Start Onboarding'}</Btn>}</div>
       </div>
       <div className="col" style={{ gap: 14, position: 'sticky', top: 0 }}>
-        <div className="card pad"><div className="row mb12"><Avatar name={f.name || '?'} s={44} /><div><div className="b">{f.name || 'New Joiner'}</div><div className="sm mut">{f.title || 'Designation'} · {f.dept || 'Department'}</div></div></div>
+        <div className="card pad"><div className="row mb12"><Avatar name={f.name || '?'} s={44} /><div><div className="b">{f.name || 'New Joiner'}</div><div className="sm mut">{f.empCode ? `${f.empCode} · ` : ''}{f.title || 'Designation'} · {f.dept || 'Department'}</div></div></div>
           <dl className="kv" style={{ gridTemplateColumns: '100px 1fr', margin: 0 }}><dt>Joining</dt><dd>{fmtD(f.doj)}</dd><dt>Template</dt><dd>{tpl?.name || '—'}</dd><dt>Completes by</dt><dd>{f.doj ? fmtD(addDays(f.doj, +f.duration || 0)) : '—'}</dd><dt>Manager</dt><dd>{f.manager || '—'}</dd></dl></div>
-        <div className="card pad"><div className="b mb12">What happens after you submit</div>{['Onboarding ID & task plan are created', s.settings.workflow.approvalToStart ? `${s.settings.workflow.startApprover} gets an approval request` : null, 'Joiner gets portal access to upload documents', 'Owners receive their tasks with due dates', 'Induction invites are auto-scheduled'].filter(Boolean).map((t, i) => <div key={i} className="row sm" style={{ marginBottom: 8, alignItems: 'flex-start' }}><span style={{ width: 20, height: 20, borderRadius: 10, background: 'var(--gL)', color: 'var(--g)', display: 'grid', placeItems: 'center', fontSize: 10.5, fontWeight: 700, flex: 'none' }}>{i + 1}</span>{t}</div>)}</div>
+        <div className="card pad"><div className="b mb12">What happens after you submit</div>{['Onboarding ID & task plan are created', 'Manager, buddy & joiner get real notifications', s.settings.workflow.approvalToStart ? `${tier1Label(s)} gets an approval request (dynamic workflow)` : null, 'Joiner gets portal access to upload documents', 'Owners receive their tasks with due dates', 'Induction invites are auto-scheduled'].filter(Boolean).map((t, i) => <div key={i} className="row sm" style={{ marginBottom: 8, alignItems: 'flex-start' }}><span style={{ width: 20, height: 20, borderRadius: 10, background: 'var(--gL)', color: 'var(--g)', display: 'grid', placeItems: 'center', fontSize: 10.5, fontWeight: 700, flex: 'none' }}>{i + 1}</span>{t}</div>)}</div>
       </div>
     </div>
   </div>;

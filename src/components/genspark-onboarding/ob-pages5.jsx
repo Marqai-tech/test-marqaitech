@@ -89,12 +89,36 @@ function TemplateEditor({ s, t, onClose }) {
 }
 
 /* ---------------- SETTINGS ---------------- */
+const APPROVER_TYPES = [
+  { v: 'tenant_admin', l: 'Tenant Admin' }, { v: 'hr_admin', l: 'HR Admin' }, { v: 'department_head', l: 'Department Head (HOD)' },
+  { v: 'reporting_manager', l: 'Reporting Manager' }, { v: 'finance', l: 'Finance' }, { v: 'specific_user', l: 'Specific person…' },
+];
 function SettingsPage({ s }) {
   const [tab, setTab] = useState('general'); const [f, setF] = useState(() => structuredClone(s.settings)); const [e, setE] = useState({});
+  // ── Dynamic approval workflow (same engine as Requisition approvals) ──
+  const [tiers, setTiers] = useState(() => structuredClone(s.sync?.approvalWorkflow?.tiers || [{ tier: 1, approverType: 'tenant_admin', approverUserId: null, label: 'Tenant Admin' }]));
+  const [wfDirty, setWfDirty] = useState(false); const [wfSaving, setWfSaving] = useState(false);
+  const [wfMsg, setWfMsg] = useState('');
+  const saveWorkflow = async () => {
+    setWfSaving(true); setWfMsg('');
+    try {
+      const { getAuthHeaders } = await import('@/lib/token-storage');
+      let cid = null; try { cid = (await import('@/store/companyContextStore')).useCompanyContextStore.getState().effectiveCompanyId?.() || null; } catch (err) { /* not hydrated */ }
+      const res = await fetch('/api/genspark-onboarding/settings' + (cid ? `?companyId=${encodeURIComponent(cid)}` : ''), {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) }, credentials: 'include',
+        body: JSON.stringify({ tiers: tiers.map((t, i) => ({ tier: i + 1, approverType: t.approverType, approverUserId: t.approverUserId || null, label: t.label || APPROVER_TYPES.find(a => a.v === t.approverType)?.l || '' })) }),
+      });
+      const j = await res.json().catch(() => null);
+      if (!res.ok) { setWfMsg(j?.error || 'Failed to save workflow'); toast(j?.error || 'Failed to save workflow', 'err'); }
+      else { setWfDirty(false); setWfMsg('Saved — applies to new onboarding submissions'); toast('Approval workflow saved — ' + tiers.length + ' tier(s)'); if (j?.approvalWorkflow?.tiers) OB.setSync({ ...(s.sync || {}), approvalWorkflow: j.approvalWorkflow }); }
+    } catch (err) { setWfMsg('Network error while saving'); toast('Network error while saving workflow', 'err'); }
+    setWfSaving(false);
+  };
+  const moveTier = (i, dir) => { const a = [...tiers]; const j = i + dir; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; setTiers(a); setWfDirty(true); };
   const dirty = JSON.stringify(f) !== JSON.stringify(s.settings);
   const u = (sec, k, v) => { setF(p => ({ ...p, [sec]: { ...p[sec], [k]: v } })); setE(p => ({ ...p, [k]: '' })); };
   const save = () => { const er = validate({ ...f.general, ...f.notif, ...f.payroll }, { duration: { req: 1, min: 15, label: 'Overall duration', fn: v => +v > 365 ? 'Maximum 365 days' : '' }, preboard: { req: 1, min: 1, label: 'Pre-boarding window' }, idPrefix: { req: 1, label: 'ID prefix' }, reminderBefore: { min: 0, label: 'Reminder' }, escalateAfter: { min: 1, label: 'Escalation' }, cutoffDay: { fn: v => +v < 1 || +v > 28 ? 'Cut-off day must be 1–28' : '' } }); const slaSum = f.workflow.stages.filter(x => x.on && x.name !== 'Integration & Follow-up Reviews').length; setE(er); if (Object.keys(er).length) { toast('Please fix the highlighted fields', 'err'); return; } OB.saveSettings(f); };
-  const TABS = [['general', 'General & Timeline', 'clock'], ['workflow', 'Workflow & Approvals', 'route'], ['notif', 'Notifications & Escalation', 'bell'], ['bgv', 'BGV & Documents', 'shieldCheck'], ['payroll', 'Payroll Rules', 'wallet'], ['training', 'Training & Meetings', 'video'], ['portal', 'Employee Portal', 'user'], ['masters', 'Master Data', 'list'], ['roles', 'Roles & Access', 'lock']];
+  const TABS = [['general', 'General & Timeline', 'clock'], ['workflow', 'Workflow Stages', 'route'], ['approval', 'Approval Workflow', 'sliders'], ['notif', 'Notifications & Escalation', 'bell'], ['bgv', 'BGV & Documents', 'shieldCheck'], ['payroll', 'Payroll Rules', 'wallet'], ['training', 'Training & Meetings', 'video'], ['portal', 'Employee Portal', 'user'], ['masters', 'Master Data', 'list'], ['roles', 'Roles & Access', 'lock']];
   const Row = ({ t, d, children }) => <div className="row" style={{ padding: '13px 0', borderBottom: '1px solid var(--bd2)', gap: 20 }}><div style={{ flex: 1 }}><div className="sb">{t}</div>{d && <div className="xs mut" style={{ marginTop: 2 }}>{d}</div>}</div><div style={{ minWidth: 240, display: 'flex', justifyContent: 'flex-end' }}>{children}</div></div>;
   const g = f.general, w = f.workflow, n = f.notif, p = f.payroll, tr = f.training;
   const MasterList = ({ k, label }) => { const [v, setV] = useState(''); return <div className="card pad"><b>{label}</b><div className="chipsel mt12">{f.masters[k].map(x => <span key={x} className="on">{x}<Icon n="x" s={11} style={{ cursor: 'pointer' }} onClick={() => u('masters', k, f.masters[k].filter(y => y !== x))} /></span>)}</div><div className="row mt12"><Inp value={v} onChange={x => setV(x.target.value)} placeholder={`Add ${label.toLowerCase().replace(/s$/, '')}`} /><Btn icon="plus" onClick={() => { if (!v.trim() || f.masters[k].includes(v.trim())) { toast(v.trim() ? 'Already exists' : 'Enter a value', 'err'); return; } u('masters', k, [...f.masters[k], v.trim()]); setV(''); }}>Add</Btn></div></div>; };
@@ -122,11 +146,30 @@ function SettingsPage({ s }) {
           <Row t="Enable joiner self-service portal" d="Joiners log in before Day 1 to upload documents, sign policies etc."><Toggle on={g.portalAccess} onChange={v => u('general', 'portalAccess', v)} /></Row></>}
         {tab === 'workflow' && <><h3 className="mb12">Workflow Stages & Approvals</h3>
           <table className="t mb16"><thead><tr><th>#</th><th>Stage</th><th>SLA (days)</th><th>Stage owner</th><th>Enabled</th></tr></thead><tbody>{w.stages.map((x, i) => <tr key={x.name}><td>{i + 1}</td><td className="sb">{x.name}</td><td style={{ width: 120 }}><Inp type="number" value={x.sla} onChange={ev => { const a = [...w.stages]; a[i] = { ...x, sla: +ev.target.value }; u('workflow', 'stages', a); }} /></td><td style={{ width: 200 }}><Sel value={x.owner} onChange={v => { const a = [...w.stages]; a[i] = { ...x, owner: v }; u('workflow', 'stages', a); }} options={OWNER_ROLES} /></td><td><Toggle on={x.on} disabled={i === 0 || i === w.stages.length - 1} onChange={v => { const a = [...w.stages]; a[i] = { ...x, on: v }; u('workflow', 'stages', a); }} /></td></tr>)}</tbody></table>
-          <Row t="Approval required to start onboarding" d="New onboardings wait in “Pending Start Approval”"><div className="row"><Toggle on={w.approvalToStart} onChange={v => u('workflow', 'approvalToStart', v)} />{w.approvalToStart && <Sel value={w.startApprover} onChange={v => u('workflow', 'startApprover', v)} options={['HR Head', 'HR Manager', 'Department Head']} style={{ width: 160 }} />}</div></Row>
+          <Row t="Approval required to start onboarding" d={`Dynamic workflow decides the approver chain — ${s.sync?.approvalWorkflow?.tiers?.map(t => t.label || t.approverType).join(' → ') || s.settings.workflow.startApprover}`}><div className="row"><Toggle on={w.approvalToStart} onChange={v => u('workflow', 'approvalToStart', v)} /><a className="lnk" onClick={() => setTab('approval')}>Configure workflow</a></div></Row>
           <Row t="HR completion review before closing" d="Onboarding is closed only after HR approves the final review"><div className="row"><Toggle on={w.closureApproval} onChange={v => u('workflow', 'closureApproval', v)} />{w.closureApproval && <Sel value={w.closureApprover} onChange={v => u('workflow', 'closureApprover', v)} options={['HR Manager', 'HR Head']} style={{ width: 160 }} />}</div></Row>
           <Row t="BGV must be Clear before Day 1"><Toggle on={w.bgvBeforeJoin} onChange={v => u('workflow', 'bgvBeforeJoin', v)} /></Row>
           <Row t="Allow joining with BGV in progress (conditional)" d="Joiner may start; employment is subject to BGV clearance"><Toggle on={w.allowJoinPendingBgv} onChange={v => u('workflow', 'allowJoinPendingBgv', v)} /></Row>
           <Row t="Auto-submit for HR review when all mandatory tasks complete"><Toggle on={w.autoCloseOnAllDone} onChange={v => u('workflow', 'autoCloseOnAllDone', v)} /></Row></>}
+        {tab === 'approval' && <><h3 className="mb12">Dynamic Approval Workflow — Start Onboarding</h3>
+          <div className="note mb16"><Icon n="info" s={16} />Same configurable engine as Requisition approvals. Build the approval chain for <b>&nbsp;“Submit for Approval”&nbsp;</b> when starting onboarding — add, edit, reorder or remove any level. Saved for the whole tenant. Current default: <b>&nbsp;Tier 1 = Tenant Admin</b>.</div>
+          <div className="col" style={{ gap: 10 }}>
+            {tiers.map((t, i) => <div key={i} className="card row" style={{ padding: 12, gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className="pill dark">Tier {i + 1}</span>
+              <div style={{ minWidth: 220, flex: 1 }}><Sel value={t.approverType} onChange={v => { const a = [...tiers]; a[i] = { ...t, approverType: v, approverUserId: v === 'specific_user' ? a[i].approverUserId : null }; setTiers(a); setWfDirty(true); }} options={APPROVER_TYPES.map(x => ({ value: x.v, label: x.l }))} /></div>
+              {t.approverType === 'specific_user' && <div style={{ minWidth: 220, flex: 1 }}><Sel value={t.approverUserId || ''} onChange={v => { const a = [...tiers]; a[i] = { ...t, approverUserId: v || null }; setTiers(a); setWfDirty(true); }} options={(s.sync?.employees || []).filter(x => x.userId).map(x => ({ value: x.userId, label: `${x.name}${x.designation ? ' — ' + x.designation : ''}` }))} placeholder="Pick the approver" /></div>}
+              <div style={{ minWidth: 180 }}><Inp value={t.label || ''} placeholder="Display label (optional)" onChange={ev => { const a = [...tiers]; a[i] = { ...t, label: ev.target.value }; setTiers(a); setWfDirty(true); }} /></div>
+              <div className="row" style={{ gap: 4 }}><button className="iconbtn" title="Move up" disabled={i === 0} onClick={() => moveTier(i, -1)}>↑</button><button className="iconbtn" title="Move down" disabled={i === tiers.length - 1} onClick={() => moveTier(i, 1)}>↓</button><button className="iconbtn" disabled={tiers.length <= 1} onClick={() => { setTiers(tiers.filter((_, j) => j !== i)); setWfDirty(true); }}><Icon n="trash" s={14} /></button></div>
+            </div>)}
+          </div>
+          <div className="row mt16">
+            <Btn icon="plus" onClick={() => { setTiers([...tiers, { tier: tiers.length + 1, approverType: 'hr_admin', approverUserId: null, label: '' }]); setWfDirty(true); }}>Add approval tier</Btn>
+            <Btn icon="refresh" disabled={!wfDirty} onClick={() => { setTiers(structuredClone(s.sync?.approvalWorkflow?.tiers || [{ tier: 1, approverType: 'tenant_admin', approverUserId: null, label: 'Tenant Admin' }])); setWfDirty(false); }}>Discard changes</Btn>
+            <span className="sp" />
+            {wfMsg && <span className="sm" style={{ color: wfMsg.startsWith('Saved') ? 'var(--g)' : 'var(--red)' }}>{wfMsg}</span>}
+            <Btn v="primary" icon="save" disabled={!wfDirty || wfSaving} onClick={saveWorkflow}>{wfSaving ? 'Saving…' : 'Save Approval Workflow'}</Btn>
+          </div>
+          <div className="note amber mt16"><Icon n="alert" s={16} />Tier 1 approves first when HR clicks <b>&nbsp;Submit for Approval&nbsp;</b> on Start Onboarding. Later tiers can be wired into multi-level sign-offs as the flow expands.</div></>}
         {tab === 'notif' && <><h3 className="mb12">Notifications, Reminders & Escalation</h3>
           <div className="fgrid f3 mb12"><Field label="First reminder (days before due)" err={e.reminderBefore}><Inp type="number" value={n.reminderBefore} onChange={x => u('notif', 'reminderBefore', +x.target.value)} /></Field><Field label="Repeat reminder every (days)"><Inp type="number" value={n.reminderRepeat} onChange={x => u('notif', 'reminderRepeat', +x.target.value)} /></Field><Field label="Escalate after overdue (days)" err={e.escalateAfter}><Inp type="number" value={n.escalateAfter} bad={e.escalateAfter} onChange={x => u('notif', 'escalateAfter', +x.target.value)} /></Field>
             <Field label="Escalate to"><Sel value={n.escalateTo} onChange={v => u('notif', 'escalateTo', v)} options={['Reporting Manager', 'HR Manager', 'HR Head']} /></Field><Field label="Digest email"><Sel value={n.digest} onChange={v => u('notif', 'digest', v)} options={['Off', 'Daily', 'Weekly']} /></Field><Field label="Channels"><ChipSel value={n.channels} options={['Email', 'In-app', 'SMS', 'WhatsApp', 'Slack']} onChange={v => u('notif', 'channels', v)} /></Field></div>

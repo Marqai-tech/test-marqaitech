@@ -4,6 +4,7 @@
 /* eslint-disable react/no-unescaped-entities, react-hooks/exhaustive-deps, react-hooks/static-components, react-hooks/set-state-in-effect, react-hooks/immutability, react-hooks/globals, @typescript-eslint/no-unused-vars */
 import { useState, useEffect } from 'react';
 import { Field, Check, toast, Card } from './ob-ui';
+import { getAuthHeaders } from '@/lib/token-storage';
 
 /* ===== Onboarding data store + workflow engine ===== */
 const TODAY = '2026-12-17';
@@ -419,16 +420,52 @@ const ME = 'Meera Bansal';
 function hist(o, a, by = ME) { o.history.push({ ts: nowStamp(), by, a }); }
 function notify(d, t, page) { d.notifs.unshift({ id: Math.random(), t, ts: 'Just now', page, read: false }); }
 
+/* ─── REAL cross-user notifications ─────────────────────────────────────
+   Pushes an in-app notification (Notification model) to the given employees
+   via /api/genspark-onboarding/notify. Fire-and-forget: the module keeps
+   working even if the call fails (offline / demo mode). */
+function pushNotify(spec) {
+  try {
+    fetch('/api/genspark-onboarding/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+      credentials: 'include',
+      body: JSON.stringify(spec),
+    }).catch(() => null);
+  } catch (e) { /* silent */ }
+}
+/* Resolve employee DB ids for a set of names using the live employee sync. */
+function empIdsFor(d, names) {
+  const map = new Map(((d.sync && d.sync.employees) || []).map(e => [e.name, e.id]));
+  return [...new Set(names.filter(Boolean).map(n => map.get(n)).filter(Boolean))];
+}
+function tier1Label(d) {
+  const wf = d.sync && d.sync.approvalWorkflow;
+  const t1 = wf && wf.tiers && wf.tiers[0];
+  if (!t1) return d.settings.workflow.startApprover || 'Tenant Admin';
+  return t1.label || ({ reporting_manager: 'Reporting Manager', department_head: 'Department Head', hr_admin: 'HR Admin', tenant_admin: 'Tenant Admin', finance: 'Finance', specific_user: 'Specific approver' }[t1.approverType] || 'Approver');
+}
+
 /* ---------- Actions ---------- */
 const OB = {
   startOnboarding(p) {
-    return mut(d => {
+    let notifySpec = null;
+    const o = mut(d => {
       const n = d.onb.length + 1; const id = d.settings.general.idPrefix + String(n).padStart(3, '0');
       const tpl = d.templates.find(t => t.id === p.tpl);
       const needsApproval = d.settings.workflow.approvalToStart;
-      const o = { id, emp: d.settings.general.empPrefix + (3120 + n), name: p.name, email: p.email, workEmail: p.workEmail, phone: p.phone, dept: p.dept, title: p.title, doj: p.doj, manager: p.manager, buddy: p.buddy, loc: p.loc, ctc: +p.ctc || 0, type: p.type, company: p.company, hr: p.hr, itOwner: p.itOwner, tpl: tpl.id, tplName: tpl.name, duration: +p.duration, target: addDays(p.doj, +p.duration), created: TODAY, status: needsApproval ? 'Pending Approval' : 'Active', recruiter: p.recruiter || '—', req: p.req || '—', dayOne: p.dayOne, history: [], cand: p.cand || '' };
+      const approver = tier1Label(d);
+      // Employee ID comes from preboarding for live joiners (Marq###);
+      // manual joiners fall back to the settings prefix rule.
+      const o = { id, emp: p.empCode || (d.settings.general.empPrefix + (3120 + n)), empDbId: p.employeeDbId || '', name: p.name, email: p.email, workEmail: p.workEmail, phone: p.phone, dept: p.dept, title: p.title, doj: p.doj, manager: p.manager, buddy: p.buddy, loc: p.loc, ctc: +p.ctc || 0, type: p.type, company: p.company, hr: p.hr, itOwner: p.itOwner, tpl: tpl.id, tplName: tpl.name, duration: +p.duration, target: addDays(p.doj, +p.duration), created: TODAY, status: needsApproval ? 'Pending Approval' : 'Active', recruiter: p.recruiter || '—', req: p.req || '—', dayOne: p.dayOne, history: [], cand: p.cand || '' };
       o.docs = DOC_TYPES.filter(x => p.docs.includes(x.name)).map(x => ({ name: x.name, mand: x.mand, status: 'Pending', file: '', reason: '', on: '' }));
-      o.bgv = { status: p.bgvNow && !needsApproval ? 'In Progress' : 'Not Started', vendor: p.bgvVendor, caseId: p.bgvNow ? 'BGV-' + (7800 + n) : '', initiated: p.bgvNow ? TODAY : '', closed: '', checks: p.bgvChecks.map(c => ({ name: c, status: p.bgvNow ? 'In Progress' : 'Not Started', remarks: '' })), consent: false, report: false };
+      // Background verification happens in PREBOARDING — joiners only reach
+      // this wizard after documents + BGV are cleared and the employee record
+      // exists. Manual (direct) joiners can still initiate BGV later from
+      // Documents & BGV.
+      o.bgv = p.employeeDbId
+        ? { status: 'Clear', vendor: 'Completed in preboarding', caseId: '—', initiated: '', closed: TODAY, checks: [], consent: true, report: true }
+        : { status: 'Not Started', vendor: '', caseId: '', initiated: '', closed: '', checks: [], consent: false, report: false };
       o.payroll = defaultPayroll(o, d.settings);
       o.policies = tpl.policies.map(pid => ({ id: pid, status: 'Pending', on: '', sig: '' }));
       o.reviews = tpl.reviews.map(x => ({ type: x, due: addDays(p.doj, x), reviewer: p.manager, status: 'Scheduled', outcome: '', ratings: null, comments: '', actions: '', emp: '', on: '' }));
@@ -438,13 +475,27 @@ const OB = {
       if (p.itNow) d.it.push({ id: 'ITP-00' + (200 + n), onb: id, email: p.workEmail, username: p.workEmail.split('@')[0], apps: p.apps, role: p.title, vpn: true, device: 'Laptop', itOwner: p.itOwner, status: 'Requested', date: TODAY, remarks: 'Auto-raised from Start Onboarding' });
       if (d.settings.training.autoAssignInduction) d.sessions.forEach(s => { if (tpl.sessions.includes(s.id) && s.date >= TODAY && !s.parts.includes(id)) s.parts.push(id); });
       hist(o, `Onboarding initiated with template “${tpl.name}”`);
-      if (needsApproval) hist(o, `Sent to ${d.settings.workflow.startApprover} for approval`, 'System');
+      if (p.employeeDbId) hist(o, 'Preboarding completed — employee ID & account carried over', 'System');
+      if (needsApproval) hist(o, `Sent to ${approver} for approval (dynamic workflow)`, 'System');
       if (p.welcome && !needsApproval) hist(o, 'Welcome email & joiner portal invite sent', 'System');
       d.onb.push(o);
       if (p.cand) { const c = d.candidates.find(c => c.id === p.cand); if (c) c.status = 'Onboarding Initiated'; }
       notify(d, `Onboarding ${needsApproval ? 'submitted for approval' : 'started'} for ${p.name}`, needsApproval ? 'start' : 'list');
+      notifySpec = {
+        title: needsApproval ? `Onboarding pending approval — ${p.name}` : `You are onboarding ${p.name}`,
+        message: needsApproval
+          ? `${p.name} (${p.title || ''}) starts on ${fmtD(p.doj)}. The onboarding plan awaits your approval.`
+          : `${p.name} joins on ${fmtD(p.doj)}. Manager: ${p.manager || '—'} · Buddy: ${p.buddy || 'to be assigned'} · Template: ${tpl.name}.`,
+        link: '/genspark-onboarding?tab=list',
+        category: 'onboarding',
+        employeeIds: empIdsFor(d, [p.manager, p.buddy]),
+      };
+      if (p.employeeDbId) notifySpec.employeeIds.push(p.employeeDbId);
+      notifySpec.employeeIds = [...new Set(notifySpec.employeeIds)];
       return o;
     }, null);
+    if (notifySpec && notifySpec.employeeIds.length) pushNotify(notifySpec);
+    return o;
   },
   approveStart(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Active'; if (o.bgv.caseId && o.bgv.status === 'Not Started') { o.bgv.status = 'In Progress'; o.bgv.initiated = TODAY; o.bgv.checks.forEach(c => c.status = 'In Progress'); } hist(o, 'Onboarding start approved'); hist(o, 'Welcome email & joiner portal invite sent', 'System'); }, 'Approved — onboarding is now active and the joiner has been invited'); },
   rejectStart(id, r) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Rejected'; o.holdReason = r; hist(o, 'Onboarding start rejected — ' + r); const c = d.candidates.find(c => c.id === o.cand); if (c) c.status = 'Offer Accepted'; }, 'Request rejected and sent back to recruiter', 'info'); },
@@ -483,9 +534,33 @@ const OB = {
   setCheck(id, idx, status, remarks) { mut(d => { const o = d.onb.find(x => x.id === id); Object.assign(o.bgv.checks[idx], { status, remarks: remarks || '' }); if (status === 'Discrepancy') o.bgv.status = 'Discrepancy'; else if (o.bgv.checks.every(c => c.status === 'Verified')) { o.bgv.status = 'Clear'; o.bgv.closed = TODAY; o.bgv.report = true; hist(o, 'All BGV checks verified — case closed as Clear', 'System'); } else if (!o.bgv.checks.some(c => c.status === 'Discrepancy')) o.bgv.status = 'In Progress'; hist(o, `BGV check “${o.bgv.checks[idx].name}” → ${status}`); }, `Check marked ${status}`); },
   closeBgv(id, status, remarks) { mut(d => { const o = d.onb.find(x => x.id === id); o.bgv.status = status; o.bgv.closed = TODAY; o.bgv.remarks = remarks; if (status === 'Clear') o.bgv.checks.forEach(c => c.status = c.status === 'Discrepancy' ? 'Verified' : 'Verified'); hist(o, `BGV final verdict: ${status}${remarks ? ' — ' + remarks : ''}`); }, `BGV case closed as ${status}`); },
   // IT & assets
-  addIt(r) { mut(d => { d.it.unshift({ id: 'ITP-00' + (300 + d.it.length), date: TODAY, status: 'Requested', ...r }); const o = d.onb.find(x => x.id === r.onb); hist(o, 'IT account provisioning request raised'); }, 'IT provisioning request submitted'); },
-  setIt(id, status, remarks) { mut(d => { const r = d.it.find(x => x.id === id); r.status = status; if (remarks) r.remarks = remarks; const o = d.onb.find(x => x.id === r.onb); hist(o, `IT request ${id} → ${status}`, 'Ramesh K'); }, `Request marked ${status}`); },
-  allocate(p) { mut(d => { const a = d.assets.find(x => x.id === p.asset); Object.assign(a, { status: 'Allocated', to: p.onb, date: p.date, by: p.by, cond: p.cond, ret: p.ret, remarks: p.remarks, ack: 'Pending' }); const o = d.onb.find(x => x.id === p.onb); hist(o, `Asset ${a.id} (${a.name}) allocated${p.notify ? ' — employee notified to acknowledge' : ''}`); }, 'Asset assigned & employee notified'); },
+  addIt(r) {
+    let notifySpec = null;
+    mut(d => {
+      d.it.unshift({ id: 'ITP-00' + (300 + d.it.length), date: TODAY, status: 'Requested', ...r });
+      const o = d.onb.find(x => x.id === r.onb); hist(o, 'IT account provisioning request raised');
+      if (o && o.empDbId) notifySpec = { title: 'IT account setup started', message: `Your official email (${r.email}) and application access are being provisioned by IT.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
+    }, 'IT provisioning request submitted');
+    if (notifySpec) pushNotify(notifySpec);
+  },
+  setIt(id, status, remarks) {
+    let notifySpec = null;
+    mut(d => {
+      const r = d.it.find(x => x.id === id); r.status = status; if (remarks) r.remarks = remarks;
+      const o = d.onb.find(x => x.id === r.onb); hist(o, `IT request ${id} → ${status}`, 'IT');
+      if (status === 'Provisioned' && o && o.empDbId) notifySpec = { title: 'Your IT accounts are ready', message: `Official email ${r.email} and application access have been provisioned. You are ready for Day 1.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
+    }, `Request marked ${status}`);
+    if (notifySpec) pushNotify(notifySpec);
+  },
+  allocate(p) {
+    let notifySpec = null;
+    mut(d => {
+      const a = d.assets.find(x => x.id === p.asset); Object.assign(a, { status: 'Allocated', to: p.onb, date: p.date, by: p.by, cond: p.cond, ret: p.ret, remarks: p.remarks, ack: 'Pending' });
+      const o = d.onb.find(x => x.id === p.onb); hist(o, `Asset ${a.id} (${a.name}) allocated by ${p.by}${p.notify ? ' — employee notified to acknowledge' : ''}`);
+      if (p.notify && o && o.empDbId) notifySpec = { title: `Asset issued: ${a.name}`, message: `${a.name} (${a.id}) has been issued to you by ${p.by}. Please acknowledge receipt.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
+    }, 'Asset assigned & employee notified');
+    if (notifySpec) pushNotify(notifySpec);
+  },
   ackAsset(id, by) { mut(d => { const a = d.assets.find(x => x.id === id); a.ack = 'Acknowledged'; const o = d.onb.find(x => x.id === a.to); hist(o, `Asset ${a.id} receipt acknowledged`, by || o.name); }, 'Asset receipt acknowledged'); },
   returnAsset(id, cond) { mut(d => { const a = d.assets.find(x => x.id === id); const o = d.onb.find(x => x.id === a.to); if (o) hist(o, `Asset ${a.id} returned / revoked`); Object.assign(a, { status: cond === 'Damaged' ? 'In Repair' : 'Available', to: '', ack: '', date: '', cond: cond || a.cond }); }, 'Asset returned to inventory'); },
   addAsset(a) { mut(d => { d.assets.push({ status: 'Available', to: '', date: '', by: '', ack: '', ret: '', ...a }); }, 'Asset added to inventory'); },
@@ -497,15 +572,68 @@ const OB = {
   ackPolicy(id, pid, sig) { mut(d => { const o = d.onb.find(x => x.id === id); const p = o.policies.find(x => x.id === pid); Object.assign(p, { status: 'Acknowledged', on: TODAY, sig }); hist(o, `Policy ${pid} acknowledged with e-signature`, o.name); }, 'Policy acknowledged — thank you!'); },
   viewPolicy(id, pid) { mut(d => { const o = d.onb.find(x => x.id === id); const p = o.policies.find(x => x.id === pid); if (p.status === 'Pending') p.status = 'Viewed'; }); },
   // training
-  saveSession(s) { mut(d => { const i = d.sessions.findIndex(x => x.id === s.id); if (i >= 0) d.sessions[i] = s; else { s.id = 'TRN-' + String(d.sessions.length + 1).padStart(2, '0'); d.sessions.push(s); } s.parts.forEach(id => { const o = d.onb.find(x => x.id === id); if (o) hist(o, `Invited to “${s.title}” on ${fmtD(s.date)}`); }); }, 'Session saved & calendar invites sent'); },
+  saveSession(s) {
+    let notifySpec = null;
+    mut(d => {
+      const i = d.sessions.findIndex(x => x.id === s.id); const isNew = i < 0;
+      if (i >= 0) d.sessions[i] = s; else { s.id = 'TRN-' + String(d.sessions.length + 1).padStart(2, '0'); d.sessions.push(s); }
+      s.parts.forEach(id => { const o = d.onb.find(x => x.id === id); if (o) hist(o, `Invited to “${s.title}” on ${fmtD(s.date)}`); });
+      const ids = s.parts.map(id => (d.onb.find(x => x.id === id) || {}).empDbId).filter(Boolean);
+      const trainerIds = empIdsFor(d, [s.trainer]);
+      if (ids.length || trainerIds.length) notifySpec = { title: `${isNew ? 'Invited' : 'Updated'}: ${s.title}`, message: `${isNew ? 'You are invited to' : 'Details changed for'} “${s.title}” on ${fmtD(s.date)} at ${s.time} (${s.mode}). Facilitator: ${s.trainer}.`, link: '/genspark-onboarding?tab=training', category: 'onboarding', employeeIds: [...new Set([...ids, ...trainerIds])] };
+    }, 'Session saved & calendar invites sent');
+    if (notifySpec) pushNotify(notifySpec);
+  },
   setAtt(sid, oid, v) { mut(d => { const s = d.sessions.find(x => x.id === sid); s.att[oid] = v; }); },
   // buddy
-  assignTeam(id, manager, buddy, note) { mut(d => { const o = d.onb.find(x => x.id === id); const ch = []; if (o.manager !== manager) ch.push('manager → ' + manager); if (o.buddy !== buddy) ch.push('buddy → ' + (buddy || 'none')); o.manager = manager; o.buddy = buddy; o.reviews.forEach(r => { if (r.status !== 'Completed') r.reviewer = manager; }); hist(o, `Team updated: ${ch.join(', ') || 'no change'}${note ? ' — ' + note : ''}`); }, 'Manager & buddy assignment saved — both have been notified'); },
+  assignTeam(id, manager, buddy, note) {
+    let notifySpec = null;
+    mut(d => {
+      const o = d.onb.find(x => x.id === id); const ch = [];
+      if (o.manager !== manager) ch.push('manager → ' + manager); if (o.buddy !== buddy) ch.push('buddy → ' + (buddy || 'none'));
+      o.manager = manager; o.buddy = buddy;
+      o.reviews.forEach(r => { if (r.status !== 'Completed') r.reviewer = manager; });
+      hist(o, `Team updated: ${ch.join(', ') || 'no change'}${note ? ' — ' + note : ''}`);
+      const ids = empIdsFor(d, [manager, buddy]); if (o.empDbId) ids.push(o.empDbId);
+      if (ids.length) notifySpec = { title: `You are the ${ch.length > 1 ? 'manager & buddy' : ch[0]?.startsWith('manager') ? 'reporting manager' : 'onboarding buddy'} for ${o.name}`, message: `${o.name} (${o.title}, ${o.dept}) joins on ${fmtD(o.doj)}. Manager: ${manager}${buddy ? ' · Buddy: ' + buddy : ''}. ${note || ''}`.trim(), link: '/genspark-onboarding?tab=buddy', category: 'onboarding', employeeIds: [...new Set(ids)] };
+    }, 'Manager & buddy assignment saved — both have been notified');
+    if (notifySpec) pushNotify(notifySpec);
+  },
   savePool(pool) { mut(d => { d.buddyPool = pool; }, 'Buddy pool updated'); },
   logCheckin(c) { mut(d => { d.checkins.unshift({ id: 'CHK-' + (d.checkins.length + 1), ...c }); const o = d.onb.find(x => x.id === c.onb); hist(o, `${c.type} check-in logged by ${c.by}`); const t = d.tasks.find(t => t.onb === c.onb && /buddy check-in/i.test(t.title) && t.status !== 'Completed'); if (t && c.type === 'Buddy') { t.status = 'Completed'; t.done = TODAY; } }, 'Check-in logged'); },
   // reviews
   submitReview(id, type, data) { mut(d => { const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); Object.assign(r, data, { status: 'Completed', on: TODAY }); hist(o, `${type}-day review submitted — outcome: ${data.outcome}`, r.reviewer); if (data.outcome === 'At Risk') notify(d, `${o.name} flagged At Risk in ${type}-day review`, 'reviews'); }, `${type}-day review submitted`); },
-  rescheduleReview(id, type, date) { mut(d => { const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); r.due = date; hist(o, `${type}-day review rescheduled to ${fmtD(date)}`); }, 'Review rescheduled'); },
+  // Schedule a follow-up review session for a joiner (HR side). The 30/60/90
+  // due dates are computed automatically from the joining date; the meeting
+  // is assigned to the reporting manager. Both manager & joiner are notified.
+  scheduleReview(p) {
+    let notifySpec = null;
+    const r = mut(d => {
+      const o = d.onb.find(x => x.id === p.id); if (!o) return null;
+      let rev = o.reviews.find(x => x.type === p.type);
+      if (!rev) { rev = { type: p.type, due: p.due, reviewer: p.reviewer || o.manager, status: 'Scheduled', outcome: '', ratings: null, comments: '', actions: '', emp: '', on: '' }; o.reviews.push(rev); o.reviews.sort((a, b) => a.type - b.type); }
+      rev.due = p.due; rev.reviewer = p.reviewer || o.manager; rev.status = 'Scheduled';
+      rev.meeting = { date: p.meeting?.date || p.due, time: p.meeting?.time || '10:00', mode: p.meeting?.mode || 'Virtual', platform: p.meeting?.platform || '', link: p.meeting?.link || '', notes: p.meeting?.notes || '' };
+      hist(o, `${p.type}-day review scheduled — meeting on ${fmtD(rev.meeting.date)} (${rev.meeting.mode}) with ${rev.reviewer}`);
+      notify(d, `${o.name}'s ${p.type}-day review scheduled for ${fmtD(rev.meeting.date)}`, 'reviews');
+      const ids = empIdsFor(d, [rev.reviewer]); if (o.empDbId) ids.push(o.empDbId);
+      if (ids.length) notifySpec = { title: `${p.type}-day review scheduled — ${o.name}`, message: `Review meeting on ${fmtD(rev.meeting.date)} at ${rev.meeting.time} (${rev.meeting.mode})${rev.meeting.link ? ' · ' + rev.meeting.link : ''}. Reviewer: ${rev.reviewer}.`, link: '/genspark-onboarding?tab=reviews', category: 'onboarding', employeeIds: [...new Set(ids)] };
+      return rev;
+    }, null);
+    if (notifySpec) pushNotify(notifySpec);
+    return r;
+  },
+  rescheduleReview(id, type, date, meeting) {
+    let notifySpec = null;
+    mut(d => {
+      const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); r.due = date;
+      if (meeting) r.meeting = { ...(r.meeting || {}), ...meeting };
+      hist(o, `${type}-day review rescheduled${meeting && meeting.date ? ` — new meeting on ${fmtD(meeting.date)}` : ` to ${fmtD(date)}`}`);
+      const ids = empIdsFor(d, [r.reviewer]); if (o.empDbId) ids.push(o.empDbId);
+      if (ids.length) notifySpec = { title: `${type}-day review rescheduled — ${o.name}`, message: `New schedule: ${meeting && meeting.date ? fmtD(meeting.date) + (meeting.time ? ' at ' + meeting.time : '') : fmtD(date)}${r.meeting && r.meeting.link ? ' · ' + r.meeting.link : ''}.`, link: '/genspark-onboarding?tab=reviews', category: 'onboarding', employeeIds: [...new Set(ids)] };
+    }, 'Review rescheduled — manager & joiner notified');
+    if (notifySpec) pushNotify(notifySpec);
+  },
   addSurvey(s) { mut(d => { d.survey.unshift(s); }, 'Thanks for your feedback!'); },
   // templates & settings
   saveTemplate(t) { mut(d => { t.updated = TODAY; t.by = ME; if (!t.tasks || !t.tasks.length) t.tasks = withIds(BASE_TASKS, 'ts' + Date.now()); const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } }, 'Template saved'); },
@@ -516,15 +644,34 @@ const OB = {
   readNotifs() { mut(d => d.notifs.forEach(n => n.read = true)); },
   addSchedule(s) { mut(d => { d.scheduled.push({ id: 'SCH-' + (d.scheduled.length + 1), ...s }); }, 'Report scheduled'); },
   delSchedule(id) { mut(d => { d.scheduled = d.scheduled.filter(s => s.id !== id); }, 'Schedule removed'); },
-  // ─── Live sync from other modules (Employee / Leave / Attendance) ───
-  // Departments come from the Employee module master; leave policies from
-  // Leave → Leave Setup → Create Policy; attendance policies from
-  // Attendance → Policy Rules → Add Policy. Synced policies are merged into
-  // the policy list (tagged with .synced) so templates can attach them and
-  // onboardings auto-assign them exactly like module-native policies.
+  // ─── Live sync from other modules (Employee / Leave / Attendance / Recruitment / Preboarding) ───
+  // Departments & designations come from the Employee module master;
+  // managers = HODs (Department.headId) + managers; employees feed the buddy
+  // pool & point-of-contact; joiners = preboarding-COMPLETE employees only
+  // (offer accepted → documents + BGV done → employee ID + account created)
+  // and they are the ONLY people who enter the Ready to Onboard queue;
+  // leave policies from Leave → Leave Setup → Create Policy; attendance
+  // policies from Attendance → Policy Rules → Add Policy. Synced policies
+  // are merged into the policy list (tagged with .synced) so templates can
+  // attach them and onboardings auto-assign them exactly like module-native
+  // policies.
   setSync(data) {
     const d = structuredClone(_state);
-    d.sync = { departments: data.departments || [], leavePolicies: data.leavePolicies || [], attendancePolicies: data.attendancePolicies || [], at: nowStamp() };
+    d.sync = {
+      departments: data.departments || [],
+      departmentsFull: data.departmentsFull || [],
+      designations: data.designations || [],
+      managers: data.managers || [],
+      employees: data.employees || [],
+      itOwners: data.itOwners || [],
+      hrTeam: data.hrTeam || [],
+      requisitions: data.requisitions || [],
+      joiners: data.joiners || [],
+      approvalWorkflow: data.approvalWorkflow || { tiers: [{ tier: 1, approverType: 'tenant_admin', approverUserId: null, label: 'Tenant Admin' }], source: 'default' },
+      me: data.me || null,
+      leavePolicies: data.leavePolicies || [], attendancePolicies: data.attendancePolicies || [],
+      at: nowStamp(),
+    };
     const manual = (d.policies || []).filter(p => !p.synced);
     const leaveMapped = (d.sync.leavePolicies || [])
       .filter(p => String(p.status || 'active').toLowerCase() === 'active')
@@ -534,6 +681,23 @@ const OB = {
       .map(p => ({ id: 'AP-' + p.id, name: p.name || 'Attendance policy', cat: 'Attendance', ver: p.version || 'v1', eff: p.effectiveFrom || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Attendance policy — synced from Attendance → Policy Rules', file: '', pages: 1, synced: 'Attendance' }));
     d.policies = [...manual, ...leaveMapped, ...attMapped];
     if ((d.sync.departments || []).length) d.settings.masters.depts = d.sync.departments;
+    // ── Ready-to-Onboard queue = live preboarding-complete joiners ──
+    // Only employees whose preboarding finished (employee ID + account
+    // created) appear here; they keep any locally-changed queue status.
+    const liveCands = (d.sync.joiners || []).map(j => ({
+      id: 'PB-' + j.id, pb: j.id, empCode: j.employeeId || '', employeeDbId: j.employeeDbId || '',
+      name: j.name || 'Unknown', email: j.email || '', phone: j.phone || '',
+      dept: j.departmentName || '', title: j.designation || '', loc: '',
+      type: /intern/i.test(j.employeeType || '') ? 'Intern' : /contract/i.test(j.employeeType || '') ? 'Contract' : 'Full-time',
+      company: '', doj: j.doj || '', offer: '', accepted: '', recruiter: '', ctc: j.salary || '',
+      status: 'Offer Accepted', req: j.requisitionId || '', portal: true,
+    }));
+    const prevById = new Map((d.candidates || []).map(c => [c.id, c]));
+    const merged = liveCands.map(c => { const prev = prevById.get(c.id); return prev ? { ...c, status: prev.status || c.status, reason: prev.reason || '' } : c; });
+    const liveIds = new Set(liveCands.map(c => c.id));
+    // Keep manual/deferred/initiated entries that are not in the live feed.
+    const keepLocal = (d.candidates || []).filter(c => !liveIds.has(c.id) && (c.status !== 'Offer Accepted' || !c.portal));
+    d.candidates = [...merged, ...keepLocal];
     _state = d;
     try { localStorage.setItem(LS_KEY, JSON.stringify(_state)); } catch (e) { }
     _subs.forEach(f => f(_state));
@@ -574,4 +738,4 @@ function pbRec(d, cand) {
   return r;
 }
 
-export { TODAY, addDays, diffDays, fmtD, fmtDS, inr, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, PHASES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, BGV_VENDORS, PLATFORMS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, useStore, getState, OB, resetDemo, ME, pbOf, pbDocState, pbReady, pbBlockers, pbNextEmpId };
+export { TODAY, addDays, diffDays, fmtD, fmtDS, inr, DEPTS, LOCATIONS, EMP_TYPES, COMPANIES, PHASES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, DOC_TYPES, BGV_CHECKS, BGV_VENDORS, PLATFORMS, pickTemplate, onbTasks, isOverdue, progressOf, statusOf, stageOf, STAGES, STATUS_LABEL_TONE, docStatus, moduleDone, useStore, getState, OB, resetDemo, ME, tier1Label, pbOf, pbDocState, pbReady, pbBlockers, pbNextEmpId };

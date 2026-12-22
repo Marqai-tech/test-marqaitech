@@ -86,41 +86,87 @@ function PoolModal({ s, onClose }) {
 /* ---------------- FOLLOW-UP REVIEWS ---------------- */
 const OUTCOMES = [['On Track', 'green', 'Settling in well, meeting expectations'], ['Needs Support', 'amber', 'Some gaps — action plan agreed'], ['At Risk', 'red', 'Serious concerns — HR intervention needed']];
 function ReviewsPage({ s }) {
-  const [tab, setTab] = useState('due'); const [open, setOpen] = useState(null); const [resch, setResch] = useState(null); const [ft, setFt] = useState('');
+  const [tab, setTab] = useState('due'); const [open, setOpen] = useState(null); const [resch, setResch] = useState(null); const [ft, setFt] = useState(''); const [sched, setSched] = useState(false); const [fs, setFs] = useState('');
   const all = s.onb.filter(o => !['Withdrawn', 'Rejected', 'Pending Approval'].includes(o.status)).flatMap(o => o.reviews.map(r => ({ key: o.id + r.type, o, r, _st: r.status === 'Completed' ? 'Completed' : r.due < TODAY ? 'Overdue' : diffDays(r.due, TODAY) <= 7 ? 'Due Soon' : 'Scheduled' })));
   let rows = all.filter(x => !ft || x.r.type === +ft);
+  if (fs === 'Meeting set') rows = rows.filter(x => !!x.r.meeting);
+  if (fs === 'Not scheduled') rows = rows.filter(x => !x.r.meeting);
+  if (fs === 'Overdue') rows = rows.filter(x => x._st === 'Overdue');
+  if (fs === 'Completed') rows = rows.filter(x => x._st === 'Completed');
   if (tab === 'due') rows = rows.filter(x => ['Overdue', 'Due Soon'].includes(x._st));
   if (tab === 'up') rows = rows.filter(x => x._st === 'Scheduled');
   if (tab === 'done') rows = rows.filter(x => x._st === 'Completed');
   const done = all.filter(x => x._st === 'Completed');
   const cur = open && (() => { const o = s.onb.find(y => y.id === open.id); return { o, r: o.reviews.find(r => r.type === open.type) }; })();
   return <div>
-    <PageHead crumbs={['Follow-up Reviews']} icon="calendar" title="Follow-up Reviews (30-60-90)" sub="Structured check-points after joining to confirm the new hire is settling in — and to catch problems early" right={<ExportBtn size="" rows={rows} name="Follow-up Reviews" cols={[{ k: 'n', label: 'Employee', x: x => x.o.name }, { k: 't', label: 'Review', x: x => x.r.type + '-day' }, { k: 'd', label: 'Due', x: x => fmtD(x.r.due) }, { k: 'rv', label: 'Reviewer', x: x => x.r.reviewer }, { k: '_st', label: 'Status' }, { k: 'oc', label: 'Outcome', x: x => x.r.outcome }, { k: 'c', label: 'Comments', x: x => x.r.comments }, { k: 'ac', label: 'Action Plan', x: x => x.r.actions }]} />} />
+    <PageHead crumbs={['Follow-up Reviews']} icon="calendar" title="Follow-up Reviews (30-60-90)" sub="Schedule review sessions per candidate with their reporting manager — dates auto-computed from the joining date — and capture outcomes" right={<><ExportBtn size="" rows={rows} name="Follow-up Reviews" cols={[{ k: 'n', label: 'Employee', x: x => x.o.name }, { k: 't', label: 'Review', x: x => x.r.type + '-day' }, { k: 'd', label: 'Due', x: x => fmtD(x.r.due) }, { k: 'rv', label: 'Reviewer', x: x => x.r.reviewer }, { k: '_st', label: 'Status' }, { k: 'oc', label: 'Outcome', x: x => x.r.outcome }, { k: 'c', label: 'Comments', x: x => x.r.comments }, { k: 'ac', label: 'Action Plan', x: x => x.r.actions }]} /><Btn v="primary" icon="calendar" onClick={() => setSched(true)}>Schedule Review</Btn></>} />
     <div className="card pad mb16" style={{ background: 'linear-gradient(100deg,#f3faf7,#f5f8fd)' }}>
-      <div className="row" style={{ gap: 18, alignItems: 'flex-start' }}><IconCircle n="help" tone="blue" s={46} /><div style={{ flex: 1 }}><b style={{ fontSize: 14 }}>Why follow-up reviews?</b><div className="sm mt8" style={{ color: 'var(--ink2)', lineHeight: 1.6 }}>Onboarding doesn't end on Day 1. The template schedules reviews at <b>30, 60 and 90 days</b> after joining. The <b>reporting manager</b> rates the joiner on 4 areas, picks an outcome and agrees actions; the <b>joiner</b> adds their own feedback on the portal. “At Risk” alerts HR immediately. The 90-day review feeds the probation recommendation.</div></div>
+      <div className="row" style={{ gap: 18, alignItems: 'flex-start' }}><IconCircle n="help" tone="blue" s={46} /><div style={{ flex: 1 }}><b style={{ fontSize: 14 }}>Why follow-up reviews?</b><div className="sm mt8" style={{ color: 'var(--ink2)', lineHeight: 1.6 }}>Onboarding doesn't end on Day 1. Reviews are scheduled at <b>30, 60 and 90 days</b> after the joining date — dates are picked automatically from each employee's DOJ. Each session is assigned to the <b>reporting manager</b>, who submits the review form; HR can reschedule any session at any time and both manager & joiner are notified.</div></div>
         <div className="row" style={{ gap: 8 }}>{[[30, 'Settling in'], [60, 'Contributing'], [90, 'Probation view']].map(([d, l], i) => <Fragment key={d}><div style={{ textAlign: 'center', background: '#fff', border: '1px solid var(--bd)', borderRadius: 10, padding: '8px 12px' }}><div className="b" style={{ color: 'var(--g)', fontSize: 16 }}>{d}d</div><div className="xs mut">{l}</div></div>{i < 2 && <Icon n="arrowRight" s={14} c="#9fb6c4" />}</Fragment>)}</div></div></div>
     <div className="grid g4 mb16">
+      <Kpi2 icon="calendar" tone="blue" l="Meetings Scheduled" v={all.filter(x => x.r.meeting && x._st !== 'Completed').length} onClick={() => { setTab('all'); setFs('Meeting set'); }} />
       <Kpi2 icon="alert" tone="red" l="Overdue Reviews" v={all.filter(x => x._st === 'Overdue').length} onClick={() => setTab('due')} />
       <Kpi2 icon="clock" tone="amber" l="Due in 7 days" v={all.filter(x => x._st === 'Due Soon').length} onClick={() => setTab('due')} />
       <Kpi2 icon="checkCircle" tone="green" l="Completed" v={done.length} onClick={() => setTab('done')} />
-      <Kpi2 icon="flag" tone="purple" l="Needs Support / At Risk" v={done.filter(x => x.r.outcome !== 'On Track').length} onClick={() => setTab('done')} />
     </div>
     <Tabs value={tab} onChange={setTab} tabs={[{ id: 'due', label: 'Action Needed', icon: 'alert', count: all.filter(x => ['Overdue', 'Due Soon'].includes(x._st)).length }, { id: 'up', label: 'Upcoming', icon: 'calendar', count: all.filter(x => x._st === 'Scheduled').length }, { id: 'done', label: 'Completed', icon: 'checkCircle', count: done.length }, { id: 'all', label: 'All', icon: 'list', count: all.length }]} />
-    <div className="card"><div className="row" style={{ padding: 12 }}><FSel icon="calendar" label="Review" value={ft} onChange={setFt} options={['30', '60', '90']} /></div>
+    <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><FSel icon="calendar" label="Review" value={ft} onChange={setFt} options={['30', '45', '60', '90', '180'].filter(t => all.some(x => x.r.type === +t))} /><FSel icon="filter" label="Schedule status" value={fs} onChange={setFs} options={['Meeting set', 'Not scheduled', 'Overdue', 'Completed']} /><span className="sp" /><span className="sm mut">{all.filter(x => x.r.meeting).length} with a meeting · {all.filter(x => !x.r.meeting).length} without</span></div>
       <DataTable rows={rows} rowKey="key" cols={[
         { k: 'n', label: 'Employee', sortVal: x => x.o.name, r: x => <Emp name={x.o.name} sub={`${x.o.dept} · Joined ${fmtD(x.o.doj)}`} /> },
         { k: 't', label: 'Review', sortVal: x => x.r.type, r: x => <span className="pill dark">{x.r.type}-day</span> },
-        { k: 'd', label: 'Due Date', sortVal: x => x.r.due, r: x => <span style={{ color: x._st === 'Overdue' ? 'var(--red)' : null, fontWeight: 600 }}>{fmtD(x.r.due)}</span> },
+        { k: 'd', label: 'Auto Due (DOJ+days)', sortVal: x => x.r.due, r: x => <span style={{ color: x._st === 'Overdue' ? 'var(--red)' : null, fontWeight: 600 }}>{fmtD(x.r.due)}</span> },
+        { k: 'm', label: 'Meeting', nosort: true, r: x => x.r.meeting ? <div><div className="sm sb">{fmtD(x.r.meeting.date)}{x.r.meeting.time ? ` · ${x.r.meeting.time}` : ''}</div><div className="xs mut">{x.r.meeting.mode}{x.r.meeting.link ? ' · link set' : ''}</div></div> : <Pill tone="amber">Not scheduled</Pill> },
         { k: 'rv', label: 'Reviewer', r: x => x.r.reviewer }, { k: '_st', label: 'Status', r: x => <Pill s={x._st} /> },
         { k: 'oc', label: 'Outcome', r: x => x.r.outcome ? <Pill tone={OUTCOMES.find(o => o[0] === x.r.outcome)[1]} dot>{x.r.outcome}</Pill> : '—' },
-        { k: 'a', label: 'Actions', nosort: true, stop: true, r: x => x._st === 'Completed' ? <Btn size="xs" icon="eye" onClick={() => setOpen({ id: x.o.id, type: x.r.type })}>View</Btn> : <div className="row" style={{ gap: 5 }}><Btn size="xs" v="primary" icon="edit" disabled={x.o.doj > TODAY} onClick={() => setOpen({ id: x.o.id, type: x.r.type })}>Conduct Review</Btn><RowMenu items={[{ label: 'Reschedule', icon: 'calendar', onClick: () => setResch(x) }, { label: 'Remind reviewer', icon: 'send', onClick: () => OB.remind([x.o.id], `${x.r.type}-day review`) }]} /></div> }]} /></div>
+        { k: 'a', label: 'Actions', nosort: true, stop: true, r: x => x._st === 'Completed' ? <Btn size="xs" icon="eye" onClick={() => setOpen({ id: x.o.id, type: x.r.type })}>View</Btn> : <div className="row" style={{ gap: 5 }}><Btn size="xs" v="primary" icon={x.r.meeting ? 'edit' : 'calendar'} disabled={x.o.doj > TODAY && !x.r.meeting} onClick={() => x.r.meeting ? setOpen({ id: x.o.id, type: x.r.type }) : setSched({ id: x.o.id, type: x.r.type })}>{x.r.meeting ? 'Conduct Review' : 'Schedule'}</Btn><RowMenu items={[{ label: 'Reschedule meeting', icon: 'calendar', onClick: () => setResch(x) }, { label: 'Schedule meeting', icon: 'calendar', onClick: () => setSched({ id: x.o.id, type: x.r.type }) }, { label: 'Remind reviewer', icon: 'send', onClick: () => OB.remind([x.o.id], `${x.r.type}-day review`) }]} /></div> }]} /></div>
     {cur && <ReviewDrawer s={s} o={cur.o} r={cur.r} onClose={() => setOpen(null)} />}
     {resch && <RescheduleModal x={resch} onClose={() => setResch(null)} />}
+    {sched && <ScheduleReviewModal s={s} pre={sched} onClose={() => setSched(false)} />}
   </div>;
 }
+function ScheduleReviewModal({ s, pre, onClose }) {
+  const active = s.onb.filter(o => !['Withdrawn', 'Rejected', 'Pending Approval'].includes(o.status));
+  const initO = pre && pre.id ? s.onb.find(x => x.id === pre.id) : null;
+  const initType = pre && pre.type ? pre.type : null;
+  const [f, setF] = useState(() => {
+    const o = initO || active[0] || null;
+    const type = initType || (o ? ([30, 45, 60, 90, 180].find(t => !(o.reviews || []).some(r => r.type === t)) || 30) : 30);
+    return { id: o?.id || '', type, due: o?.doj ? addDays(o.doj, type) : TODAY, reviewer: o?.manager || '', mdate: o?.doj ? addDays(o.doj, type) : TODAY, mtime: '10:00', mode: 'Virtual', platform: (s.settings.training.defaultPlatform) || 'Microsoft Teams', link: '', notes: '' };
+  });
+  const [e, setE] = useState({});
+  const pick = id => { const o = s.onb.find(x => x.id === id); const type = [30, 45, 60, 90, 180].find(t => !(o.reviews || []).some(r => r.type === t)) || 30; setF(p => ({ ...p, id, type, due: o.doj ? addDays(o.doj, type) : p.due, reviewer: o.manager || '', mdate: o.doj ? addDays(o.doj, type) : p.mdate })); setE({}); };
+  const setType = t => { const o = s.onb.find(x => x.id === f.id); setF(p => ({ ...p, type: t, due: o && o.doj ? addDays(o.doj, t) : p.due, mdate: o && o.doj ? addDays(o.doj, t) : p.mdate })); setE(p => ({ ...p, type: '' })); };
+  const mgrOpts = [...new Set([...(s.sync?.managers || []).map(m => m.name), ...(s.sync?.hrTeam || []).map(h => h.name), ...s.onb.map(o => o.manager)])].filter(Boolean);
+  const o = s.onb.find(x => x.id === f.id);
+  const save = () => { const er = validate(f, { id: { req: 1, label: 'Employee' }, reviewer: { req: 1, label: 'Reviewer' }, mdate: { req: 1, label: 'Meeting date' }, link: { fn: v => f.mode !== 'In-person' && v && !/^https?:\/\/\S+\.\S+/.test(v) ? 'Enter a valid meeting URL (https://…)' : '' } }); setE(er); if (Object.keys(er).length) return; OB.scheduleReview({ id: f.id, type: f.type, due: f.due, reviewer: f.reviewer, meeting: { date: f.mdate, time: f.mtime, mode: f.mode, platform: f.mode !== 'In-person' ? f.platform : '', link: f.mode !== 'In-person' ? f.link : '', notes: f.notes } }); onClose(); };
+  return <Modal title="Schedule Review Session" sub="Per-candidate review meeting with the reporting manager — due date auto-computed from the joining date" icon="calendar" w={700} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="send" onClick={save}>Schedule & Notify</Btn></>}>
+    <div className="fgrid f3">
+      <Field label="Employee (candidate)" req err={e.id} className="span2"><Sel value={f.id} bad={e.id} onChange={pick} options={active.map(x => ({ value: x.id, label: `${x.name} · joined ${fmtD(x.doj)}` }))} placeholder="Select candidate" /></Field>
+      <Field label="Review milestone" req err={e.type} hint="Auto from template offsets"><Sel value={String(f.type)} bad={e.type} onChange={v => setType(+v)} options={['30', '45', '60', '90', '180']} /></Field>
+      <Field label="Auto due date (DOJ + days)"><Inp readOnly value={o?.doj ? `${fmtD(addDays(o.doj, f.type))} (${fmtD(o.doj)} + ${f.type}d)` : 'Pick employee first'} /></Field>
+      <Field label="Reviewer (reporting manager)" req err={e.reviewer} hint="Auto-assigned, editable"><Sel value={f.reviewer} bad={e.reviewer} onChange={v => setF(p => ({ ...p, reviewer: v }))} options={mgrOpts} placeholder="Select reporting manager" /></Field>
+      <Field label="Meeting date" req err={e.mdate} hint="Defaults to the auto due date"><Inp type="date" value={f.mdate} bad={e.mdate} onChange={x => setF(p => ({ ...p, mdate: x.target.value }))} /></Field>
+      <Field label="Meeting time" req><Inp type="time" value={f.mtime} onChange={x => setF(p => ({ ...p, mtime: x.target.value }))} /></Field>
+      <Field label="Mode"><Seg value={f.mode} onChange={v => setF(p => ({ ...p, mode: v }))} options={[{ value: 'In-person', label: 'In-person', icon: 'map' }, { value: 'Virtual', label: 'Virtual', icon: 'video' }]} /></Field>
+      {f.mode !== 'In-person' && <><Field label="Platform"><Sel value={f.platform} onChange={v => setF(p => ({ ...p, platform: v }))} options={s.settings.training.platforms.concat('Other')} /></Field>
+        <Field label="Meeting link" err={e.link} className="span2"><Inp value={f.link} bad={e.link} onChange={x => setF(p => ({ ...p, link: x.target.value }))} placeholder="https://teams.microsoft.com/l/…" /></Field></>}
+      <Field label="Agenda / notes" className="spanAll"><TA value={f.notes} onChange={x => setF(p => ({ ...p, notes: x.target.value }))} placeholder="What will be covered in this review…" /></Field>
+      <div className="note green spanAll"><Icon n="info" s={16} />On schedule, the <b>reporting manager</b> and the <b>employee</b> both receive a notification with the meeting details. Reschedule anytime from the row menu.</div>
+    </div>
+  </Modal>;
+}
 function RescheduleModal({ x, onClose }) {
-  const [d, setD] = useState(addDays(x.r.due, 7)); const [err, setErr] = useState('');
-  return <Modal title={`Reschedule ${x.r.type}-day review`} sub={x.o.name} icon="calendar" w={420} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" onClick={() => { if (d < TODAY) { setErr('Date cannot be in the past'); return; } OB.rescheduleReview(x.o.id, x.r.type, d); onClose(); }}>Reschedule</Btn></>}><Field label="New date" req err={err}><Inp type="date" value={d} bad={err} onChange={e => { setD(e.target.value); setErr(''); }} /></Field></Modal>;
+  const m = x.r.meeting || {};
+  const [d, setD] = useState(addDays(x.r.meeting?.date || x.r.due, 7)); const [t, setT] = useState(m.time || '10:00'); const [link, setLink] = useState(m.link || ''); const [notify, setNotify] = useState(true); const [err, setErr] = useState('');
+  return <Modal title={`Reschedule ${x.r.type}-day review`} sub={`${x.o.name} · reviewer ${x.r.reviewer}`} icon="calendar" w={520} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" onClick={() => { if (d < TODAY) { setErr('Date cannot be in the past'); return; } OB.rescheduleReview(x.o.id, x.r.type, d, { date: d, time: t, link }); if (notify) toast('Manager & employee notified of the new schedule', 'info'); onClose(); }}>Reschedule & Notify</Btn></>}>
+    <div className="fgrid">
+      <Field label="New meeting date" req err={err}><Inp type="date" value={d} bad={err} onChange={e => { setD(e.target.value); setErr(''); }} /></Field>
+      <Field label="New meeting time"><Inp type="time" value={t} onChange={e => setT(e.target.value)} /></Field>
+      {x.r.meeting && x.r.meeting.mode !== 'In-person' && <Field label="Updated meeting link"><Inp value={link} onChange={e => setLink(e.target.value)} placeholder="https://…" /></Field>}
+      <Field label="Due date note"><Inp readOnly value={`Auto milestone stays DOJ + ${x.r.type}d — only the meeting moves`} /></Field>
+      <Check on={notify} onChange={v => setNotify(v)}>Notify reporting manager & employee about the change</Check>
+    </div>
+  </Modal>;
 }
 function ReviewDrawer({ s, o, r, onClose }) {
   const ro = r.status === 'Completed';

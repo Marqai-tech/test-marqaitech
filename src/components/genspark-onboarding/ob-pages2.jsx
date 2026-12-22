@@ -224,27 +224,34 @@ function ReturnModal({ a, onClose }) {
   </Modal>;
 }
 function ItProvision({ s, pre }) {
-  const blank = { onb: pre || '', email: '', username: '', apps: [], role: '', vpn: true, device: 'Laptop', itOwner: 'Ramesh K', remarks: '' };
+  const blank = { onb: pre || '', email: '', username: '', apps: [], vpn: true, device: 'Laptop', itOwner: (s.sync?.itOwners?.[0]?.name) || 'Ramesh K', remarks: '' };
   const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [fs, setFs] = useState(''); const [view, setView] = useState(null); const [rej, setRej] = useState(null);
   const o = s.onb.find(x => x.id === f.onb);
-  const pick = id => { const x = s.onb.find(y => y.id === id); setF({ ...f, onb: id, email: x ? x.workEmail : '', username: x ? x.workEmail.split('@')[0] : '', role: x ? x.title : '' }); setE({}); };
+  const pick = id => { const x = s.onb.find(y => y.id === id); setF({ ...f, onb: id, email: x ? x.workEmail : '', username: x ? x.workEmail.split('@')[0] : '' }); setE({}); };
   useEffect(() => { if (pre) pick(pre); }, [pre]);
-  const submit = () => { const er = validate(f, { onb: { req: 1, label: 'Employee' }, email: { req: 1, email: 1, label: 'Official email', fn: v => s.it.some(r => r.email === v && r.status !== 'Rejected') ? 'A request already exists for this email' : '' }, username: { req: 1, label: 'Login username', pattern: /^[a-z0-9._]+$/, msg: 'Use lowercase letters, numbers, dot or underscore' }, apps: { req: 1, label: 'At least one application' }, role: { req: 1, label: 'Role / permission profile' }, itOwner: { req: 1, label: 'IT owner' } }); setE(er); if (Object.keys(er).length) return; OB.addIt(f); setF(blank); };
+  const submit = () => { const er = validate(f, { onb: { req: 1, label: 'Employee' }, email: { req: 1, email: 1, label: 'Official email', fn: v => s.it.some(r => r.email === v && r.status !== 'Rejected') ? 'A request already exists for this email' : '' }, username: { req: 1, label: 'Login username', pattern: /^[a-z0-9._]+$/, msg: 'Use lowercase letters, numbers, dot or underscore' }, apps: { req: 1, label: 'At least one application' }, itOwner: { req: 1, label: 'IT owner' } }); setE(er); if (Object.keys(er).length) return; OB.addIt(f); setF(blank); };
   const rows = s.it.map(r => ({ ...r, _o: s.onb.find(x => x.id === r.onb) || {} })).filter(r => (r._o.name + r.email + r.id).toLowerCase().includes(q.toLowerCase()) && (!fs || r.status === fs));
   const next = { Requested: 'In Progress', 'In Progress': 'Provisioned' };
+  // ── Provisioning clarity for HR: who is DONE vs who is NOT ──
+  const active = activeOnb(s);
+  const doneList = active.filter(x => s.it.some(r => r.onb === x.id && r.status === 'Provisioned'));
+  const notDoneList = active.filter(x => !s.it.some(r => r.onb === x.id && r.status === 'Provisioned'));
+  const itOwnerOpts = (s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it);
   return <div>
     <div className="card mb16"><div className="cb">
-      <div className="row mb16"><IconCircle n="userPlus" tone="green" s={42} /><div><div className="b" style={{ fontSize: 15 }}>IT Provisioning</div><div className="sm mut">Provide and manage system access for new employees.</div></div><span className="sp" /><div className="note green" style={{ maxWidth: 380 }}><Icon n="info" s={16} /><div><b>IT Access Guidelines</b><div className="xs">Access must follow least-privilege principles and be auditable. Requests are auto-raised from Start Onboarding when enabled.</div></div></div></div>
+      <div className="row mb16"><IconCircle n="userPlus" tone="green" s={42} /><div><div className="b" style={{ fontSize: 15 }}>IT Provisioning</div><div className="sm mut">Provide and manage system access for new employees.</div></div><span className="sp" /><div className="note green" style={{ maxWidth: 380 }}><Icon n="info" s={16} /><div><b>IT Access Guidelines</b><div className="xs">Role profiles are managed in the Company module (roles & permissions). Requests are auto-raised from Start Onboarding when enabled.</div></div></div></div>
+      <div className="row mb16" style={{ gap: 14, alignItems: 'stretch', flexWrap: 'wrap' }}>
+        <div className="card" style={{ flex: 1, minWidth: 260, padding: 12, borderColor: 'var(--gL)' }}><div className="row xs sb" style={{ color: 'var(--g)' }}><Icon n="checkCircle" s={14} />IT PROVISIONING DONE ({doneList.length})</div><div className="sm mt8" style={{ lineHeight: 1.7 }}>{doneList.map(x => x.name).join(' · ') || <span className="mut">Nobody fully provisioned yet</span>}</div></div>
+        <div className="card" style={{ flex: 1, minWidth: 260, padding: 12, borderColor: '#fde8c8' }}><div className="row xs sb" style={{ color: '#b77316' }}><Icon n="clock" s={14} />NOT PROVISIONED YET ({notDoneList.length})</div><div className="sm mt8" style={{ lineHeight: 1.7 }}>{notDoneList.slice(0, 8).map(x => <a key={x.id} style={{ marginRight: 8 }} onClick={() => pick(x.id)}>{x.name}</a>).slice(0, 8)}{notDoneList.length > 8 ? ` +${notDoneList.length - 8} more` : ''}{!notDoneList.length && <span className="mut">All caught up</span>}</div></div>
+      </div>
       <div className="fgrid f5">
         <Field label="Employee" req err={e.onb} className="span2"><Sel value={f.onb} bad={e.onb} onChange={pick} options={activeOnb(s).map(x => ({ value: x.id, label: `${x.name} (${x.emp})` }))} placeholder="Select employee" /></Field>
-        <Field label="Employee ID"><Inp readOnly value={o?.emp || ''} placeholder="Auto" /></Field>
+        <Field label="Employee ID" hint="From preboarding"><Inp readOnly value={o?.emp || ''} placeholder="Auto" /></Field>
         <Field label="Department"><Inp readOnly value={o?.dept || ''} placeholder="Auto" /></Field>
-        <Field label="Company"><Inp readOnly value={o?.company || ''} placeholder="Auto" /></Field>
-        <Field label="Official Email" req err={e.email}><Inp value={f.email} bad={e.email} onChange={x => setF({ ...f, email: x.target.value })} placeholder="employee@technova.com" /></Field>
+        <Field label="Official Email" req err={e.email} hint="HR creates the mailbox here"><Inp value={f.email} bad={e.email} onChange={x => setF({ ...f, email: x.target.value })} placeholder="employee@technova.com" /></Field>
         <Field label="Login Username" req err={e.username}><Inp value={f.username} bad={e.username} onChange={x => setF({ ...f, username: x.target.value })} placeholder="Enter username" /></Field>
-        <Field label="Role / Permission Profile" req err={e.role}><Sel value={f.role} bad={e.role} onChange={v => setF({ ...f, role: v })} options={[...new Set([o?.title, 'Developer', 'Product Manager', 'Marketing Exec', 'Sales Executive', 'HR Executive', 'Finance User', 'Standard User'].filter(Boolean))]} placeholder="Select role" /></Field>
         <Field label="Device Requirement"><Sel value={f.device} onChange={v => setF({ ...f, device: v })} options={['Laptop', 'Desktop', 'BYOD', 'None']} /></Field>
-        <Field label="IT Owner" req err={e.itOwner}><Sel value={f.itOwner} onChange={v => setF({ ...f, itOwner: v })} options={PEOPLE.it} /></Field>
+        <Field label="IT Owner" req err={e.itOwner}><Sel value={f.itOwner} onChange={v => setF({ ...f, itOwner: v })} options={itOwnerOpts} /></Field>
         <Field label="Application Access" req err={e.apps} className="span3"><ChipSel value={f.apps} options={['Microsoft 365', 'Google Workspace', 'Slack', 'Jira', 'Confluence', 'GitHub', 'Salesforce', 'HubSpot', 'Workday', 'Zoho Books', 'Figma']} onChange={v => setF({ ...f, apps: v })} /></Field>
         <Field label="VPN Access"><div className="row" style={{ height: 36 }}><Toggle on={f.vpn} onChange={v => setF({ ...f, vpn: v })} /><span className="sm">{f.vpn ? 'Enabled' : 'Disabled'}</span></div></Field>
         <Field label="Remarks"><Inp value={f.remarks} onChange={x => setF({ ...f, remarks: x.target.value })} placeholder="Optional" /></Field>
@@ -263,12 +270,14 @@ function ItProvision({ s, pre }) {
   </div>;
 }
 function AssetAlloc({ s, pre }) {
-  const blank = { asset: '', cat: '', onb: pre || '', date: TODAY, cond: 'Good', by: 'Ramesh K', ret: '', remarks: '', notify: true };
+  const me = (s.sync?.me?.name) || ME;
+  const blank = { asset: '', cat: '', onb: pre || '', date: TODAY, cond: 'Good', by: me, ret: '', remarks: '', notify: true };
   const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [ret, setRet] = useState(null);
   const avail = s.assets.filter(a => a.status === 'Available' && (!f.cat || a.cat === f.cat)); const a = s.assets.find(x => x.id === f.asset);
   const submit = () => { const er = validate(f, { asset: { req: 1, label: 'Asset' }, onb: { req: 1, label: 'Employee', fn: v => f.cat !== 'Accessory' && a && s.assets.some(x => x.to === v && x.cat === a.cat && a.cat === 'Laptop') ? 'This employee already has a laptop allocated' : '' }, date: { req: 1, label: 'Assigned date' }, ret: { fn: v => v && v <= f.date ? 'Return date must be after assigned date' : '' } }); setE(er); if (Object.keys(er).length) return; OB.allocate(f); setF({ ...blank, onb: '' }); };
   const rows = s.assets.filter(x => x.status === 'Allocated').map(x => ({ ...x, _o: s.onb.find(o => o.id === x.to) || {} })).filter(x => (x._o.name + x.id + x.name).toLowerCase().includes(q.toLowerCase())).sort((x, y) => y.date > x.date ? 1 : -1);
   const waiting = activeOnb(s).filter(o => !s.assets.some(x => x.to === o.id && x.cat === 'Laptop'));
+  const issuerOpts = [...new Set([me, ...(s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it)])];
   return <div>
     {waiting.length > 0 && <div className="note amber mb12"><Icon n="clock" s={16} /><div style={{ flex: 1 }}><b>{waiting.length} joiners have no laptop yet:</b> {waiting.slice(0, 5).map(o => <a key={o.id} style={{ marginRight: 10 }} onClick={() => setF({ ...f, onb: o.id, cat: 'Laptop' })}>{o.name} (DOJ {fmtDS(o.doj)})</a>)}</div></div>}
     <div className="card mb16"><div className="cb">
@@ -279,9 +288,11 @@ function AssetAlloc({ s, pre }) {
         <Field label="Serial Number"><Inp readOnly value={a?.serial || ''} placeholder="Auto" /></Field>
         <Field label="Brand / Model"><Inp readOnly value={a?.brand || ''} placeholder="Auto" /></Field>
         <Field label="Employee" req err={e.onb} className="span2"><Sel value={f.onb} bad={e.onb} onChange={v => { setF({ ...f, onb: v }); setE({ ...e, onb: '' }); }} options={activeOnb(s).map(o => ({ value: o.id, label: `${o.emp} - ${o.name}` }))} placeholder="Select employee" /></Field>
+        <Field label="Employee ID"><Inp readOnly value={(s.onb.find(x => x.id === f.onb) || {}).emp || ''} placeholder="Auto — from preboarding" /></Field>
+        <Field label="Department"><Inp readOnly value={(s.onb.find(x => x.id === f.onb) || {}).dept || ''} placeholder="Auto" /></Field>
         <Field label="Assigned Date" req err={e.date}><Inp type="date" value={f.date} onChange={x => setF({ ...f, date: x.target.value })} /></Field>
         <Field label="Asset Condition"><Sel value={f.cond} onChange={v => setF({ ...f, cond: v })} options={['Excellent', 'Good', 'Fair']} /></Field>
-        <Field label="Issued By"><Sel value={f.by} onChange={v => setF({ ...f, by: v })} options={PEOPLE.it} /></Field>
+        <Field label="Issued By" hint={f.by === me ? 'You (admin issuing this asset)' : ''}><Sel value={f.by} onChange={v => setF({ ...f, by: v })} options={issuerOpts} /></Field>
         <Field label="Expected Return Date" err={e.ret} hint="For interns / contracts"><Inp type="date" value={f.ret} bad={e.ret} onChange={x => setF({ ...f, ret: x.target.value })} /></Field>
         <Field label="Remarks" className="span3"><Inp value={f.remarks} onChange={x => setF({ ...f, remarks: x.target.value })} placeholder="Enter remarks (optional)…" /></Field>
         <Field label=" "><Check on={f.notify} onChange={v => setF({ ...f, notify: v })} style={{ height: 36 }}>Notify employee to acknowledge</Check></Field>

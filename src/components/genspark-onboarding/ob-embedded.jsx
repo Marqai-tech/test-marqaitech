@@ -60,7 +60,10 @@ function EmbeddedOnboarding() {
         if (!alive || !data || typeof data !== 'object') return;
         if ((data.departments && data.departments.length) ||
             (data.leavePolicies && data.leavePolicies.length) ||
-            (data.attendancePolicies && data.attendancePolicies.length)) {
+            (data.attendancePolicies && data.attendancePolicies.length) ||
+            (data.joiners && data.joiners.length) ||
+            (data.managers && data.managers.length) ||
+            (data.employees && data.employees.length)) {
           OB.setSync(data);
         }
       } catch (e) { /* silent — local demo data stays */ }
