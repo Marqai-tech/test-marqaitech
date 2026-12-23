@@ -114,7 +114,12 @@ export default function MyInterviewsPage() {
     const todayList = mine
       .filter(i => i.date?.slice(0, 10) === today && ['scheduled', 'rescheduled'].includes(i.status))
       .sort((a, b) => (a.time || '').localeCompare(b.time || ''));
-    const awaitingList = mine.filter(i => i.status === 'scheduled' && myRow(i)?.confirmationStatus === 'pending');
+    /* Await my reply: a panel invite needs a response whether the round is
+     * freshly 'scheduled' OR 'rescheduled' (HR moving the slot resets panel
+     * confirmations to pending). Filtering only 'scheduled' hid every
+     * rescheduled invite, leaving the panelist with no Accept entry point. */
+    const awaitingList = mine.filter(i =>
+      ['scheduled', 'rescheduled'].includes(i.status) && myRow(i)?.confirmationStatus === 'pending');
     /* E2E flow fix: feedback is due once the interview has been HELD — either
      * already auto-completed (status 'completed') or still 'scheduled' but its
      * start moment has passed (the feedback submit will complete it). */

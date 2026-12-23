@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { FiCalendar, FiClock, FiVideo, FiMapPin, FiCheck, FiX, FiRefreshCw, FiUser, FiAlertCircle } from 'react-icons/fi';
+import { FiCalendar, FiClock, FiVideo, FiMapPin, FiCheck, FiX, FiRefreshCw, FiUser, FiAlertCircle, FiAward } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import CandidatePortalNav, { fetchPortalState, type PortalState } from '@/components/candidate-portal/CandidatePortalNav';
 
@@ -29,6 +29,15 @@ export default function CandidateInterviewsPage() {
     if (!r) return typeLabel(iv.type);
     return `${typeLabel(iv.type)} · Round ${r}${total ? ` of ${total}` : ''}`;
   };
+
+  // Completed-round outcome labels — the same wording HR picks when sending
+  // the round feedback (server decision values: cleared | next_round |
+  // rejected | on_hold).
+  const outcomeLabel = (d?: string | null) =>
+    d === 'cleared' ? 'Cleared' :
+    d === 'next_round' ? 'Cleared for the Next Round' :
+    d === 'rejected' ? 'Not Selected' :
+    d === 'on_hold' ? 'On Hold' : 'Result Available';
 
   const getAuthHeaders = () => {
     // CRITICAL FIX #3: Candidate login stores tb_candidate_token, not candidate_token.
@@ -118,6 +127,14 @@ export default function CandidateInterviewsPage() {
             {interviews.map((interview) => (
               <div key={interview.id} className="bg-white rounded-2xl shadow-sm border border-slate-100 p-6">
                 <div className="flex items-center gap-2 mb-3 flex-wrap">
+                  {/* A completed round shows its own status — a stale
+                      "Pending Confirmation" pill on an interview that already
+                      happened (attendance recorded) is misleading. */}
+                  {interview.status === 'completed' ? (
+                    <span className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      Completed
+                    </span>
+                  ) : (
                   <span className={`px-3 py-1 rounded-full text-xs font-medium ${
                     interview.candidateStatus === 'confirmed' ? 'bg-emerald-50 text-emerald-700' :
                     interview.candidateStatus === 'reschedule_requested' ? 'bg-blue-50 text-blue-700' :
@@ -128,6 +145,7 @@ export default function CandidateInterviewsPage() {
                      interview.candidateStatus === 'reschedule_requested' ? 'Reschedule Requested' :
                      interview.candidateStatus === 'withdrawn' ? 'Withdrawn' : 'Pending Confirmation'}
                   </span>
+                  )}
                   <span className="px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600">
                     {roundLabel(interview)}
                   </span>
@@ -194,6 +212,34 @@ export default function CandidateInterviewsPage() {
                 {interview.instructions && (
                   <div className="bg-blue-50 rounded-lg p-3 mb-4 text-sm text-slate-600">
                     <strong>Instructions:</strong> {interview.instructions}
+                  </div>
+                )}
+
+                {/* Completed-round result: HR's consolidated round feedback +
+                    outcome, delivered to the candidate (portal + email). The
+                    API already returns these (LOCKED-3); render them so the
+                    candidate can actually read the result of the interview
+                    they attended. */}
+                {interview.status === 'completed' && (interview.finalFeedback || interview.finalDecision) && (
+                  <div className={`rounded-xl p-4 mb-4 border ${
+                    interview.finalDecision === 'rejected'
+                      ? 'bg-red-50 border-red-200'
+                      : 'bg-emerald-50 border-emerald-200'
+                  }`}>
+                    <div className="flex items-center gap-2">
+                      <FiAward className={interview.finalDecision === 'rejected' ? 'w-4 h-4 text-red-600' : 'w-4 h-4 text-emerald-600'} />
+                      <p className={`text-sm font-bold ${interview.finalDecision === 'rejected' ? 'text-red-900' : 'text-emerald-900'}`}>
+                        Round result — {outcomeLabel(interview.finalDecision)}
+                      </p>
+                    </div>
+                    {interview.finalFeedback && (
+                      <p className="text-sm text-slate-700 mt-2 whitespace-pre-line">{interview.finalFeedback}</p>
+                    )}
+                    {interview.finalFeedbackAt && (
+                      <p className="text-xs text-slate-500 mt-2">
+                        Feedback from the hiring team · {new Date(interview.finalFeedbackAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                      </p>
+                    )}
                   </div>
                 )}
 

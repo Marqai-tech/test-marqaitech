@@ -122,8 +122,10 @@ export async function POST(
     // Until then HR sees "pending X of Y" — e.g. 2 interviewers where 1 has
     // accepted → "pending (1 of 2 accepted)"; a single interviewer accepting
     // → acceptance completed and the candidate is notified immediately.
+    // Members HR replaced ('replaced') are OFF the panel — they must not
+    // count toward the total, or the candidate email would never fire.
     const panelRows = await db.$queryRawUnsafe(
-      `SELECT "userId", "status" FROM "InterviewPanelMember" WHERE "interviewId" = $1`,
+      `SELECT "userId", "status" FROM "InterviewPanelMember" WHERE "interviewId" = $1 AND "status" <> 'replaced'`,
       id,
     ) as any[];
     const totalMembers = panelRows.length;

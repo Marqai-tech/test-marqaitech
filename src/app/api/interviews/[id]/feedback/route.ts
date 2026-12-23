@@ -146,8 +146,8 @@ export async function POST(
       if (!assignment[0]) {
         return NextResponse.json({ error: 'You are not assigned as a panel member for this interview.' }, { status: 403, headers: corsHeaders() });
       }
-      if (assignment[0].status === 'declined') {
-        return NextResponse.json({ error: 'You have declined this interview and cannot submit feedback.' }, { status: 403, headers: corsHeaders() });
+      if (assignment[0].status === 'declined' || assignment[0].status === 'replaced') {
+        return NextResponse.json({ error: 'You are no longer a panel member for this interview and cannot submit feedback.' }, { status: 403, headers: corsHeaders() });
       }
     } catch { /* table may not exist yet — proceed */ }
 

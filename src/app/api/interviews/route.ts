@@ -151,8 +151,8 @@ export async function GET(req: NextRequest) {
            LEFT JOIN "Employee" e ON e."userId" = pm."userId"
            LEFT JOIN "Designation" des ON des."id" = e."designationId"
            LEFT JOIN "InterviewFeedback" f ON f."interviewId" = pm."interviewId" AND f."userId" = pm."userId"
-           WHERE pm."interviewId" = $1`,
-          interview.id,
+           WHERE pm."interviewId" = $1
+            AND pm."status" <> 'replaced'`,
         ) as any[];
         interview.panelMembers = panelMembers.map(pm => ({
           id: pm.id,
@@ -904,10 +904,13 @@ export async function PATCH(req: NextRequest) {
         modeChange, newLocation || null, newMeetingUrl || null,
       );
 
-      // Reset all panel member confirmations to pending
+      // Reset all panel member confirmations to pending — EXCEPT members
+      // HR already replaced ('replaced'). A replaced member is off the panel;
+      // resurrecting them to 'pending' blocked the panel-acceptance and
+      // final-feedback gates forever (they never respond/submit).
       try {
         await db.$executeRawUnsafe(
-          `UPDATE "InterviewPanelMember" SET "status" = 'pending', "reason" = NULL, "respondedAt" = NULL, "updatedAt" = NOW() WHERE "interviewId" = $1`,
+          `UPDATE "InterviewPanelMember" SET "status" = 'pending', "reason" = NULL, "respondedAt" = NULL, "updatedAt" = NOW() WHERE "interviewId" = $1 AND "status" <> 'replaced'`,
           id,
         );
       } catch {}
@@ -916,7 +919,7 @@ export async function PATCH(req: NextRequest) {
       try {
         if (decoded.tenantId) {
           const panelMembers = await db.$queryRawUnsafe(
-            `SELECT pm."userId", u."name", u."email" FROM "InterviewPanelMember" pm LEFT JOIN "User" u ON u."id" = pm."userId" WHERE pm."interviewId" = $1`,
+            `SELECT pm."userId", u."name", u."email" FROM "InterviewPanelMember" pm LEFT JOIN "User" u ON u."id" = pm."userId" WHERE pm."interviewId" = $1 AND pm."status" <> 'replaced'`,
             id,
           ) as any[];
           for (const pm of panelMembers) {
@@ -1161,7 +1164,8 @@ export async function PATCH(req: NextRequest) {
                   CASE WHEN f."id" IS NOT NULL THEN true ELSE false END AS "hasFeedback"
              FROM "InterviewPanelMember" pm
              LEFT JOIN "InterviewFeedback" f ON f."interviewId" = pm."interviewId" AND f."userId" = pm."userId"
-            WHERE pm."interviewId" = $1`, id,
+            WHERE pm."interviewId" = $1
+              AND pm."status" <> 'replaced'`, id,
         ) as any[];
         const totalPanel = panelState.length;
         const gotFeedback = panelState.filter(p => p.hasFeedback).length;
