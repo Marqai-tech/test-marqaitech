@@ -895,7 +895,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           // BUG_493 — capture the pre-change values for the field-level audit.
           const legacyEmp = await db.employee.findUnique({
             where: { id: (review as any).employeeId },
-            select: { employeeStatus: true, noticePeriodDays: true, employmentType: true, isManagement: true },
+            select: { employeeStatus: true, noticePeriodDays: true, employeeType: true, isManagement: true },
           }).catch(() => null);
           try {
             await db.employee.update({
@@ -927,7 +927,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           // BUG_493 — post-confirmation notice period from Probation & Notice settings.
           try {
             const pnRulesLg = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
-            const noticeRowLg = pnRulesLg ? probationForType(pnRulesLg.probationNotice, legacyEmp?.employmentType || 'Full-time') : null;
+            const noticeRowLg = pnRulesLg ? probationForType(pnRulesLg.probationNotice, legacyEmp?.employeeType || 'Full-time') : null;
             const noticeDaysLg = noticeRowLg
               ? ((legacyEmp?.isManagement) ? (noticeRowLg.managersNotice ?? noticeRowLg.noticeAfter) : noticeRowLg.noticeAfter)
               : null;

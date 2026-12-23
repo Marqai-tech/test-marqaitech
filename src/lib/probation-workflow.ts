@@ -126,9 +126,9 @@ export async function applyFinalProbationDecision(params: {
   const { db, tenantId, employeeId, reviewId } = params;
   const employee = await db.employee.findUnique({
     where: { id: employeeId },
-    // BUG_493 — employmentType / isManagement drive the configured notice
+    // BUG_493 — employeeType / isManagement drive the configured notice
     // period row; employeeStatus / noticePeriodDays are the audit old-values.
-    select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, userId: true, dateOfJoining: true, employmentType: true, isManagement: true, employeeStatus: true, noticePeriodDays: true },
+    select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, userId: true, dateOfJoining: true, employeeType: true, isManagement: true, employeeStatus: true, noticePeriodDays: true },
   });
   if (!employee) throw new Error('Employee not found while finalizing probation review.');
 
@@ -207,7 +207,7 @@ export async function applyFinalProbationDecision(params: {
     // employee's employment type, managersNotice when they are management.
     try {
       const rules = await getEmpModuleRules(db, tenantId);
-      const noticeRow = probationForType(rules.probationNotice, employee.employmentType || 'Full-time');
+      const noticeRow = probationForType(rules.probationNotice, employee.employeeType || 'Full-time');
       const noticeDays = noticeRow
         ? (employee.isManagement ? (noticeRow.managersNotice ?? noticeRow.noticeAfter) : noticeRow.noticeAfter)
         : null;
