@@ -4,7 +4,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate } from '@/lib/probation-workflow';
-import { getEmpModuleRules } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, probationForType } from '@/lib/employee-module-rules';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 
@@ -450,11 +450,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       });
       const empName = `${(reviewForName as any).employee?.firstName || ''} ${(reviewForName as any).employee?.lastName || ''}`.trim();
 
-      // Workflow spec: HR confirmation is final. Only an extension request
-      // advances to the assigned MD. A rejection finalizes according to the
-      // tenant's configured reject outcome.
+      // Workflow spec: only the LAST tier's decision finalizes the review.
+      // BUG_494 — an approve at a NON-final tier (e.g. the Reporting Manager
+      // in the "Manager + HR" chain) must ADVANCE to the next tier instead of
+      // finalizing on its own, so the configured confirmation chain is
+      // honoured end to end. A rejection finalizes according to the tenant's
+      // configured reject outcome, and a single-tier chain finalizes at once.
       const isLastTier = tierIdx >= effTiers.length;
-      const shouldFinalizeNow = isLastTier || action === 'approve' || action === 'reject';
+      const shouldFinalizeNow = isLastTier || effTiers.length <= 1 || action === 'reject';
       if (!shouldFinalizeNow) {
         // Advance to the next tier
         probationData.tierIndex = tierIdx + 1;
@@ -889,6 +892,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       // Task 160: added RAW SQL fallback (same pattern as Task 159).
       if (action === 'approve') {
         try {
+          // BUG_493 — capture the pre-change values for the field-level audit.
+          const legacyEmp = await db.employee.findUnique({
+            where: { id: (review as any).employeeId },
+            select: { employeeStatus: true, noticePeriodDays: true, employmentType: true, isManagement: true },
+          }).catch(() => null);
           try {
             await db.employee.update({
               where: { id: (review as any).employeeId },
@@ -900,6 +908,55 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
               `UPDATE "Employee" SET "employeeStatus" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
               'confirmed', (review as any).employeeId,
             );
+          }
+          // BUG_493 — field-level audit for the status flip (same as the shared
+          // finalizer, so both the tier and the legacy finalize paths log it).
+          try {
+            await writeAuditLog(db, {
+              userId: String(decoded.userId),
+              action: 'PROBATION_CONFIRMED',
+              module: 'employees',
+              targetEmployeeId: (review as any).employeeId,
+              section: 'job',
+              fieldName: 'employeeStatus',
+              oldValue: legacyEmp?.employeeStatus || null,
+              newValue: 'confirmed',
+              details: `Employee confirmed via probation review ${id} (legacy finalize path).`,
+            });
+          } catch { /* audit non-critical */ }
+          // BUG_493 — post-confirmation notice period from Probation & Notice settings.
+          try {
+            const pnRulesLg = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
+            const noticeRowLg = pnRulesLg ? probationForType(pnRulesLg.probationNotice, legacyEmp?.employmentType || 'Full-time') : null;
+            const noticeDaysLg = noticeRowLg
+              ? ((legacyEmp?.isManagement) ? (noticeRowLg.managersNotice ?? noticeRowLg.noticeAfter) : noticeRowLg.noticeAfter)
+              : null;
+            if (noticeDaysLg && Number(noticeDaysLg) > 0 && Number(noticeDaysLg) !== Number(legacyEmp?.noticePeriodDays ?? -1)) {
+              try {
+                await db.employee.update({ where: { id: (review as any).employeeId }, data: { noticePeriodDays: Number(noticeDaysLg) } });
+              } catch (npErr) {
+                console.warn('[Probation PATCH Stage-2] noticePeriodDays Prisma failed, RAW fallback:', npErr instanceof Error ? npErr.message : npErr);
+                await db.$executeRawUnsafe(
+                  `UPDATE "Employee" SET "noticePeriodDays" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+                  Number(noticeDaysLg), (review as any).employeeId,
+                );
+              }
+              try {
+                await writeAuditLog(db, {
+                  userId: String(decoded.userId),
+                  action: 'PROBATION_CONFIRMED',
+                  module: 'employees',
+                  targetEmployeeId: (review as any).employeeId,
+                  section: 'job',
+                  fieldName: 'noticePeriodDays',
+                  oldValue: legacyEmp?.noticePeriodDays != null ? String(legacyEmp.noticePeriodDays) : null,
+                  newValue: String(noticeDaysLg),
+                  details: `Notice period set from Probation & Notice settings after confirmation (legacy finalize path).`,
+                });
+              } catch { /* audit non-critical */ }
+            }
+          } catch (lgNoticeErr) {
+            console.warn('[Probation PATCH Stage-2] notice period update skipped:', lgNoticeErr instanceof Error ? lgNoticeErr.message : lgNoticeErr);
           }
         } catch { /* non-critical */ }
       }
