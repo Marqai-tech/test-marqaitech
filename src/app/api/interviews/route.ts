@@ -136,10 +136,20 @@ export async function GET(req: NextRequest) {
       } catch {}
     }
 
-    // Task 167: For each interview, fetch panel members with their confirmation + feedback status
+    // Task 167: For each interview, fetch panel members with their confirmation + feedback status.
+    // RESILIENT STAGED FETCH: the full query joins Employee/Designation/
+    // InterviewFeedback. Any schema drift on ONE join used to drop the panel
+    // metadata for EVERY interview (silent catch → legacy interviewer-string
+    // fallback → statuses/feedback flags reset to defaults in every UI).
+    // Now: full query → reduced query (drop Employee/Designation) → minimal
+    // query (pm + User only), so panel confirmations + feedback state survive
+    // drift on the employee tables. The first failure's message is surfaced
+    // as `_panelQueryError` for live diagnosis.
+    let panelQueryError: string | null = null;
     for (const interview of interviews) {
+      let panelMembers: any[] = [];
       try {
-        const panelMembers = await db.$queryRawUnsafe(
+        panelMembers = await db.$queryRawUnsafe(
           `SELECT pm."id", pm."userId", pm."status", pm."reason", pm."respondedAt",
                   u."name" AS "memberName", u."email" AS "memberEmail",
                   e."firstName", e."lastName", e."designationId",
@@ -153,8 +163,44 @@ export async function GET(req: NextRequest) {
            LEFT JOIN "InterviewFeedback" f ON f."interviewId" = pm."interviewId" AND f."userId" = pm."userId"
            WHERE pm."interviewId" = $1
             AND pm."status" <> 'replaced'`,
+          interview.id,
         ) as any[];
-        interview.panelMembers = panelMembers.map(pm => ({
+      } catch (fullErr) {
+        if (!panelQueryError) panelQueryError = fullErr instanceof Error ? fullErr.message : String(fullErr);
+        try {
+          // Reduced: panel rows + identity + feedback, without the Employee/
+          // Designation joins (designation renders as '—').
+          panelMembers = await db.$queryRawUnsafe(
+            `SELECT pm."id", pm."userId", pm."status", pm."reason", pm."respondedAt",
+                    u."name" AS "memberName", u."email" AS "memberEmail",
+                    CASE WHEN f."id" IS NOT NULL THEN true ELSE false END AS "hasFeedback",
+                    f."rating" AS "feedbackRating", f."recommendation" AS "feedbackRecommendation"
+             FROM "InterviewPanelMember" pm
+             LEFT JOIN "User" u ON u."id" = pm."userId"
+             LEFT JOIN "InterviewFeedback" f ON f."interviewId" = pm."interviewId" AND f."userId" = pm."userId"
+             WHERE pm."interviewId" = $1
+              AND pm."status" <> 'replaced'`,
+            interview.id,
+          ) as any[];
+        } catch (redErr) {
+          if (!panelQueryError) panelQueryError = redErr instanceof Error ? redErr.message : String(redErr);
+          try {
+            // Minimal: panel rows + identity only.
+            panelMembers = await db.$queryRawUnsafe(
+              `SELECT pm."id", pm."userId", pm."status", pm."reason", pm."respondedAt",
+                      u."name" AS "memberName", u."email" AS "memberEmail"
+               FROM "InterviewPanelMember" pm
+               LEFT JOIN "User" u ON u."id" = pm."userId"
+               WHERE pm."interviewId" = $1
+                AND pm."status" <> 'replaced'`,
+              interview.id,
+            ) as any[];
+          } catch {
+            panelMembers = [];
+          }
+        }
+      }
+      interview.panelMembers = panelMembers.map(pm => ({
           id: pm.id,
           userId: pm.userId,
           name: pm.memberName || `${pm.firstName || ''} ${pm.lastName || ''}`.trim() || pm.memberEmail,
@@ -181,9 +227,6 @@ export async function GET(req: NextRequest) {
               (!!myEmailNorm && !!pmObj.email && String(pmObj.email).toLowerCase() === myEmailNorm);
           }
         }
-      } catch {
-        interview.panelMembers = [];
-      }
       // Fallback: some interviews (legacy rows or schedules created before the
       // panel-table feature) only carry the comma-separated `interviewer`
       // string. Resolve those IDs so the scheduled-interviews screen shows the
@@ -259,7 +302,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({ data: interviews }, { headers: corsHeaders() });
+    return NextResponse.json({ data: interviews, ...(panelQueryError ? { _panelQueryError: panelQueryError } : {}) }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Interviews GET error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
