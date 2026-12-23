@@ -16,6 +16,7 @@ import {
   FiHome, FiBell, FiZap, FiHardDrive, FiGitBranch,
   FiAward, FiCheckCircle, FiShare2,
   FiImage, FiLink2, FiInbox, FiCamera,
+  FiBox, FiPieChart, FiTool,
 } from 'react-icons/fi';
 
 export interface NavItem {
@@ -166,17 +167,44 @@ export const navSections: NavSection[] = [
       { label: 'Reports', key: 'reports', icon: <FiFileText className="w-4 h-4" />, isNew: true },
     ],
     items: [
-      { label: 'Company Dashboard', href: '/company', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'company' },
+      // Reference shell nav (Company Module.html): top item + grouped sections.
+      // This lives in the GLOBAL sidebar so the module shows ONE navigation —
+      // the old duplicate module rail was removed from company/layout.tsx.
+      { label: 'Module Dashboard', href: '/company', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Org Structure', href: '/company/structure', icon: <FiGitBranch className="w-4 h-4" />, moduleKey: 'company' },
 
-      // ── Company Masters ──
-      { label: 'Masters', href: '#masters-divider', icon: <FiDatabase className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
+      // ── Entities ──
+      { label: 'Entities', href: '#entities-divider', icon: <FiHome className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
       { label: 'Companies', href: '/company/companies', icon: <FiHome className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Plants', href: '/company/plants', icon: <FiBox className="w-4 h-4" />, moduleKey: 'company' },
       { label: 'Branches', href: '/company/branches', icon: <FiMapPin className="w-4 h-4" />, moduleKey: 'company' },
+
+      // ── Organisation ──
+      { label: 'Organisation', href: '#organisation-divider', icon: <FiBriefcase className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
+      { label: 'Cost Centers', href: '/company/masters/costcenter', icon: <FiPieChart className="w-4 h-4" />, moduleKey: 'company' },
       { label: 'Departments', href: '/company/departments', icon: <FiBriefcase className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Sub Departments', href: '/company/masters/subdept', icon: <FiShare2 className="w-4 h-4" />, moduleKey: 'company' },
       { label: 'Designations', href: '/company/designations', icon: <FiAward className="w-4 h-4" />, moduleKey: 'company' },
       { label: 'Grades', href: '/company/grades', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'company' },
 
-      // ── Company Reports ──
+      // ── Workforce ──
+      { label: 'Workforce', href: '#workforce-divider', icon: <FiUsers className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
+      { label: 'Employee Types', href: '/company/masters/emptype', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Employee Sub Types', href: '/company/masters/empsub', icon: <FiUser className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Contractors', href: '/company/masters/contractor', icon: <FiTool className="w-4 h-4" />, moduleKey: 'company', isNew: true },
+      { label: 'Roles', href: '/company/masters/role', icon: <FiShield className="w-4 h-4" />, moduleKey: 'company' },
+
+      // ── Finance & Geo ──
+      { label: 'Finance & Geo', href: '#finance-geo-divider', icon: <FiGlobe className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
+      { label: 'Banks', href: '/company/masters/bank', icon: <FiCreditCard className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Countries', href: '/company/masters/country', icon: <FiGlobe className="w-4 h-4" />, moduleKey: 'company' },
+      { label: 'Currencies', href: '/company/masters/currency', icon: <FiDollarSign className="w-4 h-4" />, moduleKey: 'company' },
+
+      // ── Settings ──
+      { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
+      { label: 'Company Settings', href: '/company/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'company', isNew: true },
+
+      // ── Reports ──
       { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'company', isDivider: true },
       { label: 'Company Reports', href: '/company/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'company', isNew: true },
     ],
