@@ -1014,6 +1014,35 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       }, { headers: corsHeaders() });
     }
 
+    // ─── BUG_494 defensive fallback — a review parked at a tier stage must
+    // ALWAYS be actionable. If the tier block above was skipped for any
+    // reason (stage string drift, config race, older JSON shapes), finalize
+    // through the shared finalizer here instead of dead-ending the reviewer. ───
+    if (/^tier_\d+$/.test(currentStage) && wfConfig) {
+      const priorFinalDecision = Array.isArray(probationData.tierDecisions) && probationData.tierDecisions.length
+        ? String(probationData.tierDecisions[probationData.tierDecisions.length - 1]?.action || '')
+        : '';
+      const fallbackAction = action === 'approve' && ['extend', 'reject'].includes(priorFinalDecision)
+        ? priorFinalDecision
+        : action;
+      const fallbackResult = await applyFinalProbationDecision({
+        db, tenantId: String((decoded as any).tenantId), reviewId: id, employeeId: existing.employeeId,
+        action: fallbackAction, effectiveDate: probationData.effectiveDate, extensionPeriod,
+        actorId: String(decoded.userId), actorRole: userRole, comments, probationData,
+        terminateOnReject: actionRule?.employeeStatus === 'terminated',
+      });
+      try {
+        await db.auditLog.create({
+          data: { userId: decoded.userId as string, action: `PROBATION_FINAL_${String(action).toUpperCase()}`, module: 'employees', details: `Final decision "${action}" (${fallbackResult.decision}) completed from parked stage ${currentStage}.` },
+        });
+      } catch { /* non-critical */ }
+      return NextResponse.json({
+        success: true,
+        message: `Probation review ${action}d at the final approval tier. Employee status updated.`,
+        probation: { id, status: fallbackResult.reviewStatus, decision: fallbackResult.decision, workflowStage: 'completed' },
+      }, { headers: corsHeaders() });
+    }
+
     // If workflowStage is 'completed', no further actions allowed
     return NextResponse.json({
       error: `This probation review has already been completed. Workflow stage: ${currentStage}`,
