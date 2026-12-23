@@ -25,6 +25,7 @@ export default function CompaniesPage() {
   const [submitting, setSubmitting] = useState(false)
 
   const inputClass = 'w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400'
+  const labelClass = 'block text-xs font-medium text-thb-text-secondary mb-1'
   const q = search.toLowerCase()
   const fCompanies = companies.filter(c =>
     c.name.toLowerCase().includes(q) || (c.code || '').toLowerCase().includes(q) || (c.city || '').toLowerCase().includes(q)
@@ -32,13 +33,47 @@ export default function CompaniesPage() {
 
   const getDefaultForm = (): Record<string, string> => ({
     name: '', code: '', companyGroupId: '', country: 'India', currency: 'INR', timezone: 'Asia/Kolkata',
-    city: '', state: '', address: '', zipCode: '', phone: '', email: '', website: '', taxId: '', status: 'active'
+    city: '', state: '', address: '', zipCode: '', phone: '', email: '', website: '', taxId: '', status: 'active',
+    // ─── Company Module UI extension (Dec 2026) ───
+    companyType: '', industryType: '', natureOfBusiness: '', registrationNo: '', establishmentDate: '',
+    address2: '', address3: '', taluka: '', district: '', stdCode: '', faxNo: '',
+    pan: '', tan: '', tin: '', pfNumber: '', pfFromDate: '', pfToDate: '', gratuityRegNo: '',
+    sameRegAddress: 'true', regAddress1: '', regAddress2: '', regAddress3: '', regPinCode: '', regTaluka: '', regCity: '', regDistrict: '', regState: '', regCountry: 'India',
   })
 
   const getFormFromRecord = (r: CompanyRecord): Record<string, string> => {
     const f = getDefaultForm()
     Object.keys(f).forEach(k => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]) })
+    // ISO dates → yyyy-mm-dd for <input type="date">
+    for (const dk of ['establishmentDate', 'pfFromDate', 'pfToDate']) {
+      const v = (r as Record<string, unknown>)[dk]
+      if (v) f[dk] = String(v).slice(0, 10)
+    }
+    // Registered address JSON block → flat form fields + same-as detection
+    const reg = (r as unknown as { regAddress?: Record<string, unknown> | null }).regAddress
+    if (reg && typeof reg === 'object') {
+      const same = String(reg.address1 || '') === String(r.address || '') && String(reg.pinCode || '') === String(r.zipCode || '') && String(reg.city || '') === String(r.city || '')
+      f.sameRegAddress = same ? 'true' : 'false'
+      f.regAddress1 = String(reg.address1 ?? ''); f.regAddress2 = String(reg.address2 ?? ''); f.regAddress3 = String(reg.address3 ?? '')
+      f.regPinCode = String(reg.pinCode ?? ''); f.regTaluka = String(reg.taluka ?? ''); f.regCity = String(reg.city ?? ''); f.regDistrict = String(reg.district ?? ''); f.regState = String(reg.state ?? ''); f.regCountry = String(reg.country ?? 'India')
+    }
     return f
+  }
+
+  // PIN → location auto-fill for the corporate address block
+  const lookupCompanyPin = async (pin: string) => {
+    if (!/^\d{6}$/.test(pin)) return
+    try {
+      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`)
+      if (res.found) {
+        setForm(prev => ({ ...prev, taluka: res.taluka || prev.taluka, city: res.city || prev.city, district: res.district || prev.district, state: res.state || prev.state, country: res.country || prev.country || 'India' }))
+        toast.success('Location found — Taluka, City, District, State & Country filled')
+      } else {
+        toast.error(res.message || 'Pin code not found — enter the location manually')
+      }
+    } catch {
+      toast.error('Pin lookup unavailable — enter the location manually')
+    }
   }
 
   const openAdd = () => {
@@ -130,6 +165,17 @@ export default function CompaniesPage() {
       const method = isEdit ? 'PUT' : 'POST'
       const body: Record<string, unknown> = { ...form }
       if (isEdit) body.id = editingId
+      // Registered address: when "same as corporate" is on, build the JSON
+      // block from the corporate fields; otherwise send the entered values.
+      if (form.sameRegAddress === 'true') {
+        body.regAddress = { address1: form.address || '', address2: form.address2 || '', address3: form.address3 || '', pinCode: form.zipCode || '', taluka: form.taluka || '', city: form.city || '', district: form.district || '', state: form.state || '', country: form.country || 'India' }
+        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry
+      } else {
+        body.regAddress = { address1: form.regAddress1 || '', address2: form.regAddress2 || '', address3: form.regAddress3 || '', pinCode: form.regPinCode || '', taluka: form.regTaluka || '', city: form.regCity || '', district: form.regDistrict || '', state: form.regState || '', country: form.regCountry || 'India' }
+        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry
+      }
+      // PAN / TAN / TIN uppercase
+      for (const k of ['pan', 'tan', 'tin']) { if (body[k]) body[k] = String(body[k]).toUpperCase() }
       // Ensure companyGroupId is sent as a proper value (not empty string)
       // BUG FIX: Only delete companyGroupId if it's truly empty/falsy AND
       // the user is super_admin (who can auto-create groups). For tenant_admin,
@@ -239,9 +285,19 @@ export default function CompaniesPage() {
                 ['Name', viewingRecord.name], ['Code', viewingRecord.code], ['Status', viewingRecord.status],
                 ['Parent Group Company', viewingRecord.companyGroup?.name || '—'],
                 ...(isSuperAdmin ? [['Parent Tenant', viewingRecord.companyGroup?.tenant?.name || '—'] as const] : []),
+                ['Company Type', (viewingRecord as unknown as Record<string, unknown>).companyType],
+                ['Industry Type', (viewingRecord as unknown as Record<string, unknown>).industryType],
+                ['Nature of Business', (viewingRecord as unknown as Record<string, unknown>).natureOfBusiness],
+                ['Registration No.', (viewingRecord as unknown as Record<string, unknown>).registrationNo],
+                ['Establishment Date', (viewingRecord as unknown as Record<string, unknown>).establishmentDate ? String((viewingRecord as unknown as Record<string, unknown>).establishmentDate).slice(0, 10) : ''],
                 ['City', viewingRecord.city], ['State', viewingRecord.state], ['Country', viewingRecord.country],
-                ['Currency', viewingRecord.currency], ['Phone', viewingRecord.phone], ['Email', viewingRecord.email],
-                ['Website', viewingRecord.website], ['Tax ID / GST', viewingRecord.taxId], ['Address', viewingRecord.address],
+                ['District', (viewingRecord as unknown as Record<string, unknown>).district], ['Taluka', (viewingRecord as unknown as Record<string, unknown>).taluka],
+                ['Currency', viewingRecord.currency], ['Phone', viewingRecord.phone], ['Fax', (viewingRecord as unknown as Record<string, unknown>).faxNo],
+                ['Email', viewingRecord.email], ['Website', viewingRecord.website], ['Tax ID / GST', viewingRecord.taxId],
+                ['PAN', (viewingRecord as unknown as Record<string, unknown>).pan], ['TAN', (viewingRecord as unknown as Record<string, unknown>).tan], ['TIN', (viewingRecord as unknown as Record<string, unknown>).tin],
+                ['PF Number', (viewingRecord as unknown as Record<string, unknown>).pfNumber],
+                ['Gratuity Reg. No.', (viewingRecord as unknown as Record<string, unknown>).gratuityRegNo],
+                ['Address', viewingRecord.address],
                 ['ZIP Code', viewingRecord.zipCode],
               ].map(([label, value]) => (
                 <div key={String(label)}>
@@ -263,11 +319,23 @@ export default function CompaniesPage() {
               <button onClick={handleCancelForm} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
             </div>
             <form onSubmit={handleSubmit} className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required className={inputClass} placeholder="Company name" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} className={inputClass} placeholder="e.g. 3BOXES" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Currency</label><select value={form.currency || 'INR'} onChange={e => updateForm('currency', e.target.value)} className={inputClass}><option value="INR">INR (₹)</option><option value="USD">USD ($)</option><option value="EUR">EUR (€)</option></select></div>
+              {/* ─── Company Profile (reference section 1) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Company Profile</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className={labelClass}>Company Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required maxLength={45} className={inputClass} placeholder="Company name" /></div>
+                  <div><label className={labelClass}>Company Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} className={inputClass} placeholder="e.g. 3BOXES" /></div>
+                  <div><label className={labelClass}>Company Type</label><input type="text" value={form.companyType || ''} onChange={e => updateForm('companyType', e.target.value)} maxLength={20} className={inputClass} placeholder="Private Ltd / Public Ltd" /></div>
+                  <div><label className={labelClass}>Industry Type</label><input type="text" value={form.industryType || ''} onChange={e => updateForm('industryType', e.target.value)} maxLength={20} className={inputClass} placeholder="IT Services / Consulting" /></div>
+                  <div className="sm:col-span-2"><label className={labelClass}>Nature of Business Activity</label><input type="text" value={form.natureOfBusiness || ''} onChange={e => updateForm('natureOfBusiness', e.target.value)} maxLength={30} className={inputClass} /></div>
+                  <div><label className={labelClass}>Company Registration No.</label><input type="text" value={form.registrationNo || ''} onChange={e => updateForm('registrationNo', e.target.value)} maxLength={26} className={inputClass} /></div>
+                  <div><label className={labelClass}>Establishment Date</label><input type="date" value={form.establishmentDate || ''} onChange={e => updateForm('establishmentDate', e.target.value)} className={inputClass} /></div>
+                  <div><label className={labelClass}>Company URL</label><input type="url" value={form.website || ''} onChange={e => updateForm('website', e.target.value)} className={inputClass} placeholder="https://company.com" /></div>
+                  <div><label className={labelClass}>Currency</label><select value={form.currency || 'INR'} onChange={e => updateForm('currency', e.target.value)} className={inputClass}><option value="INR">INR (₹)</option><option value="USD">USD ($)</option><option value="EUR">EUR (€)</option></select></div>
+                  <div><label className={labelClass}>Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
+                </div>
               </div>
+
               {/* Group Company selector — required for tenant_admin */}
               {!isSuperAdmin && (
                 <div>
@@ -290,18 +358,77 @@ export default function CompaniesPage() {
                   )}
                 </div>
               )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">City</label><input type="text" value={form.city || ''} onChange={e => updateForm('city', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">State</label><input type="text" value={form.state || ''} onChange={e => updateForm('state', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Country</label><input type="text" value={form.country || ''} onChange={e => updateForm('country', e.target.value)} className={inputClass} /></div>
-                <div className="sm:col-span-2 lg:col-span-3"><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address</label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Phone</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Email</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="info@company.com" className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Website</label><input type="url" value={form.website || ''} onChange={e => updateForm('website', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Tax ID / GST</label><input type="text" value={form.taxId || ''} onChange={e => updateForm('taxId', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">ZIP Code</label><input type="text" value={form.zipCode || ''} onChange={e => updateForm('zipCode', zipInputFilter(e.target.value))} maxLength={12} placeholder="e.g., 560001 or 10001-6789" className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
+
+              {/* ─── Corporate Address (reference section 2, pin auto-fill) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Corporate Address</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div className="sm:col-span-2 lg:col-span-3"><label className={labelClass}>Address 1 <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div><label className={labelClass}>Address 2</label><input type="text" value={form.address2 || ''} onChange={e => updateForm('address2', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div><label className={labelClass}>Address 3</label><input type="text" value={form.address3 || ''} onChange={e => updateForm('address3', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div>
+                    <label className={labelClass}>Pin Code</label>
+                    <div className="flex gap-2">
+                      <input type="text" inputMode="numeric" value={form.zipCode || ''} onChange={e => updateForm('zipCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} placeholder="6-digit PIN" />
+                      <button type="button" onClick={() => lookupCompanyPin(form.zipCode || '')} disabled={!/^\d{6}$/.test(form.zipCode || '')} className="px-3 py-2 rounded-lg border border-thb-border text-xs font-semibold text-teal-600 hover:bg-teal-50 disabled:opacity-40 whitespace-nowrap">Auto-fill</button>
+                    </div>
+                  </div>
+                  {[['taluka', 'Taluka'], ['city', 'City'], ['district', 'District'], ['state', 'State'], ['country', 'Country']].map(([k, l]) => (
+                    <div key={k}><label className={labelClass}>{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={`${inputClass} ${form.zipCode && /^\d{6}$/.test(form.zipCode) ? 'bg-emerald-50/50' : ''}`} /></div>
+                  ))}
+                </div>
               </div>
+
+              {/* ─── Registered Address (reference section 3, same-as toggle) ─── */}
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted">Registered Address</h3>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-thb-text-secondary cursor-pointer">
+                    <input type="checkbox" checked={form.sameRegAddress === 'true'} onChange={e => updateForm('sameRegAddress', e.target.checked ? 'true' : 'false')} className="rounded border-thb-border text-teal-500 focus:ring-teal-500/20" />
+                    Same as Corporate Address
+                  </label>
+                </div>
+                {form.sameRegAddress === 'true' ? (
+                  <div className="px-3 py-2.5 rounded-lg bg-slate-50 border border-thb-border text-xs text-thb-text-secondary">Copied from the Corporate Address — turn the toggle off to enter a different registered address.</div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <div className="sm:col-span-2 lg:col-span-3"><label className={labelClass}>Address 1</label><input type="text" value={form.regAddress1 || ''} onChange={e => updateForm('regAddress1', e.target.value)} maxLength={50} className={inputClass} /></div>
+                    <div><label className={labelClass}>Address 2</label><input type="text" value={form.regAddress2 || ''} onChange={e => updateForm('regAddress2', e.target.value)} maxLength={50} className={inputClass} /></div>
+                    <div><label className={labelClass}>Address 3</label><input type="text" value={form.regAddress3 || ''} onChange={e => updateForm('regAddress3', e.target.value)} maxLength={50} className={inputClass} /></div>
+                    <div><label className={labelClass}>Pin Code</label><input type="text" inputMode="numeric" value={form.regPinCode || ''} onChange={e => updateForm('regPinCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} /></div>
+                    {[['regTaluka', 'Taluka'], ['regCity', 'City'], ['regDistrict', 'District'], ['regState', 'State'], ['regCountry', 'Country']].map(([k, l]) => (
+                      <div key={k}><label className={labelClass}>{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={inputClass} /></div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* ─── Contact Details (reference section 4) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Contact Details</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className={labelClass}>STD Code</label><input type="text" inputMode="numeric" value={form.stdCode || ''} onChange={e => updateForm('stdCode', e.target.value.replace(/\D/g, ''))} maxLength={7} className={inputClass} /></div>
+                  <div><label className={labelClass}>Phone No.</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
+                  <div><label className={labelClass}>Fax No.</label><input type="text" value={form.faxNo || ''} onChange={e => updateForm('faxNo', e.target.value)} maxLength={13} className={inputClass} /></div>
+                  <div><label className={labelClass}>Email Id.</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="info@company.com" className={inputClass} /></div>
+                </div>
+              </div>
+
+              {/* ─── Statutory & Registrations (reference section 5) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Statutory &amp; Registrations</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className={labelClass}>PAN</label><input type="text" value={form.pan || ''} onChange={e => updateForm('pan', e.target.value.toUpperCase())} maxLength={10} className={inputClass} placeholder="AAAAA9999A" /></div>
+                  <div><label className={labelClass}>TAN</label><input type="text" value={form.tan || ''} onChange={e => updateForm('tan', e.target.value.toUpperCase())} maxLength={12} className={inputClass} /></div>
+                  <div><label className={labelClass}>TIN</label><input type="text" value={form.tin || ''} onChange={e => updateForm('tin', e.target.value.toUpperCase())} maxLength={12} className={inputClass} /></div>
+                  <div><label className={labelClass}>Tax ID / GST</label><input type="text" value={form.taxId || ''} onChange={e => updateForm('taxId', e.target.value)} className={inputClass} /></div>
+                  <div><label className={labelClass}>PF Number</label><input type="text" value={form.pfNumber || ''} onChange={e => updateForm('pfNumber', e.target.value)} maxLength={15} className={inputClass} /></div>
+                  <div><label className={labelClass}>Gratuity Reg. No.</label><input type="text" value={form.gratuityRegNo || ''} onChange={e => updateForm('gratuityRegNo', e.target.value)} maxLength={15} className={inputClass} /></div>
+                  <div><label className={labelClass}>PF Establishment From Date</label><input type="date" value={form.pfFromDate || ''} onChange={e => updateForm('pfFromDate', e.target.value)} className={inputClass} /></div>
+                  <div><label className={labelClass}>PF Establishment To Date</label><input type="date" value={form.pfToDate || ''} onChange={e => updateForm('pfToDate', e.target.value)} className={inputClass} /></div>
+                </div>
+              </div>
+
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-thb-border">
                 <button type="button" onClick={handleCancelForm} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">Cancel</button>
                 <button type="submit" disabled={submitting} className="px-6 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 disabled:opacity-50 shadow-sm shadow-teal-500/25 transition-colors">

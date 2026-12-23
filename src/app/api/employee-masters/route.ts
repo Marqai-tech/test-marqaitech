@@ -17,6 +17,8 @@ export async function OPTIONS() {
 
 // ─── Master types ───
 // grades | employmentTypes | customFields | exitReasons (page keys)
+// + Company Module masters (Dec 2026): cost centers, sub departments,
+//   employee sub types, contractors, roles, banks, countries, currencies.
 const TYPES: Record<string, string> = {
   grades: 'grade',
   grade: 'grade',
@@ -26,6 +28,28 @@ const TYPES: Record<string, string> = {
   customfield: 'custom_field',
   exitreasons: 'exit_reason',
   exitreason: 'exit_reason',
+  costcenter: 'cost_center',
+  costcenters: 'cost_center',
+  cost_center: 'cost_center',
+  subdept: 'sub_department',
+  subdepartments: 'sub_department',
+  subdepartment: 'sub_department',
+  sub_department: 'sub_department',
+  empsub: 'employee_sub_type',
+  employeesubtypes: 'employee_sub_type',
+  employeesubtype: 'employee_sub_type',
+  employee_subtype: 'employee_sub_type',
+  employee_sub_type: 'employee_sub_type',
+  contractor: 'contractor',
+  contractors: 'contractor',
+  role: 'role',
+  roles: 'role',
+  bank: 'bank',
+  banks: 'bank',
+  country: 'country',
+  countries: 'country',
+  currency: 'currency',
+  currencies: 'currency',
 };
 function normType(raw: string | null): string | null {
   if (!raw) return null;
@@ -55,6 +79,51 @@ const DEFAULTS: Record<string, Array<{ name: string; code: string; extra: string
     { name: 'Better opportunity', code: 'Voluntary', extra: '—' },
     { name: 'Relocation', code: 'Voluntary', extra: '—' },
     { name: 'Performance', code: 'Involuntary', extra: '—' },
+  ],
+  // ─── Company Module masters (reference "Company Module Masters" doc) ───
+  cost_center: [
+    { name: 'Corporate', code: 'CC-001', extra: 'Group overheads' },
+    { name: 'Engineering', code: 'CC-002', extra: 'Product development' },
+    { name: 'Operations', code: 'CC-003', extra: 'Delivery & support' },
+    { name: 'Sales & Marketing', code: 'CC-004', extra: 'Growth functions' },
+  ],
+  sub_department: [
+    { name: 'Frontend', code: 'SDP-001', extra: 'Software Development' },
+    { name: 'Backend', code: 'SDP-002', extra: 'Software Development' },
+    { name: 'Automation', code: 'SDP-003', extra: 'Quality Assurance' },
+    { name: 'Logistics', code: 'SDP-004', extra: 'Operations' },
+  ],
+  employee_sub_type: [
+    { name: 'Permanent', code: 'EST-001', extra: 'Full-time' },
+    { name: 'Trainee', code: 'EST-002', extra: 'Full-time' },
+    { name: 'Fixed-term', code: 'EST-003', extra: 'Contract' },
+    { name: 'Summer intern', code: 'EST-004', extra: 'Intern' },
+  ],
+  contractor: [
+    { name: 'Sai Manpower Services', code: 'VND-001', extra: 'Labour supply' },
+    { name: 'Shree Facility Mgmt', code: 'VND-002', extra: 'Housekeeping & security' },
+  ],
+  role: [
+    { name: 'Tenant Admin', code: 'ROL-001', extra: 'Full tenant control' },
+    { name: 'HR Admin', code: 'ROL-002', extra: 'People processes' },
+    { name: 'HR Executive', code: 'ROL-003', extra: 'Day-to-day HR ops' },
+    { name: 'Manager', code: 'ROL-004', extra: 'Team approvals' },
+    { name: 'Employee', code: 'ROL-005', extra: 'Self service' },
+  ],
+  bank: [
+    { name: 'HDFC Bank', code: 'Madhapur', extra: 'HDFC0001234' },
+    { name: 'ICICI Bank', code: 'Gachibowli', extra: 'ICIC0004567' },
+    { name: 'State Bank of India', code: 'Hitech City', extra: 'SBIN0012345' },
+  ],
+  country: [
+    { name: 'India', code: 'CTY-001', extra: 'IN' },
+    { name: 'United Arab Emirates', code: 'CTY-002', extra: 'AE' },
+    { name: 'United States', code: 'CTY-003', extra: 'US' },
+  ],
+  currency: [
+    { name: 'Indian Rupee (INR)', code: 'CUR-001', extra: '1.00' },
+    { name: 'US Dollar (USD)', code: 'CUR-002', extra: '84.20' },
+    { name: 'UAE Dirham (AED)', code: 'CUR-003', extra: '22.93' },
   ],
 };
 
@@ -126,6 +195,22 @@ async function usageCounts(db: any, type: string): Promise<Record<string, number
     } else if (type === 'exit_reason') {
       const groups = await db.separation.groupBy({ by: ['reason'], _count: { _all: true } });
       for (const g of groups) counts[g.reason] = g._count?._all || g._count || 0;
+    } else if (type === 'sub_department') {
+      // Sub departments live as Employee.subDepartment name strings
+      const groups = await db.employee.groupBy({ by: ['subDepartment'], _count: { _all: true } }).catch(() => []);
+      for (const g of groups) if (g.subDepartment) counts[g.subDepartment] = g._count?._all || g._count || 0;
+    } else if (type === 'contractor') {
+      const groups = await db.employee.groupBy({ by: ['contractorName'], _count: { _all: true } }).catch(() => []);
+      for (const g of groups) if (g.contractorName) counts[g.contractorName] = g._count?._all || g._count || 0;
+    } else if (type === 'bank') {
+      const groups = await db.employee.groupBy({ by: ['bankName'], _count: { _all: true } }).catch(() => []);
+      for (const g of groups) if (g.bankName) counts[g.bankName] = g._count?._all || g._count || 0;
+    } else if (type === 'role') {
+      const groups = await db.user.groupBy({ by: ['role'], _count: { _all: true } }).catch(() => []);
+      for (const g of groups) if (g.role) counts[g.role] = g._count?._all || g._count || 0;
+    } else if (type === 'cost_center') {
+      const groups = await db.employee.groupBy({ by: ['costCenter'], _count: { _all: true } }).catch(() => []);
+      for (const g of groups) if (g.costCenter) counts[g.costCenter] = g._count?._all || g._count || 0;
     }
   } catch { /* non-critical */ }
   return counts;

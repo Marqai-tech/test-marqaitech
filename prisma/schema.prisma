@@ -259,6 +259,33 @@ model Company {
   // Used by tenant_admin as a soft target — does NOT block employee creation.
   plannedEmployeeCount   Int?
 
+  // ─── Company Module UI (reference "Company Module Masters" document) ───
+  // Extended profile + statutory registration fields. All nullable so the
+  // additive schema sync never back-fills or blocks existing rows.
+  companyType        String?   // Private Ltd / Public Ltd / Partnership …
+  industryType       String?   // IT Services / Consulting / Manufacturing …
+  natureOfBusiness   String?   // Nature of business activity
+  establishmentDate  DateTime? // Establishment date
+  address2           String?   // Corporate address line 2
+  address3           String?   // Corporate address line 3
+  taluka             String?   // Corporate address taluka
+  district           String?   // Corporate address district
+  stdCode            String?   // STD code
+  faxNo              String?   // Fax number
+  pan                String?   // PAN
+  tan                String?   // TAN
+  tin                String?   // TIN
+  pfNumber           String?   // PF number
+  pfFromDate         DateTime? // PF establishment from date
+  pfToDate           DateTime? // PF establishment to date
+  gratuityRegNo      String?   // Gratuity registration number
+  // Registered address block — {address1,address2,address3,pinCode,taluka,
+  // city,district,state,country}. Kept as JSON because the UI offers a
+  // "same as corporate address" copy and address blocks are never queried
+  // or filtered individually.
+  regAddress         Json?
+
+  plants          Plant[]
   branches        Branch[]
   departments     Department[]
   clients         Client[]
@@ -327,6 +354,28 @@ model Branch {
   email    String?
   status   String @default("active")
 
+  // ─── Company Module UI (reference "Company Module Masters" document) ───
+  // Branch master extension: optional parent plant, extended address block,
+  // contact person and statutory registrations. All nullable → additive sync
+  // is safe for existing rows.
+  plantId        String?
+  plant          Plant?  @relation(fields: [plantId], references: [id])
+  address2       String?
+  address3       String?
+  taluka         String?
+  district       String?
+  stdCode        String?
+  faxNo          String?
+  contactPerson  String?
+  mobileNumber   String?
+  esiNumber      String?
+  esiBranchOffice String?
+  profTaxRegNo   String?
+  gstNumber      String?
+  shopsEstNumber String?
+  shopsEstFrom   DateTime?
+  shopsEstTo     DateTime?
+
   departments Department[]
   employees   Employee[]
 
@@ -339,6 +388,60 @@ model Branch {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([companyId])
+}
+
+// ─── Company Module UI: Plant master ───
+// Operating unit under a Company ("Company Module Masters" document: max 2
+// plants per company unless the tenant raises the cap in Company Settings).
+// Carries its own address block (pin-code auto-fill), contact person and
+// statutory registrations + a JSON licence register where each entry is
+// { name, number, fromDate, toDate } — licences show up on the dashboard's
+// "expiring registrations" card.
+model Plant {
+  id             String   @id @default(cuid())
+  name           String
+  code           String?
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  establishmentDate DateTime?
+
+  // Plant address block
+  address1       String?
+  address2       String?
+  address3       String?
+  pinCode        String?
+  taluka         String?
+  city           String?
+  district       String?
+  state          String?
+  country        String?
+
+  // Contact
+  stdCode        String?
+  phone          String?
+  faxNo          String?
+  email          String?
+  contactPerson  String?
+  mobileNumber   String?
+
+  // Statutory
+  pfDate         DateTime?
+  pfSubCode      String?
+  profTaxRegNo   String?
+  lwfReg         String?
+  tin            String?
+
+  // Licence register: [{ name, number, fromDate, toDate }]
+  licences       Json?
+
+  status         String   @default("active")
+  branches       Branch[]
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   @@index([companyId])
 }

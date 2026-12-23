@@ -19,6 +19,24 @@ export interface DesignationRecord { id: string; title: string; departmentId: st
 export interface ShiftRecord { id: string; name: string; startTime: string; endTime: string; breakDuration: number; graceTime: number; status: string }
 export interface HolidayRecord { id: string; name: string; date: string; type: string; country?: string; description?: string }
 export interface PolicyRecord { id: string; title: string; category: string; description: string; version: string; status: string; effectiveDate?: string | null; expiryDate?: string | null; fileUrl?: string | null; fileName?: string | null; fileSize?: number | null; fileMimeType?: string | null }
+export interface PlantLicence { name: string; number: string; fromDate?: string | null; toDate?: string | null }
+export interface PlantRecord {
+  id: string; name: string; code?: string | null; companyId: string; status: string;
+  establishmentDate?: string | null;
+  address1?: string | null; address2?: string | null; address3?: string | null; pinCode?: string | null;
+  taluka?: string | null; city?: string | null; district?: string | null; state?: string | null; country?: string | null;
+  stdCode?: string | null; phone?: string | null; faxNo?: string | null; email?: string | null;
+  contactPerson?: string | null; mobileNumber?: string | null;
+  pfDate?: string | null; pfSubCode?: string | null; profTaxRegNo?: string | null; lwfReg?: string | null; tin?: string | null;
+  licences?: PlantLicence[] | null;
+  company?: { id: string; name: string; code?: string | null };
+  _count?: { branches: number };
+}
+export interface MasterItemRecord {
+  id: string; type: string; companyId?: string | null; name: string; code?: string | null; extra?: string | null;
+  section?: string | null; options?: string | null; mandatory?: boolean; costCenter?: string | null; description?: string | null;
+  status: string; sortOrder?: number; count?: number;
+}
 
 /* ── Helpers ── */
 function getAuthHeaders() {
@@ -47,7 +65,7 @@ export function getStatusBadge(status: string) {
 }
 
 /* ── Shared Hook ── */
-export function useCompanyData(opts?: { modules?: Array<'companies' | 'branches' | 'departments' | 'designations' | 'shifts' | 'holidays' | 'policies'> }) {
+export function useCompanyData(opts?: { modules?: Array<'companies' | 'branches' | 'departments' | 'designations' | 'shifts' | 'holidays' | 'policies' | 'plants'> }) {
   const modules = opts?.modules ?? ['companies', 'branches', 'departments', 'designations', 'shifts', 'holidays', 'policies']
   const moduleKey = modules.join(',')
   const { user } = useAuthStore()
@@ -64,6 +82,7 @@ export function useCompanyData(opts?: { modules?: Array<'companies' | 'branches'
   const [shifts, setShifts] = useState<ShiftRecord[]>([])
   const [holidays, setHolidays] = useState<HolidayRecord[]>([])
   const [policies, setPolicies] = useState<PolicyRecord[]>([])
+  const [plants, setPlants] = useState<PlantRecord[]>([])
   const [loading, setLoading] = useState<Record<string, boolean>>({})
 
   const fetchCompanies = useCallback(async () => {
@@ -155,6 +174,19 @@ export function useCompanyData(opts?: { modules?: Array<'companies' | 'branches'
     finally { setLoading(l => ({ ...l, policies: false })) }
   }, [selectedCompanyId, isSuperAdmin, selectedTenantId])
 
+  const fetchPlants = useCallback(async () => {
+    setLoading(l => ({ ...l, plants: true }))
+    try {
+      const params = new URLSearchParams()
+      if (selectedCompanyId) params.set('companyId', selectedCompanyId)
+      if (isSuperAdmin && selectedTenantId) params.set('tenantId', selectedTenantId)
+      const qs = params.toString()
+      const res = await apiFetch<{ plants: PlantRecord[] }>(`/api/plants${qs ? `?${qs}` : ''}`)
+      setPlants(res.plants || [])
+    } catch { toast.error('Failed to load plants') }
+    finally { setLoading(l => ({ ...l, plants: false })) }
+  }, [selectedCompanyId, isSuperAdmin, selectedTenantId])
+
   useEffect(() => {
     if (!hydrated) hydrate()
   }, [hydrated, hydrate])
@@ -172,14 +204,15 @@ export function useCompanyData(opts?: { modules?: Array<'companies' | 'branches'
     if (modules.includes('shifts')) fetchShifts()
     if (modules.includes('holidays')) fetchHolidays()
     if (modules.includes('policies')) fetchPolicies()
+    if (modules.includes('plants')) fetchPlants()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTenantId, selectedGroupId, selectedCompanyId, moduleKey])
 
   return {
     user, isAdmin, isSuperAdmin, isTenantAdmin,
     selectedCompanyId, selectedGroupId, selectedTenantId,
-    companies, branches, departments, designations, shifts, holidays, policies,
+    companies, branches, departments, designations, shifts, holidays, policies, plants,
     loading, availableCompanyGroups,
-    fetchCompanies, fetchBranches, fetchDepartments, fetchDesignations, fetchShifts, fetchHolidays, fetchPolicies,
+    fetchCompanies, fetchBranches, fetchDepartments, fetchDesignations, fetchShifts, fetchHolidays, fetchPolicies, fetchPlants,
   }
 }

@@ -167,11 +167,25 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { name, code, companyId, country, state, city, address, zipCode, phone, email, status } = body;
+    const {
+      name, code, companyId, country, state, city, address, zipCode, phone, email, status,
+      // ─── Company Module UI extension (Dec 2026) ───
+      plantId, address2, address3, taluka, district, stdCode, faxNo,
+      contactPerson, mobileNumber, esiNumber, esiBranchOffice, profTaxRegNo,
+      gstNumber, shopsEstNumber, shopsEstFrom, shopsEstTo,
+    } = body;
 
     if (!name || !companyId) {
       return NextResponse.json({ error: 'Name and companyId are required' }, { status: 400, headers: corsHeaders() });
     }
+
+    // Date-like extension fields arrive as ISO strings from the UI — convert
+    // them to Date objects for Prisma (null/empty stays null).
+    const toDateOrNull = (v: unknown): Date | null => {
+      if (!v || typeof v !== 'string') return null;
+      const d = new Date(v);
+      return isNaN(d.getTime()) ? null : d;
+    };
 
     // ─── Server-side validation ───
     if (phone && typeof phone === 'string') {
@@ -199,6 +213,19 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Company does not belong to your tenant' }, { status: 403, headers: corsHeaders() });
     }
 
+    // If a plant is linked, it must belong to the same company
+    let plantLink: string | null = null;
+    if (plantId) {
+      const plant = await db.plant.findUnique({ where: { id: String(plantId) }, select: { id: true, companyId: true } }).catch(() => null);
+      if (!plant) {
+        return NextResponse.json({ error: 'Linked plant not found' }, { status: 404, headers: corsHeaders() });
+      }
+      if (plant.companyId !== companyId) {
+        return NextResponse.json({ error: 'The selected plant belongs to a different company' }, { status: 400, headers: corsHeaders() });
+      }
+      plantLink = plant.id;
+    }
+
     const branch = await db.branch.create({
       data: {
         name,
@@ -212,6 +239,23 @@ export async function POST(req: NextRequest) {
         phone,
         email,
         status: status || 'active',
+        // ─── Company Module UI extension (Dec 2026) ───
+        plantId: plantLink,
+        address2: address2 || null,
+        address3: address3 || null,
+        taluka: taluka || null,
+        district: district || null,
+        stdCode: stdCode || null,
+        faxNo: faxNo || null,
+        contactPerson: contactPerson || null,
+        mobileNumber: mobileNumber || null,
+        esiNumber: esiNumber || null,
+        esiBranchOffice: esiBranchOffice || null,
+        profTaxRegNo: profTaxRegNo || null,
+        gstNumber: gstNumber ? String(gstNumber).toUpperCase() : null,
+        shopsEstNumber: shopsEstNumber || null,
+        shopsEstFrom: toDateOrNull(shopsEstFrom),
+        shopsEstTo: toDateOrNull(shopsEstTo),
       },
       include: {
         company: { select: { id: true, name: true, code: true } },
@@ -269,6 +313,36 @@ export async function PUT(req: NextRequest) {
       const emailResult = validateEmail(updateData.email);
       if (!emailResult.valid) {
         return NextResponse.json({ error: emailResult.error }, { status: 400, headers: corsHeaders() });
+      }
+    }
+
+    // ─── Company Module UI extension (Dec 2026): normalise extended fields ───
+    // DateTime fields arrive as ISO strings from the UI — Prisma needs Date
+    // objects; empty strings become null. plantId is validated when set.
+    for (const df of ['shopsEstFrom', 'shopsEstTo']) {
+      if (updateData[df] !== undefined) {
+        const v = updateData[df];
+        if (v === null || v === '') { updateData[df] = null; continue; }
+        const d = new Date(String(v));
+        updateData[df] = isNaN(d.getTime()) ? null : d;
+      }
+    }
+    if (typeof updateData.gstNumber === 'string' && updateData.gstNumber) {
+      updateData.gstNumber = updateData.gstNumber.toUpperCase();
+    }
+    if (updateData.plantId !== undefined) {
+      const pid = updateData.plantId;
+      if (pid === null || pid === '' || pid === 'none') {
+        updateData.plantId = null;
+      } else {
+        const plant = await db.plant.findUnique({ where: { id: String(pid) }, select: { id: true, companyId: true } }).catch(() => null);
+        if (!plant) {
+          return NextResponse.json({ error: 'Linked plant not found' }, { status: 404, headers: corsHeaders() });
+        }
+        if (plant.companyId !== existing.companyId) {
+          return NextResponse.json({ error: 'The selected plant belongs to a different company' }, { status: 400, headers: corsHeaders() });
+        }
+        updateData.plantId = plant.id;
       }
     }
 

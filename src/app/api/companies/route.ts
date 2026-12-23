@@ -232,7 +232,19 @@ export async function POST(req: NextRequest) {
       tenantId: bodyTenantId,
       maxEmployees: bodyMaxEmployees,
       plannedEmployeeCount: bodyPlannedEmployeeCount,
+      // ─── Company Module UI extension (Dec 2026) ───
+      companyType, industryType, natureOfBusiness, establishmentDate,
+      address2, address3, taluka, district, stdCode, faxNo,
+      pan, tan, tin, pfNumber, pfFromDate, pfToDate, gratuityRegNo, regAddress,
     } = body;
+
+    // Date-like extension fields arrive as ISO strings from the UI — convert
+    // them to Date objects for Prisma (null/empty stays null).
+    const toDateOrNull = (v: unknown): Date | null => {
+      if (!v || typeof v !== 'string') return null;
+      const d = new Date(v);
+      return isNaN(d.getTime()) ? null : d;
+    };
 
     if (!name) {
       return NextResponse.json({ error: 'Name is required' }, { status: 400, headers: corsHeaders() });
@@ -392,6 +404,25 @@ export async function POST(req: NextRequest) {
         status: status || 'active',
         maxEmployees,
         plannedEmployeeCount,
+        // ─── Company Module UI extension (Dec 2026) ───
+        companyType: companyType || null,
+        industryType: industryType || null,
+        natureOfBusiness: natureOfBusiness || null,
+        establishmentDate: toDateOrNull(establishmentDate),
+        address2: address2 || null,
+        address3: address3 || null,
+        taluka: taluka || null,
+        district: district || null,
+        stdCode: stdCode || null,
+        faxNo: faxNo || null,
+        pan: pan ? String(pan).toUpperCase() : null,
+        tan: tan ? String(tan).toUpperCase() : null,
+        tin: tin ? String(tin).toUpperCase() : null,
+        pfNumber: pfNumber || null,
+        pfFromDate: toDateOrNull(pfFromDate),
+        pfToDate: toDateOrNull(pfToDate),
+        gratuityRegNo: gratuityRegNo || null,
+        regAddress: regAddress && typeof regAddress === 'object' ? (regAddress as Record<string, unknown>) : null,
       },
       include: {
         companyGroup: {
@@ -454,10 +485,25 @@ export async function PUT(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { id, ...updateData } = body;
+    const { id, ...updateDataRaw } = body;
 
     if (!id) {
       return NextResponse.json({ error: 'Company ID is required' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // DateTime extension fields arrive as ISO strings from the UI — Prisma
+    // needs real Date objects, and empty strings must become null.
+    const updateData: Record<string, unknown> = { ...updateDataRaw };
+    for (const df of ['establishmentDate', 'pfFromDate', 'pfToDate']) {
+      if (updateData[df] !== undefined) {
+        const v = updateData[df];
+        if (v === null || v === '') { updateData[df] = null; continue; }
+        const d = new Date(String(v));
+        updateData[df] = isNaN(d.getTime()) ? null : d;
+      }
+    }
+    for (const sf of ['pan', 'tan', 'tin']) {
+      if (typeof updateData[sf] === 'string' && updateData[sf]) updateData[sf] = String(updateData[sf]).toUpperCase();
     }
 
     // FIX: Use tenant-specific DB for company lookup/update

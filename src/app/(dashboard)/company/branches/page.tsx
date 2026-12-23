@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { FiMapPin, FiPlus, FiSearch, FiEye, FiEdit2, FiTrash2, FiX, FiInfo, FiAlertTriangle, FiSettings } from 'react-icons/fi'
 import toast from 'react-hot-toast'
 import { useCompanyData, apiFetch, getStatusBadge } from '@/components/company/useCompanyData'
@@ -26,7 +26,7 @@ const TH = ({ children }: { children: React.ReactNode }) => <th className="text-
 const TD = ({ children, className = '' }: { children: React.ReactNode; className?: string }) => <td className={`px-4 py-3 text-sm text-thb-text-secondary border-b border-thb-border/50 ${className}`}>{children}</td>
 
 export default function BranchesPage() {
-  const { companies, branches, loading, isAdmin, fetchBranches, selectedCompanyId } = useCompanyData()
+  const { companies, branches, plants, loading, isAdmin, fetchBranches, fetchPlants, selectedCompanyId } = useCompanyData({ modules: ['companies', 'branches', 'plants'] })
 
   const [search, setSearch] = useState('')
   const [showForm, setShowForm] = useState(false)
@@ -45,19 +45,47 @@ export default function BranchesPage() {
   )
 
   const getDefaultForm = (): Record<string, string> => ({
-    name: '', code: '', companyId: companies.find(c => c.status === 'active' || c.status === undefined)?.id || companies[0]?.id || '', country: 'India', state: '', city: '', address: '', zipCode: '', phone: '', email: '', status: 'active'
+    name: '', code: '', companyId: companies.find(c => c.status === 'active' || c.status === undefined)?.id || companies[0]?.id || '', country: 'India', state: '', city: '', address: '', zipCode: '', phone: '', email: '', status: 'active',
+    // ─── Company Module UI extension (Dec 2026) ───
+    plantId: 'none', address2: '', address3: '', taluka: '', district: '', stdCode: '', faxNo: '',
+    contactPerson: '', mobileNumber: '', esiNumber: '', esiBranchOffice: '', profTaxRegNo: '',
+    gstNumber: '', shopsEstNumber: '', shopsEstFrom: '', shopsEstTo: '',
   })
 
   const getFormFromRecord = (r: BranchRecord): Record<string, string> => {
     const f = getDefaultForm()
     Object.keys(f).forEach(k => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]) })
+    f.plantId = String((r as unknown as { plantId?: string | null }).plantId || 'none')
+    for (const dk of ['shopsEstFrom', 'shopsEstTo']) {
+      const v = (r as Record<string, unknown>)[dk]
+      if (v) f[dk] = String(v).slice(0, 10)
+    }
     return f
+  }
+
+  // PIN → location auto-fill for the branch address block
+  const lookupBranchPin = async (pin: string) => {
+    if (!/^\d{6}$/.test(pin)) return
+    try {
+      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`)
+      if (res.found) {
+        setForm(prev => ({ ...prev, taluka: res.taluka || prev.taluka, city: res.city || prev.city, district: res.district || prev.district, state: res.state || prev.state, country: res.country || prev.country || 'India' }))
+        toast.success('Location found — Taluka, City, District, State & Country filled')
+      } else {
+        toast.error(res.message || 'Pin code not found — enter the location manually')
+      }
+    } catch {
+      toast.error('Pin lookup unavailable — enter the location manually')
+    }
   }
 
   const openAdd = () => { setEditingId(null); setForm(getDefaultForm()); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
   const openEdit = (r: BranchRecord) => { setEditingId(r.id); setForm(getFormFromRecord(r)); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
   const openView = (r: BranchRecord) => { setViewingRecord(r); setShowForm(false); setDeleteConfirmId(null) }
   const handleCancelForm = () => { setShowForm(false); setEditingId(null); setForm({}) }
+
+  // Load plants for the plant-link dropdown (also refresh when company changes)
+  useEffect(() => { fetchPlants() }, [fetchPlants])
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault()
@@ -95,6 +123,10 @@ export default function BranchesPage() {
     try {
       const body: Record<string, unknown> = { ...form }
       if (isEdit) body.id = editingId
+      // 'none' sentinel → Prisma null (no plant linked)
+      if (body.plantId === 'none') body.plantId = null
+      // GST uppercase
+      if (body.gstNumber) body.gstNumber = String(body.gstNumber).toUpperCase()
       const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : ''
       await apiFetch(`/api/branches${cidParam}`, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(body) })
       toast.success(`Branch ${isEdit ? 'updated' : 'created'} successfully`)
@@ -170,8 +202,16 @@ export default function BranchesPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {[
                 ['Name', viewingRecord.name], ['Code', viewingRecord.code], ['Status', viewingRecord.status],
-                ['Company', viewingRecord.company?.name], ['City', viewingRecord.city], ['State', viewingRecord.state],
-                ['Country', viewingRecord.country], ['Phone', viewingRecord.phone], ['Email', viewingRecord.email],
+                ['Company', viewingRecord.company?.name],
+                ['Linked Plant', plants.find(p => p.id === (viewingRecord as unknown as { plantId?: string }).plantId)?.name || '—'],
+                ['City', viewingRecord.city], ['State', viewingRecord.state],
+                ['Country', viewingRecord.country], ['District', (viewingRecord as unknown as Record<string, unknown>).district], ['Taluka', (viewingRecord as unknown as Record<string, unknown>).taluka],
+                ['Contact Person', (viewingRecord as unknown as Record<string, unknown>).contactPerson], ['Mobile', (viewingRecord as unknown as Record<string, unknown>).mobileNumber],
+                ['Phone', viewingRecord.phone], ['Email', viewingRecord.email],
+                ['GST Number', (viewingRecord as unknown as Record<string, unknown>).gstNumber],
+                ['ESI Number', (viewingRecord as unknown as Record<string, unknown>).esiNumber],
+                ['Prof. Tax Reg. No.', (viewingRecord as unknown as Record<string, unknown>).profTaxRegNo],
+                ['Shops & Establishment', (viewingRecord as unknown as Record<string, unknown>).shopsEstNumber],
                 ['Address', viewingRecord.address], ['Employees', viewingRecord._count?.employees],
               ].map(([label, value]) => (
                 <div key={String(label)}>
@@ -193,17 +233,70 @@ export default function BranchesPage() {
               <button onClick={handleCancelForm} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
             </div>
             <form onSubmit={handleSubmit} className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required className={inputClass} placeholder="Branch name" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} className={inputClass} placeholder="e.g. MUM" /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Company <span className="text-red-500 font-bold">*</span></label><select value={form.companyId || ''} onChange={e => updateForm('companyId', e.target.value)} required className={inputClass}><option value="">Select Company</option>{companies.filter(c => c.status === 'active' || c.status === undefined).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}{companies.some(c => c.status === 'inactive') && <optgroup label="— Inactive (re-activate to use) —">{companies.filter(c => c.status === 'inactive').map(c => <option key={c.id} value={c.id} disabled>{c.name} (Inactive)</option>)}</optgroup>}</select></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">City</label><input type="text" value={form.city || ''} onChange={e => updateForm('city', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">State</label><input type="text" value={form.state || ''} onChange={e => updateForm('state', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Country</label><input type="text" value={form.country || ''} onChange={e => updateForm('country', e.target.value)} className={inputClass} /></div>
-                <div className="sm:col-span-2 lg:col-span-3"><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address</label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Phone</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Email</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="branch@company.com" className={inputClass} /></div>
-                <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
+              {/* ─── Branch Details (reference section 1: plant link) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Branch Details</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Branch Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required maxLength={20} className={inputClass} placeholder="Branch name" /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Branch Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} maxLength={10} className={inputClass} placeholder="e.g. MUM" /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Company <span className="text-red-500 font-bold">*</span></label><select value={form.companyId || ''} onChange={e => { updateForm('companyId', e.target.value); updateForm('plantId', 'none') }} required className={inputClass}><option value="">Select Company</option>{companies.filter(c => c.status === 'active' || c.status === undefined).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}{companies.some(c => c.status === 'inactive') && <optgroup label="— Inactive (re-activate to use) —">{companies.filter(c => c.status === 'inactive').map(c => <option key={c.id} value={c.id} disabled>{c.name} (Inactive)</option>)}</optgroup>}</select></div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-thb-text-secondary mb-1">Linked Plant <span className="text-[10px] font-semibold text-thb-text-muted">(optional)</span></label>
+                    <select value={form.plantId || 'none'} onChange={e => updateForm('plantId', e.target.value)} className={inputClass}>
+                      <option value="none">— No plant (standalone branch) —</option>
+                      {plants.filter(p => !form.companyId || p.companyId === form.companyId).map(p => <option key={p.id} value={p.id}>{p.name}{p.city ? ` · ${p.city}` : ''}</option>)}
+                    </select>
+                    <p className="text-[11px] text-thb-text-muted mt-1">Plants of the selected company — managed on the <b>Plants</b> page.</p>
+                  </div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
+                </div>
+              </div>
+
+              {/* ─── Branch Address (reference section 2, pin auto-fill) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Branch Address</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div className="sm:col-span-2 lg:col-span-3"><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 1</label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 2</label><input type="text" value={form.address2 || ''} onChange={e => updateForm('address2', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 3</label><input type="text" value={form.address3 || ''} onChange={e => updateForm('address3', e.target.value)} maxLength={50} className={inputClass} /></div>
+                  <div>
+                    <label className="block text-xs font-medium text-thb-text-secondary mb-1">Pin Code</label>
+                    <div className="flex gap-2">
+                      <input type="text" inputMode="numeric" value={form.zipCode || ''} onChange={e => updateForm('zipCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} placeholder="6-digit PIN" />
+                      <button type="button" onClick={() => lookupBranchPin(form.zipCode || '')} disabled={!/^\d{6}$/.test(form.zipCode || '')} className="px-3 py-2 rounded-lg border border-thb-border text-xs font-semibold text-teal-600 hover:bg-teal-50 disabled:opacity-40 whitespace-nowrap">Auto-fill</button>
+                    </div>
+                  </div>
+                  {[['taluka', 'Taluka'], ['city', 'City'], ['district', 'District'], ['state', 'State'], ['country', 'Country']].map(([k, l]) => (
+                    <div key={k}><label className="block text-xs font-medium text-thb-text-secondary mb-1">{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={`${inputClass} ${form.zipCode && /^\d{6}$/.test(form.zipCode) ? 'bg-emerald-50/50' : ''}`} /></div>
+                  ))}
+                </div>
+              </div>
+
+              {/* ─── Contact (reference section 3) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Contact</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">STD Code</label><input type="text" inputMode="numeric" value={form.stdCode || ''} onChange={e => updateForm('stdCode', e.target.value.replace(/\D/g, ''))} maxLength={6} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Phone No.</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Fax No.</label><input type="text" value={form.faxNo || ''} onChange={e => updateForm('faxNo', e.target.value)} maxLength={13} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Email Id.</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="branch@company.com" className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Contact Person</label><input type="text" value={form.contactPerson || ''} onChange={e => updateForm('contactPerson', e.target.value)} maxLength={26} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Mobile Number</label><input type="tel" inputMode="numeric" value={form.mobileNumber || ''} onChange={e => updateForm('mobileNumber', e.target.value.replace(/\D/g, ''))} maxLength={10} className={inputClass} placeholder="10-digit mobile" /></div>
+                </div>
+              </div>
+
+              {/* ─── Statutory (reference section 4) ─── */}
+              <div>
+                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Statutory</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">ESI Number</label><input type="text" value={form.esiNumber || ''} onChange={e => updateForm('esiNumber', e.target.value)} maxLength={25} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">ESI Branch Office</label><input type="text" value={form.esiBranchOffice || ''} onChange={e => updateForm('esiBranchOffice', e.target.value)} maxLength={25} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Prof Tax Registration Number</label><input type="text" value={form.profTaxRegNo || ''} onChange={e => updateForm('profTaxRegNo', e.target.value)} maxLength={25} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">GST Number</label><input type="text" value={form.gstNumber || ''} onChange={e => updateForm('gstNumber', e.target.value.toUpperCase())} maxLength={15} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Shops &amp; Establishment Number</label><input type="text" value={form.shopsEstNumber || ''} onChange={e => updateForm('shopsEstNumber', e.target.value)} maxLength={25} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">S&amp;E – From Date</label><input type="date" value={form.shopsEstFrom || ''} onChange={e => updateForm('shopsEstFrom', e.target.value)} className={inputClass} /></div>
+                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">S&amp;E – To Date</label><input type="date" value={form.shopsEstTo || ''} onChange={e => updateForm('shopsEstTo', e.target.value)} className={inputClass} /></div>
+                </div>
               </div>
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-thb-border">
                 <button type="button" onClick={handleCancelForm} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">Cancel</button>

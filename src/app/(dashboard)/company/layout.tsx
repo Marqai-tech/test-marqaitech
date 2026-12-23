@@ -5,24 +5,29 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import {
   FiGrid, FiHome, FiMapPin, FiBriefcase, FiAward, FiLayers,
-  FiClock, FiCalendar, FiFileText, FiSettings, FiBarChart2, FiChevronRight
+  FiClock, FiCalendar, FiFileText, FiSettings, FiBarChart2, FiChevronRight,
+  FiTool, FiGitBranch, FiDatabase,
 } from 'react-icons/fi'
 
 const subNavItems = [
   { label: 'Overview', href: '/company', icon: FiGrid },
+  { label: 'Structure', href: '/company/structure', icon: FiGitBranch },
   { label: 'Companies', href: '/company/companies', icon: FiHome },
+  { label: 'Plants', href: '/company/plants', icon: FiTool },
   { label: 'Branches', href: '/company/branches', icon: FiMapPin },
   { label: 'Departments', href: '/company/departments', icon: FiBriefcase },
   { label: 'Designations', href: '/company/designations', icon: FiAward },
   { label: 'Grades', href: '/company/grades', icon: FiLayers },
+  { label: 'Masters', href: '/company/masters', icon: FiDatabase },
   { label: 'Reports', href: '/company/reports', icon: FiBarChart2 },
+  { label: 'Settings', href: '/company/settings', icon: FiSettings },
 ]
 
 function Breadcrumb({ pathname }: { pathname: string }) {
   const segments = pathname.split('/').filter(Boolean)
   // Remove the route group segment (dashboard)
   const visibleSegments = segments.filter(s => !s.startsWith('(') && !s.endsWith(')'))
-  
+
   const labelMap: Record<string, string> = {
     company: 'Company',
     companies: 'Companies',
@@ -30,6 +35,9 @@ function Breadcrumb({ pathname }: { pathname: string }) {
     departments: 'Departments',
     designations: 'Designations',
     grades: 'Grades',
+    plants: 'Plants',
+    structure: 'Org Structure',
+    masters: 'Masters',
     shifts: 'Shifts',
     holidays: 'Holidays',
     policies: 'Policies',
@@ -74,9 +82,11 @@ export default function CompanyLayout({ children }: { children: React.ReactNode 
         <nav className="flex flex-wrap gap-1" aria-label="Company sub-navigation">
           {subNavItems.map(item => {
             const Icon = item.icon
-            const isActive = item.href === '/company' 
+            const isActive = item.href === '/company'
               ? pathname === '/company' || pathname === '/company/'
-              : pathname.startsWith(item.href)
+              : item.href === '/company/masters'
+                ? pathname.startsWith('/company/masters')
+                : pathname.startsWith(item.href)
 
             return (
               <Link
