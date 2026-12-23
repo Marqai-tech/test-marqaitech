@@ -57,6 +57,27 @@ const fmtTime = (t?: string | null) => {
   return `${h12}:${String(m || 0).padStart(2, '0')} ${ampm}`;
 };
 
+/* E2E flow fix (interview completion → feedback): client-side mirror of the
+ * server's interview time gate (src/lib/interview-time-gate.ts, 2-minute
+ * early grace). True once the interview's start moment has arrived — the
+ * moment the assigned panelist may open the feedback form. The feedback API
+ * re-checks the gate server-side and AUTO-COMPLETES the interview on submit
+ * (status → completed, attendance recorded), so exposing the button for a
+ * still-'scheduled' interview whose time has arrived is what lets the round
+ * finish without a manual "mark completed" trip. The date+time are
+ * interpreted in the same UTC frame the server uses. */
+const INTERVIEW_EARLY_GRACE_MS = 2 * 60 * 1000;
+const timeArrived = (i: MyInterview): boolean => {
+  if (!i.date || !i.time || !/^\d{1,2}:\d{2}/.test(i.time)) return false;
+  const isoDay = i.date.slice(0, 10);
+  const [y, mo, da] = isoDay.split('-').map(Number);
+  const [h, m] = i.time.split(':').map(Number);
+  if (!y || !mo || !da || Number.isNaN(h) || Number.isNaN(m)) return false;
+  const start = new Date(Date.UTC(y, mo - 1, da, h, m, 0, 0));
+  if (Number.isNaN(start.getTime())) return false;
+  return start.getTime() - Date.now() <= INTERVIEW_EARLY_GRACE_MS;
+};
+
 export default function MyInterviewsPage() {
   const router = useRouter();
   const { user, permissions } = useAuthStore();
@@ -94,7 +115,12 @@ export default function MyInterviewsPage() {
       .filter(i => i.date?.slice(0, 10) === today && ['scheduled', 'rescheduled'].includes(i.status))
       .sort((a, b) => (a.time || '').localeCompare(b.time || ''));
     const awaitingList = mine.filter(i => i.status === 'scheduled' && myRow(i)?.confirmationStatus === 'pending');
-    const feedbackList = mine.filter(i => i.status === 'completed' && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback);
+    /* E2E flow fix: feedback is due once the interview has been HELD — either
+     * already auto-completed (status 'completed') or still 'scheduled' but its
+     * start moment has passed (the feedback submit will complete it). */
+    const feedbackList = mine.filter(i =>
+      (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i)))
+      && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback);
     const completed = mine.filter(i => i.status === 'completed');
     return { today: todayList.length, awaiting: awaitingList.length, feedback: feedbackList.length, completed: completed.length,
       todayList, awaitingList, feedbackList };
@@ -170,7 +196,7 @@ export default function MyInterviewsPage() {
         {[
           { label: 'Today', sub: kpis.today ? `Next interview at ${fmtTime(kpis.todayList[0]?.time)}` : 'No interviews today', value: kpis.today },
           { label: 'Awaiting my reply', sub: 'Panel invites', value: kpis.awaiting },
-          { label: 'Feedbacks due', sub: 'For a completed interview', value: kpis.feedback },
+          { label: 'Feedbacks due', sub: 'Held interviews awaiting your feedback', value: kpis.feedback },
           { label: 'Completed', sub: 'All time', value: kpis.completed },
         ].map(k => (
           <article key={k.label} className={`metric ${k.label === 'Today' || k.label === 'Awaiting my reply' ? 'attn' : k.label === 'Feedbacks due' ? 'purp' : 'green'}`}>
@@ -209,7 +235,7 @@ export default function MyInterviewsPage() {
               })}</div>
             </div>
           )}
-          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div>{canPage('submit') && i.status === 'completed' && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback && <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>Open feedback →</button>}</div>)}
+          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div>{canPage('submit') && (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i))) && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback && <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>{i.status === 'completed' ? 'Open feedback →' : 'Interview held — give feedback →'}</button>}</div>)}
         </section>
 
       {/* My action list */}
