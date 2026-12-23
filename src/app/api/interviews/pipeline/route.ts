@@ -65,7 +65,8 @@ export async function GET(req: NextRequest) {
              (SELECT i2."type"      FROM "Interview" i2 WHERE i2."jobApplicationId" = ja."id" AND i2."round" =
                     (SELECT MAX(i3."round") FROM "Interview" i3 WHERE i3."jobApplicationId" = ja."id" AND i3."status" = 'completed')
                     AND i2."status" = 'completed' LIMIT 1) AS "lastRoundType",
-             (SELECT MAX(i4."date")::text FROM "Interview" i4 WHERE i4."jobApplicationId" = ja."id" AND i4."status" = 'completed') AS "lastCompletedAt"
+             (SELECT MAX(i4."date")::text FROM "Interview" i4 WHERE i4."jobApplicationId" = ja."id" AND i4."status" = 'completed') AS "lastCompletedAt",
+             (SELECT i5."hrDecision" FROM "Interview" i5 WHERE i5."jobApplicationId" = ja."id" AND i5."status" = 'completed' ORDER BY i5."round" DESC LIMIT 1) AS "lastRoundDecision"
       FROM "JobApplication" ja
       JOIN "JobPosting" jp ON jp."id" = ja."jobPostingId"
       WHERE ja."status" IN ('applied', 'screening', 'shortlisted', 'interview')
@@ -93,6 +94,12 @@ export async function GET(req: NextRequest) {
       const scheduled = Number(r.scheduledCount || 0);
       const last = Number(r.lastCompletedRound || 0);
       const everInterviewed = Number(r.maxRound || 0) > 0;
+      // A decision already recorded on the latest completed round (hold /
+      // shortlist / next_round without a new schedule yet, etc.) means the
+      // candidate is NOT waiting on an HR decision anymore — they are managed
+      // from the decision page / offer management / future scheduling, not
+      // re-listed in the board's "HR decision needed" queue.
+      const decided = !!r.lastRoundDecision;
 
       if (scheduled > 0) {
         inProgress.push(c);
@@ -110,7 +117,7 @@ export async function GET(req: NextRequest) {
       const next = last + 1;
       const isFinal = c.planTotal > 0 ? next >= c.planTotal : false;
       if (c.planTotal > 0 && last >= c.planTotal) {
-        decisionPending.push(c);
+        if (!decided) decisionPending.push(c);
         continue;
       }
       // E2E fix: planless jobs (no interviewPlan on the posting) have no
@@ -120,7 +127,7 @@ export async function GET(req: NextRequest) {
       // instead; the decision page's options include Next Round / Schedule
       // Another, so HR keeps full control over continuing the loop.
       if (c.planTotal === 0 && last > 0) {
-        decisionPending.push(c);
+        if (!decided) decisionPending.push(c);
         continue;
       }
       const bucket = nextRoundMap.get(next) || { nextRound: next, isFinal, candidates: [] };
