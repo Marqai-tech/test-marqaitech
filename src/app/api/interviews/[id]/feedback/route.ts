@@ -353,7 +353,7 @@ export async function POST(
         `SELECT pm."userId", u."email" FROM "InterviewPanelMember" pm
           LEFT JOIN "User" u ON u."id" = pm."userId"
          WHERE pm."interviewId" = $1 AND pm."userId" <> $2
-           AND pm."status" = 'accepted'
+           AND pm."status" IN ('accepted', 'pending')
            AND NOT EXISTS (SELECT 1 FROM "InterviewFeedback" f WHERE f."interviewId" = $1 AND f."userId" = pm."userId")`,
         id, panelUserId,
       ) as any[];

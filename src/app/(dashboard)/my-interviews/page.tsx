@@ -122,10 +122,17 @@ export default function MyInterviewsPage() {
       ['scheduled', 'rescheduled'].includes(i.status) && myRow(i)?.confirmationStatus === 'pending');
     /* E2E flow fix: feedback is due once the interview has been HELD — either
      * already auto-completed (status 'completed') or still 'scheduled' but its
-     * start moment has passed (the feedback submit will complete it). */
-    const feedbackList = mine.filter(i =>
-      (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i)))
-      && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback);
+     * start moment has passed (the feedback submit will complete it).
+     * A 'pending' member still owes feedback once the round actually happened
+     * (auto-complete by another panelist can complete the round before every
+     * member responded) — only declined / replaced members are excused. */
+    const feedbackList = mine.filter(i => {
+      const me = myRow(i);
+      if (!me || me.hasFeedback) return false;
+      if (['declined', 'replaced', 'requested_reschedule'].includes(String(me.confirmationStatus))) return false;
+      if (i.status === 'completed') return true;
+      return ['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i) && me.confirmationStatus === 'accepted';
+    });
     const completed = mine.filter(i => i.status === 'completed');
     return { today: todayList.length, awaiting: awaitingList.length, feedback: feedbackList.length, completed: completed.length,
       todayList, awaitingList, feedbackList };
@@ -240,7 +247,7 @@ export default function MyInterviewsPage() {
               })}</div>
             </div>
           )}
-          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div>{canPage('submit') && (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i))) && myRow(i)?.confirmationStatus === 'accepted' && !myRow(i)?.hasFeedback && <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>{i.status === 'completed' ? 'Open feedback →' : 'Interview held — give feedback →'}</button>}</div>)}
+          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div>{canPage('submit') && (() => { const me = myRow(i); return me && !me.hasFeedback && !['declined', 'replaced', 'requested_reschedule'].includes(String(me.confirmationStatus)) && (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i) && me.confirmationStatus === 'accepted')) ? <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>{i.status === 'completed' ? 'Open feedback →' : 'Interview held — give feedback →'}</button> : null; })()}</div>)}
         </section>
 
       {/* My action list */}
