@@ -77,6 +77,11 @@ export default function WorkflowsPage() {
             {curType && <Field label="Description"><Input value={curType[3]} readOnly className="inp ro" /></Field>}
           </Grid>
         </Section>
+        <div style={{ marginTop: 12, background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#166534' }}>
+          <b>How assignment works:</b> everyone you assign here automatically gets access to <b>My Approvals</b> — for THIS request type only.
+          Assign someone to Termination and they see and decide termination requests only; assign them to other workflows too and those queues appear as well.
+          Employees assigned as a specific approver do not need any extra role. MD / Tenant Admin / CEO keep an override view of every queue.
+        </div>
       </Card>
 
       {/* Left nav */}

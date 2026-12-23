@@ -5,6 +5,8 @@ import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
 import { getEmpModuleRules, empDenyReason, nextEmployeeCode } from '@/lib/employee-module-rules';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
 import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 
 function corsHeaders() {
@@ -601,13 +603,45 @@ export async function PATCH(request: Request) {
     if (!transfer) return NextResponse.json({ error: 'Transfer request not found.' }, { status: 404, headers: corsHeaders() });
     if (transfer.status !== 'pending') return NextResponse.json({ error: `Transfer request is already ${transfer.status}.` }, { status: 409, headers: corsHeaders() });
     const approvalLevel = Number(transfer.currentApprovalLevel || 0);
-    const expectedRole = approvalRoles[approvalLevel] || approvalRoles[approvalRoles.length - 1];
-    if (role !== 'super_admin' && role !== expectedRole) return NextResponse.json({ error: `This request is awaiting approval from role: ${expectedRole}.` }, { status: 403, headers: corsHeaders() });
+    // ─── Dynamic approver gate (Employees > Approval Config) ───
+    // When HR configured a Transfer workflow, its tiers replace the
+    // Employee-Settings role sequence — only the current tier's resolved
+    // approver (or super_admin/tenant_admin/ceo) may act on this record.
+    const wfTiers = await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, String((decoded as unknown as { tenantId?: string }).tenantId || ''), 'transfer');
+    if (wfTiers && wfTiers.length) {
+      const tierIdx = Math.min(approvalLevel, wfTiers.length - 1);
+      let resolved: { userIds: string[]; label: string } = { userIds: [], label: 'the configured approver' };
+      try { resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, wfTiers[tierIdx] as WorkflowTier, transfer.employeeId); } catch { /* empty */ }
+      const isOverride = ['super_admin', 'tenant_admin', 'ceo'].includes(role);
+      if (!isOverride && !resolved.userIds.includes(actorId)) {
+        return NextResponse.json({ error: `This transfer is awaiting approval from: ${resolved.label}. You are not an approver at this stage.` }, { status: 403, headers: corsHeaders() });
+      }
+      const decisionDateWf = new Date();
+      const historyWf = Array.isArray(transfer.approvalHistory) ? transfer.approvalHistory : [];
+      historyWf.push({ action, actorId, role, level: approvalLevel, tier: tierIdx + 1, decisionDate: decisionDateWf.toISOString(), rejectionReason: rejectionReason || null });
+      if (action === 'approve' && approvalLevel < wfTiers.length - 1) {
+        await db.$executeRawUnsafe(`UPDATE "Transfer" SET "currentApprovalLevel"=$1, "approvalHistory"=$2::jsonb, "updatedAt"=NOW() WHERE "id"=$3`, approvalLevel + 1, JSON.stringify(historyWf), transferId);
+        const tenantIdWf = String((decoded as unknown as { tenantId?: string }).tenantId || '');
+        try {
+          const nextResolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, wfTiers[approvalLevel + 1] as WorkflowTier, transfer.employeeId);
+          for (const uid of nextResolved.userIds) {
+            const u = await db.user.findUnique({ where: { id: uid }, select: { email: true } }).catch(() => null);
+            await notifyTransfer(db, tenantIdWf, uid, u?.email || null, 'Transfer Request Awaiting Approval', `Transfer request for ${transfer.firstName || ''} ${transfer.lastName || ''} is awaiting your approval.`);
+          }
+        } catch { /* best-effort */ }
+        await db.auditLog.create({ data: { userId: actorId, action: 'APPROVE_TRANSFER_LEVEL', module: 'employees', details: JSON.stringify({ transferId, employeeId: transfer.employeeId, level: approvalLevel, tier: tierIdx + 1, decisionDate: decisionDateWf.toISOString() }) } }).catch(() => null);
+        const nextLabel = String(wfTiers[approvalLevel + 1]?.approverName || resolved.label);
+        return NextResponse.json({ success: true, status: 'pending', transferId, approvalLevel: approvalLevel + 1, message: `Approved — awaiting ${nextLabel} (level ${approvalLevel + 2})`, decisionDate: decisionDateWf }, { headers: corsHeaders() });
+      }
+    } else {
+      const expectedRole = approvalRoles[approvalLevel] || approvalRoles[approvalRoles.length - 1];
+      if (role !== 'super_admin' && role !== expectedRole) return NextResponse.json({ error: `This request is awaiting approval from role: ${expectedRole}.` }, { status: 403, headers: corsHeaders() });
+    }
 
     const decisionDate = new Date();
     const approvalHistory = Array.isArray(transfer.approvalHistory) ? transfer.approvalHistory : [];
     approvalHistory.push({ action, actorId, role, level: approvalLevel, decisionDate: decisionDate.toISOString(), rejectionReason: rejectionReason || null });
-    if (action === 'approve' && approvalLevel < approvalRoles.length - 1) {
+    if (!wfTiers && action === 'approve' && approvalLevel < approvalRoles.length - 1) {
       const nextRole = approvalRoles[approvalLevel + 1];
       await db.$executeRawUnsafe(`UPDATE "Transfer" SET "currentApprovalLevel"=$1, "approvalHistory"=$2::jsonb, "updatedAt"=NOW() WHERE "id"=$3`, approvalLevel + 1, JSON.stringify(approvalHistory), transferId);
       const tenantId = String((decoded as any).tenantId || '');

@@ -6,11 +6,9 @@ import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
   Section, Tabs, Stat, SearchBox, Timeline, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
-import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
 
 // ─── BUG_408 — readable summary rows for profile-update requests ─────────────
-const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
 const SECTION_REQUEST_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
 
 function humanizeKey(k: string): string {
@@ -59,11 +57,11 @@ function fmtDate(d: any): string {
 
 export default function MyApprovalsPage() {
   const router = useRouter();
-  const me = useAuthStore((s) => s.user);
-  // BUG_408 — 'scope=all' returns EVERY request (for admins). A non-admin
-  // approver must load scope=inbox (the steps assigned to them), otherwise
-  // they only ever saw their own requests.
-  const isAdmin = ADMIN_ROLES.includes((me as { role?: string } | null)?.role || '');
+  // Assignment-driven access: the consolidated endpoint decides whether the
+  // logged-in user is an approver in any active approval workflow and returns
+  // ONLY the request types assigned to them (src/lib/approvalScopes.ts).
+  const [access, setAccess] = useState<'loading' | 'allowed' | 'restricted'>('loading');
+  const [assignedTypes, setAssignedTypes] = useState<string[]>(LIFECYCLE_TYPES);
   const [tab, setTab] = useState('Assigned to me');
   const [typeFilter, setTypeFilter] = useState('All');
   const [search, setSearch] = useState('');
@@ -72,144 +70,146 @@ export default function MyApprovalsPage() {
   const [items, setItems] = useState<any[]>([]);
 
   useEffect(() => {
-    // Fetch all lifecycle requests that need approval
-    // Use scope=all for admins (see everything pending), scope=inbox for others
     const h = getAuthHeaders();
-    Promise.all([
-      fetch(apiUrl(`/api/employees/update-requests?scope=${isAdmin ? 'all' : 'inbox'}&limit=50`), { headers: h }).then(r => r.json()).catch(() => ({ requests: [] })),
-      fetch(apiUrl('/api/employees/probation?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ probations: [] })),
-      fetch(apiUrl('/api/employees/transfer?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ transfers: [] })),
-      fetch(apiUrl('/api/employees/termination?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ terminations: [] })),
-      fetch(apiUrl('/api/employees/resignation?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ resignations: [] })),
-    ]).then(([updReq, prob, trf, term, res]) => {
-      const all: any[] = [];
-      // Profile Update Requests
-      (updReq.requests || []).forEach((r: any) => {
-        const emp = r.employee || {};
-        all.push({
-          id: r.id || 'UR-' + Math.random().toString(36).slice(2, 8),
-          type: 'Profile Update',
-          status: r.status || 'Pending',
-          empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
-          empId: emp.employeeId || '',
-          empDesig: emp.designation?.title || '—',
-          empDept: emp.department?.name || '—',
-          raisedBy: r.submittedBy || r.employee?.firstName || '—',
-          raisedOn: fmtDate(r.createdAt),
-          // BUG_408 — field LABEL and old → new instead of the raw column name
-          summary: [
-            ['Category', categoryText(r.category)],
-            ['Field', r.fieldLabel || humanizeKey(r.fieldName)],
-            ['Change', `${requestValueText(r, r.oldValue)} → ${requestValueText(r, r.newValue)}`],
-          ],
-          reason: r.reason || '—',
-          stages: (r.approvalSteps || []).map((s: any) => ({
-            name: s.approverName || s.approverType || 'Approver',
-            approvers: [{ name: s.approverName || '—', status: s.status || 'pending', at: s.actedAt ? fmtDate(s.actedAt) : '', comment: s.comments || '' }],
-          })),
-          curLevel: (r.approvalSteps || []).findIndex((s: any) => s.status === 'pending'),
-          raw: r,
-          apiType: 'update-request',
+    fetch(apiUrl('/api/employees/my-approvals'), { headers: h })
+      .then(r => r.json())
+      .then((d) => {
+        if (!d || d.allowed !== true) { setAccess('restricted'); setLoading(false); return; }
+        setAccess('allowed');
+        const labels = (d.types || []).map((t: { label?: string }) => t.label).filter(Boolean) as string[];
+        if (labels.length) setAssignedTypes(labels);
+        const all: any[] = [];
+        // Profile Update Requests — only the ones on MY current approval turn
+        // (later-tier steps are pre-created pending; the endpoint filters those
+        // into Upcoming via curLevel, decided ones land in Completed)
+        (d.updateRequests || []).forEach((r: any) => {
+          const emp = r.employee || {};
+          const pend = (r.approvalSteps || []).filter((s: any) => s.status === 'pending').sort((a: any, b: any) => (a.tier || 0) - (b.tier || 0));
+          all.push({
+            id: r.id || 'UR-' + Math.random().toString(36).slice(2, 8),
+            type: 'Profile Update',
+            status: r.status || 'Pending',
+            empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
+            empId: emp.employeeId || '',
+            empDesig: emp.designation?.title || '—',
+            empDept: emp.department?.name || '—',
+            raisedBy: r.submittedBy || r.employee?.firstName || '—',
+            raisedOn: fmtDate(r.createdAt),
+            // BUG_408 — field LABEL and old → new instead of the raw column name
+            summary: [
+              ['Category', categoryText(r.category)],
+              ['Field', r.fieldLabel || humanizeKey(r.fieldName)],
+              ['Change', `${requestValueText(r, r.oldValue)} → ${requestValueText(r, r.newValue)}`],
+            ],
+            reason: r.reason || '—',
+            stages: (r.approvalSteps || []).map((s: any) => ({
+              name: s.approverName || s.approverType || 'Approver',
+              approvers: [{ name: s.approverName || '—', status: s.status || 'pending', at: s.actedAt ? fmtDate(s.actedAt) : '', comment: s.comments || '' }],
+            })),
+            curLevel: pend.length ? (pend[0].tier || 1) - 1 : 0,
+            raw: r,
+            apiType: 'update-request',
+          });
         });
-      });
-      // Probation
-      (prob.probations || []).forEach((r: any) => {
-        const emp = r.employee || {};
-        all.push({
-          id: r.id || 'PB-' + Math.random().toString(36).slice(2, 8),
-          type: r.status === 'extended' ? 'Probation Extension' : 'Probation Confirmation',
-          status: r.status === 'pending' ? 'Pending' : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
-          empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || r.employeeName || '—',
-          empId: emp.employeeId || r.employeeCode || '',
-          empDesig: emp.designation?.title || '—',
-          empDept: emp.department?.name || '—',
-          raisedBy: r.submittedBy || '—',
-          raisedOn: fmtDate(r.createdAt),
-          summary: [['Start', fmtDate(r.startDate || r.probationStart)], ['End', fmtDate(r.endDate || r.probationEnd)], ['Period', r.probationPeriod + ' months' || '—']],
-          reason: r.recommendation || r.notes || '—',
-          stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-          curLevel: 0,
-          raw: r,
-          apiType: 'probation',
+        // Probation
+        (d.probations || []).forEach((r: any) => {
+          const emp = r.employee || {};
+          all.push({
+            id: r.id || 'PB-' + Math.random().toString(36).slice(2, 8),
+            type: r.status === 'extended' ? 'Probation Extension' : 'Probation Confirmation',
+            status: r.status === 'pending' ? 'Pending' : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || r.employeeName || '—',
+            empId: emp.employeeId || r.employeeCode || '',
+            empDesig: emp.designation?.title || r.designation || '—',
+            empDept: emp.department?.name || r.department || '—',
+            raisedBy: r.submittedBy || '—',
+            raisedOn: fmtDate(r.createdAt),
+            summary: [['Start', fmtDate(r.startDate || r.probationStart)], ['End', fmtDate(r.endDate || r.probationEnd)], ['Period', (r.probationPeriod ? r.probationPeriod + ' months' : '—')]],
+            reason: r.recommendation || r.notes || '—',
+            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
+            curLevel: r.status === 'pending' || r.status === 'in_progress' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            raw: r,
+            apiType: 'probation',
+          });
         });
-      });
-      // Transfer
-      (trf.transfers || []).forEach((r: any) => {
-        all.push({
-          id: r.id || 'TR-' + Math.random().toString(36).slice(2, 8),
-          type: 'Transfer',
-          status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
-          empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
-          empId: r.employeeCode || r.employee?.employeeId || '',
-          empDesig: r.newDesignation || r.designation || '—',
-          empDept: r.newDepartment || r.department || '—',
-          raisedBy: r.submittedBy || '—',
-          raisedOn: fmtDate(r.createdAt || r.transferDate),
-          summary: [['From', r.currentDepartment || r.department || '—'], ['To', r.newDepartment || '—'], ['Effective', fmtDate(r.transferDate || r.effectiveDate)]],
-          reason: r.reason || r.transferReason || '—',
-          stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-          curLevel: 0,
-          raw: r,
-          apiType: 'transfer',
+        // Transfer
+        (d.transfers || []).forEach((r: any) => {
+          all.push({
+            id: r.id || 'TR-' + Math.random().toString(36).slice(2, 8),
+            type: 'Transfer',
+            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
+            empId: r.employeeCode || r.employee?.employeeId || '',
+            empDesig: r.newDesignation || r.designation || '—',
+            empDept: r.newDepartment || r.department || '—',
+            raisedBy: r.submittedBy || '—',
+            raisedOn: fmtDate(r.createdAt || r.transferDate),
+            summary: [['From', r.currentDepartment || r.department || '—'], ['To', r.newDepartment || '—'], ['Effective', fmtDate(r.transferDate || r.effectiveDate)]],
+            reason: r.reason || r.transferReason || '—',
+            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
+            curLevel: r.status === 'pending' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            raw: r,
+            apiType: 'transfer',
+          });
         });
-      });
-      // Termination
-      (term.terminations || []).forEach((r: any) => {
-        all.push({
-          id: r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
-          type: 'Termination',
-          status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
-          empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
-          empId: r.employeeCode || r.employee?.employeeId || '',
-          empDesig: r.designation || '—',
-          empDept: r.department || '—',
-          raisedBy: r.submittedBy || '—',
-          raisedOn: fmtDate(r.createdAt || r.terminationDate),
-          summary: [['Type', r.terminationType || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)]],
-          reason: r.detailedReason || r.reasonCategory || '—',
-          stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-          curLevel: 0,
-          raw: r,
-          apiType: 'termination',
+        // Termination
+        (d.terminations || []).forEach((r: any) => {
+          all.push({
+            id: r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
+            type: 'Termination',
+            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
+            empId: r.employeeCode || r.employee?.employeeId || '',
+            empDesig: r.designation || '—',
+            empDept: r.department || '—',
+            raisedBy: r.submittedBy || '—',
+            raisedOn: fmtDate(r.createdAt || r.terminationDate),
+            summary: [['Type', r.terminationType || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)]],
+            reason: r.detailedReason || r.reasonCategory || '—',
+            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
+            curLevel: r.status === 'pending' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            raw: r,
+            apiType: 'termination',
+          });
         });
-      });
-      // Resignation
-      (res.resignations || []).forEach((r: any) => {
-        all.push({
-          id: r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
-          type: 'Resignation',
-          status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
-          empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
-          empId: r.employeeCode || r.employee?.employeeId || '',
-          empDesig: r.designation || '—',
-          empDept: r.department || '—',
-          raisedBy: r.employeeName || '—',
-          raisedOn: fmtDate(r.createdAt || r.resignationDate),
-          summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)]],
-          reason: r.detailedReason || r.reasonCategory || '—',
-          stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-          curLevel: 0,
-          raw: r,
-          apiType: 'resignation',
+        // Resignation
+        (d.resignations || []).forEach((r: any) => {
+          all.push({
+            id: r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
+            type: 'Resignation',
+            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
+            empId: r.employeeCode || r.employee?.employeeId || '',
+            empDesig: r.designation || '—',
+            empDept: r.department || '—',
+            raisedBy: r.employeeName || '—',
+            raisedOn: fmtDate(r.createdAt || r.resignationDate),
+            summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)]],
+            reason: r.detailedReason || r.reasonCategory || '—',
+            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
+            curLevel: (r.status === 'pending' || r.status === 'pending_approval') ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            raw: r,
+            apiType: 'resignation',
+          });
         });
-      });
-      setItems(all);
-      setLoading(false);
-    }).catch(() => setLoading(false));
-  }, [isAdmin]);
+        setItems(all);
+        setLoading(false);
+      })
+      .catch(() => { setAccess('restricted'); setLoading(false); });
+  }, []);
 
   const buckets = useMemo(() => {
     const pending = items.filter(r => r.status === 'Pending');
     const completed = items.filter(r => r.status !== 'Pending');
     return {
-      'Assigned to me': pending,
+      'Assigned to me': pending.filter(r => r.curLevel === 0),
       'Upcoming': pending.filter(r => r.curLevel > 0),
       'All pending': pending,
       'Completed': completed,
     };
   }, [items]);
 
-  const typeCounts = LIFECYCLE_TYPES.map(t => [t, (buckets[tab as keyof typeof buckets] || []).filter((r: any) => r.type === t).length]);
+  const typeCounts = assignedTypes.map(t => [t, (buckets[tab as keyof typeof buckets] || []).filter((r: any) => r.type === t).length]);
 
   let rows = (buckets[tab as keyof typeof buckets] || []) as any[];
   if (typeFilter !== 'All') rows = rows.filter(r => r.type === typeFilter);
@@ -219,7 +219,6 @@ export default function MyApprovalsPage() {
   }
 
   const sel = rows.find(r => r.id === selId) || rows[0];
-  const assignedCount = buckets['Assigned to me'].length;
 
   // BUG_408 — profile update requests are approved/rejected through
   // PATCH /api/employees/update-requests/[id] { action, comments } (the route
@@ -261,8 +260,21 @@ export default function MyApprovalsPage() {
           <Btn icon="list" onClick={() => router.push('/employees/approval-history')}>Approval History</Btn>
           <SearchBox placeholder="Search request ID, employee…" w={250} value={search} onChange={(e: any) => setSearch(e.target.value)} />
         </>} />
+      {access === 'restricted' ? (
+        <Card>
+          <div style={{ padding: 60, textAlign: 'center' }}>
+            <Icon name="lock" size={28} style={{ color: '#dc2626', marginBottom: 8 }} />
+            <h2 style={{ fontSize: 18, marginBottom: 4 }}>My Approvals is not available for your account</h2>
+            <p className="muted xs" style={{ maxWidth: 520, margin: '0 auto' }}>
+              Access is granted dynamically from the approval workflows: only employees or roles assigned as
+              approvers in <b>Employees &gt; Approval Config</b> can view and decide requests. If you should be an
+              approver, ask HR to add you to the relevant workflow.
+            </p>
+          </div>
+        </Card>
+      ) : (<>
       <div className="stats4">
-        <Stat label="Awaiting my action" value={assignedCount} tone="amber" sub="Current approver" />
+        <Stat label="Awaiting my action" value={buckets['Assigned to me'].length} tone="amber" sub="Current approver" />
         <Stat label="All pending" value={buckets['All pending'].length} tone="red" />
         <Stat label="Completed" value={buckets['Completed'].length} tone="green" />
         <Stat label="Coming my way" value={buckets['Upcoming'].length} tone="blue" sub="At earlier levels" />
@@ -316,6 +328,7 @@ export default function MyApprovalsPage() {
           )}
         </div>
       )}
+      </>) }
     </div>
   );
 }

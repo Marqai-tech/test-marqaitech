@@ -23,6 +23,7 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { createNotification } from '@/lib/notifications';
 import { writeAuditLog, transitionLifecycle } from '@/lib/employee-lifecycle';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 interface ResignationRow {
@@ -96,8 +97,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const history = Array.isArray(resignation.approvalHistory) ? resignation.approvalHistory : [];
     history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
 
-    // §11.3 — Load the configurable resignation approval workflow
-    let tiers: { approverType: string; approverUserId?: string }[] = [];
+    // ─── §11.3 — Load the configurable resignation approval workflow ───
+    let tiers: { approverType: string; approverUserId?: string; employeeId?: string; employeeName?: string; approverName?: string }[] = [];
     if (auth?.tenantId) {
       const config = await db.employeeWorkflowConfig.findFirst({
         where: { tenantId: auth.tenantId, workflowType: 'resignation', isActive: true },
@@ -105,9 +106,12 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       if (config?.config) {
         try {
           const parsed = JSON.parse(config.config);
-          tiers = (parsed.tiers || []).map((t: { approverType: string; approverUserId?: string }) => ({
+          tiers = (parsed.tiers || []).map((t: { approverType: string; approverUserId?: string; employeeId?: string; employeeName?: string; approverName?: string }) => ({
             approverType: t.approverType,
             approverUserId: t.approverUserId,
+            employeeId: t.employeeId,
+            employeeName: t.employeeName,
+            approverName: t.approverName,
           }));
         } catch { /* fall through to single-step */ }
       }
@@ -125,6 +129,21 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     }).length;
     const currentTierIndex = priorApprovals; // 0-indexed
     const currentTier = tiers[currentTierIndex];
+
+    // ─── Dynamic approver gate — only the CURRENT tier's resolved approver
+    // (or the super_admin/tenant_admin/ceo override audience) may decide.
+    // Without this check any authenticated user could approve/reject.
+    let tierApproverIds: string[] = [];
+    let tierLabel = String(currentTier?.approverName || 'the configured approver');
+    try {
+      const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, currentTier as WorkflowTier, resignation.employeeId);
+      tierApproverIds = resolved.userIds || [];
+      tierLabel = resolved.label || tierLabel;
+    } catch { /* role fallback below */ }
+    const isOverrideAudience = auth ? ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role) : false;
+    if (action !== 'cancel' && !isOverrideAudience && !tierApproverIds.includes(actorId)) {
+      return NextResponse.json({ error: `This resignation is awaiting approval from: ${tierLabel}. You are not an approver at this stage.` }, { status: 403 });
+    }
 
     // ─── Cancel ───
     if (action === 'cancel') {
@@ -241,17 +260,20 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     // Notify the next-tier approver
     const nextTier = tiers[currentTierIndex + 1];
-    if (nextTier?.approverUserId) {
-      await createNotification({
-        tenantId: auth?.tenantId || '',
-        userId: nextTier.approverUserId,
-        title: 'Resignation approval required',
-        message: `Resignation request from ${resignation.employeeName} (${resignation.employeeCode}) requires your approval (Tier ${currentTierIndex + 2}).`,
-        type: 'info',
-        category: 'employee_lifecycle',
-        link: '/employees/resignation',
-      }).catch(() => null);
-    }
+    try {
+      const nextResolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, nextTier as WorkflowTier, resignation.employeeId);
+      for (const uid of nextResolved.userIds) {
+        await createNotification({
+          tenantId: auth?.tenantId || '',
+          userId: uid,
+          title: 'Resignation approval required',
+          message: `Resignation request from ${resignation.employeeName} (${resignation.employeeCode}) requires your approval (Tier ${currentTierIndex + 2}).`,
+          type: 'info',
+          category: 'employee_lifecycle',
+          link: '/employees/resignation',
+        }).catch(() => null);
+      }
+    } catch { /* notification is best-effort */ }
 
     await writeAuditLog(db, {
       userId: actorId,
