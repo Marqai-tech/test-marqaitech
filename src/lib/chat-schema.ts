@@ -43,6 +43,8 @@ const CHAT_COLUMN_STATEMENTS: string[] = [
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "fileUrl" TEXT`,
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "fileName" TEXT`,
   `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'sent'`,
+  // @-mentions (Issue 1) — JSON array of Employee.id strings on the message.
+  `ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "mentionedUserIds" TEXT`,
   `CREATE INDEX IF NOT EXISTS "ChatMessage_roomId_createdAt_idx" ON "ChatMessage"("roomId", "createdAt")`,
   // ChatBlock table — for block/unblock feature
   `CREATE TABLE IF NOT EXISTS "ChatBlock" (

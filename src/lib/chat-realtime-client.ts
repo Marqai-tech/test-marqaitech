@@ -116,6 +116,30 @@ export interface ChatNewConversationEvent {
   creatorName?: string;
 }
 
+/** Issue 1 — priority @-mention alert (`chat:mention`, sent by the messages
+ *  API to EXACTLY the mentioned members of the conversation). */
+export interface ChatMentionEvent {
+  conversationId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar?: string | null;
+  senderPhotoVersion?: string | null;
+  messagePreview: string;
+  mentioned?: boolean;
+}
+
+/** Issue 5 — authoritative answer to "who of THIS conversation's members is
+ *  online right now?", emitted by the realtime service right after the page
+ *  joins the conversation room (chat:join). Normalized strings. */
+export interface PresenceRoomStatusEvent {
+  /** Raw socket room (`conv_<id>`). */
+  roomKey: string;
+  /** Bare conversation id (when the join carried one). */
+  conversationId?: string;
+  /** Employee ids of the conversation's members that are currently online. */
+  online: string[];
+}
+
 interface UseChatRealtimeOptions {
   onMessageNew?: (message: RealtimeMessage) => void;
   onNotification?: (notification: RealtimeNotification) => void;
@@ -133,6 +157,13 @@ interface UseChatRealtimeOptions {
   onInboxUpdate?: (data: ChatInboxUpdateEvent) => void;
   onSeenUpdate?: (data: ChatSeenUpdateEvent) => void;
   onNewConversation?: (data: ChatNewConversationEvent) => void;
+  // Issue 1 — priority @-mention alert (separate channel; recipients of
+  // this event were EXPLICITLY tagged by the sender).
+  onChatMention?: (data: ChatMentionEvent) => void;
+  // Issue 5 — per-conversation presence answer (arrives right after
+  // joinConversation) so a freshly opened chat shows the correct Online /
+  // Offline badge immediately, not only after the next presence broadcast.
+  onPresenceRoomStatus?: (data: PresenceRoomStatusEvent) => void;
   onReactionAdd?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   onReactionRemove?: (data: { roomId: string; messageId: string; emoji: string; userId: string }) => void;
   // Profile photo sync — fired when any employee's picture changes so every
@@ -189,24 +220,16 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
     if (!token) return;
 
     // ─── Determine the socket.io server URL ───
-    // In the sandbox: use '/?XTransformPort=3003' (gateway forwards to port 3003)
-    // In production: use NEXT_PUBLIC_CHAT_REALTIME_URL if set, otherwise skip
-    // socket.io entirely and rely on polling (the chat still works, just not instant)
+    // Priority:
+    //   1. NEXT_PUBLIC_CHAT_REALTIME_URL — explicit config (production deploy
+    //      with a hosted realtime service).
+    //   2. '/?XTransformPort=3003' — the gateway path (Caddy forwards it to
+    //      the realtime service on port 3003). This is how the sandbox
+    //      preview AND local dev both reach the service, regardless of the
+    //      browser hostname. On a plain Vercel deployment (no side service)
+    //      the handshake fails fast and the page keeps working via polling.
     const realtimeUrl = process.env.NEXT_PUBLIC_CHAT_REALTIME_URL;
-    const isSandbox = typeof window !== 'undefined' && window.location.hostname === 'localhost';
-
-    let socketUrl: string | null = null;
-    if (realtimeUrl) {
-      socketUrl = realtimeUrl;
-    } else if (isSandbox) {
-      socketUrl = '/?XTransformPort=3003';
-    }
-
-    // If no real-time URL is available, skip socket.io — polling handles message delivery
-    if (!socketUrl) {
-      console.log('[chat-realtime] No real-time URL configured — using polling only');
-      return;
-    }
+    const socketUrl: string | null = realtimeUrl || '/?XTransformPort=3003';
 
     const socket = io(socketUrl, {
       auth: { token, employeeId: employeeIdRef.current },
@@ -323,6 +346,21 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
       }
     });
 
+    // Issue 1 — priority @-mention alert (separate channel; recipients of
+    // this event were EXPLICITLY tagged by the sender).
+    socket.on('chat:mention', (data: ChatMentionEvent) => {
+      if (data && typeof data.conversationId === 'string' && typeof data.senderId === 'string') {
+        optionsRef.current.onChatMention?.({ ...data, mentioned: true });
+      }
+    });
+
+    // Issue 5 — per-conversation online snapshot (answer to chat:join).
+    socket.on('presence:room_status', (data: PresenceRoomStatusEvent) => {
+      if (data && typeof data.roomKey === 'string' && Array.isArray(data.online)) {
+        optionsRef.current.onPresenceRoomStatus?.(data);
+      }
+    });
+
     socket.on('message:read', (data: { roomId: string; readerId: string; messageIds: string[] }) => {
       optionsRef.current.onMessageRead?.(data);
     });
@@ -431,9 +469,21 @@ export function useChatRealtime(options: UseChatRealtimeOptions = {}) {
 
   /** teams-chat — join the `conv_<id>` broadcast room. Called on conversation
    *  open AND on every socket (re)connect so `chat:message` /
-   *  `chat:seen_update` deliveries survive network blips. */
-  const joinConversation = useCallback((conversationId: string) => {
-    if (conversationId) socketRef.current?.emit('chat:join', { conversationId });
+   *  `chat:seen_update` deliveries survive network blips.
+   *  Issue 5 — `memberIds` (the conversation's participants) rides along so
+   *  the service answers `presence:room_status` — the ONLINE subset —
+   *  immediately after joining, giving the freshly opened chat an accurate
+   *  green/red status the instant it renders. */
+  const joinConversation = useCallback((conversationId: string, memberIds?: string[]) => {
+    if (!conversationId) return;
+    if (Array.isArray(memberIds) && memberIds.length > 0) {
+      socketRef.current?.emit('chat:join', {
+        conversationId,
+        memberIds: memberIds.map(String).slice(0, 200),
+      });
+    } else {
+      socketRef.current?.emit('chat:join', { conversationId });
+    }
   }, []);
 
   const sendMessageRead = useCallback((roomId: string, messageIds: string[]) => {

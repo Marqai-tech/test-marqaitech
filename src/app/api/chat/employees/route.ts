@@ -8,7 +8,9 @@ import { avatarRef } from '@/lib/chat-avatar';
  * GET /api/chat/employees — lightweight employee directory for the
  * Teams-style chat sidebar (teams-chat contract). Payload-safe avatar
  * references only; `jobTitle` is mapped from the Designation relation
- * (Employee has no jobTitle column). Capped at 500 rows — the sidebar is
+ * (Employee has no jobTitle column) and `department` from the Department
+ * relation — the @-mention popover (Issue 1) shows "department · role"
+ * under each candidate's name. Capped at 500 rows — the sidebar is
  * a directory, not a full HR export.
  */
 export async function GET(request: NextRequest) {
@@ -32,6 +34,7 @@ export async function GET(request: NextRequest) {
         avatar: true,
         status: true,
         designation: { select: { title: true } },
+        department: { select: { name: true } },
       },
       take: 500,
     });
@@ -47,6 +50,7 @@ export async function GET(request: NextRequest) {
         photoVersion: ref.version,
         status: e.status,
         jobTitle: e.designation?.title ?? null,
+        department: e.department?.name ?? null,
       };
     });
 

@@ -21,13 +21,16 @@
  * event-callback patterns only).
  */
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   TbArrowBackUp,
+  TbAt,
   TbChevronDown,
   TbChevronRight,
   TbChevronUp,
+  TbChevronsLeft,
+  TbChevronsRight,
   TbHome,
   TbMessageCircle,
   TbMoodSmile,
@@ -130,6 +133,29 @@ function typingLabelFor(names: string[]): string {
   return `${names[0]}, ${names[1]} and ${names.length - 2} more are typing...`;
 }
 
+/* ─── Issue 1 — @ mention engine helpers ───
+   Detects "@query" immediately before the caret. The @ must START the input
+   or follow whitespace — mid-word @'s (emails, code) never trigger. The
+   query itself may contain spaces so full names ("Siraj Khan") filter as
+   they are typed. */
+function detectMentionQuery(value: string, caret: number): { query: string; startPos: number } | null {
+  const upto = value.slice(0, caret);
+  const m = upto.match(/(^|\s)@([^@\n]{0,40})$/);
+  if (!m) return null;
+  return { query: m[2], startPos: caret - m[2].length - 1 };
+}
+
+/** Issue 1 — resolve the `@<Full Name>` tokens ACTUALLY present in the sent
+ *  text into Employee ids for the message payload (deleting a pill mid-
+ *  typing removes the mention — as expected). */
+function collectMentionIds(text: string, map: Map<string, string>): string[] {
+  const ids: string[] = [];
+  for (const [name, id] of map.entries()) {
+    if (text.includes(`@${name}`) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
 // Slim custom scrollbar
 const SLIM_SCROLLBAR =
   '[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-200 hover:[&::-webkit-scrollbar-thumb]:bg-slate-300';
@@ -197,6 +223,24 @@ export default function ChatPage() {
   const [uploadName, setUploadName] = useState('');
   const [replyTarget, setReplyTargetState] = useState<MessageDTO | null>(null);
 
+  /* ─── Issue 1 — @ mention autocomplete state ───
+     mentionState !== null while the popover is open: `query` is the text
+     typed after the @, `startPos` the index OF the @ inside the draft. The
+     roster is the SAME employee directory the sidebar renders (already
+     loaded on mount). fullName → id map drives mentionedUserIds on send. */
+  const [mentionState, setMentionState] = useState<{ query: string; startPos: number } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionIdMapRef = useRef<Map<string, string>>(new Map());
+
+  /* ─── Issue 3 — user-adjustable split layout ───
+     Width of the LEFT chats/employees sidebar (px). Draggable 5px splitter
+     between the sidebar and the conversation pane; clamped 240–520;
+     persisted in localStorage('hrms_chat_sidebar_width') so the layout
+     survives reloads; the header chevron collapses/expands it (also
+     persisted). */
+  const [sidebarWidth, setSidebarWidth] = useState(320);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
   /* ─── Feed chrome ─── */
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
@@ -249,16 +293,25 @@ export default function ChatPage() {
         popup. No ACK within 1.2s → the SW shows the system notification. */
   const miroIncomingRef = useRef(miro.handleSocketIncoming);
   useEffect(() => { miroIncomingRef.current = miro.handleSocketIncoming; }, [miro.handleSocketIncoming]);
+  const routerRef = useRef(router);
+  useEffect(() => { routerRef.current = router; }, [router]);
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; payload?: MiroIncomingEvent } | undefined;
-      if (!data || data.type !== 'incoming-call' || !data.payload?.callId) return;
-      // ACK first so the SW does NOT show the OS notification on top.
-      try {
-        if (event.ports && event.ports[0]) event.ports[0].postMessage({ ack: true });
-      } catch { /* port closed — SW falls back to the OS popup */ }
-      miroIncomingRef.current(data.payload);
+      const data = event.data as { type?: string; payload?: MiroIncomingEvent; url?: string } | undefined;
+      if (!data) return;
+      if (data.type === 'incoming-call' && data.payload?.callId) {
+        // ACK first so the SW does NOT show the OS notification on top.
+        try {
+          if (event.ports && event.ports[0]) event.ports[0].postMessage({ ack: true });
+        } catch { /* port closed — SW falls back to the OS popup */ }
+        miroIncomingRef.current(data.payload);
+        return;
+      }
+      if (data.type === 'navigate-to-chat' && typeof data.url === 'string' && data.url.startsWith('/')) {
+        // Issue 6 — handled by the dedicated listener below (registered after
+        // the selectConversation ref sync) — nothing to do here.
+      }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
@@ -309,6 +362,46 @@ export default function ChatPage() {
     },
     onUserOffline: (employeeId) => {
       usePresenceStore.getState().setOffline(employeeId);
+    },
+    // Issue 5 — the authoritative per-conversation presence answer that
+    // arrives right after the page joins the conversation room. Merging it
+    // makes a freshly opened chat render the correct green/red badge on the
+    // FIRST paint (no wait for the next presence broadcast).
+    onPresenceRoomStatus: ({ online }) => {
+      for (const rawId of online) {
+        const id = String(rawId);
+        usePresenceStore.getState().setOnline(id);
+      }
+    },
+    // Issue 1 — PRIORITY notification for @-mentioned members: dedicated
+    // `chat:mention` broadcast from the messages API. Longer-lived,
+    // blue-accented toast that names the mention explicitly.
+    onChatMention: (data) => {
+      if (String(data.senderId) === String(myIdRef.current)) return;
+      const senderName = data.senderName || 'A colleague';
+      toast.custom((t) => (
+        <button
+          type="button"
+          onClick={() => toast.dismiss(t.id)}
+          className={`flex w-full max-w-sm items-center gap-3 rounded-xl border-2 border-[#3B82F6] bg-white px-4 py-3 text-left shadow-xl transition-all ${t.visible ? 'opacity-100' : 'opacity-0'}`}
+          aria-label={`${senderName} mentioned you`}
+        >
+          <EmployeeAvatar
+            userId={data.senderId}
+            name={senderName}
+            photo={data.senderAvatar ?? null}
+            sizeClass="h-10 w-10"
+            dotSizeClass="hidden"
+          />
+          <span className="min-w-0">
+            <span className="flex items-center gap-1.5 text-sm font-bold text-[#1D4ED8]">
+              <TbAt className="h-3.5 w-3.5 shrink-0" />
+              {senderName} mentioned you
+            </span>
+            <span className="block truncate text-xs text-[#6E7079]">{data.messagePreview}</span>
+          </span>
+        </button>
+      ), { duration: 7000, position: 'top-right' });
     },
     onAvatarUpdate: () => { /* EmployeeAvatar resolves photos per render — no cache registry needed here */ },
     // CANONICAL typing protocol — server-driven auto-clears ride
@@ -426,6 +519,84 @@ export default function ChatPage() {
     typingActiveRef.current = false;
   }, []);
 
+  /* ─── Issue 3 — split-layout persistence + drag resize ───
+     Restore the saved width/collapsed state shortly after mount (SSR-safe:
+     the first paint uses the 320px default, then the persisted choice
+     applies — deferred so the effect never calls setState synchronously). */
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        const w = Number(localStorage.getItem('hrms_chat_sidebar_width'));
+        if (Number.isFinite(w) && w >= 240 && w <= 520) setSidebarWidth(Math.round(w));
+        setSidebarCollapsed(localStorage.getItem('hrms_chat_sidebar_collapsed') === '1');
+      } catch { /* private mode */ }
+    }, 0);
+    return () => clearTimeout(t);
+  }, []);
+
+  const persistSidebarWidth = useCallback((w: number) => {
+    try { localStorage.setItem('hrms_chat_sidebar_width', String(Math.round(w))); } catch { /* private mode */ }
+  }, []);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('hrms_chat_sidebar_collapsed', next ? '1' : '0'); } catch { /* private mode */ }
+      return next;
+    });
+  }, []);
+
+  // Pointer-events drag (mouse + touch unified): capture on down, clamp
+  // 240–520px while moving, persist on release. Double-click resets to the
+  // 320px default.
+  const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const clampSidebarWidth = (w: number) => Math.min(520, Math.max(240, Math.round(w)));
+  const onResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    resizeStateRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* capture is best-effort */ }
+  };
+  const onResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const st = resizeStateRef.current;
+    if (!st) return;
+    setSidebarWidth(clampSidebarWidth(st.startWidth + (e.clientX - st.startX)));
+  };
+  const onResizeEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const st = resizeStateRef.current;
+    if (!st) return;
+    resizeStateRef.current = null;
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* release is best-effort */ }
+    const next = clampSidebarWidth(st.startWidth + (e.clientX - st.startX));
+    setSidebarWidth(next);
+    persistSidebarWidth(next);
+  };
+
+  /* ─── Issue 1 — mention selection ───
+     Replaces `@query` with `@<Full Name> ` (space-terminated) at the exact
+     caret span, records fullName → id for the send payload, restores focus
+     + caret after the inserted space, closes the popover. */
+  const applyMention = (emp: EmployeeDirectoryEntry) => {
+    const fullName = `${emp.firstName} ${emp.lastName}`.trim();
+    if (!fullName) return;
+    const el = composerRef.current;
+    const caret = el ? (el.selectionStart ?? draft.length) : draft.length;
+    const st = mentionState;
+    const startPos = st ? st.startPos : Math.max(0, caret - 1);
+    const before = draft.slice(0, startPos);
+    const after = draft.slice(Math.min(caret, draft.length));
+    const inserted = `@${fullName} `;
+    setDraft(`${before}${inserted}${after}`);
+    mentionIdMapRef.current.set(fullName, String(emp.id));
+    setMentionState(null);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      const caretPos = (before + inserted).length;
+      el.setSelectionRange(caretPos, caretPos);
+    });
+  };
+
   /* ─── Data loaders ─── */
   const fetchConversations = useCallback(async (quiet = false) => {
     try {
@@ -509,6 +680,7 @@ export default function ChatPage() {
     pendingScrollRef.current = 'auto';
     setReplyTargetState(null);
     setShowEmoji(false);
+    setMentionState(null);
     setHasMore(false);
     setNextCursor(null);
     // Optimistically clear the unread pill (confirmed by the next inbox sync).
@@ -532,20 +704,52 @@ export default function ChatPage() {
   const selectConversationRef = useRef<(id: string) => Promise<void>>(async () => {});
   useEffect(() => { selectConversationRef.current = selectConversation; }, [selectConversation]);
 
+  /* ─── Issue 6 — chat-message notification click bridge ───
+     /sw.js focuses this tab and posts 'navigate-to-chat' with the deep
+     link. Parse the conversation id and select it directly (works even
+     when another chat is already open — no reload needed). Registered
+     AFTER the ref sync above so the event handler reads fresh state. */
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onNavigateToChat = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | undefined;
+      if (!data || data.type !== 'navigate-to-chat' || typeof data.url !== 'string' || !data.url.startsWith('/')) return;
+      try {
+        const target = new URL(data.url, window.location.origin);
+        const convId = target.searchParams.get('conversation') || target.searchParams.get('room');
+        if (convId) {
+          window.history.replaceState({}, '', `/collaboration/chat?conversation=${encodeURIComponent(convId)}`);
+          void selectConversationRef.current(convId);
+        } else {
+          routerRef.current.push(data.url);
+        }
+      } catch { /* deep-link navigation is best-effort */ }
+    };
+    navigator.serviceWorker.addEventListener('message', onNavigateToChat);
+    return () => navigator.serviceWorker.removeEventListener('message', onNavigateToChat);
+  }, []);
+
   const goBackToList = () => {
     selectedIdRef.current = null;
     setSelectedId(null);
     setReplyTargetState(null);
     setShowEmoji(false);
+    setMentionState(null);
     setMessages([]);
   };
 
-  /* ─── Join the conv_<id> room on open + every (re)connect ─── */
+  /* ─── Join the conv_<id> room on open + every (re)connect ───
+     Issue 5 — the conversation's member ids ride along so the service
+     answers presence:room_status (who is online NOW) immediately. */
   const { joinConversation: joinConversationSocket, isConnected: socketConnected } = realtime;
   useEffect(() => {
     const convId = selectedId;
     if (convId && socketConnected) {
-      joinConversationSocket(convId);
+      const conv = conversationsRef.current.find((c) => String(c.id) === String(convId));
+      const memberIds = (conv?.members || [])
+        .map((m) => String(m.userId))
+        .filter(Boolean);
+      joinConversationSocket(convId, memberIds);
       // A fresh conversation must not inherit the previous one's indicator
       // (deferred microtask — never a synchronous setState in the effect).
       queueMicrotask(() => {
@@ -589,6 +793,9 @@ export default function ChatPage() {
     };
     setMessages((prev) => mergeMessages(prev, [temp]));
     pendingScrollRef.current = 'auto';
+    // Issue 1 — resolve the @-mention tokens that survived into the final
+    // text BEFORE the POST (the optimistic temp carries them too).
+    const mentionedUserIds = collectMentionIds(content, mentionIdMapRef.current);
     try {
       const r = await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}/messages`, {
         method: 'POST',
@@ -599,11 +806,14 @@ export default function ChatPage() {
           ...(input.fileUrl ? { fileUrl: input.fileUrl } : {}),
           ...(input.fileName ? { fileName: input.fileName } : {}),
           ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+          ...(mentionedUserIds.length > 0 ? { mentionedUserIds } : {}),
           clientId,
         }),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to send');
+      mentionIdMapRef.current.clear();
+      setMentionState(null);
       const saved = d.message as MessageDTO | undefined;
       if (saved) {
         setMessages((prev) => mergeMessages(prev, [saved])); // dedupe vs socket echo via clientId
@@ -684,11 +894,21 @@ export default function ChatPage() {
     }
   };
 
-  /* ─── Draft change → typing broadcast (2s debounced stop) ─── */
+  /* ─── Draft change → typing broadcast (2s debounced stop) + Issue 1
+         @ mention detection at the caret. A bare "@" (start of input /
+         after space) opens the popover; every typed character refines the
+         filter. The roster is already in memory (sidebar directory). */
   const handleDraftChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     setDraft(value);
     const convId = selectedIdRef.current;
+    const det = detectMentionQuery(value, e.target.selectionStart ?? value.length);
+    if (det) {
+      setMentionState(det);
+      setMentionIndex(0);
+    } else if (mentionState) {
+      setMentionState(null);
+    }
     if (!convId) return;
     const rt = realtimeRef.current;
     if (!value.trim() || !rt?.isConnected) return;
@@ -892,6 +1112,33 @@ export default function ChatPage() {
     return full.includes(q) || (e.email || '').toLowerCase().includes(q);
   });
 
+  /* ─── Issue 1 — mention popover candidates ───
+     Everyone EXCEPT me, filtered by the live @query (name OR email match),
+     capped at 8 rows so the popover never outgrows the composer. */
+  const mentionCandidates: EmployeeDirectoryEntry[] = (() => {
+    if (!mentionState) return [];
+    const mq = mentionState.query.toLowerCase().trim();
+    return employees
+      .filter((emp) => String(emp.id) !== String(myEmployeeId))
+      .filter((emp) => {
+        if (!mq) return true;
+        const full = getEmployeeDisplayName(emp).toLowerCase();
+        return full.includes(mq) || (emp.email || '').toLowerCase().includes(mq);
+      })
+      .slice(0, 8);
+  })();
+
+  /* Issue 1 — the OPEN conversation's member full names; MessageBubble
+     highlights `@<name>` tokens against this roster (both own and
+     received bubbles, reload-safe). */
+  const mentionNames: string[] = selectedConv
+    ? Array.from(new Set(
+        selectedConv.members
+          .map((m) => (m.employee ? getEmployeeDisplayName(m.employee).trim() : ''))
+          .filter(Boolean),
+      ))
+    : [];
+
   /* Start a 1-on-1 with a colleague (creates the direct room on first click). */
   const openDirect = async (targetUserId: string) => {
     try {
@@ -989,6 +1236,7 @@ export default function ChatPage() {
         grouped={grouped}
         senderName={senderName}
         highlight={highlightId === m.id}
+        mentionNames={mentionNames}
         onQuoteClick={(mid) => flashHighlight(mid)}
         onImageOpen={(src, alt) => setLightbox({ src, alt })}
         onRetry={(failed) => void retryMessage(failed)}
@@ -1024,17 +1272,21 @@ export default function ChatPage() {
         </div>
       )}
 
-      {/* ─── Two-pane shell — MUST keep `flex` (scroll-fix) ─── */}
+      {/* ─── Two-pane shell — MUST keep `flex` (scroll-fix) ───
+          Issue 3 — the left pane's width is USER-ADJUSTABLE: the wrapper
+          publishes --chat-sidebar-w (default 320px, drag-clamped 240–520px,
+          persisted in localStorage) and the aside consumes it on md+. */}
       <div
         className={
           'flex overflow-hidden rounded-xl border border-[#EEEFF4] bg-white shadow-sm ' +
           (selectedId ? 'h-[calc(100vh-120px)]' : 'h-[calc(100vh-190px)]') +
           ' min-h-[560px]'
         }
+        style={{ '--chat-sidebar-w': `${sidebarWidth}px` } as CSSProperties}
       >
         {/* ═══ LEFT: sidebar ═══ */}
         <aside
-          className={`${selectedId ? 'hidden md:flex' : 'flex'} w-full shrink-0 flex-col border-r border-[#EEEFF4] bg-[#F5F6FA] md:w-80`}
+          className={`${selectedId ? 'hidden md:flex' : 'flex'} w-full shrink-0 flex-col border-r border-[#EEEFF4] bg-[#F5F6FA] md:w-[var(--chat-sidebar-w,320px)] ${sidebarCollapsed ? 'md:hidden' : ''}`}
           aria-label="Chat list"
         >
           {/* Search + New Group */}
@@ -1187,6 +1439,24 @@ export default function ChatPage() {
           </div>
         </aside>
 
+        {/* Issue 3 — draggable 5px splitter between the chats/employees pane
+            and the conversation pane (desktop only). Pointer events cover
+            mouse AND touch; drag clamps 240–520px; double-click resets. */}
+        {!sidebarCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Drag to resize the chats panel"
+            title="Drag to resize · double-click to reset"
+            className="hidden w-[5px] shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-[#5B3FD4]/40 md:block"
+            onPointerDown={onResizeStart}
+            onPointerMove={onResizeMove}
+            onPointerUp={onResizeEnd}
+            onPointerCancel={onResizeEnd}
+            onDoubleClick={() => { setSidebarWidth(320); persistSidebarWidth(320); }}
+          />
+        )}
+
         {/* ═══ RIGHT: conversation pane ═══ */}
         <section
           className={`${selectedId ? 'flex' : 'hidden md:flex'} min-w-0 flex-1 flex-col bg-white`}
@@ -1241,6 +1511,18 @@ export default function ChatPage() {
                   </p>
                 </div>
                 <div className="ml-auto flex items-center gap-2">
+                  {/* Issue 3 — collapse/expand the chats/employees sidebar on
+                      demand (desktop only; mobile keeps its back navigation) */}
+                  <button
+                    type="button"
+                    onClick={toggleSidebarCollapsed}
+                    className="hidden rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4] md:block"
+                    title={sidebarCollapsed ? 'Expand chats panel' : 'Collapse chats panel'}
+                    aria-label={sidebarCollapsed ? 'Expand chats panel' : 'Collapse chats panel'}
+                    aria-pressed={sidebarCollapsed}
+                  >
+                    {sidebarCollapsed ? <TbChevronsRight className="h-5 w-5" /> : <TbChevronsLeft className="h-5 w-5" />}
+                  </button>
                   <button
                     type="button"
                     onClick={startAudioCall}
@@ -1314,6 +1596,55 @@ export default function ChatPage() {
 
               {/* Composer */}
               <div className="relative border-t border-[#EEEFF4] p-3">
+                {/* Issue 1 — @ mention floating popover, anchored ABOVE the
+                    input box. Keyboard: ↑/↓ move, Enter/Tab select, Esc
+                    closes; mouse click and hover-highlight also work. */}
+                {mentionState && mentionCandidates.length > 0 && (
+                  <div
+                    className="absolute bottom-full left-3 z-40 mb-2 w-[min(24rem,calc(100%-1.5rem))] overflow-hidden rounded-xl border border-[#EEEFF4] bg-white shadow-xl"
+                    role="listbox"
+                    aria-label="Mention an employee"
+                  >
+                    <p className="flex items-center gap-1.5 border-b border-[#EEEFF4] bg-[#F9FAFB] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#8A8A98]">
+                      <TbAt className="h-3 w-3" /> Mention · @{mentionState.query}
+                    </p>
+                    <div className="max-h-56 overflow-y-auto py-1" style={{ scrollbarWidth: 'thin' }}>
+                      {mentionCandidates.map((emp, i) => {
+                        const online = Boolean(presenceOnline[emp.id]);
+                        const dept = emp.department || '';
+                        const role = emp.jobTitle || '';
+                        return (
+                          <button
+                            key={emp.id}
+                            type="button"
+                            role="option"
+                            aria-selected={i === mentionIndex}
+                            onMouseEnter={() => setMentionIndex(i)}
+                            onClick={() => applyMention(emp)}
+                            className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors ${i === mentionIndex ? 'bg-[#EDE9FB]' : 'hover:bg-[#F5F6FA]'}`}
+                          >
+                            <EmployeeAvatar
+                              userId={emp.id}
+                              name={`${emp.firstName} ${emp.lastName}`.trim()}
+                              photo={emp.avatar}
+                              sizeClass="h-8 w-8"
+                              dotSizeClass="h-2.5 w-2.5"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-medium text-[#1B1D21]">{emp.firstName} {emp.lastName}</span>
+                              <span className="block truncate text-[11px] text-[#6E7079]">
+                                {[dept, role].filter(Boolean).join(' · ') || emp.email}
+                              </span>
+                            </span>
+                            <span className={`shrink-0 text-[10px] font-medium ${online ? 'text-[#22C55E]' : 'text-[#9CA3AF]'}`}>
+                              {online ? 'Online' : 'Offline'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 {replyTarget && (
                   <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-[#EEEFF4] bg-[#F5F6FA] px-3 py-1.5">
                     <div className="min-w-0 text-xs">
@@ -1374,6 +1705,31 @@ export default function ChatPage() {
                     rows={1}
                     onChange={handleDraftChange}
                     onKeyDown={(e) => {
+                      // Issue 1 — while the mention popover is open it OWNS the
+                      // navigation keys: ↑/↓ move the highlight, Enter/Tab pick
+                      // the highlighted employee, Esc dismisses.
+                      if (mentionState && mentionCandidates.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === 'Tab') {
+                          e.preventDefault();
+                          applyMention(mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setMentionState(null);
+                          return;
+                        }
+                      }
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
                         handleSendText();
@@ -1381,6 +1737,7 @@ export default function ChatPage() {
                     }}
                     placeholder="Type a message"
                     aria-label="Type a message"
+                    aria-autocomplete="list"
                     className="max-h-[120px] min-h-[38px] w-full flex-1 resize-none rounded-xl border border-[#DDDDE5] bg-white px-3 py-2 text-sm text-[#1B1D21] placeholder:text-[#9CA3AF] focus:border-[#5B3FD4] focus:outline-none focus:ring-2 focus:ring-[#5B3FD4]/15"
                   />
                   <button

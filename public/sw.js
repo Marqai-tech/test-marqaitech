@@ -10,6 +10,11 @@
 // v1.4 — Zero-login call accepts: the push payload now carries the
 // recipient's own 3-minute callToken joinUrl — Accept opens the live
 // meeting DIRECTLY (no login redirect, no stuck loading).
+// v1.5 — Issue 6: chat-message desktop notifications. A message sent while
+// the recipient is NOT viewing that chat pops a Windows notification
+// (title = sender display name, body = preview, tag chat-msg-<senderId>);
+// clicking it focuses the existing HRMS tab (navigate-to-chat) or opens
+// the conversation deep link directly.
 
 const CACHE_NAME = '3boxes-hrms-v10';
 const STATIC_ASSETS = [
@@ -275,6 +280,31 @@ self.addEventListener('push', (event) => {
   } catch {
     try { data = { raw: event.data ? event.data.text() : '' }; } catch { data = {}; }
   }
+  // ─── Issue 6 — incoming CHAT MESSAGE desktop notification ───
+  // Delivered only to recipients who are NOT actively viewing the
+  // conversation (the messages API subtracts the realtime service's
+  // room viewers / live sockets before firing this push). Title = sender
+  // display name; clicking it opens the sender's conversation directly.
+  if (data && data.type === 'new-message' && (data.conversationId || data.senderId)) {
+    event.waitUntil((async () => {
+      const title = data.mentioned ? `${data.title || 'New message'} mentioned you` : (data.title || 'New message');
+      const body = (typeof data.body === 'string' && data.body.trim()) ? data.body.trim() : 'Sent you a message';
+      await self.registration.showNotification(title, {
+        body,
+        icon: NOTIFICATION_ICON,
+        badge: NOTIFICATION_BADGE,
+        // Windows Action Center groups per SENDER (spec tag chat-msg-<senderId>)
+        // — a burst from one person replaces the previous banner.
+        tag: data.tag || `chat-msg-${data.senderId || data.conversationId || 'unknown'}`,
+        renotify: true,
+        data,
+        // A message is not as demanding as a ringing call — auto-dismiss.
+        requireInteraction: false,
+        silent: false,
+      });
+    })());
+    return;
+  }
   if (!data || data.type !== 'incoming-call' || !data.callId) return; // not a call push
   event.waitUntil(
     (async () => {
@@ -290,6 +320,36 @@ self.addEventListener('notificationclick', (event) => {
   const notification = event.notification;
   const data = (notification.data || {});
   notification.close();
+
+  // ─── Issue 6 — chat-message click → straight into the sender's chat ───
+  if (data.type === 'new-message' && typeof data.url === 'string' && data.url.startsWith('/')) {
+    event.waitUntil((async () => {
+      const targetUrl = new URL(data.url, self.location.origin).toString();
+      // Focus an already-open HRMS tab and tell it to navigate into the
+      // conversation (the chat page listens for 'navigate-to-chat' and
+      // selects the conversation from the URL query). No matching tab →
+      // open a new one at the deep link.
+      const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const hrmsClient = clientList.find((c) => {
+        try {
+          const u = new URL(c.url, self.location.origin);
+          return u.origin === self.location.origin
+            && !u.pathname.startsWith('/meetings/room/');
+        } catch { return false; }
+      });
+      if (hrmsClient && 'focus' in hrmsClient) {
+        try {
+          await hrmsClient.focus();
+          if (hrmsClient.url !== targetUrl) {
+            hrmsClient.postMessage({ type: 'navigate-to-chat', url: data.url });
+          }
+          return;
+        } catch { /* fall through to openWindow */ }
+      }
+      await self.clients.openWindow(targetUrl);
+    })());
+    return;
+  }
 
   const targetUrl = callRoomUrl(data, event.action === 'decline');
 

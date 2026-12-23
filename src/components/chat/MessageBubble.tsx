@@ -10,11 +10,15 @@
  *  - Image messages render an inline rounded image (click → lightbox);
  *    file messages render <FileCard>; replies render a nested quote whose
  *    click asks the parent to flash the quoted message via data-message-id.
+ *  - Issue 1 — `@Full Name` mention tokens render as highlighted blue pills
+ *    (matched against the conversation's member roster passed via
+ *    `mentionNames`), in BOTH own and received bubbles.
  *
  * NOTE (scroll rule): this component never scrolls the page — callers do the
  * container-scoped scrolling.
  */
 
+import type { ReactNode } from 'react';
 import { TbAlertCircle, TbCheck, TbChecks, TbCornerUpLeft } from 'react-icons/tb';
 import EmployeeAvatar from '@/components/EmployeeAvatar';
 import FileCard from './FileCard';
@@ -29,6 +33,9 @@ export interface MessageBubbleProps {
   grouped: boolean;
   senderName: string;
   highlight: boolean;
+  /** Issue 1 — the conversation's member full names; `@<name>` tokens in
+   *  the body render as highlighted blue mention pills. */
+  mentionNames?: string[];
   onQuoteClick?: (messageId: string) => void;
   onImageOpen?: (src: string, alt: string) => void;
   onRetry?: (message: MessageDTO) => void;
@@ -46,6 +53,46 @@ function snippet(text: string, max = 90): string {
   return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
+/**
+ * Issue 1 — render a message body with `@<Full Name>` mention tokens styled
+ * as highlighted blue pills. `mentionNames` is the OPEN conversation's
+ * member roster (longest-first alternation prevents a shorter name from
+ * eating a longer one), so own and received bubbles render identically —
+ * including after a page reload. Falls back to the plain string when there
+ * are no member names or the body has no '@'.
+ */
+function renderBodyWithMentions(body: string, mentionNames?: string[]): ReactNode {
+  if (!body || !body.includes('@') || !mentionNames || mentionNames.length === 0) return body;
+  const names = Array.from(new Set(mentionNames.map((n) => n.trim()).filter(Boolean)))
+    .sort((a, b) => b.length - a.length);
+  if (names.length === 0) return body;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let re: RegExp;
+  try {
+    re = new RegExp(`@(${names.map(esc).join('|')})(?=[\\s.,!?;:]|$)`, 'g');
+  } catch {
+    return body;
+  }
+  const parts: React.ReactNode[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = re.exec(body)) !== null) {
+    if (match.index > last) parts.push(body.slice(last, match.index));
+    parts.push(
+      <span
+        key={`mention-${key++}`}
+        className="inline-flex items-center rounded-md bg-[#3B82F6] px-1.5 py-0.5 text-[0.92em] font-semibold leading-tight text-white"
+      >
+        @{match[1]}
+      </span>,
+    );
+    last = match.index + match[0].length;
+  }
+  if (last < body.length) parts.push(body.slice(last));
+  return parts.length > 0 ? parts : body;
+}
+
 export default function MessageBubble({
   message,
   isOwn,
@@ -53,6 +100,7 @@ export default function MessageBubble({
   grouped,
   senderName,
   highlight,
+  mentionNames,
   onQuoteClick,
   onImageOpen,
   onRetry,
@@ -153,7 +201,7 @@ export default function MessageBubble({
               variant={own ? 'own' : 'other'}
             />
           ) : (
-            <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>
+            <p className="whitespace-pre-wrap break-words text-sm">{renderBodyWithMentions(message.content, mentionNames)}</p>
           )}
         </div>
 

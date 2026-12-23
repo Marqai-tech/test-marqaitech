@@ -10,6 +10,7 @@ import {
   assertMembership,
   broadcastChat,
   getOnlineEmployeeIds,
+  getRoomViewerIds,
   toMessageDTO,
   type MessageDTO,
 } from '@/lib/chat-conversations';
@@ -154,6 +155,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         : null;
     const clientId =
       typeof body?.clientId === 'string' && body.clientId.trim() ? body.clientId.trim().slice(0, 64) : null;
+    // Issue 1 — @-mentions: Employee.id strings resolved by the composer's
+    // @-autocomplete. Validated against the room roster below.
+    const rawMentionedUserIds = Array.isArray(body?.mentionedUserIds) ? body.mentionedUserIds : [];
 
     if (!rawContent.trim() && !fileUrl) {
       return NextResponse.json({ error: 'content or fileUrl is required' }, { status: 400 });
@@ -234,6 +238,28 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     // ─── Persist ──────────────────────────────────────────────────────────
+    // Issue 1 — keep only REAL members of THIS conversation (never trust
+    // client ids blindly), normalized strings, deduped, ≤20 per message,
+    // self-mentions dropped. Persisted as a JSON column so the pill render
+    // survives reloads.
+    const memberRows = await db.chatRoomMember.findMany({
+      where: { roomId: id },
+      select: { userId: true },
+    });
+    const memberSet = new Set(memberRows.map((m) => String(m.userId)));
+    const mentionedUserIds: string[] = [];
+    {
+      const seen = new Set<string>();
+      for (const raw of rawMentionedUserIds) {
+        const mid = String(raw || '');
+        if (mid && memberSet.has(mid) && mid !== String(employee.id) && !seen.has(mid)) {
+          seen.add(mid);
+          mentionedUserIds.push(mid);
+        }
+        if (mentionedUserIds.length >= 20) break;
+      }
+    }
+
     const message = await db.chatMessage.create({
       data: {
         roomId: id,
@@ -243,6 +269,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         fileUrl,
         fileName,
         parentMessageId: replyToMessageId,
+        mentionedUserIds: mentionedUserIds.length > 0 ? JSON.stringify(mentionedUserIds) : null,
         status: 'sent',
         dlpStatus: dlpResult.action === 'flag' ? 'flagged' : 'clean',
         dlpReason: dlpResult.action === 'flag' ? dlpResult.reason : null,
@@ -296,6 +323,29 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // 1) Live message to everyone joined to the conv_<id> socket room.
     broadcastChat({ event: 'chat:message', roomKey: `conv_${id}`, payload: dto });
 
+    // 1b) Issue 1 — PRIORITY mention alert: a dedicated `chat:mention`
+    // broadcast to EXACTLY the @-mentioned members (they also receive the
+    // plain chat:inbox_update above; the client suppresses its regular
+    // toast when it sees itself in `mentions` and renders the priority
+    // "X mentioned you" alert from this event instead).
+    const mentionedRecipients = recipientIds.filter((uid) => mentionedUserIds.includes(String(uid)));
+    if (mentionedRecipients.length > 0) {
+      const senderRef = avatarRef(employee.avatar, employee.id, request.url);
+      broadcastChat({
+        event: 'chat:mention',
+        recipientIds: mentionedRecipients,
+        payload: {
+          conversationId: id,
+          senderId: employee.id,
+          senderName: getEmployeeDisplayName(employee),
+          senderAvatar: senderRef.url,
+          senderPhotoVersion: senderRef.version,
+          messagePreview: truncateSafely(content, 120) || 'Sent an attachment',
+          mentioned: true,
+        },
+      });
+    }
+
     // 2) Per-recipient inbox update with live unread counts.
     if (recipientIds.length > 0) {
       const senderRef = avatarRef(employee.avatar, employee.id, request.url);
@@ -334,22 +384,39 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       });
     }
 
-    // 3) Web push to members WITHOUT a live socket (presence null → push all).
+    // 3) Issue 6 — Windows desktop push to recipients who are NOT ACTIVELY
+    // VIEWING this conversation. The realtime service knows exactly who has
+    // a socket inside the conversation's `conv_<id>` room (i.e. the chat is
+    // open in some tab); everyone else — tab closed, different page open,
+    // or fully offline — gets the push. Falls back to presence-based
+    // gating when the viewer probe is unavailable, and to push-everyone
+    // when presence is unknown (duplicates are deduped by the SW tag).
     const senderName = getEmployeeDisplayName(employee);
     const preview =
       message.messageType === 'file' || message.messageType === 'image'
         ? `📎 ${message.fileName || 'Attachment'}`
         : truncateSafely(content, 120) || 'New message';
-    const onlineIds = await getOnlineEmployeeIds();
+    const viewerIds = await getRoomViewerIds(id);
+    const onlineIds = viewerIds === null ? await getOnlineEmployeeIds() : null;
     void sendMessagePush({
       db,
       recipientIds,
-      ...(onlineIds ? { onlineIds } : {}),
+      ...(viewerIds !== null
+        ? { viewerIds }
+        : onlineIds
+          ? { onlineIds }
+          : {}),
+      senderId: String(employee.id),
+      mentionedIds: mentionedUserIds,
       title: senderName || 'New message',
       body: preview,
-      url: `/collaboration/chat?conversation=${id}`,
+      // Deep link into THIS conversation; `userId` names the sender so the
+      // chat page can highlight them on arrival (notification click).
+      url: `/collaboration/chat?conversation=${encodeURIComponent(id)}&userId=${encodeURIComponent(String(employee.id))}`,
       conversationId: id,
-      tag: `chat-${id}`,
+      // Spec tag — per SENDER so a burst from one person replaces the
+      // previous banner instead of stacking.
+      tag: `chat-msg-${String(employee.id)}`,
     }).catch(() => null);
 
     return NextResponse.json({ message: dto }, { status: 201 });

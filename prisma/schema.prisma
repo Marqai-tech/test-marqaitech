@@ -5624,6 +5624,9 @@ model ChatMessage {
   fileUrl       String?
   // Original filename shown on the file card / download button.
   fileName      String?
+  // @-mentions (Issue 1) — JSON array of Employee.id strings tagged via the
+  // composer's @-autocomplete. Prisma has no list primitive → JSON string.
+  mentionedUserIds String?
   // Delivery status powering Teams-style seen ticks:
   // 'sent' | 'delivered' | 'seen'.
   status        String   @default("sent")

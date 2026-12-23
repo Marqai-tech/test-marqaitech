@@ -63,6 +63,11 @@ async function ensureDev() {
       DATABASE_URL: 'postgresql://postgres:postgres@127.0.0.1:5433/postgres',
       JWT_SECRET: 'local-dev-secret-3boxes-hrms-2026',
       NEXT_PUBLIC_BASE_URL: 'http://localhost:3000',
+      // Realtime service (mini-services/chat-realtime on :3003) — the chat
+      // APIs POST server-side broadcasts (chat:message / chat:typing /
+      // chat:mention / inbox updates) here; without it clients fall back
+      // to polling only.
+      CHAT_REALTIME_URL: 'http://127.0.0.1:3003',
     },
     stdio: ['ignore', fs.openSync('dev.log', 'a'), fs.openSync('dev.log', 'a')],
     detached: true,

@@ -350,6 +350,9 @@ export async function toMessageDTO(
     messageType,
     fileUrl: message.fileUrl ?? null,
     fileName: message.fileName ?? null,
+    // Issue 1 — @-mentions resolved to Employee.id strings (JSON column →
+    // string[]; DB rows store the raw JSON, empty when unmentioned).
+    mentions: parseMentionIds(message.mentionedUserIds),
     replyToMessageId: message.parentMessageId ?? null,
     parentMessage,
     status: (['sent', 'delivered', 'seen'].includes(message.status)
@@ -448,6 +451,50 @@ export async function getOnlineEmployeeIds(): Promise<string[] | null> {
     if (!Array.isArray(data.online)) return null;
     // ids cross the wire strictly as strings
     return data.online.map(String);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Issue 1 — normalize a message's mention ids across payload shapes (DB rows
+ * carry the JSON-string column; socket payloads carry string[]).
+ */
+export function parseMentionIds(raw?: string | string[] | null): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Issue 6 — WHO IS ACTIVELY VIEWING a conversation right now? Probes the
+ * realtime service's /room-viewers endpoint (every employee with at least
+ * one socket joined to the conversation's `conv_<id>` room — i.e. the chat
+ * is open in some tab). Recipients in this set already see the message live
+ * in-app, so they must NOT also get a Windows desktop popup.
+ *
+ * Returns string[] on success, or NULL when the service is unconfigured /
+ * unreachable — callers fall back to presence-based gating (or push all).
+ */
+export async function getRoomViewerIds(roomId: string): Promise<string[] | null> {
+  const base = (process.env.CHAT_REALTIME_URL || '').replace(/\/+$/, '');
+  if (!base || !roomId) return null;
+  try {
+    const res = await fetch(`${base}/room-viewers?roomId=${encodeURIComponent(roomId)}`, {
+      headers: {
+        'x-internal-secret': process.env.CHAT_BROADCAST_SECRET || 'chat-broadcast-secret-dev',
+      },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { viewers?: unknown };
+    if (!Array.isArray(data.viewers)) return null;
+    return data.viewers.map(String);
   } catch {
     return null;
   }

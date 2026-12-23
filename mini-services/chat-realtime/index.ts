@@ -50,6 +50,11 @@ interface UserAuth {
 const onlineUsers = new Map<string, Set<string>>();
 // Track active calls: callId → { callerId, calleeId, status, callType }
 const activeCalls = new Map<string, { callerId: string; calleeId: string; status: string; callType: string }>();
+// Issue 6 — socketId → employeeId reverse map. Powers the /room-viewers
+// probe the messages API uses to decide who gets a Web Push desktop
+// notification (recipients with NO socket inside the conversation's room
+// are not actively viewing that chat → they get the push).
+const socketEmployee = new Map<string, string>();
 
 /* ─── Typing indicator registry (Issue: real-time “…” in chat) ───
  * conversationId → employeeId → { timer, userName }.
@@ -187,6 +192,42 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
     return;
   }
 
+  // Issue 6 — who is ACTIVELY VIEWING a conversation right now?
+  // GET /room-viewers?roomId=<id> → { viewers: employeeId[] } — every
+  // employee with at least one socket joined to that room (both the legacy
+  // `room:<id>` shape and the Teams `conv_<id>` shape are checked). The
+  // messages API subtracts this set from the conversation recipients before
+  // firing chat-message Web Pushes, so a recipient who is LOOKING at the
+  // chat in any open tab never also gets an OS popup — while someone who is
+  // online but elsewhere in the app still does.
+  if (req.method === 'GET' && req.url.startsWith('/room-viewers')) {
+    const secret = req.headers['x-internal-secret'];
+    if (secret !== BROADCAST_SECRET) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const parsed = new URL(req.url, 'http://localhost');
+    const roomId = parsed.searchParams.get('roomId') || '';
+    if (!roomId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'roomId required' }));
+      return;
+    }
+    const viewers = new Set<string>();
+    for (const roomName of [`room:${roomId}`, `conv_${roomId}`]) {
+      const socketIds = io.sockets.adapter.rooms.get(roomName);
+      if (!socketIds) continue;
+      for (const sid of socketIds) {
+        const emp = socketEmployee.get(sid);
+        if (emp) viewers.add(String(emp));
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ viewers: Array.from(viewers) }));
+    return;
+  }
+
   // Internal broadcast endpoint — called by Next.js API routes
   if (req.method === 'POST' && req.url === '/broadcast') {
     const secret = req.headers['x-internal-secret'];
@@ -294,6 +335,9 @@ io.on('connection', (socket: Socket) => {
   const auth = socket.data as UserAuth;
   // ISSUE-1 — the connection identity is normalized exactly like the map keys.
   const myEmployeeId = String(auth.employeeId);
+  // Issue 6 — remember which employee owns this socket so /room-viewers can
+  // translate socket-room membership back into employee ids.
+  socketEmployee.set(socket.id, myEmployeeId);
   // RAW JWT (stored by the auth middleware above) — used by the chat relays.
   const rawToken = (socket.data as UserAuth & { rawToken?: string }).rawToken || '';
 
@@ -341,12 +385,23 @@ io.on('connection', (socket: Socket) => {
   // event; the server derives the SAME deterministic room name the REST API
   // broadcasts use (`roomKey: 'conv_<id>'`), so /broadcast messages land
   // here. Tolerates a bare string payload, like `chat:join_room`.
-  socket.on('chat:join', (data: { conversationId?: string } | string) => {
+  // Issue 5 — when the page passes the conversation's member ids, the server
+  // answers `presence:room_status` (the ONLINE subset, normalized strings)
+  // so a freshly opened chat renders the correct green/red badge on the
+  // FIRST paint instead of waiting for the next presence broadcast.
+  socket.on('chat:join', (data: { conversationId?: string; memberIds?: string[] } | string) => {
     const conversationId = typeof data === 'string' ? data : data?.conversationId;
     if (!conversationId || typeof conversationId !== 'string') return;
     const room = 'conv_' + conversationId.slice(0, 120);
     socket.join(room);
     console.log(`[chat-realtime] ${myEmployeeId} joined conversation room ${room}`);
+    const memberIds = typeof data === 'object' && data && Array.isArray(data.memberIds)
+      ? data.memberIds.filter((m): m is string => typeof m === 'string' && m.length > 0).slice(0, 200)
+      : [];
+    if (memberIds.length > 0) {
+      const online = memberIds.filter((m) => isOnline(m)).map(String);
+      socket.emit('presence:room_status', { roomKey: room, conversationId: conversationId.slice(0, 120), online });
+    }
   });
 
   // ═══ TEAMS CHAT RELAYS (`chat:send` / `chat:mark_seen`) ═══
@@ -605,6 +660,7 @@ io.on('connection', (socket: Socket) => {
 
   // ─── Disconnect ───
   socket.on('disconnect', () => {
+    socketEmployee.delete(socket.id);
     markOffline(myEmployeeId, socket.id);
     // Typing cleanup — sweep EVERY room this socket had joined (both the
     // legacy `room:<conversationId>` shape AND the deterministic dm_/group_

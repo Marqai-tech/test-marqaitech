@@ -713,11 +713,9 @@ async function main() {
           name: relation === 'spouse'
             ? `${emp.gender === 'female' ? 'Mr.' : 'Ms.'} ${emp.lastName}`
             : `${pick(['Aarav', 'Aditi', 'Vihaan', 'Saanvi', 'Arjun', 'Ananya'])} ${emp.lastName}`,
-          relationship: relation,
+          relation,
           dateOfBirth: randDate(new Date('1960-01-01'), new Date('2020-12-31')),
           gender: relation === 'spouse' ? (emp.gender === 'female' ? 'male' : 'female') : pick(['male', 'female']),
-          isNominee: relation === 'spouse',
-          nomineePercentage: relation === 'spouse' ? 100 : undefined as any,
         },
       });
       dependentsCount++;
@@ -748,7 +746,6 @@ async function main() {
           employeeId: emp.id, degree: qual.degree,
           institution: qual.institution, year: qual.year,
           percentage: qual.percentage,
-          specialization: pick(['Full Stack', 'Data Science', 'Finance', 'Operations', 'HR', 'Quality', 'Research', 'General']),
         },
       });
       qualsCount++;
@@ -842,11 +839,10 @@ async function main() {
       await prisma.leaveRequest.create({
         data: {
           employeeId: emp.id, leaveTypeId: lt.id,
-          startDate, endDate, numberOfDays: numDays,
+          startDate, endDate,
           reason: pick(['Personal work', 'Family function', 'Health checkup', 'Travel', 'Festival', 'Rest day', 'Home maintenance']),
           status: pick(LEAVE_STATUSES),
           approvedBy: pick(managerEmps).id,
-          appliedDate: new Date(startDate.getTime() - randInt(1, 7) * 86400000),
         },
       });
       leaveReqCount++;

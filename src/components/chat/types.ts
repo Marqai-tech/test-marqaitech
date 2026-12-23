@@ -76,6 +76,8 @@ export interface MessageDTO extends MessageDTOLocalFlags {
   messageType: MessageDTOType;
   fileUrl: string | null;
   fileName: string | null;
+  /** Issue 1 — @-mentions: Employee.id strings tagged by the sender. */
+  mentions?: string[];
   replyToMessageId: string | null;
   parentMessage: {
     id: string;
@@ -108,6 +110,8 @@ export interface EmployeeDirectoryEntry {
   photoVersion: string;
   status: string;
   jobTitle?: string | null;
+  /** Issue 1 — mention popover shows "department · role" under the name. */
+  department?: string | null;
 }
 
 /* ─── Authorized URL builders ─── */
