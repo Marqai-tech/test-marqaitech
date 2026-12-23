@@ -16,13 +16,13 @@
  * surface that error inline in the schedule modal.
  */
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { CalendarClock, Plus, Search, RefreshCw, X, AlertTriangle, Loader2, MapPin, Video, Clock, User, ChevronRight } from 'lucide-react';
+import { CalendarClock, Plus, Search, RefreshCw, AlertTriangle, Loader2, MapPin, Video, Clock, User, ChevronRight } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
@@ -54,6 +54,7 @@ interface Interview {
   id: string;
   jobApplicationId: string;
   type: string;
+  mode?: string;
   date: string;
   time?: string;
   duration?: number;
@@ -70,6 +71,8 @@ interface Interview {
 interface ScheduleForm {
   jobApplicationId: string;
   type: string;
+  // Offline interview support: 'online' (video) | 'onsite' (in-person) | 'phone'.
+  mode: string;
   date: string;
   time: string;
   duration: number;
@@ -80,6 +83,7 @@ interface ScheduleForm {
 const emptyForm: ScheduleForm = {
   jobApplicationId: '',
   type: 'technical',
+  mode: 'online',
   date: '',
   time: '',
   duration: 60,
@@ -148,6 +152,12 @@ export function ScheduleInterview() {
       setFormError('Application ID and date are required');
       return;
     }
+    // Offline interview support: an in-person interview must tell the panel
+    // and the candidate exactly where to report — location is mandatory.
+    if (form.mode === 'onsite' && !form.location.trim()) {
+      setFormError('Location is required for an offline (in-person) interview — add the office/room details');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch('/api/interviews', {
@@ -156,11 +166,14 @@ export function ScheduleInterview() {
         body: JSON.stringify({
           jobApplicationId: form.jobApplicationId,
           type: form.type,
+          // Offline interview support: forward the chosen mode so the server,
+          // emails, and candidate portal all treat it as in-person/phone.
+          mode: form.mode,
           date: form.date,
           time: form.time || undefined,
           duration: Number(form.duration) || 60,
-          location: form.location || undefined,
-          meetingUrl: form.meetingUrl || undefined,
+          location: form.location.trim() || undefined,
+          meetingUrl: form.mode === 'online' ? (form.meetingUrl.trim() || undefined) : undefined,
         }),
       });
       const data = await res.json();
@@ -331,7 +344,7 @@ export function ScheduleInterview() {
             </div>
             <div>
               <Label>Interview Type</Label>
-              <Select value={form.type} onValueChange={(v) => setForm({ ...form, type: v })}>
+              <Select value={form.type} onValueChange={(v) => setForm({ ...form, type: v, mode: v === 'offline_panel' ? 'onsite' : form.mode })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="technical">Technical</SelectItem>
@@ -340,6 +353,23 @@ export function ScheduleInterview() {
                   <SelectItem value="offline_panel">Panel (Offline)</SelectItem>
                 </SelectContent>
               </Select>
+            </div>
+            <div>
+              {/* Offline interview support: explicit Online / Offline / Phone picker */}
+              <Label>Interview Mode <span className="text-red-500">*</span></Label>
+              <Select value={form.mode} onValueChange={(v) => setForm({ ...form, mode: v })}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="online">Online — Video call</SelectItem>
+                  <SelectItem value="onsite">Offline — In-person</SelectItem>
+                  <SelectItem value="phone">Phone call</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground mt-1">
+                {form.mode === 'online' && 'A meeting link is shared with the candidate after all panelists accept.'}
+                {form.mode === 'onsite' && 'The panel and the candidate are told to report at the location below.'}
+                {form.mode === 'phone' && 'The interviewer calls the candidate on their registered mobile number.'}
+              </p>
             </div>
             <div>
               <Label>Date <span className="text-red-500">*</span></Label>
@@ -357,14 +387,20 @@ export function ScheduleInterview() {
                 onChange={(e) => setForm({ ...form, duration: Number(e.target.value) || 60 })}
               />
             </div>
-            <div>
-              <Label>Location (offline)</Label>
-              <Input placeholder="Conference Room A" value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} />
-            </div>
-            <div>
-              <Label>Meeting URL (online)</Label>
-              <Input placeholder="https://meet.google.com/..." value={form.meetingUrl} onChange={(e) => setForm({ ...form, meetingUrl: e.target.value })} />
-            </div>
+            {form.mode === 'onsite' && (
+              <div className="md:col-span-2">
+                <Label>Location <span className="text-red-500">*</span></Label>
+                <Input placeholder="e.g. Head Office — Conference Room A, 4th Floor" value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} />
+                <p className="text-xs text-muted-foreground mt-1">Where the panel and the candidate will report.</p>
+              </div>
+            )}
+            {form.mode === 'online' && (
+              <div className="md:col-span-2">
+                <Label>Meeting URL</Label>
+                <Input placeholder="https://meet.google.com/..." value={form.meetingUrl} onChange={(e) => setForm({ ...form, meetingUrl: e.target.value })} />
+                <p className="text-xs text-muted-foreground mt-1">Paste the video-call link — the candidate receives it after every panel member accepts.</p>
+              </div>
+            )}
           </div>
 
           <DialogFooter>
@@ -395,6 +431,15 @@ function InterviewRow({ i, roundBadge }: { i: Interview; roundBadge: (r?: number
                 {i.candidateName || 'Unknown candidate'}
                 {roundBadge(i.round)}
                 <Badge variant="outline">{TYPE_LABELS[i.type] || i.type}</Badge>
+                {i.mode && (
+                  <Badge variant="outline" className={
+                    i.mode === 'onsite' ? 'bg-amber-50 text-amber-700 border-amber-200' :
+                    i.mode === 'phone' ? 'bg-slate-50 text-slate-700' :
+                    'bg-blue-50 text-blue-700 border-blue-200'
+                  }>
+                    {i.mode === 'onsite' ? 'Offline' : i.mode === 'phone' ? 'Phone' : 'Online'}
+                  </Badge>
+                )}
               </div>
               <div className="text-xs text-muted-foreground mt-0.5 flex items-center gap-3 flex-wrap">
                 <span className="flex items-center gap-1"><User className="h-3 w-3" /> {i.candidateEmail || '—'}</span>
