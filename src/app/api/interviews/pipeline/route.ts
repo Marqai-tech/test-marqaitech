@@ -113,6 +113,16 @@ export async function GET(req: NextRequest) {
         decisionPending.push(c);
         continue;
       }
+      // E2E fix: planless jobs (no interviewPlan on the posting) have no
+      // finish line the board can count — after a completed round with
+      // nothing scheduled they used to loop in "next round ready" forever
+      // with no decision entry point. Route them to the HR decision bucket
+      // instead; the decision page's options include Next Round / Schedule
+      // Another, so HR keeps full control over continuing the loop.
+      if (c.planTotal === 0 && last > 0) {
+        decisionPending.push(c);
+        continue;
+      }
       const bucket = nextRoundMap.get(next) || { nextRound: next, isFinal, candidates: [] };
       bucket.isFinal = isFinal;
       bucket.candidates.push(c);
