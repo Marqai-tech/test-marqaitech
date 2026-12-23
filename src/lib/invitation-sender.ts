@@ -121,22 +121,39 @@ export interface EmployeeInvitationDispatch {
 }
 
 export interface EmployeeInvitationResult {
+  /** Overall result: true ONLY when the invitation email actually delivered
+   *  (BUG_483 — a pipeline completion without delivery is NOT ok). */
+  ok: boolean;
   token: string;
   expiresAt: Date;
   onboardingLink: string;
   emailSent: boolean;
   emailError?: string;
+  /** Alias of emailError — the honest delivery-failure reason (BUG_483). */
+  deliveryError?: string;
   usedFallbackFrom: boolean;
   lifecycleMoved: boolean;
   lifecycleError?: string;
+  /** credentialsStatus written on the Employee row: 'invited' on delivery,
+   *  'invite_failed' when the email did NOT go out (BUG_483). */
+  credentialsStatus?: string;
 }
 
 /**
  * Full invitation lifecycle for one employee (BUG_399/400/402): create the
  * secure expiring token (employee-lifecycle.createInvitation — read-only use),
- * move the lifecycle to invitation_sent, send the SHARED invitation template
- * with the token onboarding link (+ temp password when supplied) and record
- * an honest deliveryStatus on the EmployeeInvitation row.
+ * send the SHARED invitation template with the token onboarding link (+ temp
+ * password when supplied) and record an honest deliveryStatus on the
+ * EmployeeInvitation row.
+ *
+ * BUG_483 — the lifecycle previously advanced to invitation_sent (and the
+ * Employee row to credentialsStatus 'invited') even when the email FAILED,
+ * so the joiner showed "Invitation Sent" while the mail never arrived. Now:
+ *   • delivered → lifecycle invitation_sent + credentialsStatus 'invited'
+ *     + audit EMPLOYEE_INVITATION_SENT (unchanged success path);
+ *   • failed → lifecycle NOT advanced, credentialsStatus 'invite_failed',
+ *     audit EMPLOYEE_INVITATION_FAILED and an HR/admin bell alert with the
+ *     delivery error so HR can fix sending and use Resend.
  */
 export async function dispatchEmployeeInvitation(o: EmployeeInvitationDispatch): Promise<EmployeeInvitationResult | null> {
   const db = o.db;
@@ -181,32 +198,93 @@ export async function dispatchEmployeeInvitation(o: EmployeeInvitationDispatch):
 
     let lifecycleMoved = false;
     let lifecycleError: string | undefined;
-    try {
-      await transitionLifecycle(db, o.employeeDbId, 'invitation_sent', {
-        actorUserId: o.sentById || null,
-        actorName: o.sentByName || null,
-        reason: o.reason || 'Onboarding invitation sent',
-      });
-      lifecycleMoved = true;
-    } catch (e) {
-      lifecycleError = e instanceof Error ? e.message : 'Lifecycle transition failed';
+    let credentialsStatus: string;
+
+    if (!delivery.emailSent) {
+      // BUG_483 — honest failure path: park the employee at invite_failed,
+      // keep the lifecycle where it is (the transition to invitation_sent is
+      // only valid once the joiner actually received the mail), alert HR and
+      // record an EMPLOYEE_INVITATION_FAILED audit row.
+      credentialsStatus = 'invite_failed';
+      const prevEmp = await db.employee.findUnique({
+        where: { id: o.employeeDbId },
+        select: { credentialsStatus: true },
+      }).catch(() => null);
+
+      await db.employee.update({
+        where: { id: o.employeeDbId },
+        data: { credentialsStatus: 'invite_failed' },
+      }).catch(() => { /* non-fatal */ });
+
+      await writeAuditLog(db, {
+        userId: o.sentById || null,
+        action: 'EMPLOYEE_INVITATION_FAILED',
+        module: 'employees',
+        details: `Invitation email FAILED for ${o.loginEmail}${delivery.emailError ? `: ${delivery.emailError}` : ''}`,
+        targetEmployeeId: o.employeeDbId,
+        fieldName: 'credentialsStatus',
+        oldValue: prevEmp?.credentialsStatus || null,
+        newValue: 'invite_failed',
+        reason: delivery.emailError || 'Email delivery failed',
+      }).catch(() => { /* non-fatal */ });
+
+      // HR alert (in-app bell): every active HR/admin account of the tenant
+      // (same role set as the shared field-change engine's FALLBACK_ROLES).
+      try {
+        if (o.tenantId) {
+          const { createNotification } = await import('@/lib/notifications');
+          const hrUsers = await db.user.findMany({
+            where: { role: { in: ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin', 'company_hr_admin'] }, status: 'active' },
+            select: { id: true },
+            take: 50,
+          });
+          const empName = `${o.firstName || ''} ${o.lastName || ''}`.trim() || o.loginEmail;
+          for (const hrUser of hrUsers) {
+            await createNotification({
+              tenantId: String(o.tenantId),
+              userId: hrUser.id,
+              title: 'Invitation email failed',
+              message: `The invitation email to ${empName} (${o.loginEmail}) could NOT be delivered${delivery.emailError ? `: ${delivery.emailError}` : ''}. Fix the sending domain / tenant SMTP, then use Resend on New Joiners & Invites.`,
+              type: 'error',
+              category: 'alert',
+              link: '/employees/joiners',
+            });
+          }
+        }
+      } catch (notifyErr) {
+        console.warn('[invitation-sender] invite-failed HR alert failed (non-fatal):', notifyErr instanceof Error ? notifyErr.message : notifyErr);
+      }
+    } else {
+      // Success path (unchanged behaviour) — only a REAL delivery moves the
+      // lifecycle and marks the credentials invited.
+      credentialsStatus = 'invited';
+      try {
+        await transitionLifecycle(db, o.employeeDbId, 'invitation_sent', {
+          actorUserId: o.sentById || null,
+          actorName: o.sentByName || null,
+          reason: o.reason || 'Onboarding invitation sent',
+        });
+        lifecycleMoved = true;
+      } catch (e) {
+        lifecycleError = e instanceof Error ? e.message : 'Lifecycle transition failed';
+      }
+
+      await db.employee.update({
+        where: { id: o.employeeDbId },
+        data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date(), credentialsInvitedBy: o.sentById || null },
+      }).catch(() => { /* non-fatal */ });
+
+      await writeAuditLog(db, {
+        userId: o.sentById || null,
+        action: 'EMPLOYEE_INVITATION_SENT',
+        module: 'employees',
+        details: `Invitation sent to ${o.loginEmail} (email delivered)`,
+        targetEmployeeId: o.employeeDbId,
+        reason: `Expires at ${expiresAt.toISOString()}`,
+      }).catch(() => { /* non-fatal */ });
     }
 
-    await db.employee.update({
-      where: { id: o.employeeDbId },
-      data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date(), credentialsInvitedBy: o.sentById || null },
-    }).catch(() => { /* non-fatal */ });
-
-    await writeAuditLog(db, {
-      userId: o.sentById || null,
-      action: 'EMPLOYEE_INVITATION_SENT',
-      module: 'employees',
-      details: `Invitation sent to ${o.loginEmail}${delivery.emailSent ? ' (email delivered)' : delivery.emailError ? ` (email NOT delivered: ${delivery.emailError})` : ''}`,
-      targetEmployeeId: o.employeeDbId,
-      reason: `Expires at ${expiresAt.toISOString()}`,
-    }).catch(() => { /* non-fatal */ });
-
-    return { token, expiresAt, onboardingLink, emailSent: delivery.emailSent, emailError: delivery.emailError, usedFallbackFrom: delivery.usedFallbackFrom, lifecycleMoved, lifecycleError };
+    return { ok: delivery.emailSent, token, expiresAt, onboardingLink, emailSent: delivery.emailSent, emailError: delivery.emailError, deliveryError: delivery.emailError, usedFallbackFrom: delivery.usedFallbackFrom, lifecycleMoved, lifecycleError, credentialsStatus };
   } catch (e) {
     console.error('[invitation-sender] dispatch failed:', e);
     if (token) {

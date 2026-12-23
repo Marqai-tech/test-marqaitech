@@ -1,8 +1,11 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and review JSON payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { ensureWorkflowConfig, resolveTierApprovers } from '@/lib/approverResolve';
-import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, validateEffectiveDate } from '@/lib/probation-workflow';
+import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate } from '@/lib/probation-workflow';
+import { getEmpModuleRules } from '@/lib/employee-module-rules';
+import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 
 function corsHeaders() {
@@ -84,6 +87,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         probationPeriod: Number(probationData.probationPeriod) || 0,
         probationStartDate: probationData.probationStartDate || null,
         extensionPeriod: probationData.extensionPeriod || 0,
+        // BUG_490 — the evaluation modal preloads the full review, including
+        // the stored evaluation form data.
+        ratings: Array.isArray(probationData.ratings) ? probationData.ratings : [],
+        strengths: review.strengths || probationData.strengths || '',
+        improvements: review.improvements || probationData.improvements || '',
         performanceRating: probationData.performanceRating || (review as any).overallRating || 0,
         reviewComments: probationData.reviewComments || review.comments || '',
         kpiStatus: probationData.kpiStatus || 'pending',
@@ -259,7 +267,81 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
 
     // Parse existing probation data
-    let probationData: any = parseProbationData(existing.comments);
+    const probationData: any = parseProbationData(existing.comments);
+
+    // ─── BUG_491 — merge the evaluation form data submitted with the decision ───
+    // Ratings, strengths and improvements ride in the review JSON on every
+    // workflow path (tier advance + final) and are persisted on the review
+    // columns at the end of the PATCH.
+    const bodyRatings = sanitizeProbationRatings(body.ratings);
+    if (bodyRatings.length) {
+      probationData.ratings = bodyRatings;
+      probationData.performanceRating = averageProbationRating(bodyRatings);
+    }
+    if (typeof body.strengths === 'string' && body.strengths.trim()) {
+      probationData.strengths = cleanProbationComment(body.strengths);
+    }
+    if (typeof body.improvements === 'string' && body.improvements.trim()) {
+      probationData.improvements = cleanProbationComment(body.improvements);
+    }
+    const strengthsColumn = typeof body.strengths === 'string' && body.strengths.trim() ? cleanProbationComment(body.strengths) : null;
+    const improvementsColumn = typeof body.improvements === 'string' && body.improvements.trim() ? cleanProbationComment(body.improvements) : null;
+    const ratingColumnValue = bodyRatings.length ? averageProbationRating(bodyRatings) : null;
+
+    // ─── BUG_478/#7d — probation start/period edits sync Employee.dateOfJoining ───
+    // When the PATCH moves the probation start date, the employee's joining
+    // date is synced so tenure/probation records stay consistent.
+    const empRow = await db.employee.findUnique({
+      where: { id: existing.employeeId },
+      select: { id: true, dateOfJoining: true, employeeStatus: true },
+    }).catch(() => null);
+    let joinRef: Date | null = empRow?.dateOfJoining ? new Date(empRow.dateOfJoining) : null;
+    if ((body.probationStartDate || body.probationPeriod) && empRow && existing.status === 'pending') {
+      if (body.probationStartDate) probationData.probationStartDate = String(body.probationStartDate);
+      if (body.probationPeriod) probationData.probationPeriod = Number(body.probationPeriod);
+      const newStart = probationData.probationStartDate ? new Date(String(probationData.probationStartDate)) : null;
+      if (newStart && !isNaN(newStart.getTime())) {
+        const dayOf = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+        if (!joinRef || isNaN(joinRef.getTime()) || dayOf(joinRef) !== dayOf(newStart)) {
+          const oldJoinIso = joinRef && !isNaN(joinRef.getTime()) ? joinRef.toISOString() : null;
+          try {
+            await db.employee.update({ where: { id: empRow.id }, data: { dateOfJoining: newStart } });
+          } catch (prismaErr) {
+            console.warn('[Probation PATCH] Prisma dateOfJoining sync failed, trying RAW SQL fallback:', prismaErr instanceof Error ? prismaErr.message : prismaErr);
+            await db.$executeRawUnsafe(
+              `UPDATE "Employee" SET "dateOfJoining" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+              newStart.toISOString(), empRow.id,
+            );
+          }
+          try {
+            await writeAuditLog(db, {
+              userId: String(decoded.userId),
+              action: 'PROBATION_REVIEW_UPDATE',
+              module: 'employees',
+              targetEmployeeId: empRow.id,
+              section: 'job',
+              fieldName: 'dateOfJoining',
+              oldValue: oldJoinIso,
+              newValue: newStart.toISOString(),
+              details: `Employee.dateOfJoining synced to the probation start date from probation review ${id}.`,
+            });
+          } catch { /* audit non-critical */ }
+          joinRef = new Date(newStart);
+        }
+      }
+    }
+
+    // ─── BUG_491/#7d — effective date submitted with the decision ───
+    // The PATCH contract historically took the effective date from the stored
+    // review JSON; when the modal sends one it is validated and merged.
+    if (body.effectiveDate) {
+      const effRef = probationData.probationStartDate ? new Date(String(probationData.probationStartDate)) : joinRef;
+      if (effRef && !isNaN(effRef.getTime())) {
+        const effError = validateEffectiveDate(body.effectiveDate, effRef);
+        if (effError) return NextResponse.json({ error: effError }, { status: 400, headers: corsHeaders() });
+      }
+      probationData.effectiveDate = body.effectiveDate;
+    }
 
     // Determine current workflow stage
     const currentStage = probationData.workflowStage || 'hr_review';
@@ -275,6 +357,24 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     if (!wfConfig && currentStage !== 'completed') {
       return NextResponse.json({ error: 'Employee probation workflow is not configured for this tenant' }, { status: 409, headers: corsHeaders() });
     }
+
+    // ─── BUG_494a — derive the approval chain from the Probation & Notice
+    // settings (Configuration & Settings → "Confirmation approval by") when
+    // the tenant picked one of the fixed presets. The persisted
+    // EmployeeWorkflowConfig stays authoritative for every other shape, so
+    // the /employees/approval-config page keeps working for other types.
+    const pnRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
+    const confirmBy = String(pnRules?.probationNotice?.confirmBy || '').trim();
+    const CONFIRM_BY_TIERS: Record<string, WorkflowTier[]> = {
+      'Manager + HR': [
+        { approverType: 'reporting_manager', approverName: 'Reporting Manager' },
+        { approverType: 'hr_admin', approverName: 'HR Admin' },
+      ],
+      'Manager': [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }],
+      'HR': [{ approverType: 'hr_admin', approverName: 'HR Admin' }],
+    };
+    const effTiers: WorkflowTier[] = (wfConfig ? CONFIRM_BY_TIERS[confirmBy] || wfConfig.tiers : wfConfig?.tiers || []);
+
     const actionRule = wfConfig?.actionRules?.[action];
     if (wfConfig && currentStage !== 'completed' && !actionRule) {
       return NextResponse.json({ error: `Action "${action}" is not enabled in the Employee probation configuration` }, { status: 400, headers: corsHeaders() });
@@ -283,11 +383,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       let tierIdx = Number(probationData.tierIndex) || 0;
       if (!tierIdx) {
         if (currentStage === 'hr_review') tierIdx = 1;
-        else if (currentStage === 'md_review') tierIdx = Math.min(2, wfConfig.tiers.length);
+        else if (currentStage === 'md_review') tierIdx = Math.min(2, effTiers.length);
         else tierIdx = 1;
       }
-      tierIdx = Math.min(tierIdx, wfConfig.tiers.length);
-      const currentTierDef = wfConfig.tiers[tierIdx - 1];
+      tierIdx = Math.min(tierIdx, Math.max(1, effTiers.length));
+      const currentTierDef = effTiers[tierIdx - 1];
       const resolved = await resolveTierApprovers(db as Record<string, any>, currentTierDef, existing.employeeId);
 
       // Permission gate for the current tier
@@ -312,13 +412,30 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       });
       appendProbationHistory(probationData, {
         action: `tier_${tierIdx}_${action}`, actorId: String(decoded.userId), actorRole: userRole,
-        comments, fromStatus: existing.status, toStatus: tierIdx >= wfConfig.tiers.length ? (actionRule?.reviewStatus || existing.status) : 'pending',
+        comments, fromStatus: existing.status, toStatus: tierIdx >= effTiers.length ? (actionRule?.reviewStatus || existing.status) : 'pending',
       });
       if (action === 'extend') {
         if (!wfConfig.extension?.enabled) return NextResponse.json({ error: 'Probation extension is disabled in Employee settings' }, { status: 400, headers: corsHeaders() });
-        const months = Number(extensionPeriod || wfConfig.extension.defaultMonths);
-        if (!Number.isFinite(months) || months <= 0 || months > wfConfig.extension.maxMonths) {
-          return NextResponse.json({ error: `Extension must be between 1 and ${wfConfig.extension.maxMonths} months` }, { status: 400, headers: corsHeaders() });
+        // ─── BUG_494a — enforce the Probation & Notice extension limits ───
+        const pnExt = pnRules?.probationNotice || null;
+        const maxExtensions = Math.max(0, parseInt(String(pnExt?.maxExtensions ?? '1'), 10) || 1);
+        const priorExtends = (Array.isArray(probationData.statusHistory) ? probationData.statusHistory : [])
+          .filter((h: any) => typeof h?.action === 'string' && h.action.toLowerCase().includes('extend')).length;
+        if (priorExtends >= maxExtensions) {
+          return NextResponse.json({
+            error: `Probation extension limit reached: the Probation & Notice settings allow a maximum of ${maxExtensions} extension(s) and this review already has ${priorExtends}. Confirm or terminate the review instead.`,
+          }, { status: 409, headers: corsHeaders() });
+        }
+        // Clamp the requested extension to extDuration ("N months") from the
+        // settings, on top of the workflow config's own maxMonths guard.
+        const durationMonths = parseInt(String(pnExt?.extDuration ?? ''), 10) || 0;
+        const capMonths = durationMonths > 0 ? Math.min(durationMonths, wfConfig.extension.maxMonths) : wfConfig.extension.maxMonths;
+        const months = Math.min(
+          Number(extensionPeriod || wfConfig.extension.defaultMonths),
+          capMonths,
+        );
+        if (!Number.isFinite(months) || months <= 0) {
+          return NextResponse.json({ error: `Extension must be between 1 and ${capMonths} months` }, { status: 400, headers: corsHeaders() });
         }
         probationData.extensionPeriod = months;
       }
@@ -336,15 +453,24 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       // Workflow spec: HR confirmation is final. Only an extension request
       // advances to the assigned MD. A rejection finalizes according to the
       // tenant's configured reject outcome.
-      const isLastTier = tierIdx >= wfConfig.tiers.length;
+      const isLastTier = tierIdx >= effTiers.length;
       const shouldFinalizeNow = isLastTier || action === 'approve' || action === 'reject';
       if (!shouldFinalizeNow) {
         // Advance to the next tier
         probationData.tierIndex = tierIdx + 1;
         probationData.workflowStage = `tier_${tierIdx + 1}`;
-        await db.performanceReview.update({ where: { id }, data: { status: 'pending', comments: JSON.stringify(probationData) } });
+        await db.performanceReview.update({
+          where: { id },
+          data: {
+            status: 'pending',
+            comments: JSON.stringify(probationData),
+            ...(strengthsColumn ? { strengths: strengthsColumn } : {}),
+            ...(improvementsColumn ? { improvements: improvementsColumn } : {}),
+            ...(ratingColumnValue !== null ? { rating: ratingColumnValue, overallRating: ratingColumnValue } : {}),
+          },
+        });
 
-        const nextTierDef = wfConfig.tiers[tierIdx];
+        const nextTierDef = effTiers[tierIdx];
         const nextResolved = await resolveTierApprovers(db as Record<string, any>, nextTierDef, existing.employeeId);
         /* Local email delivery is retained alongside the shared notification center. */
         const actor = await db.user.findUnique({ where: { id: String(decoded.userId) }, select: { name: true } }).catch(() => null);
@@ -412,7 +538,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
 
         return NextResponse.json({
           success: true,
-          message: `Decision recorded. Sent to ${nextResolved.label} (tier ${tierIdx + 1} of ${wfConfig.tiers.length}) for approval.`,
+          message: `Decision recorded. Sent to ${nextResolved.label} (tier ${tierIdx + 1} of ${effTiers.length}) for approval.`,
           probation: { id, status: 'pending', workflowStage: probationData.workflowStage, tierIndex: tierIdx + 1 },
         }, { headers: corsHeaders() });
       }
@@ -433,6 +559,24 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       /* Local finalizer status is retained alongside the shared status guard. */
       const newStatus = finalResult.reviewStatus;
       const newDecision = finalResult.decision;
+
+      // ─── BUG_491 — persist the evaluation form on the review columns when
+      // the decision body carried it (the JSON copy was already written by
+      // the finalizer from the merged probationData). ───
+      try {
+        if (strengthsColumn || improvementsColumn || ratingColumnValue !== null) {
+          await db.performanceReview.update({
+            where: { id },
+            data: {
+              ...(strengthsColumn ? { strengths: strengthsColumn } : {}),
+              ...(improvementsColumn ? { improvements: improvementsColumn } : {}),
+              ...(ratingColumnValue !== null ? { rating: ratingColumnValue, overallRating: ratingColumnValue } : {}),
+            },
+          });
+        }
+      } catch (formErr) {
+        console.warn('[Probation PATCH] evaluation form column persistence failed (non-critical):', formErr);
+      }
 
       // ─── Task 93: apply the configured employee-status outcome and gate
       // the employee-facing outcome notification on its SUCCESS. ───
@@ -594,7 +738,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
 
       try {
         await db.auditLog.create({
-          data: { userId: decoded.userId as string, action: `PROBATION_FINAL_${action.toUpperCase()}`, module: 'employees', details: `Final tier decision "${action}" (${newDecision}) for ${empName}. Chain: ${wfConfig.tiers.length} tier(s). Comments: ${comments || 'none'}. Employee status target: ${actionRule?.employeeStatus || 'unchanged'}. Decision date: ${new Date().toISOString()}.` },
+          data: { userId: decoded.userId as string, action: `PROBATION_FINAL_${action.toUpperCase()}`, module: 'employees', details: `Final tier decision "${action}" (${newDecision}) for ${empName}. Chain: ${effTiers.length} tier(s). Comments: ${comments || 'none'}. Employee status target: ${actionRule?.employeeStatus || 'unchanged'}. Decision date: ${new Date().toISOString()}.` },
         });
       } catch { /* non-critical */ }
 

@@ -108,6 +108,57 @@ export function requiredDocumentSlots(opts: RequiredSlotsOptions = {}): Document
     .filter(s => !(opts.salaryAccountNotCreated && s.needsSalaryAccount));
 }
 
+/**
+ * BUG_476/475 — tolerant doc-type aliases per slot key. Pages that consume
+ * document lists which do NOT carry the strict category+type pair written by
+ * the upload API (ESS dashboard via /api/my-profile, HR employee view) still
+ * count a slot as satisfied when a document of a sensible alias type exists.
+ * A single combined 'aadhaar' upload satisfies both sides (legacy rows).
+ */
+const DOC_TYPE_ALIASES: Record<string, string[]> = {
+  pan_card: ['pan_card', 'pancard', 'pan'],
+  aadhaar_front: ['aadhaar_front', 'aadhaar'],
+  aadhaar_back: ['aadhaar_back', 'aadhaar'],
+  cancelled_cheque: ['bank_proof', 'cancelled_cheque', 'bank_details', 'passbook'],
+  degree_certificate: ['education', 'education_certificate', 'degree_certificate', 'degree', 'qualification'],
+  photo: ['id_proof', 'photo', 'passport_photo', 'photograph'],
+  offer_letter: ['contract', 'offer_letter', 'offer'],
+  relieving_letter: ['relieving_letter', 'relieving', 'experience'],
+  payslips: ['payslips', 'payslip', 'salary_slip'],
+};
+
+export interface SatisfiedSlotSummary {
+  /** Required slots that have at least one matching document row. */
+  uploaded: number;
+  /** Number of required slots for the given options. */
+  required: number;
+  /** Required slots still to upload (same tolerance rules). */
+  missing: DocumentSlot[];
+}
+
+/**
+ * BUG_476/475 — "Documents X/Y uploaded" for read-only pages. Unlike
+ * missingDocumentSlots (strict category+type+fileUrl match against the live
+ * Document table), this accepts alias doc types and rows without a fileUrl —
+ * /api/my-profile returns { category, type, status } summaries only.
+ */
+export function summarizeRequiredDocumentSlots(
+  docs: DocumentRowLike[] | undefined,
+  opts: RequiredSlotsOptions = {},
+): SatisfiedSlotSummary {
+  const required = requiredDocumentSlots(opts);
+  if (required.length === 0) return { uploaded: 0, required: 0, missing: [] };
+  const rows = (docs || []).filter((d): d is DocumentRowLike => !!d
+    && d.status !== 'archived'
+    && d.status !== 'requested');
+  const types = new Set(rows.map((d) => String(d.type ?? '').trim().toLowerCase()).filter(Boolean));
+  const missing = required.filter((slot) => {
+    const aliases = DOC_TYPE_ALIASES[slot.key] || [slot.type.toLowerCase()];
+    return !aliases.some((a) => types.has(a));
+  });
+  return { uploaded: required.length - missing.length, required: required.length, missing };
+}
+
 function slotIsUploaded(docs: DocumentRowLike[], slot: DocumentSlot): boolean {
   return docs.some(d =>
     !!d
@@ -133,6 +184,100 @@ export function experiencedFromSectionData(experienceData: Record<string, any> |
   const filled = employers.filter((r: any) => r && String(r?.company ?? '').trim() !== '');
   if (filled.length === 0) return false;
   return !(experienceData?.isFresher === true || experienceData?.isFresher === 'Yes');
+}
+
+// ─── Field labels (BUG_481 — structured audit rows) ────────────────────────
+/**
+ * Human labels for the wizard's section-JSON field keys, used by the
+ * field-level audit trail written on every section submission (one
+ * EMPLOYEE_PROFILE_FIELD_UPDATED row per changed field). Unknown keys fall
+ * back to a camelCase pretty-print by the caller.
+ */
+export const FIELD_LABELS: Record<string, string> = {
+  // personal
+  salutation: 'Salutation', firstName: 'First Name', middleName: 'Middle Name', lastName: 'Last Name',
+  companyEmail: 'Company Email', dob: 'Date of Birth', gender: 'Gender', maritalStatus: 'Marital Status',
+  nationality: 'Nationality', religion: 'Religion', fatherName: 'Father / Husband Name',
+  motherName: 'Mother Name', childrenCount: 'No. of Children', bloodGroupQuick: 'Blood Group',
+  aadhaar: 'Aadhaar Number', aadhaarName: 'Name as on Aadhaar', pan: 'PAN Number', panName: 'Name as on PAN',
+  // address
+  sameAsPermanent: 'Current address same as permanent',
+  permAddress1: 'Permanent Address Line 1', permAddress2: 'Permanent Address Line 2', permAddress3: 'Permanent Address Line 3',
+  permPincode: 'Permanent PIN Code', permCity: 'Permanent City', permState: 'Permanent State', permCountry: 'Permanent Country',
+  currAddress1: 'Present Address Line 1', currAddress2: 'Present Address Line 2', currAddress3: 'Present Address Line 3',
+  currPincode: 'Present PIN Code', currCity: 'Present City', currState: 'Present State', currCountry: 'Present Country',
+  mobile: 'Mobile Number', personalEmail: 'Personal Email',
+  // bank
+  salaryAccountCreated: 'Salary account created', accountHolderName: 'Account Holder Name',
+  bankName: 'Bank Name', accountType: 'Account Type', accountNumber: 'Account Number',
+  confirmAccountNumber: 'Confirm Account Number', ifsc: 'IFSC Code',
+  // emergency / family row keys (contacts / dependents are diffed as whole lists)
+  contacts: 'Emergency Contacts', name: 'Name', relationship: 'Relationship', phone: 'Phone Number',
+  altPhone: 'Alternate Phone', dependents: 'Dependents', relation: 'Relation', occupation: 'Occupation',
+  illness: 'Illness (if any)',
+  // experience
+  isFresher: 'Fresher declaration', employers: 'Previous Employers', education: 'Education',
+  company: 'Company', industry: 'Industry', designation: 'Designation', joinDate: 'Joining Date',
+  resignDate: 'Resignation Date', isCurrent: 'Currently working here', reason: 'Reason for leaving',
+  uan: 'UAN', esi: 'ESI Number', degree: 'Degree', institute: 'Institute', university: 'University',
+  subject: 'Specialization', passMonth: 'Passing Month', passYear: 'Passing Year',
+  percentage: 'Percentage / CGPA', division: 'Division',
+  // overseas
+  holdsPassport: 'Holds Passport', passportNumber: 'Passport Number', passportValidUntil: 'Passport Valid Until',
+  visaType: 'Visa / Work Permit Type', workPermitDetails: 'Work Permit Details',
+};
+
+/** Pretty-print a wizard field key when FIELD_LABELS has no entry. */
+export function fieldLabelFor(key: string): string {
+  const direct = FIELD_LABELS[key];
+  if (direct) return direct;
+  const spaced = key.replace(/_/g, ' ').replace(/([A-Z])/g, ' $1').replace(/\s+/g, ' ').trim();
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+// ─── Structured field diff (BUG_481 — audit rows on section submit) ───────
+
+export interface SectionFieldChange {
+  /** Top-level key of the section JSON. */
+  field: string;
+  /** Human label via FIELD_LABELS / fieldLabelFor. */
+  label: string;
+  oldValue: string | null;
+  newValue: string | null;
+}
+
+/** Audit values: primitives as-is, empty as null (nothing provided), objects/arrays as JSON. */
+function stringifyAuditValue(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'string') { const t = v.trim(); return t === '' ? null : t; }
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (v instanceof Date) return v.toISOString();
+  try { return JSON.stringify(v); } catch { return String(v); }
+}
+
+/**
+ * BUG_481 (sections part) — per-field diff between the previous submitted
+ * version of a section and the new submission. Only CHANGED top-level fields
+ * are returned, capped at `cap` entries so a runaway submission cannot flood
+ * the AuditLog. Empty-vs-missing is normalised (both → null) to avoid noise.
+ */
+export function collectSectionFieldChanges(
+  previous: Record<string, unknown> | null | undefined,
+  next: Record<string, unknown> | null | undefined,
+  cap = 40,
+): SectionFieldChange[] {
+  if (!next || typeof next !== 'object') return [];
+  const prevObj = previous && typeof previous === 'object' ? previous : {};
+  const out: SectionFieldChange[] = [];
+  const keys = Array.from(new Set([...Object.keys(prevObj), ...Object.keys(next)]));
+  for (const key of keys) {
+    if (out.length >= cap) break;
+    const before = stringifyAuditValue(prevObj[key]);
+    const after = stringifyAuditValue(next[key]);
+    if (before === after) continue;
+    out.push({ field: key, label: fieldLabelFor(key), oldValue: before, newValue: after });
+  }
+  return out;
 }
 
 /** The Bank step answered "No" (or false) to "Salary account created?" — BUG_457: the section is complete without bank details. */
@@ -353,11 +498,38 @@ export function validateSectionData(
   return e;
 }
 
+// ─── Family write-back row shapes (BUG_475) ────────────────────────────────
+/** A dependent row as typed in the wizard's family step (section JSON). */
+export interface FamilyDependentRow {
+  name?: unknown;
+  gender?: unknown;
+  relation?: unknown;
+  occupation?: unknown;
+  dob?: unknown;
+  illness?: unknown;
+  [key: string]: unknown;
+}
+
+/** A Dependent-table row produced by the 'family' write-back op. */
+export interface DependentWriteRow {
+  name: string;
+  relation: string;
+  dateOfBirth: Date | null;
+  gender: string | null;
+}
+
 /**
  * BUG_378 — map submitted onboarding section data onto the Employee record so
  * everything the employee fills shows up in My Profile (HR-side fields stay
  * authoritative for HR-owned columns; employee-entered values fill the rest).
  * Returns a Prisma update patch — undefined values are ignored by Prisma.
+ *
+ * BUG_475 (family) — the 'family' case carries ONE extra op the caller must
+ * strip before db.employee.update (Prisma rejects unknown arguments, P2009):
+ * `{ dependents: DependentWriteRow[] }` — rows to sync into the Dependent
+ * table (delete-existing-then-recreate by the sections route). The op is only
+ * included when the submission holds at least one filled row, so a blank /
+ * "no dependents" submission can never wipe rows HR added by hand.
  */
 export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, any>): Record<string, unknown> {
   const str = (v: unknown): string | undefined => {
@@ -429,6 +601,25 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
         emergencyContactPhone: str(first.phone),
         emergencyContactRelation: str(first.relationship),
       };
+    }
+    case 'family': {
+      // BUG_475 — the wizard's family block stores dependents ONLY in the
+      // section JSON (EmployeeProfileSection.data), so the Dependent table —
+      // what the HR-side employee view and mediclaim exports read — stayed
+      // empty. Map the wizard row keys (name/gender/relation/dob) to the
+      // Dependent columns (name/relation/dateOfBirth/gender) and hand the
+      // rows to the caller as the `dependents` op documented above.
+      const rows: FamilyDependentRow[] = Array.isArray(data.dependents) ? data.dependents : [];
+      const mapped: DependentWriteRow[] = rows
+        .filter((d) => !!d && Object.values(d).some((v) => String(v ?? '').trim() !== ''))
+        .map((d) => ({
+          name: str(d.name) ?? '',
+          relation: str(d.relation) ?? '',
+          dateOfBirth: dt(d.dob) ?? null,
+          gender: str(d.gender) ?? null,
+        }))
+        .filter((d) => d.name !== '' && d.relation !== '');
+      return mapped.length > 0 ? { dependents: mapped } : {};
     }
     case 'overseas': {
       return {

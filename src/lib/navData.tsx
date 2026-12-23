@@ -210,7 +210,9 @@ export const navSections: NavSection[] = [
       { label: 'Employee Management', href: '#emp-mgmt-divider', icon: <FiUsers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
       { label: 'Employee List', href: '/employees', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
       { label: 'Manager List', href: '/employees/management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      { label: 'Employee Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
+      { label: 'Employee Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
+      // BUG_480 — employees get their own requests page (the /employees one is a reviewer queue)
+      { label: 'My Update Requests', href: '/my-profile/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee'] },
       { label: 'Employee Audit Log', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
       { label: 'Resignation Management', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
 
@@ -220,6 +222,8 @@ export const navSections: NavSection[] = [
       { label: 'New Joiners & Invites', href: '/employees/joiners', icon: <FiMail className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
       { label: 'Onboarding Tracker (HR Verifies)', href: '/employees/onboarding-tracker', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'], isNew: true },
       { label: 'Probation Management', href: '/employees/probation', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      // BUG_485 — Notice Period Tracker for employees serving notice
+      { label: 'Notice Period Tracker', href: '/employees/notice-period', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
       { label: 'Employee Transfer', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Employee Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Employee Rejoining', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },

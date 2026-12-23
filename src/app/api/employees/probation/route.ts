@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle, raw SQL rows and review JSON payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
@@ -115,12 +116,17 @@ export async function GET(request: Request) {
         params.push(status);
         conditions.push(`pr."status" = $${params.length}`);
       }
+      // BUG_488 — exclude employees who have not actually joined yet: no
+      // joining date, a future joining date, or a lifecycleStatus still in
+      // pre-joining states. They must not appear in the probation tracker.
+      conditions.push(`(e."id" IS NOT NULL AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW() AND (e."lifecycleStatus" IS NULL OR e."lifecycleStatus" NOT IN ('pending_joining')))`,);
       const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
-      // Count total
+      // Count total (same join as the fetch — the joined-only condition
+      // references the Employee alias)
       try {
         const countRows = await db.$queryRawUnsafe(
-          `SELECT COUNT(*)::int AS count FROM "PerformanceReview" pr ${whereClause}`,
+          `SELECT COUNT(*)::int AS count FROM "PerformanceReview" pr LEFT JOIN "Employee" e ON e."id" = pr."employeeId" ${whereClause}`,
           ...params,
         ) as any[];
         total = countRows?.[0]?.count || 0;
@@ -139,6 +145,8 @@ export async function GET(request: Request) {
            e."employeeId" AS "empCode",
            e."dateOfJoining" AS "empDateOfJoining",
            e."avatar" AS "empAvatar",
+           e."employeeStatus" AS "empStatus",
+           e."employeeType" AS "empType",
            d."name" AS "deptName",
            des."title" AS "desgTitle"
          FROM "PerformanceReview" pr
@@ -180,9 +188,12 @@ export async function GET(request: Request) {
       const departmentName = review.deptName || review.employee?.department?.name || '—';
       const designationTitle = review.desgTitle || review.employee?.designation?.title || '—';
 
-      // Calculate probation end date from start date + period + extension
+      // Calculate probation end date from start date + period + extension.
+      // BUG_488/#8 — the start falls back to Employee.dateOfJoining so the UI
+      // shows the DOJ-based probation start instead of the row createdAt.
       let endDate: string | null = null;
-      const startDateStr = probationData.probationStartDate || null;
+      const joiningIso = review.empDateOfJoining ? new Date(review.empDateOfJoining).toISOString() : null;
+      const startDateStr = probationData.probationStartDate || joiningIso || null;
       if (startDateStr && probationData.probationPeriod) {
         try {
           const start = new Date(startDateStr);
@@ -210,6 +221,13 @@ export async function GET(request: Request) {
         startDate: startDateStr,
         endDate,
         probationPeriod: Number(probationData.probationPeriod) || 0,
+        // BUG_488 — per-row employee fields so the UI can show/act on them
+        employeeStatus: review.empStatus || null,
+        employeeType: review.empType || null,
+        dateOfJoining: joiningIso,
+        ratings: Array.isArray(probationData.ratings) ? probationData.ratings : [],
+        strengths: review.strengths || probationData.strengths || null,
+        improvements: review.improvements || probationData.improvements || null,
         // Probation-specific fields (stored in comments JSON)
         probationStartDate: probationData.probationStartDate || null,
         extensionPeriod: probationData.extensionPeriod || 0,
@@ -287,6 +305,9 @@ export async function POST(request: Request) {
       decision,
       effectiveDate,
       confirmationLetter,
+      ratings,
+      strengths,
+      improvements,
     } = body;
 
     if (!employeeId) {
@@ -329,13 +350,43 @@ export async function POST(request: Request) {
         { status: 400, headers: corsHeaders() }
       );
     }
-    if (!probationStartDate || !probationPeriod) {
-      return NextResponse.json({ error: 'Probation start date and probation period are required.' }, { status: 400, headers: corsHeaders() });
-    }
-    const { validateEffectiveDate, appendProbationHistory } = await import('@/lib/probation-workflow');
+    const { validateEffectiveDate, appendProbationHistory, sanitizeProbationRatings, averageProbationRating, PROBATION_RATING_CRITERIA } = await import('@/lib/probation-workflow');
     const effectiveDateError = validateEffectiveDate(effectiveDate, employee.dateOfJoining);
     if (effectiveDateError) {
       return NextResponse.json({ error: effectiveDateError }, { status: 400, headers: corsHeaders() });
+    }
+
+    // ─── BUG_491 — evaluation form ratings ───
+    // Sanitize the submitted {criterion, score} ratings. When the Probation &
+    // Notice settings mark the review form mandatory, every criterion must be
+    // rated before the review can be submitted.
+    const ratingList = sanitizeProbationRatings(ratings);
+    const empRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
+    const pnCfg = empRules?.probationNotice || null;
+    if (pnCfg?.reviewFormRequired) {
+      const missingCriteria = PROBATION_RATING_CRITERIA.filter((c) => !ratingList.some((r) => r.criterion === c));
+      if (missingCriteria.length) {
+        return NextResponse.json(
+          { error: `Probation review form is mandatory (Probation & Notice settings). Please rate all criteria before submitting. Missing: ${missingCriteria.join(', ')}.` },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+    }
+    const avgRating = averageProbationRating(ratingList);
+    const finalPerformanceRating = Number(performanceRating) || avgRating;
+
+    // ─── BUG_494 — Probation & Notice settings drive the defaults ───
+    // When HR submits without a start date / period (first-time submit from
+    // the tracker), derive them from the employee's joining date and the
+    // configured probation months instead of rejecting the request.
+    const joinDate = employee.dateOfJoining ? new Date(employee.dateOfJoining) : null;
+    const resolvedStart = probationStartDate || (joinDate && !isNaN(joinDate.getTime()) ? joinDate.toISOString() : null);
+    const resolvedPeriod = Number(probationPeriod) || Number(pnCfg?.months) || 6;
+    if (!resolvedStart) {
+      return NextResponse.json(
+        { error: 'Probation start date could not be derived — the employee has no joining date on record. Please provide a probation start date.' },
+        { status: 400, headers: corsHeaders() }
+      );
     }
     const empStatus = employee.employeeStatus || employee.status;
     if (empStatus === 'confirmed' && decision !== 'extend' && decision !== 'terminate') {
@@ -348,6 +399,10 @@ export async function POST(request: Request) {
     // ─── Task 65: sanitize free-text fields (reviewComments, etc.) ───
     const { sanitizeMultiLineText } = await import('@/lib/sanitize');
     const cleanReviewComments = sanitizeMultiLineText(reviewComments, 5000);
+    // BUG_491 — strengths / improvements are persisted on the review columns
+    // (no longer dropped), alongside the ratings inside the comments JSON.
+    const strengthsText = sanitizeMultiLineText(strengths, 5000);
+    const improvementsText = sanitizeMultiLineText(improvements, 5000);
 
     // ─── Inline schema-sync for PerformanceReview table ───
     await syncPerformanceReviewTable(db);
@@ -355,10 +410,13 @@ export async function POST(request: Request) {
     // Serialize the full probation form data as JSON in the comments field
     // so we can retrieve all probation-specific fields later
     const probationPayload: Record<string, unknown> = {
-      probationStartDate,
-      probationPeriod,
+      probationStartDate: resolvedStart,
+      probationPeriod: resolvedPeriod,
       extensionPeriod: extensionPeriod || 0,
-      performanceRating: performanceRating || 0,
+      performanceRating: finalPerformanceRating,
+      ratings: ratingList,
+      strengths: strengthsText,
+      improvements: improvementsText,
       reviewComments: cleanReviewComments || '',
       kpiStatus: kpiStatus || 'pending',
       decision: decision || 'pending',
@@ -392,13 +450,13 @@ export async function POST(request: Request) {
     const createData = {
       employeeId,
       reviewCycle: 'Probation',
-      reviewPeriod: probationPeriod ? `Probation (${probationPeriod} months)` : 'Probation',
+      reviewPeriod: `Probation (${resolvedPeriod} months)`,
       reviewerId: reviewerEmployee?.id || null,
-      rating: Number(performanceRating) || 0,
-      overallRating: Number(performanceRating) || 0,
+      rating: finalPerformanceRating,
+      overallRating: finalPerformanceRating,
       comments: probationData,
-      strengths: null,
-      improvements: null,
+      strengths: strengthsText || null,
+      improvements: improvementsText || null,
       status, // 'pending' — submitted for HR review
       reviewDate: effectiveDate ? new Date(effectiveDate) : new Date(),
     };
@@ -477,8 +535,8 @@ export async function POST(request: Request) {
       const tenantId = (decoded as any).tenantId as string;
       const appOrigin = new URL(request.url).origin;
       const submittingUser = await db.user.findUnique({ where: { id: String(decoded.userId) }, select: { name: true, email: true } }).catch(() => null);
-      const probationEnd = new Date(probationStartDate);
-      probationEnd.setMonth(probationEnd.getMonth() + Number(probationPeriod || 0));
+      const probationEnd = new Date(resolvedStart);
+      probationEnd.setMonth(probationEnd.getMonth() + Number(resolvedPeriod || 0));
       const deliveryHistory: Array<Record<string, unknown>> = [];
 
       // Notify the employee
@@ -603,7 +661,7 @@ export async function POST(request: Request) {
         recipients: hrRecipients,
         excludeUserIds: [submitterId], // spec: only if the recipient is a DIFFERENT HR user
         vars: {
-          Probation_End_Date: probationStartDate ? fmtDateTime(probationStartDate).split(',')[0] : '—',
+          Probation_End_Date: resolvedStart ? fmtDateTime(resolvedStart).split(',')[0] : '—',
           Submitted_By: (decoded as any).name || 'HR',
           Submitted_On: submittedOn,
           Review_Status: 'Pending HR Review',
@@ -670,10 +728,13 @@ export async function POST(request: Request) {
         probation: {
           id: (review as any).id,
           employeeId,
-          probationStartDate,
-          probationPeriod,
+          probationStartDate: resolvedStart,
+          probationPeriod: resolvedPeriod,
           extensionPeriod: extensionPeriod || 0,
-          performanceRating: performanceRating || 0,
+          performanceRating: finalPerformanceRating,
+          ratings: ratingList,
+          strengths: strengthsText || null,
+          improvements: improvementsText || null,
           reviewComments: reviewComments || '',
           kpiStatus: kpiStatus || 'pending',
           decision: decision || 'pending',

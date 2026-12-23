@@ -13,6 +13,9 @@
  * Employee Detail "Notice Period" card so all three stay consistent.
  */
 
+import { probationForType } from './employee-module-rules'
+import type { ProbationNoticeSection } from './employee-module-defaults'
+
 export interface ResignationRecordLike {
   employeeId?: string | null;
   employeeName?: string | null;
@@ -139,4 +142,137 @@ export function isUnderNotice(rec: ResignationRecordLike, now: Date = new Date()
 /** Approved employees relieving within the next 7 days (including today). */
 export function isRelievingThisWeek(rec: ResignationRecordLike, now: Date = new Date()): boolean {
   return isUnderNotice(rec, now) && daysUntil(rec.lastWorkingDate, now) <= 7;
+}
+
+// ─── BUG_486 — config-driven notice-period computation ─────────────────
+
+/** Whole days from today until LWD, signed (negative = LWD already passed). */
+export function signedDaysUntil(lwd: string | Date | null | undefined, now: Date = new Date()): number {
+  if (!lwd) return 0;
+  const d = new Date(lwd);
+  if (isNaN(d.getTime())) return 0;
+  return Math.ceil((startOfDayMs(d) - startOfDayMs(now)) / DAY_MS);
+}
+
+export interface ComputeNoticeDaysArgs {
+  /** Employee.employeeType — e.g. 'full_time' | 'part_time' | 'contract' | 'intern' */
+  employmentType?: string | null;
+  /** Employee.employeeStatus — 'probation' while serving the probation window */
+  employeeStatus?: string | null;
+  /** Employee.isManagement — management-designated staff use managersNotice */
+  isManagement?: boolean | null;
+  /**
+   * Explicit signal that the employee is still inside their probation window
+   * (e.g. computed from joining date + configured probation months). The
+   * stored employeeStatus === 'probation' implies this as well.
+   */
+  probationInProbation?: boolean;
+  /**
+   * Explicit per-employee override (Employee.noticePeriodDays). When non-null
+   * and positive it wins over the type-configured row.
+   */
+  noticePeriodDays?: number | null;
+  /**
+   * Merged probation_notice config (rules.probationNotice from
+   * getEmpModuleRules()). When omitted the legacy 30-day fallback applies.
+   */
+  config?: ProbationNoticeSection | null;
+}
+
+/**
+ * BUG_486 — pick the notice period for an employee from the tenant's
+ * Probation & Notice configuration instead of the hardcoded 30 days:
+ *
+ *   1. explicit per-employee override (Employee.noticePeriodDays) wins;
+ *   2. management-designated employees use the row's managersNotice;
+ *   3. employees in probation use the row's noticeInProbation;
+ *   4. everyone else uses the row's noticeAfter.
+ *
+ * The config is loaded by the API routes via getEmpModuleRules() and passed
+ * in — this helper stays pure so client pages can use it too.
+ */
+export function computeNoticeDays(args: ComputeNoticeDaysArgs): number {
+  const override = Number(args.noticePeriodDays);
+  if (args.noticePeriodDays !== null && args.noticePeriodDays !== undefined && override > 0) {
+    return Math.round(override);
+  }
+  const emptySection = { noticeRows: [] } as unknown as ProbationNoticeSection;
+  const row = probationForType(args.config || emptySection, args.employmentType);
+  if (!row) return 30; // legacy fallback — no configured rows at all
+  const noticeAfter = Math.max(0, Math.round(Number(row.noticeAfter) || 0));
+  if (args.isManagement) {
+    const managersNotice = Math.max(0, Math.round(Number(row.managersNotice) || 0));
+    return managersNotice > 0 ? managersNotice : noticeAfter;
+  }
+  const inProbation =
+    String(args.employeeStatus || '').toLowerCase() === 'probation' || args.probationInProbation === true;
+  if (inProbation) {
+    const noticeInProbation = Math.max(0, Math.round(Number(row.noticeInProbation) || 0));
+    return noticeInProbation > 0 ? noticeInProbation : noticeAfter;
+  }
+  return noticeAfter > 0 ? noticeAfter : 30;
+}
+
+// ─── BUG_485 — Clearance & Handover checklist ───────────────────────────
+
+export interface ExitChecklistItem {
+  item: string;
+  done: boolean;
+}
+
+/** Default clearance & handover items seeded on every separation record. */
+export const DEFAULT_EXIT_CHECKLIST: string[] = [
+  'Assets return',
+  'Access / ID card',
+  'Knowledge handover',
+  'Finance clearance',
+  'HR clearance',
+];
+
+/** Fresh (all unchecked) checklist array for storing in the JSONB column. */
+export function defaultExitChecklist(): ExitChecklistItem[] {
+  return DEFAULT_EXIT_CHECKLIST.map((item) => ({ item, done: false }));
+}
+
+/** Parse the exit_checklist JSONB cell — tolerates strings and nulls. */
+export function parseExitChecklist(raw: unknown): ExitChecklistItem[] {
+  if (!raw) return [];
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((it): it is ExitChecklistItem => {
+      const rec = it as { item?: unknown };
+      return Boolean(rec) && typeof rec.item === 'string';
+    })
+    .map((it) => ({ item: it.item, done: Boolean(it.done) }));
+}
+
+/** Parse any JSONB cell that may arrive as a string or an object. */
+export function parseJsonbArray(raw: unknown): Array<Record<string, unknown>> {
+  if (!raw) return [];
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((it): it is Record<string, unknown> => Boolean(it) && typeof it === 'object');
+}
+
+/** UTC-safe date math: resignationDate + noticeDays → LWD (UTC midnight). */
+export function addUtcDays(isoDate: string | Date, days: number): Date {
+  const base = new Date(isoDate);
+  const d = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate()));
+  d.setUTCDate(d.getUTCDate() + Math.max(0, Math.round(days)));
+  return d;
 }

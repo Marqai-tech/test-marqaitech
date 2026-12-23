@@ -13,6 +13,8 @@ import {
   validateSectionData,
   buildEmployeeWriteBack,
   buildEmployeeExtraWriteBack,
+  collectSectionFieldChanges,
+  type DependentWriteRow,
   type SectionValidationContext,
 } from '@/lib/onboarding-validation';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
@@ -335,6 +337,20 @@ export async function POST(request: Request) {
 
       const newVersion = (existing?.submissionVersion || 0) + 1;
 
+      // BUG_481 (sections part) — the previous SUBMITTED version's JSON, so
+      // the audit rows below only record fields that actually changed between
+      // two submissions (drafts never reach this point — the upsert below
+      // overwrites `existing.data`, so this must be captured first).
+      const previousVersionData: Record<string, unknown> | null = (() => {
+        if (!existing?.data) return null;
+        try {
+          const parsed: unknown = JSON.parse(existing.data);
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : null;
+        } catch { return null; }
+      })();
+
       // LIVE BUG (joiner stuck at final submit): only the DRAFT branch moved
       // the lifecycle forward. A joiner who fills every section and clicks
       // "Save & Continue" (action: 'submit') straight through NEVER passes
@@ -380,10 +396,32 @@ export async function POST(request: Request) {
       // BUG_378 — write the employee-entered values through to the Employee
       // record so they appear in My Profile immediately. HR-owned columns
       // are never touched here; the write-back only fills employee fields.
+      //
+      // BUG_475 — the 'family' section additionally returns a `dependents`
+      // op (rows for the Dependent table). It must be stripped before
+      // db.employee.update (Prisma rejects unknown arguments, P2009) and is
+      // synced below as delete-existing-then-recreate — the exact pattern the
+      // other row collections (Experience, skills) use. Only non-empty
+      // submissions carry the op, so rows HR added by hand survive a blank
+      // "no dependents" submission.
       try {
         const patch = buildEmployeeWriteBack(sectionKey, (data || {}) as Record<string, unknown>);
-        if (patch && Object.keys(patch).length) {
-          await db.employee.update({ where: { id: employee.id }, data: patch });
+        const { dependents: dependentsOp, ...employeePatch } = patch as Record<string, unknown> & { dependents?: unknown };
+        if (employeePatch && Object.keys(employeePatch).length) {
+          await db.employee.update({ where: { id: employee.id }, data: employeePatch });
+        }
+        if (sectionKey === 'family' && Array.isArray(dependentsOp) && dependentsOp.length > 0) {
+          const rows = dependentsOp as DependentWriteRow[];
+          await db.dependent.deleteMany({ where: { employeeId: employee.id } });
+          await db.dependent.createMany({
+            data: rows.map((d) => ({
+              employeeId: employee.id,
+              name: d.name,
+              relation: d.relation,
+              dateOfBirth: d.dateOfBirth,
+              gender: d.gender,
+            })),
+          });
         }
       } catch (e) {
         // Non-fatal: the section JSON is the source of truth for the wizard.
@@ -418,6 +456,42 @@ export async function POST(request: Request) {
         targetEmployeeId: employee.id,
         section: sectionKey,
       });
+
+      // BUG_481 (sections part) — field-level audit trail on every submission:
+      // one EMPLOYEE_PROFILE_FIELD_UPDATED row per field whose value changed
+      // vs the previous submitted version of this section. The section-level
+      // row above is kept as-is. Capped at 40 rows per submission so a
+      // runaway payload cannot flood the AuditLog (overflow is summarised in
+      // the section-level details).
+      try {
+        const changedFields = collectSectionFieldChanges(previousVersionData, (data || {}) as Record<string, unknown>, 40);
+        for (const ch of changedFields) {
+          await writeAuditLog(db, {
+            userId: auth.userId,
+            action: 'EMPLOYEE_PROFILE_FIELD_UPDATED',
+            module: 'employees',
+            details: `${sectionName}: "${ch.label}" changed on submission (v${newVersion})`,
+            targetEmployeeId: employee.id,
+            section: sectionKey,
+            fieldName: ch.field,
+            oldValue: ch.oldValue,
+            newValue: ch.newValue,
+          });
+        }
+        if (changedFields.length >= 40) {
+          await writeAuditLog(db, {
+            userId: auth.userId,
+            action: 'EMPLOYEE_PROFILE_FIELD_UPDATED',
+            module: 'employees',
+            details: `${sectionName}: 40+ fields changed on submission (v${newVersion}) — field rows capped`,
+            targetEmployeeId: employee.id,
+            section: sectionKey,
+          });
+        }
+      } catch (e) {
+        // Non-fatal: the submission itself is already recorded above.
+        console.warn('[onboarding-portal/sections POST] field audit skipped:', e instanceof Error ? e.message : e);
+      }
 
       return NextResponse.json({ ok: true, status, message: 'Section submitted for verification' });
     }

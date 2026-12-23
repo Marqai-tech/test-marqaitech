@@ -8,7 +8,10 @@ import {
 import '../portal-me-styles.css';
 import '../portal-styles.css';
 
-const SRC_TONE: Record<string, string> = { 'HR Admin edit': 'blue', 'Bulk Import': 'purple', 'Update Request': 'green', 'Self Service': 'green', 'Onboarding Tracker': 'amber', Manual: 'blue', System: 'gray' };
+// BUG_481 — source values now include 'Onboarding', 'Employee', 'HR' and
+// 'Lifecycle' (the audit API maps unmapped system actions to 'System' too);
+// the badge prints the raw value, these entries only pick the tone.
+const SRC_TONE: Record<string, string> = { 'HR Admin edit': 'blue', 'Bulk Import': 'purple', 'Update Request': 'green', 'Self Service': 'green', 'Onboarding Tracker': 'amber', 'Onboarding': 'amber', 'Employee': 'green', 'HR': 'blue', 'Lifecycle': 'purple', Manual: 'blue', System: 'gray' };
 // BUG_451 — approval status as shown in the Status column (raw keys → words)
 const STATUS_TONE: Record<string, string> = { applied: 'blue', approved: 'green', rejected: 'red', withdrawn: 'gray', cancelled: 'gray', pending: 'amber', needs_correction: 'red' };
 // BUG_383 — a missing old / new value reads "Not provided" (never '—').

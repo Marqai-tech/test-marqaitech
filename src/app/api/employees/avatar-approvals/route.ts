@@ -38,16 +38,32 @@ export async function GET(request: NextRequest) {
 
     const privileged = canEditEmployeeRecords(typeof decoded.role === 'string' ? decoded.role : String((decoded as { role?: unknown }).role || ''));
 
-    const pending = await db.$queryRawUnsafe(
-      `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."email", e."avatarPending",
+    // BUG_480 — the pending queue was returned tenant-wide UNCONDITIONALLY,
+    // while every other list endpoint collapses to the caller's own rows for
+    // non-privileged users — that mismatch made the reviewer page's Photos
+    // tab read "All 0 but Photos 1" for an employee. Privileged callers keep
+    // the tenant-wide queue; everyone else only ever sees their OWN pending
+    // photo (resolved by the userId on their Employee row).
+    const selectSql = `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."email", e."avatarPending",
               e."avatarPendingAt", e."avatar", d."name" AS "departmentName", des."title" AS "designationTitle"
        FROM "Employee" e
        LEFT JOIN "Department" d ON d."id" = e."departmentId"
        LEFT JOIN "Designation" des ON des."id" = e."designationId"
-       WHERE e."avatarPending" IS NOT NULL AND e.status = 'active'
+       WHERE e."avatarPending" IS NOT NULL AND e.status = 'active'`;
+    const pending = privileged
+      ? await db.$queryRawUnsafe(
+          `${selectSql}
        ORDER BY e."avatarPendingAt" DESC NULLS LAST
        LIMIT 200`,
-    ).catch(() => []) as Array<Record<string, unknown>>;
+        ).catch(() => []) as Array<Record<string, unknown>>
+      : decoded.userId
+        ? await db.$queryRawUnsafe(
+            `${selectSql} AND e."userId" = $1
+       ORDER BY e."avatarPendingAt" DESC NULLS LAST
+       LIMIT 200`,
+            String(decoded.userId),
+          ).catch(() => []) as Array<Record<string, unknown>>
+        : [] as Array<Record<string, unknown>>;
 
     let mine: Record<string, unknown> | null = null;
     if (!privileged && decoded.userId) {

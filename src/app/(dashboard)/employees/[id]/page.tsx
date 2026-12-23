@@ -8,6 +8,13 @@ import {
   useCompanyOptionsWithIds, useEmployeeOptions, useRoles,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
+// BUG_475 — the shared onboarding document-slot spec + section-data helpers
+// drive the Documents tab summary (same numbers the ESS dashboard shows).
+import {
+  bankSalaryAccountNotCreated,
+  experiencedFromSectionData,
+  summarizeRequiredDocumentSlots,
+} from '@/lib/onboarding-validation';
 import '../emp-styles.css';
 import '../emp-me-styles.css';
 
@@ -50,6 +57,19 @@ function empStatusLabel(v: any): string {
 function prettyKey(v: any): string {
   if (v === undefined || v === null || String(v).trim() === '') return '—';
   return String(v).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase());
+}
+
+// BUG_475 — a dependent row from either source the Family & Dependents block
+// reads: the Dependent table (emp.dependents) or the onboarding family
+// section JSON (name/relation/gender/dob keys as typed in the wizard).
+interface DependentLike {
+  name?: unknown;
+  relation?: unknown;
+  relationship?: unknown;
+  gender?: unknown;
+  dateOfBirth?: unknown;
+  dob?: unknown;
+  occupation?: unknown;
 }
 
 // Field-Value display component
@@ -369,6 +389,22 @@ export default function EmployeeDetailPage() {
     label: `${`${e.firstName || ''} ${e.lastName || ''}`.trim()}${e.employeeId ? ` · ${e.employeeId}` : ''}`,
   })).filter((o: any) => o.label.trim() && o.label !== ' ·');
   const changedCount = Object.keys(buildPayload).length;
+
+  // BUG_475 — onboarding section JSON lookup (family / experience / bank)
+  // for the Contact & Family and Documents tabs below.
+  const profileSectionData = (key: string): Record<string, unknown> | null => {
+    const sec = (emp.profileSections || []).find((x: { sectionKey?: string }) => x.sectionKey === key);
+    const d: unknown = sec?.data;
+    return d && typeof d === 'object' && !Array.isArray(d) ? d as Record<string, unknown> : null;
+  };
+  // Documents tab summary — same slot spec the ESS dashboard uses.
+  const docSlotSummary = summarizeRequiredDocumentSlots(
+    Array.isArray(emp.documents) ? emp.documents : [],
+    {
+      experienced: experiencedFromSectionData(profileSectionData('experience')),
+      salaryAccountNotCreated: bankSalaryAccountNotCreated(profileSectionData('bank')),
+    },
+  );
 
   return (
     <div className="content-in">
@@ -696,7 +732,10 @@ export default function EmployeeDetailPage() {
         const sec = (emp.profileSections || []).find((x: { sectionKey?: string }) => x.sectionKey === 'overseas')?.data || {};
         const passportNumber = emp.passportNumber || sec.passportNumber || '—';
         const validUntil = sec.passportValidUntil || emp.passportExpiry;
-        const holds = (sec.holdsPassport === 'Yes') || !!emp.passportNumber || !!sec.passportNumber;
+        // BUG_475 — the Employee columns (passportNumber / passportExpiry) and
+        // the section JSON are merged; either source proving a passport means
+        // the detail fields render.
+        const holds = (sec.holdsPassport === 'Yes') || !!emp.passportNumber || !!sec.passportNumber || !!emp.passportExpiry;
         return (
           <PS icon="globe" title="Overseas Details" locked={!canEdit} onEdit={handleEdit} sub="Optional — passport, visa and work permit">
             {holds ? (
@@ -735,26 +774,73 @@ export default function EmployeeDetailPage() {
               ['Personal Email', emp.personalEmail || '—'],
               ['Mobile Number', emp.phone || '—'],
               ['Alternate Mobile', emp.alternatePhone || '—'],
-              ['Current Address', emp.currentAddress || emp.address || '—'],
-              ['City', emp.currentCity || emp.city || '—'],
-              ['State', emp.currentState || emp.state || '—'],
-              ['PIN Code', emp.currentZipCode || emp.zipCode || '—'],
+              // BUG_475 — Permanent (emp.address, written back from the
+              // onboarding Address section) and Current (emp.currentAddress)
+              // are separate rows; the old view merged current||permanent so
+              // the permanent address was invisible whenever a current one
+              // existed.
+              ['Permanent Address', emp.address || '—'],
+              ['Current Address', emp.currentAddress || '—'],
+              ['Permanent City', emp.city || '—'],
+              ['Permanent State', emp.state || '—'],
+              ['Permanent PIN Code', emp.zipCode || '—'],
+              ['Current City', emp.currentCity || '—'],
+              ['Current State', emp.currentState || '—'],
+              ['Current PIN Code', emp.currentZipCode || '—'],
               ['Country', emp.country || 'India'],
               ['Emergency Contact Name', emp.emergencyContactName || '—'],
               ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
               ['Emergency Contact Relation', emp.emergencyContactRelation || '—'],
             ]}
           />
-          {/* Family members captured in the onboarding wizard (Dependents rows) —
-              previously invisible on the HR side entirely. */}
-          <PS icon="users" title="Family & Dependents" cols={2} locked={!canEdit}
-            fields={((Array.isArray(emp.dependents) && emp.dependents.length) ? emp.dependents : [{ name: null }]).slice(0, 8).map((d: any, i: number) => [
-              d?.name ? `Dependent ${i + 1}` : 'Dependent 1',
-              d?.name
-                ? [d.name, d.relation, d.gender, d.dateOfBirth ? fmtDate(d.dateOfBirth) : null].filter(Boolean).join(' · ')
-                : '—',
-            ]) as any}
-          />
+          {/* Family members — the Dependent table first (BUG_475 write-back
+              keeps it in sync with the onboarding family section), falling
+              back to the section JSON when the rows have not been synced yet
+              (existing joiners submitted before the write-back existed).
+              Never a placeholder "Dependent 1 —" row. */}
+          <PS icon="users" title="Family & Dependents" locked={!canEdit}
+            sub="From the onboarding Family section and the employee record">
+            {(() => {
+              const depRows: Array<{ name: string; relation: string; gender: string; dob: string; occupation: string }> = [];
+              const pushDep = (d: DependentLike) => {
+                const nm = String(d?.name ?? '').trim();
+                if (!nm) return;
+                const dobRaw = d.dateOfBirth ?? d.dob;
+                depRows.push({
+                  name: nm,
+                  relation: String(d.relation ?? d.relationship ?? '').trim() || '—',
+                  gender: String(d.gender ?? '').trim() || '—',
+                  dob: dobRaw ? fmtDate(dobRaw as string) : '—',
+                  occupation: String(d.occupation ?? '').trim() || '—',
+                });
+              };
+              if (Array.isArray(emp.dependents) && emp.dependents.length) {
+                (emp.dependents as unknown as DependentLike[]).forEach(pushDep);
+              } else {
+                const fam = profileSectionData('family');
+                const deps = fam && Array.isArray(fam.dependents) ? fam.dependents : [];
+                (deps as DependentLike[]).forEach(pushDep);
+              }
+              if (depRows.length === 0) {
+                return (
+                  <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No dependents added. Anything recorded in the onboarding Family section or by HR appears here.</div></div>
+                );
+              }
+              return (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {depRows.map((d, i) => (
+                    <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <b style={{ fontSize: 13 }}>{d.name}</b>
+                        <div className="muted xs">{[d.relation !== '—' ? d.relation : null, d.gender !== '—' ? d.gender : null, d.occupation !== '—' ? d.occupation : null].filter(Boolean).join(' · ') || '—'}</div>
+                      </div>
+                      <span className="xs">DOB {d.dob}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </PS>
         </>
       )}
 
@@ -826,7 +912,9 @@ export default function EmployeeDetailPage() {
 
       {/* ─── Documents tab ─── */}
       {tab === 'Documents' && (
-        <Card title="Documents" sub="Uploaded documents for this employee">
+        <Card title="Documents" sub={docSlotSummary.required > 0
+          ? `Uploaded documents for this employee · Required ${docSlotSummary.required} · Uploaded ${docSlotSummary.uploaded}`
+          : 'Uploaded documents for this employee'}>
           {(emp.documents && emp.documents.length > 0) ? (
             <div className="dcards">
               {(emp.documents as any[]).map((d: any) => (

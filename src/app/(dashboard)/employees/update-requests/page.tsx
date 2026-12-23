@@ -32,6 +32,17 @@ const CATEGORY_LABELS: Record<string, string> = {
 // BUG_383 — missing old / new values read "Not provided" (never '—').
 const MISSING = 'Not provided';
 
+// BUG_480 — reviewer page guard. This queue was reachable by direct URL for
+// every signed-in user (the nav now routes employees to
+// /my-profile/update-requests, but the deep link still landed here).
+// Same privileged-role pattern the update-requests API uses for scope=all
+// (plus 'manager', matching the notice-period tracker page).
+const PRIVILEGED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager'];
+// The photo Approve / Reject buttons mirror POST /api/employees/avatar-approvals,
+// which requires canEditEmployeeRecords — managers pass the page guard but
+// must not see review buttons for photos (their own pending photo shows there).
+const PHOTO_REVIEWER_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
+
 // BUG_409/410 — photo requests store the image itself in oldValue / newValue.
 function isPhotoRequest(r: { fieldName?: string | null }): boolean {
   return r.fieldName === 'profilePhoto';
@@ -107,6 +118,18 @@ function RedirectToProfileForm() {
 export default function UpdateRequestsPage() {
   const me = useAuthStore((s) => s.user);
   const myUserId = (me as { id?: string } | null)?.id || '';
+  // BUG_480 — role guard: employees landing on this reviewer URL directly are
+  // redirected to their own request list. The auth store resolves the role
+  // asynchronously (fetchUser) — never redirect on the loading state, or a
+  // privileged user would be bounced before their role arrives.
+  const router = useRouter();
+  const authLoading = useAuthStore((s) => s.isLoading);
+  const userRole = (me as { role?: string } | null)?.role || '';
+  const isPrivileged = PRIVILEGED_ROLES.includes(userRole);
+  const canReviewPhotos = PHOTO_REVIEWER_ROLES.includes(userRole);
+  useEffect(() => {
+    if (!authLoading && !isPrivileged) router.replace('/my-profile/update-requests');
+  }, [authLoading, isPrivileged, router]);
   // BUG_410/411 — deep links (?tab=photos, ?mode=new) are read at render time
   // (notification Review_Link) instead of a window.location effect.
   const searchParams = useSearchParams();
@@ -239,6 +262,22 @@ export default function UpdateRequestsPage() {
     } catch (e: any) { toast(`Error: ${e.message}`, 'red'); } finally { setActing(false); }
   };
 
+  // BUG_480 — non-privileged viewers (and the pre-hydration render) see a
+  // neutral placeholder with no reviewer copy. The redirect fires once the
+  // session role has resolved (guard effect above).
+  if (!isPrivileged) {
+    return (
+      <div className="content-in">
+        <Card>
+          <div style={{ padding: 40, textAlign: 'center', color: '#64748b' }}>
+            <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />
+            Redirecting to your requests…
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
   return (
     <div className="content-in">
       <PageHeader icon="inbox" title="Update Requests" sub="Review employee profile change requests — approve, reject or send back with comments"
@@ -284,10 +323,15 @@ export default function UpdateRequestsPage() {
                           </div>
                         </div>
                         <div className="muted xs" style={{ marginBottom: 10 }}>Submitted {fmtDate(p.submittedAt)} · {p.email || '—'}</div>
-                        <div className="row g8">
-                          <Btn icon="x" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'reject')}>Reject</Btn>
-                          <Btn variant="primary" icon="check" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'approve')}>{photoActing === `${p.employeeId}:approve` ? 'Approving…' : 'Approve photo'}</Btn>
-                        </div>
+                        {/* BUG_480 — review buttons only for roles the avatar-approvals
+                            POST accepts; the scoped queue can surface the viewer's own
+                            pending photo (e.g. a manager), and POST would 403 for them. */}
+                        {canReviewPhotos && (
+                          <div className="row g8">
+                            <Btn icon="x" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'reject')}>Reject</Btn>
+                            <Btn variant="primary" icon="check" disabled={!!photoActing} onClick={() => reviewPhoto(p.employeeId, 'approve')}>{photoActing === `${p.employeeId}:approve` ? 'Approving…' : 'Approve photo'}</Btn>
+                          </div>
+                        )}
                       </Card>
                     ))}
                   </div>

@@ -1,9 +1,26 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle, raw SQL rows and lifecycle JSON payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
-import { getEmpModuleRules, empDenyReason, probationForType } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
+import type { ProbationNoticeSection } from '@/lib/employee-module-defaults';
+import {
+  computeNoticeDays,
+  addUtcDays,
+  defaultExitChecklist,
+  parseJsonbArray,
+  parseExitChecklist,
+} from '@/lib/notice-period';
+
+/** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
+type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
+
+/** Roles allowed to list resignation requests for the whole tenant. */
+const LIST_PRIVILEGED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
+/** Roles allowed to file a resignation on behalf of another employee. */
+const RESIGNATION_ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
 function corsHeaders() {
   return {
@@ -24,10 +41,18 @@ export async function OPTIONS() {
  * (auto-created via inline schema-sync on first call).
  *
  * Query params:
- *   ?employeeId=<id>
+ *   ?employeeId=<id>     filter by employee (privileged roles only)
  *   ?status=<status>
  *   ?page=<n>
  *   ?limit=<n>
+ *   ?scope=mine          only the caller's own requests (+ workflowTiers)
+ *   ?preview=1&resignationDate=YYYY-MM-DD
+ *                        BUG_486 — server-side notice computation preview:
+ *                        returns { noticeDays, lastWorkingDay, buyoutAllowed,
+ *                        earlyReleaseAllowed } for the caller (admins may
+ *                        target another employee via &employeeId=).
+ *
+ * Unprivileged roles always get their own rows only (no tenant-wide leak).
  */
 export async function GET(request: Request) {
   const db = await getDb(request);
@@ -37,11 +62,70 @@ export async function GET(request: Request) {
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
 
+    const role = String(decoded.role ?? '');
+    const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
+
+    // ─── Employee Module rules — Probation & Notice config (BUG_486) ───
+    let pnSection: ProbationNoticeSection | null = null;
+    try {
+      const rules = await getEmpModuleRules(db as unknown as EmpRulesDb, tenantId || null);
+      pnSection = rules.probationNotice;
+    } catch (rulesErr) {
+      console.warn('[Resignation GET] employee-module rules load failed (non-fatal):', rulesErr);
+    }
+    const buyoutAllowed = pnSection ? pnSection.buyout !== false : true;
+    const earlyReleaseAllowed = pnSection ? pnSection.earlyRelease !== false : true;
+
     const { searchParams } = new URL(request.url);
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '20');
-    const employeeId = searchParams.get('employeeId');
-    const status = searchParams.get('status');
+
+    // ─── ?preview=1 — server-side notice computation for the caller ───
+    if (searchParams.get('preview') === '1') {
+      const resignationDate = searchParams.get('resignationDate') || '';
+      const parsedDate = new Date(resignationDate);
+      if (!resignationDate || isNaN(parsedDate.getTime())) {
+        return NextResponse.json(
+          { error: 'A valid resignationDate (YYYY-MM-DD) is required for preview.' },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+      let targetEmployeeId = searchParams.get('employeeId') || '';
+      if (!RESIGNATION_ADMIN_ROLES.includes(role) || !targetEmployeeId) {
+        const ownRows = await db.$queryRawUnsafe(
+          `SELECT "id" FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
+          decoded.userId,
+        ) as Array<{ id: string }>;
+        targetEmployeeId = ownRows?.[0]?.id || '';
+      }
+      if (!targetEmployeeId) {
+        return NextResponse.json(
+          { error: 'No employee record is linked to your account.' },
+          { status: 404, headers: corsHeaders() }
+        );
+      }
+      const emp = await db.employee.findUnique({
+        where: { id: targetEmployeeId },
+        select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true },
+      }).catch(() => null);
+      const noticeDays = computeNoticeDays({
+        employmentType: emp?.employeeType,
+        employeeStatus: emp?.employeeStatus,
+        isManagement: emp?.isManagement,
+        noticePeriodDays: emp?.noticePeriodDays,
+        config: pnSection,
+      });
+      const lastWorkingDay = addUtcDays(parsedDate, noticeDays);
+      return NextResponse.json(
+        {
+          preview: {
+            noticeDays,
+            lastWorkingDay: lastWorkingDay.toISOString(),
+            buyoutAllowed,
+            earlyReleaseAllowed,
+          },
+        },
+        { headers: corsHeaders() }
+      );
+    }
 
     // ─── Inline schema-sync for Resignation table ───
     try {
@@ -55,6 +139,11 @@ export async function GET(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalPhone" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "attachmentName" TEXT`,
+        // BUG_486 — notice buyout / early release / exit checklist / withdrawal reason
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -62,6 +151,33 @@ export async function GET(request: Request) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
       }
     } catch { /* non-fatal */ }
+
+    const page = parseInt(searchParams.get('page') || '1');
+    const limit = parseInt(searchParams.get('limit') || '20');
+    const scopeMine = searchParams.get('scope') === 'mine';
+
+    // ─── Scope enforcement (BUG_486 / requirement 5): non-privileged roles
+    // always see only their own requests; ?scope=mine pins the caller. ───
+    let employeeId = searchParams.get('employeeId');
+    if (scopeMine || !LIST_PRIVILEGED_ROLES.includes(role)) {
+      const ownRows = await db.$queryRawUnsafe(
+        `SELECT "id" FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
+        decoded.userId,
+      ) as Array<{ id: string }>;
+      const ownId = ownRows?.[0]?.id || '';
+      if (!ownId) {
+        const emptyBody: Record<string, unknown> = {
+          resignations: [],
+          pagination: { page, limit, total: 0, totalPages: 0 },
+          config: { buyoutAllowed, earlyReleaseAllowed, withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval' },
+        };
+        if (scopeMine) emptyBody.workflowTiers = [];
+        return NextResponse.json(emptyBody, { headers: corsHeaders() });
+      }
+      employeeId = ownId;
+    }
+
+    const status = searchParams.get('status');
 
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -80,13 +196,13 @@ export async function GET(request: Request) {
       const countRows = await db.$queryRawUnsafe(
         `SELECT COUNT(*)::int AS count FROM "Resignation" r ${whereClause}`,
         ...params,
-      ) as any[];
+      ) as Array<{ count: number }>;
       total = countRows?.[0]?.count || 0;
     } catch (err) {
       console.error('[Resignation GET] count failed:', err);
     }
 
-    let rows: any[] = [];
+    let rows: Array<Record<string, unknown>> = [];
     try {
       const offset = (page - 1) * limit;
       const queryParams = [...params, limit, offset];
@@ -105,7 +221,7 @@ export async function GET(request: Request) {
          ORDER BY r."createdAt" DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         ...queryParams,
-      ) as any[];
+      ) as Array<Record<string, unknown>>;
     } catch (err) {
       console.error('[Resignation GET] query failed:', err);
       return NextResponse.json({
@@ -114,7 +230,44 @@ export async function GET(request: Request) {
       }, { headers: corsHeaders() });
     }
 
-    const resignations = rows.map((r: any) => ({
+    interface RawRow {
+      id: string;
+      employeeId: string;
+      employeeName: string | null;
+      employeeCode: string | null;
+      department: string | null;
+      designation: string | null;
+      empFirstName: string | null;
+      empLastName: string | null;
+      empCode: string | null;
+      deptName: string | null;
+      desgTitle: string | null;
+      resignationDate: string | null;
+      lastWorkingDate: string | null;
+      reasonCategory: string | null;
+      detailedReason: string | null;
+      noticePeriodDays: number | null;
+      isNoticePeriodWaived: boolean | null;
+      waiverReason: string | null;
+      handoverPlan: string | null;
+      pendingTasks: string | null;
+      status: string;
+      rejectionReason: string | null;
+      decisionDate: string | null;
+      surveyAnswers: unknown;
+      approvalHistory: unknown;
+      exitChecklist: unknown;
+      buyoutDays: number | null;
+      earlyRelease: boolean | null;
+      withdrawalReason: string | null;
+      personalEmail: string | null;
+      personalPhone: string | null;
+      attachmentName: string | null;
+      createdAt: string;
+      updatedAt: string;
+    }
+
+    const resignations = (rows as unknown as RawRow[]).map((r) => ({
       id: r.id,
       employeeId: r.employeeId,
       employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
@@ -133,7 +286,12 @@ export async function GET(request: Request) {
       status: r.status,
       rejectionReason: r.rejectionReason || null,
       decisionDate: r.decisionDate || null,
-      surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(r.surveyAnswers) : null; } catch { return null; } })(),
+      surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
+      approvalHistory: parseJsonbArray(r.approvalHistory),
+      exitChecklist: parseExitChecklist(r.exitChecklist),
+      buyoutDays: r.buyoutDays ?? null,
+      earlyRelease: Boolean(r.earlyRelease),
+      withdrawalReason: r.withdrawalReason || null,
       personalEmail: r.personalEmail || null,
       personalPhone: r.personalPhone || null,
       attachmentName: r.attachmentName || null,
@@ -141,10 +299,29 @@ export async function GET(request: Request) {
       updatedAt: r.updatedAt,
     }));
 
-    return NextResponse.json(
-      { resignations, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } },
-      { headers: corsHeaders() }
-    );
+    const body: Record<string, unknown> = {
+      resignations,
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+      config: { buyoutAllowed, earlyReleaseAllowed, withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval' },
+    };
+
+    // BUG_484 — the ESS status timeline needs the configured tier names.
+    if (scopeMine) {
+      let workflowTiers: string[] = [];
+      try {
+        const cfg = await db.employeeWorkflowConfig.findFirst({
+          where: { tenantId, workflowType: 'resignation', isActive: true },
+        });
+        if (cfg?.config) {
+          const parsed = JSON.parse(cfg.config) as { tiers?: Array<{ approverName?: string; approverType: string }> };
+          workflowTiers = (parsed.tiers || []).map((t) => t.approverName || t.approverType);
+        }
+      } catch { /* fall through to defaults */ }
+      if (!workflowTiers.length) workflowTiers = ['Reporting Manager', 'HR Review'];
+      body.workflowTiers = workflowTiers;
+    }
+
+    return NextResponse.json(body, { headers: corsHeaders() });
   } catch (error) {
     console.error('Get resignations error:', error);
     return NextResponse.json(
@@ -181,17 +358,15 @@ export async function POST(request: Request) {
       enabled: true, defaultNoticePeriodDays: 60, approvalRoles: ['tenant_admin', 'ceo', 'admin'], notifyReportingManager: true,
     });
     if (!lifecycle.enabled) return NextResponse.json({ error: 'Resignation requests are disabled in Employee Settings' }, { status: 409, headers: corsHeaders() });
-    let {
-      employeeId,
+    let { employeeId, lastWorkingDate } = body;
+    const {
       employeeName,
       employeeCode,
       department,
       designation,
       resignationDate,
-      lastWorkingDate,
       reasonCategory,
       detailedReason,
-      noticePeriodDays,
       isNoticePeriodWaived,
       waiverReason,
       handoverPlan,
@@ -223,20 +398,43 @@ export async function POST(request: Request) {
     // ─── Employee Module rules (Probation & Notice settings — DB-backed) ───
     // Access matrix: "Resignation / Exit" → Create; notice period defaults
     // come from the type-specific rows configured on Probation & Notice.
+    // BUG_486: the notice days now honor the FULL config — managersNotice for
+    // management-designated staff, noticeInProbation for employees in
+    // probation, noticeAfter otherwise — instead of noticeAfter only.
+    let resRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
     try {
-      const resTenantId = String((decoded as any).tenantId ?? '');
+      const resTenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
       if (resTenantId) {
-        const resRules = await getEmpModuleRules(db as any, resTenantId);
+        resRules = await getEmpModuleRules(db as unknown as EmpRulesDb, resTenantId);
         const resDeny = empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
         if (resDeny) return NextResponse.json({ error: resDeny }, { status: 403, headers: corsHeaders() });
-        if (!noticePeriodDays) {
-          const resEmp = await db.employee.findUnique({ where: { id: employeeId }, select: { employeeType: true } }).catch(() => null);
-          const noticeRow = probationForType(resRules.probationNotice, resEmp?.employeeType);
-          if (noticeRow && noticeRow.noticeAfter > 0) noticePeriodDays = noticeRow.noticeAfter;
-        }
       }
     } catch (resRulesErr) {
       console.warn('[Resignation POST] employee-module rules check failed (non-fatal):', resRulesErr);
+    }
+
+    // Employee context for the config-driven notice computation
+    const resEmp = await db.employee.findUnique({
+      where: { id: employeeId },
+      select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true },
+    }).catch(() => null);
+    // Config is authoritative; an explicit per-employee override
+    // (Employee.noticePeriodDays) wins only when actually set on the record.
+    // A noticePeriodDays value sent from the client is ignored.
+    const computedNoticeDays = computeNoticeDays({
+      employmentType: resEmp?.employeeType,
+      employeeStatus: resEmp?.employeeStatus,
+      isManagement: resEmp?.isManagement,
+      noticePeriodDays: resEmp?.noticePeriodDays,
+      config: resRules?.probationNotice ?? null,
+    });
+    const buyoutAllowed = resRules?.probationNotice ? resRules.probationNotice.buyout !== false : true;
+    const earlyReleaseAllowed = resRules?.probationNotice ? resRules.probationNotice.earlyRelease !== false : true;
+
+    // BUG_486: when no LWD was supplied, derive it from the computed notice
+    // period (LWD = resignationDate + noticeDays) instead of storing null.
+    if (!lastWorkingDate && resignationDate) {
+      lastWorkingDate = addUtcDays(String(resignationDate), computedNoticeDays).toISOString();
     }
 
     // ─── Task 65: Server-side Last Working Date validation ───
@@ -263,6 +461,11 @@ export async function POST(request: Request) {
     try {
       const syncStatements = [
         `CREATE TABLE IF NOT EXISTS "Resignation" ("id" TEXT NOT NULL, "employeeId" TEXT NOT NULL, "employeeName" TEXT, "employeeCode" TEXT, "department" TEXT, "designation" TEXT, "resignationDate" TIMESTAMP(3), "lastWorkingDate" TIMESTAMP(3), "reasonCategory" TEXT, "detailedReason" TEXT, "noticePeriodDays" INTEGER, "isNoticePeriodWaived" BOOLEAN NOT NULL DEFAULT false, "waiverReason" TEXT, "handoverPlan" TEXT, "pendingTasks" TEXT, "status" TEXT NOT NULL DEFAULT 'pending', "submittedById" TEXT, "approvedById" TEXT, "approvedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), CONSTRAINT "Resignation_pkey" PRIMARY KEY ("id"))`,
+        // BUG_486 — notice buyout / early release / exit checklist / withdrawal reason
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -273,6 +476,12 @@ export async function POST(request: Request) {
 
     const resignationId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const submittedById = decoded.userId as string;
+    // Function-scope bindings — the notification blocks below reference these
+    // from sibling scopes (previously they were block-scoped inside the first
+    // notification try-block, which threw at runtime and silently skipped the
+    // multi-channel dispatch + the employee confirmation notification).
+    const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
+    const empName = employeeName || 'an employee';
 
     // Insert the resignation record
     const activeRows = await db.$queryRawUnsafe(
@@ -287,9 +496,9 @@ export async function POST(request: Request) {
             "resignationDate", "lastWorkingDate", "reasonCategory", "detailedReason",
             "noticePeriodDays", "isNoticePeriodWaived", "waiverReason",
             "handoverPlan", "pendingTasks", "status", "submittedById", "createdAt", "updatedAt",
-            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName")
+            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist")
          VALUES
-           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20)`,
+           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb)`,
         resignationId,
         employeeId,
         employeeName || null,
@@ -300,7 +509,7 @@ export async function POST(request: Request) {
         lastWorkingDate ? new Date(lastWorkingDate) : null,
         reasonCategory || null,
         cleanDetailedReason || null,
-        Number(noticePeriodDays) || lifecycle.defaultNoticePeriodDays,
+        Number(computedNoticeDays) || lifecycle.defaultNoticePeriodDays,
         Boolean(isNoticePeriodWaived),
         cleanWaiverReason || null,
         cleanHandoverPlan || null,
@@ -310,6 +519,8 @@ export async function POST(request: Request) {
         body.personalEmail || null,
         body.personalPhone || null,
         body.attachmentName || null,
+        // BUG_485: seed the Clearance & Handover checklist on every separation
+        JSON.stringify(defaultExitChecklist()),
       );
     } catch (insertErr) {
       console.error('[Resignation POST] insert failed:', insertErr);
@@ -321,7 +532,6 @@ export async function POST(request: Request) {
 
     // Send notifications to HR/Admin users + Reporting Manager + Employee
     try {
-      const tenantId = (decoded as any).tenantId;
       if (tenantId) {
         // 1. Notify HR/Admin users
         const adminUsers = await db.user.findMany({
@@ -333,7 +543,6 @@ export async function POST(request: Request) {
           select: { id: true },
         }).catch(() => []);
 
-        const empName = employeeName || 'an employee';
         for (const admin of adminUsers) {
           await createNotification({
             tenantId,
@@ -442,7 +651,11 @@ export async function POST(request: Request) {
           employeeName: employeeName || '',
           employeeCode: employeeCode || '',
           resignationDate,
-          lastWorkingDate,
+          lastWorkingDate: lastWorkingDate || null,
+          // BUG_486 — server-computed notice period + policy flags in the response
+          noticeDays: Number(computedNoticeDays) || lifecycle.defaultNoticePeriodDays,
+          buyoutAllowed,
+          earlyReleaseAllowed,
           reasonCategory,
           detailedReason,
           status: 'pending',

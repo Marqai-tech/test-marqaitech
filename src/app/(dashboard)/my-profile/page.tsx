@@ -81,6 +81,29 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, fields, children }: an
 }
 
 const dash = '—';
+
+// BUG_492 — shape of the probation outcome payload returned by /api/my-profile
+interface ProbationOutcomePayload {
+  status: string;
+  outcome: string;
+  effectiveDate: string | null;
+  probationStart: string | null;
+  probationEnd: string | null;
+  probationPeriod: number;
+  ratings: { criterion: string; score: number }[];
+  averageScore: number;
+  strengths: string | null;
+  improvements: string | null;
+  confirmedOn: string | null;
+}
+
+function probationOutcomeBadge(outcome: string): { label: string; tone: 'green' | 'purple' | 'red' } {
+  const o = String(outcome || '').toLowerCase();
+  if (o === 'extend') return { label: 'Extended', tone: 'purple' };
+  if (['rejected', 'terminate', 'terminated'].includes(o)) return { label: 'Terminated', tone: 'red' };
+  return { label: 'Confirmed', tone: 'green' };
+}
+
 function fmtD(v: any): string {
   if (!v) return dash;
   const d = new Date(v);
@@ -312,7 +335,8 @@ export default function MyProfilePage() {
         {tab === 'Job & Employment' && (
           <JobTab me={me} name={name} desig={desig} dept={dept} empId={empId} doj={doj} mgr={mgr} branch={branch}
             mappings={me.companyMappings || []}
-            dotted={data.dottedManagers || []} reports={data.directReports || []} approvers={data.approvers || []} />
+            dotted={data.dottedManagers || []} reports={data.directReports || []} approvers={data.approvers || []}
+            probation={(data.probation as ProbationOutcomePayload | null) || null} />
         )}
         {tab === 'Contact & Address' && (
           <ContactTab me={me} addressSec={addressSec} setEdit={setEdit} />
@@ -510,7 +534,7 @@ function PersonalTab({ me, personalSec, setEdit }: any) {
   );
 }
 
-function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, reports, approvers }: any) {
+function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, reports, approvers, probation }: any) {
   const isProbation = String(me.employeeStatus || '').toLowerCase() === 'probation';
   return (
     <div className="pf-grid">
@@ -540,7 +564,43 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
           ['Probation', isProbation ? 'In probation' : me.employeeStatus ? empStatusLabel(me.employeeStatus) : dash, 'lock'],
           ['Contract type', empTypeLabel(me.employeeType), 'lock'],
           ['Source of hire', me.sourceOfHire || dash, 'lock'],
-        ]} />
+        ]}>
+          {/* BUG_492 — finalized probation outcome with the evaluation ratings */}
+          {probation && (
+            <div style={{ marginTop: 10, border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'grid', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <b style={{ fontSize: 13 }}>Probation outcome</b>
+                <Badge tone={probationOutcomeBadge(probation.outcome).tone}>{probationOutcomeBadge(probation.outcome).label}</Badge>
+              </div>
+              <div className="muted xs">
+                {probation.effectiveDate ? <>Effective {fmtD(probation.effectiveDate)}</> : null}
+                {probation.confirmedOn ? <> · Confirmed on {fmtD(probation.confirmedOn)}</> : null}
+                {probation.probationPeriod ? <> · Period {probation.probationPeriod} month{probation.probationPeriod !== 1 ? 's' : ''}</> : null}
+                {probation.probationEnd ? <> · Ended {fmtD(probation.probationEnd)}</> : null}
+              </div>
+              {Array.isArray(probation.ratings) && probation.ratings.length > 0 && (
+                <div style={{ display: 'grid', gap: 4 }}>
+                  {probation.ratings.map((r, i) => (
+                    <div key={`${r.criterion}-${i}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                      <span>{r.criterion}</span>
+                      <b>{r.score}/5</b>
+                    </div>
+                  ))}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, borderTop: '1px solid var(--bd2)', paddingTop: 4 }}>
+                    <span className="muted">Average</span>
+                    <b>{probation.averageScore || '—'}/5</b>
+                  </div>
+                </div>
+              )}
+              {probation.strengths && (
+                <div style={{ fontSize: 12.5 }}><b>Strengths: </b><span className="muted">{probation.strengths}</span></div>
+              )}
+              {probation.improvements && (
+                <div style={{ fontSize: 12.5 }}><b>Areas of improvement: </b><span className="muted">{probation.improvements}</span></div>
+              )}
+            </div>
+          )}
+        </PS>
       </div>
       <div className="pf-col">
         {/* BUG_370 — company mapping */}

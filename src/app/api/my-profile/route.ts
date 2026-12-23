@@ -254,6 +254,49 @@ export async function GET(request: Request) {
       }));
     } catch { /* documents optional */ }
 
+    // ── Probation outcome (BUG_492) — the employee sees their own finalized
+    // probation review (status completed/approved only) with the decision,
+    // dates, per-criterion ratings and evaluation notes. Pending or rejected
+    // workflow states are never exposed here. ──
+    let probation: Record<string, unknown> | null = null;
+    try {
+      const { parseProbationData, sanitizeProbationRatings, averageProbationRating } = await import('@/lib/probation-workflow');
+      const review = await (db as any).performanceReview.findFirst({
+        where: { employeeId: emp.id, reviewCycle: 'Probation', status: { in: ['completed', 'approved'] } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (review) {
+        const pd = parseProbationData(review.comments);
+        const ratings = sanitizeProbationRatings(pd.ratings);
+        const startIso = pd.probationStartDate
+          || (emp.dateOfJoining ? new Date(emp.dateOfJoining).toISOString() : null);
+        let endIso: string | null = null;
+        if (startIso && (Number(pd.probationPeriod) || 0) > 0) {
+          try {
+            const end = new Date(startIso);
+            end.setMonth(end.getMonth() + Number(pd.probationPeriod) + Number(pd.extensionPeriod || 0));
+            endIso = end.toISOString();
+          } catch { /* invalid dates */ }
+        }
+        const decision = String(pd.decision || '').toLowerCase();
+        probation = {
+          status: review.status,
+          outcome: decision || 'confirm',
+          effectiveDate: pd.effectiveDate || (review.reviewDate ? new Date(review.reviewDate).toISOString() : null),
+          probationStart: startIso,
+          probationEnd: pd.revisedEndDate || endIso,
+          probationPeriod: Number(pd.probationPeriod) || 0,
+          ratings,
+          averageScore: averageProbationRating(ratings) || Number(review.overallRating) || 0,
+          strengths: review.strengths || pd.strengths || null,
+          improvements: review.improvements || pd.improvements || null,
+          confirmedOn: decision === 'confirm'
+            ? (pd.effectiveDate || (review.reviewDate ? new Date(review.reviewDate).toISOString() : null))
+            : null,
+        };
+      }
+    } catch { /* probation payload optional */ }
+
     // ── Profile strength (BUG_377) — computed from the sections that remain ──
     const sec = (k: string) => sections.find((s) => s.sectionKey === k)?.data || null;
     const experience = sec('experience') as any;
@@ -323,6 +366,7 @@ export async function GET(request: Request) {
       policies,
       sections,
       documents,
+      probation,
       profileStrength,
     });
   } catch (err) {

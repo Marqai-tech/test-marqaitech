@@ -64,6 +64,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
+import { useAuthStore } from '@/store/authStore';
 import {
   validateSectionData,
   DOCUMENT_SLOTS,
@@ -132,6 +133,11 @@ const LIFECYCLE_LABELS: Record<string, string> = {
   active: 'Active',
   exited: 'Exited',
 };
+
+// BUG_479 — same bypass rule EssAccessGate applies: admin/HR roles may keep
+// viewing an activated employee's portal (preview), employees may not re-enter
+// the wizard once their lifecycle is `active`.
+const ADMIN_BYPASS_ROLES = new Set(['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin']);
 
 // ─── Types ────────────────────────────────────────────────────────────────
 type SectionStatus = 'not_started' | 'in_progress' | 'submitted' | 'under_review' | 'verified' | 'needs_correction' | 'resubmitted';
@@ -237,7 +243,7 @@ export default function OnboardingPortalPage() {
   const router = useRouter();
   const token = params?.get('token') || '';
 
-  const [view, setView] = useState<'loading' | 'invalid' | 'welcome' | 'form' | 'submitted'>('loading');
+  const [view, setView] = useState<'loading' | 'invalid' | 'welcome' | 'form' | 'submitted' | 'activated_redirect'>('loading');
   const [invitation, setInvitation] = useState<InvitationResponse | null>(null);
   const [inviteError, setInviteError] = useState<string>('');
   // Heading of the error card — defaults to the token wording, switched for
@@ -290,9 +296,20 @@ export default function OnboardingPortalPage() {
 
       if (ls === 'submitted_for_verification' || ls === 'verification_in_progress' || ls === 'pending_approval') {
         setView('submitted');
+      } else if (ls === 'active') {
+        // BUG_479 — an ACTIVE employee must never land back in the wizard
+        // (it showed "Welcome, …" at 100% forever). Admin/HR viewers keep the
+        // portal viewable — the same bypass rule EssAccessGate applies — while
+        // the employee is handed off to their ESS dashboard.
+        const role = (useAuthStore.getState().user?.role || '').toLowerCase();
+        if (ADMIN_BYPASS_ROLES.has(role)) {
+          setView('form');
+        } else {
+          setView('activated_redirect');
+        }
       } else {
-        // needs_correction / resubmitted → the form so they can edit; other
-        // statuses (including active) → the wizard as well.
+        // needs_correction / resubmitted → the form so they can edit; every
+        // other pre-activation status stays in the wizard as well.
         setView('form');
       }
     } catch (e) {
@@ -359,6 +376,14 @@ export default function OnboardingPortalPage() {
 
   useEffect(() => { (async () => { await validateToken(); })(); }, [validateToken]);
 
+  // BUG_479 — once the lifecycle is `active`, briefly show the "activated"
+  // state (avoids a bare flash), then hand the employee off to their dashboard.
+  useEffect(() => {
+    if (view !== 'activated_redirect') return;
+    const t = setTimeout(() => router.replace('/dashboards/employee'), 900);
+    return () => clearTimeout(t);
+  }, [view, router]);
+
   // ─── Step 2: accept the invitation ───
   const acceptInvitation = async () => {
     if (!token) return;
@@ -411,6 +436,24 @@ export default function OnboardingPortalPage() {
         onEdit={() => setView('form')}
         onGoToDashboard={() => router.push('/dashboards/employee')}
       />
+    );
+  }
+
+  // BUG_479 — lifecycle `active`: the wizard is closed; redirect in progress.
+  if (view === 'activated_redirect') {
+    return (
+      <div className="content-in" style={{ paddingTop: 80, paddingBottom: 80 }}>
+        <div className="ess-ok" style={{ textAlign: 'center' }}>
+          <div style={{ width: 60, height: 60, borderRadius: '50%', background: '#e7f8ef', color: 'var(--g)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            <Icon name="check" size={26} stroke={2.6} />
+          </div>
+          <h2 style={{ marginTop: 16 }}>Profile activated — taking you to your dashboard</h2>
+          <p>Your ESS dashboard is unlocked. Opening it now…</p>
+          <div style={{ marginTop: 18 }}>
+            <Btn variant="primary" icon="dashboard" onClick={() => router.replace('/dashboards/employee')}>Go to dashboard now</Btn>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -1499,7 +1542,7 @@ function SectionFields({
     // ── 6. Overseas (optional) ──
     case 'overseas': return (
       <div className="obw-fgrid">
-        <YesNo label="Do you hold a valid passport?" value={data.holdsPassport} onChange={v => set('holdsPassport', v)} />
+        <YesNo label="Do you hold a valid passport?" value={data.holdsPassport as string | null | undefined} onChange={v => set('holdsPassport', v)} />
         {data.holdsPassport === 'Yes' && (
           <>
             <F f={{ k: 'passportNumber', label: 'Passport number' }} value={data.passportNumber} onChange={v => set('passportNumber', v.toUpperCase())} err={err.passportNumber} />
@@ -1554,7 +1597,7 @@ function BankFields({ data, set, errors = {}, employeeId }: {
         wide
         label="Salary account created?"
         req
-        value={data.salaryAccountCreated}
+        value={data.salaryAccountCreated as string | null | undefined}
         onChange={v => set('salaryAccountCreated', v)}
         err={errors.salaryAccountCreated}
         hint={salaryCreated

@@ -47,6 +47,9 @@ const LIFECYCLE_LABELS: Record<string, string> = {
   draft: 'Draft',
   pending_joining: 'Pending Joining',
   invitation_sent: 'Invitation Sent',
+  // BUG_483 — credentialsStatus value (never a lifecycle stage): the invite
+  // email did NOT deliver, so the record must not read "Invitation Sent".
+  invite_failed: 'Invite failed',
   profile_in_progress: 'Profile In Progress',
   submitted_for_verification: 'Submitted for Verification',
   verification_in_progress: 'Verification In Progress',
@@ -61,6 +64,8 @@ const LIFECYCLE_TONES: Record<string, 'gray' | 'green' | 'amber' | 'red' | 'blue
   draft: 'gray',
   pending_joining: 'gray',
   invitation_sent: 'blue',
+  // BUG_483 — danger tone for the honest invite-failure state.
+  invite_failed: 'red',
   profile_in_progress: 'blue',
   submitted_for_verification: 'blue',
   verification_in_progress: 'amber',

@@ -2,9 +2,12 @@
  * §11.3 / §11.4 — Resignation approval chain + tracking.
  *
  *   PATCH /api/employees/resignation/[id]
- *     { action: 'approve', comments }  — current-tier approver (or admin)
- *     { action: 'reject', comments }   — any tier approver (or admin) — reason required
- *     { action: 'cancel' }             — employee self-withdrawal
+ *     { action: 'approve', comments }      — current-tier approver (or admin)
+ *     { action: 'reject', comments }       — any tier approver (or admin) — reason required
+ *     { action: 'cancel' }                 — employee self-withdrawal (window per config)
+ *     { action: 'buyout', buyoutDays }     — BUG_486 HR/admin notice-period buyout
+ *     { action: 'early_release', effectiveDate? } — BUG_486 HR/admin early release
+ *     { action: 'checklist', item, done }  — BUG_485 clearance & handover toggle
  *
  * §11.3 — The approval chain is read from EmployeeWorkflowConfig (workflowType =
  * 'resignation').  Each tier must approve in sequence before the resignation is
@@ -25,6 +28,12 @@ import { createNotification } from '@/lib/notifications';
 import { writeAuditLog, transitionLifecycle } from '@/lib/employee-lifecycle';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { getEmpModuleRules } from '@/lib/employee-module-rules';
+import type { ProbationNoticeSection } from '@/lib/employee-module-defaults';
+import { addUtcDays, defaultExitChecklist, parseExitChecklist } from '@/lib/notice-period';
+
+/** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
+type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
 
 interface ResignationRow {
   id: string;
@@ -47,9 +56,26 @@ interface ResignationRow {
   approvalHistory: unknown;
   notificationHistory: unknown;
   surveyAnswers: unknown;
+  exitChecklist: unknown;
+  buyoutDays: number | null;
+  earlyRelease: boolean | null;
+  withdrawalReason: string | null;
   personalEmail: string | null;
   personalPhone: string | null;
   attachmentName: string | null;
+}
+
+/** UTC-midnight "today" so buyout / early-release date math ignores time-of-day. */
+function startOfTodayUtc(): Date {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+}
+
+function fmtIsoDate(d: string | Date | null | undefined): string {
+  if (!d) return 'TBD';
+  const date = new Date(d);
+  if (isNaN(date.getTime())) return 'TBD';
+  return date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -68,8 +94,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const action = String(body.action || '').toLowerCase();
     const comments = sanitizeMultiLineText(body.comments || body.rejectionReason, 2000);
 
-    if (!['approve', 'reject', 'cancel'].includes(action)) {
-      return NextResponse.json({ error: 'Action must be approve, reject, or cancel.' }, { status: 400 });
+    if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist'].includes(action)) {
+      return NextResponse.json({ error: 'Action must be approve, reject, cancel, buyout, early_release, or checklist.' }, { status: 400 });
     }
     if (action === 'reject' && !comments) {
       return NextResponse.json({ error: 'A rejection reason is required.' }, { status: 400 });
@@ -79,7 +105,24 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const resignation = rows[0];
     if (!resignation) return NextResponse.json({ error: 'Resignation request not found.' }, { status: 404 });
 
-    // 'cancel' — employee self-withdrawal
+    // BUG_486 — make sure the new columns exist before any UPDATE touches them
+    // (ensureSchemaSynced is a no-op at runtime; follow the inline-DDL pattern
+    // used by the collection routes).
+    const newColumnStatements = [
+      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
+      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
+      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
+      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
+    ];
+    for (const sql of newColumnStatements) {
+      try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
+    }
+
+    const actorId = auth?.userId || '';
+    const isAdmin = auth ? ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role) : false;
+    const decisionDate = new Date();
+
+    // ─── 'cancel' — employee self-withdrawal (identity gate first, as before) ───
     if (action === 'cancel') {
       const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
       if (!empRows[0] || empRows[0].userId !== auth?.userId) {
@@ -87,17 +130,31 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       }
     }
 
-    if (!['pending', 'pending_approval'].includes(resignation.status)) {
+    // Status gates — approve/reject/cancel behave exactly as before;
+    // buyout / early release also work once notice is being served.
+    if (action === 'buyout' || action === 'early_release' || action === 'checklist') {
+      if (!['pending', 'pending_approval', 'approved'].includes(resignation.status)) {
+        return NextResponse.json({ error: `Resignation request is already ${resignation.status}.` }, { status: 409 });
+      }
+    } else if (!['pending', 'pending_approval'].includes(resignation.status)) {
       return NextResponse.json({ error: `Resignation request is already ${resignation.status}.` }, { status: 409 });
     }
 
-    const actorId = auth?.userId || '';
-    const isAdmin = auth ? ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role) : false;
-    const decisionDate = new Date();
-    const history = Array.isArray(resignation.approvalHistory) ? resignation.approvalHistory : [];
-    history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
+    // ─── Employee Module rules — Probation & Notice settings (BUG_486) ───
+    let pnRules: ProbationNoticeSection | null = null;
+    try {
+      const rules = await getEmpModuleRules(db as unknown as EmpRulesDb, auth?.tenantId || null);
+      pnRules = rules.probationNotice;
+    } catch { /* defaults below */ }
+
+    const history = Array.isArray(resignation.approvalHistory)
+      ? resignation.approvalHistory as Array<Record<string, unknown>>
+      : [];
+    const approvalCount = history.filter((h) => h?.action === 'approve').length;
 
     // ─── §11.3 — Load the configurable resignation approval workflow ───
+    // (moved above the cancel branch — BUG_486 withdrawal-window gating needs
+    // the tier list to detect an already-recorded HR-tier approval)
     let tiers: { approverType: string; approverUserId?: string; employeeId?: string; employeeName?: string; approverName?: string }[] = [];
     if (auth?.tenantId) {
       const config = await db.employeeWorkflowConfig.findFirst({
@@ -122,31 +179,21 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       tiers = [{ approverType: 'hr_admin' }];
     }
 
-    // Determine the current tier from the approval history (count prior approvals)
-    const priorApprovals = history.filter((h: unknown) => {
-      const entry = h as { action?: string };
-      return entry?.action === 'approve';
-    }).length;
-    const currentTierIndex = priorApprovals; // 0-indexed
-    const currentTier = tiers[currentTierIndex];
-
-    // ─── Dynamic approver gate — only the CURRENT tier's resolved approver
-    // (or the super_admin/tenant_admin/ceo override audience) may decide.
-    // Without this check any authenticated user could approve/reject.
-    let tierApproverIds: string[] = [];
-    let tierLabel = String(currentTier?.approverName || 'the configured approver');
-    try {
-      const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, currentTier as WorkflowTier, resignation.employeeId);
-      tierApproverIds = resolved.userIds || [];
-      tierLabel = resolved.label || tierLabel;
-    } catch { /* role fallback below */ }
-    const isOverrideAudience = auth ? ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role) : false;
-    if (action !== 'cancel' && !isOverrideAudience && !tierApproverIds.includes(actorId)) {
-      return NextResponse.json({ error: `This resignation is awaiting approval from: ${tierLabel}. You are not an approver at this stage.` }, { status: 403 });
-    }
-
-    // ─── Cancel ───
+    // ─── Cancel — enforce the configured withdrawal window (BUG_486) ───
+    // withdrawalUntil === 'HR approval' → withdrawable until an HR-tier
+    // approval is recorded; 'submission' → only before ANY approval.
     if (action === 'cancel') {
+      const withdrawalUntil = String(pnRules?.withdrawalUntil || 'HR approval').toLowerCase();
+      const hrTierIdx = tiers.findIndex((t) => ['hr_admin', 'tenant_admin', 'company_hr_admin'].includes(String(t.approverType)));
+      const hrApproved = hrTierIdx >= 0 ? approvalCount > hrTierIdx : approvalCount > 0;
+      if (withdrawalUntil === 'submission' && approvalCount > 0) {
+        return NextResponse.json({ error: 'The withdrawal window has closed — this resignation has already been approved once (configured withdrawal window: submission).' }, { status: 403 });
+      }
+      if (withdrawalUntil !== 'submission' && hrApproved) {
+        return NextResponse.json({ error: 'The withdrawal window has closed — an HR-level approval has already been recorded for this resignation.' }, { status: 403 });
+      }
+
+      history.push({ action, actorId, comments: comments || 'Withdrawn by employee', decisionDate: decisionDate.toISOString() });
       await db.$executeRawUnsafe(
         `UPDATE "Resignation" SET "status"='cancelled',"rejectionReason"=$1,"approvalHistory"=$2::jsonb,"updatedAt"=NOW() WHERE "id"=$3`,
         comments || 'Withdrawn by employee',
@@ -165,6 +212,203 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       return NextResponse.json({ success: true, status: 'cancelled', decisionDate });
     }
 
+    // ─── BUG_486 — Notice-period buyout (HR/admin, config-gated) ───
+    if (action === 'buyout') {
+      if (!isAdmin) {
+        return NextResponse.json({ error: 'Only HR/Admin can apply a notice-period buyout.' }, { status: 403 });
+      }
+      if (pnRules && pnRules.buyout === false) {
+        return NextResponse.json({ error: 'Notice buyout is disabled in the Probation & Notice settings.' }, { status: 409 });
+      }
+      const requested = Math.round(Number(body.buyoutDays));
+      if (!Number.isFinite(requested) || requested <= 0) {
+        return NextResponse.json({ error: 'A positive number of buyoutDays is required.' }, { status: 400 });
+      }
+      const noticeDays = Math.max(0, Number(resignation.noticePeriodDays) || 0);
+      const buyoutDays = noticeDays > 0 ? Math.min(requested, noticeDays) : requested;
+      // Shortened LWD = min(current LWD, today + (noticeDays - buyoutDays))
+      const newLwd = addUtcDays(startOfTodayUtc(), noticeDays - buyoutDays);
+      let effectiveLwd = newLwd;
+      if (resignation.lastWorkingDate) {
+        const currentLwd = new Date(resignation.lastWorkingDate);
+        if (!isNaN(currentLwd.getTime()) && currentLwd.getTime() < effectiveLwd.getTime()) {
+          effectiveLwd = currentLwd;
+        }
+      }
+      history.push({
+        action: 'buyout',
+        actorId,
+        comments: comments || null,
+        decisionDate: decisionDate.toISOString(),
+        buyoutDays,
+        lastWorkingDate: effectiveLwd.toISOString(),
+      });
+      await db.$executeRawUnsafe(
+        `UPDATE "Resignation" SET "lastWorkingDate"=$1,"buyoutDays"=$2,"withdrawalReason"=COALESCE($3,"withdrawalReason"),"approvalHistory"=$4::jsonb,"updatedAt"=NOW() WHERE "id"=$5`,
+        effectiveLwd,
+        buyoutDays,
+        comments || null,
+        JSON.stringify(history),
+        id,
+      );
+      await writeAuditLog(db, {
+        userId: actorId,
+        action: 'RESIGNATION_NOTICE_BUYOUT',
+        module: 'employees',
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, buyoutDays, noticeDays, lastWorkingDate: effectiveLwd.toISOString() }),
+        targetEmployeeId: resignation.employeeId,
+        oldValue: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null,
+        newValue: effectiveLwd.toISOString(),
+        reason: comments || null,
+        approvalStatus: resignation.status,
+      });
+      // Notify the employee
+      try {
+        const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
+        if (empRows[0]?.userId) {
+          await createNotification({
+            tenantId: auth?.tenantId || '',
+            userId: empRows[0].userId,
+            title: 'Notice Period Buyout Applied',
+            message: `Your notice period was shortened by ${buyoutDays} day(s). Your last working date is now ${fmtIsoDate(effectiveLwd)}.`,
+            type: 'info',
+            category: 'workflow',
+            link: '/employees/resignation',
+          }).catch(() => null);
+        }
+      } catch { /* best-effort */ }
+      return NextResponse.json({
+        success: true,
+        action: 'buyout',
+        buyoutDays,
+        lastWorkingDate: effectiveLwd.toISOString(),
+        decisionDate,
+      });
+    }
+
+    // ─── BUG_486 — Early release (HR/admin, config-gated) ───
+    if (action === 'early_release') {
+      if (!isAdmin) {
+        return NextResponse.json({ error: 'Only HR/Admin can grant an early release.' }, { status: 403 });
+      }
+      if (pnRules && pnRules.earlyRelease === false) {
+        return NextResponse.json({ error: 'Early release is disabled in the Probation & Notice settings.' }, { status: 409 });
+      }
+      const effRaw = body.effectiveDate ? new Date(String(body.effectiveDate)) : null;
+      const effectiveDate = effRaw && !isNaN(effRaw.getTime()) ? effRaw : startOfTodayUtc();
+      history.push({
+        action: 'early_release',
+        actorId,
+        comments: comments || null,
+        decisionDate: decisionDate.toISOString(),
+        effectiveDate: effectiveDate.toISOString(),
+      });
+      await db.$executeRawUnsafe(
+        `UPDATE "Resignation" SET "earlyRelease"=true,"lastWorkingDate"=$1,"withdrawalReason"=COALESCE($2,"withdrawalReason"),"approvalHistory"=$3::jsonb,"updatedAt"=NOW() WHERE "id"=$4`,
+        effectiveDate,
+        comments || null,
+        JSON.stringify(history),
+        id,
+      );
+      await writeAuditLog(db, {
+        userId: actorId,
+        action: 'RESIGNATION_EARLY_RELEASE',
+        module: 'employees',
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, effectiveDate: effectiveDate.toISOString() }),
+        targetEmployeeId: resignation.employeeId,
+        oldValue: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null,
+        newValue: effectiveDate.toISOString(),
+        reason: comments || null,
+        approvalStatus: resignation.status,
+      });
+      // Notify the employee
+      try {
+        const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
+        if (empRows[0]?.userId) {
+          await createNotification({
+            tenantId: auth?.tenantId || '',
+            userId: empRows[0].userId,
+            title: 'Early Release Granted',
+            message: `Your early release was approved. Your last working date is now ${fmtIsoDate(effectiveDate)}.`,
+            type: 'info',
+            category: 'workflow',
+            link: '/employees/resignation',
+          }).catch(() => null);
+        }
+      } catch { /* best-effort */ }
+      return NextResponse.json({
+        success: true,
+        action: 'early_release',
+        lastWorkingDate: effectiveDate.toISOString(),
+        decisionDate,
+      });
+    }
+
+    // ─── BUG_485 — Clearance & Handover checklist toggle (HR/admin/manager) ───
+    if (action === 'checklist') {
+      const item = String(body.item || '');
+      const done = Boolean(body.done);
+      const mgrRows = await db.$queryRawUnsafe(
+        `SELECT m."userId" AS "managerUserId" FROM "Employee" e LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId" WHERE e."id" = $1 LIMIT 1`,
+        resignation.employeeId,
+      ) as Array<{ managerUserId: string | null }>;
+      const isReportingManager = Boolean(mgrRows?.[0]?.managerUserId && mgrRows[0].managerUserId === actorId);
+      if (!isAdmin && !isReportingManager) {
+        return NextResponse.json({ error: 'Only HR, admin or the reporting manager can update the clearance checklist.' }, { status: 403 });
+      }
+      const checklist = (() => {
+        const parsed = parseExitChecklist(resignation.exitChecklist);
+        return parsed.length ? parsed : defaultExitChecklist();
+      })();
+      const entry = checklist.find((c) => c.item === item);
+      if (!entry) {
+        return NextResponse.json({ error: `Unknown checklist item "${item}". Valid items: ${checklist.map((c) => c.item).join(', ')}.` }, { status: 400 });
+      }
+      entry.done = done;
+      await db.$executeRawUnsafe(
+        `UPDATE "Resignation" SET "exitChecklist"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`,
+        JSON.stringify(checklist),
+        id,
+      );
+      await writeAuditLog(db, {
+        userId: actorId,
+        action: 'RESIGNATION_CHECKLIST_UPDATE',
+        module: 'employees',
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, item, done }),
+        targetEmployeeId: resignation.employeeId,
+        fieldName: item,
+        newValue: done ? 'done' : 'pending',
+        approvalStatus: resignation.status,
+      });
+      return NextResponse.json({ success: true, action: 'checklist', item, done, exitChecklist: checklist });
+    }
+
+    // ─── Approve / Reject (contract unchanged — My Approvals depends on it) ───
+    history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
+
+    // Determine the current tier from the approval history (count prior approvals)
+    const priorApprovals = history.filter((h) => {
+      const entry = h as { action?: string };
+      return entry?.action === 'approve';
+    }).length;
+    const currentTierIndex = priorApprovals; // 0-indexed
+    const currentTier = tiers[currentTierIndex];
+
+    // ─── Dynamic approver gate — only the CURRENT tier's resolved approver
+    // (or the super_admin/tenant_admin/ceo override audience) may decide.
+    // Without this check any authenticated user could approve/reject.
+    let tierApproverIds: string[] = [];
+    let tierLabel = String(currentTier?.approverName || 'the configured approver');
+    try {
+      const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, currentTier as WorkflowTier, resignation.employeeId);
+      tierApproverIds = resolved.userIds || [];
+      tierLabel = resolved.label || tierLabel;
+    } catch { /* role fallback below */ }
+    const isOverrideAudience = auth ? ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role) : false;
+    if (!isOverrideAudience && !tierApproverIds.includes(actorId)) {
+      return NextResponse.json({ error: `This resignation is awaiting approval from: ${tierLabel}. You are not an approver at this stage.` }, { status: 403 });
+    }
+
     // ─── Reject ───
     if (action === 'reject') {
       const status = 'rejected';
@@ -177,7 +421,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       const empRows = await db.$queryRawUnsafe(`SELECT "userId","email" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null; email: string }>;
       const recipient = empRows[0];
       let notification = null;
-      if (recipient) {
+      if (recipient && recipient.userId) {
         notification = await createNotification({
           tenantId: auth?.tenantId || '',
           userId: recipient.userId,
@@ -229,7 +473,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       const empRows = await db.$queryRawUnsafe(`SELECT "userId","email" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null; email: string }>;
       const recipient = empRows[0];
       let notification = null;
-      if (recipient) {
+      if (recipient && recipient.userId) {
         notification = await createNotification({
           tenantId: auth?.tenantId || '',
           userId: recipient.userId,

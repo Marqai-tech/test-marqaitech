@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": false,
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "src/app/(dashboard)/dashboards/employee/page.tsx",
+    "src/app/(dashboard)/employees/[id]/page.tsx",
+    "src/app/(dashboard)/onboarding-portal/page.tsx",
+    "src/app/api/employees/onboarding-portal/sections/route.ts",
+    "src/lib/onboarding-validation.ts"
+  ],
+  "exclude": ["node_modules"]
+}

@@ -912,8 +912,24 @@ export async function PATCH(request: Request) {
                   after, empId,
                 );
                 appliedFields.push(meta.label);
+                // BUG_482 — the old row carried no field / old / new values,
+                // so the Edit Log showed an opaque "Self-filled bankName".
+                // Structured per-field row instead (old value was empty).
                 try {
-                  await empDb.auditLog.create({ data: { userId, action: 'EMPLOYEE_SELF_FILL_BANK', module: 'employees', details: `Self-filled ${col} (was empty)` } }).catch(() => null);
+                  await empDb.auditLog.create({
+                    data: {
+                      userId,
+                      action: 'EMPLOYEE_SELF_FILL_BANK',
+                      module: 'employees',
+                      details: `Self-filled ${meta.label} (was empty)`,
+                      targetEmployeeId: empId,
+                      section: meta.category || 'financial',
+                      fieldName: col,
+                      oldValue: null,
+                      newValue: after,
+                      approvalStatus: 'applied',
+                    },
+                  }).catch(() => null);
                 } catch { /* audit best-effort */ }
               } catch (e) {
                 console.error(`[Profile PATCH] bank self-fill failed (${col}):`, e);
@@ -961,6 +977,25 @@ export async function PATCH(request: Request) {
                   after ? new Date(after) : null, empId,
                 );
                 appliedFields.push('Original Birthday');
+                // BUG_482 — the direct write carried no audit row; log the
+                // per-field change so the Edit Log shows it like every other
+                // self-applied field.
+                try {
+                  await empDb.auditLog.create({
+                    data: {
+                      userId,
+                      action: 'self_service_applied',
+                      module: 'employees',
+                      details: `Self-applied (low-risk): Original Birthday (${before || 'empty'} → ${after || 'empty'})`,
+                      targetEmployeeId: empId,
+                      section: 'personal',
+                      fieldName: 'originalBirthday',
+                      oldValue: before || null,
+                      newValue: after || null,
+                      approvalStatus: 'applied',
+                    },
+                  });
+                } catch { /* audit best-effort */ }
               } catch (e) {
                 console.error('[Profile PATCH] Original Birthday update failed:', e);
                 errors.push('Could not update Original Birthday');
@@ -1043,9 +1078,77 @@ export async function PATCH(request: Request) {
         params.push(empId);
 
         if (sets.length > 0) {
+          // BUG_482 — the privileged path wrote fields straight to the row
+          // with NO audit trail at all (HR/admin edits of their own address,
+          // emergency contact, bank fields never reached the Edit Log).
+          // Diff the incoming values against the stored row FIRST so every
+          // ACTUAL change gets a structured per-field row (oldValue = prior
+          // stored value, newValue = incoming). Best-effort — the write below
+          // still runs when the diff fails.
+          const changedFields: { col: string; label: string; category: string; before: string; after: string }[] = [];
+          try {
+            const diffCols = Array.from(new Set([
+              ...stringFields.filter(([, v]) => v !== undefined).map(([c]) => c),
+              ...(dateOfBirth !== undefined ? ['dateOfBirth'] : []),
+              ...(originalBirthday !== undefined ? ['originalBirthday'] : []),
+            ]));
+            if (diffCols.length > 0) {
+              const curRows = await empDb.$queryRawUnsafe(
+                `SELECT ${diffCols.map((c) => `"${c}"`).join(', ')} FROM "Employee" WHERE "id" = $1 LIMIT 1`,
+                empId,
+              ) as Array<Record<string, unknown>>;
+              const cur = curRows?.[0] || null;
+              const normCur = (v: unknown) => String(v ?? '').trim();
+              const normCurDate = (v: unknown) => {
+                if (!v) return '';
+                try { return new Date(v as string).toISOString().slice(0, 10); } catch { return ''; }
+              };
+              for (const [col, value] of stringFields) {
+                if (value === undefined) continue;
+                const meta = FIELD_SENSITIVITY[col];
+                const before = normCur(cur?.[col]);
+                const after = normCur(value);
+                if (before === after) continue;
+                changedFields.push({ col, before, after, label: meta?.label || col, category: meta?.category || 'contact' });
+              }
+              if (dateOfBirth !== undefined) {
+                const before = normCurDate(cur?.dateOfBirth);
+                const after = normCurDate(dateOfBirth);
+                if (before !== after) changedFields.push({ col: 'dateOfBirth', before, after, label: 'Date of Birth', category: 'personal' });
+              }
+              if (originalBirthday !== undefined) {
+                const before = normCurDate(cur?.originalBirthday);
+                const after = normCurDate(originalBirthday);
+                if (before !== after) changedFields.push({ col: 'originalBirthday', before, after, label: 'Original Birthday', category: 'personal' });
+              }
+            }
+          } catch (diffErr) {
+            console.warn('[Profile PATCH] privileged self-edit diff failed (non-fatal):', diffErr instanceof Error ? diffErr.message : diffErr);
+          }
+
           const sql = `UPDATE "Employee" SET ${sets.join(', ')} WHERE "id" = $${pIdx}`;
           try { await empDb.$executeRawUnsafe(sql, ...params); } catch (e) {
             console.error('[Profile PATCH] Employee update failed:', e);
+          }
+          // BUG_482 — one audit row per ACTUAL change only (unchanged fields
+          // produce nothing, so pressing Save stays idempotent).
+          for (const c of changedFields) {
+            try {
+              await empDb.auditLog.create({
+                data: {
+                  userId,
+                  action: 'self_service_applied',
+                  module: 'employees',
+                  details: `Self-applied: ${c.label} (${c.before || 'empty'} → ${c.after || 'empty'})`,
+                  targetEmployeeId: empId,
+                  section: c.category,
+                  fieldName: c.col,
+                  oldValue: c.before || null,
+                  newValue: c.after || null,
+                  approvalStatus: 'applied',
+                },
+              });
+            } catch { /* audit best-effort */ }
           }
           // BUG FIX (profile picture persistence): privileged path also needs
           // me-cache invalidation when avatar was part of the SET clause.

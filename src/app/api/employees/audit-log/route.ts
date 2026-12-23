@@ -10,8 +10,11 @@
  *     optional filters by employee, section, actor and date range.
  *
  * Rows come from: admin/HR edits (PUT /api/employees/[id]), approved /
- * rejected / withdrawn update requests, and section verification actions —
- * so the Edit Log pages show every change with source + status.
+ * rejected / withdrawn update requests, low-risk self-service applies, photo
+ * reviews, onboarding section submissions / drafts / field updates, document
+ * uploads, invitation sends / failures, bank self-fill and the lifecycle
+ * workflow events (resignation / termination / probation / rejoin / transfer)
+ * — so the Edit Log pages show every change with source + status.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
@@ -40,6 +43,33 @@ const SOURCE_OF_ACTION: Record<string, string> = {
   self_service_applied: 'Self Service',
   PROFILE_PHOTO_REVIEW: 'Update Request',
   bulk_import: 'Bulk Import',
+  // BUG_481 — onboarding-portal writes (sections route / submit route) and
+  // document uploads previously fell through to the misleading 'Manual'.
+  // EMPLOYEE_PROFILE_FIELD_UPDATED is written by the onboarding sections
+  // route for per-field changes.
+  EMPLOYEE_PROFILE_SUBMITTED: 'Onboarding',
+  EMPLOYEE_PROFILE_SECTION_SUBMITTED: 'Onboarding',
+  EMPLOYEE_PROFILE_DRAFT_SAVED: 'Onboarding',
+  EMPLOYEE_PROFILE_FIELD_UPDATED: 'Onboarding',
+  EMPLOYEE_DOCUMENT_UPLOADED: 'Onboarding',
+  EMPLOYEE_DOCUMENT_VERSION_UPLOADED: 'Onboarding',
+  // Invitation dispatch is a system event — an honest delivery result reads
+  // as System, and the FAILED row must not masquerade as a manual edit.
+  EMPLOYEE_INVITATION_SENT: 'System',
+  EMPLOYEE_INVITATION_RESENT: 'System',
+  EMPLOYEE_INVITATION_FAILED: 'System',
+  // The employee filled an empty bank field themselves (self-service).
+  EMPLOYEE_SELF_FILL_BANK: 'Employee',
+  // System-managed credential / role changes.
+  EMPLOYEE_ROLE_SET: 'System',
+  // HR-side master-data and configuration writes (employees/[id],
+  // employee-settings, workflow-config).
+  CREATE_EMPLOYEE: 'HR',
+  UPDATE_EMPLOYEE: 'HR',
+  DELETE_EMPLOYEE: 'HR',
+  UPDATE_REPORTING_MANAGER: 'HR',
+  EMPLOYEE_SETTINGS_UPDATED: 'HR',
+  ALTERNATE_APPROVER_ASSIGNED: 'HR',
 };
 
 /** Readable column header for a structured audit row (camelCase key → words). */
@@ -57,7 +87,13 @@ function sourceOf(action: string): string {
   if (action.startsWith('HR_SECTION')) return 'Onboarding Tracker';
   if (action.startsWith('EMPLOYEE_ACTIVATION')) return 'Onboarding Tracker';
   if (action.startsWith('LIFECYCLE')) return 'Lifecycle';
-  return 'Manual';
+  // BUG_481 — lifecycle workflow events share the VERB_RESOURCE naming
+  // (CREATE_/APPROVE_/REJECT_/CANCEL_ RESIGNATION | TERMINATION | PROBATION
+  // | REJOIN | TRANSFER, plus PROBATION_*_REVIEW); none of them are manual.
+  if (/^(CREATE|APPROVE|REJECT|CANCEL|UPDATE|DELETE)_(RESIGNATION|TERMINATION|PROBATION|REJOIN|TRANSFER)_/.test(action) || action.startsWith('PROBATION_')) return 'Lifecycle';
+  // Every AuditLog row in this module is written programmatically — unmapped
+  // actions are system events, not manual edits (BUG_481).
+  return 'System';
 }
 
 export async function GET(req: NextRequest) {

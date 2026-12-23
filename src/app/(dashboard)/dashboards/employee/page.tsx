@@ -1,35 +1,184 @@
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, type MouseEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, CountUp, toast, getAuthHeaders, apiUrl,
+  Icon, Status, Btn, CountUp, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import { ADMIN_DASHBOARD_ROLES } from '@/lib/roleAccess';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
+import {
+  bankSalaryAccountNotCreated,
+  experiencedFromSectionData,
+  summarizeRequiredDocumentSlots,
+} from '@/lib/onboarding-validation';
 import './portal-me-styles.css';
 import './portal-styles.css';
 
-function fmtDate(d: any): string {
+function fmtDate(d: string | Date | null | undefined): string {
   if (!d) return '—';
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+/* ─── Payload shapes (BUG_476/477 — real data instead of demo fixtures) ──── */
+
+interface NamedRef { id?: string; name?: string }
+interface TitledRef { id?: string; title?: string }
+interface EmergencyContactRef { name?: string | null; phone?: string | null }
+interface AssetRow {
+  id?: string;
+  name?: string;
+  title?: string;
+  icon?: string;
+  issuedAt?: string | null;
+  tag?: string;
+  assetId?: string;
+}
+
+/** Row of GET /api/employees?own=1 — the signed-in employee's own record. */
+interface EmployeeRecord {
+  id?: string;
+  employeeId?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  designation?: TitledRef | string | null;
+  department?: NamedRef | string | null;
+  branch?: NamedRef | string | null;
+  dateOfJoining?: string | Date | null;
+  bloodGroup?: string | null;
+  emergencyContact?: EmergencyContactRef | null;
+  assets?: AssetRow[];
+  employeeStatus?: string | null;
+  onboardingCompletedAt?: string | Date | null;
+}
+
+/** Section row of GET /api/my-profile (EmployeeProfileSection summaries). */
+interface ProfileSectionRow {
+  sectionKey: string;
+  sectionName?: string | null;
+  status?: string | null;
+  data?: Record<string, unknown> | null;
+  remarks?: string | null;
+}
+
+/** Document row of GET /api/my-profile ({ category, type, status } summary). */
+interface ProfileDocumentRow {
+  id?: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  status?: string;
+  uploadedAt?: string;
+}
+
+interface MyProfileResponse {
+  sections?: ProfileSectionRow[];
+  documents?: ProfileDocumentRow[];
+  profileStrength?: { pct?: number; complete?: number; total?: number };
+}
+
+interface RequestChangeField {
+  field?: string;
+  fieldName?: string;
+  oldValue?: string;
+  newValue?: string;
+  from?: string;
+  to?: string;
+}
+
+/** Row of GET /api/employees/update-requests?scope=mine. */
+interface UpdateRequestRow {
+  id?: string;
+  requestId?: string;
+  status?: string;
+  category?: string;
+  fieldName?: string;
+  createdAt?: string;
+  date?: string;
+  effectiveDate?: string;
+  major?: boolean;
+  requiresHrApproval?: boolean;
+  changes?: Array<[string, string, string] | RequestChangeField>;
+  oldValue?: string;
+  newValue?: string;
+  reviewer?: string | null;
+  reviewedBy?: { firstName?: string | null; lastName?: string | null } | null;
+}
+
+interface AdaptedRequest {
+  id: string;
+  cat: string;
+  date: string;
+  s: 'Approved' | 'Pending' | 'Rejected';
+  changes: [string, string, string][];
+  major: boolean;
+  flow: [string, string, string | undefined][];
+  reviewer: string | null;
+}
+
+interface DashboardTask {
+  icon: string;
+  tone: 'red' | 'amber' | 'blue' | 'purple';
+  title: string;
+  sub: string;
+  cta: string;
+  href: string;
+}
+
+interface JourneyMilestone {
+  d: string;
+  t: string;
+  s: string;
+  cls: string;
+  ic: string;
+}
+
+interface AssetDisplay {
+  icon: string;
+  title: string;
+  sub: string;
+  tag: string;
+}
+
+/* Relation columns arrive either as { name | title } objects (Prisma include)
+   or as plain strings — both render the same way. */
+function refName(v: NamedRef | string | null | undefined): string {
+  if (!v) return '—';
+  return typeof v === 'string' ? (v.trim() || '—') : (v.name || '—');
+}
+function refTitle(v: TitledRef | string | null | undefined): string {
+  if (!v) return '—';
+  return typeof v === 'string' ? (v.trim() || '—') : (v.title || '—');
+}
+
+/** Normalise the /api/my-profile payload defensively (optional fields only). */
+function asMyProfile(json: unknown): MyProfileResponse | null {
+  if (!json || typeof json !== 'object') return null;
+  const j = json as Partial<MyProfileResponse>;
+  return {
+    sections: Array.isArray(j.sections) ? j.sections : [],
+    documents: Array.isArray(j.documents) ? j.documents : [],
+    profileStrength:
+      j.profileStrength && typeof j.profileStrength === 'object' ? j.profileStrength : undefined,
+  };
+}
+
 /* Convert an API request row into the example's tracker shape so the
    multi-step "Request tracker" UI can render it. */
-function adaptReq(r: any) {
-  const status = (r.status || r.s || 'Pending').toString();
+function adaptReq(r: UpdateRequestRow): AdaptedRequest {
+  const status = (r.status || 'Pending').toString();
   // status normalization → Approved / Pending / Rejected
-  let s = status;
+  let s: AdaptedRequest['s'] = 'Pending';
   if (/approved|completed|done/i.test(status)) s = 'Approved';
   else if (/reject/i.test(status)) s = 'Rejected';
-  else s = 'Pending';
   const cat = r.category || r.fieldName || 'Profile';
   const date = fmtDate(r.createdAt || r.date);
   const changes: [string, string, string][] = r.changes && r.changes.length
-    ? r.changes.map((c: any) => Array.isArray(c) ? c : [c.field || c.fieldName || 'Field', c.oldValue || c.from || '—', c.newValue || c.to || '—'])
+    ? r.changes.map((c) => Array.isArray(c)
+      ? c
+      : [c.field || c.fieldName || 'Field', c.oldValue || c.from || '—', c.newValue || c.to || '—'])
     : [[cat, r.oldValue || '—', r.newValue || '—']];
   const major = !!(r.major || r.requiresHrApproval);
   const reviewer = r.reviewer || (r.reviewedBy ? `${r.reviewedBy.firstName || ''} ${r.reviewedBy.lastName || ''}`.trim() : null);
@@ -46,17 +195,17 @@ function adaptReq(r: any) {
         ['Manager approval', reviewer ? `${reviewer} · ${s}` : 'Pending', s === 'Pending' ? 'cur' : 'done'],
         ['Applied to your profile', s === 'Approved' ? 'Applied' : 'On approval', s === 'Approved' ? 'done' : undefined],
       ];
-  return { ...r, id: r.id || r.requestId || `UR-${Math.floor(Math.random() * 9999)}`, cat, date, s, changes, major, flow, reviewer };
+  return { id: r.id || r.requestId || `UR-${Math.floor(Math.random() * 9999)}`, cat, date, s, changes, major, flow, reviewer: reviewer || null };
 }
 
 /* ---------- ID Card (front+back, flip on tap) ---------- */
-function IdCard({ me }: { me: any }) {
+function IdCard({ me }: { me: EmployeeRecord | null }) {
   const [flip, setFlip] = useState(false);
   const name = me ? `${me.firstName || ''} ${me.lastName || ''}`.trim() : 'Employee';
-  const desig = me?.designation?.title || me?.designation || '—';
-  const dept = me?.department?.name || me?.department || '—';
+  const desig = refTitle(me?.designation);
+  const dept = refName(me?.department);
   const empId = me?.employeeId || me?.id || '—';
-  const branch = me?.branch?.name || me?.branch || '—';
+  const branch = refName(me?.branch);
   const doj = me?.dateOfJoining ? fmtDate(me.dateOfJoining) : '—';
   const blood = me?.bloodGroup || '—';
   const initials = name.split(' ').map((s: string) => s[0]).slice(0, 2).join('').toUpperCase();
@@ -105,7 +254,7 @@ function IdCard({ me }: { me: any }) {
 }
 
 /* ---------- Stat ring (matches example MhRing) ---------- */
-function MhRing({ pct, icon, delay = 0 }: any) {
+function MhRing({ pct, icon, delay = 0 }: { pct: number; icon: string; delay?: number }) {
   const [p, setP] = useState(0);
   useEffect(() => { const t = setTimeout(() => setP(pct), 250 + delay); return () => clearTimeout(t); }, [pct, delay]);
   const r = 19, c = 2 * Math.PI * r;
@@ -133,10 +282,9 @@ export default function EmployeeDashboardPage() {
   const userRole = (user?.role || '').toLowerCase();
   const isAdminRole = ADMIN_DASHBOARD_ROLES.includes(userRole);
 
-  const [me, setMe] = useState<any>(null);
-  const [reqs, setReqs] = useState<any[]>([]);
-  const [todo, setTodo] = useState<Record<number, boolean>>({});
-  const [wish, setWish] = useState<Record<string, boolean>>({});
+  const [me, setMe] = useState<EmployeeRecord | null>(null);
+  const [profile, setProfile] = useState<MyProfileResponse | null>(null);
+  const [reqs, setReqs] = useState<AdaptedRequest[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -144,11 +292,15 @@ export default function EmployeeDashboardPage() {
     Promise.all([
       fetch(apiUrl('/api/employees?own=1&limit=1'), { headers: h }).then(r => r.json()).catch(() => ({ employees: [] })),
       fetch(apiUrl('/api/employees/update-requests?scope=mine&limit=10'), { headers: h }).then(r => r.json()).catch(() => ({ requests: [] })),
-    ]).then(([empRes, reqRes]) => {
+      // BUG_476/477 — the ESS API: sections (statuses + family JSON), real
+      // Document rows and the server-computed profile strength.
+      fetch(apiUrl('/api/my-profile'), { headers: h }).then(r => r.json()).then(asMyProfile).catch(() => null),
+    ]).then(([empRes, reqRes, profRes]) => {
       const list = empRes.employees || empRes.data || [];
-      if (Array.isArray(list) && list.length > 0) setMe(list[0]);
-      else if (list && !Array.isArray(list)) setMe(list);
+      if (Array.isArray(list) && list.length > 0) setMe(list[0] as EmployeeRecord);
+      else if (list && !Array.isArray(list)) setMe(list as EmployeeRecord);
       setReqs((reqRes.requests || []).map(adaptReq));
+      setProfile(profRes);
       setLoading(false);
     }).catch(() => setLoading(false));
   }, []);
@@ -161,7 +313,7 @@ export default function EmployeeDashboardPage() {
     }
   }, [userRole, isAdminRole, router]);
 
-  const pendingReqs = useMemo(() => reqs.filter((r: any) => r.s === 'Pending'), [reqs]);
+  const pendingReqs = useMemo(() => reqs.filter((r) => r.s === 'Pending'), [reqs]);
 
   if (isAdminRole && userRole) {
     return (
@@ -174,8 +326,8 @@ export default function EmployeeDashboardPage() {
   if (loading) return <div style={{ padding: 40, textAlign: 'center' }}><span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading…</div>;
 
   const first = me?.firstName || 'Employee';
-  const desig = me?.designation?.title || me?.designation || '—';
-  const branch = me?.branch?.name || me?.branch || '—';
+  const desig = refTitle(me?.designation);
+  const branch = refName(me?.branch);
   const doj = me?.dateOfJoining ? fmtDate(me.dateOfJoining) : '—';
   // mgr/hrName/empId/dept intentionally not surfaced on the dashboard hero;
   // the IdCard component reads them directly from `me`, and the request
@@ -195,64 +347,126 @@ export default function EmployeeDashboardPage() {
   const dateStr = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
   const timeStr = now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 
-  // Tasks list — surfaces actionable items the employee owes (policy ack,
-  // document re-upload, asset verification, etc.). In production these will
-  // come from /api/employee/tasks; for now we use a static starter set so the
-  // UI matches the reference design.
-  const tasks: [string, string, string, string, string | null, string][] = [
-    ['shield', 'amber', 'Acknowledge updated Code of Conduct', 'Policy v4.2 · takes ~4 min', 'Due 15 Dec', 'Review'],
-    ['file', 'red', 'Re-upload address proof', 'HR returned it: image was blurred', 'Due 18 Dec', 'Upload'],
-    ['phone', 'blue', 'Add a second emergency contact', 'Recommended for everyone', null, 'Add'],
-    ['laptop', 'purple', 'Confirm your assigned assets', 'Annual asset verification · 3 items', 'Due 31 Dec', 'Confirm'],
-  ];
-  const openTasks = tasks.filter((_, i) => !todo[i]).length;
+  // ── BUG_477 — real onboarding facts from /api/my-profile ─────────────────
+  const profileSections: ProfileSectionRow[] = profile?.sections || [];
+  const sectionData = (key: string): Record<string, unknown> | null =>
+    profileSections.find((s) => s.sectionKey === key)?.data || null;
+  const experienced = experiencedFromSectionData(sectionData('experience'));
+  const salaryNotCreated = bankSalaryAccountNotCreated(sectionData('bank'));
+  // Documents X/Y — required slots from the shared spec, satisfied with the
+  // tolerant type aliases (my-profile document summaries carry no fileUrl).
+  const docSummary = summarizeRequiredDocumentSlots(profile?.documents, {
+    experienced,
+    salaryAccountNotCreated: salaryNotCreated,
+  });
+
+  // Profile strength — server-computed from real fields (BUG_377 payload).
+  const strength = profile?.profileStrength;
+  const strengthPct = typeof strength?.pct === 'number' ? strength.pct : null;
+  const strengthSub = (() => {
+    if (typeof strength?.total !== 'number' || typeof strength?.complete !== 'number') {
+      return 'Completes as you fill your profile';
+    }
+    const remaining = Math.max(0, strength.total - strength.complete);
+    return remaining > 0 ? `${remaining} item${remaining !== 1 ? 's' : ''} to finish` : 'Profile complete';
+  })();
+
+  // ── BUG_477d — tasks derived from real data (no static list) ─────────────
+  const tasks: DashboardTask[] = [];
+  for (const slot of docSummary.missing.slice(0, 6)) {
+    tasks.push({
+      icon: 'file', tone: 'red',
+      title: `Upload ${slot.label}`,
+      sub: 'Required document for your onboarding',
+      cta: 'Upload', href: '/onboarding-portal',
+    });
+  }
+  for (const sec of profileSections.filter((s) => s.status === 'needs_correction')) {
+    const nm = sec.sectionName || sec.sectionKey;
+    tasks.push({
+      icon: 'edit', tone: 'amber',
+      title: `Fix ${nm}`,
+      sub: sec.remarks ? String(sec.remarks) : 'HR sent this section back — review and resubmit',
+      cta: 'Open', href: '/onboarding-portal',
+    });
+  }
+  if (pendingReqs.length > 0) {
+    tasks.push({
+      icon: 'inbox', tone: 'blue',
+      title: 'Track your update requests',
+      sub: `${pendingReqs.length} request${pendingReqs.length !== 1 ? 's' : ''} awaiting HR`,
+      cta: 'View', href: '/my-profile/update-requests',
+    });
+  }
+  const openTasks = tasks.length;
   const openItems = openTasks + pendingReqs.length;
 
   const stats = [
     { l: 'With company', v: <>{tenure.years}<em>y</em> {tenure.months}<em>m</em></>, s: `since ${doj}`, pct: 70, ic: 'briefcase', go: () => router.push('/my-profile') },
-    { l: 'Profile strength', v: <><CountUp to={86} /><em>%</em></>, s: '2 items to finish', pct: 86, ic: 'user', go: () => router.push('/my-profile') },
+    {
+      l: 'Profile strength',
+      v: strengthPct !== null ? <><CountUp to={strengthPct} /><em>%</em></> : '—',
+      s: strengthSub,
+      pct: strengthPct ?? 0,
+      ic: 'user', go: () => router.push('/my-profile'),
+    },
     { l: 'Open requests', v: <CountUp to={pendingReqs.length} />, s: `${pendingReqs.length} awaiting HR`, pct: 50, ic: 'inbox', go: () => router.push('/my-profile/update-requests') },
-    { l: 'Documents', v: <><CountUp to={11} /><em>/12</em></>, s: '1 needs re-upload', pct: 92, ic: 'file', go: () => router.push('/my-profile') },
+    {
+      l: 'Documents',
+      v: docSummary.required > 0 ? <><CountUp to={docSummary.uploaded} /><em>/{docSummary.required}</em></> : '—',
+      s: docSummary.required === 0
+        ? 'No required documents yet'
+        : docSummary.missing.length > 0
+          ? `${docSummary.missing.length} to upload`
+          : 'All required documents uploaded',
+      pct: docSummary.required > 0 ? Math.round((docSummary.uploaded / docSummary.required) * 100) : 0,
+      ic: 'file', go: () => router.push('/onboarding-portal'),
+    },
   ];
 
   // Steps helpers for the request tracker card
-  const stepsOf = (r: any) => r.flow.map(([t, d]: [string, string]) => [t.replace(' by you', '').replace(' (advisory)', ''), (d || '').split(' · ').slice(-1)[0]]);
-  const curOf = (r: any) => { const i = r.flow.findIndex((f: any) => f[2] === 'cur'); return i < 0 ? r.flow.length : i; };
+  const stepsOf = (r: AdaptedRequest) => r.flow.map(([t, d]) => [t.replace(' by you', '').replace(' (advisory)', ''), (d || '').split(' · ').slice(-1)[0]] as [string, string]);
+  const curOf = (r: AdaptedRequest) => { const i = r.flow.findIndex((f) => f[2] === 'cur'); return i < 0 ? r.flow.length : i; };
 
-  // Journey milestones — joined → confirmed → promoted → next review → anniversary
-  const journey = (() => {
-    if (!me?.dateOfJoining) return [];
+  // ── BUG_477e — journey from the employee record ONLY (no fabricated
+  //    probation/confirmation dates, no invented review cycle):
+  //    Joined (dateOfJoining) → Onboarding completed (onboardingCompletedAt)
+  //    → current employment status (probation / confirmed, no fake dates).
+  const journey: JourneyMilestone[] = [];
+  if (me?.dateOfJoining) {
     const d = new Date(me.dateOfJoining);
-    const joinedStr = d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
-    const confirmed = new Date(d); confirmed.setMonth(confirmed.getMonth() + 6);
-    const promoted = new Date(d); promoted.setFullYear(promoted.getFullYear() + (tenure.years > 0 ? tenure.years - 1 : 0) + 1);
-    const nextReview = new Date(now.getFullYear() + 1, 3, 1);
-    const anniversary = new Date(d); anniversary.setFullYear(anniversary.getFullYear() + (tenure.years + 1));
-    return [
-      [joinedStr, 'Joined', `${desig} · ${branch}`, 'big', 'userPlus'],
-      [confirmed.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }), 'Confirmed', 'Probation completed', '', 'check'],
-      [nextReview.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }), 'Next review cycle', 'Eligible for promotion', 'fut', 'chart'],
-      [anniversary.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }), `${tenure.years + 1}-year anniversary`, 'In ~1 year', 'fut', 'cake'],
-    ] as [string, string, string, string, string][];
-  })();
+    if (!isNaN(d.getTime())) {
+      journey.push({
+        d: d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }),
+        t: 'Joined', s: `${desig} · ${branch}`, cls: 'big', ic: 'userPlus',
+      });
+    }
+  }
+  if (me?.onboardingCompletedAt) {
+    const d = new Date(me.onboardingCompletedAt);
+    if (!isNaN(d.getTime())) {
+      journey.push({
+        d: d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+        t: 'Onboarding completed', s: 'Profile verified by HR', cls: '', ic: 'check',
+      });
+    }
+  }
+  const empStatus = String(me?.employeeStatus || '').toLowerCase();
+  if (empStatus === 'probation') {
+    journey.push({ d: 'Current', t: 'On probation', s: 'Probation period in progress', cls: '', ic: 'clock' });
+  } else if (empStatus === 'confirmed') {
+    journey.push({ d: 'Current', t: 'Confirmed', s: 'Employment confirmed', cls: '', ic: 'check' });
+  }
 
-  // Assets — from employee record, fallback to demo set so the card always renders
-  const assets = me?.assets && me.assets.length
-    ? me.assets.slice(0, 3).map((a: any) => [a.icon || 'laptop', a.name || a.title || 'Asset', a.issuedAt ? `Issued ${fmtDate(a.issuedAt)}` : 'Issued', a.tag || a.assetId || a.id || '—'])
-    : [
-        ['laptop', 'MacBook Pro 14" M3', 'Issued 12 Jun 2023', 'MQ-LT-0412'] as [string, string, string, string],
-        ['idcard', 'Access card', `${branch} · Floors 3 & 4`, 'AC-30981'] as [string, string, string, string],
-        ['phone', 'Headset — Jabra Evolve2', 'Issued 02 Feb 2025', 'MQ-HS-0077'] as [string, string, string, string],
-      ];
-
-  // Celebrations — birthdays & work anniversaries this week. Falls back to
-  // demo data when the /api/social/celebrations endpoint is unavailable.
-  const celebrations: [string, string, string, string][] = [
-    ['Kavya Joshi', 'Birthday · today', 'cake', '#ec4899'],
-    ['Arjun Nair', '3 yrs at company · Sat', 'briefcase', '#16a34a'],
-    ['Neha Gupta', 'Joined Platform team · Mon', 'userPlus', '#2563eb'],
-    ['Rohan Kulkarni', 'Birthday · 16 Dec', 'cake', '#ec4899'],
-  ];
+  // ── Assets — real assignments only (the demo fallback was removed).
+  //    /api/my-profile exposes no assets payload today, so the widget shows
+  //    an honest empty state until the module feeds real rows.
+  const assets: AssetDisplay[] = (me?.assets || []).slice(0, 3).map((a) => ({
+    icon: a.icon || 'laptop',
+    title: a.name || a.title || 'Asset',
+    sub: a.issuedAt ? `Issued ${fmtDate(a.issuedAt)}` : 'Issued',
+    tag: a.tag || a.assetId || a.id || '—',
+  }));
 
   return (
     <EssAccessGate bypassForAdmins>
@@ -292,24 +506,22 @@ export default function EmployeeDashboardPage() {
           </div>
           <div className="me-cb">
             <div className="todo">
-              {tasks.map(([ic, tone, t, s, due, cta], i) => (
-                <div key={i} className={`td ${todo[i] ? 'done' : ''}`}>
-                  <span className={`td-ic ${tone}`}>
-                    <Icon name={todo[i] ? 'check' : ic} size={16} stroke={todo[i] ? 2.6 : 1.8} />
+              {tasks.map((t, i) => (
+                <div key={i} className="td" style={{ cursor: 'pointer' }} onClick={() => router.push(t.href)}>
+                  <span className={`td-ic ${t.tone}`}>
+                    <Icon name={t.icon} size={16} stroke={1.8} />
                   </span>
                   <div style={{ minWidth: 0 }}>
-                    <b>{t}</b>
-                    <span>{s}{due && <> · <span className="due">{due}</span></>}</span>
+                    <b>{t.title}</b>
+                    <span>{t.sub}</span>
                   </div>
-                  {todo[i]
-                    ? <Badge tone="green">Done</Badge>
-                    : <Btn small onClick={() => { setTodo({ ...todo, [i]: true }); toast(`${t} — done`); }}>{cta}</Btn>}
+                  <Btn small onClick={(e?: MouseEvent) => { e?.stopPropagation(); router.push(t.href); }}>{t.cta}</Btn>
                 </div>
               ))}
               {tasks.length === 0 && (
                 <div className="td done">
                   <span className="td-ic"><Icon name="check" size={16} stroke={2.6} /></span>
-                  <div><b>All caught up!</b><span>No pending items.</span></div>
+                  <div><b>No pending tasks</b><span>You&apos;re all caught up.</span></div>
                 </div>
               )}
             </div>
@@ -320,24 +532,24 @@ export default function EmployeeDashboardPage() {
           <div className="me-ch">
             <div>
               <h3>Request tracker</h3>
-              <p>Follow every change you've asked HR for</p>
+              <p>Follow every change you&apos;ve asked HR for</p>
             </div>
             <span className="me-link" onClick={() => router.push('/my-profile/update-requests')}>All requests<Icon name="right" size={13} /></span>
           </div>
           <div className="me-cb">
-            {reqs.slice(0, 3).map((r: any) => (
+            {reqs.slice(0, 3).map((r) => (
               <div key={r.id} className="rq" style={{ cursor: 'pointer' }} onClick={() => router.push('/my-profile/update-requests')}>
                 <div className="rq-h">
                   <div>
                     <b>{r.cat} change</b>
-                    <span>{r.changes.map((c: any) => c[0]).slice(0, 2).join(', ')} · raised {r.date.slice(0, 6)}</span>
+                    <span>{r.changes.map((c) => c[0]).slice(0, 2).join(', ')} · raised {r.date.slice(0, 6)}</span>
                   </div>
                   {r.s === 'Pending' && r.major
                     ? <span className="appr-badge"><Icon name="shield" size={10} />HR approval</span>
                     : <Status s={r.s === 'Approved' ? 'Completed' : r.s} />}
                 </div>
                 <div className="rq-steps">
-                  {stepsOf(r).map(([l, d]: [string, string], j: number) => (
+                  {stepsOf(r).map(([l, d], j) => (
                     <div key={j} className={`rq-s ${j < curOf(r) || r.s !== 'Pending' ? 'done' : j === curOf(r) ? 'cur' : ''}`}>
                       <i />{l}{d && <em>{d}</em>}
                     </div>
@@ -363,11 +575,11 @@ export default function EmployeeDashboardPage() {
           {journey.length > 0 ? (
             <div className="jr-track">
               <div className="jr-line" />
-              <div className="jr-fill" style={{ width: `calc(100% / ${journey.length} * ${journey.filter(([, , , cls]) => cls !== 'fut').length})` }} />
-              {journey.map(([d, t, s, cls, ic], i) => (
-                <div key={i} className={`jr-m ${cls}`}>
-                  <span className="jr-dot"><Icon name={ic} size={11} stroke={2.4} /></span>
-                  <small>{d}</small><b>{t}</b><span>{s}</span>
+              <div className="jr-fill" style={{ width: `calc(100% / ${journey.length} * ${journey.filter((j) => j.cls !== 'fut').length})` }} />
+              {journey.map((j, i) => (
+                <div key={i} className={`jr-m ${j.cls}`}>
+                  <span className="jr-dot"><Icon name={j.ic} size={11} stroke={2.4} /></span>
+                  <small>{j.d}</small><b>{j.t}</b><span>{j.s}</span>
                 </div>
               ))}
             </div>
@@ -388,13 +600,15 @@ export default function EmployeeDashboardPage() {
             <span className="me-link" onClick={() => router.push('/my-profile')}>Details<Icon name="right" size={13} /></span>
           </div>
           <div className="me-cb">
-            {assets.map(([ic, t, s, tag]: any) => (
-              <div key={tag} className="as">
-                <span className="asset-ic"><Icon name={ic} size={16} /></span>
-                <div style={{ minWidth: 0 }}><b>{t}</b><span>{s}</span></div>
-                <span className="mono">{tag}</span>
+            {assets.length > 0 ? assets.map((a) => (
+              <div key={a.tag} className="as">
+                <span className="asset-ic"><Icon name={a.icon} size={16} /></span>
+                <div style={{ minWidth: 0 }}><b>{a.title}</b><span>{a.sub}</span></div>
+                <span className="mono">{a.tag}</span>
               </div>
-            ))}
+            )) : (
+              <div className="muted xs" style={{ padding: 12 }}>No assets assigned yet — anything IT issues to you will appear here.</div>
+            )}
             <div className="row jb mt8">
               <span className="muted xs">Something missing or faulty?</span>
               <span className="me-link" onClick={() => toast('IT ticket raised', 'blue')}>Report an issue</span>
@@ -410,23 +624,9 @@ export default function EmployeeDashboardPage() {
             </div>
           </div>
           <div className="me-cb">
-            {celebrations.map(([n, s, ic, c]) => (
-              <div key={n} className="cel">
-                <span className="cel-av">
-                  <Avatar name={n} size={36} />
-                  <i style={{ color: c }}><Icon name={ic} size={10} stroke={2.4} /></i>
-                </span>
-                <div style={{ minWidth: 0 }}><b>{n}</b><span>{s}</span></div>
-                <button className={`wish ${wish[n] ? 'on' : ''}`} onClick={() => {
-                  setWish({ ...wish, [n]: true });
-                  if (!wish[n]) toast(`Wishes sent to ${n.split(' ')[0]}`);
-                }}>
-                  {wish[n]
-                    ? <><Icon name="check" size={12} stroke={2.6} />Sent</>
-                    : 'Wish'}
-                </button>
-              </div>
-            ))}
+            {/* BUG_477g — birthdays / anniversaries are not invented here;
+                the celebrations feed lands here once the social module ships. */}
+            <div className="muted xs" style={{ padding: 12 }}>No celebrations today.</div>
           </div>
         </div>
       </div>

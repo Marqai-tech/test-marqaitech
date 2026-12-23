@@ -53,19 +53,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
     }
 
-    // Transition employee lifecycle to invitation_sent (if currently pending_joining)
-    if (employee.lifecycleStatus === 'pending_joining' || !employee.lifecycleStatus) {
-      const { transitionLifecycle } = await import('@/lib/employee-lifecycle');
-      try {
-        await transitionLifecycle(db, employeeId, 'invitation_sent', {
-          actorUserId: auth.userId,
-          actorName: actorName || auth.email || null,
-          reason: resend ? 'Invitation resent by HR' : 'Onboarding invitation sent by HR',
-        });
-      } catch {
-        // Non-fatal
-      }
-    }
+    // ─── Invitation lifecycle (BUG_483) ───
+    // The lifecycle transition previously ran BEFORE the email was even sent
+    // (and before the token existed), so a failed delivery still advanced the
+    // employee to invitation_sent and the audit row claimed the invite went
+    // out. The transition now happens AFTER the delivery attempt and only on
+    // a REAL delivery; failures park the employee at credentialsStatus
+    // 'invite_failed' (matching dispatchEmployeeInvitation) so the joiners
+    // list shows an honest "Invite failed" badge with a working Resend.
 
     const { token, expiresAt } = await createInvitation(db, employeeId, {
       sentById: auth.userId,
@@ -182,14 +177,85 @@ export async function POST(request: Request) {
     } else {
       emailError = 'No email address on the employee record — nothing was sent';
     }
-    await writeAuditLog(db, {
-      userId: auth.userId,
-      action: resend ? 'EMPLOYEE_INVITATION_RESENT' : 'EMPLOYEE_INVITATION_SENT',
-      module: 'employees',
-      details: `Invitation ${resend ? 'resent' : 'sent'} to ${emailTargetResolved}${emailSent ? ' (email delivered)' : emailError ? ` (email NOT delivered: ${emailError})` : ' (no email attempted)'}`,
-      targetEmployeeId: employeeId,
-      reason: `Expires at ${expiresAt.toISOString()}`,
-    });
+    // ─── BUG_483 — lifecycle + credentials follow the REAL delivery result ───
+    // (mirrors dispatchEmployeeInvitation so every invite path behaves the
+    // same: success advances the lifecycle + marks 'invited'; failure leaves
+    // the lifecycle untouched, parks 'invite_failed' and alerts HR.)
+    const employeeName = `${employee.firstName || ''} ${employee.lastName || ''}`.trim() || emailTargetResolved;
+    if (emailSent) {
+      if (employee.lifecycleStatus === 'pending_joining' || !employee.lifecycleStatus) {
+        const { transitionLifecycle } = await import('@/lib/employee-lifecycle');
+        try {
+          await transitionLifecycle(db, employeeId, 'invitation_sent', {
+            actorUserId: auth.userId,
+            actorName: actorName || auth.email || null,
+            reason: resend ? 'Invitation resent by HR' : 'Onboarding invitation sent by HR',
+          });
+        } catch {
+          // Non-fatal — invalid transitions are logged by the lifecycle lib.
+        }
+      }
+      await db.employee.update({
+        where: { id: employeeId },
+        data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date(), credentialsInvitedBy: auth.userId },
+      }).catch(() => { /* non-fatal */ });
+
+      await writeAuditLog(db, {
+        userId: auth.userId,
+        action: resend ? 'EMPLOYEE_INVITATION_RESENT' : 'EMPLOYEE_INVITATION_SENT',
+        module: 'employees',
+        details: `Invitation ${resend ? 'resent' : 'sent'} to ${emailTargetResolved} (email delivered)`,
+        targetEmployeeId: employeeId,
+        reason: `Expires at ${expiresAt.toISOString()}`,
+      });
+    } else {
+      const prevEmp = await db.employee.findUnique({
+        where: { id: employeeId },
+        select: { credentialsStatus: true },
+      }).catch(() => null);
+      await db.employee.update({
+        where: { id: employeeId },
+        data: { credentialsStatus: 'invite_failed' },
+      }).catch(() => { /* non-fatal */ });
+
+      // Honest FAILED audit row (structured, like the sender writes it).
+      await writeAuditLog(db, {
+        userId: auth.userId,
+        action: 'EMPLOYEE_INVITATION_FAILED',
+        module: 'employees',
+        details: `Invitation ${resend ? 'resent' : 'sent'} to ${emailTargetResolved} FAILED${emailError ? `: ${emailError}` : ''}`,
+        targetEmployeeId: employeeId,
+        fieldName: 'credentialsStatus',
+        oldValue: prevEmp?.credentialsStatus || null,
+        newValue: 'invite_failed',
+        reason: emailError || 'Email delivery failed',
+      });
+
+      // HR alert (in-app bell) — same role set as dispatchEmployeeInvitation.
+      try {
+        if (tenantId) {
+          const { createNotification } = await import('@/lib/notifications');
+          const hrUsers = await db.user.findMany({
+            where: { role: { in: ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin', 'company_hr_admin'] }, status: 'active' },
+            select: { id: true },
+            take: 50,
+          });
+          for (const hrUser of hrUsers) {
+            await createNotification({
+              tenantId,
+              userId: hrUser.id,
+              title: 'Invitation email failed',
+              message: `The invitation email to ${employeeName} (${emailTargetResolved || 'no email on record'}) could NOT be delivered${emailError ? `: ${emailError}` : ''}. Fix the sending domain / tenant SMTP, then use Resend.`,
+              type: 'error',
+              category: 'alert',
+              link: '/employees/joiners',
+            });
+          }
+        }
+      } catch (notifyErr) {
+        console.warn('[invitations POST] invite-failed HR alert failed (non-fatal):', notifyErr instanceof Error ? notifyErr.message : notifyErr);
+      }
+    }
 
     // Return the link so HR can copy it, plus an honest email delivery result
     // so the UI can warn when the invitation did NOT actually reach the joiner.
@@ -222,11 +288,45 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const employeeId = searchParams.get('employeeId');
+    const db = await getDb(request);
+
+    // BUG_483 — tenant-wide latest-delivery map for the New Joiners page.
+    // The /api/employees list payload carries credentialsStatus (now possibly
+    // 'invite_failed') but NOT the EmployeeInvitation deliveryError, so the
+    // page fetches this once to show WHY an invite failed. Rows are returned
+    // newest-first and collapsed to the latest row per employee. Privileged
+    // roles only — the per-employee contract below is unchanged.
     if (!employeeId) {
-      return NextResponse.json({ error: 'Missing employeeId' }, { status: 400 });
+      const privileged = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);
+      if (!privileged) {
+        return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403 });
+      }
+      await ensureSchemaSynced();
+      const invites = await db.employeeInvitation.findMany({
+        orderBy: { createdAt: 'desc' },
+        select: { employeeId: true, status: true, deliveryStatus: true, deliveryError: true, sentAt: true, inviteCount: true },
+        take: 2000,
+      });
+      const byEmployee: Record<string, {
+        status: string | null;
+        deliveryStatus: string | null;
+        deliveryError: string | null;
+        sentAt: Date | null;
+        inviteCount: number;
+      }> = {};
+      for (const inv of invites) {
+        if (byEmployee[inv.employeeId]) continue; // rows arrive newest-first
+        byEmployee[inv.employeeId] = {
+          status: inv.status || null,
+          deliveryStatus: inv.deliveryStatus || null,
+          deliveryError: inv.deliveryError || null,
+          sentAt: inv.sentAt || null,
+          inviteCount: inv.inviteCount || 0,
+        };
+      }
+      return NextResponse.json({ byEmployee });
     }
 
-    const db = await getDb(request);
     await ensureSchemaSynced();
 
     const invitations = await db.employeeInvitation.findMany({

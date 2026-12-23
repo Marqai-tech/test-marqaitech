@@ -224,7 +224,13 @@ export async function GET(req: NextRequest) {
     payload.probations = await (async () => {
       if (!isStatic('probation_confirmation') && !isManager('probation_confirmation') && !scopes.override) return [];
       try {
-        const whereParts: string[] = [`pr."reviewCycle" = 'Probation'`];
+        const whereParts: string[] = [
+          `pr."reviewCycle" = 'Probation'`,
+          // BUG_488 — not-yet-joined employees must not appear in the
+          // approval queue (no joining date, future joining date, or still
+          // in a pre-joining lifecycle status).
+          `(e."id" IS NOT NULL AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW() AND (e."lifecycleStatus" IS NULL OR e."lifecycleStatus" NOT IN ('pending_joining')))`,
+        ];
         if (!scopes.override) {
           const sub: string[] = [];
           if (isStatic('probation_confirmation')) sub.push(`pr."status" IN ('pending','in_progress')`);

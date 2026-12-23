@@ -2,17 +2,127 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
-  Section, Radio, Check, Dropzone, FormFooter, Timeline, toast, getAuthHeaders, apiUrl,
+  Icon, Badge, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
+  Section, Timeline, Modal, Status, toast, getAuthHeaders, apiUrl,
   useEmployeeOptions,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
+/* ── BUG_487 — approval chain visibility types ── */
+interface TermApprovalEntry {
+  action?: string;
+  userId?: string;
+  at?: string;
+  reason?: string;
+  tier?: number;
+  effective?: boolean;
+}
+interface TermTier {
+  approverType?: string;
+  approverName?: string;
+}
+interface ChecklistItem {
+  item: string;
+  done: boolean;
+}
+interface TerminationRow {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeCode: string;
+  department?: string;
+  designation?: string;
+  terminationType?: string | null;
+  terminationDate?: string | null;
+  lastWorkingDate?: string | null;
+  status: string;
+  rejectionReason?: string | null;
+  settlementStatus?: string | null;
+  approvalHistory?: TermApprovalEntry[] | null;
+  approvalTiers?: TermTier[] | null;
+  exitChecklist?: ChecklistItem[] | null;
+}
+
+function asEntries(raw: unknown): TermApprovalEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((e): e is TermApprovalEntry => Boolean(e) && typeof e === 'object');
+}
+function asTiers(raw: unknown): TermTier[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((e): e is TermTier => Boolean(e) && typeof e === 'object');
+}
+function asChecklist(raw: unknown): ChecklistItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((e): e is ChecklistItem => Boolean(e) && typeof e === 'object' && typeof (e as ChecklistItem).item === 'string')
+    .map((e) => ({ item: e.item, done: Boolean(e.done) }));
+}
+
+function fmtDateTime(d: string | null | undefined): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+/** BUG_487 — build the read-only approval chain steps for a termination row. */
+function chainTimelineItems(row: TerminationRow): Array<{ t: string; s: string; state?: string }> {
+  const history = asEntries(row.approvalHistory);
+  const tiers = asTiers(row.approvalTiers);
+  const items: Array<{ t: string; s: string; state?: string }> = [];
+  const submitted = history.find((h) => h.action === 'submitted');
+  items.push({ t: 'Submitted', s: `by ${submitted?.userId || 'admin'} · ${fmtDateTime(submitted?.at)}`, state: 'done' });
+
+  if (tiers.length > 0) {
+    const tierApprovals = history.filter((h) => h.action === 'approved' && typeof h.tier === 'number');
+    const rejected = row.status === 'rejected';
+    for (let i = 0; i < tiers.length; i++) {
+      const tier = tiers[i];
+      const label = tier?.approverName || tier?.approverType || `Tier ${i + 1}`;
+      const done = tierApprovals.find((h) => h.tier === i + 1);
+      if (done) {
+        items.push({
+          t: `${label} — Approved`,
+          s: `by ${done.userId || '—'} · ${fmtDateTime(done.at)}${done.effective ? ' · effective (termination date reached)' : ''}`,
+          state: 'done',
+        });
+      } else if (rejected) {
+        items.push({ t: label, s: 'Not reached' });
+      } else if (tierApprovals.length === i) {
+        items.push({ t: label, s: 'Awaiting decision', state: 'cur' });
+      } else {
+        items.push({ t: label, s: 'Pending' });
+      }
+    }
+  } else {
+    // Legacy rows (created before tiers were persisted) — list recorded decisions.
+    for (const h of history) {
+      if (h.action === 'submitted') continue;
+      const label = h.action === 'rejected' ? 'Rejected' : `Approved${typeof h.tier === 'number' ? ` (level ${h.tier})` : ''}`;
+      items.push({ t: label, s: `by ${h.userId || '—'} · ${fmtDateTime(h.at)}${h.reason ? ` · ${h.reason}` : ''}`, state: 'done' });
+    }
+    if (!items.some((it) => it.t !== 'Submitted' && it.state === 'done')) {
+      items.push({ t: 'Approval decision', s: 'Awaiting decision', state: 'cur' });
+    }
+  }
+
+  if (row.status === 'rejected') {
+    const decided = history.find((h) => h.action === 'rejected');
+    items.push({ t: 'Termination rejected', s: `${fmtDateTime(decided?.at)}${row.rejectionReason ? ` · ${row.rejectionReason}` : ''}`, state: 'done' });
+  }
+  if (row.status === 'approved' || row.status === 'completed') {
+    const decided = history.filter((h) => h.action === 'approved').pop();
+    items.push({ t: 'Final approval recorded', s: `by ${decided?.userId || '—'} · ${fmtDateTime(decided?.at)} · exit clearance checklist generated`, state: 'done' });
+  }
+  return items;
+}
+
 export default function TerminationPage() {
   const router = useRouter();
-  const [items, setItems] = useState<any[]>([]);
+  const [items, setItems] = useState<TerminationRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [chainRow, setChainRow] = useState<TerminationRow | null>(null);
   const { empOptions, employees } = useEmployeeOptions();
 
   // Form state
@@ -27,48 +137,60 @@ export default function TerminationPage() {
   const [detailedReason, setDetailedReason] = useState('');
   const [finalSettlement, setFinalSettlement] = useState(true);
   // BUG_285 fix: track the uploaded evidence file.
-  const [evidenceFile, setEvidenceFile] = useState<any>(null);
+  const [evidenceFile, setEvidenceFile] = useState<{ name: string; size: number } | null>(null);
   // BUG_293 fix: track compliance checklist completion so Submit stays
   // disabled until all four items are confirmed.
   const [checks, setChecks] = useState<boolean[]>([false, false, false, false]);
   const allChecks = checks.every(Boolean);
 
   // BUG_285 fix: validate evidence uploads — PDF/JPG/PNG only, ≤ 5 MB.
-  const onEvidenceChange = (e: any) => {
+  const onEvidenceChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e?.target?.files?.[0];
     if (!f) { setEvidenceFile(null); return; }
     const okType = /pdf|jpe?g|png/i.test(f.type || '') || /\.(pdf|jpe?g|png)$/i.test(f.name || '');
     if (!okType) { toast('Only PDF, JPG or PNG files are allowed', 'red'); e.target.value = ''; setEvidenceFile(null); return; }
     if (f.size > 5 * 1024 * 1024) { toast('File exceeds the 5 MB limit', 'red'); e.target.value = ''; setEvidenceFile(null); return; }
-    setEvidenceFile(f);
+    setEvidenceFile({ name: f.name, size: f.size });
   };
 
   // BUG_292 fix: human-friendly date + capitalised status for the recent list.
-  const fmtDate = (d: any) => {
+  const fmtDate = (d: string | Date | null | undefined) => {
     if (!d) return '';
     const dt = new Date(d);
     if (isNaN(dt.getTime())) return String(d);
     return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
   };
-  const capStatus = (s: any) => {
+  const capStatus = (s: string | null | undefined) => {
     const str = String(s || 'Pending');
     return str.charAt(0).toUpperCase() + str.slice(1);
   };
 
-  useEffect(() => {
+  const loadItems = () => {
     fetch(apiUrl('/api/employees/termination?limit=50'), { headers: getAuthHeaders() })
-      .then(r => r.json())
-      .then(d => {
-        const list = d.terminations || d.data || d.items || [];
-        setItems(list);
+      .then((r) => r.json())
+      .then((d) => {
+        const list = (d.terminations || d.data || d.items || []) as Array<Record<string, unknown>>;
+        setItems(list.map((r) => ({
+          ...(r as unknown as TerminationRow),
+          id: String(r.id || ''),
+          employeeId: String(r.employeeId || ''),
+          status: String(r.status || 'pending'),
+          approvalHistory: asEntries(r.approvalHistory),
+          approvalTiers: asTiers(r.approvalTiers),
+          exitChecklist: asChecklist(r.exitChecklist),
+        })));
         setLoading(false);
       })
       .catch(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadItems();
   }, []);
 
-  const selEmp = employees.find((e: any) => {
-    const name = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim();
-    const id = e.employeeId || e.id || '';
+  const selEmp = employees.find((e: Record<string, unknown>) => {
+    const name = `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim();
+    const id = String(e.employeeId || e.id || '');
     return `${name} · ${id}` === selEmpOpt;
   }) || null;
 
@@ -112,12 +234,10 @@ export default function TerminationPage() {
         setChecks([false, false, false, false]);
         setEvidenceFile(null);
         // Reload list
-        fetch(apiUrl('/api/employees/termination?limit=50'), { headers: getAuthHeaders() })
-          .then(r => r.json())
-          .then(d => setItems(d.terminations || d.data || []));
+        loadItems();
       }
-    } catch (e: any) {
-      toast('Failed to submit: ' + (e.message || 'error'), 'red');
+    } catch (e) {
+      toast('Failed to submit: ' + (e instanceof Error ? e.message : 'error'), 'red');
     }
     setSubmitting(false);
   };
@@ -135,30 +255,30 @@ export default function TerminationPage() {
           <Section title="Employee"><Grid cols={3}>
             <Field label="Select Employee" req span={2}>
               <div className="sel">
-                <select className="inp" value={selEmpOpt} onChange={(e: any) => setSelEmpOpt(e.target.value)}>
+                <select className="inp" value={selEmpOpt} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSelEmpOpt(e.target.value)}>
                   <option value="" disabled>Select employee</option>
                   {empOptions.map((o: string) => <option key={o} value={o}>{o}</option>)}
                 </select>
                 <Icon name="down" size={14} />
               </div>
             </Field>
-            <Field label="Current Status"><Input value={selEmp?.status || '—'} readOnly className="inp ro" /></Field>
+            <Field label="Current Status"><Input value={String(selEmp?.status || '—')} readOnly className="inp ro" /></Field>
           </Grid></Section>
           <Section title="Termination Details"><Grid cols={3}>
             <Field label="Termination Type" req>
               <div className="sel">
-                <select className="inp" value={termType} onChange={(e: any) => setTermType(e.target.value)}>
+                <select className="inp" value={termType} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setTermType(e.target.value)}>
                   <option value="" disabled>Select type…</option>
                   {['Performance', 'Misconduct', 'Absconding', 'Redundancy / Layoff', 'Probation failure', 'Contract end', 'Policy violation'].map(o => <option key={o} value={o}>{o}</option>)}
                 </select>
                 <Icon name="down" size={14} />
               </div>
             </Field>
-            <Field label="Termination Date" req><Input type="date" value={termDate} onChange={(e: any) => setTermDate(e.target.value)} /></Field>
-            <Field label="Last Working Day" req><Input type="date" value={lwd} onChange={(e: any) => setLwd(e.target.value)} /></Field>
+            <Field label="Termination Date" req><Input type="date" value={termDate} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTermDate(e.target.value)} /></Field>
+            <Field label="Last Working Day" req><Input type="date" value={lwd} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setLwd(e.target.value)} /></Field>
             <Field label="Notice Period Served">
               <div className="sel">
-                <select className="inp" value={noticeServed ? 'Yes' : 'No'} onChange={(e: any) => setNoticeServed(e.target.value === 'Yes')}>
+                <select className="inp" value={noticeServed ? 'Yes' : 'No'} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setNoticeServed(e.target.value === 'Yes')}>
                   <option>No</option><option>Yes</option>
                 </select>
                 <Icon name="down" size={14} />
@@ -166,7 +286,7 @@ export default function TerminationPage() {
             </Field>
             <Field label="Reason Category" req>
               <div className="sel">
-                <select className="inp" value={reasonCat} onChange={(e: any) => setReasonCat(e.target.value)}>
+                <select className="inp" value={reasonCat} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setReasonCat(e.target.value)}>
                   <option value="" disabled>Select category…</option>
                   {['Performance', 'Misconduct', 'Absconding', 'Redundancy', 'Policy violation', 'Other'].map(o => <option key={o} value={o}>{o}</option>)}
                 </select>
@@ -175,13 +295,13 @@ export default function TerminationPage() {
             </Field>
             <Field label="Final Settlement Required">
               <div className="sel">
-                <select className="inp" value={finalSettlement ? 'Yes' : 'No'} onChange={(e: any) => setFinalSettlement(e.target.value === 'Yes')}>
+                <select className="inp" value={finalSettlement ? 'Yes' : 'No'} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFinalSettlement(e.target.value === 'Yes')}>
                   <option>Yes</option><option>No</option>
                 </select>
                 <Icon name="down" size={14} />
               </div>
             </Field>
-            <Field label="Detailed Reason" req span={3}><Textarea rows={4} value={detailedReason} onChange={(e: any) => setDetailedReason(e.target.value)} placeholder="Describe the grounds for termination" /></Field>
+            <Field label="Detailed Reason" req span={3}><Textarea rows={4} value={detailedReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setDetailedReason(e.target.value)} placeholder="Describe the grounds for termination" /></Field>
           </Grid></Section>
           <Section title="Compliance Checklist"><div className="stack g10">
             {[
@@ -249,21 +369,70 @@ export default function TerminationPage() {
             ) : items.length === 0 ? (
               <div className="p4 center muted" style={{ padding: '20px', textAlign: 'center' }}>No termination records.</div>
             ) : (
-              items.slice(0, 5).map((it: any, i: number) => (
-                <div key={i} className="ev">
+              items.slice(0, 5).map((it) => (
+                <div key={it.id} className="ev">
                   <span className="ic-sq"><Icon name="userX" size={14} /></span>
                   <div>
-                    <b>{it.employeeName || `${it.employee?.firstName || ''} ${it.employee?.lastName || ''}`}</b>
+                    <b>{it.employeeName || 'Unknown'}</b>
                     {/* BUG_292 fix: formatted date + capitalised status. */}
                     <span>{it.terminationType || 'Termination'} · {fmtDate(it.lastWorkingDate || it.terminationDate)}</span>
                   </div>
-                  <Badge tone={it.status === 'Completed' || it.status === 'approved' ? 'green' : 'amber'}>{capStatus(it.status)}</Badge>
+                  {/* BUG_487 — approval chain viewer per record */}
+                  <div className="row g8" style={{ alignItems: 'center' }}>
+                    <Badge tone={it.status === 'Completed' || it.status === 'approved' ? 'green' : 'amber'}>{capStatus(it.status)}</Badge>
+                    <Btn small variant="ghost" icon="list" onClick={() => setChainRow(it)}>Chain</Btn>
+                  </div>
                 </div>
               ))
             )}
           </Card>
         </div>
       </div>
+
+      {/* ── BUG_487 — read-only approval chain panel ──
+          Decisions themselves stay in My Approvals; this modal only shows the
+          configured tier chain, who decided, when and with which comments. */}
+      <Modal
+        open={Boolean(chainRow)}
+        onClose={() => setChainRow(null)}
+        title="Approval Chain"
+        sub={chainRow ? `${chainRow.employeeName || 'Unknown'} · ${chainRow.employeeCode || ''}` : ''}
+        w={620}
+        footer={<Btn variant="primary" onClick={() => setChainRow(null)}>Close</Btn>}
+      >
+        {chainRow && (
+          <>
+            <div className="row g8" style={{ marginBottom: 12, alignItems: 'center' }}>
+              <span className="lbl" style={{ margin: 0 }}>Current status:</span>
+              <Status s={capStatus(chainRow.status)} />
+              {chainRow.settlementStatus && chainRow.settlementStatus !== 'not_required' && (
+                <span className="muted xs">· Settlement: {chainRow.settlementStatus.replace(/_/g, ' ')}</span>
+              )}
+            </div>
+            <Timeline items={chainTimelineItems(chainRow)} />
+            {chainRow.status === 'rejected' && chainRow.rejectionReason && (
+              <div className="warn" style={{ marginTop: 12 }}>
+                <Icon name="alert" size={14} />Rejection reason: {chainRow.rejectionReason}
+              </div>
+            )}
+            {(chainRow.exitChecklist || []).length > 0 && (
+              <Section title="Exit Clearance & Handover" sub="Generated on final approval">
+                <div className="stack g10">
+                  {chainRow.exitChecklist!.map((c) => (
+                    <span key={c.item} className="chk">
+                      <span className={`cbx ${c.done ? 'on' : ''}`}>{c.done && <Icon name="check" size={11} stroke={3} />}</span>
+                      {c.item}
+                    </span>
+                  ))}
+                </div>
+              </Section>
+            )}
+            <div className="muted xs" style={{ marginTop: 10 }}>
+              Approve / reject / settlement decisions are made in My Approvals by the configured approvers.
+            </div>
+          </>
+        )}
+      </Modal>
     </div>
   );
 }

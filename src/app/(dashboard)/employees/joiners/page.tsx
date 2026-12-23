@@ -27,7 +27,7 @@ function fmtDate(d: string | Date | null | undefined): string {
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-type InviteState = 'not_invited' | 'invited' | 'active';
+type InviteState = 'not_invited' | 'invited' | 'failed' | 'active';
 
 /** Employee row as returned by /api/employees (only the keys this page reads). */
 type EmployeeRow = {
@@ -37,9 +37,18 @@ type EmployeeRow = {
   credentialsStatus?: string | null; credentialsInvitedAt?: string | null; lifecycleStatus?: string | null;
 };
 
+/** BUG_483 — latest EmployeeInvitation delivery info per employee (GET /api/employees/invitations). */
+type DeliveryInfo = {
+  status?: string | null;
+  deliveryStatus?: string | null;
+  deliveryError?: string | null;
+  inviteCount?: number;
+};
+
 function inviteStateOf(e: EmployeeRow): InviteState {
   const cs = String(e.credentialsStatus || 'not_invited');
   if (cs === 'active' || cs === 'inactive') return 'active';
+  if (cs === 'invite_failed') return 'failed';
   if (cs === 'invited') return 'invited';
   return 'not_invited';
 }
@@ -47,6 +56,9 @@ function inviteStateOf(e: EmployeeRow): InviteState {
 function inviteBadge(s: InviteState, e: EmployeeRow) {
   if (e.lifecycleStatus === 'active' && s === 'active') return <Badge tone="green">Activated</Badge>;
   if (s === 'active') return <Badge tone="green">Accepted</Badge>;
+  // BUG_483 — an honest failure state: the email did NOT go out, so the
+  // joiner must not read as "Sent". Red badge + the delivery error below.
+  if (s === 'failed') return <Badge tone="red">Invite failed</Badge>;
   if (s === 'invited') return <Badge tone="blue">Sent</Badge>;
   return <Badge tone="gray">Not invited</Badge>;
 }
@@ -57,6 +69,7 @@ const relName = (v: { name: string } | { title: string } | string | undefined): 
 
 export default function JoinersPage() {
   const [emps, setEmps] = useState<EmployeeRow[]>([]);
+  const [deliveryMap, setDeliveryMap] = useState<Record<string, DeliveryInfo>>({});
   const [loading, setLoading] = useState(true);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState(false);
@@ -82,6 +95,13 @@ export default function JoinersPage() {
       })
       .catch(() => { if (!cancelled) setEmps([]); })
       .finally(() => { if (!cancelled) setLoading(false); });
+    // BUG_483 — fetch the latest invitation delivery per employee so a failed
+    // send can surface its deliveryError next to the red badge (best-effort:
+    // the employees list above remains the primary payload).
+    fetch(apiUrl('/api/employees/invitations'), { headers: getAuthHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (!cancelled && d && d.byEmployee) setDeliveryMap(d.byEmployee as Record<string, DeliveryInfo>); })
+      .catch(() => { /* best-effort only */ });
     return () => { cancelled = true; };
   }, [refreshKey]);
 
@@ -105,6 +125,9 @@ export default function JoinersPage() {
         state: inviteStateOf(e),
         lifecycle: e.lifecycleStatus || 'pending_joining',
         invitedAt: e.credentialsInvitedAt ? fmtDate(e.credentialsInvitedAt) : null,
+        // BUG_483 — honest delivery info for failed invites.
+        deliveryStatus: deliveryMap[e.id]?.deliveryStatus || null,
+        deliveryError: deliveryMap[e.id]?.deliveryError || null,
       };
     });
     const withDoj = mapped.filter(j => !isNaN(j.dojMs));
@@ -117,11 +140,12 @@ export default function JoinersPage() {
       return list.length > 0 ? list : withDoj.slice(0, 8);
     }
     return withDoj.length > 0 ? withDoj : mapped.slice(0, 8);
-  }, [emps, window, fetchedAt]);
+  }, [emps, window, fetchedAt, deliveryMap]);
 
   const stats = useMemo(() => ({
     total: joiners.length,
     invited: joiners.filter(j => j.state === 'invited').length,
+    failed: joiners.filter(j => j.state === 'failed').length,
     accepted: joiners.filter(j => j.state === 'active').length,
     pending: joiners.filter(j => j.state === 'not_invited').length,
   }), [joiners]);
@@ -186,7 +210,7 @@ export default function JoinersPage() {
         <Stat label="Joiners" value={stats.total} sub={window === 'upcoming' ? 'Joining in the next period' : window === 'recent' ? 'Joined last 30 days' : 'All employees'} />
         <Stat label="Invites sent" value={stats.invited} tone="blue" sub="Login details emailed" />
         <Stat label="Accepted" value={stats.accepted} tone="green" sub="Credentials active" />
-        <Stat label="Pending invites" value={stats.pending} tone="amber" />
+        <Stat label="Pending invites" value={stats.pending} tone="amber" sub={stats.failed ? `${stats.failed} invite${stats.failed > 1 ? 's' : ''} failed — resend needed` : undefined} />
       </div>
       <div className="cols-2-1">
         <Card pad={false} title="New joiners"
@@ -249,7 +273,14 @@ export default function JoinersPage() {
                         <td>
                           {busy
                             ? <span className="row g6 xs muted"><span className="spin" />Sending…</span>
-                            : <div className="row g6">{inviteBadge(j.state, j)}{j.invitedAt && <span className="muted xs">{j.invitedAt}</span>}</div>}
+                            : <div>
+                                <div className="row g6">{inviteBadge(j.state, j)}{j.invitedAt && <span className="muted xs">{j.invitedAt}</span>}</div>
+                                {j.state === 'failed' && j.deliveryError && (
+                                  <div className="xs" title={j.deliveryError} style={{ maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#b91c1c', marginTop: 2 }}>
+                                    {j.deliveryError}
+                                  </div>
+                                )}
+                              </div>}
                         </td>
                         <td onClick={ev => ev.stopPropagation()}>
                           {j.state === 'not_invited'
@@ -272,7 +303,7 @@ export default function JoinersPage() {
               <dt>Email</dt><dd>Invitation sent to the login email (personal email first) with onboarding link + temporary password</dd>
               <dt>Onboarding</dt><dd>Joiner completes their profile, then HR approves</dd>
               <dt>After approval</dt><dd>Marked for activation (not activated → activated) · full ESS access enabled</dd>
-              <dt>Status</dt><dd>Not invited → Sent → Accepted → Activated</dd>
+              <dt>Status</dt><dd>Not invited → Sent → Accepted → Activated · a send that did not deliver shows <b>Invite failed</b> — use Resend to retry</dd>
             </dl>
             <div className="info-b mt12">
               <Icon name="shield" size={15} />
