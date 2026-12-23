@@ -1050,6 +1050,19 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
   } catch (error) {
     console.error('Approve/Reject probation review error:', error);
+    // Persistent, inspectable error trace: the runtime logs are not reachable
+    // with the current Vercel token, so land the failure reason in the audit
+    // log (best-effort) where HR can also see it.
+    try {
+      const dbErr = await getDb(request);
+      await dbErr.auditLog.create({
+        data: {
+          action: 'PROBATION_PATCH_ERROR',
+          module: 'employees',
+          details: `PATCH /api/employees/probation failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 900),
+        },
+      }).catch(() => null);
+    } catch { /* non-critical */ }
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
   }
 }
