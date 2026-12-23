@@ -1,8 +1,9 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and request payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
-import { sendEmail } from '@/lib/email-sender';
+import { sendEmail } from '@/lib/email';
 import { invalidateMeCacheForUser } from '@/lib/me-response-cache';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
@@ -12,6 +13,13 @@ import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDepend
 import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import type { PrismaClient } from '@prisma/client';
+
+/**
+ * BUG_439 — fields removed from the HR edit form (UPI ID, Blood Group, UAN, ESI,
+ * PF Nominee, Tax Regime). PUT ignores them even when a stale client sends them:
+ * they are dropped from the Prisma update AND from the raw extra-columns save.
+ */
+const REMOVED_PUT_FIELDS = new Set(['upiId', 'bloodGroup', 'uan', 'esiNumber', 'pfNominee', 'taxRegime']);
 
 function corsHeaders() {
   return {
@@ -192,7 +200,6 @@ async function notifyReportingManagerChange(
       to: newManager.email,
       subject: `${empName} now reports to you`,
       html: htmlWrap('New team member assigned', `<strong>${empName}</strong> has been assigned to report to you. You will now receive their approvals and workflow requests.`),
-      fromName: brand,
     }).catch(() => null);
   }
   if (employee.email && newManagerId) {
@@ -200,7 +207,6 @@ async function notifyReportingManagerChange(
       to: employee.email,
       subject: `Your reporting manager is now ${newName}`,
       html: htmlWrap('Reporting manager updated', `Hi <strong>${empName}</strong>, your reporting manager has been updated${oldName !== '—' ? ` (was ${oldName})` : ''} and is now <strong>${newName}</strong>. Future approvals and workflows will be routed to them.`),
-      fromName: brand,
     }).catch(() => null);
   }
 }
@@ -395,7 +401,7 @@ async function fetchOptionalRelations(db: PrismaClient, employeeId: string, comp
  * Resolve an employee ID to the actual database record.
  * Tries: 1) by CUID id → 2) by employeeId (e.g. "EMP001") → 3) by email
  */
-async function findEmployee(db: PrismaClient, id: string, request?: Request): Promise<any> {
+async function findEmployee(db: PrismaClient, id: string): Promise<any> {
   // Strategy 0: RAW SQL lookup by id (bypasses Prisma relation errors)
   // /api/users/profile uses this same RAW SQL approach and successfully finds
   // employees that Prisma findUnique with include: coreInclude fails to find.
@@ -489,7 +495,7 @@ export async function GET(
 
     try {
       // Step 1: Find the core employee record
-      let employee = await findEmployee(db, id, request);
+      let employee = await findEmployee(db, id);
 
       if (!employee) {
         console.log(`[Employee GET] Employee not found after all strategies for: ${id}`);
@@ -512,15 +518,139 @@ export async function GET(
       // experience & education summaries, statutory ids). Fill ONLY empty
       // columns so HR-set values always win. (User bug report: "Mohith filled
       // all details, HR approved, but his records show empty from the list.")
+      let profileSections: Array<Record<string, unknown>> = [];
       try {
         const sectionRows = await db.employeeProfileSection.findMany({
           where: { employeeId: employee.id },
-          select: { sectionKey: true, data: true, submissionVersion: true, submittedAt: true },
+          select: {
+            sectionKey: true, sectionName: true, status: true, data: true, submissionVersion: true, submittedAt: true,
+            verifiedAt: true, verifiedByName: true, remarks: true,
+          },
+          orderBy: { submissionVersion: 'desc' },
         });
         employee = hydrateEmployeeFromSections(employee, sectionRows as any[]);
+        // BUG_438 — the HR view reads the onboarding section JSON (Overseas visa
+        // details, Emergency contacts list) exactly like My Profile does.
+        profileSections = sectionRows.map((row) => ({
+          sectionKey: row.sectionKey,
+          sectionName: row.sectionName,
+          status: row.status,
+          submissionVersion: row.submissionVersion,
+          submittedAt: row.submittedAt,
+          verifiedAt: row.verifiedAt,
+          verifiedByName: row.verifiedByName,
+          remarks: row.remarks,
+          data: (() => { try { return row.data ? JSON.parse(row.data) : null; } catch { return null; } })(),
+        }));
       } catch (hydErr) {
         console.warn('[Employee GET] section hydration skipped:', hydErr instanceof Error ? hydErr.message : hydErr);
       }
+
+      // BUG_438/453 — Employee Sub Type is a raw Add-Employee column (no
+      // Prisma field); read it separately so the HR view can show it.
+      try {
+        const subTypeRows = await db.$queryRawUnsafe(`SELECT "employeeSubType" FROM "Employee" WHERE "id" = $1 LIMIT 1`, employee.id) as Array<Record<string, unknown>>;
+        const subType = subTypeRows?.[0]?.employeeSubType;
+        if (subType !== undefined && subType !== null && String(subType).trim()) {
+          employee = { ...employee, employeeSubType: String(subType) };
+        }
+      } catch { /* column not created yet on this tenant */ }
+
+      // BUG_421 — verification trail: every EmployeeSectionVerification row
+      // (section, status transition, who/when, remarks) for the HR view panel.
+      // Optional / loosely-typed models are reached through a structural cast.
+      const aux = db as unknown as {
+        employeeSectionVerification?: { findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>> };
+        leavePolicyRule?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
+        attendancePolicyConfig?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
+        salaryStructure?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
+        dottedLineManager?: { findMany: (args: Record<string, unknown>) => Promise<Array<{ managerId: string; managerType?: string | null; notes?: string | null; manager?: { firstName?: string | null; lastName?: string | null } | null }>> };
+        employeeWorkflowConfig?: { findFirst: (args: Record<string, unknown>) => Promise<{ config?: string | null } | null> };
+      };
+      let sectionVerifications: Array<Record<string, unknown>> = [];
+      try {
+        const vRows = await aux.employeeSectionVerification?.findMany({
+          where: { employeeId: employee.id },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        });
+        sectionVerifications = Array.isArray(vRows) ? vRows : [];
+      } catch { /* table optional */ }
+
+      // BUG_438 — Policies & assignments (same source as /api/my-profile):
+      // leave / attendance / salary-structure policies HR assigned to the employee.
+      const policies: Record<string, unknown> = { leave: null, attendance: null, salaryStructure: null };
+      try {
+        if (employee.leavePolicyId) {
+          const p = await aux.leavePolicyRule?.findUnique({ where: { id: employee.leavePolicyId }, select: { id: true, name: true } });
+          if (p) policies.leave = p;
+        }
+      } catch { /* optional */ }
+      try {
+        if (employee.attendancePolicyId) {
+          const p = await aux.attendancePolicyConfig?.findUnique({ where: { id: employee.attendancePolicyId }, select: { id: true, name: true } });
+          if (p) policies.attendance = p;
+        }
+      } catch { /* optional */ }
+      try {
+        if (employee.salaryStructureId) {
+          const p = await aux.salaryStructure?.findUnique({ where: { id: employee.salaryStructureId }, select: { id: true, name: true } });
+          if (p) policies.salaryStructure = p;
+        }
+      } catch { /* optional */ }
+
+      // BUG_438 — Reporting & approver info for the Job tab (dotted-line
+      // managers, the HR-configured update_profile tiers, direct reports).
+      let dottedManagers: Array<Record<string, unknown>> = [];
+      try {
+        const rows = await aux.dottedLineManager?.findMany({
+          where: { employeeId: employee.id, OR: [{ endDate: null }, { endDate: { gt: new Date() } }] },
+          include: { manager: { select: { id: true, firstName: true, lastName: true } } },
+          take: 12,
+        });
+        if (Array.isArray(rows)) {
+          dottedManagers = rows.map((r) => ({
+            id: r.managerId,
+            name: `${r.manager?.firstName || ''} ${r.manager?.lastName || ''}`.trim(),
+            managerType: r.managerType || 'dotted',
+            notes: r.notes || null,
+          }));
+        }
+      } catch { /* table optional */ }
+      let approvers: Array<Record<string, unknown>> = [];
+      try {
+        const tenantId = (__gateDecoded as { tenantId?: string } | null)?.tenantId || '';
+        if (tenantId) {
+          const cfgRow = await aux.employeeWorkflowConfig?.findFirst({
+            where: { tenantId, workflowType: 'update_profile', isActive: true },
+            orderBy: { updatedAt: 'desc' },
+          });
+          if (cfgRow?.config) {
+            const cfg = JSON.parse(cfgRow.config) as { tiers?: Array<{ approverType?: string; approverName?: string }> };
+            if (Array.isArray(cfg.tiers)) {
+              approvers = cfg.tiers.map((t) => ({ approverType: t.approverType, approverName: t.approverName || String(t.approverType || '').replace(/_/g, ' ') }));
+            }
+          }
+        }
+      } catch { /* config optional */ }
+      let directReports: Array<Record<string, unknown>> = [];
+      try {
+        directReports = await db.employee.findMany({
+          where: { reportingManagerId: employee.id, status: 'active' },
+          select: { id: true, firstName: true, lastName: true, employeeId: true },
+          take: 20,
+        });
+      } catch { /* optional */ }
+
+      employee = {
+        ...employee,
+        profileSections,
+        sectionVerifications,
+        policies,
+        dottedManagers,
+        approvers,
+        directReports,
+      };
 
       console.log(`[Employee GET] Found employee: ${employee.employeeId} (${employee.firstName} ${employee.lastName})`);
       return NextResponse.json(
@@ -571,7 +701,7 @@ export async function PUT(
       }
 
       // Try to find employee using cross-DB fallback (same as GET)
-      let existingEmployee = await findEmployee(db, id, request);
+      const existingEmployee = await findEmployee(db, id);
 
       if (!existingEmployee) {
         return NextResponse.json(
@@ -601,12 +731,15 @@ export async function PUT(
 
       const actualId = existingEmployee.id;
 
+      // BUG_439 — upiId / bloodGroup / uan / esiNumber / pfNominee / taxRegime were
+      // removed from the HR edit form; the PUT no longer accepts them either (see
+      // REMOVED_PUT_FIELDS below), so a stale client cannot write them.
+      // Current-address fields are runtime columns saved by saveEmployeeProfileExtras(body).
       const {
         firstName, lastName, email, personalEmail, phone, departmentId, designationId,
         branchId, companyId, dateOfJoining, dateOfBirth, originalBirthday, gender, maritalStatus,
-        nationality, address, city, state, zipCode, country, bloodGroup,
-        emergencyContactName, emergencyContactPhone, emergencyContactRelation,
-        currentAddress, currentCity, currentState, currentZipCode, currentCountry, bankName, bankAccountNo,
+        nationality, address, city, state, zipCode, country,
+        emergencyContactName, emergencyContactPhone, bankName, bankAccountNo,
         bankIfscCode, panNumber, aadhaarNumber, taxId, salary, salaryCurrency,
         // Real bank columns (2026-12-21): the Edit Employee form previously
         // sent bankAccountHolderName/bankAccountType, which only exist as raw
@@ -621,7 +754,7 @@ export async function PUT(
         // Bug fix (2026-12-18): real Prisma Employee columns the detail-page
         // editor edits but the PUT previously ignored — silently dropped on save.
         fatherName, motherName, spouseName, physicallyChallenged, alternatePhone,
-        upiId, taxRegime, noticePeriodDays, costCenter,
+        noticePeriodDays, costCenter,
       } = body;
 
       // Employee ID is system-controlled. It may be assigned during employee
@@ -678,7 +811,6 @@ export async function PUT(
       if (state !== undefined) updateData.state = state;
       if (zipCode !== undefined) updateData.zipCode = zipCode;
       if (country !== undefined) updateData.country = country;
-      if (bloodGroup !== undefined) updateData.bloodGroup = bloodGroup;
       if (emergencyContactName !== undefined) updateData.emergencyContactName = emergencyContactName;
       if (emergencyContactPhone !== undefined) updateData.emergencyContactPhone = emergencyContactPhone;
       // Bug fix (2026-12-18): the Edit Employee form edits these — persist them.
@@ -687,8 +819,6 @@ export async function PUT(
       if (spouseName !== undefined) updateData.spouseName = spouseName || null;
       if (physicallyChallenged !== undefined) updateData.physicallyChallenged = physicallyChallenged || null;
       if (alternatePhone !== undefined) updateData.alternatePhone = alternatePhone || null;
-      if (upiId !== undefined) updateData.upiId = upiId || null;
-      if (taxRegime !== undefined) updateData.taxRegime = taxRegime || null;
       if (noticePeriodDays !== undefined) updateData.noticePeriodDays = noticePeriodDays === '' || noticePeriodDays == null ? null : parseInt(String(noticePeriodDays), 10) || null;
       if (costCenter !== undefined) updateData.costCenter = costCenter || null;
       if (bankName !== undefined) updateData.bankName = bankName;
@@ -722,13 +852,15 @@ export async function PUT(
               actualId,
             );
             const reqId = `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            // BUG_409 — keep the OLD photo URL and the NEW image so the request
+            // detail can render both thumbnails (dedicated 'profile_photo' category).
             await db.$executeRawUnsafe(
               `INSERT INTO "EmployeeUpdateRequest"
                ("id", "employeeId", "fieldName", "fieldLabel", "category", "oldValue", "newValue", "reason", "status", "currentTier", "requestedById", "requestedAt", "createdAt", "updatedAt")
-               VALUES ($1, $2, 'profilePhoto', 'Profile Photo', 'personal', $3, $4, $5, 'pending', 0, $6, NOW(), NOW(), NOW())`,
+               VALUES ($1, $2, 'profilePhoto', 'Profile Photo', 'profile_photo', $3, $4, $5, 'pending', 0, $6, NOW(), NOW(), NOW())`,
               reqId, actualId,
-              existingEmployee.avatar ? 'Existing photo' : 'No photo',
-              'New photo submitted by HR/Admin',
+              existingEmployee.avatar || null,
+              avatar,
               'Profile photo uploaded by HR/Admin — pending approval',
               String(decoded.userId || ''),
             );
@@ -817,7 +949,12 @@ export async function PUT(
       }
 
       await ensureEmployeeProfileColumns(db);
-      await saveEmployeeProfileExtras(db, actualId, body as Record<string, unknown>);
+      // BUG_439 — never let a stale client write the removed fields through the raw extra-columns path.
+      const extrasBody = Object.fromEntries(
+        Object.entries(body as Record<string, unknown>).filter(([k]) => !REMOVED_PUT_FIELDS.has(k)),
+      );
+      const extrasBeforeSave = await loadEmployeeProfileExtras(db, actualId);
+      await saveEmployeeProfileExtras(db, actualId, extrasBody);
       // Photo removal (avatar === null) is a direct write — broadcast so open
       // chat sessions drop the old picture without a refresh. New uploads go
       // through avatarPending and broadcast when approved instead.
@@ -836,7 +973,7 @@ export async function PUT(
       }
 
       // Reload the employee for the response — use findEmployee (RAW SQL)
-      const employee = await findEmployee(db, actualId, request);
+      const employee = await findEmployee(db, actualId);
 
       // Task 137 — structured row collections (replace-all with the submitted list)
       try {
@@ -867,23 +1004,29 @@ export async function PUT(
       try {
         // Resolve the actor (who made the change)
         let actorUserId: string | null = null;
-        let actorTenantId: string | null = null;
         try {
           const tok = getTokenFromHeaders(request);
-          if (tok) { const d = await verifyToken(tok); if (d) { actorUserId = d.userId as string; actorTenantId = d.tenantId as string; } }
+          if (tok) { const d = await verifyToken(tok); if (d) { actorUserId = d.userId as string; } }
         } catch { /* best-effort */ }
 
-        // Compact field-label map for audit entries
+        // Compact field-label map for audit entries (schema fields + the
+        // section-JSON / raw-column fields the editor also saves — BUG_447).
         const FIELD_LABELS: Record<string, { label: string; category: string }> = {
           employeeId:          { label: 'Employee ID',           category: 'system' },
           email:               { label: 'Official Email',        category: 'system' },
           firstName:           { label: 'First Name',            category: 'personal' },
+          middleName:          { label: 'Middle Name',            category: 'personal' },
           lastName:            { label: 'Last Name',              category: 'personal' },
           dateOfBirth:         { label: 'Date of Birth',          category: 'personal' },
           originalBirthday:    { label: 'Original Birthday',      category: 'personal' },
           gender:              { label: 'Gender',                 category: 'personal' },
           maritalStatus:       { label: 'Marital Status',        category: 'personal' },
           nationality:         { label: 'Nationality',           category: 'personal' },
+          religion:             { label: 'Religion',              category: 'personal' },
+          fatherName:          { label: 'Father / Husband Name', category: 'personal' },
+          motherName:          { label: 'Mother Name',            category: 'personal' },
+          spouseName:          { label: 'Spouse Name',            category: 'personal' },
+          physicallyChallenged: { label: 'Physically Challenged', category: 'personal' },
           departmentId:        { label: 'Department',            category: 'employment' },
           designationId:       { label: 'Designation',           category: 'employment' },
           branchId:            { label: 'Branch',                category: 'employment' },
@@ -891,28 +1034,61 @@ export async function PUT(
           employeeType:        { label: 'Employee Type',          category: 'employment' },
           employeeStatus:      { label: 'Employee Status',       category: 'employment' },
           isManagement:        { label: 'Management Designation', category: 'employment' },
-          companyId:           { label: 'Company',               category: 'employment' },
+          companyId:           { label: 'Company / Legal Entity', category: 'employment' },
           dateOfJoining:       { label: 'Date of Joining',       category: 'employment' },
           status:              { label: 'Status',                category: 'employment' },
+          grade:               { label: 'Grade / Level',         category: 'employment' },
+          subDept:             { label: 'Sub Department',        category: 'employment' },
+          employeeSubType:     { label: 'Employee Sub Type',     category: 'employment' },
+          skill:               { label: 'Skill Level',           category: 'employment' },
+          plant:               { label: 'Plant',                 category: 'employment' },
+          posting:             { label: 'Posting At',            category: 'employment' },
+          costCenter:          { label: 'Cost Centre',            category: 'employment' },
+          noticePeriodDays:    { label: 'Notice Period (days)', category: 'employment' },
+          sourceOfHire:        { label: 'Source of Hire',        category: 'employment' },
           phone:               { label: 'Phone Number',           category: 'contact' },
           personalEmail:       { label: 'Personal Email',         category: 'contact' },
-          address:             { label: 'Address',                category: 'contact' },
-          city:                { label: 'City',                   category: 'contact' },
-          state:               { label: 'State',                  category: 'contact' },
-          zipCode:             { label: 'ZIP Code',               category: 'contact' },
+          alternatePhone:      { label: 'Alternate Mobile',       category: 'contact' },
+          workPhone:           { label: 'Work Phone',             category: 'contact' },
+          address:             { label: 'Permanent Address',       category: 'contact' },
+          city:                { label: 'Permanent City',          category: 'contact' },
+          state:               { label: 'Permanent State',        category: 'contact' },
+          zipCode:             { label: 'Permanent PIN Code',     category: 'contact' },
           country:             { label: 'Country',               category: 'contact' },
-          bloodGroup:          { label: 'Blood Group',            category: 'personal' },
+          currentAddress:      { label: 'Current Address',        category: 'contact' },
+          currentCity:         { label: 'Current City',           category: 'contact' },
+          currentState:        { label: 'Current State',          category: 'contact' },
+          currentZipCode:      { label: 'Current PIN Code',       category: 'contact' },
+          currentCountry:      { label: 'Current Country',        category: 'contact' },
           emergencyContactName: { label: 'Emergency Contact Name', category: 'contact' },
           emergencyContactPhone: { label: 'Emergency Contact Phone', category: 'contact' },
+          emergencyContactRelation: { label: 'Emergency Contact Relation', category: 'contact' },
           bankName:            { label: 'Bank Name',             category: 'financial' },
           bankAccountNo:       { label: 'Bank Account Number',  category: 'financial' },
           bankIfscCode:        { label: 'Bank IFSC Code',        category: 'financial' },
+          accountHolderName:   { label: 'Account Holder Name', category: 'financial' },
+          accountType:         { label: 'Account Type',           category: 'financial' },
           panNumber:           { label: 'PAN Number',            category: 'kyc' },
           aadhaarNumber:       { label: 'Aadhaar Number',        category: 'kyc' },
           taxId:               { label: 'Tax ID',                category: 'kyc' },
+          passportNumber:      { label: 'Passport Number',       category: 'kyc' },
+          previousCompany:     { label: 'Previous Company',    category: 'experience' },
+          previousDesignation:  { label: 'Previous Designation', category: 'experience' },
+          previousEmploymentPeriod: { label: 'Previous Employment Period', category: 'experience' },
+          totalExperience:     { label: 'Total Experience',    category: 'experience' },
+          highestQualification: { label: 'Highest Qualification', category: 'experience' },
+          specialization:      { label: 'Specialization',       category: 'experience' },
+          institute:           { label: 'Institute / University', category: 'experience' },
+          yearOfPassing:       { label: 'Year of Passing',     category: 'experience' },
+          score:               { label: 'Score (% / CGPA)',     category: 'experience' },
           salary:              { label: 'Salary',                category: 'system' },
           salaryCurrency:      { label: 'Salary Currency',       category: 'system' },
           role:                { label: 'User Role',             category: 'system' },
+        };
+        // BUG_447 — any other key gets a readable label instead of being skipped.
+        const prettifyKey = (key: string): string => {
+          const spaced = key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
+          return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : key;
         };
 
         // Resolve department/designation/branch names for readable old/new values
@@ -920,8 +1096,6 @@ export async function PUT(
         let newDeptName = updateData.departmentId as string || '';
         let oldDesigName = existingEmployee.designationId || '';
         let newDesigName = updateData.designationId as string || '';
-        let oldBranchName = existingEmployee.branchId || '';
-        let newBranchName = updateData.branchId as string || '';
         let oldMgrName = existingEmployee.reportingManagerId || '';
         let newMgrName = updateData.reportingManagerId as string || '';
         try {
@@ -960,14 +1134,29 @@ export async function PUT(
         const auditEntries: Array<{ fieldName: string; fieldLabel: string; category: string; oldValue: string; newValue: string }> = [];
         for (const [field, newVal] of Object.entries(updateData)) {
           if (field === 'updatedAt' || field === 'avatar') continue;
-          const meta = FIELD_LABELS[field];
-          if (!meta) continue;
           const oldVal = (existingEmployee as Record<string, unknown>)[field];
           const oldStr = resolveValue(field, oldVal);
           const newStr = resolveValue(field, newVal);
           // Only log if the value actually changed
           if (oldStr !== newStr) {
-            auditEntries.push({ fieldName: field, fieldLabel: meta.label, category: meta.category, oldValue: oldStr, newValue: newStr });
+            const meta = FIELD_LABELS[field];
+            auditEntries.push({ fieldName: field, fieldLabel: meta?.label || prettifyKey(field), category: meta?.category || 'personal', oldValue: oldStr, newValue: newStr });
+          }
+        }
+
+        // BUG_447 — raw extra columns (grade / subDept / currentAddress / …) are
+        // saved through saveEmployeeProfileExtras, not updateData, so they never
+        // got an audit row. Diff them against the pre-save snapshot.
+        for (const key of EXTRA_PROFILE_KEYS) {
+          if (key in REMOVED_PUT_FIELDS) continue;
+          if (extrasBody[key] === undefined) continue;
+          const rawOld = (extrasBeforeSave as Record<string, unknown>)[key];
+          const rawNew = extrasBody[key];
+          const oldStr = Array.isArray(rawOld) ? JSON.stringify(rawOld) : String(rawOld ?? '');
+          const newStr = Array.isArray(rawNew) ? JSON.stringify(rawNew) : String(rawNew ?? '');
+          if (oldStr !== newStr) {
+            const meta = FIELD_LABELS[key];
+            auditEntries.push({ fieldName: key, fieldLabel: meta?.label || prettifyKey(key), category: meta?.category || 'contact', oldValue: oldStr, newValue: newStr });
           }
         }
 
@@ -975,7 +1164,7 @@ export async function PUT(
         // what, old → new, when). They must NOT appear in the employee's
         // Update Requests list as if the employee had raised them, and raw
         // API text is never shown to users.
-        if (auditEntries.length > 0 && actorTenantId) {
+        if (auditEntries.length > 0) {
           for (const entry of auditEntries) {
             try {
               await writeAuditLog(db as unknown as PrismaClient, {

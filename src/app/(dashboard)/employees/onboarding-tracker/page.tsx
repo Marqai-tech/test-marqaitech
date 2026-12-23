@@ -1,9 +1,9 @@
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import type { ReactNode, ChangeEvent } from 'react';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
+  Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
   Grid, Section, Tabs, Timeline, Modal, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
@@ -143,6 +143,10 @@ interface Joiner {
   invited?: string;
   stage: string;
   lifecycleStatus?: string;
+  /** HR approval flag (ESS access) — only true after activation. */
+  hrApproved?: boolean;
+  /** Signed profile-photo URL (absent when the joiner has no stored photo). */
+  photoUrl?: string | null;
   [key: string]: unknown;
 }
 
@@ -199,10 +203,21 @@ interface EmployeeSummary {
   reportingManager?: { id: string; firstName: string; lastName: string; email: string } | null;
 }
 
+/** One required section still blocking activation (BUG_422/454 — server gate). */
+interface PendingActivationRow {
+  sectionKey: string;
+  sectionName: string;
+  status: string | null;
+}
+
 interface SectionVerificationResponse {
   employee: EmployeeSummary | null;
   sections: SectionRow[];
   history: LifecycleHistoryRow[];
+  /** Employee sections the tenant requires before activation. */
+  requiredSectionKeys?: string[];
+  /** Required sections not yet verified — same computation as the activate API. */
+  activationPending?: PendingActivationRow[];
 }
 
 interface ActivationResponse {
@@ -220,6 +235,7 @@ interface DocumentVersionRow {
   fileName: string;
   fileUrl: string | null;
   hasFile?: boolean;
+  uploadedById?: string | null;
   uploadedByName: string | null;
   status: string;
   remarks: string | null;
@@ -234,6 +250,10 @@ interface DocumentRow {
   fileUrl: string | null;
   hasFile?: boolean;
   status: string;
+  /** ISO date — when present it is newer than the current version row. */
+  uploadedAt?: string;
+  uploadedById?: string | null;
+  uploadedByName?: string | null;
   versions: DocumentVersionRow[];
 }
 
@@ -340,27 +360,82 @@ function prettyApproverType(t: string): string {
   return APPROVER_TYPE_LABELS[t] || t || 'Approver';
 }
 
-/** Sentinel used when the joiner list has no rows yet. */
-const EMPTY_JOINER: Joiner = {
-  id: '', employeeId: '', name: '', stage: 'filling',
-};
+// BUG_427 — the wizard stores addresses with perm* (permanent) / curr*
+// (current) key prefixes. They render under two sub-headings with the
+// qualifier stripped from the label, so "Permanent Address Line 1" reads
+// "Address Line 1" under "Permanent address".
+const PERM_PREFIX = /^perm[A-Z]/;
+const CURR_PREFIX = /^curr[A-Z]/;
+
+function groupedAddressLabel(k: string): string {
+  return prettyKey(k).replace(/^(Permanent|Current)\s+/i, '');
+}
+
+/** True when a value carries nothing worth printing (BUG_427 — blanks omitted). */
+function isBlank(v: unknown): boolean {
+  if (v == null) return true;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t === '' || t === '—';
+  }
+  if (Array.isArray(v)) return v.every(isBlank);
+  if (typeof v === 'object') return Object.values(v as Record<string, unknown>).every(isBlank);
+  return false;
+}
+
+/** ISO date values (dob, joinDate…) read as dd Mon yyyy instead of raw ISO. */
+function fmtSectionValue(k: string, v: unknown): unknown {
+  if (typeof v === 'string' && /(^dob$|Date$|ValidUntil$)/.test(k)) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v);
+    if (m) {
+      // Parse Y/M/D locally — `new Date(iso)` is UTC and shifts a day in
+      // negative-offset timezones.
+      const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      if (!isNaN(dt.getTime())) {
+        return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+      }
+    }
+  }
+  return v;
+}
+
+type Entry = [string, unknown];
+
+function renderEntryList(entries: Entry[], depth: number, labelFor: (k: string) => string = prettyKey): ReactNode {
+  return (
+    <dl className="ob-dl" style={{ margin: 0 }}>
+      {entries.map(([k, v]) => (
+        <div key={k} style={{ display: 'contents' }}>
+          {/* BUG_427 — known keys use PRETTY_LABELS, unknown keys are prettified */}
+          <dt>{labelFor(k)}</dt>
+          <dd>{renderSectionData(fmtSectionValue(k, v), depth + 1)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 /**
  * Recursively render the JSON payload stored in EmployeeProfileSection.data.
  * Handles objects (as a definition list), arrays (as a list of cards), and
  * primitive values.  This is intentionally generic so any section shape works.
+ *
+ * BUG_427 — empty / blank values are omitted entirely (no "—" rows), address
+ * fields are grouped under Permanent / Current sub-headings, booleans read as
+ * Yes/No. `empty` is rendered when nothing of substance is left.
  */
-function renderSectionData(data: unknown, depth = 0): ReactNode {
-  if (data == null || data === '') return <span className="muted xs">—</span>;
+function renderSectionData(data: unknown, depth = 0, empty: ReactNode = null): ReactNode {
   // BUG_427 — booleans read as Yes/No instead of raw true/false.
   if (typeof data === 'boolean') return <span>{data ? 'Yes' : 'No'}</span>;
+  if (data == null || data === '') return depth === 0 ? empty : null;
   if (typeof data !== 'object') return <span>{String(data)}</span>;
 
   if (Array.isArray(data)) {
-    if (data.length === 0) return <span className="muted xs">Empty list</span>;
+    const items = data.filter((item) => !isBlank(item));
+    if (items.length === 0) return depth === 0 ? empty : null;
     return (
       <div className="stack g8">
-        {data.map((item, i) => (
+        {items.map((item, i) => (
           <div
             key={i}
             style={{
@@ -371,26 +446,100 @@ function renderSectionData(data: unknown, depth = 0): ReactNode {
             }}
           >
             <div className="muted xs" style={{ marginBottom: 4 }}>#{i + 1}</div>
-            {renderSectionData(item, depth + 1)}
+            {renderSectionData(item, depth + 1, empty)}
           </div>
         ))}
       </div>
     );
   }
 
-  const entries = Object.entries(data as Record<string, unknown>);
-  if (entries.length === 0) return <span className="muted xs">No fields</span>;
+  const entries = (Object.entries(data as Record<string, unknown>) as Entry[])
+    .filter(([, v]) => !isBlank(v));
+  if (entries.length === 0) return depth === 0 ? empty : null;
 
-  return (
-    <dl className="ob-dl" style={{ margin: 0 }}>
-      {entries.map(([k, v]) => (
-        <div key={k} style={{ display: 'contents' }}>
-          <dt>{prettyKey(k)}</dt>
-          <dd>{renderSectionData(v, depth + 1)}</dd>
-        </div>
-      ))}
-    </dl>
-  );
+  // BUG_427 — group the perm*/curr* address fields under sub-headings.
+  const perm = entries.filter(([k]) => PERM_PREFIX.test(k));
+  const curr = entries.filter(([k]) => CURR_PREFIX.test(k));
+  if (perm.length > 0 || curr.length > 0) {
+    const rest = entries.filter(([k]) => !PERM_PREFIX.test(k) && !CURR_PREFIX.test(k));
+    return (
+      <div className="stack g10">
+        {perm.length > 0 && (
+          <div>
+            <div className="muted xs strong" style={{ marginBottom: 4 }}>Permanent address</div>
+            {renderEntryList(perm, depth, groupedAddressLabel)}
+          </div>
+        )}
+        {curr.length > 0 && (
+          <div>
+            <div className="muted xs strong" style={{ marginBottom: 4 }}>Current address</div>
+            {renderEntryList(curr, depth, groupedAddressLabel)}
+          </div>
+        )}
+        {rest.length > 0 && renderEntryList(rest, depth)}
+      </div>
+    );
+  }
+
+  return renderEntryList(entries, depth);
+}
+
+// ─── Action result banner (BUG_420) ────────────────────────────────────────
+// Lives in the page component so it survives the OnboardDetail remount that
+// follows every refresh (key = D.id + refreshKey). Message text is derived
+// from the *refreshed* section rows at render time, so counts are never stale.
+interface ActionBanner {
+  /** Identifies one action — used to scroll the linked section once. */
+  at: number;
+  tone: 'green' | 'red';
+  /** Final text for actions whose counts come from the API response. */
+  text?: string;
+  /** Section the action touched — enables the "Jump to section" link. */
+  sectionKey?: string;
+  /** 'verify' | 'needs_correction' | 'send_back' | 'return_all' | 'verify_all' | 'document' | 'blocked' */
+  action?: string;
+  /** Document label + resulting status for per-document actions. */
+  docLabel?: string;
+  docStatus?: 'verified' | 'needs_correction';
+}
+
+/** BUG_420 — banner text derived from the CURRENT rows so counts are never stale. */
+function describeBanner(b: ActionBanner, sections: SectionRow[]): string {
+  if (b.text) return b.text;
+  const row = b.sectionKey ? sections.find((s) => s.sectionKey === b.sectionKey) : undefined;
+  const label = b.action === 'document' ? b.docLabel || 'Document' : row?.sectionName || b.sectionKey || 'Section';
+  const verb =
+    b.action === 'verify' || (b.action === 'document' && b.docStatus === 'verified')
+      ? 'verified'
+      : b.action === 'needs_correction' || b.action === 'send_back' ||
+          (b.action === 'document' && b.docStatus === 'needs_correction')
+        ? 'sent back for correction'
+        : (b.action || '').replace(/_/g, ' ');
+  const head = `${label} ${verb}`;
+  // While the post-action refresh is still in flight the rows are
+  // placeholders — printing their counts would read "0/8" for a moment and
+  // contradict the refreshed figures that land right after.
+  if (sections.length === 0) return `${head}.`;
+  const total = sections.length;
+  const verified = sections.filter((s) => s.status === 'verified').length;
+  const needs = sections.filter((s) => s.status === 'needs_correction').length;
+  const parts: string[] = [];
+  if (needs > 0) {
+    parts.push(`${needs} section${needs === 1 ? '' : 's'} need${needs === 1 ? 's' : ''} correction`);
+  }
+  parts.push(`${verified}/${total} sections verified`);
+  return `${head} — ${parts.join(' · ')}.`;
+}
+
+/** BUG_415 — "2 needs correction, 1 not started" from the API's skipped list. */
+function describeSkipped(skipped: { reason?: string }[]): string {
+  const counts = new Map<string, number>();
+  for (const s of skipped) {
+    // "needs correction — employee must resubmit first" → "needs correction"
+    const key = (s.reason || 'not verifiable').split(' — ')[0].trim();
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return [...counts.entries()].map(([r, n]) => `${n} ${r}`).join(', ') || 'nothing left to verify';
 }
 
 // ─── Page ─────────────────────────────────────────────────────────────────
@@ -398,26 +547,36 @@ function renderSectionData(data: unknown, depth = 0): ReactNode {
 export default function OnboardingTrackerPage() {
   const router = useRouter();
   const [joiners, setJoiners] = useState<Joiner[]>([]);
-  const [loading, setLoading] = useState(true);
   const [bucket, setBucket] = useState<string>('All');
   const [filter, setFilter] = useState<string>('All');
   const [search, setSearch] = useState('');
   const [sel, setSel] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  // "Loading" is derived: the latest refresh (refreshKey) has not landed yet.
+  // Starts at -1 so the first paint is a spinner without a sync setState.
+  const [loadedKey, setLoadedKey] = useState(-1);
+  const loading = loadedKey !== refreshKey;
+  // BUG_420 — lifted here so the banner survives the detail remount.
+  const [actionBanner, setActionBanner] = useState<ActionBanner | null>(null);
 
   // BUG_416 — selecting an employee opens their Profile Sections in a
   // slide-over drawer with an explicit "Back to list" action (QA: the inline
   // panel below the list made HR scroll and gave no cue that it opened).
   const [drawerOpen, setDrawerOpen] = useState(false);
   const openDetail = (id: string) => {
+    // A different joiner's result must never leak into the next drawer.
+    if (id !== sel) setActionBanner(null);
     setSel(id);
     setDrawerOpen(true);
+  };
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    setActionBanner(null);
   };
 
   // Fetch joiners whenever refreshKey changes
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     fetch(apiUrl('/api/employees/onboarding-tracker?limit=100'), { headers: getAuthHeaders() })
       .then((r) => r.json().catch(() => ({})))
       .then((json: { joiners?: Joiner[] }) => {
@@ -427,7 +586,7 @@ export default function OnboardingTrackerPage() {
         setSel((prev) => prev || (list.length > 0 ? list[0].id : null));
       })
       .catch(() => { /* leave empty */ })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .finally(() => { if (!cancelled) setLoadedKey(refreshKey); });
     return () => { cancelled = true; };
   }, [refreshKey]);
 
@@ -616,6 +775,8 @@ export default function OnboardingTrackerPage() {
               <tbody>
                 {filteredList.map((j) => {
                   const lc = j.lifecycleStatus as LifecycleStatus;
+                  // BUG_474 — "Activated" only once the lifecycle is active.
+                  const activated = lc === 'active' || j.hrApproved === true;
                   return (
                     <tr
                       key={j.id}
@@ -640,20 +801,23 @@ export default function OnboardingTrackerPage() {
                       <td>
                         <Badge tone={LIFECYCLE_TONES[lc]}>{LIFECYCLE_LABELS[lc]}</Badge>
                         <div className="mt4">
+                          {/* BUG_474 — activation label follows the LIFECYCLE, never the
+                              legacy `status` column (it defaults to 'active' at creation,
+                              which printed "Active" before any approval). */}
                           <span
                             className="ot-hrflag"
                             // BUG_062: internal flag wording ("HR flag 0/1") removed from the
                             // UI — show the business meaning instead. The flag itself still
                             // drives ESS access and is visible via the tooltip.
-                            title={j.hrApproved ? 'HR approved — ESS access enabled' : 'Awaiting HR approval — ESS access not enabled yet'}
+                            title={activated ? 'Activated — ESS access enabled' : 'Not activated yet — ESS access opens once HR approves the profile'}
                             style={{
                               display: 'inline-flex', alignItems: 'center', gap: 4,
                               fontSize: 10, fontWeight: 600, padding: '1px 7px', borderRadius: 999,
-                              background: j.hrApproved ? '#dcfce7' : '#f1f5f3',
-                              color: j.hrApproved ? '#15803d' : '#64748b',
+                              background: activated ? '#dcfce7' : '#f1f5f3',
+                              color: activated ? '#15803d' : '#64748b',
                             }}
                           >
-                            {j.hrApproved ? 'Activated' : 'Not Activated'}
+                            {activated ? 'Activated' : 'Not Activated'}
                           </span>
                         </div>
                       </td>
@@ -668,19 +832,21 @@ export default function OnboardingTrackerPage() {
 
       {drawerOpen && D && (
           <div className="ot-drawer-wrap open">
-            <div className="ot-drawer-bg" onClick={() => setDrawerOpen(false)} />
+            <div className="ot-drawer-bg" onClick={closeDrawer} />
             <aside className="ot-drawer" role="dialog" aria-modal="true">
               <div className="ot-drawer-h">
                 <div>
                   <b>{D.name}</b>
                   <div className="muted xs mono">{D.employeeId} · {D.desig || D.dept || 'Profile Sections'}</div>
                 </div>
-                <Btn icon="left" onClick={() => setDrawerOpen(false)}>Back to list</Btn>
+                <Btn icon="left" onClick={closeDrawer}>Back to list</Btn>
               </div>
               <div className="ot-drawer-b">
                 <OnboardDetail
                   key={D.id + '-' + refreshKey}
                   joiner={D}
+                  banner={actionBanner}
+                  setBanner={setActionBanner}
                   onRefresh={() => setRefreshKey((k) => k + 1)}
                   go={(p: string) => router.push(p)}
                 />
@@ -696,11 +862,14 @@ export default function OnboardingTrackerPage() {
 
 interface OnboardDetailProps {
   joiner: Joiner;
+  /** BUG_420 — result banner owned by the page so it survives remounts. */
+  banner: ActionBanner | null;
+  setBanner: (b: ActionBanner | null) => void;
   onRefresh: () => void;
   go: (p: string) => void;
 }
 
-function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
+function OnboardDetail({ joiner, banner, setBanner, onRefresh, go }: OnboardDetailProps) {
   // section-verification response
   const [detail, setDetail] = useState<SectionVerificationResponse | null>(null);
   // activation response
@@ -716,6 +885,15 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
   const [correctionRemarks, setCorrectionRemarks] = useState('');
   const [correctionErr, setCorrectionErr] = useState('');
 
+  // BUG_471 — per-document correction modal (one uploaded version)
+  const [docCorrectionModal, setDocCorrectionModal] = useState<{
+    docId: string;
+    versionId: string;
+    label: string;
+  } | null>(null);
+  const [docRemarks, setDocRemarks] = useState('');
+  const [docErr, setDocErr] = useState('');
+
   // Return-all modal (entire profile)
   const [returnAllModal, setReturnAllModal] = useState(false);
   const [returnAllRemarks, setReturnAllRemarks] = useState('');
@@ -728,19 +906,24 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
   } | null>(null);
   const [approvalComments, setApprovalComments] = useState('');
 
-  // Document versions modal
+  // Document versions modal (BUG_423/471) — the same payload feeds the
+  // per-document list inside the Documents section card.
   const [docsModal, setDocsModal] = useState(false);
   const [docsData, setDocsData] = useState<DocumentVersionsResponse | null>(null);
   const [docsLoading, setDocsLoading] = useState(false);
+  const [docsErr, setDocsErr] = useState('');
 
   // Track which sections are expanded to show submitted data
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
 
   // ─── Data fetching ────────────────────────────────────────────────────
 
+  // Sections + activation chain. OnboardDetail is remounted after every
+  // action (page key = joiner.id + refreshKey), so a mount-time fetch is also
+  // the post-action refresh — loadingDetail starts true and is only cleared
+  // here, never set synchronously inside the effect.
   useEffect(() => {
     let cancelled = false;
-    setLoadingDetail(true);
     Promise.all([
       fetch(apiUrl(`/api/employees/section-verification?employeeId=${joiner.id}`), { headers: getAuthHeaders() })
         .then((r) => r.json().catch(() => ({}))) as Promise<SectionVerificationResponse>,
@@ -757,14 +940,26 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     return () => { cancelled = true; };
   }, [joiner.id]);
 
-  const fetchDocs = () => {
-    setDocsLoading(true);
+  // BUG_471 — the employee's documents (with version history) drive the
+  // per-document Verify / Needs Correction rows and the Document Versions
+  // modal. The payload is stripped of file bytes (see document-versions GET),
+  // so this is a light request; it is deliberately NOT awaited by the section
+  // load above.
+  useEffect(() => {
+    let cancelled = false;
     fetch(apiUrl(`/api/employees/${joiner.id}/document-versions`), { headers: getAuthHeaders() })
       .then((r) => r.json().catch(() => ({})))
-      .then((json: DocumentVersionsResponse) => setDocsData(json))
-      .catch(() => { /* leave empty */ })
-      .finally(() => setDocsLoading(false));
-  };
+      .then((json: DocumentVersionsResponse & { error?: string }) => {
+        if (cancelled) return;
+        if (json.error) { setDocsErr(json.error); return; }
+        setDocsData(json);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setDocsErr(e instanceof Error ? e.message : 'Could not load documents');
+      })
+      .finally(() => { if (!cancelled) setDocsLoading(false); });
+    return () => { cancelled = true; };
+  }, [joiner.id]);
 
   // ─── Derived data ─────────────────────────────────────────────────────
 
@@ -796,7 +991,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     const map = new Map(fromApi.map((s) => [s.sectionKey, s]));
     return [
       ...HR_SECTIONS.map((s) => map.get(s.key)).filter(Boolean) as SectionRow[],
-      ...fromApi.filter((s: any) => !known.has(s.sectionKey)) as SectionRow[],
+      ...fromApi.filter((s) => !known.has(s.sectionKey)),
     ];
   }, [detail]);
 
@@ -827,35 +1022,61 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     (s) => s.status === 'needs_correction',
   ).length;
 
-  // BUG_420 — dismissible action result banner
-  const [actionBanner, setActionBanner] = useState<{
-    msg: string;
-    tone: 'green' | 'red';
-  } | null>(null);
-
   // Action availability
-  const canVerifyAll = sections.some(
-    (s) => s.status !== 'verified' && s.status !== 'not_started',
-  );
+  // BUG_415 — "Verify All" only applies to sections awaiting HR (submitted /
+  // under review / resubmitted). needs_correction rows must be resubmitted by
+  // the employee first, so they no longer enable the button (and the API skips
+  // them instead of silently verifying them).
+  const VERIFIABLE = ['submitted', 'under_review', 'resubmitted'];
+  const canVerifyAll = sections.some((s) => VERIFIABLE.includes(s.status));
   const canReturnAll = sections.some((s) => s.status !== 'not_started');
-  // BUG_415 — anchor verify_all on the first section that actually needs HR
-  // action (it used to anchor on sections[0] which is often not_started and
-  // has no DB row, so the API threw "Profile section overview not found").
-  const SUBMITTABLE = ['submitted', 'under_review', 'needs_correction', 'resubmitted'];
-  const verifyAllAnchor =
-    sections.find((s) => SUBMITTABLE.includes(s.status)) || sections[0];
-  // BUG_422 — activation must wait until every required employee section is
-  // verified (optional overseas may stay untouched).
-  const pendingForActivation = sections.filter(
-    (s) => !OPTIONAL_SECTIONS.has(s.sectionKey) && s.status !== 'verified',
-  );
+  // Anchor verify_all on the first section that actually needs HR action
+  // (BUG_415 — sections[0] is often not_started with no DB row; the API only
+  // uses the key for the audit entry, never for a write).
+  const verifyAllAnchor = sections.find((s) => VERIFIABLE.includes(s.status)) || sections[0];
+  // BUG_422/454 — activation gating uses the SAME computation as the activate
+  // API (section-verification GET → activationPending). The local fallback
+  // mirrors it: a required section must be verified; the optional Overseas
+  // section only blocks when the joiner actually submitted it.
+  const pendingForActivation: { sectionKey: string; sectionName: string }[] =
+    detail?.activationPending
+      ? detail.activationPending
+      : sections.filter((s) =>
+          OPTIONAL_SECTIONS.has(s.sectionKey)
+            ? s.status !== 'not_started' && s.status !== 'verified'
+            : s.status !== 'verified',
+        );
   const canActivate = pendingForActivation.length === 0;
   const activationTooltip = canActivate
-    ? 'All sections verified — safe to activate'
+    ? 'All required sections verified — approve to activate the employee'
     : `Waiting for: ${pendingForActivation.map((s) => s.sectionName).join(', ')}`;
   const canResendInvitation = ['pending_joining', 'invitation_sent'].includes(
     lifecycleStatus,
   );
+
+  // BUG_420 — the result banner lives in the page (survives the remount that
+  // follows every refresh); its text is derived from the refreshed rows, and
+  // carries no counts until those rows have loaded (placeholders read 0/8).
+  const bannerText = useMemo(
+    () => (banner ? describeBanner(banner, loadingDetail ? [] : sections) : null),
+    [banner, sections, loadingDetail],
+  );
+  // "Jump to section": expand + scroll. Auto-scrolls once per banner, after the
+  // refreshed rows have rendered (DOM-only — no state is set in the effect).
+  const jumpedAtRef = useRef(0);
+  const jumpToSection = (key: string) => {
+    setExpandedSections((m) => ({ ...m, [key]: true }));
+    requestAnimationFrame(() => {
+      document.getElementById(`ot-sec-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  };
+  useEffect(() => {
+    if (!banner?.sectionKey || banner.at === jumpedAtRef.current || loadingDetail) return;
+    jumpedAtRef.current = banner.at;
+    requestAnimationFrame(() => {
+      document.getElementById(`ot-sec-${banner.sectionKey}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  }, [banner, loadingDetail]);
 
   // ─── Action handlers ──────────────────────────────────────────────────
 
@@ -880,32 +1101,84 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast(`Failed: ${data.error || res.statusText}`, 'red');
-        setActionBanner({ msg: data.error || 'Action failed — nothing was changed', tone: 'red' });
+        const err = data.error || `Action failed — nothing was changed (${res.status})`;
+        toast(`Failed: ${err}`, 'red');
+        setBanner({
+          at: Date.now(), tone: 'red', text: err, action: 'blocked',
+          sectionKey: action === 'verify_all' || action === 'return_all' ? undefined : sectionKey,
+        });
         return;
       }
-      // BUG_420 — persistent summary banner at the top of the card (the old
-      // toast vanished before HR noticed, especially after Needs Correction).
-      const row = sections.find((s) => s.sectionKey === sectionKey);
-      const label = row?.sectionName || sectionKey;
-      const verb =
-        action === 'needs_correction' ? 'sent back for correction'
-        : action === 'send_back' ? 'sent back to employee'
-        : action === 'verify_all'
-          ? 'All submitted sections verified'
-          : action === 'return_all'
-            ? 'Entire profile returned to employee'
-            : action === 'verify' ? 'verified' : action.replace(/_/g, ' ');
-      const msg = action === 'verify_all' || action === 'return_all'
-        ? `${verb}. ${verifiedCount}/${sections.length} sections verified.`
-        : `${label} ${verb} — ${verifiedCount}/${sections.length} sections verified.`;
-      setActionBanner({ msg, tone: 'green' });
+      if (action === 'verify_all') {
+        // BUG_415 — the API reports what it verified and what it skipped, so
+        // the UI never claims "all verified" when nothing was verifiable.
+        const skippedCount = Number(data.skippedCount || 0);
+        const verifiedCount = Number(data.verifiedCount || 0);
+        // Reasons come straight from the API's skipped list (needs correction /
+        // not started / already verified) so HR knows exactly what was left.
+        const reasons = describeSkipped(Array.isArray(data.skipped) ? data.skipped : []);
+        const text =
+          skippedCount > 0
+            ? `Verified ${verifiedCount} section${verifiedCount === 1 ? '' : 's'} · skipped ${skippedCount} (${reasons}).`
+            : `Verified ${verifiedCount} section${verifiedCount === 1 ? '' : 's'}.`;
+        toast(`Verified ${verifiedCount} section${verifiedCount === 1 ? '' : 's'} · skipped ${skippedCount} (${reasons})`, skippedCount > 0 ? 'blue' : 'green');
+        setBanner({ at: Date.now(), tone: 'green', text, sectionKey: data.verified?.[0]?.sectionKey, action: 'verify_all' });
+      } else if (action === 'return_all') {
+        const returned = Number(data.returnedCount || 0);
+        toast(`Returned ${returned} section(s) for correction`, 'green');
+        setBanner({ at: Date.now(), tone: 'green', text: `Entire profile returned to employee — ${returned} section${returned === 1 ? '' : 's'} reopened for correction.`, sectionKey: data.returned?.[0]?.sectionKey, action: 'return_all' });
+      } else {
+        // BUG_420 — success toast + a persistent banner. The banner text is
+        // derived from the refreshed rows (describeBanner) and the banner
+        // itself survives the remount triggered by onRefresh().
+        const row = sections.find((s) => s.sectionKey === sectionKey);
+        const verb = action === 'verify' ? 'verified' : 'sent back for correction';
+        toast(`${row?.sectionName || sectionKey} ${verb}`, 'green');
+        setBanner({ at: Date.now(), tone: 'green', sectionKey, action });
+      }
       onRefresh();
-      // Trigger detail refetch by toggling a local state — we use a key prop on
-      // the component to force remount, but to refresh without losing scroll,
-      // we re-fetch directly here.
-      setDetail(null);
-      setActivation(null);
+    } catch {
+      toast('Network error', 'red');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  /** PATCH /api/employees/section-verification { action: 'document' } —
+   *  BUG_471: verify / send back ONE uploaded document version. */
+  const documentAction = async (
+    docId: string,
+    versionId: string,
+    docLabel: string,
+    status: 'verified' | 'needs_correction',
+    remarks?: string,
+  ) => {
+    setActionLoading(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/section-verification'), {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          action: 'document',
+          employeeId: joiner.id,
+          docId,
+          versionId,
+          status,
+          remarks: remarks || null,
+          actorName: getActorName(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = data.error || `Could not update ${docLabel} (${res.status})`;
+        toast(`Failed: ${err}`, 'red');
+        setBanner({ at: Date.now(), tone: 'red', text: err, sectionKey: 'documents', action: 'blocked' });
+        return;
+      }
+      const verb = status === 'verified' ? 'verified' : 'sent back for correction';
+      toast(`${docLabel} ${verb}`, 'green');
+      setBanner({ at: Date.now(), tone: 'green', sectionKey: 'documents', action: 'document', docLabel, docStatus: status });
+      onRefresh();
     } catch {
       toast('Network error', 'red');
     } finally {
@@ -943,8 +1216,6 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         'green',
       );
       onRefresh();
-      setDetail(null);
-      setActivation(null);
     } catch {
       toast('Network error', 'red');
     } finally {
@@ -954,7 +1225,9 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
 
   /** PATCH /api/employees/onboarding-tracker — direct HR approval (flag 0 → 1).
    *  Activates the joiner: lifecycleStatus → 'active', hrApproved → true and
-   *  ESS access is enabled immediately (used when HR approves from here). */
+   *  ESS access is enabled immediately (used when HR approves from here).
+   *  BUG_422/454 — the server refuses (400 + pendingSections) while any required
+   *  profile section is unverified; the banner then links to the first one. */
   const approveAndActivate = async () => {
     setActionLoading(true);
     try {
@@ -969,13 +1242,17 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast(`Failed: ${data.error || res.statusText}`, 'red');
+        const err = data.error || res.statusText;
+        toast(`Failed: ${err}`, 'red');
+        const pending: PendingActivationRow[] = Array.isArray(data.pendingSections) ? data.pendingSections : [];
+        setBanner({
+          at: Date.now(), tone: 'red', text: err,
+          sectionKey: pending[0]?.sectionKey, action: 'blocked',
+        });
         return;
       }
       toast('Profile approved by HR — employee activated, ESS access enabled', 'green');
       onRefresh();
-      setDetail(null);
-      setActivation(null);
     } catch {
       toast('Network error', 'red');
     } finally {
@@ -1003,8 +1280,6 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
       }
       toast('Invitation resent', 'green');
       onRefresh();
-      setDetail(null);
-      setActivation(null);
     } catch {
       toast('Network error', 'red');
     } finally {
@@ -1053,29 +1328,38 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
     setApprovalComments('');
   };
 
-  const toggleSection = (key: string) =>
-    setExpandedSections((m) => ({ ...m, [key]: !m[key] }));
+  // BUG_471 — remarks are mandatory when sending one document back.
+  const submitDocCorrection = () => {
+    if (!docCorrectionModal) return;
+    if (!docRemarks.trim()) {
+      setDocErr('Remarks are mandatory when sending a document back for correction (§7.3).');
+      return;
+    }
+    setDocErr('');
+    documentAction(
+      docCorrectionModal.docId,
+      docCorrectionModal.versionId,
+      docCorrectionModal.label,
+      'needs_correction',
+      docRemarks,
+    );
+    setDocCorrectionModal(null);
+    setDocRemarks('');
+  };
 
-  // Refetch detail when detail/activation are cleared (post-action)
-  useEffect(() => {
-    if (detail !== null || activation !== null) return;
-    let cancelled = false;
-    setLoadingDetail(true);
-    Promise.all([
-      fetch(apiUrl(`/api/employees/section-verification?employeeId=${joiner.id}`), { headers: getAuthHeaders() })
-        .then((r) => r.json().catch(() => ({}))) as Promise<SectionVerificationResponse>,
-      fetch(apiUrl(`/api/employees/activation/${joiner.id}`), { headers: getAuthHeaders() })
-        .then((r) => r.json().catch(() => ({}))) as Promise<ActivationResponse>,
-    ])
-      .then(([sv, ac]) => {
-        if (cancelled) return;
-        setDetail(sv);
-        setActivation(ac);
-      })
-      .catch(() => { /* leave empty */ })
-      .finally(() => { if (!cancelled) setLoadingDetail(false); });
-    return () => { cancelled = true; };
-  }, [joiner.id, detail, activation]);
+  // The banner's section opens by default (BUG_420 — "jump" lands on the data,
+  // not a collapsed card); an explicit Hide/View toggle still wins.
+  const isExpanded = (key: string): boolean => {
+    const explicit = expandedSections[key];
+    return explicit === undefined ? banner?.sectionKey === key : explicit;
+  };
+  const toggleSection = (key: string) =>
+    setExpandedSections((m) => ({ ...m, [key]: !isExpanded(key) }));
+
+  // Post-action refresh: the page remounts OnboardDetail (key = joiner.id +
+  // refreshKey) so its mount-time effects re-fetch everything — the old
+  // "clear detail then refetch" effect here only ever duplicated the first
+  // request (BUG_420 — it also raced the remount and erased the banner).
 
   // ─── Render ───────────────────────────────────────────────────────────
 
@@ -1096,18 +1380,15 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                   disabled={!canActivate || actionLoading}
                   onClick={approveAndActivate}
                 >
-                  Active
+                  {/* BUG_422 — the label says what the button does (the old "Active"
+                      read as a status, not an action). */}
+                  Approve &amp; Activate
                 </Btn>
               </span>
             )}
-            <Btn
-              small
-              icon="file"
-              onClick={() => {
-                setDocsModal(true);
-                fetchDocs();
-              }}
-            >
+            {/* BUG_423 — opens instantly on the payload already loaded at mount
+                (stripped of file bytes); no request on click. */}
+            <Btn small icon="file" onClick={() => setDocsModal(true)}>
               Document Versions
             </Btn>
             <Btn
@@ -1130,6 +1411,28 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
           </div>
         }
       >
+        {/* BUG_420 — the result banner sits ABOVE the loading/section switch, so
+            it survives the post-action reload; its text comes from the refreshed
+            rows (describeBanner) and links straight to the affected section. */}
+        {banner && bannerText && (
+          <div
+            className="info-b"
+            style={{
+              marginBottom: 12,
+              borderColor: banner.tone === 'green' ? '#bbf7d0' : '#fecaca',
+              background: banner.tone === 'green' ? '#f0fdf4' : '#fef2f2',
+            }}
+          >
+            <Icon name={banner.tone === 'green' ? 'check' : 'x'} size={15} />
+            <div style={{ flex: 1 }}>{bannerText}</div>
+            {banner.sectionKey && sections.some((s) => s.sectionKey === banner.sectionKey) && (
+              <Btn small icon="right" onClick={() => banner.sectionKey && jumpToSection(banner.sectionKey)}>
+                Jump to section
+              </Btn>
+            )}
+            <Btn small onClick={() => setBanner(null)}>Dismiss</Btn>
+          </div>
+        )}
         {loadingDetail ? (
           <div className="center muted" style={{ padding: 60, textAlign: 'center' }}>
             <div
@@ -1147,23 +1450,9 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
           </div>
         ) : (
           <div className="stack g10">
-            {actionBanner && (
-              <div
-                className="info-b"
-                style={{
-                  marginBottom: 4,
-                  borderColor: actionBanner.tone === 'green' ? '#bbf7d0' : '#fecaca',
-                  background: actionBanner.tone === 'green' ? '#f0fdf4' : '#fef2f2',
-                }}
-              >
-                <Icon name={actionBanner.tone === 'green' ? 'check' : 'x'} size={15} />
-                <div style={{ flex: 1 }}>{actionBanner.msg}</div>
-                <Btn small onClick={() => setActionBanner(null)}>Dismiss</Btn>
-              </div>
-            )}
             {sections.map((s) => {
               const status = s.status;
-              const expanded = !!expandedSections[s.sectionKey];
+              const expanded = isExpanded(s.sectionKey);
               const hasData =
                 s.data &&
                 typeof s.data === 'object' &&
@@ -1183,8 +1472,10 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
               return (
                 <div
                   key={s.sectionKey}
+                  id={`ot-sec-${s.sectionKey}`}
                   className="ot-seccard"
                   data-status={status}
+                  style={{ scrollMarginTop: 12 }}
                 >
                   {/* Header row */}
                   <div className="ot-sechead">
@@ -1223,6 +1514,25 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                     </div>
                   </div>
 
+                  {/* BUG_471 — every uploaded document with per-document View /
+                      Verify / Needs Correction (status + remarks live on the
+                      version row — §8). */}
+                  {s.sectionKey === 'documents' && (
+                    <DocumentsSectionList
+                      employeeId={joiner.id}
+                      loading={docsLoading}
+                      error={docsErr}
+                      documents={docsData?.documents || null}
+                      actionLoading={actionLoading}
+                      onVerify={(docId, versionId, label) =>
+                        documentAction(docId, versionId, label, 'verified')
+                      }
+                      onCorrect={(docId, versionId, label) =>
+                        setDocCorrectionModal({ docId, versionId, label })
+                      }
+                    />
+                  )}
+
                   {/* HR remarks (red) for needs_correction */}
                   {s.remarks && status === 'needs_correction' && (
                     <div className="warn ot-secremarks">
@@ -1250,7 +1560,11 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                       <div className="muted xs strong" style={{ marginBottom: 8 }}>
                         Submitted data
                       </div>
-                      {renderSectionData(s.data)}
+                      {renderSectionData(
+                        s.data,
+                        0,
+                        <span className="muted xs">No fields filled</span>,
+                      )}
                     </div>
                   )}
 
@@ -1413,7 +1727,8 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         >
           {approvals.length === 0 ? (
             <div className="muted xs">
-              The approval chain will be created automatically once all 13 profile
+              {/* BUG_474 — real employee-section count (8), matching the header. */}
+              The approval chain will be created automatically once all {sections.length} profile
               sections are verified. The employee will then move to
               <b> Pending Approval</b>.
             </div>
@@ -1625,7 +1940,7 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         <Field
           label="HR Remarks"
           req
-          hint="Mandatory — applies to all 13 sections (§7.3)"
+          hint={`Mandatory — applies to all ${sections.length} sections (§7.3)`}
         >
           <Textarea
             value={returnAllRemarks}
@@ -1705,7 +2020,69 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
         </Field>
       </Modal>
 
-      {/* Document Versions */}
+      {/* BUG_471 — Needs Correction for ONE uploaded document */}
+      <Modal
+        open={!!docCorrectionModal}
+        onClose={() => {
+          setDocCorrectionModal(null);
+          setDocRemarks('');
+          setDocErr('');
+        }}
+        w={520}
+        title="Needs Correction — Document"
+        sub={
+          docCorrectionModal
+            ? `${docCorrectionModal.label} · ${joiner.name} will see these remarks in ESS`
+            : ''
+        }
+        footer={
+          <>
+            <Btn
+              onClick={() => {
+                setDocCorrectionModal(null);
+                setDocRemarks('');
+                setDocErr('');
+              }}
+            >
+              Cancel
+            </Btn>
+            <Btn
+              variant="primary"
+              icon="send"
+              disabled={actionLoading}
+              onClick={submitDocCorrection}
+            >
+              Send Back for Correction
+            </Btn>
+          </>
+        }
+      >
+        <Field
+          label="HR Remarks"
+          req
+          hint="Mandatory — the employee will see these remarks against the document in their onboarding portal (§7.3)"
+        >
+          <Textarea
+            value={docRemarks}
+            onChange={(e: ChangeEvent<HTMLTextAreaElement>) => {
+              setDocRemarks(e.target.value);
+              setDocErr('');
+            }}
+            placeholder="e.g. The PAN card copy is blurry. Please re-upload a clear scan."
+            rows={4}
+          />
+        </Field>
+        {docErr && (
+          <div className="warn" style={{ marginTop: 8 }}>
+            <Icon name="alert" size={14} />
+            <div>{docErr}</div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Document Versions — BUG_423: opens on the payload loaded at mount
+          (file bytes stripped server-side), full history per document:
+          file name, version, uploaded by, date, status, remarks. */}
       <Modal
         open={docsModal}
         onClose={() => setDocsModal(false)}
@@ -1716,10 +2093,17 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
       >
         {/* BUG_424 — status legend so HR never has to guess what a version state means */}
         <div className="muted xs" style={{ marginBottom: 10, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-          <span><Status s="active" /> current file in use</span>
-          <span><Status s="superseded" /> replaced by a newer upload (kept for audit)</span>
-          <span><Status s="needs_correction" /> rejected by HR — re-upload needed</span>
+          <span><DocStatus s="active" /> current file in use</span>
+          <span><DocStatus s="superseded" /> replaced by a newer upload (kept for audit)</span>
+          <span><DocStatus s="needs_correction" /> rejected by HR — re-upload needed</span>
+          <span><DocStatus s="verified" /> checked and accepted by HR</span>
         </div>
+        {docsErr ? (
+          <div className="warn" style={{ marginBottom: 10 }}>
+            <Icon name="alert" size={14} />
+            <div>{docsErr}</div>
+          </div>
+        ) : null}
         {docsLoading ? (
           <div className="center muted" style={{ padding: 40, textAlign: 'center' }}>
             <div
@@ -1766,19 +2150,17 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                         <span>·</span>
                         <span>{d.category}</span>
                         <span>·</span>
-                        <Status s={d.status || 'active'} />
+                        <DocStatus s={d.status || 'active'} />
                       </div>
                     </div>
                     {(d.fileUrl || d.hasFile) && (
-                      <a
-                        href={d.fileUrl || apiUrl(`/api/employees/${joiner.id}/documents/${d.id}/file`)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn btn-sm"
-                      >
-                        <Icon name="eye" size={13} />
-                        View Current
-                      </a>
+                      <ViewDocButton
+                        employeeId={joiner.id}
+                        docId={d.id}
+                        versionId=""
+                        externalUrl={d.fileUrl}
+                        label="View Current"
+                      />
                     )}
                   </div>
                 </div>
@@ -1803,18 +2185,16 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
                             <td className="xs">{v.fileName || '—'}</td>
                             <td className="xs">{v.uploadedByName || '—'}</td>
                             <td className="xs">{fmtDateTime(v.createdAt)}</td>
-                            <td><Status s={v.status} /></td>
+                            <td><DocStatus s={v.status} /></td>
                             <td className="xs">{v.remarks || '—'}</td>
                             <td>
                               {(v.fileUrl || v.hasFile) && (
-                                <a
-                                  href={v.fileUrl || apiUrl(`/api/employees/${joiner.id}/documents/${d.id}/file?version=${v.id}`)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="btn btn-sm"
-                                >
-                                  View
-                                </a>
+                                <ViewDocButton
+                                  employeeId={joiner.id}
+                                  docId={d.id}
+                                  versionId={v.id}
+                                  externalUrl={v.fileUrl}
+                                />
                               )}
                             </td>
                           </tr>
@@ -1912,6 +2292,22 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
           gap: 8px;
           flex-wrap: wrap;
         }
+        /* BUG_471 — per-document rows inside the Documents section card */
+        .ot-doclist {
+          border-top: 1px solid var(--bd2);
+        }
+        .ot-docrow {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 10px;
+          padding: 9px 14px;
+          border-bottom: 1px solid var(--bd2);
+          flex-wrap: wrap;
+        }
+        .ot-docrow:last-child { border-bottom: 0; }
+        .ot-docmain { min-width: 0; flex: 1 1 240px; }
+        .ot-doclist-note { padding: 10px 14px 0; }
         .ot-tier {
           border: 1px solid var(--bd2);
           border-radius: 8px;
@@ -1929,8 +2325,196 @@ function OnboardDetail({ joiner, onRefresh, go }: OnboardDetailProps) {
           .ot-sechead { flex-direction: column; align-items: flex-start; }
           .ot-secfoot { flex-direction: column; align-items: stretch; }
           .ot-secfoot .row { justify-content: flex-end; }
+          .ot-docrow { flex-direction: column; align-items: stretch; }
+          .ot-docrow .row { justify-content: flex-end; }
         }
       `}</style>
+    </div>
+  );
+}
+
+// ─── Document status pill (BUG_424) ────────────────────────────────────────
+
+const DOC_STATUS_LABELS: Record<string, string> = {
+  active: 'Active',
+  superseded: 'Superseded',
+  needs_correction: 'Needs Correction',
+  verified: 'Verified',
+};
+const DOC_STATUS_TONES: Record<string, string> = {
+  active: 'green',
+  superseded: 'gray',
+  needs_correction: 'red',
+  verified: 'green',
+};
+
+/** Capitalised document-version status — the shared <Status> prints the raw key. */
+function DocStatus({ s }: { s: string }) {
+  const key = (s || '').toLowerCase();
+  const label =
+    DOC_STATUS_LABELS[key] ||
+    (s ? s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : '—');
+  return <Badge tone={DOC_STATUS_TONES[key] || 'gray'}>{label}</Badge>;
+}
+
+/**
+ * BUG_425/472 — open a document in a new tab through the signed-link endpoint.
+ * The raw file URL answered {"error":"Unauthorized"} in a browser tab (no
+ * Authorization header there); the link endpoint mints a short-lived signed
+ * URL on click, which the tab then loads. External http(s) files open directly.
+ */
+function ViewDocButton({
+  employeeId,
+  docId,
+  versionId,
+  externalUrl,
+  label = 'View',
+}: {
+  employeeId: string;
+  docId: string;
+  versionId: string;
+  externalUrl?: string | null;
+  label?: string;
+}) {
+  const [busy, setBusy] = useState(false);
+  const open = async () => {
+    if (externalUrl) {
+      window.open(externalUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    // The tab must be opened synchronously inside the click (popup blockers only
+    // honour user gestures); it is navigated once the signed link arrives.
+    const win = window.open('', '_blank');
+    if (!win) {
+      toast('Popup blocked — allow popups for this site to view documents', 'red');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/employees/${employeeId}/documents/${docId}/file/link?version=${encodeURIComponent(versionId)}`),
+        { headers: getAuthHeaders() },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        win.close();
+        toast(`Could not open document — ${data.error || res.statusText}`, 'red');
+        return;
+      }
+      // data.url already carries the tenant / company scope of this request.
+      win.location.href = data.url;
+    } catch {
+      win.close();
+      toast('Could not open document — network error', 'red');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Btn small icon="eye" onClick={open} disabled={busy} title="Opens in a new tab">
+      {busy ? 'Opening…' : label}
+    </Btn>
+  );
+}
+
+/** BUG_471 — every uploaded document with per-document actions, rendered inside
+ *  the Documents section card. Actions target the current (latest) version. */
+function DocumentsSectionList({
+  employeeId,
+  loading,
+  error,
+  documents,
+  actionLoading,
+  onVerify,
+  onCorrect,
+}: {
+  employeeId: string;
+  loading: boolean;
+  error: string;
+  documents: DocumentRow[] | null;
+  actionLoading: boolean;
+  onVerify: (docId: string, versionId: string, label: string) => void;
+  onCorrect: (docId: string, versionId: string, label: string) => void;
+}) {
+  if (loading && !documents) {
+    return <div className="muted xs ot-doclist-note">Loading documents…</div>;
+  }
+  if (error) {
+    return (
+      <div className="warn ot-secremarks">
+        <Icon name="alert" size={14} />
+        <div>{error}</div>
+      </div>
+    );
+  }
+  if (!documents || documents.length === 0) {
+    return (
+      <div className="muted xs ot-doclist-note">
+        No documents uploaded yet — files the joiner uploads in ESS appear here for verification.
+      </div>
+    );
+  }
+  return (
+    <div className="ot-doclist">
+      {documents.map((d) => {
+        // document-versions GET orders versions newest-first.
+        const v = d.versions[0] || null;
+        const versionId = v?.id || '';
+        const label = `${d.name}${v ? ` (v${v.versionNumber})` : ''}`;
+        const status = (v?.status || d.status || 'active').toLowerCase();
+        const hasFile = !!(v?.fileUrl || v?.hasFile || d.fileUrl || d.hasFile);
+        const external = v?.fileUrl || d.fileUrl || null;
+        const canAct = !!v && status !== 'superseded';
+        const uploader = v?.uploadedByName || d.uploadedByName || null;
+        return (
+          <div key={d.id} className="ot-docrow">
+            <div className="ot-docmain">
+              <div className="row g6 wrap" style={{ alignItems: 'center' }}>
+                <span className="strong xs">{d.name}</span>
+                {d.type && <span className="muted xs mono">{d.type.replace(/_/g, ' ')}</span>}
+                {v && <span className="muted xs mono">v{v.versionNumber}</span>}
+                <DocStatus s={status} />
+              </div>
+              <div className="muted xs">
+                {v?.fileName && v.fileName !== d.name ? `${v.fileName} · ` : ''}
+                Uploaded {fmtDateTime(v?.createdAt || d.uploadedAt)}
+                {uploader ? ` by ${uploader}` : ''}
+              </div>
+              {v?.remarks && status === 'needs_correction' && (
+                <div className="xs" style={{ color: '#b91c1c', marginTop: 2 }}>
+                  <b>HR remarks:</b> {v.remarks}
+                </div>
+              )}
+            </div>
+            <div className="row g6 wrap" style={{ justifyContent: 'flex-end' }}>
+              {hasFile && (
+                <ViewDocButton employeeId={employeeId} docId={d.id} versionId={versionId} externalUrl={external} />
+              )}
+              {canAct && (
+                <>
+                  <Btn
+                    small
+                    icon="x"
+                    disabled={actionLoading}
+                    onClick={() => onCorrect(d.id, versionId, label)}
+                  >
+                    Needs Correction
+                  </Btn>
+                  <Btn
+                    small
+                    variant="primary"
+                    icon="check"
+                    disabled={actionLoading || status === 'verified'}
+                    onClick={() => onVerify(d.id, versionId, label)}
+                  >
+                    Verify
+                  </Btn>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }

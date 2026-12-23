@@ -2,7 +2,6 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import {
-  PROFILE_SECTIONS,
   SECTION_KEY_TO_NAME,
   applySectionAction,
   transitionLifecycle,
@@ -12,8 +11,46 @@ import {
   type SectionAction,
 } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import {
+  pendingActivationSections,
+  requiredSectionKeysForTenant,
+} from '../_lib/activation-gate';
 
-// §6.1 — HR verifies / needs-correction / send-back a single section
+// §5.2 — the 8 employee-filled sections HR verifies (overview / employment /
+// policies / company mapping are HR-owned; health / nominees / statutory were
+// removed from onboarding). Mirrors EMPLOYEE_SECTIONS in the tracker page.
+const EMPLOYEE_SECTION_KEYS = [
+  'personal', 'address', 'bank', 'emergency', 'family', 'overseas',
+  'experience', 'documents',
+];
+
+/** Statuses HR's "Verify All Sections" may actually verify. */
+const VERIFIABLE_STATUSES = ['submitted', 'under_review', 'resubmitted'];
+
+// BUG_471 — per-document verification lives on the same endpoint: the action
+// targets one EmployeeDocumentVersion instead of a profile section.
+type DocumentStatus = 'verified' | 'needs_correction';
+type DocumentActionBody = {
+  action: 'document';
+  employeeId: string;
+  docId: string;
+  versionId: string;
+  status: DocumentStatus;
+  remarks?: string;
+  actorName?: string;
+};
+
+type SectionActionBody = {
+  action: SectionAction;
+  employeeId: string;
+  sectionKey: string;
+  remarks?: string;
+  actorName?: string;
+};
+
+// §6.1 — HR verifies / needs-correction / send-back a section, verifies or
+// returns every section at once, or (BUG_471) verifies / sends back a single
+// uploaded document version.
 export async function PATCH(request: Request) {
   try {
     const auth = await getAuthInfo(request);
@@ -26,19 +63,13 @@ export async function PATCH(request: Request) {
     }
 
     const body = await request.json();
-    const {
-      employeeId,
-      sectionKey,
-      action,
-      remarks,
-      actorName,
-    } = body as {
-      employeeId: string;
-      sectionKey: string;
-      action: SectionAction;
-      remarks?: string;
-      actorName?: string;
-    };
+    const { action } = body as DocumentActionBody | SectionActionBody;
+
+    if (action === 'document') {
+      return applyDocumentAction(request, auth, body as DocumentActionBody);
+    }
+
+    const { employeeId, sectionKey, remarks, actorName } = body as SectionActionBody;
 
     if (!employeeId || !sectionKey || !action) {
       return NextResponse.json({ error: 'Missing required fields: employeeId, sectionKey, action' }, { status: 400 });
@@ -58,57 +89,113 @@ export async function PATCH(request: Request) {
       );
     }
 
+    const actor = {
+      actorUserId: auth.userId,
+      actorName: actorName || auth.email || null,
+      actorRole: auth.role,
+    };
+
     // §6.2 — verify_all / return_all fan out across every employee-filled
-    // section. BUG_415: the old code first applied the action to the anchor
-    // section (often 'overview', which has no DB row) and threw
-    // "Profile section overview not found"; the fan-out also verified even
-    // not_started rows. Now: no anchor write for *_all, and the fan-out only
-    // touches employee-filled sections with a meaningful status.
-    const EMPLOYEE_SECTION_KEYS = [
-      'personal', 'address', 'bank', 'emergency', 'family', 'overseas',
-      'experience', 'documents',
-    ];
+    // section. BUG_415: only sections that are actually awaiting HR are
+    // touched — verify_all skips needs_correction / not_started / verified
+    // rows (it used to silently verify them and report a blanket success) and
+    // never anchors on a section without a DB row.
     if (action === 'verify_all' || action === 'return_all') {
-      const sections = await db.employeeProfileSection.findMany({
+      const rows = await db.employeeProfileSection.findMany({
         where: { employeeId, sectionKey: { in: EMPLOYEE_SECTION_KEYS } },
-        select: { sectionKey: true, status: true },
+        select: { sectionKey: true, sectionName: true, status: true },
+        orderBy: { sectionKey: 'asc' },
       });
-      for (const s of sections) {
-        if (
-          action === 'verify_all' &&
-          ['submitted', 'under_review', 'needs_correction', 'resubmitted'].includes(s.status)
-        ) {
-          await applySectionAction(db, employeeId, s.sectionKey, 'verify', {
-            remarks: remarks || null,
-            actorUserId: auth.userId,
-            actorName: actorName || auth.email || null,
-            actorRole: auth.role,
-          });
+      const verified: { sectionKey: string; sectionName: string; fromStatus: string }[] = [];
+      const returned: { sectionKey: string; sectionName: string; fromStatus: string }[] = [];
+      const skipped: { sectionKey: string; sectionName: string; status: string; reason: string }[] = [];
+      for (const s of rows) {
+        const name = s.sectionName || SECTION_KEY_TO_NAME[s.sectionKey] || s.sectionKey;
+        if (action === 'verify_all') {
+          if (VERIFIABLE_STATUSES.includes(s.status)) {
+            await applySectionAction(db, employeeId, s.sectionKey, 'verify', { ...actor, remarks: remarks || null });
+            verified.push({ sectionKey: s.sectionKey, sectionName: name, fromStatus: s.status });
+          } else {
+            skipped.push({
+              sectionKey: s.sectionKey,
+              sectionName: name,
+              status: s.status,
+              reason: skipReason(s.status),
+            });
+          }
+        } else if (s.status !== 'not_started') {
+          await applySectionAction(db, employeeId, s.sectionKey, 'send_back', { ...actor, remarks: remarks || null });
+          returned.push({ sectionKey: s.sectionKey, sectionName: name, fromStatus: s.status });
+        } else {
+          skipped.push({ sectionKey: s.sectionKey, sectionName: name, status: s.status, reason: 'not started' });
         }
-        if (action === 'return_all' && s.status !== 'not_started') {
-          await applySectionAction(db, employeeId, s.sectionKey, 'send_back', {
-            remarks: remarks || null,
-            actorUserId: auth.userId,
-            actorName: actorName || auth.email || null,
-            actorRole: auth.role,
+      }
+      // Sections with no row at all (never opened) are reported as skipped so
+      // the UI count explains itself instead of claiming "all verified".
+      for (const key of EMPLOYEE_SECTION_KEYS) {
+        if (!rows.some((r) => r.sectionKey === key)) {
+          skipped.push({
+            sectionKey: key,
+            sectionName: SECTION_KEY_TO_NAME[key] || key,
+            status: 'not_started',
+            reason: 'not started',
           });
         }
       }
-    } else {
-      await applySectionAction(db, employeeId, sectionKey, action, {
-        remarks: remarks || null,
-        actorUserId: auth.userId,
-        actorName: actorName || auth.email || null,
-        actorRole: auth.role,
+
+      if (action === 'return_all' && returned.length > 0) {
+        try {
+          await transitionLifecycle(db, employeeId, 'needs_correction', {
+            actorUserId: auth.userId,
+            actorName: actor.actorName,
+            reason: 'Entire profile returned to employee',
+            remarks: remarks || null,
+          });
+        } catch {
+          // Non-fatal — employee might already be in needs_correction
+        }
+      }
+
+      if (action === 'verify_all' && verified.length > 0) {
+        await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
+      }
+
+      await writeAuditLog(db, {
+        userId: auth.userId,
+        action: `HR_SECTION_${action.toUpperCase()}`,
+        module: 'employees',
+        details:
+          action === 'verify_all'
+            ? `HR verified ${verified.length} section(s), skipped ${skipped.length} (${verified.map((v) => v.sectionName).join(', ') || 'none'})`
+            : `HR returned ${returned.length} section(s) to employee`,
+        targetEmployeeId: employeeId,
+        section: action === 'verify_all' ? verified[0]?.sectionKey : returned[0]?.sectionKey,
+        reason: remarks || null,
+      });
+
+      return NextResponse.json({
+        ok: true,
+        message:
+          action === 'verify_all'
+            ? `Verified ${verified.length} section(s), skipped ${skipped.length}`
+            : `Returned ${returned.length} section(s) for correction`,
+        verifiedCount: verified.length,
+        skippedCount: skipped.length,
+        returnedCount: returned.length,
+        verified,
+        returned,
+        skipped,
       });
     }
 
-    // §7 — if any section was sent back for correction, move employee lifecycle to needs_correction
-    if (action === 'needs_correction' || action === 'send_back' || action === 'return_all') {
+    await applySectionAction(db, employeeId, sectionKey, action, { ...actor, remarks: remarks || null });
+
+    // §7 — if a section was sent back for correction, move employee lifecycle to needs_correction
+    if (action === 'needs_correction' || action === 'send_back') {
       try {
         await transitionLifecycle(db, employeeId, 'needs_correction', {
           actorUserId: auth.userId,
-          actorName: actorName || auth.email || null,
+          actorName: actor.actorName,
           reason: `Section "${SECTION_KEY_TO_NAME[sectionKey]}" returned for correction`,
           remarks: remarks || null,
         });
@@ -118,23 +205,8 @@ export async function PATCH(request: Request) {
     }
 
     // §6.1 — if a section was verified, check if ALL sections are now verified → move to pending_approval
-    if (action === 'verify' || action === 'verify_all') {
-      const allVerified = await allSectionsVerified(db, employeeId);
-      if (allVerified) {
-        // Create the activation approval chain + transition to pending_approval
-        if (auth.tenantId) {
-          await createActivationApprovalChain(db, employeeId, auth.tenantId);
-        }
-        try {
-          await transitionLifecycle(db, employeeId, 'pending_approval', {
-            actorUserId: auth.userId,
-            actorName: actorName || auth.email || null,
-            reason: 'All profile sections verified — moving to activation approval',
-          });
-        } catch {
-          // Non-fatal
-        }
-      }
+    if (action === 'verify') {
+      await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
     }
 
     await writeAuditLog(db, {
@@ -155,6 +227,188 @@ export async function PATCH(request: Request) {
   }
 }
 
+function skipReason(status: string): string {
+  switch (status) {
+    case 'needs_correction':
+      return 'needs correction — employee must resubmit first';
+    case 'verified':
+      return 'already verified';
+    case 'not_started':
+      return 'not started';
+    case 'in_progress':
+      return 'not submitted yet';
+    default:
+      return status.replace(/_/g, ' ');
+  }
+}
+
+/** §6.1 — every employee section verified → create the approval chain + move to pending_approval. */
+async function maybeMoveToApproval(
+  db: Awaited<ReturnType<typeof getDb>>,
+  employeeId: string,
+  auth: { userId: string; tenantId: string | null },
+  actorName: string | null,
+): Promise<void> {
+  const allVerified = await allSectionsVerified(db, employeeId);
+  if (!allVerified) return;
+  // Create the activation approval chain + transition to pending_approval
+  if (auth.tenantId) {
+    await createActivationApprovalChain(db, employeeId, auth.tenantId);
+  }
+  try {
+    await transitionLifecycle(db, employeeId, 'pending_approval', {
+      actorUserId: auth.userId,
+      actorName,
+      reason: 'All profile sections verified — moving to activation approval',
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+type AuthInfo = Awaited<ReturnType<typeof getAuthInfo>>;
+
+/**
+ * BUG_471 — verify / send back ONE uploaded document version.
+ *   { action: 'document', employeeId, docId, versionId,
+ *     status: 'verified' | 'needs_correction', remarks? }
+ *
+ * The status + HR remarks are written onto EmployeeDocumentVersion (the
+ * §8 per-version column: active | superseded | needs_correction | verified)
+ * and mirrored onto the parent Document when it is the current version. A
+ * needs_correction also reopens the Documents profile section (when the joiner
+ * submitted one) so the employee sees the remark in ESS, and is recorded in
+ * EmployeeSectionVerification + the audit log like every other HR action.
+ */
+async function applyDocumentAction(
+  request: Request,
+  auth: NonNullable<AuthInfo>,
+  body: DocumentActionBody,
+): Promise<NextResponse> {
+  const { employeeId, docId, versionId, status, remarks, actorName } = body;
+  if (!employeeId || !docId || !versionId || !status) {
+    return NextResponse.json(
+      { error: 'Missing required fields: employeeId, docId, versionId, status' },
+      { status: 400 },
+    );
+  }
+  if (status !== 'verified' && status !== 'needs_correction') {
+    return NextResponse.json({ error: 'status must be verified or needs_correction' }, { status: 400 });
+  }
+  if (status === 'needs_correction' && !remarks?.trim()) {
+    return NextResponse.json(
+      { error: 'Correction remarks are mandatory when sending a document back for correction (§7.3)' },
+      { status: 400 },
+    );
+  }
+
+  const db = await getDb(request);
+  await ensureSchemaSynced();
+
+  const version = await db.employeeDocumentVersion.findFirst({
+    where: { id: versionId, documentId: docId, employeeId },
+    include: {
+      document: {
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          versions: { select: { id: true }, orderBy: { versionNumber: 'desc' }, take: 1 },
+        },
+      },
+    },
+  });
+  if (!version) {
+    return NextResponse.json({ error: 'Document version not found' }, { status: 404 });
+  }
+  if (version.status === 'superseded') {
+    return NextResponse.json(
+      { error: 'A superseded version cannot be verified — act on the current version' },
+      { status: 400 },
+    );
+  }
+
+  const actor = {
+    actorUserId: auth.userId,
+    actorName: actorName || auth.email || null,
+    actorRole: auth.role,
+  };
+  const docLabel = `${version.document?.name || version.fileName || 'Document'} (v${version.versionNumber})`;
+  const isCurrentVersion = version.document?.versions[0]?.id === version.id;
+
+  await db.$transaction([
+    db.employeeDocumentVersion.update({
+      where: { id: version.id },
+      data: { status, remarks: remarks || version.remarks },
+    }),
+    db.employeeSectionVerification.create({
+      data: {
+        employeeId,
+        sectionKey: 'documents',
+        sectionName: SECTION_KEY_TO_NAME['documents'] || 'Documents',
+        action: status === 'verified' ? 'document_verify' : 'document_needs_correction',
+        fromStatus: version.status,
+        toStatus: status,
+        remarks: remarks || null,
+        actorUserId: actor.actorUserId,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole || null,
+        submissionVersion: null,
+      },
+    }),
+  ]);
+  // Keep the parent Document row in step when HR acted on the current version
+  // (list views read `currentVersion.status || document.status`).
+  if (isCurrentVersion) {
+    await db.document.update({ where: { id: docId }, data: { status } });
+  }
+
+  if (status === 'needs_correction') {
+    // Reopen the Documents section so the joiner sees the correction in ESS
+    // (only when a section row exists — untouched sections stay untouched).
+    const sectionRow = await db.employeeProfileSection.findUnique({
+      where: { employeeId_sectionKey: { employeeId, sectionKey: 'documents' } },
+      select: { status: true },
+    });
+    if (sectionRow) {
+      try {
+        await applySectionAction(db, employeeId, 'documents', 'needs_correction', { ...actor, remarks });
+      } catch {
+        // Non-fatal — the version itself is already marked
+      }
+    }
+    try {
+      await transitionLifecycle(db, employeeId, 'needs_correction', {
+        actorUserId: auth.userId,
+        actorName: actor.actorName,
+        reason: `Document "${version.fileName || docLabel}" returned for correction`,
+        remarks: remarks || null,
+      });
+    } catch {
+      // Non-fatal — employee might already be in needs_correction
+    }
+  }
+
+  await writeAuditLog(db, {
+    userId: auth.userId,
+    action: status === 'verified' ? 'HR_DOCUMENT_VERIFIED' : 'HR_DOCUMENT_NEEDS_CORRECTION',
+    module: 'employees',
+    details: `HR ${status === 'verified' ? 'verified' : 'sent back for correction'} document ${docLabel}${remarks ? ` · ${remarks}` : ''}`,
+    targetEmployeeId: employeeId,
+    section: 'documents',
+    fieldName: version.document?.type || null,
+    oldValue: version.status,
+    newValue: status,
+    reason: remarks || null,
+  });
+
+  return NextResponse.json({
+    ok: true,
+    message: `${docLabel} ${status === 'verified' ? 'verified' : 'sent back for correction'}`,
+    document: { id: docId, versionId, status, remarks: remarks || null, isCurrentVersion },
+  });
+}
+
 // §6 — HR fetches all section verification history for an employee
 export async function GET(request: Request) {
   try {
@@ -172,7 +426,7 @@ export async function GET(request: Request) {
     const db = await getDb(request);
     await ensureSchemaSynced();
 
-    const [sections, history, employee] = await Promise.all([
+    const [sections, history, employee, requiredSectionKeys, activationPending] = await Promise.all([
       db.employeeProfileSection.findMany({
         where: { employeeId },
         orderBy: { sectionKey: 'asc' },
@@ -186,6 +440,11 @@ export async function GET(request: Request) {
         where: { id: employeeId },
         select: { id: true, employeeId: true, firstName: true, lastName: true, lifecycleStatus: true },
       }),
+      // BUG_422/454 — the same server-side gate PATCH /onboarding-tracker
+      // enforces, so the tracker's "Approve & Activate" button state and the
+      // API can never disagree.
+      requiredSectionKeysForTenant(db, auth.tenantId),
+      pendingActivationSections(db, employeeId, auth.tenantId),
     ]);
 
     return NextResponse.json({
@@ -196,6 +455,8 @@ export async function GET(request: Request) {
         previousData: s.previousData ? JSON.parse(s.previousData) : null,
       })),
       history,
+      requiredSectionKeys,
+      activationPending,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

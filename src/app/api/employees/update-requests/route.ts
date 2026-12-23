@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and request payloads are consumed as any (kept surgical; no runtime change) */
 /**
  * Employee Update Requests API
  *
@@ -13,7 +14,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
-import { applyEmployeeFieldChange, FIELD_SENSITIVITY } from '@/lib/employee-update-request';
+import { applyEmployeeFieldChange, FIELD_SENSITIVITY, attachUpdateRequestReviewer } from '@/lib/employee-update-request';
 
 function corsHeaders() {
   return {
@@ -86,7 +87,13 @@ export async function GET(req: NextRequest) {
       orderBy: { createdAt: 'desc' },
       take: 200,
     });
-    return NextResponse.json({ requests }, { headers: corsHeaders() });
+    // BUG_404 — reviewer (approver user) + decision date on every row, for
+    // both scopes, so the request detail can render "Reviewed by … on …".
+    const hydrated = await attachUpdateRequestReviewer(
+      db as unknown as Record<string, unknown>,
+      requests as unknown as Array<Record<string, unknown>>,
+    ).catch(() => requests as unknown as Array<Record<string, unknown>>);
+    return NextResponse.json({ requests: hydrated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Employee update requests GET error:', error);
     return NextResponse.json({ requests: [] }, { headers: corsHeaders() });
@@ -99,7 +106,9 @@ export async function POST(req: NextRequest) {
     const auth = await getAuthInfo(req);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const body = await req.json();
-    let { employeeId, fieldName, newValue, reason, documentId, action } = body;
+    // Only employeeId is resolved/reassigned below; the rest are read-only.
+    let { employeeId } = body;
+    const { fieldName, newValue, reason, documentId, action } = body;
 
     // §10.3 — Draft mode: save the request without submitting for approval.
     // The employee can later submit it (PATCH /api/employees/update-requests/[id] { action: 'submit' })

@@ -298,14 +298,20 @@ export type ShellGroup = { g?: string; items: ShellItem[] }
 
 export function SettingsShell({
   hero, heroTone = 'green', crumb, groups, cur, setCur, children,
-  onSave, onReset, dirty, saving,
+  onSave, onReset, dirty, saving, canSave,
 }: {
   hero: string; heroTone?: string; crumb: string; groups: ShellGroup[];
   cur: string; setCur: (k: string) => void; children: React.ReactNode;
-  onSave?: () => void; onReset?: () => void; dirty?: boolean; saving?: boolean
+  onSave?: () => void; onReset?: () => void; dirty?: boolean; saving?: boolean;
+  /** Explicit override (optional). When omitted the Save button follows `dirty`:
+   *  enabled only while the current section has unsaved changes (BUG_434), so a
+   *  click can never land on the dead "Nothing to save" toast. Pass `true` to
+   *  keep the button always enabled (sections that save themselves). */
+  canSave?: boolean;
 }) {
   const item = groups.flatMap(g => g.items).find(i => i.k === cur)
   const [today] = useState(() => new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }))
+  const saveDisabled = saving || (canSave !== undefined ? !canSave : dirty === false)
   return (
     <>
       <div className={`hero ${heroTone}`}>
@@ -338,7 +344,10 @@ export function SettingsShell({
             </span>
             <div className="row g8">
               <Btn icon="refresh" onClick={onReset} disabled={saving}>Reset</Btn>
-              <Btn variant="primary" icon="check" onClick={onSave} disabled={saving}>{saving ? 'Saving…' : 'Save Changes'}</Btn>
+              {/* BUG_434 — Save is enabled only when the current section has
+                  unsaved changes (dirty), so the click never yields "Nothing to
+                  save"; sections that persist themselves pass canSave. */}
+              <Btn variant="primary" icon="check" onClick={onSave} disabled={saveDisabled}>{saving ? 'Saving…' : 'Save Changes'}</Btn>
             </div>
           </div>
         </div>

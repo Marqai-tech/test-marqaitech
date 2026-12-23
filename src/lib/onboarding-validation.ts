@@ -12,9 +12,160 @@
  * BUG_356: Father/Husband Name, Mother Name, No. of Children are OPTIONAL.
  * The removed fields (Domicile of Gujarat, Driving Licence, UPI ID, Height /
  * Weight, Nominees, Statutory) are never required and never written back.
+ *
+ * BUG_459/460/429 — the Documents step has mandatory upload slots (DOCUMENT_SLOTS
+ * below). The validator receives the joiner's LIVE document rows through the
+ * context argument, so client and server check exactly the same thing.
  */
 
-export function validateSectionData(sectionKey: string, data: Record<string, any>): Record<string, string> {
+// ─── Validation context ────────────────────────────────────────────────────
+export type DocumentRowLike = {
+  category?: string | null;
+  type?: string | null;
+  status?: string | null;
+  fileUrl?: string | null;
+};
+
+export interface SectionValidationContext {
+  /**
+   * Live Document rows of the employee (category / type / status / fileUrl).
+   * `undefined` means the caller could not load them — the documents step is
+   * then skipped instead of reporting a misleading "missing" list.
+   */
+  documents?: DocumentRowLike[];
+  /** Joiner has previous employment (Experience rows or a filled employer) → relieving letter + payslips mandatory. */
+  experienced?: boolean;
+  /** Bank step answered "No" to "Salary account created?" → a cancelled cheque cannot exist yet. */
+  salaryAccountNotCreated?: boolean;
+  /** Employee date of joining (HR-owned) — BUG_441: DOB must be before it. */
+  dateOfJoining?: string | null;
+}
+
+// ─── Documents step — upload slots (BUG_459/460/429) ──────────────────────
+export interface DocumentSlot {
+  /** Stable slot key — used for the inline error keys (doc-<key>) and the missing list. */
+  key: string;
+  /** Document.category as stored by /api/employees/[id]/documents */
+  category: string;
+  /** Document.type as stored by /api/employees/[id]/documents */
+  type: string;
+  label: string;
+  note: string;
+  /** Mandatory for every joiner. */
+  required: boolean;
+  /** Mandatory only for experienced joiners (previous employment on record). */
+  experiencedOnly?: boolean;
+  /** Two-sided document — which side this slot represents (Aadhaar front / back). */
+  side?: 'front' | 'back';
+  /** Only expected once the joiner has a salary account (cancelled cheque). */
+  needsSalaryAccount?: boolean;
+}
+
+/** A slot definition before expansion: two-sided documents declare `sides` and produce one slot per side. */
+type DocumentSlotSpec = Omit<DocumentSlot, 'key' | 'side'> & { key?: string; sides?: Array<'front' | 'back'> };
+
+const DOCUMENT_SLOT_SPECS: DocumentSlotSpec[] = [
+  { category: 'identification', type: 'pan_card', label: 'PAN card', note: 'Clear photo of both sides', required: true },
+  // BUG_460 — Aadhaar is two-sided: one upload slot for the front, one for the back
+  // (stored as types aadhaar_front / aadhaar_back).
+  { category: 'identification', type: 'aadhaar', label: 'Aadhaar card', note: 'Masked copy accepted', required: true, sides: ['front', 'back'] },
+  { key: 'cancelled_cheque', category: 'financial', type: 'bank_proof', label: 'Cancelled cheque or passbook first page', note: 'Proof of your salary account', required: true, needsSalaryAccount: true },
+  { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree certificate', note: 'Highest qualification', required: true },
+  { key: 'photo', category: 'identification', type: 'id_proof', label: 'Passport-size photo', note: 'Recent, white background', required: true },
+  { key: 'offer_letter', category: 'onboarding', type: 'contract', label: 'Signed offer letter', note: 'Signed copy of the offer letter', required: true },
+  { key: 'relieving_letter', category: 'qualifications', type: 'experience', label: 'Relieving letter', note: 'From your most recent employer', required: false, experiencedOnly: true },
+  { key: 'payslips', category: 'financial', type: 'payslip', label: 'Payslips', note: 'Last three months salary slips', required: false, experiencedOnly: true },
+  { key: 'other', category: 'lifecycle', type: 'other', label: 'Other document', note: 'Anything HR requested', required: false },
+];
+
+function expandSlots(specs: DocumentSlotSpec[]): DocumentSlot[] {
+  const out: DocumentSlot[] = [];
+  for (const spec of specs) {
+    const { key, sides, ...rest } = spec;
+    if (sides && sides.length) {
+      for (const side of sides) {
+        const base = key || rest.type;
+        out.push({ ...rest, key: `${base}_${side}`, type: `${rest.type}_${side}`, label: `${rest.label} — ${side}`, side });
+      }
+    } else {
+      out.push({ ...rest, key: key || rest.type });
+    }
+  }
+  return out;
+}
+
+export const DOCUMENT_SLOTS: DocumentSlot[] = expandSlots(DOCUMENT_SLOT_SPECS);
+
+export interface RequiredSlotsOptions {
+  experienced?: boolean;
+  salaryAccountNotCreated?: boolean;
+}
+
+/** The slots the joiner must upload before the Documents step can be submitted. */
+export function requiredDocumentSlots(opts: RequiredSlotsOptions = {}): DocumentSlot[] {
+  return DOCUMENT_SLOTS
+    .filter(s => s.required || (!!opts.experienced && !!s.experiencedOnly))
+    .filter(s => !(opts.salaryAccountNotCreated && s.needsSalaryAccount));
+}
+
+function slotIsUploaded(docs: DocumentRowLike[], slot: DocumentSlot): boolean {
+  return docs.some(d =>
+    !!d
+    && d.category === slot.category
+    && d.type === slot.type
+    && d.status !== 'archived'
+    && d.status !== 'requested'
+    && !!d.fileUrl,
+  );
+}
+
+/** Required slots without an uploaded file — empty list means the Documents step is complete. */
+export function missingDocumentSlots(
+  docs: DocumentRowLike[] | undefined,
+  opts: RequiredSlotsOptions = {},
+): DocumentSlot[] {
+  return requiredDocumentSlots(opts).filter(s => !slotIsUploaded(docs || [], s));
+}
+
+/** "Experienced" joiner = a filled employer declared in the Experience section (and the fresher box not ticked). */
+export function experiencedFromSectionData(experienceData: Record<string, any> | null | undefined): boolean {
+  const employers = Array.isArray(experienceData?.employers) ? experienceData.employers : [];
+  const filled = employers.filter((r: any) => r && String(r?.company ?? '').trim() !== '');
+  if (filled.length === 0) return false;
+  return !(experienceData?.isFresher === true || experienceData?.isFresher === 'Yes');
+}
+
+/** The Bank step answered "No" (or false) to "Salary account created?" — BUG_457: the section is complete without bank details. */
+export function bankSalaryAccountNotCreated(bankData: Record<string, any> | null | undefined): boolean {
+  return bankData?.salaryAccountCreated === 'No' || bankData?.salaryAccountCreated === false;
+}
+
+// ─── Validation ────────────────────────────────────────────────────────────
+
+/** Parse a date-ish value ('YYYY-MM-DD' from the wizard, ISO from the server) as local midnight. */
+function parseYmd(v: unknown): Date | null {
+  const s = String(v ?? '').trim();
+  if (!s) return null;
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (m) {
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** Institute / university (BUG_464): min 2 chars, must start with a letter, letters / digits / spaces / basic punctuation only. */
+const INSTITUTION_RE = /^[A-Za-z][A-Za-z0-9\s.,'’()&\-/]{1,}$/;
+const isInstitutionName = (v: unknown): boolean => INSTITUTION_RE.test(String(v ?? '').trim());
+
+export function validateSectionData(
+  sectionKey: string,
+  data: Record<string, any>,
+  ctx: SectionValidationContext = {},
+): Record<string, string> {
   const e: Record<string, string> = {};
   const REQ = 'This field is required';
   const req = (k: string, v: any, msg?: string) => {
@@ -36,23 +187,31 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
       // BUG_441 — DOB must be in the past, at least 18 years ago, and before
       // the joining date (QA found DOB 16-Dec-2026 for a 20-Nov-2026 joiner).
       if (data.dob) {
-        const dob = new Date(String(data.dob));
-        const today = new Date();
-        if (!isNaN(dob.getTime())) {
+        const dob = parseYmd(data.dob);
+        if (dob) {
+          const today = new Date();
           if (dob > today) e.dob = 'Date of Birth cannot be in the future';
           else {
             const age = (today.getFullYear() - dob.getFullYear())
               - ((today.getMonth() < dob.getMonth()) || (today.getMonth() === dob.getMonth() && today.getDate() < dob.getDate()) ? 1 : 0);
             if (age < 18) e.dob = 'Employee must be at least 18 years old';
           }
+          // Date of joining is HR-owned (Set by HR rail) — passed in through
+          // the context by both the wizard and the sections API.
+          const doj = parseYmd(ctx.dateOfJoining);
+          if (!e.dob && doj && dob >= doj) e.dob = 'Date of Birth must be before the Date of Joining';
         }
       }
       req('gender', data.gender);
       req('maritalStatus', data.maritalStatus);
       req('nationality', data.nationality);
+      // BUG_464 — Aadhaar number + name as on card and PAN + name as on card are mandatory.
+      req('aadhaar', data.aadhaar);
+      if (data.aadhaar && !/^\d{12}$/.test(String(data.aadhaar).trim())) e.aadhaar = 'Aadhaar must be 12 digits';
+      req('aadhaarName', data.aadhaarName, 'Enter the name exactly as printed on your Aadhaar card');
       req('pan', data.pan);
       if (data.pan && !/^[A-Za-z]{5}[0-9]{4}[A-Za-z]$/.test(String(data.pan).trim())) e.pan = 'PAN must look like ABCDE1234F';
-      if (data.aadhaar && !/^\d{12}$/.test(String(data.aadhaar).trim())) e.aadhaar = 'Aadhaar must be 12 digits';
+      req('panName', data.panName, 'Enter the name exactly as printed on your PAN card');
       break;
     }
     case 'address': {
@@ -79,12 +238,22 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
       break;
     }
     case 'bank': {
-      req('accountHolderName', data.accountHolderName);
-      req('bankName', data.bankName);
-      req('accountType', data.accountType);
-      req('accountNumber', data.accountNumber);
-      req('confirmAccountNumber', data.confirmAccountNumber);
-      req('ifsc', data.ifsc);
+      // BUG_457 — "Salary account created?" gates the whole section. Without
+      // the answer nothing else is judged; with "No" the bank fields are
+      // optional (formats are still checked for whatever was entered).
+      const answer = String(data.salaryAccountCreated ?? '').trim();
+      if (!answer) e.salaryAccountCreated = 'Select Yes or No';
+      const salaryCreated = answer === 'Yes' || data.salaryAccountCreated === true;
+      if (salaryCreated) {
+        req('accountHolderName', data.accountHolderName);
+        req('bankName', data.bankName);
+        req('accountType', data.accountType);
+        req('accountNumber', data.accountNumber);
+        req('confirmAccountNumber', data.confirmAccountNumber);
+        req('ifsc', data.ifsc);
+      } else if (data.accountNumber && String(data.accountNumber).trim() !== '' && !data.confirmAccountNumber) {
+        e.confirmAccountNumber = 'Re-enter the account number to confirm it';
+      }
       if (data.accountNumber && data.confirmAccountNumber && String(data.accountNumber) !== String(data.confirmAccountNumber)) {
         e.confirmAccountNumber = 'Account numbers do not match';
       }
@@ -125,15 +294,59 @@ export function validateSectionData(sectionKey: string, data: Record<string, any
       });
       const edu = (Array.isArray(data.education) ? data.education : []).filter(filledRow);
       if (!edu.length) { e.education = 'Add at least one qualification'; break; }
+      const now = new Date();
       edu.forEach((q: any, i: number) => {
         req(`q${i}-degree`, q.degree);
         req(`q${i}-institute`, q.institute);
+        if (q.institute && !isInstitutionName(q.institute)) {
+          e[`q${i}-institute`] = 'Enter a valid institute name (at least 2 characters, letters and basic punctuation)';
+        }
         req(`q${i}-university`, q.university);
+        if (q.university && !isInstitutionName(q.university)) {
+          e[`q${i}-university`] = 'Enter a valid university name (at least 2 characters, letters and basic punctuation)';
+        }
         req(`q${i}-passMonth`, q.passMonth);
         req(`q${i}-passYear`, q.passYear);
+        // BUG_464 — the qualification must already be awarded: month / year
+        // cannot be in the future (compared with the current month).
+        if (q.passYear) {
+          const yearText = String(q.passYear).trim();
+          const year = Number(yearText);
+          if (!/^\d{4}$/.test(yearText) || year < 1900) {
+            e[`q${i}-passYear`] = 'Enter a valid 4-digit passing year';
+          } else {
+            const monthIdx = MONTH_NAMES.indexOf(String(q.passMonth ?? '').trim());
+            const inFuture = year > now.getFullYear()
+              || (year === now.getFullYear() && monthIdx >= 0 && monthIdx > now.getMonth());
+            if (inFuture) e[`q${i}-passYear`] = 'Passing month / year cannot be in the future';
+          }
+        }
         req(`q${i}-percentage`, q.percentage);
         req(`q${i}-division`, q.division);
       });
+      break;
+    }
+    case 'overseas': {
+      // BUG_367 — optional by nature: nothing is mandatory, only the format of
+      // whatever the joiner actually entered is checked.
+      if (data.passportNumber && !/^[A-Za-z0-9]{6,20}$/.test(String(data.passportNumber).trim())) {
+        e.passportNumber = 'Enter a valid passport number (6–20 letters / digits)';
+      }
+      if (data.passportValidUntil && !parseYmd(data.passportValidUntil)) {
+        e.passportValidUntil = 'Enter a valid date';
+      }
+      break;
+    }
+    case 'documents': {
+      // BUG_459 — every mandatory slot needs at least one uploaded file. The
+      // live Document rows arrive through the context (client: wizard state,
+      // server: Document table) — the section JSON alone proves nothing.
+      if (ctx.documents === undefined) break;
+      const missing = missingDocumentSlots(ctx.documents, {
+        experienced: !!ctx.experienced,
+        salaryAccountNotCreated: !!ctx.salaryAccountNotCreated,
+      });
+      for (const slot of missing) e[`doc-${slot.key}`] = `${slot.label} is required`;
       break;
     }
   }
@@ -198,6 +411,8 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
       };
     }
     case 'bank': {
+      // BUG_457 — "No" on "Salary account created?" leaves the Employee bank
+      // columns untouched (every value below becomes undefined → Prisma skips).
       return {
         accountHolderName: str(data.accountHolderName),
         bankName: str(data.bankName),
@@ -238,7 +453,9 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
  *   • address → current-address raw columns (when "same as permanent" is off)
  *   • experience → previous-company / total-experience / UAN / ESI summaries
  *     and the education summary (highest qualification, institute, year, score)
- *   • statutory → UAN / ESI / PF nominee / tax regime raw columns
+ * BUG_365/474: the Statutory and Health sections were removed from onboarding
+ * (BUG_361/363) — their cases are gone here too, so a ghost row can never be
+ * written back. UAN / ESI still come in through the Experience employer rows.
  */
 export function buildEmployeeExtraWriteBack(sectionKey: string, data: Record<string, any>): Record<string, string | null> {
   const s = (v: unknown): string | null => {
@@ -306,34 +523,6 @@ export function buildEmployeeExtraWriteBack(sectionKey: string, data: Record<str
         out.score = s(top.percentage);
       }
       return out;
-    }
-    case 'statutory': {
-      return {
-        uan: s(data.uan ?? data.pfUAN),
-        esiNumber: s(data.esiNumber ?? data.esi),
-        pfNominee: s(data.pfNominee ?? data.pfNomineeName),
-        taxRegime: s(data.taxRegime),
-        professionalTaxNumber: s(data.professionalTaxNumber),
-      };
-    }
-    case 'health': {
-      return {
-        hasChronicIllness: s(data.hasChronicIllness),
-        chronicIllnessDetails: s(data.chronicIllnessDetails),
-        hasAllergies: s(data.hasAllergies),
-        allergyDetails: s(data.allergyDetails),
-        hasDisability: s(data.hasDisability),
-        disabilityDetails: s(data.disabilityDetails),
-        isOnMedication: s(data.isOnMedication),
-        medicationDetails: s(data.medicationDetails),
-        hasHadSurgery: s(data.hasHadSurgery),
-        surgeryDetails: s(data.surgeryDetails),
-        emergencyMedicalCondition: s(data.emergencyMedicalCondition),
-        primaryPhysicianName: s(data.primaryPhysicianName),
-        primaryPhysicianPhone: s(data.primaryPhysicianPhone),
-        healthInsuranceProvider: s(data.healthInsuranceProvider),
-        healthInsurancePolicyNo: s(data.healthInsurancePolicyNo),
-      };
     }
     default:
       return {};

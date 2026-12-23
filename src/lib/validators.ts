@@ -295,8 +295,10 @@ export function validatePhone(value: string): { valid: boolean; error?: string; 
     localDigits = digits.slice(1); // Strip leading 0
   }
 
-  if (localDigits.length !== 10) return { valid: false, error: 'Phone number must be 10 digits' };
-  if (!/^[6-9]/.test(localDigits)) return { valid: false, error: 'Indian mobile number must start with 6, 7, 8, or 9' };
+  // BUG_456 — unified "Mobile number" wording across Add Employee, bulk
+  // import and the client-side check (same shape: { valid, error?, normalized? })
+  if (localDigits.length !== 10) return { valid: false, error: 'Mobile number must be 10 digits' };
+  if (!/^[6-9]/.test(localDigits)) return { valid: false, error: 'Mobile number must start with 6, 7, 8, or 9' };
 
   return { valid: true, normalized: `+91${localDigits}` };
 }

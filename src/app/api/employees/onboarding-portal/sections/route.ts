@@ -1,18 +1,26 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import {
   PROFILE_SECTIONS,
   SECTION_KEY_TO_NAME,
   transitionLifecycle,
   writeAuditLog,
-  type LifecycleStatus,
 } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
-import { validateSectionData, buildEmployeeWriteBack, buildEmployeeExtraWriteBack } from '@/lib/onboarding-validation';
+import {
+  validateSectionData,
+  buildEmployeeWriteBack,
+  buildEmployeeExtraWriteBack,
+  type SectionValidationContext,
+} from '@/lib/onboarding-validation';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
+import {
+  BANK_ACCOUNT_TAKEN_MESSAGE,
+  isExperiencedJoiner,
+  loadDocumentCheckContext,
+} from '../_lib/mandatory-docs';
 
 // §5.2 — GET all profile sections for the authenticated employee (onboarding portal)
 export async function GET(request: Request) {
@@ -83,12 +91,26 @@ export async function GET(request: Request) {
     const verifiedCount = sections.filter((s) => s.status === 'verified').length;
     const submittedCount = sections.filter((s) => s.status === 'submitted' || s.status === 'under_review' || s.status === 'verified').length;
 
+    // BUG_459 — the Documents step demands more from experienced joiners
+    // (relieving letter + payslips). The wizard needs the same answer the
+    // server computes, so expose it here (Experience rows or a filled
+    // employer in the Experience section).
+    let isExperienced = false;
+    try {
+      const expRaw = sectionMap.get('experience')?.data;
+      let expData: Record<string, unknown> = {};
+      try { expData = expRaw ? JSON.parse(expRaw) : {}; } catch { expData = {}; }
+      isExperienced = await isExperiencedJoiner(db, employee.id, expData);
+    } catch {
+      isExperienced = false;
+    }
+
     // BUG_340/BUG_353: the joiner fills ONLY the sections HR selected in
     // Settings > Invite > "What the joiner fills". The wizard hides the rest
     // and the final submit only requires these.
-    let enabledSections: string[] = [];
+    let enabledSections: string[] = portalSectionsFromInvite(null);
     try {
-      const tenantId = (auth as any).tenantId || '';
+      const tenantId = auth.tenantId || '';
       const inviteRow = tenantId
         ? await db.employeeModuleSetting.findUnique({
             where: { tenantId_section: { tenantId, section: 'invite' } },
@@ -97,7 +119,9 @@ export async function GET(request: Request) {
       const invite = inviteRow ? JSON.parse(inviteRow.value) : null;
       enabledSections = portalSectionsFromInvite(invite);
     } catch {
-      enabledSections = ['personal', 'address', 'bank', 'documents', 'emergency'];
+      // Setting unreadable → the standard joiner sections (no HR-owned or
+      // removed keys — BUG_365/474, same fallback as portalSectionsFromInvite).
+      enabledSections = portalSectionsFromInvite(null);
     }
 
     return NextResponse.json({
@@ -121,6 +145,7 @@ export async function GET(request: Request) {
       },
       sections,
       enabledSections,
+      isExperienced,
       summary: {
         total: sections.length,
         notStarted: sections.filter((s) => s.status === 'not_started').length,
@@ -160,7 +185,7 @@ export async function POST(request: Request) {
 
     const employee = await db.employee.findFirst({
       where: { userId: auth.userId },
-      select: { id: true, employeeId: true, firstName: true, lastName: true, lifecycleStatus: true },
+      select: { id: true, employeeId: true, firstName: true, lastName: true, lifecycleStatus: true, dateOfJoining: true },
     });
     if (!employee) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
@@ -228,12 +253,73 @@ export async function POST(request: Request) {
       // BUG_366 — server-side mirror of the wizard's mandatory-field
       // validation. A section can never be marked submitted with empty
       // mandatory fields, so Review & Submit statuses (BUG_367) stay honest.
-      const fieldErrors = validateSectionData(sectionKey, (data || {}) as Record<string, any>);
+      //
+      // BUG_441 — the HR-owned Date of Joining travels in the context so the
+      // DOB < DOJ check is identical on both sides.
+      const ctx: SectionValidationContext = {
+        dateOfJoining: employee.dateOfJoining ? new Date(employee.dateOfJoining).toISOString() : null,
+      };
+      // BUG_459 — the Documents step is checked against the LIVE Document rows
+      // (the section JSON alone proves nothing). Experienced joiners must also
+      // add the relieving letter and payslips.
+      let missingDocumentLabels: string[] = [];
+      if (sectionKey === 'documents') {
+        const docCtx = await loadDocumentCheckContext(db, employee.id);
+        ctx.documents = docCtx.documents;
+        ctx.experienced = docCtx.experienced;
+        ctx.salaryAccountNotCreated = docCtx.salaryAccountNotCreated;
+        if (docCtx.missing.length > 0) {
+          missingDocumentLabels = docCtx.missing.map((s) => s.label);
+        }
+      }
+      const fieldErrors = validateSectionData(sectionKey, (data || {}) as Record<string, unknown>, ctx);
+      if (missingDocumentLabels.length > 0) {
+        return NextResponse.json({
+          error: `Please upload the mandatory documents: ${missingDocumentLabels.join(', ')}`,
+          fields: fieldErrors,
+          missingDocuments: missingDocumentLabels,
+        }, { status: 400 });
+      }
       if (Object.keys(fieldErrors).length > 0) {
         return NextResponse.json({
           error: 'Please fill all the highlighted mandatory fields before continuing.',
           fields: fieldErrors,
         }, { status: 400 });
+      }
+
+      // BUG_457 — bank account uniqueness: the salary account must not belong
+      // to another employee in this tenant. Checked on Employee.bankAccountNo
+      // AND on the bank section JSON of the other employees (so a number that
+      // was typed into the wizard but failed the write-back is caught too).
+      if (sectionKey === 'bank') {
+        const accountNo = String((data as Record<string, unknown>).accountNumber ?? '').replace(/\s/g, '');
+        if (accountNo) {
+          const taken = await db.employee.findFirst({
+            where: { bankAccountNo: accountNo, NOT: { id: employee.id } },
+            select: { id: true },
+          }).catch(() => null);
+          let clash = !!taken;
+          if (!clash) {
+            try {
+              const otherBankSections = await db.employeeProfileSection.findMany({
+                where: { sectionKey: 'bank', NOT: { employeeId: employee.id } },
+                select: { data: true },
+              });
+              for (const row of otherBankSections) {
+                try {
+                  const d = row.data ? JSON.parse(row.data) : null;
+                  if (d && String(d.accountNumber ?? '').replace(/\s/g, '') === accountNo) { clash = true; break; }
+                } catch { /* unreadable JSON — ignore */ }
+              }
+            } catch { /* section table unavailable — Employee-column check above still ran */ }
+          }
+          if (clash) {
+            return NextResponse.json({
+              error: BANK_ACCOUNT_TAKEN_MESSAGE,
+              fields: { accountNumber: BANK_ACCOUNT_TAKEN_MESSAGE, confirmAccountNumber: BANK_ACCOUNT_TAKEN_MESSAGE },
+            }, { status: 409 });
+          }
+        }
       }
 
       // §5.4 — Submit the section for HR verification
@@ -295,7 +381,7 @@ export async function POST(request: Request) {
       // record so they appear in My Profile immediately. HR-owned columns
       // are never touched here; the write-back only fills employee fields.
       try {
-        const patch = buildEmployeeWriteBack(sectionKey, (data || {}) as Record<string, any>);
+        const patch = buildEmployeeWriteBack(sectionKey, (data || {}) as Record<string, unknown>);
         if (patch && Object.keys(patch).length) {
           await db.employee.update({ where: { id: employee.id }, data: patch });
         }
@@ -310,7 +396,7 @@ export async function POST(request: Request) {
       // detail page showed '—' for everything the joiner filled in those
       // sections even after approval.
       try {
-        const extraPatch = buildEmployeeExtraWriteBack(sectionKey, (data || {}) as Record<string, any>);
+        const extraPatch = buildEmployeeExtraWriteBack(sectionKey, (data || {}) as Record<string, unknown>);
         const pairs = Object.entries(extraPatch).filter(([k]) => (EXTRA_PROFILE_KEYS as readonly string[]).includes(k));
         if (pairs.length) {
           await ensureEmployeeProfileColumns(db);

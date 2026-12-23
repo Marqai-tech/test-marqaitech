@@ -1,9 +1,9 @@
 'use client';
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, type ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Radio, Check, Dropzone, LockedInput, Modal, ProfileAvatar, toast,
+  Icon, Avatar, Badge, Btn, PageHeader, Card, Field,
+  Grid, Modal, ProfileAvatar, toast,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
@@ -13,10 +13,17 @@ import {
 // the Company → Grades page (gradeCode/gradeName from useCompanyData).
 import { gradeCode, gradeName } from '@/components/company/useCompanyData';
 import '../emp-styles.css';
+// BUG_436 — the ONE employment-type list shared with the Employee Code series
+// "Applies To" picker (Settings → Employee Code). 'All employees' is the series
+// wildcard, never an employee type — filtered out here.
+import { EMPLOYMENT_TYPE_OPTIONS, seriesAppliesToAll, seriesAppliesToTypes } from '@/lib/employee-module-rules';
+// BUG_401 — the preview modal renders the SAME model the server emails.
+import { buildInvitationEmailPreview } from '@/lib/invitation-email';
+import { profileCompletionDueDate, PROFILE_COMPLETION_DUE_OPTIONS } from '@/lib/employee-creation-prefs';
 
 // ─── Constants ───
 // BUG-19: Added 'Probation' employment type
-const EMP_TYPES = ['Permanent', 'Probation', 'Contract', 'Casual', 'Apprentice', 'Intern', 'Trainee', 'Consultant', 'Part-time'];
+const EMP_TYPES: string[] = EMPLOYMENT_TYPE_OPTIONS.filter(t => t !== 'All employees');
 const SUB_TYPES: Record<string, string[]> = {
   Permanent: ['Employee', 'Worker'],
   Probation: ['Employee', 'Worker'], // BUG-19: Probation sub-types
@@ -55,7 +62,16 @@ function employmentTypeLabel(t?: string | null): string {
   return 'Full-time';
 }
 
+// Heterogeneous form bag (strings, booleans, string arrays) read loosely by this
+// 60-field form — a deliberate `any` record.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type FormState = Record<string, any>;
+// Loose shapes of the Employee Module config this form reads.
+type SectionCfg = Record<string, unknown>;
+type SeriesInfo = { id?: string; name: string; prefix?: string | null; separator?: string | null; digits?: number | null; suffix?: string | null; startNumber?: number | null; lastIssuedNumber?: number | null; lastIssuedCode?: string | null; includeDepartmentCode?: boolean | null; appliesTo?: string | null; isActive?: boolean | null };
+type ModuleConfig = { sections?: Record<string, SectionCfg | undefined>; series?: SeriesInfo[]; departments?: { name: string; code?: string | null }[] };
+type NoticeRowInfo = { type?: string; noticeAfter?: number; noticeInProbation?: number; probationMonths?: number };
+type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; invitation: { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; emailError?: string } | null; message: string | null };
 // Bug sheet: no dummy/hardcoded defaults for values that come from the
 // company's own configuration modules (policies, shifts, holiday calendars,
 // roles). They start empty and are populated from live configuration; the
@@ -102,7 +118,7 @@ function essPlan(f: FormState) {
 }
 
 // Controlled dropdown
-function DD({ value, onChange, options, placeholder = 'Select', err, disabled }: any) {
+function DD({ value, onChange, options, placeholder = 'Select', err, disabled }: { value: string; onChange: (v: string) => void; options: string[]; placeholder?: string; err?: boolean; disabled?: boolean }) {
   return (
     <div className="sel"><select className={`inp ${err ? 'err' : ''}`} value={value} disabled={disabled} onChange={e => onChange(e.target.value)}>
       <option value="" disabled>{placeholder}</option>
@@ -110,14 +126,14 @@ function DD({ value, onChange, options, placeholder = 'Select', err, disabled }:
     </select><Icon name="down" size={14} /></div>
   );
 }
-function Err({ show, children }: any) { return show ? <span className="ferr"><Icon name="alert" size={11} />{children}</span> : null; }
-function Chips({ options, value, onChange }: any) {
+function Err({ show, children }: { show: boolean; children: React.ReactNode }) { return show ? <span className="ferr"><Icon name="alert" size={11} />{children}</span> : null; }
+function Chips({ options, value, onChange }: { options: string[]; value: string[]; onChange: (v: string[]) => void }) {
   return <div className="chips">{options.map((o: string) => {
     const on = value.includes(o);
     return <span key={o} className={`chip ${on ? 'on' : ''}`} onClick={() => onChange(on ? value.filter((x: string) => x !== o) : [...value, o])}>{on && <Icon name="check" size={11} stroke={3} />}{o}</span>;
   })}</div>;
 }
-function TglF({ label, value, onChange, on = 'Yes', off = 'No', hint, disabled }: any) {
+function TglF({ label, value, onChange, on = 'Yes', off = 'No', hint, disabled }: { label: string; value: boolean; onChange: (v: boolean) => void; on?: string; off?: string; hint?: string; disabled?: boolean }) {
   return <Field label={label} hint={hint}><div className={`tgl-inline ${disabled ? 'dis' : ''}`} onClick={() => !disabled && onChange(!value)}><span className={`tgl ${value ? 'on' : ''}`}><i /></span>{value ? on : off}</div></Field>;
 }
 
@@ -128,7 +144,7 @@ export default function AddEmployeePage() {
   const [showOpt, setShowOpt] = useState(true);
   const [showCfg, setShowCfg] = useState(false);
   const [preview, setPreview] = useState(false);
-  const [done, setDone] = useState<any>(null);
+  const [done, setDone] = useState<DoneState | null>(null);
   const [submitting, setSubmitting] = useState(false);
   // BUG-08: dynamic asset list — starts with defaults, can be extended by HR
   const [assetOptions, setAssetOptions] = useState<string[]>(ASSET_OPTS);
@@ -141,7 +157,7 @@ export default function AddEmployeePage() {
   // Employee profile photo — compressed client-side, stored on the employee
   // record when the employee is created (no approval step for HR creation).
   const [avatar, setAvatar] = useState<string | null>(null);
-  const [empCfg, setEmpCfg] = useState<any>(null);
+  const [empCfg, setEmpCfg] = useState<ModuleConfig | null>(null);
   // Until the settings resolve, the Employee ID card shows a loading note
   // instead of options that may contradict the tenant configuration.
   const [cfgLoaded, setCfgLoaded] = useState(false);
@@ -156,18 +172,19 @@ export default function AddEmployeePage() {
   const loginCfg = empCfg?.sections?.login_credentials;
   const inviteCfg = empCfg?.sections?.invite;
   const allowManualOverride = codeCfg ? codeCfg.manual !== false : true;
-  const includeDeptInCode = codeCfg ? !!codeCfg.incDept : true;
-  const deliveryChannels: string[] = Array.isArray(loginCfg?.channels) ? loginCfg.channels : [];
+  const deliveryChannels: string[] = Array.isArray(loginCfg?.channels) ? (loginCfg.channels as string[]) : [];
   const mobileInviteOn = deliveryChannels.includes('SMS') || deliveryChannels.includes('WhatsApp');
   const smsInviteOn = deliveryChannels.includes('SMS');
-  const inviteSections: string[] = Array.isArray(inviteCfg?.sections) ? inviteCfg.sections : [];
+  const inviteSections: string[] = useMemo(() => (Array.isArray(inviteCfg?.sections) ? (inviteCfg.sections as string[]) : []), [inviteCfg]);
   // BUG_341: with manual override OFF the manual entry option must not be
-  // reachable — force the form back to Auto (series) mode.
-  useEffect(() => {
-    if (codeCfg && codeCfg.manual === false) {
-      setF(s => (s.idMode === 'manual' ? { ...s, idMode: 'auto' } : s));
-    }
-  }, [codeCfg]);
+  // reachable — force the form back to Auto (series) mode once the setting is
+  // known (state adjustment during render, guarded by the previously seen value).
+  const [manualAllowedSeen, setManualAllowedSeen] = useState(true);
+  const manualDisabled = codeCfg ? codeCfg.manual === false : false;
+  if (manualDisabled && manualAllowedSeen) {
+    setManualAllowedSeen(false);
+    setF(s => (s.idMode === 'manual' ? { ...s, idMode: 'auto' } : s));
+  }
 
   const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
@@ -205,7 +222,7 @@ export default function AddEmployeePage() {
   // from src/lib/employee-module-rules.ts. ───
   const probNoticeCfg = empCfg?.sections?.probation_notice || null;
   const noticeRowForType = useMemo(() => {
-    const rows: any[] = Array.isArray(probNoticeCfg?.noticeRows) ? probNoticeCfg.noticeRows : [];
+    const rows: NoticeRowInfo[] = Array.isArray(probNoticeCfg?.noticeRows) ? (probNoticeCfg.noticeRows as NoticeRowInfo[]) : [];
     if (!rows.length) return null;
     const v = String(f.type || '').toLowerCase();
     const label = v.includes('contract') || v === 'contractor' ? 'Contract'
@@ -260,12 +277,18 @@ export default function AddEmployeePage() {
   }, [cfgProbMonths]);
 
   // Default the Probation Period to the configured months for the selected
-  // employment type (only while HR hasn't picked one).
-  useEffect(() => {
-    if (!cfgProbMonths) return;
-    const days = String(cfgProbMonths * 30);
-    setF(s => (s.type && !s.probDays ? { ...s, probDays: days } : s));
-  }, [cfgProbMonths, f.type]);
+  // employment type (only while HR hasn't picked one). Applied when the config
+  // or the type changes — a guarded state adjustment during render.
+  const [prevCfgMonths, setPrevCfgMonths] = useState<number | null | undefined>(undefined);
+  const [prevType, setPrevType] = useState('');
+  if (prevCfgMonths !== cfgProbMonths || prevType !== f.type) {
+    setPrevCfgMonths(cfgProbMonths);
+    setPrevType(f.type);
+    if (cfgProbMonths) {
+      const days = String(cfgProbMonths * 30);
+      setF(s => (s.type && !s.probDays ? { ...s, probDays: days } : s));
+    }
+  }
 
   // Issue 8 — ESI Number: digits only, max 17 characters (the ESIC IP number
   // length), with a visible validation message when the length is exceeded
@@ -276,22 +299,36 @@ export default function AddEmployeePage() {
   const esiHasNonDigits = esiRaw.length > 0 && esiDigits.length !== esiRaw.length;
   const esiInvalid = esiTooLong || esiHasNonDigits;
 
-  const set = (k: string) => (v: any) => setF(s => ({
-    ...s,
-    [k]: v,
-    ...(k === 'dept' ? { desig: '' } : {}), // BUG-04: don't clear subDept, just reset designation
-    ...(k === 'type' ? { subType: '', contractor: '', contractStart: '', contractEnd: '' } : {}),
-  }));
-  const ev = (k: string) => (e: any) => set(k)(e.target.value);
+  // BUG_456 — inline server-side error (duplicate mobile number / same-name
+  // employee). Shown next to the field it concerns, not only as a toast.
+  const [apiError, setApiError] = useState<string | null>(null);
+  const set = (k: string) => (v: unknown) => {
+    // any edit clears the inline server error
+    if (apiError) setApiError(null);
+    setF(s => ({
+      ...s,
+      [k]: v,
+      ...(k === 'dept' ? { desig: '' } : {}), // BUG-04: don't clear subDept, just reset designation
+      ...(k === 'type' ? { subType: '', contractor: '', contractStart: '', contractEnd: '' } : {}),
+    }));
+  };
+  const ev = (k: string) => (e: { target: { value: string } }) => set(k)(e.target.value);
 
   const emailFmt = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(f.email.trim());
+  // BUG_456 — mobile accepts digits only (non-digits stripped on input) and must
+  // be exactly 10 digits; the error shows inline, together with the server's
+  // "Mobile number already exists" / same-name duplicate responses.
+  const mobileDigits = String(f.mobile || '').replace(/\D/g, '');
+  const mobileLenErr = mobileDigits.length > 0 && mobileDigits.length !== 10;
+  const mobileApiError = apiError && /mobile|phone/i.test(apiError) ? apiError : null;
+  const mobileInvalid = mobileLenErr || !!mobileApiError;
   // BUG_346: mobile becomes mandatory when SMS / WhatsApp delivery is enabled
   // in Settings > Login Credentials.
   const RK = useMemo(() => (mobileInviteOn ? [...REQ_KEYS, 'mobile'] : REQ_KEYS), [mobileInviteOn]);
   const missing = RK.filter(k => !String(f[k] || '').trim());
   const bad = (k: string) => tried && !String(f[k] || '').trim();
   const filled = RK.length - missing.length;
-  const valid = !missing.length && emailFmt;
+  const valid = !missing.length && emailFmt && !mobileLenErr;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -314,7 +351,7 @@ export default function AddEmployeePage() {
   // separator, and catch up with codes employees already hold so a number is
   // never previewed twice. Department participates only when the series has
   // "Include Department Code" ON (BUG_342).
-  const seriesRows: any[] = Array.isArray(empCfg?.series) ? empCfg.series : [];
+  const seriesRows: SeriesInfo[] = useMemo(() => (Array.isArray(empCfg?.series) ? empCfg.series : []), [empCfg]);
   // Series picker — EXACT client mirror of pickSeries() on the server
   // (src/lib/employee-module-rules.ts): the employment type is normalised
   // with employmentTypeLabel() first, so Probation/Permanent follow the
@@ -325,36 +362,42 @@ export default function AddEmployeePage() {
   const matchedSeries = useMemo(() => {
     if (!seriesRows.length) return null;
     const label = employmentTypeLabel(f.type).toLowerCase();
-    const byType = seriesRows.find(s => {
-      const applies = String(s.appliesTo || '').toLowerCase();
-      return applies && applies !== 'all' && applies.split(',').map((x: string) => x.trim()).includes(label);
+    const rawType = String(f.type || '').trim().toLowerCase();
+    const active = (s: SeriesInfo) => s.isActive !== false;
+    const byType = seriesRows.find((s: SeriesInfo) => {
+      if (!active(s)) return false;
+      const applies = seriesAppliesToTypes(String(s.appliesTo || ''));
+      return applies.length > 0 && (applies.includes(label) || applies.includes(rawType));
     });
-    return byType || seriesRows.find((s: any) => /^default$/i.test(s.name || '')) || seriesRows[0];
-  }, [empCfg, f.type]);
+    if (byType) return byType;
+    const wildcard = seriesRows.find(s => active(s) && seriesAppliesToAll(String(s.appliesTo || '')));
+    if (wildcard) return wildcard;
+    return seriesRows.find(s => /^default$/i.test(s.name || '')) || seriesRows[0];
+  }, [seriesRows, f.type]);
 
   const idDeptCode = useMemo(() => {
-    const s: any = matchedSeries;
+    const s = matchedSeries;
     if (!s || !s.includeDepartmentCode || !f.dept) return null;
-    const dep = (Array.isArray(empCfg?.departments) ? empCfg.departments : []).find((d: any) => d.name === f.dept);
+    const dep = (Array.isArray(empCfg?.departments) ? empCfg.departments : []).find(d => d.name === f.dept);
     return String(dep?.code || String(f.dept).slice(0, 3).toUpperCase()).slice(0, 4);
   }, [matchedSeries, empCfg, f.dept]);
 
   const idIssuedCodes = useMemo(() => {
-    const s: any = matchedSeries;
+    const s = matchedSeries;
     if (!s || !s.prefix) return [] as string[];
     const esc = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const sep = esc(s.separator || '-');
     let re: RegExp;
     try { re = new RegExp('^' + esc(s.prefix) + (s.includeDepartmentCode ? '[A-Z0-9]{0,4}' + sep : sep) + '(\\d+)' + (s.suffix ? esc(s.suffix) : '') + '$'); } catch { return []; }
-    return (existingEmployees as any[])
-      .map((e: any) => String(e.employeeId || '').trim())
+    return (existingEmployees as { employeeId?: string }[])
+      .map(e => String(e.employeeId || '').trim())
       .filter((code: string) => re.test(code))
       .sort();
   }, [matchedSeries, existingEmployees]);
 
   const empId = useMemo(() => {
     if (f.idMode === 'manual') return f.manualId.trim().toUpperCase();
-    const s: any = matchedSeries;
+    const s = matchedSeries;
     if (!s) return ''; // settings not loaded yet → keep the "select inputs" state
     if (!f.entity || !f.type || (s.includeDepartmentCode && !f.dept)) return '';
     // Continue after the series' last issued number (BUG_343)
@@ -384,6 +427,29 @@ export default function AddEmployeePage() {
     if (matchedSeries?.lastIssuedCode) return `Continues after the last issued code (${matchedSeries.lastIssuedCode})`;
     return '';
   }, [idIssuedCodes, matchedSeries]);
+
+  // App origin for the previewed links. Empty during SSR; the preview modal that
+  // shows the links is closed on the server, so there is no hydration mismatch.
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  // BUG_401 — the invitation preview is the REAL template data: the same
+  // model builder the server uses for the email (subject, greeting, intro,
+  // credential rows, complete-by date from "Profile Completion Due", sections
+  // from Settings → Invite, onboarding-link validity, security note).
+  const inviteModel = useMemo(() => buildInvitationEmailPreview({
+    tenantName: companyName || '3Boxes HRMS',
+    firstName: f.first || 'there',
+    lastName: f.last || '',
+    employeeId: empId || 'Generated on save',
+    username: f.email || 'personal email',
+    tempPassword: '•••••••• (generated on send)',
+    onboardingLink: `${origin}/onboarding-portal?token=<secure token>`,
+    loginUrl: `${origin}/login`,
+    credentialExpiryDays: Number(inviteCfg?.expiryDays) || 7,
+    tempValidity: typeof loginCfg?.tempValidity === 'string' ? loginCfg.tempValidity : null,
+    completeBy: profileCompletionDueDate(f.dueDays, f.doj)?.label || null,
+    sections: inviteSections,
+  }), [companyName, f.first, f.last, f.email, f.dueDays, f.doj, empId, origin, inviteCfg, loginCfg, inviteSections]);
 
   const submit = async (mode: string) => {
     setTried(true);
@@ -518,10 +584,15 @@ export default function AddEmployeePage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast(`Failed: ${data.error || res.statusText}`, 'red');
+        // BUG_456 — duplicate mobile / same-name errors stay visible inline
+        // (next to the field), not only as a transient toast.
+        const msg = data.error || res.statusText || 'Failed to create employee';
+        toast(`Failed: ${msg}`, 'red');
+        setApiError(msg);
         setSubmitting(false);
         return;
       }
+      setApiError(null);
       // BUG-15/16: Use the actual saved employee ID from the API response
       const savedEmployeeId = data.employeeId || data.employee?.employeeId || empId;
       const savedEmployeeDbId = data.employeeDbId || data.employee?.id || null;
@@ -551,8 +622,8 @@ export default function AddEmployeePage() {
         message: data.message || null,
       });
       toast(data.message || `Employee created · ${savedEmployeeId}`);
-    } catch (e: any) {
-      toast(`Error: ${e.message || 'Failed to create employee'}`, 'red');
+    } catch (e) {
+      toast(`Error: ${(e as Error).message || 'Failed to create employee'}`, 'red');
     } finally {
       setSubmitting(false);
     }
@@ -618,7 +689,26 @@ export default function AddEmployeePage() {
                 {f.email && emailFmt && <span className="fok"><Icon name="check" size={11} stroke={3} />Valid · invitation will be sent here</span>}
                 {!f.email && <Err show={bad('email')}>Personal email is required to send the invite</Err>}
               </Field>
-              <Field label="Mobile Number" req={mobileInviteOn} hint={smsInviteOn ? 'Optional · SMS invite' : mobileInviteOn ? 'Required · WhatsApp invite' : 'Optional'}><input className="inp" value={f.mobile} onChange={ev('mobile')} maxLength={10} placeholder="10 digits" /></Field>
+              <Field label="Mobile Number" req={mobileInviteOn} hint={smsInviteOn ? 'Optional · SMS invite' : mobileInviteOn ? 'Required · WhatsApp invite' : 'Optional'}>
+                {/* BUG_456 — digits only (non-digits stripped as typed), max 10;
+                    inline error when the number is not exactly 10 digits or the
+                    server rejected it as a duplicate. */}
+                <input
+                  className={`inp ${mobileInvalid ? 'err' : ''}`}
+                  value={f.mobile}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => set('mobile')(String(e.target.value || '').replace(/\D/g, '').slice(0, 10))}
+                  maxLength={10}
+                  inputMode="numeric"
+                  placeholder="10 digits"
+                />
+                {mobileApiError
+                  ? <span className="ferr"><Icon name="alert" size={11} />{mobileApiError}</span>
+                  : mobileLenErr
+                    ? <span className="ferr"><Icon name="alert" size={11} />{`Mobile number must be 10 digits (${mobileDigits.length} entered)`}</span>
+                    : mobileDigits.length === 10
+                      ? <span className="fok"><Icon name="check" size={11} stroke={3} />Valid 10-digit mobile number</span>
+                      : (!f.mobile && <Err show={bad('mobile')}>Mobile number is required for SMS / WhatsApp invites</Err>)}
+              </Field>
             </Grid>
           </Card>
 
@@ -763,7 +853,7 @@ export default function AddEmployeePage() {
               </div>
             ) : (
               <>
-            {!allowManualOverride && <div className="info-b" style={{ marginBottom: 12 }}><Icon name="lock" size={14} /><div>Manual entry is disabled — Settings &gt; Employee Code has "Allow manual override" OFF.</div></div>}
+            {!allowManualOverride && <div className="info-b" style={{ marginBottom: 12 }}><Icon name="lock" size={14} /><div>Manual entry is disabled — Settings &gt; Employee Code has &quot;Allow manual override&quot; OFF.</div></div>}
             {f.idMode === 'auto' && !empId ? (
               <div className="idg-wait">
                 <Icon name="info" size={15} />
@@ -872,7 +962,7 @@ export default function AddEmployeePage() {
                     <option value="" disabled>{rolesLoading ? 'Loading roles…' : 'Select role'}</option>
                     {/* Bug sheet issue 4 — only the roles configured under
                         Tenant Management (RBAC Role table) are listed. */}
-                    {roles.map((r: any) => <option key={r.key} value={r.key}>{r.label || r.name}</option>)}
+                    {roles.map((r: { key: string; label?: string; name?: string }) => <option key={r.key} value={r.key}>{r.label || r.name}</option>)}
                   </select>
                   <Icon name="down" size={14} />
                 </div>
@@ -881,8 +971,8 @@ export default function AddEmployeePage() {
                 )}
                 <Err show={bad('role')}>Required</Err>
               </Field>
-              <Field label="Profile Completion Due" hint="Reminders sent until submitted">
-                <DD value={f.dueDays} onChange={set('dueDays')} options={['3 days before joining', '7 days before joining', 'On joining day', 'Within 7 days of joining']} />
+              <Field label="Profile Completion Due" hint="Complete-by date goes into the invitation email; reminders sent until submitted">
+                <DD value={f.dueDays} onChange={set('dueDays')} options={[...PROFILE_COMPLETION_DUE_OPTIONS]} />
               </Field>
               <Field label="ESS Login Access">
                 <div className="tgl-inline" onClick={() => set('login')(!f.login)}><span className={`tgl ${f.login ? 'on' : ''}`}><i /></span>{f.login ? 'Enabled on creation' : 'Disabled'}</div>
@@ -964,6 +1054,15 @@ export default function AddEmployeePage() {
             </div>}
           </Card>
 
+          {/* BUG_456/428 — server-side rejections that are not about the mobile
+              field (same-name employee, duplicate personal email…) stay visible
+              here until the form is edited, instead of vanishing with the toast. */}
+          {apiError && !mobileApiError && (
+            <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', fontSize: 12, display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+              <Icon name="alert" size={14} />
+              <div>{apiError}</div>
+            </div>
+          )}
           <div className="ffoot ae-foot card">
             <span className="muted xs">{filled}/{RK.length} mandatory fields · <em className="req">*</em> required</span>
             <div className="row g8">
@@ -998,7 +1097,7 @@ export default function AddEmployeePage() {
             </div>
           </Card>
           <Card title="Employee completes in ESS" sub={inviteSections.length ? `From Settings > Invite — ${inviteSections.length} section${inviteSections.length === 1 ? '' : 's'} the joiner fills` : (f.type ? `Based on ${f.type}${f.branch ? ' · ' + f.branch : ''}` : 'Rules apply once type & location are set')}>
-            <div className="ess-plan">{essCardRows.map(([s, r]: any) => <div key={s}><span>{s}</span><Badge tone={r === 'Required' ? 'green' : r === 'Optional' ? 'blue' : 'gray'}>{r}</Badge></div>)}</div>
+            <div className="ess-plan">{essCardRows.map(([s, r]: [string, string]) => <div key={s}><span>{s}</span><Badge tone={r === 'Required' ? 'green' : r === 'Optional' ? 'blue' : 'gray'}>{r}</Badge></div>)}</div>
             {inviteSections.length > 0 && essNotRequested.length > 0 && (
               <div className="muted xs" style={{ marginTop: 10 }}>Not requested: {essNotRequested.join(', ')}</div>
             )}
@@ -1016,34 +1115,40 @@ export default function AddEmployeePage() {
         </div>
       </div>
 
-      {/* Invitation preview — BUG-11: show credentials */}
+      {/* Invitation preview — BUG-11: show credentials. BUG_401: rendered from the
+          SAME model the server emails (src/lib/invitation-email.ts) — subject,
+          wording, credential rows, complete-by date and sections — never a
+          static mock. */}
       <Modal open={preview} onClose={() => setPreview(false)} w={600} title="Invitation email preview" sub={`To ${f.email || 'personal email'}`}
         footer={<Btn variant="primary" onClick={() => setPreview(false)}>Close</Btn>}>
-        <div className="mail-prev">
-          <div className="mail-top"><span>To</span><b>{f.email || 'personal email'}</b><span>Cc</span><span>{mgrName}</span><span>Subject</span><b>Welcome to {companyName || 'Marqaitech'}, {f.first || 'there'} — Your Login Credentials</b></div>
-          <div className="mail-hero"><h2>Welcome aboard, {f.first || 'there'}</h2><p>You join {f.dept || 'the team'} as {f.desig || 'a new member'}{f.doj ? ` on ${new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}` : ''}.</p></div>
-          <div className="mail-body">
-            Your employee record has been created. Sign in to the Employee Self-Service portal and complete your onboarding profile.
-            <dl className="cred">
-              <div><dt>Employee ID</dt><dd>{empId || 'Generated on save'}</dd></div>
-              <div><dt>Username</dt><dd>{f.email || '—'}</dd></div>
-              <div><dt>Password</dt><dd style={{ fontFamily: 'monospace', background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' }}>•••••••• (generated on send)</dd></div>
-              <div><dt>Onboarding Link</dt><dd>Valid for 7 days · secure token</dd></div>
-              <div><dt>Login URL</dt><dd>{typeof window !== 'undefined' ? `${window.location.origin}/login` : '/login'}</dd></div>
-              <div><dt>Complete by</dt><dd>{f.dueDays}</dd></div>
-            </dl>
-            <div style={{ marginTop: 12, padding: '10px 14px', background: '#fef3c7', border: '1px solid #f59e0b', borderRadius: 8, fontSize: 12, color: '#92400e' }}>
-              <strong>Important:</strong> Please change your password after first login for security.
+        {inviteModel && (
+          <div className="mail-prev">
+            <div className="mail-top"><span>To</span><b>{f.email || 'personal email'}</b><span>Cc</span><span>{mgrName}</span><span>Subject</span><b>{inviteModel.subject}</b></div>
+            <div className="mail-hero"><h2>{inviteModel.heading}</h2><p>{inviteModel.greeting}</p></div>
+            <div className="mail-body">
+              {inviteModel.intro}
+              <dl className="cred">
+                {inviteModel.rows.map((r) => (
+                  <div key={r.label}><dt>{r.label.replace(/:$/, '')}</dt><dd style={r.highlight ? { fontFamily: 'monospace', background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' } : undefined}>{r.mono ? <span className="mono">{r.value}</span> : r.value}</dd></div>
+                ))}
+                {inviteModel.completeBy && <div><dt>Complete by</dt><dd>{inviteModel.completeBy}</dd></div>}
+                {inviteModel.sections.length > 0 && <div><dt>Sections</dt><dd>{inviteModel.sections.join(', ')}</dd></div>}
+                <div><dt>Onboarding Link</dt><dd>{inviteModel.onboardingLabel.replace(/:$/, '')} · secure token</dd></div>
+                <div><dt>Login URL</dt><dd>{inviteModel.loginUrl}</dd></div>
+              </dl>
+              <div style={{ marginTop: 12, padding: '10px 14px', background: '#fef3c7', border: '1px solid #f59e0b', borderRadius: 8, fontSize: 12, color: '#92400e' }}>
+                {inviteModel.note}
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </Modal>
 
       {/* Success — BUG-09/10/11: show credentials + email status */}
       <Modal open={!!done} onClose={() => setDone(null)} w={620} title="Employee created" sub={done && `${done.name} · ${done.id}`}
         footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
         {done && <div className="send-prog">
-          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${essCardRows.filter((p: any) => p[1] === 'Required').length} sections required`]].map(([l, ic, s], i) =>
+          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${essCardRows.filter(([, r]) => r === 'Required').length} sections required`]].map(([l, ic, s], i) =>
             <div key={l} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} /></div>)}
 
           {/* BUG-09: Show generated credentials */}
@@ -1088,8 +1193,8 @@ export default function AddEmployeePage() {
                       } else {
                         toast(`Resend failed: ${data.error || data.message || 'Unknown error'}`, 'red');
                       }
-                    } catch (e: any) {
-                      toast(`Resend failed: ${e.message}`, 'red');
+                    } catch (e) {
+                      toast(`Resend failed: ${(e as Error).message}`, 'red');
                     }
                   }}>Resend Invitation Email</Btn>
                 </div>
@@ -1103,7 +1208,7 @@ export default function AddEmployeePage() {
             <div className="muted xs" style={{ marginBottom: 8 }}>Share this secure link with the employee (expires in 7 days):</div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <input className="inp" readOnly value={done.invitation.onboardingLink} style={{ flex: 1, fontSize: 12 }} />
-              <Btn small icon="copy" onClick={() => { navigator.clipboard?.writeText(done.invitation.onboardingLink); toast('Invitation link copied', 'blue'); }}>Copy</Btn>
+              <Btn small icon="copy" onClick={() => { navigator.clipboard?.writeText(done.invitation?.onboardingLink || ''); toast('Invitation link copied', 'blue'); }}>Copy</Btn>
             </div>
           </div>}
         </div>}

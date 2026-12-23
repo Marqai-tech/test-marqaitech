@@ -9,7 +9,12 @@ import {
   normalizeInviteSections,
   type SectionKey,
 } from '@/lib/employee-module-defaults';
-import { bustEmpRulesCache } from '@/lib/employee-module-rules';
+import {
+  bustEmpRulesCache,
+  findSeriesOverlap,
+  seriesOverlapMessage,
+  type SeriesOverlapRow,
+} from '@/lib/employee-module-rules';
 
 /**
  * Employee Module — Configuration & Settings API (new UI, Dec 2026).
@@ -192,6 +197,30 @@ export async function PUT(request: NextRequest) {
       if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
         return NextResponse.json({ error: `Section "${section}" must be saved as an object` }, { status: 400, headers: corsHeaders() });
       }
+
+      // BUG_437 — saving the code format changes the tenant's "Default" series
+      // prefix. Validate BEFORE anything is persisted so the format panel and
+      // the series table can never end up overlapping another active series
+      // (same/nested prefix + overlapping Applies To scope).
+      if (section === 'employee_code') {
+        const c = value as { prefix?: string; sep?: string };
+        const defaultRow = await db.employeeCodeSeries.findFirst({ where: { tenantId, name: 'Default' } });
+        if (defaultRow) {
+          const candidate: SeriesOverlapRow = {
+            id: defaultRow.id,
+            name: 'Default',
+            prefix: String(c?.prefix ?? defaultRow.prefix ?? '').toUpperCase().trim().slice(0, 6),
+            appliesTo: (defaultRow.appliesTo as string | null) || 'All employees',
+            isActive: defaultRow.isActive !== false,
+          };
+          const others = (await db.employeeCodeSeries.findMany({ where: { tenantId, id: { not: defaultRow.id } } }).catch(() => [])) as SeriesOverlapRow[];
+          const overlap = findSeriesOverlap(others, candidate, defaultRow.id);
+          if (overlap) {
+            return NextResponse.json({ error: `Company Prefix "${candidate.prefix}" cannot be saved: ${seriesOverlapMessage(candidate, overlap)}` }, { status: 400, headers: corsHeaders() });
+          }
+        }
+      }
+
       const payload = JSON.stringify(value ?? null);
       await db.employeeModuleSetting.upsert({
         where: { tenantId_section: { tenantId, section } },

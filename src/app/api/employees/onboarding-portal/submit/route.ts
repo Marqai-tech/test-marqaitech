@@ -1,9 +1,26 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { transitionLifecycle, writeAuditLog, PROFILE_SECTIONS } from '@/lib/employee-lifecycle';
+import {
+  isTransitionAllowed,
+  transitionLifecycle,
+  writeAuditLog,
+  LIFECYCLE_STATUS_LABELS,
+  type LifecycleStatus,
+} from '@/lib/employee-lifecycle';
+import { createNotification } from '@/lib/notifications';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
+import { describeSlots, loadDocumentCheckContext } from '../_lib/mandatory-docs';
+
+// BUG_367 — sections that are optional by nature in the wizard (Overseas is
+// explicitly optional and can be saved blank). They are never part of the
+// hard-required set here, even when HR ticked them in Settings > Invite —
+// otherwise the joiner reaches 100% in the UI and gets "Missing: overseas".
+const OPTIONAL_PORTAL_SECTIONS = new Set(['overseas']);
+
+// BUG_462 — who gets told when a joiner submits the profile for verification.
+const HR_NOTIFY_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
 // §5.4 — Employee submits the entire completed profile for HR verification.
 // All ENABLED sections must have been individually submitted first — the
@@ -26,11 +43,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
     }
 
-    // Required sections = what HR selected in Settings > Invite (falls back
-    // to the full list when the setting cannot be read).
-    let requiredKeys: string[] = PROFILE_SECTIONS.map((s) => s.key);
+    // Required sections = what HR selected in Settings > Invite. Falls back
+    // to the standard joiner sections (same list portalSectionsFromInvite uses
+    // when there is no setting) — never the HR-owned / removed keys that
+    // PROFILE_SECTIONS also carries (BUG_365/474). Overseas is optional
+    // (BUG_367) and is dropped from the hard-required set in both cases.
+    const optionalFree = (keys: string[]) => keys.filter((k) => !OPTIONAL_PORTAL_SECTIONS.has(k));
+    let requiredKeys: string[] = optionalFree(portalSectionsFromInvite(null));
     try {
-      const tenantId = (auth as any).tenantId || '';
+      const tenantId = auth.tenantId || '';
       const inviteRow = tenantId
         ? await db.employeeModuleSetting.findUnique({
             where: { tenantId_section: { tenantId, section: 'invite' } },
@@ -38,20 +59,23 @@ export async function POST(request: Request) {
         : null;
       const invite = inviteRow ? JSON.parse(inviteRow.value) : null;
       const enabled = portalSectionsFromInvite(invite);
-      if (Array.isArray(enabled) && enabled.length) requiredKeys = enabled;
-    } catch { /* fall back to the full section list */ }
+      if (Array.isArray(enabled) && enabled.length) requiredKeys = optionalFree(enabled);
+    } catch { /* fall back to the standard joiner section list */ }
+
+    // Overseas (optional) is only validated when the joiner actually entered
+    // something — that happens in the sections API on save, never here.
 
     // Check every required section has been submitted at least once
     const sections = await db.employeeProfileSection.findMany({
       where: { employeeId: employee.id },
-      select: { sectionKey: true, status: true, submittedAt: true },
+      select: { sectionKey: true, status: true, submittedAt: true, data: true },
     });
 
+    // Every required section must have been submitted at least once — checked
+    // per key (a submitted optional section must not hide a missing required one).
     const submittedSections = sections.filter((s) => s.submittedAt !== null);
-    if (submittedSections.length < requiredKeys.length) {
-      const missingKeys = requiredKeys.filter(
-        (k) => !submittedSections.some((s) => s.sectionKey === k)
-      );
+    const missingKeys = requiredKeys.filter((k) => !submittedSections.some((s) => s.sectionKey === k));
+    if (missingKeys.length > 0) {
       return NextResponse.json({
         error: `Please submit all ${requiredKeys.length} required sections before submitting for verification`,
         missingSections: missingKeys,
@@ -60,42 +84,107 @@ export async function POST(request: Request) {
 
     // BUG_431 — a section HR sent back for correction blocks re-submission:
     // its submittedAt is still set (audit trail), but status is
-    // needs_correction, so the profile is NOT complete until it is fixed.
-    const correctionKeys = requiredKeys.filter((k) => {
-      const row = sections.find((s) => s.sectionKey === k);
-      return row && row.status === 'needs_correction';
-    });
+    // needs_correction, so the profile is NOT complete until it is fixed and
+    // re-submitted. A draft saved after the correction (status back to
+    // in_progress while submittedAt remains) counts as "not re-submitted" too.
+    const sectionStatus = (k: string) => sections.find((s) => s.sectionKey === k)?.status || 'not_started';
+    const correctionKeys = requiredKeys.filter((k) => sectionStatus(k) === 'needs_correction');
     if (correctionKeys.length > 0) {
       return NextResponse.json({
         error: `HR sent ${correctionKeys.length} section${correctionKeys.length > 1 ? 's' : ''} back for correction (${correctionKeys.join(', ')}). Fix ${correctionKeys.length > 1 ? 'them' : 'it'} before submitting again.`,
         missingSections: correctionKeys,
       }, { status: 400 });
     }
+    const draftAfterCorrection = requiredKeys.filter((k) => sectionStatus(k) === 'in_progress');
+    if (draftAfterCorrection.length > 0) {
+      return NextResponse.json({
+        error: `${draftAfterCorrection.length} section${draftAfterCorrection.length > 1 ? 's are' : ' is'} still saved as a draft (${draftAfterCorrection.join(', ')}). Open ${draftAfterCorrection.length > 1 ? 'them' : 'it'} and click Save & Continue before submitting again.`,
+        missingSections: draftAfterCorrection,
+      }, { status: 400 });
+    }
 
-    // LIVE BUG self-heal (joiners stuck before the section-submit fix):
-    // joiners whose sections were all submitted while the lifecycle was
-    // still invitation_sent / pending_joining could never complete this
-    // final step — "Invalid lifecycle transition". When every required
-    // section is already submitted, walk the lifecycle through
-    // profile_in_progress first so the transition below is always valid.
-    if (
-      employee.lifecycleStatus === 'invitation_sent' ||
-      employee.lifecycleStatus === 'pending_joining' ||
-      !employee.lifecycleStatus
-    ) {
-      await transitionLifecycle(db, employee.id, 'profile_in_progress', {
-        actorUserId: auth.userId,
-        actorName: `${employee.firstName} ${employee.lastName}`,
-        reason: 'Auto-advance: all required sections submitted (joiner recovery)',
-      });
+    // BUG_459 — the Documents step is only complete when every mandatory
+    // slot has an uploaded file (Document rows + the Experience / Bank
+    // section JSON decide which slots are mandatory). A joiner can remove a
+    // file after saving the step, so the final submit re-checks it here.
+    if (requiredKeys.includes('documents')) {
+      const docCtx = await loadDocumentCheckContext(db, employee.id, sections);
+      if (docCtx.missing.length > 0) {
+        return NextResponse.json({
+          error: `Please upload the mandatory documents before submitting: ${describeSlots(docCtx.missing)}`,
+          missingDocuments: docCtx.missing.map((s) => s.key),
+          missingSections: ['documents'],
+        }, { status: 400 });
+      }
+    }
+
+    // Self-heal (joiners stuck before the section-submit fix + BUG_431/462):
+    // a joiner whose sections were all submitted while the lifecycle was still
+    // invitation_sent / pending_joining could never complete this final step
+    // ("Invalid lifecycle transition") — walk through profile_in_progress first.
+    // After a correction round the lifecycle is needs_correction / resubmitted;
+    // those now go straight to submitted_for_verification (new edges in
+    // ALLOWED_TRANSITIONS). Anything else that cannot reach it is a real
+    // dead-end and gets a clear message instead of a 500.
+    const current = (employee.lifecycleStatus as LifecycleStatus | null) || null;
+    const actor = { actorUserId: auth.userId, actorName: `${employee.firstName} ${employee.lastName}` };
+    // Already submitted for verification → the transition below is a no-op.
+    if (current !== 'submitted_for_verification' && !isTransitionAllowed(current, 'submitted_for_verification')) {
+      if (current === 'pending_joining' || current === 'invitation_sent' || !current) {
+        if (!current) {
+          // Legacy employee without a lifecycle status — treated as pending_joining everywhere else.
+          await transitionLifecycle(db, employee.id, 'pending_joining', { ...actor, reason: 'Auto-advance: legacy employee without lifecycle status (joiner recovery)' });
+        }
+        await transitionLifecycle(db, employee.id, 'profile_in_progress', {
+          ...actor,
+          reason: 'Auto-advance: all required sections submitted (joiner recovery)',
+        });
+      } else {
+        const label = current ? (LIFECYCLE_STATUS_LABELS[current] || current) : 'unknown';
+        const hint = current === 'active'
+          ? 'Your account is already active — nothing is pending.'
+          : 'Please contact HR if you believe this is a mistake.';
+        return NextResponse.json({
+          error: `Your profile cannot be submitted for verification from its current status ("${label}"). ${hint}`,
+        }, { status: 409 });
+      }
     }
 
     // Transition to submitted_for_verification
     await transitionLifecycle(db, employee.id, 'submitted_for_verification', {
-      actorUserId: auth.userId,
-      actorName: `${employee.firstName} ${employee.lastName}`,
-      reason: 'Employee submitted completed profile for HR verification',
+      ...actor,
+      reason: employee.lifecycleStatus === 'needs_correction' || employee.lifecycleStatus === 'resubmitted'
+        ? 'Employee resubmitted corrected profile for HR verification'
+        : 'Employee submitted completed profile for HR verification',
     });
+
+    // BUG_462 — tell HR / admin users the profile is ready for verification.
+    // Best-effort: a notification failure must never fail the submit.
+    try {
+      const tenantId = auth.tenantId;
+      if (tenantId) {
+        const hrUsers = await db.user.findMany({
+          where: { tenantId, role: { in: HR_NOTIFY_ROLES }, status: 'active', id: { not: auth.userId } },
+          select: { id: true },
+          take: 50,
+        });
+        const who = `${employee.firstName || ''} ${employee.lastName || ''}`.trim() || employee.employeeId;
+        const message = `${who} (${employee.employeeId}) submitted profile for verification`;
+        for (const u of hrUsers) {
+          await createNotification({
+            tenantId,
+            userId: u.id,
+            title: 'Profile submitted for verification',
+            message,
+            type: 'info',
+            category: 'workflow',
+            link: '/employees/onboarding-tracker',
+          });
+        }
+      }
+    } catch (notifErr) {
+      console.warn('[onboarding-portal/submit POST] HR notification skipped:', (notifErr as Error)?.message);
+    }
 
     // GATE RELEASE: for Add-Employee joiners the wizard IS their profile
     // completion screen (BUG_340). Their User row starts with
@@ -106,7 +195,7 @@ export async function POST(request: Request) {
     try {
       await db.user.update({
         where: { id: auth.userId },
-        data: { profileCompleted: true } as any,
+        data: { profileCompleted: true },
       });
     } catch (gateErr) {
       // Column not present on a not-yet-synced schema — schema-sync adds it on
@@ -145,8 +234,25 @@ export async function GET(request: Request) {
     await ensureSchemaSynced();
 
     // Try to fetch the employee with lifecycleStatus. If the column doesn't
-    // exist yet (schema not synced), fall back to a query without it.
-    let employee: any = null;
+    // exist yet (schema not synced), fall back to a query without it (the
+    // lifecycle fields are therefore optional on the row type).
+    type PortalEmployeeRow = {
+      id: string;
+      employeeId: string;
+      firstName: string;
+      lastName: string;
+      email: string;
+      personalEmail: string | null;
+      lifecycleStatus?: string | null;
+      activatedAt?: Date | null;
+      onboardingCompletedAt?: Date | null;
+      status: string;
+      employeeStatus: string | null;
+      department?: { name: string } | null;
+      designation?: { title: string } | null;
+      reportingManager?: { firstName: string; lastName: string; email: string } | null;
+    };
+    let employee: PortalEmployeeRow | null = null;
     try {
       employee = await db.employee.findFirst({
         where: { userId: auth.userId },
@@ -217,7 +323,7 @@ export async function GET(request: Request) {
     const active = lifecycleStatus === 'active';
     const canAccessEss = active;
 
-    let sections: any[] = [];
+    let sections: Array<{ sectionKey: string; status: string; remarks: string | null }> = [];
     try {
       sections = await db.employeeProfileSection.findMany({
         where: { employeeId: employee.id },
@@ -230,7 +336,7 @@ export async function GET(request: Request) {
     // Enabled sections for the wizard (BUG_340/BUG_353) — best-effort.
     let enabledSections: string[] = [];
     try {
-      const tenantId = (auth as any).tenantId || '';
+      const tenantId = auth.tenantId || '';
       const inviteRow = tenantId
         ? await db.employeeModuleSetting.findUnique({
             where: { tenantId_section: { tenantId, section: 'invite' } },

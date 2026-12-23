@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 /**
  * Update Requests (ESS) — bug-sheet fixes HRMS_BUG_379–389.
@@ -26,13 +27,15 @@
  *    blocked (with a message) when a required proof is not uploaded.
  *  • BUG_389 — dates are entered/displayed as dd/mm/yyyy.
  */
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, type SyntheticEvent, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
+  Icon, Avatar, Status, Btn, PageHeader, Card, Field, Textarea,
   Section, Grid, Tabs, Timeline, Dropzone, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { gradeCode } from '@/components/company/useCompanyData';
+import { fileToProfilePhotoDataUrl } from '@/lib/profile-photo';
+import { validatePhone } from '@/lib/validators';
 import '../portal-me-styles.css';
 import '../portal-styles.css';
 
@@ -61,9 +64,46 @@ function dispDate(v: any): string {
   return /^\d{2}\/\d{2}\/\d{4}$/.test(String(v)) ? String(v) : fmtDMY(v);
 }
 
-function isDateField(col: string): boolean {
-  return ['dateOfBirth', 'passportExpiry', 'originalBirthday', 'dateOfJoining'].includes(col);
+// ─── BUG_441 — client-side validation for the New Request form ─────────────
+const MISSING = 'Not provided';
+
+/** 10-digit Indian mobile (accepts +91 / leading 0); returns the local 10 digits or an error. */
+function mobileTenDigits(raw: string): { ok: true; digits: string } | { ok: false; error: string } {
+  const checked = validatePhone(raw);
+  if (!checked.valid) return { ok: false, error: checked.error || 'Mobile number must be 10 digits' };
+  const local = (checked.normalized || '').replace('+91', '');
+  if (!/^\d{10}$/.test(local)) return { ok: false, error: 'Mobile number must be 10 digits' };
+  return { ok: true, digits: local };
 }
+
+/** Date of birth must be in the past, at least 18 years ago and before the Date of Joining. */
+function dateOfBirthError(iso: string | null, dateOfJoining: unknown): string | null {
+  if (!iso) return 'Enter the date of birth as dd/mm/yyyy';
+  const dob = new Date(iso);
+  if (isNaN(dob.getTime())) return 'Enter the date of birth as dd/mm/yyyy';
+  const today = new Date();
+  today.setHours(23, 59, 59, 999);
+  if (dob >= today) return 'Date of birth must be a date in the past';
+  const eighteenYearsAgo = new Date(today.getFullYear() - 18, today.getMonth(), today.getDate());
+  if (dob > eighteenYearsAgo) return 'Date of birth must be at least 18 years before today';
+  const doj = dateOfJoining ? new Date(String(dateOfJoining)) : null;
+  if (doj && !isNaN(doj.getTime()) && dob >= doj) return 'Date of birth must be before your Date of Joining';
+  return null;
+}
+
+// Photo request rows store the image itself; only these are rendered as thumbnails.
+const PHOTO_FIELD = 'profilePhoto';
+function isPhotoRequest(r: { fieldName?: string | null }): boolean {
+  return r.fieldName === PHOTO_FIELD;
+}
+
+// BUG_445 — request statuses as the ESS lists them. 'applied' is ONLY produced
+// by the low-risk self-service path, so it reads "Auto-applied"; a reviewer
+// decision stays 'approved' and lists under the Approved tab.
+const STATUS_LABEL: Record<string, string> = {
+  pending: 'Pending', approved: 'Approved', applied: 'Auto-applied', rejected: 'Rejected',
+  cancelled: 'Withdrawn', needs_correction: 'Needs correction', draft: 'Draft',
+};
 
 const EMP_TYPE_LABELS: Record<string, string> = {
   full_time: 'Permanent (Full-time)', permanent: 'Permanent', probation: 'Probation',
@@ -90,6 +130,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   kyc: 'Identification & KYC',
   system: 'HR-owned record',
   profile_section: 'Profile section edit',
+  profile_photo: 'Profile Photo',
 };
 
 // ─── Field / category model ────────────────────────────────────────────────
@@ -112,7 +153,8 @@ type CatDef = {
   src: string;
   note?: string;
   doc?: { text: string; requiredFor: 'any' | 'major' | 'none' };
-  section?: 'family' | 'experience';   // section-request categories
+  section?: 'family' | 'experience' | 'documents';   // section-request categories
+  photo?: boolean;                     // BUG_409 — profile-photo upload category
   fields: FieldDef[];
 };
 
@@ -122,7 +164,6 @@ const PROVIDER = (v: unknown): string => {
 };
 
 function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[] {
-  const fullName = `${me?.firstName || ''} ${me?.lastName || ''}`.trim();
   const personal = secMap.personal || {};
   const address = secMap.address || {};
   const bank = secMap.bank || {};
@@ -135,11 +176,17 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
   const mgrName = me?.reportingManager
     ? `${me.reportingManager.firstName || ''} ${me.reportingManager.lastName || ''}`.trim() || 'Not provided'
     : 'Not provided';
-  const companyName = me?.companyMappings?.[0]?.company?.name || PROVIDER(null);
+  // BUG_384 — Company / Legal Entity comes from Employee.companyId first (what
+  // HR picked in Add Employee); the company mapping is only a fallback, so
+  // companyId-only entries no longer show "Not provided".
+  const companyName = me?.company?.name || me?.companyMappings?.[0]?.company?.name || PROVIDER(null);
   const desigLevel = Number(me?.designation?.level ?? me?.designation?.lvl ?? NaN);
   // BUG_384 — Grade is whatever HR entered in Add Employee (raw column);
   // the designation-level code is only a fallback when no grade was set.
   const grade = String(me?.grade || '').trim() || (!isNaN(desigLevel) ? gradeCode(desigLevel) : '');
+  // BUG_368/453 — Skill and Employee Sub Type are Add-Employee fields (raw columns).
+  const skill = PROVIDER(me?.skill);
+  const subType = PROVIDER(me?.employeeSubType || me?.subType);
 
   const empTypeVal = String(me?.employeeType || 'full_time');
 
@@ -157,6 +204,8 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
         { label: 'Date of Joining', col: null, v: fmtDMY(me?.dateOfJoining) || 'Not provided', lockNote: 'Owned by HR' },
         { label: 'Work Email ID', col: null, v: PROVIDER(me?.email), lockNote: 'Managed by IT/HR' },
         { label: 'Grade', col: null, v: grade || 'Not provided', lockNote: 'As set by HR in Add Employee' },
+        { label: 'Skill', col: null, v: skill, lockNote: 'As set by HR in Add Employee' },
+        { label: 'Employee Sub Type', col: null, v: subType, lockNote: 'As set by HR in Add Employee' },
         {
           label: 'Employment Type', col: 'employeeType', v: EMP_TYPE_LABELS[empTypeVal] || empTypeVal, major: true,
           opts: Object.entries(EMP_TYPE_LABELS).filter(([k]) => k !== empTypeVal).map(([value, label]) => ({ value, label })),
@@ -185,6 +234,14 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
           opts: (masters.branches || []).filter((b: any) => b.name !== branchName).map((b: any) => ({ value: b.name, label: b.name })),
         },
       ],
+    },
+    {
+      k: 'profile_photo', name: 'Profile Photo', ic: 'camera', by: 'You',
+      src: 'My Profile · profile photo',
+      note: 'Pick a JPG or PNG up to 5 MB. The new photo is shown to HR next to your current one and goes live only after approval.',
+      doc: { text: 'No proof needed — the photo itself is the request', requiredFor: 'none' },
+      photo: true,
+      fields: [],
     },
     {
       k: 'personal', name: 'Personal Details', ic: 'user', by: 'You',
@@ -404,14 +461,61 @@ function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (
 
 // ─── NewRequest ────────────────────────────────────────────────────────────
 
+// BUG_409 — thumbnails for photo requests; click to enlarge in a lightbox.
+function PhotoThumb({ src, label, size = 56, onOpen }: { src: string | null | undefined; label: string; size?: number; onOpen: (src: string) => void }) {
+  if (!src) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+        <div style={{ width: size, height: size, borderRadius: '50%', background: '#eef2f0', color: '#94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <Icon name="user" size={Math.round(size * 0.45)} />
+        </div>
+        <span className="muted xs">{label}</span>
+      </div>
+    );
+  }
+  const full = src.startsWith('data:') || /^https?:\/\//.test(src) ? src : apiUrl(src);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+      <button type="button" title="Click to enlarge" onClick={() => onOpen(full)} style={{ padding: 0, border: '2px solid #fff', borderRadius: '50%', overflow: 'hidden', width: size, height: size, boxShadow: '0 2px 8px rgba(15,31,26,.18)', cursor: 'zoom-in', background: '#eef2f0', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'inherit' }}>
+        <img src={full} alt={label} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+      </button>
+      <span className="muted xs">{label}</span>
+    </div>
+  );
+}
+
+function PhotoLightbox({ src, onClose }: { src: string | null; onClose: () => void }) {
+  useEffect(() => {
+    if (!src) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [src, onClose]);
+  if (!src) return null;
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Photo preview" onClick={onClose}
+      style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(15,23,42,.72)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, cursor: 'zoom-out' }}>
+      <div onClick={(e: SyntheticEvent) => e.stopPropagation()} style={{ background: '#fff', borderRadius: 14, padding: 10, boxShadow: '0 20px 60px rgba(0,0,0,.35)', maxWidth: 'min(92vw, 640px)' }}>
+        <div className="row jb" style={{ marginBottom: 6 }}><b className="sm">Photo preview</b><Btn small variant="ghost" icon="x" onClick={onClose} /></div>
+        <img src={src} alt="Photo preview" style={{ display: 'block', maxWidth: '100%', maxHeight: '78vh', borderRadius: 8, objectFit: 'contain' }} />
+        <div className="muted xs" style={{ marginTop: 6 }}>Click outside or press Esc to close</div>
+      </div>
+    </div>
+  );
+}
+
 function NewRequest({
-  cats, employeeId, documents, sectionInitial, onCancel, onSubmitted,
+  cats, employeeId, documents, sectionInitial, currentPhoto, pendingPhoto, dateOfJoining, initialCat, onCancel, onSubmitted,
 }: {
   cats: CatDef[]; employeeId: string; documents: any[];
   sectionInitial: { family: any[]; employers: any[]; education: any[]; documents: any[] };
+  currentPhoto?: string | null; pendingPhoto?: string | null; dateOfJoining?: unknown;
+  initialCat?: string | null;
   onCancel: () => void; onSubmitted: () => void;
 }) {
-  const [cat, setCat] = useState(cats[0]?.k || 'personal');
+  const [cat, setCat] = useState(
+    initialCat && cats.some(x => x.k === initialCat) ? initialCat : (cats[0]?.k || 'personal'),
+  );
   const c = cats.find(x => x.k === cat) || cats[0];
   const [vals, setVals] = useState<Record<string, { on?: boolean; v?: string }>>({});
   const [familyRows, setFamilyRows] = useState<any[] | null>(null);
@@ -423,22 +527,76 @@ function NewRequest({
   const [ack, setAck] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [docUploading, setDocUploading] = useState(false);
+  // BUG_409 — profile-photo upload (compressed data URL, preview before submit)
+  const [photoData, setPhotoData] = useState<string | null>(null);
+  const [photoName, setPhotoName] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoErr, setPhotoErr] = useState('');
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  // BUG_441 — per-field inline errors (DOB rules, 10-digit mobile), cleared on edit.
+  const [fieldErrs, setFieldErrs] = useState<Record<string, string>>({});
 
-  useEffect(() => { setVals({}); setDocId(null); setDocName(null); setDocErr(''); }, [cat]);
+  // Category switch resets every in-progress value. Done in the click handler
+  // (not an effect) so no setState runs synchronously inside an effect body.
+  const chooseCat = (k: string) => {
+    setCat(k);
+    setVals({}); setDocId(null); setDocName(null); setDocErr('');
+    setPhotoData(null); setPhotoName(null); setPhotoErr(''); setFieldErrs({});
+  };
 
   const picked = c.fields.filter(x => x.col && vals[x.label]?.on && (vals[x.label]?.v || '').trim());
   const sectionMode = !!c.section;
+  const photoMode = !!c.photo;
   const sectionChanged =
     (c.section === 'family' && familyRows !== null && familyRows.some(r => (r.name || '').trim())) ||
     (c.section === 'experience' && expVal !== null) ||
     (c.section === 'documents' && expVal?.entries?.some((r: any) => (r.name || '').trim()));
-  const major = picked.some(x => x.major) || c.by === 'HR';
-  const docRequired = sectionMode
+  // Photo requests always need HR approval (they never auto-apply).
+  const major = picked.some(x => x.major) || c.by === 'HR' || photoMode;
+  const docRequired = sectionMode || photoMode
     ? false
     : !!c.doc && (c.doc.requiredFor === 'any' || (c.doc.requiredFor === 'major' && picked.some(x => x.major)));
-  const ok = (sectionMode ? sectionChanged : (picked.length > 0 && (!docRequired || docId))) && ack;
+  const ok = photoMode
+    ? (!!photoData && ack)
+    : (sectionMode ? sectionChanged : (picked.length > 0 && (!docRequired || docId))) && ack;
 
-  const set = (label: string, patch: any) => setVals(v => ({ ...v, [label]: { ...v[label], ...patch } }));
+  const set = (label: string, patch: any) => {
+    setVals(v => ({ ...v, [label]: { ...v[label], ...patch } }));
+    if ('v' in patch) setFieldErrs(prev => (prev[label] ? { ...prev, [label]: '' } : prev));
+  };
+
+  /** BUG_441 — inline validation for a single field value (DOB / mobile); returns the error text or ''. */
+  const fieldError = (x: FieldDef, raw: string): string => {
+    if (x.col === 'dateOfBirth') return dateOfBirthError(isoFromDMY(raw), dateOfJoining) || '';
+    if (x.col && ['phone', 'alternatePhone', 'emergencyContactPhone'].includes(x.col)) {
+      const m = mobileTenDigits(raw);
+      return m.ok ? '' : m.error;
+    }
+    if (x.type === 'date' && raw && !isoFromDMY(raw)) return 'Enter the date as dd/mm/yyyy';
+    return '';
+  };
+
+  // Mirrors the My Profile header widget: ≤ 5 MB JPG/PNG, compressed client-side.
+  const pickPhoto = async (file: File | undefined) => {
+    if (!file) return;
+    setPhotoErr('');
+    setPhotoBusy(true);
+    try {
+      if (!/\.(jpe?g|png)$/i.test(file.name) && !/^image\/(jpeg|png)$/.test(file.type)) {
+        setPhotoErr('Please pick a JPG or PNG image');
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) { setPhotoErr('Image too large — maximum 5MB'); return; }
+      const res = await fileToProfilePhotoDataUrl(file);
+      if (!res.ok) { setPhotoErr(res.error); return; }
+      setPhotoData(res.dataUrl);
+      setPhotoName(file.name);
+    } catch (e) {
+      setPhotoErr(e instanceof Error ? e.message : 'Could not read the image');
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
 
   const uploadProof = async (file: File) => {
     setDocUploading(true);
@@ -481,7 +639,18 @@ function NewRequest({
     try {
       const headers = getAuthHeaders();
       let posts: Promise<any>[] = [];
-      if (sectionMode) {
+      if (photoMode) {
+        // BUG_409 — the photo itself is the request value (data URL); HR
+        // approves it from the Photos tab / Update Requests queue.
+        if (!photoData) { setSubmitting(false); return; }
+        posts = [fetch(apiUrl('/api/employees/update-requests'), {
+          method: 'POST', headers,
+          body: JSON.stringify({
+            employeeId, fieldName: PHOTO_FIELD, fieldLabel: 'Profile Photo', newValue: photoData,
+            reason: rem || 'Profile photo update requested', category: 'profile_photo',
+          }),
+        })];
+      } else if (sectionMode) {
         if (c.section === 'family' && familyRows) {
           const entries = familyRows
             .filter(r => (r.name || '').trim())
@@ -527,16 +696,33 @@ function NewRequest({
           })];
         }
       } else {
-        // Block invalid dates before any POST goes out (BUG_389)
-        const badDateField = picked.find(x => x.type === 'date' && !isoFromDMY(vals[x.label].v || ''));
-        if (badDateField) { toast(`${badDateField.label} must be dd/mm/yyyy — e.g. 15/01/2030`, 'red'); setSubmitting(false); return; }
+        // Block invalid values before any POST goes out (BUG_389 / BUG_441).
+        // Every problem is shown INLINE under its field (and summarised once).
+        const errs: Record<string, string> = {};
+        for (const x of picked) {
+          const e = fieldError(x, vals[x.label]?.v || '');
+          if (e) errs[x.label] = e;
+        }
+        const keys = Object.keys(errs);
+        if (keys.length) {
+          setFieldErrs(errs);
+          toast(`${keys[0]}: ${errs[keys[0]]}${keys.length > 1 ? ` (+${keys.length - 1} more field${keys.length > 2 ? 's' : ''})` : ''}`, 'red');
+          setSubmitting(false);
+          return;
+        }
+        const mobileValues: Record<string, string> = {};
+        for (const f of picked.filter(x => ['phone', 'alternatePhone', 'emergencyContactPhone'].includes(String(x.col)))) {
+          // Already validated above — keep the normalised local 10 digits.
+          const m = mobileTenDigits(vals[f.label].v || '');
+          if (m.ok) mobileValues[f.label] = m.digits;
+        }
         posts = picked.map(x => fetch(apiUrl('/api/employees/update-requests'), {
           method: 'POST', headers,
           body: JSON.stringify({
             employeeId,
             fieldName: x.col,
             fieldLabel: x.label,
-            newValue: x.type === 'date' ? isoFromDMY(vals[x.label].v || '') || vals[x.label].v : (vals[x.label].v || ''),
+            newValue: x.type === 'date' ? isoFromDMY(vals[x.label].v || '') || vals[x.label].v : (mobileValues[x.label] ?? vals[x.label].v ?? ''),
             reason: rem || '—',
             category: CATEGORY_POST[c.k] || 'personal',
             documentId: docId || undefined,
@@ -566,23 +752,23 @@ function NewRequest({
       <Section title="1 · What do you want to change?">
         <div className="src-h"><span className="src-tag hr">HR</span>Entered by HR when your record was created</div>
         <div className="req-pick" style={{ marginBottom: 14 }}>{hrCats.map(x => (
-          <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => setCat(x.k)}>
+          <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => chooseCat(x.k)}>
             <div className="row jb"><Icon name={x.ic} size={17} /><span className="appr-badge"><Icon name="shield" size={10} />HR approval</span></div>
             <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
           </button>
         ))}</div>
         <div className="src-h"><span className="src-tag you">You</span>Filled by you in the onboarding profile (ESS)</div>
         <div className="req-pick">{youCats.map(x => (
-          <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => setCat(x.k)}>
+          <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => chooseCat(x.k)}>
             <div className="row jb"><Icon name={x.ic} size={17} />
               {/* BUG_387 — a consistent badge on EVERY section: multi-entry
-                  section requests and major fields need HR approval; only
-                  genuinely low-risk field sets are auto-applied. */}
-              <span className={'appr-badge ' + (x.section || x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
-                {x.section || x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
+                  section requests, major fields and photo uploads need HR
+                  approval; only genuinely low-risk field sets are auto-applied. */}
+              <span className={'appr-badge ' + (x.section || x.photo || x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
+                {x.section || x.photo || x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
               </span>
             </div>
-            <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
+            <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : x.photo ? 'Upload a new photo' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
           </button>
         ))}</div>
       </Section>
@@ -592,7 +778,26 @@ function NewRequest({
         {c.by === 'HR' && c.note && <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>These were set by HR during onboarding.</b> {c.note}</div></div>}
         {c.by !== 'HR' && c.note && <div className="info-b mb12"><Icon name="info" size={15} /><div>{c.note}</div></div>}
 
-        {sectionMode ? (
+        {photoMode ? (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 28, flexWrap: 'wrap', padding: '8px 0 4px' }}>
+              <PhotoThumb src={currentPhoto || null} label="Current photo" size={96} onOpen={setLightbox} />
+              <Icon name="right" size={20} style={{ color: '#94a3b8' }} />
+              <PhotoThumb src={photoData || pendingPhoto || null} label={photoData ? 'New photo · preview' : pendingPhoto ? 'Waiting for HR approval' : 'New photo'} size={96} onOpen={setLightbox} />
+              <div style={{ flex: 1, minWidth: 220 }}>
+                <div className="obw-photo-btn" role="button" tabIndex={0} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: photoBusy ? 'wait' : 'pointer', height: 34, padding: '0 12px', fontSize: 12 }}
+                  onClick={(e: SyntheticEvent) => { e.preventDefault(); if (photoBusy) return; const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.jpg,.jpeg,.png,image/jpeg,image/png'; inp.onchange = () => { const f = inp.files?.[0]; if (f) pickPhoto(f); }; inp.click(); }}
+                  onKeyDown={(e: ReactKeyboardEvent<HTMLDivElement>) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}>
+                  <Icon name={photoBusy ? 'refresh' : 'camera'} size={13} />{photoBusy ? 'Processing…' : photoData ? 'Choose a different photo' : 'Upload new photo'}
+                </div>
+                <div className="muted xs" style={{ marginTop: 6 }}>{photoName ? `Selected: ${photoName}` : 'JPG or PNG, up to 5 MB — compressed automatically'}</div>
+                {photoErr && <div className="warn mt8" style={{ color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {photoErr}</div>}
+                {pendingPhoto && !photoData && <div className="info-b mt12"><Icon name="clock" size={14} /><div>A photo is already waiting for HR approval. Submitting a new one replaces that pending request.</div></div>}
+              </div>
+            </div>
+            <PhotoLightbox src={lightbox} onClose={() => setLightbox(null)} />
+          </div>
+        ) : sectionMode ? (
           c.section === 'family'
             ? <FamilyEditor initial={familyRows || sectionInitial.family} setEntries={setFamilyRows} />
             : c.section === 'experience'
@@ -604,6 +809,12 @@ function NewRequest({
             {c.fields.map(x => {
               const s = vals[x.label] || {};
               const dmy = x.type === 'date';
+              // BUG_441 — inline error under the field; re-checked on blur.
+              const err = fieldErrs[x.label] || '';
+              const onBlur = (e: ReactFocusEvent<HTMLInputElement>) => {
+                const msg = s.on && e.target.value ? fieldError(x, e.target.value) : '';
+                setFieldErrs(prev => (prev[x.label] === msg ? prev : { ...prev, [x.label]: msg }));
+              };
               return (
                 <div key={x.label} className={'chg-row ' + (s.on ? 'on' : '')}>
                   <span className={'cbx ' + (s.on ? 'on' : '')} onClick={() => !x.lockNote && set(x.label, { on: !s.on })} style={{ cursor: x.lockNote ? 'not-allowed' : 'pointer' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
@@ -619,9 +830,17 @@ function NewRequest({
                           type={x.type === 'number' ? 'number' : 'text'}
                           value={s.v || ''}
                           placeholder={s.on ? (dmy ? 'dd/mm/yyyy' : 'New value') : '—'}
+                          aria-invalid={!!err}
+                          aria-describedby={err ? `ferr-${x.col}` : undefined}
+                          style={err ? { borderColor: '#dc2626' } : undefined}
                           onChange={e => set(x.label, { v: /IFSC|PAN Number/i.test(x.label) ? e.target.value.toUpperCase() : e.target.value })}
-                          onBlur={e => { if (dmy && e.target.value && !isoFromDMY(e.target.value)) toast('Enter the date as dd/mm/yyyy', 'red'); }}
+                          onBlur={onBlur}
                         />}
+                  {err && (
+                    <div id={`ferr-${x.col}`} role="alert" className="warn" style={{ gridColumn: '1 / -1', margin: '0 0 4px 34px', color: '#b91c1c', fontSize: 12 }}>
+                      <Icon name="alert" size={13} /> {err}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -631,12 +850,16 @@ function NewRequest({
       </Section>
 
       <Section title="3 · Supporting document"
-        sub={sectionMode
+        sub={photoMode
+          ? 'No proof needed — the photo itself is the request'
+          : sectionMode
           ? (c.doc?.text || 'Optional for this section')
           : docRequired
             ? `${c.doc?.text || 'Proof required'} — required for: ${picked.filter(x => x.major || c.doc?.requiredFor === 'any').map(x => x.label).join(', ') || '—'}`
             : 'Optional for the fields you picked'}>
-        {docId && docName ? (
+        {photoMode ? (
+          <div className="info-b"><Icon name="shield" size={15} /><div>HR compares the new photo with your current one before approving it. Nothing else is needed.</div></div>
+        ) : docId && docName ? (
           <div className="att" style={{ marginTop: 0 }}><Icon name="paperclip" size={14} /><a>{docName}</a><span className="muted xs">Uploaded</span><div className="f1" /><Btn small variant="ghost" icon="trash" onClick={() => { setDocId(null); setDocName(null); }} /></div>
         ) : (
           <div onClick={(e: any) => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.pdf,.jpg,.jpeg,.png'; inp.onchange = () => { const f = inp.files?.[0]; if (f) uploadProof(f); }; inp.click(); e.preventDefault(); }}>
@@ -644,7 +867,7 @@ function NewRequest({
           </div>
         )}
         {docErr && <div className="warn mt8" style={{ color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {docErr}</div>}
-        {docRequired && !docId && <div className="warn mt8" style={{ color: '#b45309', fontSize: 12 }}><Icon name="alert" size={13} /> Submit stays blocked until the required proof is uploaded.</div>}
+        {!photoMode && docRequired && !docId && <div className="warn mt8" style={{ color: '#b45309', fontSize: 12 }}><Icon name="alert" size={13} /> Submit stays blocked until the required proof is uploaded.</div>}
       </Section>
 
       <Section title="4 · Remarks for the reviewer">
@@ -655,7 +878,7 @@ function NewRequest({
       </Section>
 
       <div className="ffoot">
-        <span className="muted xs">{sectionMode ? <><b>Multi-entry section</b> · goes to HR for approval</> : <>{picked.length ? <><b>{picked.length}</b> field{picked.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> applied on approval</>}</>}</span>
+        <span className="muted xs">{photoMode ? <><b>Profile photo</b> · goes to HR for approval</> : sectionMode ? <><b>Multi-entry section</b> · goes to HR for approval</> : <>{picked.length ? <><b>{picked.length}</b> field{picked.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> applied on approval</>}</>}</span>
         <div className="row g8">
           <Btn onClick={onCancel}>Cancel</Btn>
           <Btn variant="primary" icon="send" disabled={!ok || submitting} onClick={submit}>
@@ -763,10 +986,17 @@ export default function UpdateRequestsPage() {
 
   // Normalize requests for display — read fieldLabel (human) and resolve
   // section-edit payloads into readable change rows.
+  // BUG_383 — missing values read "Not provided" (old AND new).
+  // BUG_404 — reviewer + decision date come from the API (reviewedBy / reviewedAt).
+  // BUG_445 — 'approved' (reviewer decision) and 'applied' (low-risk auto-apply)
+  // are different labels, so HR-approved requests list under "Approved".
   const norm = useMemo(() => reqs.map((r: any) => {
     const SECTION_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
+    const photo = isPhotoRequest(r);
     let changes: [string, string, string][] = [];
-    if (SECTION_KEYS.includes(String(r.fieldName))) {
+    if (photo) {
+      changes = [[r.fieldLabel || 'Profile Photo', r.oldValue || MISSING, r.newValue || MISSING]];
+    } else if (SECTION_KEYS.includes(String(r.fieldName))) {
       const parseEntries = (raw: any, label: string): [string, string, string][] => {
         try {
           const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -774,33 +1004,48 @@ export default function UpdateRequestsPage() {
           if (Array.isArray(entries) && entries.length) {
             return [[label, `${entries.length} entr${entries.length > 1 ? 'ies' : 'y'} on record`, entries.map((e: any) => e.name || e.title || e.company || '?').join(', ')]];
           }
-          return [[label, 'No entries on record', 'Submitted (see request)']];
-        } catch { return [[label, '—', '—']]; }
+          return [[label, MISSING, 'Submitted (see request)']];
+        } catch { return [[label, MISSING, MISSING]]; }
       };
       changes = parseEntries(r.newValue, r.fieldLabel || r.fieldName);
     } else {
-      changes = [[r.fieldLabel || r.fieldName, r.oldValue || 'Not provided', r.newValue || '—']];
+      changes = [[r.fieldLabel || r.fieldName, r.oldValue || MISSING, r.newValue || MISSING]];
     }
-    const s = r.status === 'applied' ? 'Auto-applied' : r.status === 'cancelled' ? 'Withdrawn' : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1);
+    const rawStatus = String(r.status || 'pending');
+    // BUG_445 — 'applied' means "auto-applied by the employee (no reviewer)".
+    // A reviewer-decided row (approverUserId set, e.g. a photo approved from the
+    // Photos tab) reads "Approved" whatever the stored status.
+    const effectiveStatus = rawStatus === 'applied' && (r.approverUserId || r.reviewedBy) ? 'approved' : rawStatus;
+    const s = STATUS_LABEL[effectiveStatus] || effectiveStatus.charAt(0).toUpperCase() + effectiveStatus.slice(1);
+    const reviewer = r.reviewedBy
+      ? (r.reviewedBy.name || `${r.reviewedBy.firstName || ''} ${r.reviewedBy.lastName || ''}`.trim() || r.reviewedBy.email || null)
+      : null;
     return {
       id: r.id,
-      cat: CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update',
+      cat: photo ? 'Profile Photo' : (CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update'),
       date: fmtDMY(r.requestedAt || r.createdAt),
       s,
-      major: r.currentTier > 0 || false,
+      major: photo || r.currentTier > 0 || false,
       changes,
+      isPhoto: photo,
+      photoOld: r.oldValue || null,
+      photoNew: r.newValue || null,
       doc: r.documentId || '',
       remarks: r.reason || r.remarks || '',
-      reviewer: r.reviewedBy ? `${r.reviewedBy.firstName || ''} ${r.reviewedBy.lastName || ''}`.trim() : null,
+      reviewer,
       comment: r.approverComments || r.comment || '',
+      decisionAt: r.reviewedAt ? fmtDMY(r.reviewedAt) : '',
       eff: r.appliedAt ? fmtDMY(r.appliedAt) : '',
       flow: r.flow || [],
     };
   }), [reqs]);
 
   const cnt = (s: string) => s === 'All' ? norm.length : norm.filter(r => r.s.toLowerCase() === s.toLowerCase()).length;
-  const list = norm.filter(r => tab === 'All' || r.s.toLowerCase() === tab.toLowerCase());
+  const photoItems = useMemo(() => norm.filter(r => r.isPhoto), [norm]);
+  const photoPendingCount = photoItems.filter(r => r.s === 'Pending').length + ((me?.avatarPending && !photoItems.some(r => r.s === 'Pending')) ? 1 : 0);
+  const list = tab === 'Photos' ? [] : norm.filter(r => tab === 'All' || r.s.toLowerCase() === tab.toLowerCase());
   const r = list[sel] || list[0];
+  const [lightbox, setLightbox] = useState<string | null>(null);
 
   if (loading) {
     return (
@@ -822,22 +1067,26 @@ export default function UpdateRequestsPage() {
     );
   }
 
+  const newRequestProps = {
+    cats, employeeId: me.id, documents,
+    currentPhoto: me.avatar || null,
+    pendingPhoto: me.avatarPending || null,
+    dateOfJoining: me.dateOfJoining,
+    initialCat: searchParams.get('cat'),
+    sectionInitial: {
+      family: Array.isArray(secMap.family?.dependents) ? secMap.family.dependents : [],
+      employers: Array.isArray(secMap.experience?.employers) ? secMap.experience.employers : [],
+      education: Array.isArray(secMap.experience?.education) ? secMap.experience.education : [],
+      documents: [],
+    },
+    onCancel: () => { setMode('list'); router.replace('/my-profile/update-requests'); },
+    onSubmitted: () => { setMode('list'); setRefreshKey(k => k + 1); router.replace('/my-profile/update-requests'); },
+  };
+
   return (
     <div className="content-in">
       {mode === 'new' ? (
-        <NewRequest
-          cats={cats}
-          employeeId={me.id}
-          documents={documents}
-          sectionInitial={{
-            family: Array.isArray(secMap.family?.dependents) ? secMap.family.dependents : [],
-            employers: Array.isArray(secMap.experience?.employers) ? secMap.experience.employers : [],
-            education: Array.isArray(secMap.experience?.education) ? secMap.experience.education : [],
-            documents: [],
-          }}
-          onCancel={() => { setMode('list'); router.replace('/my-profile/update-requests'); }}
-          onSubmitted={() => { setMode('list'); setRefreshKey(k => k + 1); router.replace('/my-profile/update-requests'); }}
-        />
+        <NewRequest {...newRequestProps} />
       ) : (
         <>
           <PageHeader icon="inbox" title="Update Requests"
@@ -850,16 +1099,27 @@ export default function UpdateRequestsPage() {
             <Icon name="shield" size={15} />
             <div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div>
           </div>
-          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Auto-applied', cnt('Auto-applied')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')], ['Withdrawn', cnt('Withdrawn')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
-          {!r ? (
+          {/* BUG_445 — reviewer-approved requests keep the status 'approved' and
+              list under "Approved"; only low-risk self-service changes are
+              "Auto-applied". BUG_411 — Photos tab with its own count. */}
+          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Photos', photoPendingCount], ['Auto-applied', cnt('Auto-applied')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')], ['Withdrawn', cnt('Withdrawn')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          {tab === 'Photos' ? (
+            <PhotosTab
+              me={me}
+              items={photoItems}
+              pendingCount={photoPendingCount}
+              onOpen={(src: string) => setLightbox(src)}
+              onNew={() => { setMode('new'); router.replace('/my-profile/update-requests?mode=new&cat=profile_photo'); }}
+            />
+          ) : !r ? (
             <Card><div className="empty-st">No requests here. Click &quot;New Request&quot; to ask HR to change your profile details.</div></Card>
           ) : (
             <div className="cols-split">
               <Card pad={false}>
-                <div>
+                <div style={{ maxHeight: 520, overflowY: 'auto' }}>
                   {list.map((q, i) => (
                     <div key={q.id || i} className={`my-req ${r === q ? 'on' : ''}`} onClick={() => setSel(i)} style={{ cursor: 'pointer' }}>
-                      <span className="ic-sq"><Icon name="edit" size={14} /></span>
+                      <span className="ic-sq"><Icon name={q.isPhoto ? 'camera' : 'edit'} size={14} /></span>
                       <div className="f1">
                         <div className="row jb"><b>{q.cat}</b><span className="muted xs">{q.date}</span></div>
                         <div className="row jb mt4">
@@ -873,20 +1133,41 @@ export default function UpdateRequestsPage() {
               </Card>
               <Card title={`${r.cat} change request`} sub={`${r.id} · raised ${r.date}`}
                 actions={<div className="row g6">{r.major && <span className="appr-badge"><Icon name="shield" size={10} />Requires HR approval</span>}<Status s={r.s} /></div>}>
-                <table className="diff">
-                  <thead><tr><th>Field</th><th>Value on record</th><th>Requested Value</th></tr></thead>
-                  <tbody>
-                    {r.changes.length > 0 ? r.changes.map((c: any, i: number) => (
-                      <tr key={i}><td className="strong">{c[0]}</td><td>{c[1]}</td><td className="new">{c[2]}</td></tr>
-                    )) : <tr><td colSpan={3} className="muted center">No field-level changes recorded.</td></tr>}
-                  </tbody>
-                </table>
+                {r.isPhoto ? (
+                  /* BUG_410 — old / new photo thumbnails, click to enlarge */
+                  <table className="diff">
+                    <thead><tr><th>Field</th><th>Value on record</th><th>Requested Value</th></tr></thead>
+                    <tbody>
+                      <tr>
+                        <td className="strong">Profile Photo</td>
+                        <td><PhotoThumb src={r.photoOld} label={r.photoOld ? 'Current photo' : 'No photo on record'} size={72} onOpen={setLightbox} /></td>
+                        <td className="new"><PhotoThumb src={r.photoNew} label={r.photoNew ? 'Submitted photo' : MISSING} size={72} onOpen={setLightbox} /></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="diff">
+                    <thead><tr><th>Field</th><th>Value on record</th><th>Requested Value</th></tr></thead>
+                    <tbody>
+                      {r.changes.length > 0 ? r.changes.map((c: [string, string, string], i: number) => (
+                        <tr key={i}><td className="strong">{c[0]}</td><td>{c[1]}</td><td className="new">{c[2]}</td></tr>
+                      )) : <tr><td colSpan={3} className="muted center">No field-level changes recorded.</td></tr>}
+                    </tbody>
+                  </table>
+                )}
                 {r.doc && <div className="att"><Icon name="paperclip" size={14} />Supporting document attached</div>}
                 <Section title="Your remarks"><div className="quote">{r.remarks || 'No remarks provided.'}</div></Section>
-                {r.reviewer && (
-                  <Section title="Reviewer response" right={r.eff && <span className="muted xs">Applied on <b>{r.eff}</b></span>}>
-                    <div className={`info-b ${r.s === 'Rejected' ? 'a' : 'g'}`}><Avatar name={r.reviewer} size={24} /><div><b>{r.reviewer}</b> · {r.s}<div>{r.comment}</div></div></div>
+                {/* BUG_404 — reviewer name + decision date (reviewedAt, else appliedAt) */}
+                {(r.reviewer || r.decisionAt) && (
+                  <Section title="Reviewer response" right={r.decisionAt && <span className="muted xs">Decision on <b>{r.decisionAt}</b>{r.s === 'Approved' && r.eff ? ` · applied ${r.eff}` : ''}</span>}>
+                    <div className={`info-b ${r.s === 'Rejected' ? 'a' : 'g'}`}>
+                      {r.reviewer && <Avatar name={r.reviewer} size={24} />}
+                      <div><b>{r.reviewer || 'System'}</b> · {r.s}<div>{r.comment || 'No comments recorded.'}</div></div>
+                    </div>
                   </Section>
+                )}
+                {r.s === 'Auto-applied' && !r.reviewer && (
+                  <div className="info-b g mt12"><Icon name="check" size={15} /><div><b>Auto-applied.</b> This was a low-risk change, so no reviewer decision was needed{r.eff ? ` — applied on ${r.eff}` : ''}.</div></div>
                 )}
                 <Section title="Approval progress">
                   <Timeline items={[
@@ -919,6 +1200,60 @@ export default function UpdateRequestsPage() {
           )}
         </>
       )}
+      <PhotoLightbox src={lightbox} onClose={() => setLightbox(null)} />
+    </div>
+  );
+}
+
+// ─── BUG_411 — ESS Photos tab: pending photo vs current + every photo request ──
+type PhotoRequestItem = { id?: string; photoOld?: string | null; photoNew?: string | null; date?: string; s?: string; reviewer?: string | null; decisionAt?: string; comment?: string };
+type PhotosTabProps = {
+  me: { avatar?: string | null; avatarPending?: string | null; avatarPendingAt?: string | null };
+  items: PhotoRequestItem[]; pendingCount: number; onOpen: (src: string) => void; onNew: () => void;
+};
+function PhotosTab({ me, items, pendingCount, onOpen, onNew }: PhotosTabProps) {
+  const current = me?.avatar || null;
+  const pending = me?.avatarPending || null;
+  return (
+    <div style={{ display: 'grid', gap: 14 }}>
+      <Card title="Your profile photo" sub="A new photo is visible to others only after HR approves it">
+        {pending ? (
+          <div className="info-b a mb12"><Icon name="clock" size={15} /><div><b>A new photo is waiting for HR approval.</b> It is visible to you but not to others until approved.</div></div>
+        ) : (
+          <div className="info-b mb12"><Icon name="info" size={15} /><div>No photo is waiting for approval. Your current photo is the one everyone sees.</div></div>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 28, flexWrap: 'wrap' }}>
+          <PhotoThumb src={current} label="Current photo" size={96} onOpen={onOpen} />
+          {pending && <Icon name="right" size={20} style={{ color: '#94a3b8' }} />}
+          {pending && <PhotoThumb src={pending} label={me?.avatarPendingAt ? `Submitted ${fmtDMY(me.avatarPendingAt)}` : 'Waiting for HR approval'} size={96} onOpen={onOpen} />}
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <Btn variant="primary" icon="camera" onClick={onNew}>Request a new photo</Btn>
+          </div>
+        </div>
+      </Card>
+      <Card pad={false} title="Photo requests" sub={`${items.length} photo request${items.length === 1 ? '' : 's'} · ${pendingCount} pending`}>
+        {items.length === 0 ? (
+          <div className="empty-st" style={{ padding: 24 }}>No photo requests yet. Use <b>Request a new photo</b> to submit one.</div>
+        ) : (
+          <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+            {items.map((q, i) => (
+              <div key={q.id || i} className="my-req" style={{ alignItems: 'center' }}>
+                <PhotoThumb src={q.photoOld} label="Current" size={44} onOpen={onOpen} />
+                <Icon name="right" size={16} style={{ color: '#94a3b8' }} />
+                <PhotoThumb src={q.photoNew} label="Submitted" size={44} onOpen={onOpen} />
+                <div className="f1">
+                  <div className="row jb"><b className="sm">Profile photo change</b><span className="muted xs">{q.date}</span></div>
+                  <div className="row jb mt4">
+                    <span className="muted xs mono">{q.id}</span>
+                    <Status s={q.s} />
+                  </div>
+                  {q.reviewer && <div className="muted xs mt4">Reviewed by {q.reviewer}{q.decisionAt ? ` on ${q.decisionAt}` : ''}{q.comment ? ` · ${q.comment}` : ''}</div>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

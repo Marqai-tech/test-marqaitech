@@ -20,7 +20,7 @@ import {
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
-function fmtDate(d: any): string {
+function fmtDate(d: string | Date | null | undefined): string {
   if (!d) return '—';
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
@@ -29,38 +29,56 @@ function fmtDate(d: any): string {
 
 type InviteState = 'not_invited' | 'invited' | 'active';
 
-function inviteStateOf(e: any): InviteState {
+/** Employee row as returned by /api/employees (only the keys this page reads). */
+type EmployeeRow = {
+  id: string; employeeId?: string; name?: string; firstName?: string; lastName?: string; avatar?: string | null;
+  department?: { name: string } | string; designation?: { title: string } | string; branch?: { name: string } | string;
+  dateOfJoining?: string | null; personalEmail?: string | null; email?: string | null;
+  credentialsStatus?: string | null; credentialsInvitedAt?: string | null; lifecycleStatus?: string | null;
+};
+
+function inviteStateOf(e: EmployeeRow): InviteState {
   const cs = String(e.credentialsStatus || 'not_invited');
   if (cs === 'active' || cs === 'inactive') return 'active';
   if (cs === 'invited') return 'invited';
   return 'not_invited';
 }
 
-function inviteBadge(s: InviteState, e: any) {
+function inviteBadge(s: InviteState, e: EmployeeRow) {
   if (e.lifecycleStatus === 'active' && s === 'active') return <Badge tone="green">Activated</Badge>;
   if (s === 'active') return <Badge tone="green">Accepted</Badge>;
   if (s === 'invited') return <Badge tone="blue">Sent</Badge>;
   return <Badge tone="gray">Not invited</Badge>;
 }
 
+/** The list API returns relations as objects; a few callers pass plain names. */
+const relName = (v: { name: string } | { title: string } | string | undefined): string =>
+  (typeof v === 'object' && v ? ('name' in v ? v.name : v.title) : v) || '—';
+
 export default function JoinersPage() {
-  const [emps, setEmps] = useState<any[]>([]);
+  const [emps, setEmps] = useState<EmployeeRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState(false);
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [refreshKey, setRefreshKey] = useState(0);
+  const [fetchedAt, setFetchedAt] = useState(0);
   const [window, setWindow] = useState<'upcoming' | 'recent' | 'all'>('upcoming');
+
+  // Re-fetch the list. `loading` flips here (an event handler), not
+  // synchronously inside the effect body — the initial state is already true.
+  const refresh = useCallback(() => { setLoading(true); setRefreshKey(k => k + 1); }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     fetch(apiUrl('/api/employees?limit=100&sort=dateOfJoining:desc'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
         const list = d.employees || d.data || d.items || [];
         setEmps(list);
+        // Reference time for the Upcoming / Last-30-days windows.
+        setFetchedAt(Date.now());
       })
       .catch(() => { if (!cancelled) setEmps([]); })
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -68,8 +86,8 @@ export default function JoinersPage() {
   }, [refreshKey]);
 
   const joiners = useMemo(() => {
-    const now = Date.now();
-    const mapped = emps.map((e: any) => {
+    const now = fetchedAt || 0;
+    const mapped = emps.map((e) => {
       const name = e.name || `${e.firstName || ''} ${e.lastName || ''}`.trim() || '—';
       const dojMs = e.dateOfJoining ? new Date(e.dateOfJoining).getTime() : NaN;
       return {
@@ -77,11 +95,11 @@ export default function JoinersPage() {
         empCode: e.employeeId || '—',
         name,
         photo: e.avatar || null,
-        dept: e.department?.name || e.department || '—',
-        desig: e.designation?.title || e.designation || '—',
+        dept: relName(e.department),
+        desig: relName(e.designation),
         dojMs,
         doj: fmtDate(e.dateOfJoining),
-        branch: e.branch?.name || e.branch || '—',
+        branch: relName(e.branch),
         personal: e.personalEmail || e.email || '—',
         official: e.email || '—',
         state: inviteStateOf(e),
@@ -99,7 +117,7 @@ export default function JoinersPage() {
       return list.length > 0 ? list : withDoj.slice(0, 8);
     }
     return withDoj.length > 0 ? withDoj : mapped.slice(0, 8);
-  }, [emps, window]);
+  }, [emps, window, fetchedAt]);
 
   const stats = useMemo(() => ({
     total: joiners.length,
@@ -134,9 +152,9 @@ export default function JoinersPage() {
       if (sum.succeeded > 0) {
         toast(`${d.message || `Invites sent to ${sum.succeeded} joiner(s)`}`, 'green');
         setSel(new Set());
-        setRefreshKey(k => k + 1);
+        refresh();
       } else {
-        const firstErr = (d.results || []).find((r: any) => r.error)?.error;
+        const firstErr = (d.results || []).find((r: { error?: string }) => r.error)?.error;
         toast(firstErr || d.error || 'No invites could be sent', 'red');
       }
     } catch {
@@ -144,7 +162,7 @@ export default function JoinersPage() {
     } finally {
       setBusyIds(new Set());
     }
-  }, []);
+  }, [refresh]);
 
   const sendSelected = () => {
     setPreview(false);
@@ -159,7 +177,7 @@ export default function JoinersPage() {
       <PageHeader icon="send" title="New Joiners & Invites"
         sub="Send invitation emails with ESS login details to new joiners — statuses, resend and onboarding access in one place"
         actions={<>
-          <Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn>
+          <Btn icon="refresh" onClick={refresh}>Refresh</Btn>
           <Btn variant="primary" icon="send" disabled={!sel.size} onClick={() => setPreview(true)}>
             Send Invites{sel.size ? ` (${sel.size})` : ''}
           </Btn>
@@ -251,9 +269,9 @@ export default function JoinersPage() {
             sub="Per the Access & Invitation settings on Employee Settings">
             <dl className="mini" style={{ marginTop: 0 }}>
               <dt>Login account</dt><dd>Created with a policy-compliant temporary password</dd>
-              <dt>Email</dt><dd>Branded welcome email with ESS login details</dd>
+              <dt>Email</dt><dd>Invitation sent to the login email (personal email first) with onboarding link + temporary password</dd>
               <dt>Onboarding</dt><dd>Joiner completes their profile, then HR approves</dd>
-              <dt>After approval</dt><dd>HR flag 0 → 1 · full ESS access enabled</dd>
+              <dt>After approval</dt><dd>Marked for activation (not activated → activated) · full ESS access enabled</dd>
               <dt>Status</dt><dd>Not invited → Sent → Accepted → Activated</dd>
             </dl>
             <div className="info-b mt12">

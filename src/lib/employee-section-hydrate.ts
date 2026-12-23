@@ -150,8 +150,9 @@ export function flattenSectionData(sectionKey: string, data: AnyRec): AnyRec {
       const employers: AnyRec[] = Array.isArray(data.employers) ? data.employers.filter((r: AnyRec) => str(r?.company)) : [];
       if (employers.length > 0) {
         // Most recent employer = the one with the latest joinDate that is not current.
-        const dated = employers
-          .map((r) => ({ ...r, _j: r.joinDate ? new Date(String(r.joinDate)).getTime() : 0 }))
+        // (Explicit AnyRec[] — spreading an `any` row otherwise widens to `{ _j: number }`.)
+        const dated: AnyRec[] = employers
+          .map((r: AnyRec) => ({ ...r, _j: r.joinDate ? new Date(String(r.joinDate)).getTime() : 0 }))
           .sort((a, b) => b._j - a._j);
         const latest = dated[0];
         const lc = str(latest.company); if (lc) out.previousCompany = lc;

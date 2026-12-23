@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 // §8 — GET all versions of an employee's documents (with version history)
@@ -40,6 +39,31 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     const leanUrl = (u: string | null | undefined): string =>
       u && !u.startsWith('data:') ? u : '';
 
+    // BUG_423 — the version history must show WHO uploaded each file. Rows
+    // created by the ESS wizard carry uploadedById but not always a name, so
+    // resolve the display name from the User row as a fallback.
+    const uploaderIds = Array.from(
+      new Set(
+        documents.flatMap((d) =>
+          [d.uploadedById, ...d.versions.map((v) => v.uploadedById)],
+        ).filter((id): id is string => !!id),
+      ),
+    );
+    let uploaderNames = new Map<string, string>();
+    if (uploaderIds.length > 0) {
+      try {
+        const users = await db.user.findMany({
+          where: { id: { in: uploaderIds } },
+          select: { id: true, name: true, email: true },
+        });
+        uploaderNames = new Map(users.map((u) => [u.id, u.name || u.email]));
+      } catch {
+        // non-fatal — fall back to the stored uploadedByName
+      }
+    }
+    const uploaderName = (version: { uploadedById: string | null; uploadedByName?: string | null }) =>
+      version.uploadedByName || uploaderNames.get(version.uploadedById || '') || null;
+
     return NextResponse.json({
       documents: documents.map((d) => ({
         id: d.id,
@@ -51,6 +75,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         status: d.status,
         uploadedAt: d.uploadedAt,
         uploadedById: d.uploadedById,
+        uploadedByName: uploaderName(d),
         currentVersion: d.versions.find((v) => v.status === 'active') || d.versions[0] || null,
         versions: d.versions.map((v) => ({
           id: v.id,
@@ -62,7 +87,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
           fileSize: v.fileSize,
           fileHash: v.fileHash,
           uploadedById: v.uploadedById,
-          uploadedByName: v.uploadedByName,
+          uploadedByName: uploaderName(v),
           status: v.status,
           remarks: v.remarks,
           supersededAt: v.supersededAt,

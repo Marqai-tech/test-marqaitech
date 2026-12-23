@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 /**
  * My Profile (ESS) — rebuilt for the bug sheet 368-378:
@@ -28,7 +29,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
+  Icon, Badge, Btn, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
@@ -328,7 +329,7 @@ export default function MyProfilePage() {
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
         {tab === 'Documents' && <DocumentsTab documents={documents} />}
         {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} />}
-        {tab === 'Assets' && <AssetsTab me={me} />}
+        {tab === 'Assets' && <AssetsTab />}
       </div>
     </div>
     </EssAccessGate>
@@ -487,7 +488,8 @@ function PersonalTab({ me, personalSec, setEdit }: any) {
           ['Marital status', dashify(me.maritalStatus || personalSec?.maritalStatus), 'hr'],
           ['Nationality', dashify(me.nationality || personalSec?.nationality), 'hr'],
           ['Religion', dashify(me.religion || personalSec?.religion)],
-          ['Blood group', dashify(me.bloodGroup)],
+          // BUG_378 — fall back to the onboarding Personal section when the column is empty
+          ['Blood group', dashify(me.bloodGroup || personalSec?.bloodGroup)],
         ]} />
         <PS icon="users" title="Additional details" onEdit={() => setEdit('Personal details')} fields={[
           ['Father / Husband name', dashify(me.fatherName || personalSec?.fatherName)],
@@ -524,9 +526,13 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
           ['Work mode', me.workMode ? me.workMode.charAt(0).toUpperCase() + me.workMode.slice(1) : dash, 'lock'],
           ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
           ['Work location', branch, 'lock'],
+          ['Company / Legal Entity', me.company?.name || (Array.isArray(mappings) && mappings.length ? (mappings.find((m: { isPrimary?: boolean }) => m.isPrimary) || mappings[0])?.company?.name : dash) || dash, 'lock'],
+          // BUG_368/453 — Add-Employee fields HR set (raw columns)
+          ['Skill', me.skill || dash, 'lock'],
+          ['Employee Sub Type', me.employeeSubType || dash, 'lock'],
           ['Grade', me.grade || dash, 'lock'],
           ['Reporting manager', mgr, 'lock'],
-          ['Notice period', me.noticePeriodDays ? `${me.noticePeriodDays} days` : dash, 'lock'],
+          ['Notice period', me.noticePeriodDays ? String(me.noticePeriodDays) + ' days' : dash, 'lock'],
         ]} />
         {/* BUG_370 — tenure, probation and contract */}
         <PS icon="clock" title="Tenure, Probation & Contract" locked fields={[
@@ -847,7 +853,7 @@ function PoliciesTab({ policies, me }: any) {
   );
 }
 
-function AssetsTab({ me }: any) {
+function AssetsTab() {
   return (
     <div className="pf-grid">
       <div className="ps">

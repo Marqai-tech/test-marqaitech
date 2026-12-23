@@ -19,6 +19,9 @@ import {
   type ProbationNoticeSection, type AccessPermissionsSection, type LoginSecuritySection,
   type OnboardingSeparationSection, ACCESS_ROLES, ACCESS_ACTS, ACCESS_MODS,
 } from '@/lib/employee-module-defaults'
+// BUG_436 — ONE list of employment types for Add Employee and the series
+// "Applies To" picker (pure module — safe to import from a client component).
+import { EMPLOYMENT_TYPE_OPTIONS } from '@/lib/employee-module-rules'
 
 /* ── shared prop types ── */
 export interface DeptInfo { id: string; name: string; code: string | null }
@@ -34,8 +37,8 @@ export interface CustomFieldRow {
   requiredAtCreation: boolean; employeeCanEdit: boolean; helpText?: string | null; displayOrder: number;
 }
 export interface SectionCtx {
-  sections: Record<string, any>
-  upd: (key: string, value: any) => void
+  sections: Record<string, unknown>
+  upd: (key: string, value: unknown) => void
   departments: DeptInfo[]
   series: SeriesRow[]
   setSeries: (s: SeriesRow[]) => void
@@ -58,7 +61,7 @@ export function buildCode(c: { prefix: string; sep: string; digits: number; suff
 function seriesFormat(s: { prefix: string; suffix: string | null; digits: number; separator: string; includeDepartmentCode: boolean }) {
   return [s.prefix, s.includeDepartmentCode ? 'DEPT' : null, '#'.repeat(s.digits), s.suffix || null].filter(Boolean).join(s.separator)
 }
-function seriesLastIssued(s: SeriesRow, departments: DeptInfo[]) {
+function seriesLastIssued(s: SeriesRow) {
   if (s.includeDepartmentCode) return [s.prefix, 'DEPT', pad(s.lastIssuedNumber, s.digits), s.suffix || null].filter(Boolean).join(s.separator)
   return [s.prefix, pad(s.lastIssuedNumber, s.digits), s.suffix || null].filter(Boolean).join(s.separator)
 }
@@ -66,7 +69,7 @@ function seriesLastIssued(s: SeriesRow, departments: DeptInfo[]) {
 /* ════════════════ Employee Code ════════════════ */
 export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   const c = ctx.sections.employee_code as EmployeeCodeSection
-  const u = (k: keyof EmployeeCodeSection, v: any) => ctx.upd('employee_code', { ...c, [k]: v })
+  const u = (k: keyof EmployeeCodeSection, v: unknown) => ctx.upd('employee_code', { ...c, [k]: v })
   const departments = ctx.departments
   const dcode = deptCodeOf(c.dept, departments)
   // BUG_343: the "Live preview · next code" must continue from the LAST ISSUED
@@ -82,7 +85,8 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   const tooLong = String(c.start).length > c.digits
 
   const build = (n: number) => buildCode(c, c.dept, n, departments)
-  const Parts = ({ n }: { n: number }) => {
+  // Render helper (a plain function, not a component created during render).
+  const parts = (n: number) => {
     const p: Array<[string, string]> = [
       [c.prefix, 'seg-pre'],
       ...(c.incDept ? [[dcode, 'seg-dep'] as [string, string]] : []),
@@ -111,29 +115,58 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   }
   const saveSeries = async () => {
     if (!sd.name.trim() || !sd.prefix.trim()) { toast.error('Series Name and Prefix are required'); return }
-    // BUG_433 — a blank / smaller Last Issued Number used to silently reset the
-    // counter to 0 (TECH-078 preview became TECH-003). The counter can only
-    // move forward when editing an existing series.
+    // BUG_433 — the counter can only move forward, and never below a code that
+    // already exists: the server also checks, but the drawer must explain it
+    // BEFORE the request. Compare against the highest running number an
+    // existing employee code already carries for this prefix (read-only peek).
     const parsedLast = parseInt(sd.lastIssuedNumber, 10)
-    if (sdEdit && (!Number.isFinite(parsedLast) || parsedLast < (sdEdit.lastIssuedNumber || 0))) {
+    if (sdEdit && !Number.isFinite(parsedLast)) { toast.error('Last Issued Number must be a number'); return }
+    if (sdEdit && parsedLast < (sdEdit.lastIssuedNumber || 0)) {
       toast.error(`Last Issued Number must stay at ${sdEdit.lastIssuedNumber || 0} or higher — the counter never goes backwards (duplicate-ID protection)`)
       return
     }
+    const newPrefix = sd.prefix.trim().toUpperCase()
+    if (sdEdit || parsedLast > 0) {
+      try {
+        const res = await fetch(`/api/employee-module/series?highestFor=${encodeURIComponent(newPrefix)}&sep=${encodeURIComponent(sd.separator || '-')}`, { headers: getAuthHeaders() })
+        const d = await res.json().catch(() => ({}))
+        const maxIssued = Number(d?.maxIssuedNumber) || 0
+        const floor = Math.max(sdEdit?.lastIssuedNumber || 0, maxIssued)
+        // A new series may sit above the issued codes through its Starting
+        // Number as well; an edited series is judged on its counter alone.
+        const covered = sdEdit ? parsedLast : Math.max(parsedLast, (parseInt(sd.startNumber, 10) || 1) - 1)
+        if (covered < floor) {
+          toast.error(`Employee codes with prefix "${newPrefix}" already exist up to running number ${maxIssued}. Last Issued Number${sdEdit ? '' : ' or Starting Number'} must stay above ${maxIssued} (duplicate-ID protection)`)
+          return
+        }
+      } catch { /* the server guard still applies */ }
+    }
+    // BUG_433 — changing the counter or the reset policy re-issues numbers:
+    // confirm before saving so it is never done by accident.
+    if (sdEdit && (parsedLast !== (sdEdit.lastIssuedNumber || 0) || sd.resetPolicy !== sdEdit.resetPolicy)) {
+      const ok = confirm(
+        `Change the running counter of series "${sdEdit.name}"?\n\n` +
+        `Last Issued Number: ${sdEdit.lastIssuedNumber || 0} → ${parsedLast}\n` +
+        `Reset Policy: ${sdEdit.resetPolicy} → ${sd.resetPolicy}\n\n` +
+        `New employee IDs continue from the new counter. Existing codes are never re-issued.`
+      )
+      if (!ok) return
+    }
     setSdBusy(true)
     try {
-      const payload = { name: sd.name.trim(), prefix: sd.prefix.trim().toUpperCase(), startNumber: parseInt(sd.startNumber) || 1, digits: sd.digits, suffix: sd.suffix.trim().toUpperCase(), separator: sd.separator, includeDepartmentCode: sd.includeDepartmentCode, appliesTo: sd.appliesTo, scope: sd.scope, resetPolicy: sd.resetPolicy, allowManual: sd.allowManual, lastIssuedNumber: Number.isFinite(parsedLast) ? parsedLast : 0 }
+      const payload = { name: sd.name.trim(), prefix: newPrefix, startNumber: parseInt(sd.startNumber) || 1, digits: sd.digits, suffix: sd.suffix.trim().toUpperCase(), separator: sd.separator, includeDepartmentCode: sd.includeDepartmentCode, appliesTo: sd.appliesTo, scope: sd.scope, resetPolicy: sd.resetPolicy, allowManual: sd.allowManual, lastIssuedNumber: Number.isFinite(parsedLast) ? parsedLast : 0 }
       const res = await fetch(sdEdit ? `/api/employee-module/series/${sdEdit.id}` : '/api/employee-module/series', {
         method: sdEdit ? 'PUT' : 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || 'Failed')
       ctx.setSeries(sdEdit ? ctx.series.map(s => s.id === data.series.id ? data.series : s) : [...ctx.series, data.series])
-      // BUG_434 — make the save flow unambiguous: the series is persisted
-      // right here (the page-level "Save Changes" applies only to the other
-      // settings sections, and stays disabled while there is nothing to save).
-      toast.success(sdEdit ? `Series "${data.series.name}" updated and saved — no page-level Save Changes needed` : `Series "${data.series.name}" added and saved — no page-level Save Changes needed`)
+      // BUG_434 — the series row is persisted right here; the page-level "Save
+      // Changes" now lights up (Employee Code marked unsaved) so HR can also
+      // persist the format panel, and never sees a dead "Nothing to save" button.
+      toast.success(sdEdit ? `Series "${data.series.name}" updated and saved — use Save Changes for the code format panel` : `Series "${data.series.name}" added and saved — use Save Changes for the code format panel`)
       setSdOpen(false)
-    } catch (e: any) { toast.error(e.message || 'Failed to save series') } finally { setSdBusy(false) }
+    } catch (e) { toast.error((e as Error).message || 'Failed to save series') } finally { setSdBusy(false) }
   }
   const deleteSeries = async (row: SeriesRow) => {
     if (!confirm(`Delete series "${row.name}"?`)) return
@@ -144,14 +177,14 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
       ctx.setSeries(ctx.series.filter(s => s.id !== row.id))
       toast.success(`Series "${row.name}" deleted`)
       setSdOpen(false)
-    } catch (e: any) { toast.error(e.message || 'Failed to delete series') }
+    } catch (e) { toast.error((e as Error).message || 'Failed to delete series') }
   }
 
   const seriesCols: Col[] = [
     { k: 0, h: 'Series', r: (r: SeriesRow[]) => <b>{r[0].name}</b> },
     { k: 1, h: 'Format', r: (r: SeriesRow[]) => <span className="mono">{seriesFormat(r[0])}</span> },
     { k: 2, h: 'Applies To', r: (r: SeriesRow[]) => r[0].appliesTo },
-    { k: 3, h: 'Last Issued', r: (r: SeriesRow[]) => <span className="mono">{seriesLastIssued(r[0], departments)}</span> },
+    { k: 3, h: 'Last Issued', r: (r: SeriesRow[]) => <span className="mono">{seriesLastIssued(r[0])}</span> },
     { k: 4, h: '', align: 'right' as const, r: (r: SeriesRow[]) => <div className="row g8 jr"><span style={{ cursor: 'pointer' }} onClick={() => openSeries(r[0])}><Icon name="edit" size={14} /></span></div> },
   ]
 
@@ -163,7 +196,7 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
             <Input value={c.prefix} maxLength={6} onChange={e => u('prefix', e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))} />
           </Field>
           <Field label="Separator" req hint="Placed between each segment">
-            <Seg mono value={c.sep} set={v => u('sep', v)} options={[['-', '–  Hyphen'], ['/', '/  Slash']] as any} />
+            <Seg mono value={c.sep} set={v => u('sep', v)} options={[['-', '–  Hyphen'], ['/', '/  Slash']]} />
           </Field>
         </Grid>
         <div className="fsec" style={{ marginTop: 18 }}>
@@ -208,7 +241,7 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
     </div>
     <div className="cprev">
       <div className="lab">Live preview · next code</div>
-      <div className="code-big"><Parts n={startN} /></div>
+      <div className="code-big">{parts(startN)}</div>
       <div className="seglegend">
         <span><i style={{ background: '#4ade80' }} />Prefix</span>
         {c.incDept && <span><i style={{ background: '#60a5fa' }} />Dept code</span>}
@@ -240,14 +273,23 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
           <Field label="Suffix"><Input value={sd.suffix} maxLength={6} placeholder="None" onChange={e => setSd({ ...sd, suffix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })} /></Field>
           <Field label="Starting Number" req><Input value={sd.startNumber} onChange={e => setSd({ ...sd, startNumber: e.target.value.replace(/\D/g, '') })} /></Field>
           <Field label="Number of Digits" req><Seg mono value={sd.digits} set={v => setSd({ ...sd, digits: v })} options={[3, 4, 5, 6]} /></Field>
-          <Field label="Separator" req><Seg mono value={sd.separator} set={v => setSd({ ...sd, separator: v })} options={[['-', 'Hyphen'], ['/', 'Slash']] as any} /></Field>
+          <Field label="Separator" req><Seg mono value={sd.separator} set={v => setSd({ ...sd, separator: v })} options={[['-', 'Hyphen'], ['/', 'Slash']]} /></Field>
           <Field label="Last Issued Number" hint="Counter of codes already issued"><Input value={sd.lastIssuedNumber} onChange={e => setSd({ ...sd, lastIssuedNumber: e.target.value.replace(/\D/g, '') })} /></Field>
         </Grid>
         <Grid cols={2}>
-          {/* BUG_436 — every employment type Add Employee offers must be targetable:
-              Permanent / Casual / Apprentice / Trainee / Consultant were missing.
-              Types without a dedicated series keep falling back to Default. */}
-          <Field label="Applies To" req hint="Types without their own series automatically use the Default series. 'All employees' series are reserved — avoid them to prevent overlaps"><Select options={['All employees', 'Full-time, Part-time', 'Full-time', 'Part-time', 'Probation', 'Contract', 'Intern', 'Permanent', 'Casual', 'Apprentice', 'Trainee', 'Consultant']} value={sd.appliesTo} onChange={e => setSd({ ...sd, appliesTo: e.target.value })} /></Field>
+          {/* BUG_436 — the SAME employment-type list the Add Employee form
+              offers drives the series Applies To picker (shared constant), so
+              every type HR can select for a joiner can be targeted by a series.
+              Types without a dedicated series fall back to Default. A legacy
+              stored value (e.g. "Full-time, Part-time") stays selectable so it
+              still displays and saves. */}
+          <Field label="Applies To" req hint="Types without their own series automatically use the Default series; 'All employees' is the fallback for types with no dedicated series">
+            <Select
+              options={EMPLOYMENT_TYPE_OPTIONS.includes(sd.appliesTo as (typeof EMPLOYMENT_TYPE_OPTIONS)[number]) ? [...EMPLOYMENT_TYPE_OPTIONS] : [sd.appliesTo, ...EMPLOYMENT_TYPE_OPTIONS]}
+              value={sd.appliesTo}
+              onChange={e => setSd({ ...sd, appliesTo: e.target.value })}
+            />
+          </Field>
           <Field label="Sequence Scope" req><Select options={['Per company', 'Per department', 'Global (all companies)']} value={sd.scope} onChange={e => setSd({ ...sd, scope: e.target.value })} /></Field>
           <Field label="Reset Policy" req><Select options={['Never', 'Yearly', 'Fiscal year']} value={sd.resetPolicy} onChange={e => setSd({ ...sd, resetPolicy: e.target.value })} /></Field>
         </Grid>
@@ -266,7 +308,7 @@ export function ProfileFieldsCfg({ ctx, onAddCustomField }: { ctx: SectionCtx; o
   const [sec, setSec] = useState('Basic Details')
   const all = Object.values(d.sections).flat()
 
-  const up = (i: number, k: keyof ProfileField, v: any) => ctx.upd('profile_fields', {
+  const up = (i: number, k: keyof ProfileField, v: unknown) => ctx.upd('profile_fields', {
     ...d,
     sections: {
       ...d.sections,
@@ -359,13 +401,13 @@ export function ProfileFieldsCfg({ ctx, onAddCustomField }: { ctx: SectionCtx; o
 /* ════════════════ Probation & Notice ════════════════ */
 export function ProbationNoticeCfg({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.probation_notice as ProbationNoticeSection
-  const u = (k: keyof ProbationNoticeSection, v: any) => ctx.upd('probation_notice', { ...d, [k]: v })
-  const upRow = (i: number, k: keyof ProbationNoticeSection['noticeRows'][0], v: any) => u('noticeRows', d.noticeRows.map((r, j) => j === i ? { ...r, [k]: v } : r))
+  const u = (k: keyof ProbationNoticeSection, v: unknown) => ctx.upd('probation_notice', { ...d, [k]: v })
+  const upRow = (i: number, k: keyof ProbationNoticeSection['noticeRows'][0], v: unknown) => u('noticeRows', d.noticeRows.map((r, j) => j === i ? { ...r, [k]: v } : r))
   return <>
     <Card title="Probation" actions={<Sw on={d.probEnabled} set={v => u('probEnabled', v)} />}>
       <div className={d.probEnabled ? '' : 'dis'}>
         <Grid cols={3}>
-          <Field label="Default Probation Period" req><Seg mono value={d.months} set={v => u('months', v)} options={[3, 6, 9, 12].map(m => [m, m + 'm'] as any)} /></Field>
+          <Field label="Default Probation Period" req><Seg mono value={d.months} set={v => u('months', v)} options={[3, 6, 9, 12].map(m => [m, m + 'm'] as unknown as [string, string])} /></Field>
           <Field label="Maximum Extensions" req><Select options={['0', '1', '2']} value={d.maxExtensions} onChange={e => u('maxExtensions', e.target.value)} /></Field>
           <Field label="Extension Duration" req><Select options={['1 month', '2 months', '3 months']} value={d.extDuration} onChange={e => u('extDuration', e.target.value)} /></Field>
           <Field label="Review Reminder (days before end)" req><Input type="number" value={d.reviewReminder} onChange={e => u('reviewReminder', +e.target.value)} /></Field>
@@ -386,11 +428,11 @@ export function ProbationNoticeCfg({ ctx }: { ctx: SectionCtx }) {
     <Card title="Notice Period by Employee Type" sub="Days · Mandatory for every type" pad={false}>
       <Table
         cols={[
-          { k: 'type', h: 'Employee Type', r: (r: any) => <b>{r.type}</b> },
-          { k: 'probationMonths', h: 'Probation (months)', r: (r: any) => <input className="inp mini-in" type="number" value={r.probationMonths} onChange={e => upRow(d.noticeRows.indexOf(r), 'probationMonths', +e.target.value)} /> },
-          { k: 'noticeInProbation', h: 'Notice in Probation *', r: (r: any) => <input className="inp mini-in" type="number" value={r.noticeInProbation} onChange={e => upRow(d.noticeRows.indexOf(r), 'noticeInProbation', +e.target.value)} /> },
-          { k: 'noticeAfter', h: 'Notice after Confirmation *', r: (r: any) => <input className="inp mini-in" type="number" value={r.noticeAfter} onChange={e => upRow(d.noticeRows.indexOf(r), 'noticeAfter', +e.target.value)} /> },
-          { k: 'managersNotice', h: 'Managers & above *', r: (r: any) => <input className="inp mini-in" type="number" value={r.managersNotice} onChange={e => upRow(d.noticeRows.indexOf(r), 'managersNotice', +e.target.value)} /> },
+          { k: 'type', h: 'Employee Type', r: (r) => <b>{r.type}</b> },
+          { k: 'probationMonths', h: 'Probation (months)', r: (r) => <input className="inp mini-in" type="number" value={r.probationMonths} onChange={e => upRow(d.noticeRows.indexOf(r), 'probationMonths', +e.target.value)} /> },
+          { k: 'noticeInProbation', h: 'Notice in Probation *', r: (r) => <input className="inp mini-in" type="number" value={r.noticeInProbation} onChange={e => upRow(d.noticeRows.indexOf(r), 'noticeInProbation', +e.target.value)} /> },
+          { k: 'noticeAfter', h: 'Notice after Confirmation *', r: (r) => <input className="inp mini-in" type="number" value={r.noticeAfter} onChange={e => upRow(d.noticeRows.indexOf(r), 'noticeAfter', +e.target.value)} /> },
+          { k: 'managersNotice', h: 'Managers & above *', r: (r) => <input className="inp mini-in" type="number" value={r.managersNotice} onChange={e => upRow(d.noticeRows.indexOf(r), 'managersNotice', +e.target.value)} /> },
         ]}
         rows={d.noticeRows}
       />
@@ -407,7 +449,7 @@ export function ProbationNoticeCfg({ ctx }: { ctx: SectionCtx }) {
 /* ════════════════ Access & Permissions ════════════════ */
 export function AccessPermCfg({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.access_permissions as AccessPermissionsSection
-  const u = (k: keyof AccessPermissionsSection, v: any) => ctx.upd('access_permissions', { ...d, [k]: v })
+  const u = (k: keyof AccessPermissionsSection, v: unknown) => ctx.upd('access_permissions', { ...d, [k]: v })
   const [role, setRole] = useState(1)
   const tog = (i: number, j: number) => u('matrix', d.matrix.map((g, r) => r !== role ? g : g.map((row, a) => a !== i ? row : row.map((v, b) => b !== j || v === -1 ? v : v ? 0 : 1))))
   return <>
@@ -440,7 +482,7 @@ export function AccessPermCfg({ ctx }: { ctx: SectionCtx }) {
           ))}
         </tbody>
       </table></div>
-      {role === 0 && <div style={{ marginTop: 12 }}><Note tone="a" icon="lock">Tenant Admin always has full access and can't be edited.</Note></div>}
+      {role === 0 && <div style={{ marginTop: 12 }}><Note tone="a" icon="lock">Tenant Admin always has full access and can&apos;t be edited.</Note></div>}
     </Card>
     <Card title="Data Scope">
       <Grid cols={3}>
@@ -459,7 +501,7 @@ export function AccessPermCfg({ ctx }: { ctx: SectionCtx }) {
 /* ════════════════ Login & Security ════════════════ */
 export function LoginSecurityCfg({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.login_security as LoginSecuritySection
-  const u = (k: keyof LoginSecuritySection, v: any) => ctx.upd('login_security', { ...d, [k]: v })
+  const u = (k: keyof LoginSecuritySection, v: unknown) => ctx.upd('login_security', { ...d, [k]: v })
   const score = Math.min(5, Math.floor((d.minLen - 6) / 2) + d.mustContain.length)
   return <div className="cols-2">
     <Card title="Password Policy">
@@ -498,8 +540,9 @@ export function LoginSecurityCfg({ ctx }: { ctx: SectionCtx }) {
 /* ════════════════ Onboarding & Separation ════════════════ */
 export function OnbSepCfg({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.onboarding_separation as OnboardingSeparationSection
-  const u = (k: keyof OnboardingSeparationSection, v: any) => ctx.upd('onboarding_separation', { ...d, [k]: v })
-  const Flow = ({ list, keyName, tone }: { list: OnboardingSeparationSection['onboarding']; keyName: 'onboarding' | 'separation'; tone?: string }) => (
+  const u = (k: keyof OnboardingSeparationSection, v: unknown) => ctx.upd('onboarding_separation', { ...d, [k]: v })
+  // Render helper (a plain function, not a component created during render).
+  const flow = ({ list, keyName, tone }: { list: OnboardingSeparationSection['onboarding']; keyName: 'onboarding' | 'separation'; tone?: string }) => (
     <div className="flow">
       {list.map((s, i) => (
         <div key={s.name} className={`fstep ${s.enabled ? '' : 'off'} ${tone || ''}`}>
@@ -518,10 +561,10 @@ export function OnbSepCfg({ ctx }: { ctx: SectionCtx }) {
   return <>
     <div className="cols-2">
       <Card title={<span className="row g8"><Icon name="userPlus" size={16} />Onboarding Checklist</span>} sub="Steps run automatically from offer accept" pad>
-        <Flow list={d.onboarding} keyName="onboarding" />
+        {flow({ list: d.onboarding, keyName: 'onboarding' })}
       </Card>
       <Card title={<span className="row g8"><Icon name="logout" size={16} />Separation Checklist</span>} sub="Triggered on resignation / termination" pad>
-        <Flow list={d.separation} keyName="separation" tone="red" />
+        {flow({ list: d.separation, keyName: 'separation', tone: 'red' })}
       </Card>
     </div>
     <Card title="Rules">

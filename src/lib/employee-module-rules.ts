@@ -22,7 +22,6 @@
  * busted automatically whenever a section is saved through the config API.
  */
 
-import type { NextResponse } from 'next/server'
 import {
   SECTION_KEYS,
   SECTION_DEFAULTS,
@@ -60,7 +59,22 @@ export interface EmpModuleRules {
   mapCompany: MapCompanySection
 }
 
-type Db = Record<string, any>
+/**
+ * Minimal structural view of the Prisma models this module touches. Callers
+ * pass their real PrismaClient (structurally compatible — no casts needed at
+ * the call sites); the module itself stays free of generated-client imports so
+ * client components (Add Employee) can import the pure helpers it exports.
+ */
+type ModelDelegate<T> = {
+  findMany(args: unknown): Promise<T[]>
+  findUnique(args: unknown): Promise<T | null>
+  updateMany(args: unknown): Promise<{ count: number }>
+}
+type Db = {
+  employeeModuleSetting: Pick<ModelDelegate<{ section: string; value: string }>, 'findMany'>
+  employeeCodeSeries: ModelDelegate<SeriesRow>
+  employee: Pick<ModelDelegate<{ employeeId: string }>, 'findMany' | 'findUnique'>
+}
 
 const CACHE_TTL_MS = 60_000
 const cache = new Map<string, { at: number; rules: EmpModuleRules }>()
@@ -101,7 +115,7 @@ const RULES_KEY_OF: Record<SectionKey, keyof EmpModuleRules> = {
 function defaultsAsRules(): EmpModuleRules {
   const out = {} as EmpModuleRules
   for (const key of SECTION_KEYS) {
-    ;(out as Record<string, unknown>)[RULES_KEY_OF[key]] = (SECTION_DEFAULTS as Record<string, unknown>)[key]
+    ;(out as unknown as Record<string, unknown>)[RULES_KEY_OF[key]] = (SECTION_DEFAULTS as Record<string, unknown>)[key]
   }
   return out
 }
@@ -129,7 +143,7 @@ export async function getEmpModuleRules(db: Db, tenantId?: string | null): Promi
         const inviteObj = merged as Record<string, unknown>
         inviteObj.sections = normalizeInviteSections(inviteObj.sections)
       }
-      ;(rules as Record<string, unknown>)[RULES_KEY_OF[key]] = merged
+      ;(rules as unknown as Record<string, unknown>)[RULES_KEY_OF[key]] = merged
     }
   } catch (e) {
     console.warn('[emp-rules] load failed, using defaults:', (e as Error)?.message)
@@ -248,13 +262,24 @@ export function generatePolicyPassword(sec: LoginSecuritySection): string {
 
 // ─── Employee code generation (Employee Code settings + series) ───────
 
+/**
+ * BUG_436 — the ONE list of employment types both the Add Employee form and
+ * the Employee Code series "Applies To" picker offer. A series can target
+ * any of the nine concrete types; 'All employees' is the wildcard every type
+ * matches (see pickSeries).
+ */
+export const EMPLOYMENT_TYPE_OPTIONS = [
+  'Permanent', 'Probation', 'Contract', 'Casual', 'Apprentice',
+  'Intern', 'Trainee', 'Consultant', 'Part-time', 'All employees',
+] as const
+
 export interface CodeGenResult {
   code: string
   seriesId: string | null
   seriesName: string | null
 }
 
-type SeriesRow = {
+export type SeriesRow = {
   id: string
   name: string
   prefix: string | null
@@ -269,6 +294,7 @@ type SeriesRow = {
   allowManual: boolean | null
   lastIssuedNumber: number | null
   lastIssuedCode: string | null
+  isActive?: boolean | null
 }
 
 function employmentTypeLabel(t?: string | null): string {
@@ -290,19 +316,38 @@ function employmentTypeLabel(t?: string | null): string {
   return 'Full-time'
 }
 
+/** True when a series' Applies To is the wildcard ("All employees" / "all"). */
+export function seriesAppliesToAll(appliesTo?: string | null): boolean {
+  const a = String(appliesTo || '').trim().toLowerCase()
+  return !a || a === 'all' || a === 'all employees' || a === 'any'
+}
+
+/** The concrete employment-type labels a series applies to (empty = wildcard). */
+export function seriesAppliesToTypes(appliesTo?: string | null): string[] {
+  if (seriesAppliesToAll(appliesTo)) return []
+  return String(appliesTo).split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)
+}
+
 /**
  * Pick the series row for an employment type: exact appliesTo match first
- * (a series may list several types comma-separated), then the "Default"
- * series, then the first row.
+ * (a series may list several types comma-separated — the normalised series
+ * label AND the raw type name are both tried so a 'Trainee' series matches a
+ * "Trainee" joiner even though the generator labels trainees as Intern), then
+ * an "All employees" series, then the "Default" series, then the first row.
  */
 export function pickSeries(rows: SeriesRow[], employmentType?: string | null): SeriesRow | null {
   if (!rows?.length) return null
-  const label = employmentTypeLabel(employmentType)
+  const rawType = String(employmentType || '').trim().toLowerCase()
+  const label = employmentTypeLabel(employmentType).toLowerCase()
+  const active = (s: SeriesRow) => s.isActive !== false
   const byType = rows.find(s => {
-    const applies = String(s.appliesTo || '').toLowerCase()
-    return applies && applies !== 'all' && applies.split(',').map(x => x.trim()).includes(label.toLowerCase())
+    if (!active(s)) return false
+    const applies = seriesAppliesToTypes(s.appliesTo)
+    return applies.length > 0 && (applies.includes(label) || (rawType && applies.includes(rawType)))
   })
   if (byType) return byType
+  const wildcard = rows.find(s => active(s) && seriesAppliesToAll(s.appliesTo))
+  if (wildcard) return wildcard
   return rows.find(s => /^default$/i.test(s.name || '')) || rows[0]
 }
 
@@ -331,14 +376,103 @@ function resetWindowStart(policy: string | null): Date | null {
   return null // Never
 }
 
+/** Next sequence number for a series row (honours startNumber + reset window). */
+export function nextSeqFor(series: Pick<SeriesRow, 'startNumber' | 'lastIssuedNumber' | 'resetPolicy'>): number {
+  const floor = series.startNumber || 1
+  let seq = series.lastIssuedNumber != null && series.lastIssuedNumber >= floor ? series.lastIssuedNumber + 1 : floor
+  const start = resetWindowStart(series.resetPolicy)
+  if (start && series.lastIssuedNumber != null) {
+    // If the last issue falls OUTSIDE the reset window, restart the sequence.
+    // (We don't persist the window stamp, so inside the window we continue.)
+    seq = series.lastIssuedNumber + 1 >= floor ? series.lastIssuedNumber + 1 : floor
+  }
+  return seq
+}
+
+/**
+ * Highest running number already carried by an EXISTING employee code issued
+ * from a series (prefix + separator + digits [+ suffix]). Used by the series
+ * guards (BUG_433) so the counter can never be set below a code that is
+ * already in use, and by the generator to catch up with manual / legacy codes.
+ */
+export async function highestIssuedNumberFor(
+  db: Db,
+  series: Pick<SeriesRow, 'prefix' | 'separator' | 'includeDepartmentCode' | 'suffix'>
+): Promise<number> {
+  if (!series.prefix) return 0
+  const sep = series.separator || '-'
+  try {
+    const existing = await db.employee.findMany({
+      select: { employeeId: true },
+      where: { employeeId: { startsWith: `${series.prefix}${sep}` } },
+      take: 5000,
+    })
+    let maxSeq = 0
+    for (const e of existing as { employeeId: string }[]) {
+      const code = String(e.employeeId || '')
+      // Everything after "PREFIX<sep>", minus an optional "<sep>SUFFIX" tail
+      const tail = code.slice(series.prefix.length + sep.length)
+      let numSeg = tail
+      if (series.suffix) {
+        const suf = `${sep}${series.suffix}`
+        if (!numSeg.endsWith(suf)) continue
+        numSeg = numSeg.slice(0, -suf.length)
+      }
+      // Last segment is the running number (a department segment may precede it)
+      const last = numSeg.split(sep).pop() || ''
+      const m = last.match(/^(\d+)$/)
+      if (!m) continue
+      const n = parseInt(m[1], 10)
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n
+    }
+    return maxSeq
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * NON-CONSUMING preview of the next employee code (BUG_396): peeks at the
+ * series counter and the codes already issued, but never writes anything, so
+ * validating a bulk file does not advance the running number.
+ */
+export async function peekEmployeeCode(
+  db: Db,
+  tenantId: string,
+  opts: { employmentType?: string | null; departmentCode?: string | null } = {}
+): Promise<{ code: string; seriesName: string | null } | null> {
+  let rows: SeriesRow[] = []
+  try {
+    rows = await db.employeeCodeSeries.findMany({
+      where: { tenantId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    })
+  } catch {
+    return null
+  }
+  const series = pickSeries(rows, opts.employmentType)
+  if (!series) return null
+  const seq = Math.max(nextSeqFor(series), (await highestIssuedNumberFor(db, series)) + 1)
+  let code = composeCode(series, seq, opts.departmentCode)
+  for (let i = 0; i < 5; i++) {
+    const dup = await db.employee.findUnique({ where: { employeeId: code } }).catch(() => null)
+    if (!dup) break
+    code = composeCode(series, seq + i + 1, opts.departmentCode)
+  }
+  return { code, seriesName: series.name }
+}
+
 /**
  * Generate the next employee code from the tenant's configured series.
  *
- * Uses lastIssuedNumber as the allocation counter (updated atomically) and
- * honours resetPolicy (Never / Yearly / Monthly — sequences restart at
- * startNumber inside the window). When every stored sequence is behind the
- * highest existing code for the series, the scan catches up so existing
- * manual codes are never re-issued.
+ * BUG_432 — the allocation counter is advanced ATOMICALLY: the series row is
+ * re-read on every attempt and updated with a compare-and-set (`updateMany`
+ * where lastIssuedNumber still equals the value that was read). When another
+ * request won the race the whole compose is retried (up to 5 times) so two HRs
+ * adding employees in parallel can never be handed the same number.
+ * resetPolicy (Never / Yearly / Monthly) is honoured and, when every stored
+ * sequence is behind the highest existing code for the series, the generator
+ * catches up so existing manual codes are never re-issued.
  */
 export async function nextEmployeeCode(
   db: Db,
@@ -359,7 +493,7 @@ export async function nextEmployeeCode(
   } catch {
     return null
   }
-  const series = pickSeries(rows as SeriesRow[], opts.employmentType)
+  const series = pickSeries(rows, opts.employmentType)
   if (!series) return null
 
   // Manual override — allowed when the series (or the section) permits it.
@@ -374,52 +508,111 @@ export async function nextEmployeeCode(
     return { code: clean, seriesId: series.id, seriesName: series.name }
   }
 
-  const floor = series.startNumber || 1
-  const start = resetWindowStart(series.resetPolicy)
-  let seq = series.lastIssuedNumber && series.lastIssuedNumber >= floor ? series.lastIssuedNumber + 1 : floor
-  if (start && series.lastIssuedNumber != null) {
-    // If the last issue falls OUTSIDE the reset window, restart the sequence.
-    // (We don't persist the window stamp, so inside the window we continue.)
-    seq = series.lastIssuedNumber + 1 >= floor ? series.lastIssuedNumber + 1 : floor
-  }
-
   // Catch up with existing codes so manual / legacy codes are never re-issued.
-  try {
-    const existing = await db.employee.findMany({
-      select: { employeeId: true },
-      where: series.prefix ? { employeeId: { startsWith: series.prefix } } : undefined,
-      take: 1000,
-      orderBy: { createdAt: 'desc' },
-    })
-    const prefixRe = new RegExp(
-      '^' + [series.prefix, series.includeDepartmentCode ? '[A-Z0-9]{1,4}' : null].filter(Boolean).join((series.separator || '-') === '-' ? '\\-' : '\\' + (series.separator || '-')) + '\\-(\\d+)' + (series.suffix ? '$' : '')
-    )
-    let maxSeq = 0
-    for (const e of existing as { employeeId: string }[]) {
-      const m = (e.employeeId || '').match(/(\d+)\s*$/)
-      if (m) {
-        const n = parseInt(m[1], 10)
-        if (Number.isFinite(n) && n > maxSeq) maxSeq = n
-      }
-      void prefixRe
-    }
-    if (maxSeq >= seq) seq = maxSeq + 1
-  } catch { /* best-effort catch-up */ }
+  const maxIssued = await highestIssuedNumberFor(db, series)
 
-  // Uniqueness retry loop (5 attempts)
   for (let attempt = 0; attempt < 5; attempt++) {
-    const code = composeCode(series, seq, opts.departmentCode)
+    // Fresh read on EVERY attempt — the compare-and-set below relies on it.
+    const fresh = await db.employeeCodeSeries.findUnique({ where: { id: series.id } }).catch(() => null) as SeriesRow | null
+    const cur = fresh || series
+    const seq = Math.max(nextSeqFor(cur), maxIssued + 1)
+
+    const code = composeCode(cur, seq, opts.departmentCode)
     const dup = await db.employee.findUnique({ where: { employeeId: code } }).catch(() => null)
-    if (!dup) {
-      await db.employeeCodeSeries.update({
-        where: { id: series.id },
-        data: { lastIssuedNumber: seq, lastIssuedCode: code },
+    if (dup) {
+      // A manual / legacy code already holds this number — advance the
+      // counter past it (same compare-and-set) and retry the compose.
+      await db.employeeCodeSeries.updateMany({
+        where: { id: cur.id, lastIssuedNumber: cur.lastIssuedNumber ?? 0 },
+        data: { lastIssuedNumber: seq },
       }).catch(() => null)
-      return { code, seriesId: series.id, seriesName: series.name }
+      continue
     }
-    seq += 1
+
+    // Atomic allocation: only succeeds when the counter still holds the value
+    // this attempt read. count === 0 means a concurrent request won — retry.
+    const res = await db.employeeCodeSeries.updateMany({
+      where: { id: cur.id, lastIssuedNumber: cur.lastIssuedNumber ?? 0 },
+      data: { lastIssuedNumber: seq, lastIssuedCode: code },
+    }).catch(() => null)
+    if (res && res.count === 1) {
+      return { code, seriesId: cur.id, seriesName: cur.name }
+    }
   }
   return null
+}
+
+// ─── Series overlap guard (BUG_437) ────────────────────────────────────
+
+/** Minimal shape needed to compare two series for overlap. */
+export type SeriesOverlapRow = {
+  id?: string | null
+  name: string
+  prefix?: string | null
+  appliesTo?: string | null
+  isActive?: boolean | null
+}
+
+/** Same prefix exactly — two series would compose the SAME code strings. */
+export function seriesPrefixesEqual(a?: string | null, b?: string | null): boolean {
+  const pa = String(a || '').toUpperCase().trim()
+  const pb = String(b || '').toUpperCase().trim()
+  return !!pa && pa === pb
+}
+
+/**
+ * True when both series would issue codes for at least one common employment
+ * type. pickSeries resolves an employment type to a series deterministically:
+ * a series whose Applies To names the type wins, and only an UNMATCHED type
+ * falls back to an "All employees" (wildcard) series. So a wildcard series
+ * and a typed series never compete for the same joiner — only wildcard/wildcard
+ * (two fallbacks) and typed/typed pairs that share a type are ambiguous.
+ */
+export function seriesScopesOverlap(a?: string | null, b?: string | null): boolean {
+  const aAll = seriesAppliesToAll(a)
+  const bAll = seriesAppliesToAll(b)
+  if (aAll && bAll) return true
+  if (aAll || bAll) return false
+  const ta = seriesAppliesToTypes(a)
+  const tb = seriesAppliesToTypes(b)
+  return ta.some(t => tb.includes(t))
+}
+
+/**
+ * Find the first ACTIVE series that overlaps `candidate` (BUG_437). Two
+ * series overlap when EITHER their Applies To scopes meet (pickSeries could
+ * hand the SAME joiner either series — ambiguous) OR their prefixes are
+ * EQUAL (the composed codes would be identical for both series). `excludeId`
+ * removes the row being edited from the comparison.
+ */
+export function findSeriesOverlap(
+  rows: SeriesOverlapRow[],
+  candidate: SeriesOverlapRow,
+  excludeId?: string | null
+): SeriesOverlapRow | null {
+  const active = (s: SeriesOverlapRow) => s.isActive !== false
+  return rows.find(s => {
+    if (excludeId && s.id && s.id === excludeId) return false
+    if (!active(s) || candidate.isActive === false) return false
+    return seriesPrefixesEqual(s.prefix, candidate.prefix) || seriesScopesOverlap(s.appliesTo, candidate.appliesTo)
+  }) || null
+}
+
+/** Human-readable Applies To for messages ("All employees" when wildcard). */
+export function seriesAppliesToLabel(appliesTo?: string | null): string {
+  return seriesAppliesToAll(appliesTo) ? 'All employees' : String(appliesTo)
+}
+
+/** Clear 400-style message for an overlapping series pair. */
+export function seriesOverlapMessage(candidate: SeriesOverlapRow, clash: SeriesOverlapRow): string {
+  const samePrefix = seriesPrefixesEqual(candidate.prefix, clash.prefix)
+  const scopesMeet = seriesScopesOverlap(candidate.appliesTo, clash.appliesTo)
+  const why = samePrefix && scopesMeet
+    ? 'both would issue identical codes for the same employment types'
+    : samePrefix
+      ? 'both compose identical employee codes (same prefix) — a code issued by one could be claimed by the other'
+      : 'both apply to the same employment types — the series used would be ambiguous';
+  return `This series (prefix "${String(candidate.prefix || '').toUpperCase()}", applies to ${seriesAppliesToLabel(candidate.appliesTo)}) overlaps series "${clash.name}" (prefix "${clash.prefix}", applies to ${seriesAppliesToLabel(clash.appliesTo)}): ${why}. Choose a non-overlapping Applies To${samePrefix ? ' or a distinct prefix' : ''}.`
 }
 
 // ─── Profile fields: required-at-creation validation ──────────────────
@@ -481,7 +674,7 @@ export function requiredAtCreationFields(profileFields: ProfileFieldsSection): {
 }
 
 /** Return the missing required-at-creation field labels for a body payload. */
-export function missingRequiredAtCreation(profileFields: ProfileFieldsSection, body: Record<string, any>): string[] {
+export function missingRequiredAtCreation(profileFields: ProfileFieldsSection, body: Record<string, unknown>): string[] {
   const missing: string[] = []
   for (const { field } of requiredAtCreationFields(profileFields)) {
     const keys = PROFILE_FIELD_BODY_KEYS[field.n] || []

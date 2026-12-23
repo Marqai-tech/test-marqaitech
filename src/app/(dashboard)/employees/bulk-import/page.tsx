@@ -59,6 +59,8 @@ interface Issue {
 interface RowResult {
   row: number;
   employeeId: string;
+  /** BUG_396 — code the Employee ID series WILL assign when the cell is blank (non-consuming preview) */
+  employeeIdPreview?: string;
   name: string;
   status: string;
   issues: Issue[];
@@ -84,6 +86,10 @@ interface BulkResponse {
   credentials: CredentialRow[];
   invitations: InvitationRow[];
   companyName?: string | null;
+  /** BUG_399/402 — Employee Settings → Bulk Operations → Auto invite */
+  autoInvite?: boolean;
+  /** Invitations a provider really delivered (never counted on a sandbox / failed send) */
+  invitesSent?: number;
   error?: string;
 }
 
@@ -572,14 +578,36 @@ export default function BulkImportPage() {
 
   const issueRows = useMemo(
     () => (validateResult
-      ? validateResult.results.flatMap((r) => (r.issues || []).map((i) => ({ row: r.row, name: r.name, employeeId: r.employeeId, ...i })))
+      ? validateResult.results.flatMap((r) => (r.issues || []).map((i) => ({ row: r.row, name: r.name, employeeId: r.employeeId, employeeIdPreview: r.employeeIdPreview, ...i })))
       : []),
     [validateResult],
   );
 
-  const issueCols: TblCol<{ row: number; name: string; employeeId: string; field?: string; type?: string; value?: string; error: string; expected?: string; fix?: string }>[] = [
+  // BUG_396 — rows whose Employee ID cell is blank: the server previews the code
+  // the series will assign (without consuming the running number).
+  const previewRows = useMemo(
+    () => (validateResult
+      ? validateResult.results
+        .filter((r) => !r.employeeId && !!r.employeeIdPreview)
+        .map((r) => ({ row: r.row, name: r.name, preview: r.employeeIdPreview as string }))
+      : []),
+    [validateResult],
+  );
+
+  const previewCols: TblCol<{ row: number; name: string; preview: string }>[] = [
     { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
-    { k: 'emp', h: 'Employee', w: 170, r: (x) => x.name || x.employeeId || `Row ${x.row}` },
+    { k: 'name', h: 'Employee', w: 200, r: (x) => x.name || `Row ${x.row}` },
+    { k: 'preview', h: 'Employee ID to be assigned', r: (x) => <span className="mono">{x.preview}</span> },
+  ];
+
+  const issueCols: TblCol<{ row: number; name: string; employeeId: string; employeeIdPreview?: string; field?: string; type?: string; value?: string; error: string; expected?: string; fix?: string }>[] = [
+    { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
+    { k: 'emp', h: 'Employee', w: 190, r: (x) => (
+      <div>
+        <div>{x.name || x.employeeId || `Row ${x.row}`}</div>
+        {x.employeeIdPreview && <span className="mono muted xs">{x.employeeIdPreview} (preview)</span>}
+      </div>
+    ) },
     { k: 'field', h: 'Field', w: 160, r: (x) => x.field || '—' },
     { k: 'error', h: 'Error', r: (x) => (
       <div>
@@ -596,7 +624,9 @@ export default function BulkImportPage() {
     { k: 'empid', h: 'Employee ID', r: (c) => c.employeeId || '—' },
     { k: 'invite', h: 'Invitation', r: (c) => (c.emailSent
       ? <Badge tone="green">Sent</Badge>
-      : <Badge tone="red">Failed{c.emailError ? ` — ${trunc(c.emailError, 40)}` : ''}</Badge>) },
+      : bulkResult?.autoInvite === false
+        ? <Badge>Not sent — Auto invite OFF</Badge>
+        : <Badge tone="red">Failed{c.emailError ? ` — ${trunc(c.emailError, 40)}` : ''}</Badge>) },
   ];
 
   const historyCols: TblCol<BatchRow>[] = [
@@ -757,6 +787,18 @@ export default function BulkImportPage() {
             <Table cols={issueCols} rows={issueRows} />
           </div>
         )}
+        {/* BUG_396 — blank Employee ID cells: the code the series will assign */}
+        {mode === 'new' && previewRows.length > 0 && (
+          <div style={{ marginTop: 16 }}>
+            <div className="row jb" style={{ marginBottom: 6 }}>
+              <span className="strong sm">Employee IDs to be assigned ({previewRows.length})</span>
+              <span className="muted xs">Preview from the Employee Settings series — the running number is consumed only on import</span>
+            </div>
+            <div style={{ maxHeight: 224, overflowY: 'auto', borderRadius: 10 }}>
+              <Table cols={previewCols} rows={previewRows} />
+            </div>
+          </div>
+        )}
         <div className="row g8 mt16" style={{ flexWrap: 'wrap' }}>
           <Btn icon="download" onClick={downloadValidationReport} disabled={!validateResult}>Download Validation Report</Btn>
           <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
@@ -790,8 +832,13 @@ export default function BulkImportPage() {
                 {importableCount} row{importableCount === 1 ? '' : 's'} will be imported into {targetCompany}
               </div>
               <div className="muted xs mt16" style={{ marginTop: 4 }}>
-                Invitations follow Employee Settings → Invite. {validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
+                Employee IDs: blank cells are filled from the Employee Settings series (previewed in Validate). Invitations: a login account is created for every new row; the invitation email is sent only when Employee Settings → Bulk Operations → <b>Auto invite</b> is ON (onboarding link + temporary password to the personal email). When it is OFF, no email is sent and the generated credentials are listed below for hand-over. {validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
               </div>
+              {mode === 'new' && previewRows.length > 0 && (
+                <div className="muted xs" style={{ marginTop: 6 }}>
+                  {previewRows.length} row{previewRows.length === 1 ? '' : 's'} with a blank Employee ID — first IDs: {previewRows.slice(0, 3).map((p) => p.preview).join(', ')}{previewRows.length > 3 ? '…' : ''}
+                </div>
+              )}
               <div className="mt16" style={{ marginTop: 14 }}>
                 <Btn variant="primary" icon="upload" onClick={runImport} disabled={!canProceed(2) || busy}>Import Now</Btn>
               </div>
@@ -800,6 +847,7 @@ export default function BulkImportPage() {
         </div>
       );
     }
+    const invitesSent = bulkResult.invitesSent ?? bulkResult.invitations.filter((i) => i.status === 'Sent').length;
     return (
       <>
         <div className="done-state">
@@ -831,11 +879,12 @@ export default function BulkImportPage() {
               No employee account invitations in this batch{mode === 'update' ? ' (update mode — existing accounts are unchanged)' : ''}.
             </div>
           )}
-          {bulkResult.invitations?.length ? (
-            <div className="muted xs mt16" style={{ marginTop: 8 }}>
-              Invitations sent: {bulkResult.invitations.filter((i) => i.status === 'Sent').length} of {bulkResult.invitations.length}
-            </div>
-          ) : null}
+          {/* BUG_399/402 — honest invitation summary: counts only real deliveries */}
+          <div className="muted xs mt16" style={{ marginTop: 8 }}>
+            {bulkResult.autoInvite === false
+              ? 'Invitation emails were not sent — Auto invite is OFF in Employee Settings → Bulk Operations. Login accounts were still created; share the credentials above manually or use New Joiners → Send Invites.'
+              : `Invitations delivered: ${invitesSent} of ${bulkResult.created || 0} created account(s)${bulkResult.invitations?.some((i) => i.status === 'Failed') ? ' — failed sends are listed in Import History with the provider error' : ''}.`}
+          </div>
         </div>
         <div className="row g8 mt16" style={{ justifyContent: 'center' }}>
           <Btn variant="primary" icon="users" onClick={() => router.push('/employees')}>View Employees</Btn>

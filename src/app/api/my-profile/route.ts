@@ -1,7 +1,9 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and request payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 
 /**
  * GET /api/my-profile — everything the ESS My Profile page needs, in one call.
@@ -55,6 +57,16 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
     }
 
+    // BUG_384/453 — Company / Legal Entity is what HR picked in Add Employee
+    // (Employee.companyId); the company mapping is only a fallback on the page.
+    let company: { id: string; name: string } | null = null;
+    if (emp.companyId) {
+      try {
+        company = await db.company.findUnique({ where: { id: emp.companyId }, select: { id: true, name: true } });
+      } catch { company = null; }
+    }
+    (emp as Record<string, unknown>).company = company;
+
     // BUG_368/384 — several HR-entered fields (grade, sub-dept, posting, bank
     // holder & type, etc.) live in RAW Employee columns outside the Prisma
     // model. findFirst never returns them, so My Profile showed '—' even when
@@ -78,6 +90,22 @@ export async function GET(request: Request) {
         }
       }
     } catch { /* raw columns may not exist on a tenant yet — harmless */ }
+    // BUG_453 — Employee Sub Type (Add Employee) and the parked profile photo
+    // are runtime columns too; each is read on its own so a missing column on
+    // an older tenant never hides the others.
+    const rawQueryDb = db as unknown as { $queryRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown> };
+    for (const column of ['employeeSubType', 'avatarPending', 'avatarPendingAt'] as const) {
+      try {
+        const rows = await rawQueryDb.$queryRawUnsafe(`SELECT "${column}" FROM "Employee" WHERE id = $1 LIMIT 1`, emp.id);
+        const v = Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined)?.[column] : undefined;
+        // BUG_411 — the column name itself is the Employee key (a stray identifier
+        // here threw a ReferenceError that was swallowed by the catch below, so
+        // employeeSubType / avatarPending never reached the ESS page).
+        if (v !== undefined && v !== null && (emp as Record<string, unknown>)[column] === undefined) {
+          (emp as Record<string, unknown>)[column] = v instanceof Date ? v.toISOString() : String(v);
+        }
+      } catch { /* column optional */ }
+    }
 
     // ── Manager chain (solid + dotted/project/functional) — BUG_372 ──
     let dottedManagers: { id: string; name: string; managerType: string; notes: string | null }[] = [];
@@ -149,9 +177,11 @@ export async function GET(request: Request) {
 
     // ── Onboarding section rows (employee-submitted data) — BUG_378 ──
     let sections: { sectionKey: string; sectionName: string; status: string; data: any; submittedAt: string | null; verifiedAt: string | null; remarks: string | null }[] = [];
+    const sectionRows: Array<{ sectionKey: string; data: string | null; submissionVersion: number | null }> = [];
     try {
-      const rows = await db.employeeProfileSection.findMany({ where: { employeeId: emp.id } });
-      sections = rows.map((r: any) => ({
+      const fullRows = await db.employeeProfileSection.findMany({ where: { employeeId: emp.id } });
+      sectionRows.push(...fullRows);
+      sections = fullRows.map((r: any) => ({
         sectionKey: r.sectionKey,
         sectionName: r.sectionName,
         status: r.status,
@@ -161,6 +191,54 @@ export async function GET(request: Request) {
         remarks: r.remarks,
       }));
     } catch { /* sections optional */ }
+
+    // BUG_378 (residual) — approved Experience / Education requests write
+    // Experience / Qualification ROWS (applyProfileSectionChange), which the
+    // My Profile tabs never read, so they never showed up. Merge the live rows
+    // into the 'experience' section payload in the wizard's shape — live rows
+    // win whenever they exist.
+    try {
+      const [experienceRows, qualificationRows] = await Promise.all([
+        db.experience.findMany({ where: { employeeId: emp.id }, orderBy: { startDate: 'desc' } }).catch(() => []),
+        db.qualification.findMany({ where: { employeeId: emp.id }, orderBy: { year: 'desc' } }).catch(() => []),
+      ]);
+      const expSection = sections.find((sec) => sec.sectionKey === 'experience');
+      const current: { employers?: unknown[]; education?: unknown[]; isFresher?: unknown } = (expSection?.data as Record<string, unknown> | null) || {};
+      if (experienceRows.length) {
+        current.employers = experienceRows.map((x) => ({
+          company: x.company,
+          designation: x.designation,
+          joinDate: x.startDate ? x.startDate.toISOString() : null,
+          resignDate: x.endDate ? x.endDate.toISOString() : null,
+          isCurrent: x.isCurrent,
+          reason: x.description || '',
+          industry: '',
+        }));
+        current.isFresher = false;
+      }
+      if (qualificationRows.length) {
+        current.education = qualificationRows.map((q) => ({
+          degree: q.degree,
+          institute: q.institution,
+          institution: q.institution,
+          passYear: q.year != null ? String(q.year) : '',
+          percentage: q.percentage != null ? String(q.percentage) : '',
+          subject: q.certificate || '',
+        }));
+      }
+      if (expSection) expSection.data = current;
+      else if (experienceRows.length || qualificationRows.length) {
+        sections.push({ sectionKey: 'experience', sectionName: 'Experience', status: 'verified', data: current, submittedAt: null, verifiedAt: null, remarks: null });
+      }
+    } catch { /* rows optional */ }
+
+    // BUG_378 — consistent HR-value-wins hydration: onboarding section JSON
+    // fills ONLY empty Employee columns (bloodGroup from the Personal section,
+    // salutation, current address, …) exactly like GET /api/employees/[id].
+    try {
+      const hydrated = hydrateEmployeeFromSections(emp as unknown as Record<string, Record<string, unknown>>, sectionRows);
+      Object.assign(emp, hydrated);
+    } catch { /* hydration optional */ }
 
     // ── Documents (real rows, no fake cards) ──
     let documents: { id: string; name: string; category: string; type: string; status: string; uploadedAt: string }[] = [];
@@ -238,6 +316,7 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       employee: emp,
+      company,
       dottedManagers,
       directReports,
       approvers,

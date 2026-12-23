@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { withSchemaSync } from '@/lib/schema-sync';
-import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
+import {
+  getEmpModuleRules, empDenyReason, highestIssuedNumberFor,
+  findSeriesOverlap, seriesOverlapMessage, type SeriesOverlapRow,
+} from '@/lib/employee-module-rules';
 
 /**
  * Employee Code Series — update / delete a single series by id.
  *
- * PUT    → update fields of one series
+ * PUT    → update fields of one series (guards: BUG_433 counter floor at the
+ *          highest issued code, BUG_437 no overlap with another active series)
  * DELETE → remove the series (the tenant's "Default" series cannot be deleted)
  */
 
@@ -39,7 +43,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     await withSchemaSync(() => Promise.resolve());
     // Employee Module rules - access matrix: "Settings" → Edit
     try {
-      const g = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
+      const g = await getEmpModuleRules(db, (decoded.tenantId as string | undefined) || null);
       const gd = empDenyReason(g, String(decoded.role ?? ''), 'Settings', 'Edit');
       if (gd) return NextResponse.json({ error: gd }, { status: 403, headers: corsHeaders() });
     } catch {}
@@ -57,30 +61,47 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         return NextResponse.json({ error: `A series named "${name}" already exists` }, { status: 409, headers: corsHeaders() });
       }
     }
-    // BUG_433 — the counter never goes backwards: a blank or smaller
-    // Last Issued Number must not reset the series (TECH-078 → TECH-003
-    // produced duplicate IDs).
+    const nextPrefix = String(body?.prefix !== undefined ? body.prefix : existing.prefix || '').toUpperCase().trim().slice(0, 6);
+    const nextSep = String(body?.separator !== undefined ? (body.separator || '-') : (existing.separator || '-')).slice(0, 2) || '-';
+    // BUG_433 — the counter never goes backwards AND never below the highest
+    // code an EXISTING employee already carries for this series' prefix (the
+    // counter could be behind codes issued manually / by a legacy import —
+    // TECH-078 → TECH-003 produced duplicate IDs that way).
     if (body?.lastIssuedNumber !== undefined) {
       const parsed = parseInt(String(body.lastIssuedNumber), 10);
-      if (!Number.isFinite(parsed) || parsed < (existing.lastIssuedNumber || 0)) {
-        return NextResponse.json({ error: `Last Issued Number cannot go below ${existing.lastIssuedNumber || 0} — the counter never moves backwards (duplicate-ID protection)` }, { status: 400, headers: corsHeaders() });
+      const maxIssued = await highestIssuedNumberFor(db, {
+        prefix: nextPrefix,
+        separator: nextSep,
+        includeDepartmentCode: body?.includeDepartmentCode !== undefined ? !!body.includeDepartmentCode : !!existing.includeDepartmentCode,
+        suffix: body?.suffix !== undefined ? (body.suffix ? String(body.suffix).toUpperCase().slice(0, 6) : null) : (existing.suffix as string | null) || null,
+      });
+      const floor = Math.max(existing.lastIssuedNumber || 0, maxIssued);
+      if (!Number.isFinite(parsed) || parsed < floor) {
+        return NextResponse.json({
+          error: maxIssued > (existing.lastIssuedNumber || 0)
+            ? `Last Issued Number cannot go below ${maxIssued} — employee codes with prefix "${nextPrefix}" already exist up to running number ${maxIssued} (duplicate-ID protection)`
+            : `Last Issued Number cannot go below ${floor} — the counter never moves backwards (duplicate-ID protection)`,
+          code: 'SERIES_BELOW_ISSUED',
+          maxIssuedNumber: maxIssued,
+        }, { status: 400, headers: corsHeaders() });
       }
     }
-    // BUG_437 — prefix overlap guard: two active series must not share (or
-    // nest) prefixes, otherwise generated codes collide across series.
-    if (body?.prefix !== undefined) {
-      const newPrefix = String(body.prefix).toUpperCase().trim();
-      if (newPrefix) {
-        const others = await db.employeeCodeSeries.findMany({ where: { tenantId, id: { not: id } } }).catch(() => [] as any[]);
-        const clash = (others as any[]).find((s) => {
-          const p = String(s.prefix || '').toUpperCase().trim();
-          if (!p) return false;
-          if (!s.isActive && !(body?.isActive ?? existing.isActive)) return false;
-          return p === newPrefix || p.startsWith(newPrefix) || newPrefix.startsWith(p);
-        });
-        if (clash) {
-          return NextResponse.json({ error: `Prefix "${newPrefix}" overlaps series "${clash.name}" (prefix "${clash.prefix}") — codes would collide. Choose a distinct prefix.` }, { status: 409, headers: corsHeaders() });
-        }
+    // BUG_437 — overlap guard: two ACTIVE series must not issue codes for the
+    // same employment types with the same or a nested prefix, otherwise the
+    // generated codes collide. Series whose Applies To scopes never meet may
+    // share a prefix family.
+    {
+      const candidate: SeriesOverlapRow = {
+        id,
+        name: body?.name !== undefined ? String(body.name).trim() : existing.name,
+        prefix: nextPrefix,
+        appliesTo: body?.appliesTo !== undefined ? String(body.appliesTo || 'All employees') : (existing.appliesTo as string | null) || 'All employees',
+        isActive: body?.isActive !== undefined ? !!body.isActive : existing.isActive !== false,
+      };
+      const others = (await db.employeeCodeSeries.findMany({ where: { tenantId, id: { not: id } } }).catch(() => [])) as SeriesOverlapRow[];
+      const overlap = findSeriesOverlap(others, candidate, id);
+      if (overlap) {
+        return NextResponse.json({ error: seriesOverlapMessage(candidate, overlap) }, { status: 400, headers: corsHeaders() });
       }
     }
 
@@ -126,7 +147,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     await withSchemaSync(() => Promise.resolve());
     // Employee Module rules - access matrix: "Settings" → Edit
     try {
-      const g = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
+      const g = await getEmpModuleRules(db, (decoded.tenantId as string | undefined) || null);
       const gd = empDenyReason(g, String(decoded.role ?? ''), 'Settings', 'Edit');
       if (gd) return NextResponse.json({ error: gd }, { status: 403, headers: corsHeaders() });
     } catch {}

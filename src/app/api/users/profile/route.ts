@@ -1,6 +1,7 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and request payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
-import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
 import { ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 import { invalidateMeCacheForUser } from '@/lib/me-response-cache';
@@ -771,6 +772,10 @@ export async function PATCH(request: Request) {
               // photo approval shows up in the "All Requests" tab alongside
               // all other profile-change requests. Cancel any existing
               // pending photo request for this employee first (duplicate guard).
+              // BUG_409: store the OLD photo URL and the NEW image itself (not
+              // the old 'Existing photo' / 'New photo submitted' placeholders)
+              // so the request detail can render both thumbnails, under the
+              // dedicated 'profile_photo' category.
               try {
                 await empDb.$executeRawUnsafe(
                   `UPDATE "EmployeeUpdateRequest" SET "status" = 'cancelled', "updatedAt" = NOW()
@@ -781,10 +786,10 @@ export async function PATCH(request: Request) {
                 await empDb.$executeRawUnsafe(
                   `INSERT INTO "EmployeeUpdateRequest"
                    ("id", "employeeId", "fieldName", "fieldLabel", "category", "oldValue", "newValue", "reason", "status", "currentTier", "requestedById", "requestedAt", "createdAt", "updatedAt")
-                   VALUES ($1, $2, 'profilePhoto', 'Profile Photo', 'personal', $3, $4, $5, 'pending', 0, $6, NOW(), NOW(), NOW())`,
+                   VALUES ($1, $2, 'profilePhoto', 'Profile Photo', 'profile_photo', $3, $4, $5, 'pending', 0, $6, NOW(), NOW(), NOW())`,
                   reqId, empId,
-                  currentAvatar ? 'Existing photo' : 'No photo',
-                  'New photo submitted',
+                  currentAvatar || null,
+                  nextPhoto,
                   'Profile photo update requested',
                   String(decoded.userId || ''),
                 );

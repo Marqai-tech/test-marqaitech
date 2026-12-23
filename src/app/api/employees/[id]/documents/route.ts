@@ -34,12 +34,16 @@ export async function OPTIONS() {
 }
 
 const VALID_CATEGORIES = ['identification', 'onboarding', 'qualifications', 'financial', 'lifecycle', 'other'];
-const VALID_TYPES = ['offer_letter', 'id_proof', 'contract', 'certificate', 'policy', 'aadhaar', 'pan_card', 'bank_proof', 'passport', 'visa', 'education', 'experience', 'resume', 'medical', 'other'];
+// BUG_460/429 — two-sided Aadhaar: the wizard uploads the front and the back
+// as separate typed documents (aadhaar_front / aadhaar_back); the legacy
+// single 'aadhaar' type stays valid. 'payslip' backs the experienced-joiner
+// payslip slot of the Documents step (BUG_459).
+const VALID_TYPES = ['offer_letter', 'id_proof', 'contract', 'certificate', 'policy', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'bank_proof', 'payslip', 'passport', 'visa', 'education', 'experience', 'resume', 'medical', 'other'];
 const CATEGORY_TYPES: Record<string, string[]> = {
-  identification: ['id_proof', 'aadhaar', 'pan_card', 'passport', 'visa'],
+  identification: ['id_proof', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'passport', 'visa'],
   onboarding: ['offer_letter', 'contract', 'policy'],
   qualifications: ['certificate', 'education', 'experience', 'resume'],
-  financial: ['pan_card', 'bank_proof'],
+  financial: ['pan_card', 'bank_proof', 'payslip'],
   lifecycle: ['policy', 'medical', 'other'],
   other: ['other'],
 };

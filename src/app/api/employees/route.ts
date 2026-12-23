@@ -1,12 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { getDataScope, canEditEmployeeRecords } from '@/lib/roleAccess';
-import { getEmployeeCompanyFilter, getCompanyFilter, getAuthInfo, resolveCompanyScope } from '@/lib/companyScope';
+import { getDataScope } from '@/lib/roleAccess';
+import { resolveCompanyScope } from '@/lib/companyScope';
 import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
-import { isServerLiveSite } from '@/lib/tenant-filter';
-// Note: isServerLiveSite is used later for the manual guard on normal queries
-import { validateEmail, validatePhone, validateAadhaar, validatePAN, validateIFSC, validateBankAccount, validateOfficialEmail, validateUAN, validatePFNumber, validateNomineeName, validateLWFNumber } from '@/lib/validators';
+import { validatePhone, validateAadhaar, validatePAN, validateIFSC, validateBankAccount, validateOfficialEmail, validateUAN, validatePFNumber, validateNomineeName, validateLWFNumber } from '@/lib/validators';
 import { profilePhotoPayloadError, employeeIdsWithStoredPhoto, employeePhotoApiPath } from '@/lib/profile-photo';
 import { ensureEmployeeWriteColumns } from '@/lib/employee-profile-columns';
 import { computeExperienceYearsFromRows } from '@/lib/employee-experience';
@@ -20,6 +18,9 @@ import {
   missingMapCompanyLevels,
   probationForType,
 } from '@/lib/employee-module-rules';
+// BUG_401 — Add Employee "ESS Login Access" + "Profile Completion Due" are
+// persisted (no JSON column on Employee) and feed the invitation email.
+import { saveEmployeeCreationPrefs, profileCompletionDueDate } from '@/lib/employee-creation-prefs';
 
 function generateRandomPassword(length = 12): string {
   const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -234,8 +235,10 @@ export async function GET(request: Request) {
         let activeEmployees = 0;
         let onLeaveEmployees = 0;
         let inactiveEmployees = 0;
-        const employees: any[] = [];
-        const tenantDebug: any[] = [];
+        // Aggregated rows are enriched with display-only keys (tenantName,
+        // grade, experienceYears) that are not on the Employee model.
+        const employees: Array<Record<string, unknown>> = [];
+        const tenantDebug: Array<Record<string, unknown>> = [];
 
         for (const tenant of visibleTenants) {
           if (!tenant.slug) continue;
@@ -297,28 +300,29 @@ export async function GET(request: Request) {
             });
             // BUG_452 — grade lives in a raw (non-Prisma) column; merge it in
             try {
-              const ids = tenantEmps.map((e: any) => e.id).filter(Boolean);
+              const ids = tenantEmps.map(e => e.id).filter(Boolean);
               if (ids.length) {
-                const gradeRows: any[] = await (tenantDb as any).$queryRawUnsafe(
+                const gradeRows = await tenantDb.$queryRawUnsafe<Array<{ id: string; grade: string | null }>>(
                   `SELECT id, "grade" FROM "Employee" WHERE id = ANY($1::text[])`,
                   ids,
                 );
                 const gm = new Map(gradeRows.map((g) => [g.id, g.grade]));
-                for (const e of tenantEmps) { if (gm.get(e.id)) (e as any).grade = gm.get(e.id); }
+                for (const e of tenantEmps) { if (gm.get(e.id)) (e as Record<string, unknown>).grade = gm.get(e.id); }
               }
             } catch { /* grade column may not exist yet — harmless */ }
             totalEmployees += tenantEmps.length;
-            activeEmployees += tenantEmps.filter((e: any) => e.status === 'active').length;
-            onLeaveEmployees += tenantEmps.filter((e: any) => e.status === 'on_leave').length;
-            inactiveEmployees += tenantEmps.filter((e: any) => e.status !== 'active' && e.status !== 'on_leave').length;
+            activeEmployees += tenantEmps.filter(e => e.status === 'active').length;
+            onLeaveEmployees += tenantEmps.filter(e => e.status === 'on_leave').length;
+            inactiveEmployees += tenantEmps.filter(e => e.status !== 'active' && e.status !== 'on_leave').length;
             // Add tenant info to each employee for display
             // Task 137 — EXP column support in the cross-tenant aggregation path
-            const tenantEmpsWithExp = tenantEmps.map((e: any) => ({
+            // (experience rows are not included on this path, so it resolves to 0)
+            const tenantEmpsWithExp = tenantEmps.map(e => ({
               ...e,
-              experienceYears: computeExperienceYearsFromRows(e.experiences),
+              experienceYears: computeExperienceYearsFromRows(undefined),
               experiences: undefined,
             }));
-            employees.push(...tenantEmpsWithExp.map((e: any) => ({ ...e, tenantName: tenant.name, tenantSlug: tenant.slug })));
+            employees.push(...tenantEmpsWithExp.map(e => ({ ...e, tenantName: tenant.name, tenantSlug: tenant.slug })));
             console.log(`[employees] Tenant "${tenant.slug}": found ${tenantEmps.length} employees`);
             tenantDebug.push({ slug: tenant.slug, name: tenant.name, hasDedicatedDb: !!hasDedicatedDb, empCount: tenantEmps.length, filter: empFilter });
           } catch (e) {
@@ -560,7 +564,7 @@ export async function GET(request: Request) {
             // 2. Dotted-line reports via DottedLineManager (if table exists)
             let dottedIds: string[] = [];
             try {
-              const dotted = await (db as any).dottedLineManager?.findMany({
+              const dotted = await db.dottedLineManager.findMany({
                 where: {
                   managerId: ownEmp.id,
                   OR: [{ endDate: null }, { endDate: { gt: new Date() } }],
@@ -568,7 +572,7 @@ export async function GET(request: Request) {
                 select: { employeeId: true },
               });
               if (Array.isArray(dotted)) {
-                dottedIds = dotted.map((d: { employeeId: string }) => d.employeeId);
+                dottedIds = dotted.map(d => d.employeeId);
               }
             } catch { /* DottedLineManager table might not exist */ }
 
@@ -690,7 +694,7 @@ export async function GET(request: Request) {
       // and the whole list API 503s. Resolve the names with a second query and
       // attach a { id, name } object — the exact shape the list column reads.
       try {
-        const cIds = Array.from(new Set(employeesRaw.map((e: any) => e.companyId).filter(Boolean))) as string[];
+        const cIds = Array.from(new Set(employeesRaw.map(e => e.companyId).filter(Boolean))) as string[];
         if (cIds.length) {
           const companyRows = await queryDb.company.findMany({
             where: { id: { in: cIds } },
@@ -698,20 +702,20 @@ export async function GET(request: Request) {
           }).catch(() => [] as Array<{ id: string; name: string }>);
           const cm = new Map(companyRows.map((c) => [c.id, c]));
           for (const e of employeesRaw) {
-            (e as any).company = cm.get((e as any).companyId) || null;
+            (e as Record<string, unknown>).company = (e.companyId && cm.get(e.companyId)) || null;
           }
         }
       } catch { /* company lookup must never break the list */ }
       // BUG_452 — grade is a raw (non-Prisma) column; merge it into the rows
       try {
-        const gIds = employeesRaw.map((e: any) => e.id).filter(Boolean);
+        const gIds = employeesRaw.map(e => e.id).filter(Boolean);
         if (gIds.length) {
-          const gradeRows: any[] = await (queryDb as any).$queryRawUnsafe(
+          const gradeRows = await queryDb.$queryRawUnsafe<Array<{ id: string; grade: string | null }>>(
             `SELECT id, "grade" FROM "Employee" WHERE id = ANY($1::text[])`,
             gIds,
           );
           const gm = new Map(gradeRows.map((g) => [g.id, g.grade]));
-          for (const e of employeesRaw) { if (gm.get(e.id)) (e as any).grade = gm.get(e.id); }
+          for (const e of employeesRaw) { if (gm.get(e.id)) (e as Record<string, unknown>).grade = gm.get(e.id); }
         }
       } catch { /* grade column may not exist yet — harmless */ }
       const employees = await attachListPhotoUrls(queryDb, employeesRaw, request.url, getTokenFromHeaders(request));
@@ -728,7 +732,7 @@ export async function GET(request: Request) {
             userId: null, departmentId: p.departmentId, designationId: p.designationId,
             companyId: p.companyId, status: p.status,
             user: null, loginPending: true,
-          } as any);
+          } as unknown as (typeof employees)[number]);
         }
       }
       // Task 137 — per-employee total experience (EXP column). Computed from
@@ -782,7 +786,7 @@ export async function GET(request: Request) {
       console.error('DB employees query failed:', dbError);
       // Task 78 diagnostics: surface the underlying DB error (same pattern as
       // the [id] route) so tenant DB failures are observable from the client.
-      const e: any = dbError;
+      const e = dbError as { message?: string; code?: string; meta?: unknown; cause?: { message?: string; code?: string } };
       const cause = e?.cause;
       const details = [
         e?.message,
@@ -889,16 +893,16 @@ export async function POST(request: Request) {
         return undefined;
       }
     };
-    const departmentName = (body as any).department;
-    const designationName = (body as any).designation;
-    const branchName = (body as any).branch;
-    const companyName = (body as any).company;
-    const resolvedDepartmentId = await resolveByName(departmentName, (body as any).departmentId, 'department');
-    const resolvedDesignationId = await resolveByName(designationName, (body as any).designationId, 'designation');
-    const resolvedBranchId = await resolveByName(branchName, (body as any).branchId, 'branch');
+    const departmentName = body.department;
+    const designationName = body.designation;
+    const branchName = body.branch;
+    const companyName = body.company;
+    const resolvedDepartmentId = await resolveByName(departmentName, body.departmentId, 'department');
+    const resolvedDesignationId = await resolveByName(designationName, body.designationId, 'designation');
+    const resolvedBranchId = await resolveByName(branchName, body.branchId, 'branch');
 
     // Also try to resolve companyId from company name
-    let resolvedCompanyId = (body as any).companyId;
+    let resolvedCompanyId = body.companyId;
     if (!resolvedCompanyId && companyName) {
       try {
         const co = await db.company.findFirst({ where: { OR: [{ name: companyName }, { legalName: companyName }] }, select: { id: true } });
@@ -924,7 +928,7 @@ export async function POST(request: Request) {
         } else {
           // Auto-create the department so employee creation doesn't fail
           // Need a companyId — try to resolve from body or use first available
-          let deptCompanyId = (body as any).companyId || resolvedCompanyId;
+          let deptCompanyId = body.companyId || resolvedCompanyId;
           if (!deptCompanyId) {
             const firstCo = await db.company.findFirst({ select: { id: true } });
             deptCompanyId = firstCo?.id;
@@ -970,7 +974,7 @@ export async function POST(request: Request) {
     let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
     if (isAuthed && decodedTenantId) {
       try {
-        empRules = await getEmpModuleRules(db as any, decodedTenantId);
+        empRules = await getEmpModuleRules(db, decodedTenantId);
       } catch (rulesErr) {
         console.warn('[Employees POST] employee-module rules load failed:', rulesErr);
       }
@@ -1001,7 +1005,7 @@ export async function POST(request: Request) {
 
     // 3) Profile Fields — required at creation (At Creation (HR) + required)
     if (empRules && isAuthed) {
-      const missingFields = missingRequiredAtCreation(empRules.profileFields, body as Record<string, any>);
+      const missingFields = missingRequiredAtCreation(empRules.profileFields, body);
       if (missingFields.length) {
         return NextResponse.json(
           { error: `Missing required fields per Profile Fields settings: ${missingFields.join(', ')}` },
@@ -1010,115 +1014,32 @@ export async function POST(request: Request) {
       }
     }
 
-    // Auto-generate employeeId if not provided — the NEW code series tables
-    // (EmployeeCodeSeries, saved from the Employee Code settings screen) are
-    // authoritative; the legacy §4.2 generator is the fallback.
+    // BUG_432 — the Employee ID is generated AFTER every validation further
+    // below (phone / email format / duplicates / name). The generation block
+    // used to run here, BEFORE validation, so every rejected create burned a
+    // series number. Resolved org ids are written back now because the body
+    // destructuring below must pick them up.
     //
-    // DYNAMIC ASSIGNMENT (Settings → Employee Code): the Add Employee form's
-    // Auto mode sends `employeeIdAuto: true` and NO employeeId — the SERVER
-    // generates the code from the tenant's configured series at the moment of
-    // creation, matching the series assigned to the employment type
-    // (Probation / Intern / Contract / Full-time). The client preview is
-    // display-only, so two HRs adding employees in parallel can never be
-    // handed the same code, and a stale preview can never win over the
-    // settings. Manual mode still sends the typed ID (uniqueness-checked).
-    let resolvedEmployeeId = (body as any).employeeId;
-    if ((body as any).employeeIdAuto === true) resolvedEmployeeId = undefined;
-    if (!resolvedEmployeeId) {
-      // 4) Employee Code settings — generate from the active series
-      if (empRules && decodedTenantId) {
-        try {
-          // The series composer uses the department CODE (e.g. "SD"), not its name.
-          let deptCode: string | null = null;
-          if (finalDepartmentId) {
-            const dep = await (db as any).department.findUnique({ where: { id: finalDepartmentId }, select: { code: true, name: true } }).catch(() => null);
-            deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
-          }
-          const gen = await nextEmployeeCode(db as any, decodedTenantId, {
-            employmentType: (body as any).employeeType || (body as any).employmentType || null,
-            departmentCode: deptCode,
-            manualId: (body as any).employeeCodeManual || null,
-          });
-          if (gen?.code) {
-            resolvedEmployeeId = gen.code;
-            console.log(`[Employees POST] code from series "${gen.seriesName}": ${gen.code}`);
-          }
-        } catch (codeErr) {
-          return NextResponse.json(
-            { error: (codeErr as Error)?.message || 'Employee code generation failed' },
-            { status: 400, headers: corsHeaders() }
-          );
-        }
-      }
-    }
-    if (!resolvedEmployeeId) {
-      try {
-        const { generateEmployeeId } = await import('@/lib/employee-id-format');
-        resolvedEmployeeId = await generateEmployeeId(db as any, {
-          employmentType: (body as any).employeeType || (body as any).employmentType || null,
-          departmentName: departmentName || null,
-          companyName: companyName || null,
-          tenantId: decodedTenantId || null,
-          manualId: null,
-        });
-      } catch (e) {
-        console.warn('[employees POST] employee-id-format generator failed, falling back:', e);
-        try {
-          const existing = await db.employee.findMany({ select: { employeeId: true }, orderBy: { employeeId: 'desc' }, take: 200 });
-          const nums = existing.map(e => parseInt((e.employeeId || '').replace(/\D/g, ''), 10)).filter(n => !isNaN(n));
-          const nextNum = nums.length ? Math.max(...nums) + 1 : 1;
-          resolvedEmployeeId = `MARQ${String(nextNum).padStart(3, '0')}`;
-        } catch {
-          resolvedEmployeeId = `EMP-${Date.now()}`;
-        }
-      }
-    }
-    // ─── Keep the code-series pointer in sync (2026-12-18) ───
-    // The Add Employee form previews the next code from the series and
-    // submits it. nextEmployeeCode (server generation) already advances
-    // lastIssuedNumber, but when the CLIENT supplies the series-formatted
-    // ID the pointer used to stay behind — so Employee Settings' live
-    // preview kept showing an already-issued code as "next". Whenever the
-    // resolved code belongs to one of the tenant's series, advance that
-    // series' pointer so it never falls behind the codes actually issued.
-    if (resolvedEmployeeId && decodedTenantId) {
-      try {
-        const seriesRows = await (db as any).employeeCodeSeries.findMany({
-          where: { tenantId: decodedTenantId },
-        }).catch(() => []);
-        for (const s of (seriesRows as any[]) || []) {
-          if (!s?.prefix || !String(resolvedEmployeeId).startsWith(s.prefix)) continue;
-          const sep = s.separator || '-';
-          const rest = String(resolvedEmployeeId).slice(s.prefix.length);
-          if (sep && !rest.startsWith(sep)) continue;
-          const m = rest.match(/(\d+)\s*$/);
-          if (!m) continue;
-          const num = parseInt(m[1], 10);
-          const cur = s.lastIssuedNumber || 0;
-          if (Number.isFinite(num) && num > cur) {
-            await (db as any).employeeCodeSeries.update({
-              where: { id: s.id },
-              data: { lastIssuedNumber: num, lastIssuedCode: resolvedEmployeeId },
-            }).catch(() => null);
-          }
-        }
-      } catch { /* non-fatal pointer sync */ }
-    }
-    // Write resolved values back into body so the destructuring below picks them up
-    (body as any).employeeId = resolvedEmployeeId;
-    (body as any).departmentId = finalDepartmentId || resolvedDepartmentId;
-    (body as any).designationId = finalDesignationId || resolvedDesignationId;
-    (body as any).branchId = resolvedBranchId;
-    (body as any).companyId = resolvedCompanyId;
+    // (Employee ID resolution: the NEW code series tables (EmployeeCodeSeries,
+    // saved from the Employee Code settings screen) are authoritative; the
+    // legacy §4.2 generator is the fallback. DYNAMIC ASSIGNMENT: the Add
+    // Employee form's Auto mode sends `employeeIdAuto: true` and NO employeeId —
+    // the SERVER generates the code from the tenant's configured series at the
+    // moment of creation, matching the series assigned to the employment type.
+    // Manual mode still sends the typed ID (uniqueness-checked).)
+    body.departmentId = finalDepartmentId || resolvedDepartmentId;
+    body.designationId = finalDesignationId || resolvedDesignationId;
+    body.branchId = resolvedBranchId;
+    body.companyId = resolvedCompanyId;
 
     // 5) Probation & Notice settings — apply the type-specific defaults
     //    (probation status + notice period) when the form did not provide them.
     if (empRules && isAuthed) {
-      const empType = (body as any).employeeType || (body as any).employmentType || null;
+      const empType = body.employeeType || body.employmentType || null;
       const noticeRow = probationForType(empRules.probationNotice, empType);
       if (noticeRow) {
-        if ((body as any).noticePeriodDays === undefined && noticeRow.noticeAfter > 0) {
-          (body as any).noticePeriodDays = noticeRow.noticeAfter;
+        if (body.noticePeriodDays === undefined && noticeRow.noticeAfter > 0) {
+          body.noticePeriodDays = noticeRow.noticeAfter;
         }
         // Confirmation date — dynamically assigned from the configured
         // probation months for THIS employment type (Employee Configuration →
@@ -1126,26 +1047,26 @@ export async function POST(request: Request) {
         // Intern / trainee / contract / consultant types have no probation.
         const probExempt = /intern|trainee|contract|consultant/i.test(String(empType || ''));
         if (
-          (body as any).probationEndDate === undefined &&
+          body.probationEndDate === undefined &&
           empRules.probationNotice.probEnabled &&
           Number(noticeRow.probationMonths) > 0 &&
           !probExempt
         ) {
-          const dojV = (body as any).dateOfJoining;
+          const dojV = body.dateOfJoining;
           if (dojV) {
             const d = new Date(String(dojV));
             if (!isNaN(d.getTime())) {
               d.setMonth(d.getMonth() + Number(noticeRow.probationMonths));
-              (body as any).probationEndDate = d.toISOString().split('T')[0];
+              body.probationEndDate = d.toISOString().split('T')[0];
             }
           }
         }
-        if ((body as any).employeeStatus === undefined || (body as any).employeeStatus === null || (body as any).employeeStatus === '') {
+        if (body.employeeStatus === undefined || body.employeeStatus === null || body.employeeStatus === '') {
           const internish = /intern|trainee/i.test(String(empType || ''));
           if (empRules.probationNotice.probEnabled && noticeRow.probationMonths > 0 && !internish) {
-            (body as any).employeeStatus = 'probation';
+            body.employeeStatus = 'probation';
           } else {
-            (body as any).employeeStatus = 'confirmed';
+            body.employeeStatus = 'confirmed';
           }
         }
       }
@@ -1154,8 +1075,8 @@ export async function POST(request: Request) {
     // ─── BUG-18: Resolve leave policy name to ID ───
     // The form sends the leave policy name as `leavePolicy`, but the Employee
     // schema stores `leavePolicyId`. Resolve the name to an ID here.
-    const leavePolicyName = (body as any).leavePolicy;
-    let resolvedLeavePolicyId = (body as any).leavePolicyId;
+    const leavePolicyName = body.leavePolicy;
+    let resolvedLeavePolicyId = body.leavePolicyId;
     if (!resolvedLeavePolicyId && leavePolicyName) {
       try {
         const policy = await db.leavePolicyRule.findFirst({
@@ -1164,7 +1085,7 @@ export async function POST(request: Request) {
         });
         if (policy) {
           resolvedLeavePolicyId = policy.id;
-          (body as any).leavePolicyId = policy.id;
+          body.leavePolicyId = policy.id;
         }
       } catch { /* non-fatal — leavePolicyRule table may not exist */ }
     }
@@ -1174,13 +1095,13 @@ export async function POST(request: Request) {
     // (plus the ID when available); the Employee schema stores
     // `attendancePolicyId`. Resolving here guarantees the selected policy is
     // really assigned to the employee record.
-    if (!(body as any).attendancePolicyId && (body as any).attendancePolicy) {
+    if (!body.attendancePolicyId && body.attendancePolicy) {
       try {
-        const apolicy = await (db as any).attendancePolicyRule?.findFirst?.({
-          where: { name: (body as any).attendancePolicy },
+        const apolicy = await db.attendancePolicyRule.findFirst({
+          where: { name: body.attendancePolicy },
           select: { id: true },
         });
-        if (apolicy?.id) (body as any).attendancePolicyId = apolicy.id;
+        if (apolicy?.id) body.attendancePolicyId = apolicy.id;
       } catch { /* non-fatal — attendancePolicyRule table may not exist */ }
     }
 
@@ -1190,28 +1111,28 @@ export async function POST(request: Request) {
 
     // 1) employmentType (form) → employeeType (schema). Without this mapping
     //    every employee silently fell back to the 'full_time' default.
-    if ((body as any).employmentType && !(body as any).employeeType) {
-      (body as any).employeeType = String((body as any).employmentType)
+    if (body.employmentType && !body.employeeType) {
+      body.employeeType = String(body.employmentType)
         .trim()
         .toLowerCase()
         .replace(/[\s-]+/g, '_'); // "Part-time" → "part_time", "Full time" → "full_time"
     }
 
     // 2) costCentre (form) → costCenter (schema column, stored via raw SQL)
-    if ((body as any).costCentre && !(body as any).costCenter) {
-      (body as any).costCenter = (body as any).costCentre;
+    if (body.costCentre && !body.costCenter) {
+      body.costCenter = body.costCentre;
     }
 
     // 3) subDepartment (form) → subDepartment column (if it exists in the DB,
     //    stored via the raw-SQL extra map). Normalize the spelling too.
-    if ((body as any).subDepartment && !(body as any).subDept) {
-      (body as any).subDept = (body as any).subDepartment;
+    if (body.subDepartment && !body.subDept) {
+      body.subDept = body.subDepartment;
     }
 
     // 4) reportingManager (form sends a NAME) → reportingManagerId (schema).
     //    Resolve the selected manager name to their Employee.id.
-    const reportingManagerName = (body as any).reportingManager;
-    if (reportingManagerName && !(body as any).reportingManagerId) {
+    const reportingManagerName = body.reportingManager;
+    if (reportingManagerName && !body.reportingManagerId) {
       try {
         const mgrName = String(reportingManagerName).split(' · ')[0].trim();
         const [mgrFirst, ...mgrRest] = mgrName.split(' ');
@@ -1226,7 +1147,7 @@ export async function POST(request: Request) {
           select: { id: true },
         });
         if (mgr) {
-          (body as any).reportingManagerId = mgr.id;
+          body.reportingManagerId = mgr.id;
         }
       } catch { /* non-fatal */ }
     }
@@ -1245,7 +1166,9 @@ export async function POST(request: Request) {
     // through to db.employee.create(), Prisma throws P2009: Unknown argument.
     // We explicitly whitelist the known fields to avoid this.
     const {
-      employeeId,
+      // BUG_432 — the typed id only; an Auto-mode create has none yet (the
+      // series number is allocated after validation, further below).
+      employeeId: providedEmployeeId,
       firstName,
       lastName,
       email,
@@ -1297,16 +1220,16 @@ export async function POST(request: Request) {
       // Optional relationship fields (added in newer schema versions)
       reportingManagerId,
       leavePolicyId,
-      leavePolicyIds,
       attendancePolicyId,
       travelPolicyId,
       salaryStructureId,
     } = body;
 
-    if (!employeeId || !firstName || !lastName || !email || !departmentId || !designationId) {
+    if (!firstName || !lastName || !email || !departmentId || !designationId) {
       // Build specific list of missing fields for user-friendly error
+      // (Employee ID is NOT listed: Auto-mode creates have none yet — it is
+      // generated from the series after validation, BUG_432.)
       const missingFields: string[] = [];
-      if (!employeeId) missingFields.push('Employee ID');
       if (!firstName) missingFields.push('First Name');
       if (!lastName) missingFields.push('Last Name');
       if (!email) missingFields.push('Email');
@@ -1329,8 +1252,14 @@ export async function POST(request: Request) {
       if (!phoneResult.valid) {
         return NextResponse.json({ error: phoneResult.error }, { status: 400, headers: corsHeaders() });
       }
-      const matchingPhone = await db.employee.findFirst({ where: { phone }, select: { id: true } });
-      if (matchingPhone) return NextResponse.json({ error: 'This phone number is already registered.' }, { status: 409, headers: corsHeaders() });
+      // BUG_456 — compare on digits only (the Add page now stores digits only)
+      // and use the unified "Mobile number already exists" wording.
+      const phoneDigits = phone.replace(/\D/g, '');
+      const matchingPhone = await db.employee.findFirst({
+        where: { OR: [{ phone }, { phone: { in: [phoneDigits, `+91${phoneDigits}`, `91${phoneDigits}`] } }] },
+        select: { id: true },
+      }).catch(() => null);
+      if (matchingPhone) return NextResponse.json({ error: 'Mobile number already exists', code: 'MOBILE_EXISTS' }, { status: 409, headers: corsHeaders() });
     }
     // BUG_428 — duplicate joiners: the invite goes to personalEmail, but it
     // was never checked, so the same person could be added twice (QA saw
@@ -1344,11 +1273,45 @@ export async function POST(request: Request) {
         }
       }
     }
+    // BUG_428 — same-name guard (first + last, case-insensitive): the email
+    // and phone checks above never caught a re-added person with a new
+    // mailbox. Flag it with a 409 like the other duplicate checks.
+    if (firstName && lastName) {
+      const sameName = await db.employee.findFirst({
+        where: {
+          firstName: { equals: String(firstName).trim(), mode: 'insensitive' },
+          lastName: { equals: String(lastName).trim(), mode: 'insensitive' },
+        },
+        select: { id: true, firstName: true, lastName: true, employeeId: true },
+      }).catch(() => null);
+      if (sameName) {
+        return NextResponse.json(
+          {
+            error: `An employee with the same name already exists: ${sameName.firstName || ''} ${sameName.lastName || ''} (${sameName.employeeId || 'existing record'})`,
+            code: 'SAME_NAME_EXISTS',
+            duplicate: { employeeId: sameName.employeeId, dbId: sameName.id },
+          },
+          { status: 409, headers: corsHeaders() }
+        );
+      }
+    }
     if (email && typeof email === 'string') {
       // Validate email format AND ensure it's an official email (not personal)
       const emailResult = validateOfficialEmail(email);
       if (!emailResult.valid) {
         return NextResponse.json({ error: emailResult.error }, { status: 400, headers: corsHeaders() });
+      }
+      // BUG_432 — duplicate-email check runs BEFORE the Employee ID is generated
+      // (further below), so a rejected create never burns a series number.
+      const existingEmail = await db.employee.findFirst({
+        where: { email },
+        select: { id: true },
+      });
+      if (existingEmail) {
+        return NextResponse.json(
+          { error: 'Employee with this email already exists' },
+          { status: 409, headers: corsHeaders() }
+        );
       }
     }
     if (aadhaarNumber && typeof aadhaarNumber === 'string') {
@@ -1380,6 +1343,100 @@ export async function POST(request: Request) {
     if (body.pfNomineeName) { const result = validateNomineeName(String(body.pfNomineeName)); if (!result.valid) return NextResponse.json({ error: result.error }, { status: 400, headers: corsHeaders() }); }
     if (body.lwfNumber) { const result = validateLWFNumber(String(body.lwfNumber)); if (!result.valid) return NextResponse.json({ error: result.error }, { status: 400, headers: corsHeaders() }); }
 
+    // ─── BUG_432 — Employee ID generation AFTER validation ───
+    // Every check above can reject the create; running the series generator
+    // after them means a rejected create never burns a running number. The
+    // generator itself allocates atomically (compare-and-set on the series
+    // counter), so parallel HRs can never be handed the same code.
+    let resolvedEmployeeId = providedEmployeeId;
+    if (body.employeeIdAuto === true) resolvedEmployeeId = undefined;
+    if (!resolvedEmployeeId) {
+      // 4) Employee Code settings — generate from the active series
+      if (empRules && decodedTenantId) {
+        try {
+          // The series composer uses the department CODE (e.g. "SD"), not its name.
+          let deptCode: string | null = null;
+          if (finalDepartmentId) {
+            const dep = await db.department.findUnique({ where: { id: finalDepartmentId }, select: { code: true, name: true } }).catch(() => null);
+            deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+          }
+          const gen = await nextEmployeeCode(db, decodedTenantId, {
+            employmentType: body.employeeType || body.employmentType || null,
+            departmentCode: deptCode,
+            manualId: body.employeeCodeManual || null,
+          });
+          if (gen?.code) {
+            resolvedEmployeeId = gen.code;
+            console.log(`[Employees POST] code from series "${gen.seriesName}": ${gen.code}`);
+          }
+        } catch (codeErr) {
+          return NextResponse.json(
+            { error: (codeErr as Error)?.message || 'Employee code generation failed' },
+            { status: 400, headers: corsHeaders() }
+          );
+        }
+      }
+    }
+    if (!resolvedEmployeeId) {
+      try {
+        const { generateEmployeeId } = await import('@/lib/employee-id-format');
+        resolvedEmployeeId = await generateEmployeeId(db, {
+          employmentType: body.employeeType || body.employmentType || null,
+          departmentName: departmentName || null,
+          companyName: companyName || null,
+          tenantId: decodedTenantId || null,
+          manualId: null,
+        });
+      } catch (e) {
+        console.warn('[employees POST] employee-id-format generator failed, falling back:', e);
+        try {
+          const existing = await db.employee.findMany({ select: { employeeId: true }, orderBy: { employeeId: 'desc' }, take: 200 });
+          const nums = existing.map(e => parseInt((e.employeeId || '').replace(/\D/g, ''), 10)).filter(n => !isNaN(n));
+          const nextNum = nums.length ? Math.max(...nums) + 1 : 1;
+          resolvedEmployeeId = `MARQ${String(nextNum).padStart(3, '0')}`;
+        } catch {
+          resolvedEmployeeId = `EMP-${Date.now()}`;
+        }
+      }
+    }
+    if (!resolvedEmployeeId) {
+      return NextResponse.json({ error: 'Employee ID could not be generated — check Employee Settings → Employee Code' }, { status: 400, headers: corsHeaders() });
+    }
+    const employeeId: string = resolvedEmployeeId;
+    body.employeeId = employeeId;
+
+    // ─── Keep the code-series pointer in sync (2026-12-18) ───
+    // The Add Employee form previews the next code from the series and
+    // submits it. nextEmployeeCode (server generation) already advances
+    // lastIssuedNumber, but when the CLIENT supplies the series-formatted
+    // ID the pointer used to stay behind — so Employee Settings' live
+    // preview kept showing an already-issued code as "next". Whenever the
+    // resolved code belongs to one of the tenant's series, advance that
+    // series' pointer so it never falls behind the codes actually issued.
+    if (decodedTenantId) {
+      try {
+        const seriesRows = await db.employeeCodeSeries.findMany({
+          where: { tenantId: decodedTenantId },
+        }).catch(() => []);
+        for (const s of seriesRows || []) {
+          if (!s?.prefix || !String(employeeId).startsWith(s.prefix)) continue;
+          const sep = s.separator || '-';
+          const rest = String(employeeId).slice(s.prefix.length);
+          if (sep && !rest.startsWith(sep)) continue;
+          const m = rest.match(/(\d+)\s*$/);
+          if (!m) continue;
+          const num = parseInt(m[1], 10);
+          const cur = s.lastIssuedNumber || 0;
+          if (Number.isFinite(num) && num > cur) {
+            await db.employeeCodeSeries.update({
+              where: { id: s.id },
+              data: { lastIssuedNumber: num, lastIssuedCode: employeeId },
+            }).catch(() => null);
+          }
+        }
+      } catch { /* non-fatal pointer sync */ }
+    }
+
     // Try to create in database
     try {
       // Check for duplicate employeeId
@@ -1393,16 +1450,8 @@ export async function POST(request: Request) {
         );
       }
 
-      // Check for duplicate email
-      const existingEmail = await db.employee.findFirst({
-        where: { email },
-      });
-      if (existingEmail) {
-        return NextResponse.json(
-          { error: 'Employee with this email already exists' },
-          { status: 409, headers: corsHeaders() }
-        );
-      }
+      // (Duplicate official email is rejected above, BEFORE the Employee ID is
+      // generated — BUG_432 — so it is not re-checked here.)
 
       // ─── Multi-tenancy: enforce group company employee strength limit ───
       //
@@ -1590,7 +1639,8 @@ export async function POST(request: Request) {
           (firstErrObj.message && firstErrObj.message.includes('does not exist'))
         ) {
           console.warn('[Employees POST] First attempt failed, retrying without optional fields:', firstErrObj.message);
-          const { isManagement: _strip, ...createDataStripped } = createData;
+          const createDataStripped: Record<string, unknown> = { ...createData };
+          delete createDataStripped.isManagement;
           employee = await db.employee.create({
             data: createDataStripped,
             include: { department: true, designation: true, branch: true },
@@ -1714,16 +1764,16 @@ export async function POST(request: Request) {
       // Task 137 — structured row collections for the NEW employee
       try {
         if (Array.isArray(body.experiences) && body.experiences.length) {
-          await replaceEmployeeExperience(db as unknown as Record<string, any>, employee.id, body.experiences);
+          await replaceEmployeeExperience(db as unknown as Record<string, unknown>, employee.id, body.experiences);
         }
         if (Array.isArray(body.skills) && body.skills.length) {
-          await replaceEmployeeSkills(db as unknown as Record<string, any>, employee.id, body.skills);
+          await replaceEmployeeSkills(db as unknown as Record<string, unknown>, employee.id, body.skills);
         }
         if (Array.isArray(body.dependents) && body.dependents.length) {
-          await replaceEmployeeDependents(db as unknown as Record<string, any>, employee.id, body.dependents);
+          await replaceEmployeeDependents(db as unknown as Record<string, unknown>, employee.id, body.dependents);
         }
         if (Array.isArray(body.achievements) && body.achievements.length) {
-          await replaceEmployeeAchievements(db as unknown as Record<string, any>, employee.id, body.achievements);
+          await replaceEmployeeAchievements(db as unknown as Record<string, unknown>, employee.id, body.achievements);
         }
       } catch (rowsErr) {
         console.warn('[Employees POST] experience/skill/dependent/achievement rows update failed:', rowsErr);
@@ -1755,6 +1805,19 @@ export async function POST(request: Request) {
             },
           });
         } catch { /* non-critical — schema-sync may not have run yet */ }
+      }
+
+      // ─── BUG_401 — persist the Add Employee "ESS Login Access" and "Profile
+      // Completion Due" choices. The form posted them but the server dropped
+      // them; they now live with the employee (one JSON row in the Setting
+      // table — the Employee model has no JSON column) and drive the
+      // "complete your profile by" date in the invitation email.
+      if (isAuthed && decodedTenantId) {
+        await saveEmployeeCreationPrefs(db, decodedTenantId, employee.id, {
+          essLoginAccess: body.essLoginAccess !== false,
+          profileCompletionDue: String(body.profileCompletionDue || ''),
+          employeeId: employee.employeeId,
+        });
       }
 
       // ─── Role-based User account creation ───
@@ -1835,7 +1898,7 @@ export async function POST(request: Request) {
       // This is the "connect" between /employees/configuration and the
       // particular employee being added.
       const pnCfg = empRules?.probationNotice || null;
-      const pnTypeRaw = employeeType || (body as any).employmentType || null;
+      const pnTypeRaw = employeeType || body.employmentType || null;
       const pnRow = pnCfg ? probationForType(pnCfg, pnTypeRaw) : null;
       const pnExempt = /intern|trainee|contract|consultant/i.test(String(pnTypeRaw || ''));
       const willBeProbation = !!(
@@ -1844,7 +1907,7 @@ export async function POST(request: Request) {
       );
       if ((employeeStatus === 'probation' || willBeProbation) && dateOfJoining) {
         try {
-          const onboardingConfig = await loadEmployeeSetting(db as Record<string, any>, request, 'employee_onboarding_config', {
+          const onboardingConfig = await loadEmployeeSetting(db as unknown as Record<string, unknown>, request, 'employee_onboarding_config', {
             autoCreateProbationReview: true, defaultProbationMonths: 6, initialProbationStatus: 'pending',
           });
           // Calculate the probation end date — the configured probation months
@@ -1949,9 +2012,9 @@ export async function POST(request: Request) {
         const n = parseInt(m[1], 10);
         return m[2].toLowerCase() === 'day' ? n * 24 : n;
       };
-      const tempValidityHours = validityHoursOf((empRules as any)?.loginCredentials?.tempValidity);
-      const inviteExpiryDays =
-        Number((empRules as any)?.invite?.expiryDays) > 0 ? Number((empRules as any).invite.expiryDays) : 7;
+      const tempValidityHours = validityHoursOf(empRules?.loginCredentials?.tempValidity);
+      // BUG_401 — invite settings drive the credential link validity
+      const inviteExpiryDays = Number(empRules?.invite.expiryDays) || 7;
       const credentialExpiryDays =
         tempValidityHours && tempValidityHours > 0
           ? Math.max(1, Math.min(inviteExpiryDays, Math.ceil(tempValidityHours / 24)))
@@ -1964,23 +2027,7 @@ export async function POST(request: Request) {
           const { hashPasswordFast } = await import('@/lib/auth');
 
           // ─── BUG-09: Generate secure login credentials ───
-          // Generate a strong temporary password
-          const generateRandomPassword = (length = 12): string => {
-            const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-            const lower = 'abcdefghijklmnopqrstuvwxyz';
-            const digits = '0123456789';
-            const special = '!@#$%&*';
-            const all = upper + lower + digits + special;
-            let pwd = '';
-            pwd += upper[Math.floor(Math.random() * upper.length)];
-            pwd += lower[Math.floor(Math.random() * lower.length)];
-            pwd += digits[Math.floor(Math.random() * digits.length)];
-            pwd += special[Math.floor(Math.random() * special.length)];
-            for (let i = pwd.length; i < length; i++) {
-              pwd += all[Math.floor(Math.random() * all.length)];
-            }
-            return pwd.split('').sort(() => Math.random() - 0.5).join('');
-          };
+          // Module-level generateRandomPassword() issues the temporary password.
 
           // Username = personal email (or official email if no personal email)
           const username = personalEmail || email || '';
@@ -2076,7 +2123,7 @@ export async function POST(request: Request) {
           //                chosen date, then wipes the password column
           //   'later'    → pending only; nothing is emailed
           if (sendInvitation === 'schedule' && scheduledAtDate) {
-            const { encryptForInvitation } = await import('@/lib/invitation-email');
+            const { encryptForInvitation } = await import('@/lib/invitation-crypto');
             // The onboarding link must still be alive AFTER the scheduled send:
             // expiry = scheduled date + the configured credential window.
             const schedExpires = new Date(scheduledAtDate.getTime() + credentialExpiryDays * 86400000);
@@ -2130,6 +2177,10 @@ export async function POST(request: Request) {
               const tenantName = companyName || '3Boxes HRMS';
 
               const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
+              // BUG_401 — the joiner is told by when to complete the profile
+              // (HR's "Profile Completion Due" choice) and which sections
+              // Settings → Invite assigns.
+              const completeBy = profileCompletionDueDate(body.profileCompletionDue, dateOfJoining)?.label || null;
               const emailHtml = buildInvitationEmailHtml({
                 tenantName,
                 firstName,
@@ -2140,7 +2191,9 @@ export async function POST(request: Request) {
                 onboardingLink,
                 loginUrl,
                 credentialExpiryDays,
-                tempValidity: (empRules as any)?.loginCredentials?.tempValidity || null,
+                tempValidity: empRules?.loginCredentials?.tempValidity || null,
+                completeBy,
+                sections: empRules?.invite?.sections ?? null,
               });
               const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
 

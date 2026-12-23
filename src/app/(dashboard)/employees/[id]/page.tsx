@@ -1,8 +1,9 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
+  Icon, Badge, Btn, PageHeader, Card, Field, Input, Select,
   Grid, Section, LockedInput, ProfileAvatar, toast, getAuthHeaders, apiUrl,
   useCompanyOptionsWithIds, useEmployeeOptions, useRoles,
 } from '@/components/emp-ui';
@@ -10,7 +11,13 @@ import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
 import '../emp-me-styles.css';
 
-const PF_TABS = ['Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Bank & Identification', 'Experience & Education', 'Documents', 'Assets'];
+// BUG_438 — aligned with My Profile: Overseas (section JSON), Emergency and
+// Policies & Assignments were missing from the HR view; same details, only
+// edit rights differ.
+const PF_TABS = [
+  'Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Emergency', 'Bank & Identification',
+  'Experience & Education', 'Overseas', 'Documents', 'Policies & Assignments', 'Assets',
+];
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -23,6 +30,26 @@ function dayVal(d: any): string {
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return '';
   return dt.toISOString().split('T')[0];
+}
+// ─── BUG_438 — Job-tab helpers shared with My Profile ─────────────────────
+function tenureFrom(doj: any): string {
+  if (!doj) return '—';
+  const d = new Date(doj);
+  if (isNaN(d.getTime())) return '—';
+  const now = new Date();
+  const months = Math.max(0, (now.getFullYear() - d.getFullYear()) * 12 + (now.getMonth() - d.getMonth()));
+  if (months <= 0) return 'Joined this month';
+  const yrs = Math.floor(months / 12);
+  return yrs > 0 ? `${yrs} yr${yrs !== 1 ? 's' : ''} ${months % 12} mo${months % 12 !== 1 ? 's' : ''}` : `${months} mo${months !== 1 ? 's' : ''}`;
+}
+function empStatusLabel(v: any): string {
+  const map: Record<string, string> = { confirmed: 'Confirmed', probation: 'Probation', trainee: 'Trainee', intern: 'Intern', contract: 'Contract', consultant: 'Consultant' };
+  if (!v) return '—';
+  return map[String(v).toLowerCase()] || v;
+}
+function prettyKey(v: any): string {
+  if (v === undefined || v === null || String(v).trim() === '') return '—';
+  return String(v).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase());
 }
 
 // Field-Value display component
@@ -78,8 +105,11 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, children, fields }: an
 // accountHolderName/accountType — onboarding, bulk import and My Profile all
 // write those; bankAccountHolderName/bankAccountType were phantom raw columns
 // nothing else filled, which is why the editor opened with empty fields.)
+// BUG_439 — bloodGroup / upiId / uan / esiNumber / pfNominee / taxRegime were
+// removed from the form and the keys (Health and Statutory are gone from
+// onboarding; the API no longer accepts them either).
 const EDITABLE_KEYS = [
-  'firstName', 'middleName', 'lastName', 'dateOfBirth', 'gender', 'maritalStatus', 'nationality', 'bloodGroup',
+  'firstName', 'middleName', 'lastName', 'dateOfBirth', 'gender', 'maritalStatus', 'nationality',
   'fatherName', 'motherName', 'spouseName', 'physicallyChallenged',
   'employeeStatus', 'employeeType', 'dateOfJoining', 'departmentId', 'designationId', 'branchId',
   'reportingManagerId', 'role', 'status', 'grade', 'skill', 'subDept', 'plant', 'posting', 'costCenter',
@@ -87,8 +117,8 @@ const EDITABLE_KEYS = [
   'personalEmail', 'phone', 'alternatePhone', 'address', 'city', 'state', 'zipCode', 'country',
   'currentAddress', 'currentCity', 'currentState', 'currentZipCode',
   'emergencyContactName', 'emergencyContactPhone', 'emergencyContactRelation',
-  'accountHolderName', 'bankName', 'accountType', 'bankAccountNo', 'bankIfscCode', 'upiId',
-  'panNumber', 'aadhaarNumber', 'taxId', 'uan', 'esiNumber', 'pfNominee', 'taxRegime',
+  'accountHolderName', 'bankName', 'accountType', 'bankAccountNo', 'bankIfscCode',
+  'panNumber', 'aadhaarNumber', 'taxId',
   'previousCompany', 'previousDesignation', 'previousEmploymentPeriod', 'totalExperience',
   'highestQualification', 'specialization', 'institute', 'yearOfPassing', 'score',
 ] as const;
@@ -140,6 +170,9 @@ export default function EmployeeDetailPage() {
     finally { setLoading(false); }
   }, [empId]);
 
+  // Mount / id change → load; fetchEmp raises the loading flag before fetching
+  // (legitimate synchronous setState from the loader, see react-hooks rule).
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { fetchEmp(); }, [fetchEmp]);
 
   // ─── Profile photo: upload parks in avatarPending, then the same
@@ -248,7 +281,7 @@ export default function EmployeeDetailPage() {
   const buildPayload = useMemo(() => {
     const out: Record<string, any> = {};
     for (const k of EDITABLE_KEYS) {
-      let v = editForm[k];
+      const v = editForm[k];
       if (v === undefined) continue;
       const orig = (emp as any)?.[k];
       if (DATE_KEYS.includes(k as any)) {
@@ -413,7 +446,7 @@ export default function EmployeeDetailPage() {
               <Field label="Gender"><Select options={['Female', 'Male', 'Non-binary', 'Prefer not to say']} value={editForm.gender || ''} onChange={(e: any) => set('gender', e.target.value)} /></Field>
               <Field label="Marital Status"><Select options={['Single', 'Married', 'Divorced', 'Widowed']} value={editForm.maritalStatus || ''} onChange={(e: any) => set('maritalStatus', e.target.value)} /></Field>
               <Field label="Nationality"><Input value={editForm.nationality || ''} onChange={(e: any) => set('nationality', e.target.value)} /></Field>
-              <Field label="Blood Group"><Select options={['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-']} value={editForm.bloodGroup || ''} onChange={(e: any) => set('bloodGroup', e.target.value)} /></Field>
+              {/* BUG_439 — Blood Group removed (Health data, no longer collected) */}
               <Field label="Physically Challenged"><Select options={['No', 'Yes']} value={editForm.physicallyChallenged || ''} onChange={(e: any) => set('physicallyChallenged', e.target.value)} /></Field>
               <Field label="Father's Name"><Input value={editForm.fatherName || ''} onChange={(e: any) => set('fatherName', e.target.value)} /></Field>
               <Field label="Mother's Name"><Input value={editForm.motherName || ''} onChange={(e: any) => set('motherName', e.target.value)} /></Field>
@@ -474,21 +507,17 @@ export default function EmployeeDetailPage() {
             </Grid>
           </Section>
 
-          <Section title="Bank & Statutory">
+          {/* BUG_439 — UPI ID / UAN / ESI / PF Nominee / Tax Regime removed (Statutory is gone) */}
+          <Section title="Bank & Identification">
             <Grid cols={3}>
               <Field label="Account Holder Name"><Input value={editForm.accountHolderName || ''} onChange={(e: any) => set('accountHolderName', e.target.value)} /></Field>
               <Field label="Bank Name"><Input value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)} /></Field>
               <Field label="Account Type"><Select options={['Savings', 'Salary', 'Current']} value={editForm.accountType || ''} onChange={(e: any) => set('accountType', e.target.value)} /></Field>
               <Field label="Account Number"><Input value={editForm.bankAccountNo || ''} onChange={(e: any) => set('bankAccountNo', e.target.value)} /></Field>
               <Field label="IFSC Code"><Input value={editForm.bankIfscCode || ''} onChange={(e: any) => set('bankIfscCode', e.target.value.toUpperCase())} /></Field>
-              <Field label="UPI ID"><Input value={editForm.upiId || ''} onChange={(e: any) => set('upiId', e.target.value)} /></Field>
               <Field label="PAN Number"><Input value={editForm.panNumber || ''} onChange={(e: any) => set('panNumber', e.target.value.toUpperCase())} /></Field>
               <Field label="Aadhaar Number"><Input value={editForm.aadhaarNumber || ''} onChange={(e: any) => set('aadhaarNumber', e.target.value)} /></Field>
               <Field label="Tax ID"><Input value={editForm.taxId || ''} onChange={(e: any) => set('taxId', e.target.value)} /></Field>
-              <Field label="UAN (PF)"><Input value={editForm.uan || ''} onChange={(e: any) => set('uan', e.target.value)} /></Field>
-              <Field label="ESI Number"><Input value={editForm.esiNumber || ''} onChange={(e: any) => set('esiNumber', e.target.value)} /></Field>
-              <Field label="PF Nominee"><Input value={editForm.pfNominee || ''} onChange={(e: any) => set('pfNominee', e.target.value)} /></Field>
-              <Field label="Tax Regime"><Select options={['New Regime', 'Old Regime']} value={editForm.taxRegime || ''} onChange={(e: any) => set('taxRegime', e.target.value)} /></Field>
             </Grid>
           </Section>
 
@@ -530,7 +559,10 @@ export default function EmployeeDetailPage() {
               <div><dt>Department</dt><dd>{dept}</dd></div>
               <div><dt>Designation</dt><dd>{desig}</dd></div>
               <div><dt>Grade / Level</dt><dd>{emp.grade || '—'}</dd></div>
-              <div><dt>Company / Legal Entity</dt><dd>{(emp as any).company?.name || (emp as any).companyName || '—'}</dd></div>
+              {/* BUG_453 — Add-Employee fields HR entered */}
+              <div><dt>Skill</dt><dd>{emp.skill || '—'}</dd></div>
+              <div><dt>Employee Sub Type</dt><dd>{emp.employeeSubType || emp.subType || '—'}</dd></div>
+              <div><dt>Company / Legal Entity</dt><dd>{(emp as any).company?.name || (emp as any).companyMappings?.[0]?.company?.name || (emp as any).companyName || '—'}</dd></div>
               <div><dt>Branch</dt><dd>{branch}</dd></div>
               <div><dt>Reporting Manager</dt><dd>{mgr}</dd></div>
               <div><dt>Date of Joining</dt><dd>{fmtDate(emp.dateOfJoining)}</dd></div>
@@ -567,6 +599,7 @@ export default function EmployeeDetailPage() {
 
       {/* ─── Job & Employment tab ─── */}
       {tab === 'Job & Employment' && (
+        <>
         <PS icon="briefcase" title="Employment Details" cols={2}
           onEdit={handleEdit} locked={!canEdit}
           fields={[
@@ -581,6 +614,7 @@ export default function EmployeeDetailPage() {
             ['Plant', emp.plant || '—', 'hr'],
             ['Posting At', emp.posting || '—', 'hr'],
             ['Reporting Manager', mgr, 'hr'],
+            ['Employee Sub Type', emp.employeeSubType || emp.subType || '—', 'hr'],
             ['Grade / Level', emp.grade || emp.level || '—'],
             ['Skill Level', emp.skill || '—'],
             ['Cost Centre', emp.costCenter || '—'],
@@ -590,6 +624,105 @@ export default function EmployeeDetailPage() {
             ['Is Management', emp.isManagement ? 'Yes' : 'No'],
           ]}
         />
+        {/* BUG_438 — tenure / probation + reporting & approver info, as on My Profile */}
+        <div className="pf-2">
+          <PS icon="clock" title="Tenure, Probation & Contract" locked cols={1} sub="Derived from the Date of Joining and employment status on record"
+            fields={[
+              ['Tenure', tenureFrom(emp.dateOfJoining), 'lock'],
+              ['Probation', String(emp.employeeStatus || '').toLowerCase() === 'probation' ? 'In probation' : empStatusLabel(emp.employeeStatus), 'lock'],
+              ['Contract type', prettyKey(emp.employeeType), 'lock'],
+              ['Source of hire', emp.sourceOfHire || '—', 'lock'],
+            ]}
+          />
+          <PS icon="shield" title="Reporting & Approvers" locked cols={1} sub="Set by HR — drives approvals and escalation">
+            {(!(emp.dottedManagers || []).length && !(emp.approvers || []).length && !(emp.directReports || []).length) ? (
+              <div className="info-b"><Icon name="info" size={15} /><div>No approver chain configured yet — requests currently go straight to HR.</div></div>
+            ) : (
+              <div style={{ display: 'grid', gap: 8 }}>
+                {(emp.dottedManagers || []).map((d: { name?: string; managerType?: string; notes?: string }, i: number) => (
+                  <div key={`dm-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px' }}>
+                    <b style={{ fontSize: 13 }}>{d.name || '—'}</b>
+                    <div className="muted xs">{d.managerType === 'dotted' ? 'Dotted-line / functional manager' : (d.managerType || 'Manager')}{d.notes ? ` · ${d.notes}` : ''}</div>
+                  </div>
+                ))}
+                {(emp.approvers || []).map((a: { approverName?: string; approverType?: string }, i: number) => (
+                  <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                    <b style={{ fontSize: 13 }}>Approval tier {i + 1}</b>
+                    <div className="muted xs">{a.approverName || '—'} · {String(a.approverType || '').replace(/_/g, ' ')}</div>
+                  </div>
+                ))}
+                {(emp.directReports || []).length > 0 && (
+                  <div className="muted xs"><b>Direct reports:</b> {(emp.directReports || []).map((r: { firstName?: string; lastName?: string }) => `${r.firstName || ''} ${r.lastName || ''}`.trim()).filter(Boolean).join(', ')}</div>
+                )}
+              </div>
+            )}
+          </PS>
+        </div>
+        </>
+      )}
+
+      {/* ─── Emergency tab (BUG_438 — section JSON contacts + Employee columns) ─── */}
+      {tab === 'Emergency' && (() => {
+        const sec = (emp.profileSections || []).find((x: { sectionKey?: string }) => x.sectionKey === 'emergency')?.data || {};
+        const contacts: any[] = Array.isArray(sec.contacts) && sec.contacts.length
+          ? sec.contacts
+          : (emp.emergencyContactName || emp.emergencyContactPhone
+              ? [{ name: emp.emergencyContactName, relationship: emp.emergencyContactRelation, phone: emp.emergencyContactPhone }]
+              : []);
+        return (
+          <PS icon="phone" title="Emergency Contacts" locked={!canEdit} onEdit={handleEdit} cols={1} sub="From the onboarding Emergency section and the employee record">
+            {contacts.length === 0 ? (
+              <div className="info-b"><Icon name="info" size={15} /><div>No emergency contacts recorded.</div></div>
+            ) : (
+              <div style={{ display: 'grid', gap: 8 }}>
+                {contacts.map((c: any, i: number) => (
+                  <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <div>
+                      <b style={{ fontSize: 13 }}>{c.name || '—'}</b>
+                      <div className="muted xs">{[c.relationship, c.altPhone ? `Alt ${c.altPhone}` : ''].filter(Boolean).join(' · ') || '—'}</div>
+                    </div>
+                    <span className="mono xs">{c.phone || '—'}</span>
+                    {i === 0 && <Badge tone="green">Primary</Badge>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </PS>
+        );
+      })()}
+
+      {/* ─── Overseas tab (BUG_438 — optional section JSON + passport columns) ─── */}
+      {tab === 'Overseas' && (() => {
+        const sec = (emp.profileSections || []).find((x: { sectionKey?: string }) => x.sectionKey === 'overseas')?.data || {};
+        const passportNumber = emp.passportNumber || sec.passportNumber || '—';
+        const validUntil = sec.passportValidUntil || emp.passportExpiry;
+        const holds = (sec.holdsPassport === 'Yes') || !!emp.passportNumber || !!sec.passportNumber;
+        return (
+          <PS icon="globe" title="Overseas Details" locked={!canEdit} onEdit={handleEdit} sub="Optional — passport, visa and work permit">
+            {holds ? (
+              <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
+                <FV label="Passport Number" value={passportNumber} mono />
+                <FV label="Valid Until" value={validUntil ? fmtDate(validUntil) : '—'} />
+                <FV label="Visa / Work Permit Type" value={sec.visaType || '—'} />
+                <FV label="Work Permit Details" value={sec.workPermitDetails || '—'} span />
+              </dl>
+            ) : (
+              <div className="info-b"><Icon name="info" size={15} /><div>No overseas details on record. This section is optional.</div></div>
+            )}
+          </PS>
+        );
+      })()}
+
+      {/* ─── Policies & Assignments tab (BUG_438 — same source as My Profile) ─── */}
+      {tab === 'Policies & Assignments' && (
+        <PS icon="file" title="Policies & Assignments" locked sub="Assigned by HR — read-only">
+          <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
+            <FV label="Leave Policy" value={emp.policies?.leave?.name || '—'} kind="lock" sub={emp.policies?.leave ? 'Assigned by HR' : 'No policy assigned'} />
+            <FV label="Attendance / Shift Policy" value={emp.policies?.attendance?.name || '—'} kind="lock" sub={emp.policies?.attendance ? 'Assigned by HR' : 'No policy assigned'} />
+            <FV label="Salary Structure" value={emp.policies?.salaryStructure?.name || '—'} kind="lock" sub={emp.policies?.salaryStructure ? 'Assigned by HR' : 'No structure assigned'} />
+            <FV label="Shift" value={emp.shift || '—'} kind="lock" sub="From the employee record" />
+          </dl>
+        </PS>
       )}
 
       {/* ─── Contact & Family tab ─── */}
@@ -709,6 +842,36 @@ export default function EmployeeDetailPage() {
               <Icon name="file" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
               <div>No documents uploaded yet.</div>
               <div className="muted xs">Documents uploaded by the employee in ESS appear here.</div>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* ─── BUG_421 — Verification & Remarks (EmployeeSectionVerification rows) ─── */}
+      {tab === 'Documents' && (
+        <Card title="Verification & Remarks" sub="Section verification history — who verified what, when, and the remarks left for the employee">
+          {(emp.sectionVerifications || []).length === 0 ? (
+            <div className="empty-st" style={{ padding: 16 }}>
+              <Icon name="shield" size={22} style={{ opacity: 0.4, marginBottom: 6 }} />
+              <div>No verification remarks recorded yet.</div>
+              <div className="muted xs">HR verification actions from the Onboarding Tracker appear here.</div>
+            </div>
+          ) : (
+            <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+              <table className="diff">
+                <thead><tr><th>Section</th><th>Status</th><th>Old → New</th><th>Verified by</th><th>Remarks</th></tr></thead>
+                <tbody>
+                  {(emp.sectionVerifications || []).map((v: any, i: number) => (
+                    <tr key={v.id || i}>
+                      <td className="strong">{v.sectionName || prettyKey(v.sectionKey)}</td>
+                      <td><Badge tone={v.toStatus === 'verified' ? 'green' : v.toStatus === 'needs_correction' ? 'red' : 'amber'}>{prettyKey(v.toStatus)}</Badge></td>
+                      <td className="muted xs">{v.oldValue || v.newValue ? `${v.oldValue || 'Not provided'} → ${v.newValue || 'Not provided'}` : (v.fromStatus ? `${prettyKey(v.fromStatus)} → ${prettyKey(v.toStatus)}` : '—')}</td>
+                      <td className="xs">{v.actorName || v.actorRole || '—'}{v.createdAt ? <div className="muted xs">{fmtDate(v.createdAt)}</div> : null}</td>
+                      <td className="xs">{v.remarks || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </Card>

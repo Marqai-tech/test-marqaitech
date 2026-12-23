@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle and request payloads are consumed as any (kept surgical; no runtime change) */
 /**
  * Employee Update Request detail + actions API
  *
@@ -11,7 +12,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
-import { PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId, PERSONAL_SECTION_JSON_FIELDS } from '@/lib/employee-update-request';
+import {
+  PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId,
+  PERSONAL_SECTION_JSON_FIELDS, writeEmployeeColumnValue, applyApprovedProfilePhoto, clearPendingProfilePhoto,
+  isProfilePhotoField, attachUpdateRequestReviewer,
+} from '@/lib/employee-update-request';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 
 function corsHeaders() {
@@ -25,6 +30,10 @@ function corsHeaders() {
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
+
+// BUG_404 — `reviewedBy` (approver user) + `reviewedAt` (decision date) are
+// attached by attachUpdateRequestReviewer() from @/lib/employee-update-request
+// (EmployeeUpdateRequest has no relation to User).
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(req);
@@ -41,7 +50,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       },
     });
     if (!request) return NextResponse.json({ error: 'Request not found' }, { status: 404, headers: corsHeaders() });
-    return NextResponse.json({ request }, { headers: corsHeaders() });
+    const [hydrated] = await attachUpdateRequestReviewer(db as unknown as Record<string, unknown>, [request as unknown as Record<string, unknown>]);
+    return NextResponse.json({ request: hydrated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Update request GET error:', error);
     return NextResponse.json({ error: 'Failed' }, { status: 500, headers: corsHeaders() });
@@ -73,10 +83,12 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       if (updateRequest.status !== 'draft') {
         return NextResponse.json({ error: `Cannot submit a request that is ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
       }
-      // Delegate to the shared engine to set up the approval chain
+      // Delegate to the shared engine to set up the approval chain. The engine
+      // reuses the draft row (existingRequestId) and reports failures, which
+      // must reach the client instead of a blanket "submitted" message.
       try {
         const { applyEmployeeFieldChange } = await import('@/lib/employee-update-request');
-        await applyEmployeeFieldChange(db as Record<string, any>, {
+        const result = await applyEmployeeFieldChange(db as Record<string, any>, {
           auth: { userId: auth.userId, role: auth.role, tenantId: auth.tenantId },
           employeeId: updateRequest.employeeId,
           fieldName: updateRequest.fieldName,
@@ -87,7 +99,18 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           req,
           existingRequestId: id,
         });
-        return NextResponse.json({ message: 'Draft submitted for approval', finalized: false }, { headers: corsHeaders() });
+        if (!result.ok) {
+          return NextResponse.json({ error: result.error || 'Could not submit draft' }, { status: result.status || 400, headers: corsHeaders() });
+        }
+        // Section / photo drafts go through their own submission path (a new
+        // row), so the superseded draft must not linger as 'draft'.
+        if (result.request && (result.request as { id?: string }).id !== id) {
+          await db.employeeUpdateRequest.update({ where: { id }, data: { status: 'cancelled', approverComments: 'Submitted for approval' } }).catch(() => null);
+        }
+        return NextResponse.json(
+          { message: result.message || 'Draft submitted for approval', finalized: !!result.applied, applied: !!result.applied },
+          { headers: corsHeaders() },
+        );
       } catch (submitErr) {
         console.error('Draft submit error:', submitErr);
         return NextResponse.json({ error: 'Failed to submit draft' }, { status: 500, headers: corsHeaders() });
@@ -110,6 +133,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         where: { updateRequestId: id, status: 'pending' },
         data: { status: 'skipped', comments: 'Request cancelled', actedAt: new Date() },
       });
+      // BUG_409 — withdrawing a photo request also drops the parked photo.
+      if (isProfilePhotoField(updateRequest.fieldName)) {
+        await clearPendingProfilePhoto(db as unknown as Record<string, unknown>, updateRequest.employeeId);
+      }
       // BUG_450 — withdrawn requests land in the audit log so the employee
       // and HR can see who withdrew what and when.
       try {
@@ -233,24 +260,32 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       || 'Admin';
 
     const currentTier = updateRequest.currentTier || 1;
-    const step = await (db as any).employeeUpdateApprovalStep.findFirst({
-      where: { updateRequestId: id, tier: currentTier, status: 'pending' },
-    });
+    // BUG_409 — profile-photo requests carry NO approval steps (the photo is
+    // reviewed by HR/Admin from the queue or the Photos tab); looking one up
+    // returned null and the step update below threw a 500 on every approval.
+    const photoRequest = isProfilePhotoField(updateRequest.fieldName);
+    const step = photoRequest
+      ? null
+      : await (db as any).employeeUpdateApprovalStep.findFirst({
+        where: { updateRequestId: id, tier: currentTier, status: 'pending' },
+      });
     const isActor = step && step.approverUserId === auth.userId;
     if (!isActor && !isAdmin) {
       return NextResponse.json({ error: 'You are not the assigned approver at the current tier' }, { status: 403, headers: corsHeaders() });
     }
 
-    // Update the current step
-    await (db as any).employeeUpdateApprovalStep.update({
-      where: { id: step.id },
-      data: {
-        status: action === 'approve' ? 'approved' : 'rejected',
-        comments: comments || null,
-        actedAt: new Date(),
-        approverUserId: auth.userId,
-      },
-    });
+    // Update the current step (photo requests have no step rows)
+    if (step) {
+      await (db as any).employeeUpdateApprovalStep.update({
+        where: { id: step.id },
+        data: {
+          status: action === 'approve' ? 'approved' : 'rejected',
+          comments: comments || null,
+          actedAt: new Date(),
+          approverUserId: auth.userId,
+        },
+      });
+    }
 
     if (action === 'reject') {
       // Reject the whole request
@@ -258,6 +293,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         where: { id },
         data: { status: 'rejected', approverUserId: auth.userId, approverComments: comments, approvedAt: new Date() },
       });
+      // BUG_409 — a rejected photo request drops the parked photo; the live photo stays.
+      if (isProfilePhotoField(updateRequest.fieldName)) {
+        await clearPendingProfilePhoto(db as unknown as Record<string, unknown>, updateRequest.employeeId);
+      }
       // BUG_450 — rejections land in the audit log (who, what, why).
       try {
         await writeAuditLog(db as any, {
@@ -307,50 +346,90 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     const nextStep = nextSteps[0];
 
     if (!nextStep) {
-      // No more tiers — finalize: apply the change to the Employee record
+      // No more tiers — finalize. BUG_445: a reviewer-approved request ends as
+      // status 'approved' (appliedAt records when the value reached the
+      // Employee row). Only low-risk self-service changes are ever 'applied',
+      // which is what the UIs label "Auto-applied".
       await db.employeeUpdateRequest.update({
         where: { id },
         data: { status: 'approved', approverUserId: auth.userId, approverComments: comments, approvedAt: new Date() },
       });
 
+      // Shared post-apply steps — BUG_450: every approved request writes an
+      // audit row (section edits and photos included), and the requester gets
+      // the decision.
+      const markApplied = () => db.employeeUpdateRequest.update({ where: { id }, data: { appliedAt: new Date() } });
+      const recordApprovalAudit = async (details: string) => {
+        try {
+          await writeAuditLog(db as any, {
+            userId: auth.userId,
+            action: 'update_request_applied',
+            module: 'employees',
+            details,
+            targetEmployeeId: updateRequest.employeeId,
+            section: updateRequest.category,
+            fieldName: updateRequest.fieldName,
+            oldValue: updateRequest.oldValue || null,
+            newValue: updateRequest.newValue || null,
+            requestId: id,
+            approvalStatus: 'approved',
+            reason: comments || null,
+          });
+        } catch { /* non-fatal */ }
+      };
+      const notifyResult = async (statusLabel: string) => {
+        try {
+          if (auth.tenantId) {
+            const { dispatchNotification } = await import('@/lib/notification-center');
+            await dispatchNotification({
+              tenantId: auth.tenantId,
+              module: 'core_hr',
+              eventKey: 'core_hr.profile.update_result',
+              recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
+              vars: {
+                Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
+                Status: statusLabel,
+                Approver_Name: approverName,
+                Comment: comments ? `Comments: ${comments}` : '',
+              },
+              entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
+              origin: req.headers.get('origin') || undefined,
+            });
+          }
+        } catch { /* non-fatal */ }
+      };
+
       // Apply the change
       try {
         const newValue = updateRequest.newValue;
+        const looseDb = db as unknown as Record<string, unknown>;
+
+        // BUG_409 — profile photo: promote the request's image (or the parked
+        // avatarPending) to the live avatar, keep User.avatar + chat in sync.
+        if (isProfilePhotoField(updateRequest.fieldName)) {
+          const live = await applyApprovedProfilePhoto(looseDb, updateRequest.employeeId, newValue);
+          await markApplied();
+          await recordApprovalAudit(`Approved photo for ${updateRequest.employeeId} by ${approverName}`);
+          await notifyResult(live ? 'APPROVED & APPLIED' : 'APPROVED');
+          return NextResponse.json(
+            { message: live ? 'Profile photo approved and applied' : 'Request approved but no pending photo could be applied — ask the employee to resubmit', finalized: true },
+            { headers: corsHeaders() },
+          );
+        }
+
         // Task 158 — SECTION requests (Experience / Achievements / Documents /
         // Verification / Health) carry a JSON payload and need their own
         // appliers (relation rows / JSON blocks) instead of a column write.
         if (updateRequest.fieldName in PROFILE_SECTION_REQUESTS) {
           const sectionResult = await applyProfileSectionChange(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             db as unknown as Record<string, any>,
             updateRequest.employeeId,
             updateRequest.fieldName as keyof typeof PROFILE_SECTION_REQUESTS,
             newValue,
           );
-          await db.employeeUpdateRequest.update({
-            where: { id },
-            data: { status: 'applied', appliedAt: new Date() },
-          });
-          // Notify the requester — multi-channel (Task 36)
-          try {
-            if (auth.tenantId) {
-              const { dispatchNotification } = await import('@/lib/notification-center');
-              await dispatchNotification({
-                tenantId: auth.tenantId,
-                module: 'core_hr',
-                eventKey: 'core_hr.profile.update_result',
-                recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
-                vars: {
-                  Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
-                  Status: 'APPROVED & APPLIED',
-                  Approver_Name: approverName,
-                  Comment: comments ? `Comments: ${comments}` : '',
-                },
-                entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
-                origin: req.headers.get('origin') || undefined,
-              });
-            }
-          } catch { /* non-fatal */ }
+          await markApplied();
+          await recordApprovalAudit(`Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName} (${sectionResult.applied} item(s))`);
+          await notifyResult('APPROVED & APPLIED');
           return NextResponse.json({ message: `Request approved and applied to employee record (${sectionResult.applied} item(s))`, finalized: true }, { headers: corsHeaders() });
         }
 
@@ -378,41 +457,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
               },
             });
           }
-          await db.employeeUpdateRequest.update({ where: { id }, data: { status: 'applied', appliedAt: new Date() } });
-          try {
-            await writeAuditLog(db as any, {
-              userId: auth.userId,
-              action: 'update_request_applied',
-              module: 'employees',
-              details: `Approved & applied: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
-              targetEmployeeId: updateRequest.employeeId,
-              section: updateRequest.category,
-              fieldName: updateRequest.fieldName,
-              oldValue: updateRequest.oldValue || null,
-              newValue: updateRequest.newValue || null,
-              requestId: id,
-              approvalStatus: 'applied',
-            });
-          } catch { /* non-fatal */ }
-          try {
-            if (auth.tenantId) {
-              const { dispatchNotification } = await import('@/lib/notification-center');
-              await dispatchNotification({
-                tenantId: auth.tenantId,
-                module: 'core_hr',
-                eventKey: 'core_hr.profile.update_result',
-                recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
-                vars: {
-                  Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
-                  Status: 'APPROVED & APPLIED',
-                  Approver_Name: approverName,
-                  Comment: comments ? `Comments: ${comments}` : '',
-                },
-                entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
-                origin: req.headers.get('origin') || undefined,
-              });
-            }
-          } catch { /* non-fatal */ }
+          await markApplied();
+          await recordApprovalAudit(`Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`);
+          await notifyResult('APPROVED & APPLIED');
           return NextResponse.json({ message: 'Request approved and applied to employee record', finalized: true }, { headers: corsHeaders() });
         }
         let parsedValue: unknown = newValue;
@@ -442,31 +489,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           parsedValue = isNaN(n) ? parsedValue : n;
         }
 
-        await db.employee.update({
-          where: { id: updateRequest.employeeId },
-          data: { [updateRequest.fieldName]: parsedValue } as Record<string, unknown>,
-        });
-        await db.employeeUpdateRequest.update({
-          where: { id },
-          data: { status: 'applied', appliedAt: new Date() },
-        });
-        // BUG_450 — approved+applied changes land in the audit log so the
-        // employee's Edit Log shows every applied request (who/what/old→new).
-        try {
-          await writeAuditLog(db as any, {
-            userId: auth.userId,
-            action: 'update_request_applied',
-            module: 'employees',
-            details: `Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
-            targetEmployeeId: updateRequest.employeeId,
-            section: updateRequest.category,
-            fieldName: updateRequest.fieldName,
-            oldValue: updateRequest.oldValue || null,
-            newValue: updateRequest.newValue || null,
-            requestId: id,
-            approvalStatus: 'applied',
-          });
-        } catch { /* non-fatal */ }
+        // BUG_406 — runtime columns (current address, PF/ESI, health…) are
+        // written through SQL; model columns through Prisma.
+        await writeEmployeeColumnValue(looseDb, updateRequest.employeeId, updateRequest.fieldName, parsedValue);
+        await markApplied();
+        await recordApprovalAudit(`Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`);
         // Task 86: keep the login account's display name in sync when an
         // approved change alters the employee's first/last name.
         if (['firstName', 'lastName'].includes(updateRequest.fieldName)) {
@@ -481,26 +508,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
             }
           } catch { /* non-fatal */ }
         }
-        // Notify the requester — multi-channel (Task 36)
-        try {
-          if (auth.tenantId) {
-            const { dispatchNotification } = await import('@/lib/notification-center');
-            await dispatchNotification({
-              tenantId: auth.tenantId,
-              module: 'core_hr',
-              eventKey: 'core_hr.profile.update_result',
-              recipients: updateRequest.requestedById ? [{ userId: updateRequest.requestedById }] : [],
-              vars: {
-                Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
-                Status: 'APPROVED & APPLIED',
-                Approver_Name: approverName,
-                Comment: comments ? `Comments: ${comments}` : '',
-              },
-              entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
-              origin: req.headers.get('origin') || undefined,
-            });
-          }
-        } catch { /* non-fatal */ }
+        await notifyResult('APPROVED & APPLIED');
         return NextResponse.json({ message: 'Request approved and applied to employee record', finalized: true }, { headers: corsHeaders() });
       } catch (applyErr) {
         console.error('Failed to apply update:', applyErr);

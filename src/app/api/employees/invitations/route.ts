@@ -37,12 +37,12 @@ export async function POST(request: Request) {
     // unless the caller explicitly overrides it.
     const tenantId = (auth as { tenantId?: string }).tenantId || null;
     if (tenantId) {
-      const rules = await getEmpModuleRules(db as any, tenantId);
+      const rules = await getEmpModuleRules(db, tenantId);
       const deny = empDenyReason(rules, String(auth.role ?? ''), 'Employee Profile', 'Create');
       if (deny) return NextResponse.json({ error: deny }, { status: 403 });
     }
     const inviteExpiry = expiryDays
-      || (tenantId ? (await getEmpModuleRules(db as any, tenantId)).invite.expiryDays : 0)
+      || (tenantId ? (await getEmpModuleRules(db, tenantId)).invite.expiryDays : 0)
       || INVITATION_DEFAULT_EXPIRY_DAYS;
 
     const employee = await db.employee.findUnique({

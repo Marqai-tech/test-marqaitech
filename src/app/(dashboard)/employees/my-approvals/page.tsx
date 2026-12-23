@@ -1,11 +1,44 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Input, Select, Textarea,
-  Grid, Section, Tabs, Stat, Table, EmpCell, SearchBox, Timeline, toast, getAuthHeaders, apiUrl,
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
+  Section, Tabs, Stat, SearchBox, Timeline, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
+import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
+
+// ─── BUG_408 — readable summary rows for profile-update requests ─────────────
+const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
+const SECTION_REQUEST_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
+
+function humanizeKey(k: string): string {
+  const spaced = String(k || '').replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : '—';
+}
+
+/** Section payloads / photos are summarised instead of dumping raw JSON or data URLs. */
+function requestValueText(r: { fieldName?: string | null }, v: string | null | undefined): string {
+  if (r.fieldName === 'profilePhoto') return v ? 'Photo' : 'No photo';
+  if (SECTION_REQUEST_KEYS.includes(String(r.fieldName))) {
+    try {
+      const parsed = typeof v === 'string' ? JSON.parse(v) : v;
+      const n = Array.isArray(parsed?.entries) ? parsed.entries.length : 0;
+      return n ? `${n} entr${n > 1 ? 'ies' : 'y'}` : 'Not provided';
+    } catch { return 'Not provided'; }
+  }
+  return v ? String(v) : 'Not provided';
+}
+
+function categoryText(c: string): string {
+  if (!c) return 'Profile Update';
+  const known: Record<string, string> = {
+    personal: 'Personal Details', contact: 'Contact & Address', employment: 'Job & Employment', financial: 'Bank Details',
+    kyc: 'Identification & KYC', system: 'HR-owned record', profile_section: 'Profile section', profile_photo: 'Profile Photo',
+  };
+  return known[c] || humanizeKey(c);
+}
 
 const TYPE_META: Record<string, { ic: string; tone: string }> = {
   'Resignation': { ic: 'logout', tone: 'red' },
@@ -26,6 +59,11 @@ function fmtDate(d: any): string {
 
 export default function MyApprovalsPage() {
   const router = useRouter();
+  const me = useAuthStore((s) => s.user);
+  // BUG_408 — 'scope=all' returns EVERY request (for admins). A non-admin
+  // approver must load scope=inbox (the steps assigned to them), otherwise
+  // they only ever saw their own requests.
+  const isAdmin = ADMIN_ROLES.includes((me as { role?: string } | null)?.role || '');
   const [tab, setTab] = useState('Assigned to me');
   const [typeFilter, setTypeFilter] = useState('All');
   const [search, setSearch] = useState('');
@@ -38,7 +76,7 @@ export default function MyApprovalsPage() {
     // Use scope=all for admins (see everything pending), scope=inbox for others
     const h = getAuthHeaders();
     Promise.all([
-      fetch(apiUrl('/api/employees/update-requests?scope=all&limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ requests: [] })),
+      fetch(apiUrl(`/api/employees/update-requests?scope=${isAdmin ? 'all' : 'inbox'}&limit=50`), { headers: h }).then(r => r.json()).catch(() => ({ requests: [] })),
       fetch(apiUrl('/api/employees/probation?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ probations: [] })),
       fetch(apiUrl('/api/employees/transfer?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ transfers: [] })),
       fetch(apiUrl('/api/employees/termination?limit=50'), { headers: h }).then(r => r.json()).catch(() => ({ terminations: [] })),
@@ -58,7 +96,12 @@ export default function MyApprovalsPage() {
           empDept: emp.department?.name || '—',
           raisedBy: r.submittedBy || r.employee?.firstName || '—',
           raisedOn: fmtDate(r.createdAt),
-          summary: [['Category', r.category || 'Profile'], ['Field', r.fieldName || '—'], ['New Value', r.newValue || '—']],
+          // BUG_408 — field LABEL and old → new instead of the raw column name
+          summary: [
+            ['Category', categoryText(r.category)],
+            ['Field', r.fieldLabel || humanizeKey(r.fieldName)],
+            ['Change', `${requestValueText(r, r.oldValue)} → ${requestValueText(r, r.newValue)}`],
+          ],
           reason: r.reason || '—',
           stages: (r.approvalSteps || []).map((s: any) => ({
             name: s.approverName || s.approverType || 'Approver',
@@ -153,7 +196,7 @@ export default function MyApprovalsPage() {
       setItems(all);
       setLoading(false);
     }).catch(() => setLoading(false));
-  }, []);
+  }, [isAdmin]);
 
   const buckets = useMemo(() => {
     const pending = items.filter(r => r.status === 'Pending');
@@ -178,49 +221,37 @@ export default function MyApprovalsPage() {
   const sel = rows.find(r => r.id === selId) || rows[0];
   const assignedCount = buckets['Assigned to me'].length;
 
-  const approve = async (item: any) => {
+  // BUG_408 — profile update requests are approved/rejected through
+  // PATCH /api/employees/update-requests/[id] { action, comments } (the route
+  // has no POST handler, so the previous POST call could never act on them).
+  const decide = async (item: { id?: string; apiType?: string; raw?: { id?: string } | null }, action: 'approve' | 'reject', comments: string) => {
     try {
       const apiMap: Record<string, string> = {
-        'update-request': `/api/employees/update-requests/${item.raw.id}`,
+        'update-request': `/api/employees/update-requests/${item.raw?.id ?? item.id ?? ''}`,
         'probation': `/api/employees/probation`,
         'transfer': `/api/employees/transfer`,
         'termination': `/api/employees/termination`,
         'resignation': `/api/employees/resignation`,
       };
-      const url = apiMap[item.apiType];
+      const url = apiMap[item.apiType ?? ''];
       if (!url) { toast('Unknown request type', 'red'); return; }
+      const isUpdateRequest = item.apiType === 'update-request';
       const res = await fetch(apiUrl(url), {
-        method: 'POST',
+        method: isUpdateRequest ? 'PATCH' : 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ id: item.raw.id, action: 'approve', comments: 'Approved' }),
+        body: JSON.stringify(isUpdateRequest ? { action, comments } : { id: item.raw?.id ?? item.id, action, comments }),
       });
       const d = await res.json();
       if (d.error) { toast(d.error, 'red'); }
-      else { toast(`${item.id} approved`); setItems(items.filter(r => r.id !== item.id)); }
+      else {
+        toast(`${item.id} ${action === 'approve' ? 'approved' : 'rejected'}`, action === 'approve' ? 'green' : 'blue');
+        setItems(items.filter(r => r.id !== item.id));
+      }
     } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
   };
 
-  const reject = async (item: any, comments: string) => {
-    try {
-      const apiMap: Record<string, string> = {
-        'update-request': `/api/employees/update-requests/${item.raw.id}`,
-        'probation': `/api/employees/probation`,
-        'transfer': `/api/employees/transfer`,
-        'termination': `/api/employees/termination`,
-        'resignation': `/api/employees/resignation`,
-      };
-      const url = apiMap[item.apiType];
-      if (!url) { toast('Unknown request type', 'red'); return; }
-      const res = await fetch(apiUrl(url), {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ id: item.raw.id, action: 'reject', comments }),
-      });
-      const d = await res.json();
-      if (d.error) { toast(d.error, 'red'); }
-      else { toast(`${item.id} rejected`, 'blue'); setItems(items.filter(r => r.id !== item.id)); }
-    } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
-  };
+  const approve = (item: { id?: string; apiType?: string; raw?: { id?: string } | null }) => decide(item, 'approve', 'Approved');
+  const reject = (item: { id?: string; apiType?: string; raw?: { id?: string } | null }, comments: string) => decide(item, 'reject', comments);
 
   return (
     <div className="content-in">
@@ -254,7 +285,7 @@ export default function MyApprovalsPage() {
         <Card><div style={{ padding: 60, textAlign: 'center' }}>
           <Icon name="check" size={28} style={{ color: '#16a34a', marginBottom: 8 }} />
           <h2 style={{ fontSize: 18, marginBottom: 4 }}>Nothing here</h2>
-          <p className="muted xs">No {typeFilter !== 'All' ? typeFilter.toLowerCase() + ' ' : ''}requests in "{tab}".</p>
+          <p className="muted xs">No {typeFilter !== 'All' ? typeFilter.toLowerCase() + ' ' : ''}requests in &quot;{tab}&quot;.</p>
         </div></Card>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: '380px 1fr', gap: 16 }}>

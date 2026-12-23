@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
-import { getEmpModuleRules, bulkImportGuard, probationForType, nextEmployeeCode } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, bulkImportGuard, probationForType, nextEmployeeCode, type CodeGenResult } from '@/lib/employee-module-rules';
 import { generateEmployeeId } from '@/lib/employee-id-format';
+import { dispatchEmployeeInvitation } from '@/lib/invitation-sender';
 import {
   FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
   type ImportField,
@@ -39,7 +40,11 @@ export async function OPTIONS() {
 //   • Notice Period + probation/confirmation stamped from Employee
 //     Configuration → Probation & Notice for the employment type
 //   • employeeStatus (probation / confirmed) derived the same way
-//   • User account + welcome email + company mapping + role assignment
+//   • User account + company mapping + role assignment; the invitation email
+//     goes out ONLY when Employee Settings → Bulk Operations → Auto invite is
+//     ON (BUG_399/402), through the shared invitation template with a token
+//     onboarding link + EmployeeInvitation row + invitation_sent transition
+//   • Bulk Operations guard (enabled / maxRows / fileTypes) applied here too
 //
 // Update mode: employees are matched by Employee ID; only the fields the HR
 // changed (validated old → new in the Validate step) are written; sensitive
@@ -83,6 +88,31 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'No rows selected for import' }, { status: 400, headers: corsHeaders() });
     }
 
+    // ── Employee Module rules (probation + employee-code settings) ──
+    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    try {
+      empRules = await getEmpModuleRules(db, tenantId);
+    } catch (e) {
+      console.warn('[bulk-import] employee-module rules load failed (non-fatal):', e);
+    }
+
+    // ── BUG_399/402 — Bulk Operations settings apply to the JSON flow too ──
+    // Enabled toggle, per-op row limit and allowed file types are enforced
+    // exactly like the legacy multipart path below.
+    if (empRules) {
+      const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase();
+      const guardErr = bulkImportGuard(empRules.bulkOperations, records.length, ext || '.xlsx');
+      if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+    }
+    // Invitations go out ONLY when Settings → Bulk Operations → "Auto invite"
+    // is ON. When OFF the login accounts are still created (credentials are
+    // returned to the importing admin) but no email is sent and no
+    // invitation row / lifecycle transition is produced.
+    const autoInvite = !!empRules?.bulkOperations?.autoInvite;
+    const inviteExpiryDays = Number(empRules?.invite.expiryDays) || 7;
+    const tempValidity: string | null = empRules?.loginCredentials.tempValidity || null;
+    const inviteSections: string[] = Array.isArray(empRules?.invite.sections) ? empRules.invite.sections : [];
+
     // ── Company Master + resolved target company ──
     const companyMaster: MasterCompany[] = await db.company.findMany({
       where: { companyGroup: { tenantId } },
@@ -101,14 +131,6 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'No company found for your tenant. Please create a company first.' }, { status: 400, headers: corsHeaders() });
     }
 
-    // ── Employee Module rules (probation + employee-code settings) ──
-    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
-    try {
-      empRules = await getEmpModuleRules(db, tenantId);
-    } catch (e) {
-      console.warn('[bulk-import] employee-module rules load failed (non-fatal):', e);
-    }
-
     // ── Reference data ──
     const [departments, designations, branches, employees] = await Promise.all([
       db.department.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
@@ -117,12 +139,15 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         select: { id: true, title: true, departmentId: true },
       }),
       db.branch.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
-      db.employee.findMany({ select: { id: true, employeeId: true, firstName: true, lastName: true, email: true }, take: 10000 }),
+      db.employee.findMany({ select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, phone: true }, take: 10000 }),
     ]);
     const deptList = departments.map((d) => ({ id: d.id, name: d.name }));
     const desigList = designations.map((d) => ({ id: d.id, name: d.title }));
     const branchList = branches.map((b) => ({ id: b.id, name: b.name }));
     const empList = employees.map((e) => ({ id: e.id, name: `${e.firstName} ${e.lastName}`, employeeId: e.employeeId }));
+    // BUG_456 — mobile uniqueness (digits only) for the rows being imported
+    const existingPhones = new Set(employees.map((e) => String(e.phone || '').replace(/\D/g, '')).filter(Boolean));
+    const seenPhonesInBatch = new Set<string>();
 
     const normMatch = (list: { id: string; name: string }[], raw: string): string | null => {
       const q = normFull(raw);
@@ -156,6 +181,49 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     const changes: { emp: string; name: string; section: string; field: string; old: string; nu: string; state: string }[] = [];
     const credentials: Array<{ row: number; employeeId: string; name: string; email: string; role: string; password: string; emailSent: boolean; emailError?: string }> = [];
     const invitations: Array<{ id: string; name: string; email: string; status: string; sentAt?: string | null; reason?: string }> = [];
+
+    // ── BUG_399/402 — invitation for a freshly created login account ──
+    // Full lifecycle (token + invitation_sent + shared template email); the
+    // invite is counted ONLY when a provider really delivered it.
+    const inviteNewAccount = async (args: {
+      row: number; employeeId: string; employeeDbId: string | null; name: string;
+      email: string; password: string; role: string; personalEmail?: string | null;
+    }) => {
+      if (!autoInvite) {
+        credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.email, role: args.role, password: args.password, emailSent: false, emailError: 'Not sent — Auto invite is OFF in Employee Settings → Bulk Operations' });
+        return;
+      }
+      credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.email, role: args.role, password: args.password, emailSent: false });
+      if (!args.employeeDbId) return;
+      const [first = '', ...rest] = args.name.split(' ');
+      const sent = await dispatchEmployeeInvitation({
+        db,
+        tenantId,
+        employeeDbId: args.employeeDbId,
+        employeeId: args.employeeId,
+        firstName: first,
+        lastName: rest.join(' '),
+        username: args.email,
+        loginEmail: args.personalEmail || args.email,
+        tempPassword: args.password,
+        origin: new URL(req.url).origin,
+        expiryDays: inviteExpiryDays,
+        tempValidity,
+        sections: inviteSections,
+        sentById: userId,
+        sentByName: null,
+        reason: 'Onboarding invitation sent from Bulk Import',
+      });
+      if (sent?.emailSent) {
+        invitationsSent++;
+        credentials[credentials.length - 1].emailSent = true;
+        invitations.push({ id: args.employeeId, name: args.name, email: args.personalEmail || args.email, status: 'Sent', sentAt: new Date().toISOString() });
+      } else {
+        const reason = sent?.emailError || 'Invitation could not be created — credentials returned to the importer';
+        credentials[credentials.length - 1].emailError = reason;
+        invitations.push({ id: args.employeeId, name: args.name, email: args.personalEmail || args.email, status: 'Failed', sentAt: null, reason });
+      }
+    };
 
     for (let i = 0; i < records.length; i++) {
       const rec = records[i];
@@ -272,6 +340,15 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
 
         // ── Mode-specific write ──
         if (mode === 'new') {
+          // BUG_456 — mobile number must be unique (digits only): inside this
+          // batch and against existing employees, exactly like Add Employee.
+          const mobileDigits = String(rec.mobile || '').replace(/\D/g, '');
+          if (mobileDigits) {
+            if (seenPhonesInBatch.has(mobileDigits)) throw new Error(`Mobile number "${String(rec.mobile || '').trim()}" is used by another row in this file`);
+            if (existingPhones.has(mobileDigits)) throw new Error('Mobile number already exists');
+            seenPhonesInBatch.add(mobileDigits);
+          }
+
           // Employee ID: use the provided one, else auto-generate from the
           // Settings series (config-driven, exactly like Add Employee).
           let employeeId = String(rec.employeeId || '').trim();
@@ -285,13 +362,13 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
             // imported joiners got MARQ-00X codes outside any configured series.
             let deptCode: string | null = null;
             if (departmentId) {
-              const dep = await (db as any).department.findUnique({ where: { id: departmentId }, select: { code: true, name: true } }).catch(() => null);
+              const dep = await db.department.findUnique({ where: { id: departmentId }, select: { code: true, name: true } }).catch(() => null);
               deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
             }
-            let gen: { code: string; seriesName?: string } | null = null;
+            let gen: CodeGenResult | null = null;
             try {
-              gen = await nextEmployeeCode(db as any, tenantId, {
-                employmentType: empTypeKey || empData.employeeType || null,
+              gen = await nextEmployeeCode(db, tenantId, {
+                employmentType: empTypeKey || (empData.employeeType as string | undefined) || null,
                 departmentCode: deptCode,
               });
             } catch { /* fall through to the legacy generator */ }
@@ -312,17 +389,17 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           );
           if (res.created) created++; else updated++;
           success++;
-          if (res.credentials) {
-            credentials.push({ row: rowIndex, ...res.credentials });
-            invitations.push({
-              id: employeeId,
-              name: nameStr,
-              email: res.credentials.email,
-              status: res.credentials.emailSent ? 'Sent' : 'Failed',
-              sentAt: res.credentials.emailSent ? new Date().toISOString() : null,
-              reason: res.credentials.emailSent ? '' : res.credentials.emailError || 'Email delivery failed',
+          // BUG_399/402 — the welcome mail is no longer an unconditional inline
+          // email: it follows Bulk Operations → Auto invite, goes through the
+          // shared invitation template with a token onboarding link, creates the
+          // EmployeeInvitation row + lifecycle transition, and only counts when
+          // delivery really succeeded.
+          if (res.created && res.credentials) {
+            await inviteNewAccount({
+              row: rowIndex, employeeId, employeeDbId: res.employeeDbId, name: nameStr,
+              email: res.credentials.email, password: res.credentials.password, role: res.credentials.role,
+              personalEmail: String(rec.personalEmail || '').trim() || null,
             });
-            if (res.credentials.emailSent) invitationsSent++;
           }
 
           // ── Related-table writers (education / experience / dependents) ──
@@ -463,7 +540,9 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           if (rowCompanyId) data.companyId = rowCompanyId;
 
           if (Object.keys(data).length) {
-            await db.employee.update({ where: { id: exDbId, data: data as never } });
+            // Fix: `data` used to sit INSIDE `where` (typo), so Prisma rejected
+            // every update-mode row and no import ever changed an employee.
+            await db.employee.update({ where: { id: exDbId }, data: data as Parameters<typeof db.employee.update>[0]['data'] });
             // keep the primary company mapping in sync when the company changed
             if (data.companyId) {
               const mapping = await db.employeeCompanyMapping.findFirst({ where: { employeeId: exDbId, companyId: data.companyId as string } });
@@ -532,6 +611,11 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         changes,
         companyId,
         companyName: companyMaster.find((c) => c.id === companyId)?.name || null,
+        // BUG_399/402 — tells the UI whether invitations were allowed to go
+        // out (Employee Settings → Bulk Operations → Auto invite) and how many
+        // were really delivered (never counted on a sandbox / failed send).
+        autoInvite,
+        invitesSent: invitationsSent,
       },
       { headers: corsHeaders() }
     );
@@ -1083,7 +1167,7 @@ async function processSalaryStructureRow(
 async function upsertEmployee(
   ctx: ImportCtx,
   data: Record<string, unknown>,
-): Promise<{ created: boolean; credentials?: Omit<ImportCredentials, 'row'> }> {
+): Promise<{ created: boolean; employeeDbId: string | null; credentials?: Omit<ImportCredentials, 'row'> }> {
   const db = ctx.db;
   const employeeId = data.employeeId as string;
   const existing = await db.employee.findUnique({ where: { employeeId } });
@@ -1106,6 +1190,10 @@ async function upsertEmployee(
   }
 
   // ── Link / update the User login account (non-critical on failure) ──
+  // BUG_399/402 — this function only CREATES the account and returns the fresh
+  // credentials; the invitation email itself is sent by the callers (JSON and
+  // multipart paths) through the shared invitation lifecycle, gated by the
+  // Bulk Operations → Auto invite setting.
   let credentials: Omit<ImportCredentials, 'row'> | undefined;
   try {
     const empEmail = data.email as string;
@@ -1129,7 +1217,9 @@ async function upsertEmployee(
     let userIdForEmployee: string;
     if (existingUser) {
       // Existing login account: NEVER escalate its role from a sheet cell —
-      // role changes belong to the Roles & Permissions UI.
+      // role changes belong to the Roles & Permissions UI. No new password is
+      // issued for an existing account either (bulk import must not lock out
+      // a working login) — so no invitation is produced for it.
       userIdForEmployee = existingUser.id;
     } else {
       // New login account: starts with profileCompleted=false so the FIRST
@@ -1154,70 +1244,16 @@ async function upsertEmployee(
       });
       userIdForEmployee = newUser.id;
 
-      // Welcome email with the login credentials (mirrors POST /api/employees:
-      // Resend/SMTP first, tenant SMTP fallback; failure never blocks the
-      // import — the credentials are returned to the importing admin either way).
-      const firstName = String(data.firstName || '');
-      const loginUrl = `${ctx.origin}/login`;
-      const emailHtml = `
-<div style="font-family:Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
-  <div style="background:linear-gradient(135deg,#059669,#0d9488);padding:24px 28px;">
-    <h1 style="color:#fff;font-size:20px;margin:0;">Welcome aboard, ${firstName}!</h1>
-    <p style="color:#d1fae5;font-size:13px;margin:6px 0 0;">Your employee account is ready — log in and complete your profile to get started.</p>
-  </div>
-  <div style="padding:24px 28px;color:#334155;">
-    <p style="font-size:14px;line-height:1.6;margin:0 0 16px;">Your employee record has been created. Use the credentials below to log in to the Employee Self-Service portal. On your first login you will be asked to complete your profile — afterwards your access follows your role and the company settings.</p>
-    <table style="width:100%;border-collapse:collapse;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
-      <tr><td style="padding:10px 14px;font-size:13px;color:#64748b;">Login email</td><td style="padding:10px 14px;font-size:13px;font-weight:700;color:#0f172a;">${empEmail}</td></tr>
-      <tr><td style="padding:10px 14px;font-size:13px;color:#64748b;">Temporary password</td><td style="padding:10px 14px;font-size:13px;font-weight:700;color:#0f172a;font-family:monospace;">${randomPassword}</td></tr>
-    </table>
-    <p style="margin:18px 0 0;"><a href="${loginUrl}" style="display:inline-block;background:#059669;color:#fff;text-decoration:none;font-size:14px;font-weight:700;padding:11px 22px;border-radius:8px;">Log in to HRMS</a></p>
-    <p style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px 14px;margin:18px 0 0;"><strong>Important:</strong> Please change your password after your first login for security.</p>
-  </div>
-</div>`;
-
-      let emailSent = false;
-      let emailError: string | undefined;
-      try {
-        const { sendEmail } = await import('@/lib/email');
-        const res = await sendEmail({
-          to: empEmail,
-          subject: 'Welcome to 3Boxes HRMS — Your Login Credentials',
-          html: emailHtml,
-        });
-        emailSent = res.success;
-        if (!res.success) emailError = res.error;
-      } catch (primaryErr) {
-        console.warn('[Bulk Import] sendEmail threw, trying sendTenantEmail:', primaryErr);
-      }
-      if (!emailSent) {
-        try {
-          const { sendTenantEmail } = await import('@/lib/notification-channels');
-          const res = await sendTenantEmail(db, ctx.tenantId, {
-            to: empEmail,
-            subject: 'Welcome to 3Boxes HRMS — Your Login Credentials',
-            html: emailHtml,
-          });
-          if (res?.success) {
-            emailSent = true;
-            emailError = undefined;
-          } else {
-            emailError = res?.error || emailError || 'Email delivery failed';
-          }
-        } catch (altErr) {
-          console.error('[Bulk Import] tenant email fallback failed:', altErr);
-          emailError = emailError || (altErr instanceof Error ? altErr.message : 'Email delivery failed');
-        }
-      }
-
+      // The credentials are returned to the importing admin even when the
+      // invitation email fails — they can always be handed over manually.
       credentials = {
         employeeId,
         name: `${data.firstName as string} ${data.lastName as string}`,
         email: empEmail,
         role: resolvedRoleKey,
         password: randomPassword,
-        emailSent,
-        ...(emailError ? { emailError } : {}),
+        emailSent: false,
+        emailError: 'Not sent yet',
       };
     }
     await db.employee.update({ where: { id: emp.id }, data: { userId: userIdForEmployee } });
@@ -1263,7 +1299,7 @@ async function upsertEmployee(
     console.error('[Bulk Import] Failed to sync User account (non-critical):', userErr);
   }
 
-  return { created, credentials };
+  return { created, employeeDbId: (emp as { id?: string } | undefined)?.id || null, credentials };
 }
 
 async function upsertDepartment(ctx: ImportCtx, data: Record<string, unknown>): Promise<{ created: boolean }> {
@@ -1387,8 +1423,12 @@ export async function POST(req: NextRequest) {
     // ─── Employee Module rules (Bulk Operations settings — DB-backed) ───
     // The Bulk Import toggle, per-op row limit, file types and duplicate
     // handling configured on Settings → Bulk Operations are enforced here.
+    // BUG_399/402 — the same rules also decide whether the legacy flow may
+    // auto-send invitations (Bulk Operations → Auto invite).
+    let legacyEmpRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
     try {
       const rules = await getEmpModuleRules(db, tenantId);
+      legacyEmpRules = rules;
       const guardErr = bulkImportGuard(rules.bulkOperations, rows.length, fileName.slice(fileName.lastIndexOf('.')));
       if (guardErr) {
         return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
@@ -1540,11 +1580,43 @@ export async function POST(req: NextRequest) {
             createdCount += res.created ? 1 : 0;
             updatedCount += res.created ? 0 : 1;
             if (res.credentials) {
-              credentials.push({ row: rowIndex, ...res.credentials });
-              if (!res.credentials.emailSent) {
+              const cred = { row: rowIndex, ...res.credentials };
+              credentials.push(cred);
+              // BUG_399/402 — the welcome mail follows Bulk Operations → Auto
+              // invite and the shared invitation lifecycle (token link + honest
+              // deliveryStatus). When OFF, no email goes out and the admin
+              // hands over the credentials returned here.
+              const legacyAutoInvite = !!legacyEmpRules?.bulkOperations?.autoInvite;
+              if (legacyAutoInvite && res.created && res.employeeDbId) {
+                const [first = '', ...rest] = res.credentials.name.split(' ');
+                const sent = await dispatchEmployeeInvitation({
+                  db,
+                  tenantId,
+                  employeeDbId: res.employeeDbId,
+                  employeeId: res.credentials.employeeId,
+                  firstName: first,
+                  lastName: rest.join(' '),
+                  username: res.credentials.email,
+                  loginEmail: res.credentials.email,
+                  tempPassword: res.credentials.password,
+                  origin: ctx.origin,
+                  expiryDays: Number(legacyEmpRules?.invite.expiryDays) || 7,
+                  tempValidity: legacyEmpRules?.loginCredentials.tempValidity || null,
+                  sections: Array.isArray(legacyEmpRules?.invite.sections) ? legacyEmpRules.invite.sections : [],
+                  sentById: userId,
+                  reason: 'Onboarding invitation sent from Bulk Import (Excel)',
+                });
+                cred.emailSent = !!sent?.emailSent;
+                cred.emailError = sent?.emailError || (sent ? undefined : 'Invitation could not be created');
+                credentials[credentials.length - 1] = cred;
+              } else {
+                cred.emailError = 'Not sent — Auto invite is OFF in Employee Settings → Bulk Operations';
+                credentials[credentials.length - 1] = cred;
+              }
+              if (!cred.emailSent && legacyAutoInvite) {
                 errors.push({
                   row: rowIndex,
-                  message: `Welcome email could NOT be delivered to ${res.credentials.email} (${res.credentials.emailError || 'provider error'}) — the generated credentials still work; hand them over manually.`,
+                  message: `Invitation email could NOT be delivered to ${res.credentials.email} (${cred.emailError || 'provider error'}) — the generated credentials still work; hand them over manually.`,
                 });
               }
             }

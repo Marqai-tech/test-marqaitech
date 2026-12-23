@@ -2,9 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import {
-  baseFields, FORMAT, parseImportDate, condMet, condText,
+  baseFields, FORMAT, parseImportDate, condMet, condText, fieldByKey,
   FIELD_TO_DB, type ImportField,
 } from '@/lib/import-schema';
+import {
+  pickSeries, composeCode, nextSeqFor, highestIssuedNumberFor, type SeriesRow,
+} from '@/lib/employee-module-rules';
 
 function corsHeaders() {
   return {
@@ -25,14 +28,20 @@ export async function OPTIONS() {
 // sends the mapped RECORDS here. The server validates every row against the
 // LIVE database — nothing is written:
 //
-//   • mandatory fields (per Employee Settings overrides sent via `schema`)
+//   • mandatory fields — HR-OWNED fields only (BUG_397): the Employee Settings
+//     overrides sent via `schema` are applied to the fields HR enters in Add
+//     Employee; employee-owned details (DOB, gender, bank, PAN…) are never
+//     demanded from the HR file even when marked required
 //   • format checks (email / PAN / Aadhaar / UAN / IFSC / PIN / ESI / passport)
 //   • dropdown values against LIVE masters (company module: departments,
 //     designations, branches, legal entities; policies; reporting managers)
 //   • conditional-mandatory rules (e.g. ESI Number when ESI Applicable = Yes)
-//   • duplicates: inside the file AND against the DB (Employee ID / email)
+//   • duplicates: inside the file AND against the DB (Employee ID / emails /
+//     mobile number — BUG_456) plus a same-name warning (BUG_428)
 //     — new mode: existing DB records are duplicates;
 //       update mode: the DB record is required and diffed old → new
+//   • Employee ID preview (BUG_396): a blank ID in new mode returns the code
+//     the series will assign, WITHOUT consuming the running number
 //
 // Response: per-row results + summary counters the Validate step renders.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -50,6 +59,8 @@ type Issue = {
 type RowResult = {
   row: number;
   employeeId: string;
+  /** BUG_396 — non-consuming preview of the code the series WILL assign when Employee ID is blank */
+  employeeIdPreview?: string;
   name: string;
   status: 'valid' | 'warning' | 'error' | 'duplicate';
   issues: Issue[];
@@ -69,7 +80,7 @@ const SENSITIVE_KEYS = new Set([
 
 interface DbRefs {
   companies: { id: string; name: string }[];
-  departments: { id: string; name: string; companyId: string }[];
+  departments: { id: string; name: string; companyId: string; code?: string | null }[];
   designations: { id: string; title: string; departmentId: string; departmentName: string }[];
   branches: { id: string; name: string; companyId: string }[];
   employees: { id: string; employeeId: string; firstName: string; lastName: string; email: string }[];
@@ -135,7 +146,7 @@ export async function POST(req: NextRequest) {
     const TENANT_COMPANY = { companyGroup: { tenantId } };
     const [companies, departments, designations, branches, employees, leavePolicies, attendancePolicies] = await Promise.all([
       db.company.findMany({ where: TENANT_COMPANY, select: { id: true, name: true } }),
-      db.department.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true } }),
+      db.department.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true, code: true } }),
       db.designation.findMany({
         where: { department: { company: TENANT_COMPANY }, status: 'active' },
         select: { id: true, title: true, departmentId: true, department: { select: { name: true } } },
@@ -151,7 +162,7 @@ export async function POST(req: NextRequest) {
 
     const refs: DbRefs = {
       companies: companies.map((c) => ({ id: c.id, name: c.name })),
-      departments: departments.map((d) => ({ id: d.id, name: d.name, companyId: d.companyId })),
+      departments: departments.map((d) => ({ id: d.id, name: d.name, companyId: d.companyId, code: d.code ?? null })),
       designations: designations.map((d) => ({ id: d.id, title: d.title, departmentId: d.departmentId, departmentName: d.department?.name || '' })),
       branches: branches.map((b) => ({ id: b.id, name: b.name, companyId: b.companyId })),
       employees,
@@ -169,13 +180,19 @@ export async function POST(req: NextRequest) {
     };
 
     // ── Existing employees for duplicate detection / update diffing ──
+    // BUG_428/456 — the lookup covers Employee ID, BOTH emails and the mobile
+    // number so in-file and DB duplicates of any of them are reported here.
     const rowIds = records.map((r) => String(r.employeeId || '').trim()).filter(Boolean);
     const rowEmails = records.map((r) => String(r.officialEmail || '').trim()).filter(Boolean);
+    const rowPersonalEmails = records.map((r) => String(r.personalEmail || '').trim()).filter(Boolean);
+    const rowPhones = records.map((r) => String(r.mobile || '').replace(/\D/g, '')).filter(Boolean);
     const existing = await db.employee.findMany({
       where: {
         OR: [
           ...(rowIds.length ? [{ employeeId: { in: rowIds.slice(0, 1000) } }] : []),
           ...(rowEmails.length ? [{ email: { in: rowEmails.slice(0, 1000) } }] : []),
+          ...(rowPersonalEmails.length ? [{ personalEmail: { in: rowPersonalEmails.slice(0, 1000) } }] : []),
+          ...(rowPhones.length ? [{ phone: { in: rowPhones.slice(0, 1000) } }] : []),
         ],
       },
       select: {
@@ -197,8 +214,56 @@ export async function POST(req: NextRequest) {
         reportingManager: { select: { firstName: true, lastName: true, employeeId: true } },
       },
     }).catch(() => []);
-    const existingById = new Map(existing.map((e) => [e.employeeId, e]));
-    const existingByEmail = new Map(existing.map((e) => [e.email?.toLowerCase(), e]));
+    const existingById = new Map(existing.map((e) => [e.employeeId, e] as [string, (typeof existing)[number]]));
+    const existingByEmail = new Map(existing.map((e) => [e.email?.toLowerCase(), e] as [string | undefined, (typeof existing)[number]]));
+    const existingByPersonalEmail = new Map(existing.map((e) => [e.personalEmail?.toLowerCase(), e] as [string | undefined, (typeof existing)[number]]).filter(([k]) => !!k) as [string, (typeof existing)[number]][]);
+    const existingByPhone = new Map(existing.map((e) => [String(e.phone || '').replace(/\D/g, ''), e] as [string, (typeof existing)[number]]).filter(([k]) => !!k));
+    // BUG_428 — same-name (first + last, case-insensitive) index built from the
+    // employee directory already loaded for the reporting-manager lookups
+    const existingByName = new Map<string, { id: string; employeeId: string; firstName: string; lastName: string }[]>();
+    for (const e of employees) {
+      const key = normFull(`${e.firstName} ${e.lastName}`);
+      if (!key) continue;
+      const list = existingByName.get(key) || [];
+      list.push(e);
+      existingByName.set(key, list);
+    }
+
+    // ── Employee Code series (BUG_396 — read-only preview for blank IDs) ──
+    // Loading the series rows + peeking at the counter never writes: the real
+    // number is consumed only when the row is imported.
+    let seriesRows: SeriesRow[] = [];
+    try {
+      seriesRows = await db.employeeCodeSeries.findMany({
+        where: { tenantId },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      });
+    } catch { /* preview optional — falls back to the legacy generator on import */ }
+    const seriesFloor = new Map<string, number>(); // seriesId → highest sequence already known
+    const previewTaken = new Map<string, number>(); // seriesId → previews handed out so far
+    // The series composer inserts the department CODE (e.g. "SD") when the series
+    // has "Include Department Code" ON — the same value the import passes to
+    // nextEmployeeCode, so the previewed code IS the code the import assigns.
+    const deptCodeById = new Map(refs.departments.map((d) => [d.id, d.code || String(d.name || '').slice(0, 3).toUpperCase()]));
+    const previewCodeFor = async (employmentType: string | null, deptId: string | null): Promise<string | null> => {
+      const series = pickSeries(seriesRows, employmentType);
+      if (!series) return null;
+      let floor = seriesFloor.get(series.id);
+      if (floor === undefined) {
+        floor = Math.max(nextSeqFor(series) - 1, await highestIssuedNumberFor(db, series));
+        seriesFloor.set(series.id, floor);
+      }
+      const n = (previewTaken.get(series.id) || 0) + 1;
+      previewTaken.set(series.id, n);
+      let code = composeCode(series, floor + n, deptId ? deptCodeById.get(deptId) || null : null);
+      for (let bump = 1; bump < 50; bump++) {
+        const taken = existingById.has(code) || !!(await db.employee.findUnique({ where: { employeeId: code }, select: { id: true } }).catch(() => null));
+        if (!taken) break;
+        code = composeCode(series, floor + n + bump, deptId ? deptCodeById.get(deptId) || null : null);
+        previewTaken.set(series.id, n + bump);
+      }
+      return code;
+    };
 
     const deptById = new Map(refs.departments.map((d) => [d.id, d.name]));
     const desigById = new Map(refs.designations.map((d) => [d.id, d.title]));
@@ -214,11 +279,18 @@ export async function POST(req: NextRequest) {
       leavePolicy: (e) => policyById.get(e.leavePolicyId as string) || '',
       attendancePolicy: (e) => attById.get(e.attendancePolicyId as string) || '',
     };
+    // Readable-name lists used by the update-mode diff for reference columns.
+    const REF_LISTS: Record<string, { id: string; name: string }[]> = {
+      department: MASTER_OF.departments, designation: MASTER_OF.designations, branch: MASTER_OF.branches,
+      leavePolicy: refs.leavePolicies, attendancePolicy: refs.attendancePolicies,
+    };
 
     // ── Per-row validation ──
     const results: RowResult[] = [];
     const seenInFile = new Map<string, number>(); // employeeId → first row
     const seenEmailsInFile = new Map<string, number>();
+    const seenPhonesInFile = new Map<string, number>(); // BUG_456 — mobile in-file duplicates
+    const seenNamesInFile = new Map<string, number>(); // BUG_428 — same-name in-file duplicates
     const sum = { total: records.length, valid: 0, errors: 0, warnings: 0, duplicates: 0, unchanged: 0 };
 
     for (let i = 0; i < records.length; i++) {
@@ -232,11 +304,19 @@ export async function POST(req: NextRequest) {
       for (const f of flatFields) {
         const v = String(rec[f.key] ?? '').trim();
         const isBlank = blank(v);
+        // BUG_397 — ownership decides what bulk import may demand. ONLY HR-owned
+        // fields (the ones HR enters in Add Employee) can be mandatory; the
+        // employee-owned details (DOB, gender, PAN, bank, emergency, family,
+        // address, passport…) are filled by the employee in onboarding, so a
+        // blank cell is never an import error even when a settings override
+        // marks them "required".
+        const owner = f.owner || fieldByKey(f.key)?.owner || 'hr';
         // Employee ID may be left blank — the server auto-generates it from
         // the Settings series (Add Employee behaviour). Never a mandatory
         // error; format is still checked when a value IS provided.
         if (f.key === 'employeeId' && isBlank) continue;
         if (f.req && !f.cond && isBlank) {
+          if (owner !== 'hr') continue;
           issues.push({
             field: f.label, type: 'Mandatory', sev: 'Error', value: v,
             error: `${f.label} is mandatory`,
@@ -248,6 +328,7 @@ export async function POST(req: NextRequest) {
         }
         if (f.req && f.cond && !isBlank) { /* provided conditionally — fine */ }
         if (f.req && f.cond && isBlank && condMet(f, rec)) {
+          if (owner !== 'hr') continue;
           issues.push({
             field: f.label, type: 'Conditional', sev: 'Error', value: v,
             error: `${f.label} is required ${condText(f)}`,
@@ -378,6 +459,10 @@ export async function POST(req: NextRequest) {
       const empIdRaw = String(rec.employeeId || '').trim();
       const officialEmail = String(rec.officialEmail || '').trim().toLowerCase();
       const personalEmail = String(rec.personalEmail || '').trim().toLowerCase();
+      // BUG_456 — mobile is compared on digits only (same normalisation as the
+      // Employee.phone column and the Add Employee uniqueness check).
+      const mobileDigits = String(rec.mobile || '').replace(/\D/g, '');
+      const nameKey = normFull(`${rec.firstName || ''} ${rec.lastName || ''}`);
       let status: RowResult['status'] = issues.length ? 'error' : 'valid';
       let duplicate = false;
 
@@ -400,19 +485,67 @@ export async function POST(req: NextRequest) {
           seenEmailsInFile.set(emailForDup, row);
         }
       }
+      if (mobileDigits) {
+        const firstRow = seenPhonesInFile.get(mobileDigits);
+        if (firstRow !== undefined) {
+          issues.push({ field: 'Mobile Number', type: 'Duplicate', sev: 'Error', value: rec.mobile, error: `Mobile number already used on row ${firstRow} in this file` });
+          duplicate = true;
+        } else {
+          seenPhonesInFile.set(mobileDigits, row);
+        }
+      }
+      if (nameKey && mode === 'new') {
+        const firstRow = seenNamesInFile.get(nameKey);
+        if (firstRow !== undefined) {
+          issues.push({ field: 'Name', type: 'Duplicate', sev: 'Warning', value: nameStr, error: `Same name as row ${firstRow} in this file — confirm these are different people` });
+        } else {
+          seenNamesInFile.set(nameKey, row);
+        }
+      }
 
-      const dbHit = existingById.get(empIdRaw) || existingByEmail.get(officialEmail || personalEmail) || null;
+      // Update mode identifies the record by Employee ID only; new mode treats
+      // ANY existing match (ID, official/personal email, mobile) as a duplicate.
+      const dbHitById = existingById.get(empIdRaw) || null;
+      const dbHit = mode === 'new'
+        ? (dbHitById
+          || existingByEmail.get(officialEmail)
+          || existingByPersonalEmail.get(personalEmail)
+          || existingByPhone.get(mobileDigits)
+          || null)
+        : dbHitById;
 
       if (mode === 'new') {
         if (dbHit) {
+          const hitField = dbHit.employeeId === empIdRaw ? 'Employee ID'
+            : officialEmail && dbHit.email?.toLowerCase() === officialEmail ? 'Official Email'
+            : personalEmail && dbHit.personalEmail?.toLowerCase() === personalEmail ? 'Personal Email'
+            : 'Mobile Number';
+          const hitValue = hitField === 'Employee ID' ? empIdRaw
+            : hitField === 'Official Email' ? officialEmail
+            : hitField === 'Personal Email' ? personalEmail
+            : rec.mobile;
           issues.push({
-            field: dbHit.employeeId === empIdRaw ? 'Employee ID' : 'Official Email',
+            field: hitField,
             type: 'Duplicate', sev: 'Error',
-            value: dbHit.employeeId === empIdRaw ? empIdRaw : officialEmail,
+            value: hitValue,
             error: `Already exists in HRMS — ${dbHit.firstName} ${dbHit.lastName} (${dbHit.employeeId})`,
-            expected: 'A unique Employee ID / email', fix: 'Remove the row or change the ID / email',
+            expected: 'A unique Employee ID / email / mobile number', fix: 'Remove the row or change the ID / email / mobile number',
           });
           duplicate = true;
+        }
+        // BUG_428 — same-name guard: flagged as a WARNING so HR confirms the
+        // person is a different employee before importing (same-name people
+        // do exist; the Add Employee form blocks it with a 409).
+        if (nameKey && !duplicate) {
+          const sameName = (existingByName.get(nameKey) || []).filter((e) => e.employeeId !== empIdRaw);
+          if (sameName.length) {
+            const firstHit = sameName[0];
+            issues.push({
+              field: 'Name', type: 'Duplicate', sev: 'Warning', value: nameStr,
+              error: `An employee with the same name already exists — ${firstHit.firstName} ${firstHit.lastName} (${firstHit.employeeId})${sameName.length > 1 ? ` and ${sameName.length - 1} more` : ''}`,
+              expected: 'A different person', fix: 'Confirm this is a different person before importing',
+            });
+          }
         }
       } else {
         // update mode
@@ -442,7 +575,7 @@ export async function POST(req: NextRequest) {
           if (map.reference && DB_VALUE_OF[map.reference]) {
             // reference fields compare against the readable DB value
             if (!newVal) continue;
-            const refMap = { department: MASTER_OF.departments, designation: MASTER_OF.designations, branch: MASTER_OF.branches, leavePolicy: refs.leavePolicies, attendancePolicy: refs.attendancePolicies }[map.reference];
+            const refMap = REF_LISTS[map.reference];
             if (refMap) {
               const hit = matchRef(refMap, newVal);
               if (!hit) continue;
@@ -498,14 +631,35 @@ export async function POST(req: NextRequest) {
       else if (status === 'duplicate') sum.duplicates++;
       else sum.errors++;
 
+      // BUG_396 — blank Employee ID in new mode: return the code the series WILL
+      // assign (non-consuming peek) so the Validate and Import steps can show
+      // it. Only rows that WILL be imported get a number (import skips rows with
+      // errors), so the previewed sequence is exactly what the import assigns.
+      let employeeIdPreview: string | undefined;
+      const include = status === 'valid' || status === 'warning';
+      if (mode === 'new' && !empIdRaw && include) {
+        try {
+          // Same employment-type normalisation as the import (bulk route) so the
+          // preview picks the SAME series nextEmployeeCode will use.
+          const typeRaw = String(rec.employmentType || rec.employeeType || '').toLowerCase();
+          const TYPE_NORM: Record<string, string> = {
+            'full-time': 'full_time', fulltime: 'full_time', 'part-time': 'part_time', parttime: 'part_time',
+            contract: 'contract', intern: 'intern', consultant: 'consultant', temporary: 'temporary',
+          };
+          const typeKey = TYPE_NORM[typeRaw] || typeRaw.replace(/\s+/g, '_');
+          employeeIdPreview = (await previewCodeFor(typeKey || null, resolvedDeptId)) || undefined;
+        } catch { /* preview optional */ }
+      }
+
       results.push({
         row,
         employeeId: empIdRaw || (dbHit ? dbHit.employeeId : '') || '',
+        ...(employeeIdPreview ? { employeeIdPreview } : {}),
         name: nameStr,
         status,
         issues,
         changes,
-        include: status === 'valid' || status === 'warning',
+        include,
       });
     }
 

@@ -10,10 +10,17 @@
  * tracker now links here so the browser streams exactly one file on demand,
  * with the right content type and an inline disposition (opens in a new tab).
  * http(s) URLs are redirected instead of proxied.
+ *
+ * BUG_425/472 — a plain <a href> to this route opens in a new tab WITHOUT the
+ * per-tab Authorization header, so HR only ever saw {"error":"Unauthorized"}.
+ * The link endpoint (.../file/link) now mints a short-lived HMAC-signed URL
+ * (?token=&exp=) and this route accepts that signature as an alternative to
+ * the bearer header. The signature binds employeeId | docId | versionId | exp.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
+import { verifyDocumentLinkToken } from '@/app/api/employees/_lib/document-link';
 
 const MIME_BY_EXT: Record<string, string> = {
   pdf: 'application/pdf',
@@ -30,11 +37,27 @@ function mimeFor(fileName: string, storedMime?: string | null): string {
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string; docId: string }> }) {
   try {
-    const auth = await getAuthInfo(req);
-    if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
     const { id: employeeId, docId } = await params;
-    const versionId = new URL(req.url).searchParams.get('version') || '';
+    const url = new URL(req.url);
+    const versionId = url.searchParams.get('version') || '';
+
+    // Header auth (API clients) OR a valid signed link (browser tab / <a href>).
+    const signedOk = verifyDocumentLinkToken(
+      employeeId,
+      docId,
+      versionId,
+      url.searchParams.get('exp'),
+      url.searchParams.get('token'),
+    );
+    if (!signedOk) {
+      const auth = await getAuthInfo(req);
+      if (!auth) {
+        return NextResponse.json(
+          { error: url.searchParams.has('token') ? 'Link expired — reopen the document from the tracker' : 'Unauthorized' },
+          { status: 401 },
+        );
+      }
+    }
 
     const db = await getDb(req);
 
@@ -43,7 +66,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     let mimeType: string | null = null;
 
     if (versionId) {
-      const v = await (db as any).employeeDocumentVersion.findFirst({
+      const v = await db.employeeDocumentVersion.findFirst({
         where: { id: versionId, documentId: docId, employeeId },
       });
       if (!v) return NextResponse.json({ error: 'Version not found' }, { status: 404 });
@@ -63,7 +86,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.redirect(fileUrl, 307);
     }
 
-    const m = /^data:([^;,]+)?;base64,(.*)$/s.exec(fileUrl);
+    // [\s\S] instead of the `s` flag — the project compiles to a pre-ES2018 target.
+    const m = /^data:([^;,]+)?;base64,([\s\S]*)$/.exec(fileUrl);
     if (!m) return NextResponse.json({ error: 'Unsupported file payload' }, { status: 415 });
     const mime = (m[1] || mimeFor(fileName, mimeType) || 'application/octet-stream').toLowerCase();
     const buf = Buffer.from(m[2], 'base64');

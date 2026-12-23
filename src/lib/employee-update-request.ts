@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- shared engine takes a loosely-typed tenant Prisma handle (Record<string, any>), matching every caller */
 /**
  * Employee profile-change request engine (shared).
  *
@@ -20,8 +21,59 @@
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { loadEmployeeFieldRules } from '@/lib/employee-config';
+import { writeAuditLog } from '@/lib/employee-lifecycle';
+import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns, ensureEmployeeWriteColumns } from '@/lib/employee-profile-columns';
+import { profilePhotoPayloadError } from '@/lib/profile-photo';
+import { invalidateMeCacheForUser } from '@/lib/me-response-cache';
+import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
+import type { PrismaClient } from '@prisma/client';
 
 export type FieldSensitivity = 'low' | 'high' | 'restricted';
+
+/**
+ * BUG_409 — profile-photo change requests (`fieldName === 'profilePhoto'`).
+ * The photo itself is the value (a base64 data URL or an image URL): it is
+ * parked in Employee.avatarPending at submission time — the same flow the
+ * My Profile header widget uses — and promoted to Employee.avatar when HR
+ * approves. Category for the request row: 'profile_photo'.
+ */
+export const PROFILE_PHOTO_FIELD = 'profilePhoto';
+export const PROFILE_PHOTO_CATEGORY = 'profile_photo';
+
+/** True when a request row is a profile-photo request (both legacy and new rows). */
+export function isProfilePhotoField(fieldName: string | null | undefined): boolean {
+  return fieldName === PROFILE_PHOTO_FIELD || fieldName === 'avatar';
+}
+
+/** True when a stored request value is an inline image (base64 data URL). */
+export function isImageValue(value: unknown): boolean {
+  return typeof value === 'string' && /^data:image\//.test(value);
+}
+
+/**
+ * BUG_404 — EmployeeUpdateRequest has no relation to User, so list/detail GETs
+ * resolve the reviewer here: `reviewedBy` ({ id, name, email } | null) and
+ * `reviewedAt` (approvedAt — the decision date — else appliedAt for low-risk
+ * changes that were applied straight away). `finalized` tells the UI that the
+ * request reached a terminal state (approved / rejected / cancelled / applied).
+ */
+export async function attachUpdateRequestReviewer(
+  db: Record<string, unknown>,
+  rows: Array<Record<string, unknown>>,
+): Promise<Array<Record<string, unknown>>> {
+  const ids = [...new Set(rows.map((r) => (typeof r.approverUserId === 'string' && r.approverUserId ? r.approverUserId : '')).filter(Boolean))] as string[];
+  const users: Array<{ id: string; name: string | null; email: string | null }> = ids.length
+    ? await engineDb(db).user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } })
+    : [];
+  const byId = new Map(users.map((u) => [u.id, u]));
+  for (const r of rows) {
+    const u = typeof r.approverUserId === 'string' ? byId.get(r.approverUserId) : undefined;
+    r.reviewedBy = u ? { id: u.id, name: u.name, email: u.email } : null;
+    r.reviewedAt = r.approvedAt || r.appliedAt || null;
+    r.finalized = ['approved', 'rejected', 'cancelled', 'applied'].includes(String(r.status || ''));
+  }
+  return rows;
+}
 
 /**
  * Task 137 — fields an employee can NEVER change via self-service (the My
@@ -95,12 +147,9 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   religion:            { sensitivity: 'high', category: 'personal',   label: 'Religion' },
   bloodGroup:          { sensitivity: 'high', category: 'personal',   label: 'Blood Group' },
   alternatePhone:      { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
-  emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relationship' },
-  currentAddress:      { sensitivity: 'low',  category: 'contact',    label: 'Current Address Line 1' },
-  currentCity:         { sensitivity: 'low',  category: 'contact',    label: 'Current City' },
-  currentState:        { sensitivity: 'low',  category: 'contact',    label: 'Current State' },
-  currentZipCode:      { sensitivity: 'low',  category: 'contact',    label: 'Current PIN Code' },
-  currentCountry:      { sensitivity: 'low',  category: 'contact',    label: 'Current Country' },
+  // (emergencyContactRelation / currentAddress / currentCity / currentState /
+  // currentZipCode / currentCountry are defined in the Contact block above —
+  // duplicate object keys are a TS1117 error and the later labels were dead.)
   physicallyChallenged: { sensitivity: 'high', category: 'personal',  label: 'Physically Challenged' },
   passportNumber:      { sensitivity: 'high', category: 'kyc',        label: 'Passport Number' },
   passportExpiry:      { sensitivity: 'high', category: 'kyc',        label: 'Passport Expiry Date' },
@@ -212,6 +261,150 @@ export async function resolveRelationValueToId(
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * BUG_406 — column accessors for requestable fields.
+ *
+ * Several requestable fields (Current Address Line 1 / City / State / PIN /
+ * Country, PF / ESI ids, the Health fields…) exist ONLY as runtime ALTER TABLE
+ * columns (EXTRA_PROFILE_KEYS) and are absent from the generated Prisma model,
+ * so `findUnique({ select: { currentAddress } })` / `employee.update({ data:
+ * { currentAddress } })` throw and both the request creation and the approve
+ * step answered 500. Suffix / Alias / Place of Birth have no column at all —
+ * they live in the onboarding Personal section JSON.
+ *
+ * Every read/write below therefore goes through one helper: raw columns via
+ * parameterised SQL (columns ensured on the write path), section-JSON fields
+ * via EmployeeProfileSection, everything else via Prisma.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** Minimal raw-SQL surface used by the accessors (the engine's db handle is loosely typed). */
+type RawSqlDb = {
+  $queryRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown>;
+  $executeRawUnsafe: (sql: string, ...params: unknown[]) => Promise<number>;
+};
+
+/** The Prisma model surface the engine's helpers touch (typed instead of `any`). */
+type EngineDb = RawSqlDb & {
+  employee: {
+    findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+    update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+  employeeProfileSection: { findFirst: (args: Record<string, unknown>) => Promise<{ data?: string | null } | null> };
+  employeeUpdateRequest: {
+    create: (args: Record<string, unknown>) => Promise<{ id: string; oldValue?: string | null; newValue?: string }>;
+    update: (args: Record<string, unknown>) => Promise<{ id: string; oldValue?: string | null; newValue?: string }>;
+  };
+  user: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<{ id: string; name: string | null; email: string | null }>>;
+    update: (args: Record<string, unknown>) => Promise<unknown>;
+  };
+};
+
+/** EXTRA_PROFILE_KEYS entries that ARE real Prisma model fields — Prisma handles them. */
+const RAW_COLUMN_PRISMA_FIELDS = new Set(['emergencyContactRelation']);
+
+function rawDb(db: Record<string, unknown>): RawSqlDb {
+  return db as unknown as RawSqlDb;
+}
+
+function engineDb(db: Record<string, unknown>): EngineDb {
+  return db as unknown as EngineDb;
+}
+
+/** Does this requestable field live in a runtime column (not in the Prisma model)? */
+export function isRawProfileColumn(fieldName: string): boolean {
+  return (EXTRA_PROFILE_KEYS as readonly string[]).includes(fieldName) && !RAW_COLUMN_PRISMA_FIELDS.has(fieldName);
+}
+
+function asStoredString(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+/** Current Personal-section JSON of an employee (suffix / alias / placeOfBirth live here). */
+async function readPersonalSectionJson(db: Record<string, unknown>, employeeId: string): Promise<Record<string, unknown>> {
+  let row: { data?: string | null } | null = null;
+  try {
+    row = await engineDb(db).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'personal' }, select: { data: true } });
+  } catch {
+    return {};
+  }
+  if (!row?.data) return {};
+  try {
+    const parsed: unknown = JSON.parse(row.data);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Read the value currently on record for a requestable field. Returns
+ * `found: false` only when the employee row itself does not exist.
+ */
+export async function readEmployeeColumnValue(
+  db: Record<string, unknown>,
+  employeeId: string,
+  fieldName: string,
+): Promise<{ found: boolean; value: string }> {
+  try {
+    if ((PERSONAL_SECTION_JSON_FIELDS as readonly string[]).includes(fieldName)) {
+      const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { id: true } });
+      if (!emp) return { found: false, value: '' };
+      const data = await readPersonalSectionJson(db, employeeId);
+      return { found: true, value: asStoredString(data[fieldName]) };
+    }
+    if (isRawProfileColumn(fieldName)) {
+      try {
+        const rows = (await rawDb(db).$queryRawUnsafe(
+          `SELECT "${fieldName}" AS value FROM "Employee" WHERE "id" = $1 LIMIT 1`,
+          employeeId,
+        )) as Array<{ value: unknown }>;
+        const row = rows?.[0];
+        return row ? { found: true, value: asStoredString(row.value) } : { found: false, value: '' };
+      } catch {
+        // Column not created yet on this tenant — the write path creates it; the
+        // employee may still exist, so fall back to an existence check.
+        const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { id: true } });
+        return emp ? { found: true, value: '' } : { found: false, value: '' };
+      }
+    }
+    const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { [fieldName]: true } });
+    if (!emp) return { found: false, value: '' };
+    return { found: true, value: asStoredString(emp[fieldName]) };
+  } catch {
+    return { found: false, value: '' };
+  }
+}
+
+/**
+ * Write a requestable field to the employee record (low-risk self-apply and
+ * the approve step). Raw extra columns go through SQL after
+ * ensureEmployeeProfileColumns(); everything else through Prisma.
+ */
+export async function writeEmployeeColumnValue(
+  db: Record<string, unknown>,
+  employeeId: string,
+  fieldName: string,
+  value: unknown,
+): Promise<void> {
+  if (isProfilePhotoField(fieldName)) {
+    throw new Error('Profile photo requests are applied through applyApprovedProfilePhoto()');
+  }
+  if (isRawProfileColumn(fieldName)) {
+    await ensureEmployeeProfileColumns(db as unknown as PrismaClient);
+    await rawDb(db).$executeRawUnsafe(
+      `UPDATE "Employee" SET "${fieldName}" = $1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $2`,
+      value === undefined ? null : value,
+      employeeId,
+    );
+    return;
+  }
+  await engineDb(db).employee.update({
+    where: { id: employeeId },
+    data: { [fieldName]: value },
+  });
+}
+
 export interface RequesterAuth {
   userId: string;
   role: string;
@@ -271,6 +464,8 @@ export async function applyEmployeeFieldChange(
     documentId?: string | null;
     origin?: string | null;
     req?: Request;
+    /** §10.3 — submit an existing draft row instead of creating a new request. */
+    existingRequestId?: string;
   },
 ): Promise<FieldChangeResult> {
   const { auth, employeeId, fieldName } = opts;
@@ -291,6 +486,21 @@ export async function applyEmployeeFieldChange(
     });
   }
 
+  // BUG_409 — profile-photo requests carry the image itself and follow the
+  // dedicated photo approval flow (avatarPending → HR/Admin approval), so they
+  // have their own submission path below.
+  if (isProfilePhotoField(fieldName)) {
+    return submitProfilePhotoChange(db, {
+      auth,
+      employeeId,
+      newValue: opts.newValue,
+      reason: opts.reason,
+      origin: opts.origin || null,
+      req: opts.req,
+      documentId: opts.documentId || null,
+    });
+  }
+
   // Saved tenant settings are the authority. The default is persisted only
   // for first-time tenants so all subsequent requests read configuration.
   const fieldRules = await loadEmployeeFieldRules(db, opts.req || new Request('http://local/'));
@@ -303,12 +513,15 @@ export async function applyEmployeeFieldChange(
     return { ok: false, status: 403, error: `Field "${fieldConfig.label}" is restricted and cannot be changed via self-service.`, applied: false };
   }
 
-  const emp = await db.employee.findUnique({ where: { id: employeeId }, select: { [fieldName]: true } });
-  if (!emp) return { ok: false, status: 404, error: 'Employee not found', applied: false };
+  // BUG_406 — read through the shared accessor: runtime columns (current
+  // address, PF/ESI, health…) and section-JSON fields (suffix/alias/place of
+  // birth) cannot be selected through Prisma and threw a 500 before.
+  const current = await readEmployeeColumnValue(db, employeeId, fieldName);
+  if (!current.found) return { ok: false, status: 404, error: 'Employee not found', applied: false };
   // Relation (master-data) fields store the OLD value as the readable master
   // NAME so request rows, diff tables and emails stay human-readable — the
   // approve step resolves the requested NAME back to the foreign-key ID.
-  let oldValue = String((emp as Record<string, unknown>)[fieldName] ?? '');
+  let oldValue = current.value;
   if (RELATION_FIELD_LABELS[fieldName]) {
     oldValue = await relationValueToLabel(db, fieldName, oldValue);
   }
@@ -321,20 +534,40 @@ export async function applyEmployeeFieldChange(
 
   // ─── LOW-risk: apply directly, keep an audit row ───
   if (fieldConfig.sensitivity === 'low') {
-    await db.employee.update({
-      where: { id: employeeId },
-      data: { [fieldName]: cleanNewValue } as Record<string, unknown>,
-    });
-    const request = await db.employeeUpdateRequest.create({
-      data: {
-        employeeId, fieldName, fieldLabel: fieldConfig.label, category: fieldConfig.category,
-        oldValue, newValue: cleanNewValue, reason: cleanReason,
-        status: 'applied', currentTier: 0,
-        requestedById: auth.userId, requestedAt: new Date(),
-        appliedAt: new Date(),
-        documentId: opts.documentId || null,
-      },
-    });
+    // BUG_406 — same accessor as the read: runtime columns via SQL.
+    await writeEmployeeColumnValue(db, employeeId, fieldName, cleanNewValue);
+    // §10.3 — a submitted draft reuses its own row (no second request entry).
+    const rowData = {
+      employeeId, fieldName, fieldLabel: fieldConfig.label, category: fieldConfig.category,
+      oldValue, newValue: cleanNewValue, reason: cleanReason,
+      status: 'applied', currentTier: 0,
+      requestedById: auth.userId, requestedAt: new Date(),
+      appliedAt: new Date(),
+      documentId: opts.documentId || null,
+    };
+    const request = opts.existingRequestId
+      ? await engineDb(db).employeeUpdateRequest.update({ where: { id: opts.existingRequestId }, data: rowData })
+      : await engineDb(db).employeeUpdateRequest.create({ data: rowData });
+
+    // BUG_450 — a self-applied change never passes an approver, so it needs
+    // its own structured audit row (who, what, old → new) to be visible in the
+    // employee Edit Log alongside request-based changes.
+    try {
+      await writeAuditLog(db as unknown as PrismaClient, {
+        userId: auth.userId,
+        action: 'self_service_applied',
+        module: 'employees',
+        details: `Self-applied (low-risk): ${fieldConfig.label} (${oldValue || 'empty'} → ${cleanNewValue || 'empty'})`,
+        targetEmployeeId: employeeId,
+        section: fieldConfig.category,
+        fieldName,
+        oldValue: oldValue || null,
+        newValue: cleanNewValue || null,
+        reason: cleanReason || null,
+        requestId: (request?.id as string | undefined) ?? null,
+        approvalStatus: 'applied',
+      });
+    } catch { /* non-fatal */ }
 
     // Task 137 — the employee's own record changed without an approval step,
     // so HR/Admin must still SEE it: bell + email to every active admin/HR
@@ -407,16 +640,19 @@ export async function applyEmployeeFieldChange(
     tiers,
   });
 
-  const updateRequest = await db.employeeUpdateRequest.create({
-    data: {
-      employeeId, fieldName, fieldLabel: fieldConfig.label, category: fieldConfig.category,
-      oldValue, newValue: cleanNewValue, reason: cleanReason,
-      status: 'pending', currentTier: 1,
-      configSnapshot,
-      requestedById: auth.userId,
-      documentId: opts.documentId || null,
-    },
-  });
+  // §10.3 — a submitted draft reuses its own row (no second request entry).
+  const requestData = {
+    employeeId, fieldName, fieldLabel: fieldConfig.label, category: fieldConfig.category,
+    oldValue, newValue: cleanNewValue, reason: cleanReason,
+    status: 'pending', currentTier: 1,
+    configSnapshot,
+    requestedById: auth.userId,
+    requestedAt: new Date(),
+    documentId: opts.documentId || null,
+  };
+  const updateRequest = opts.existingRequestId
+    ? await engineDb(db).employeeUpdateRequest.update({ where: { id: opts.existingRequestId }, data: requestData })
+    : await engineDb(db).employeeUpdateRequest.create({ data: requestData });
 
   // Create approval steps (configured chain or 2-tier default). Task 86:
   // every tier MUST resolve to a concrete approver — an orphaned step is
@@ -506,6 +742,205 @@ export async function applyEmployeeFieldChange(
   }
 
   return { ok: true, applied: false, request: updateRequest, message: 'Update request submitted for approval' };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * BUG_409 — Profile-photo change requests.
+ *
+ * The New Request form (ESS Update Requests → "Profile Photo") uploads a
+ * JPG/PNG (≤ 5 MB, compressed client-side) and posts it as the request's
+ * newValue. Submission mirrors the My Profile header widget: the photo is
+ * parked in Employee.avatarPending (so the HR Photos queue shows it next to
+ * the current photo) and a pending EmployeeUpdateRequest row stores the OLD
+ * photo URL and the NEW image so the request detail can render both
+ * thumbnails. HR/Admin approve or reject from either the Update Requests
+ * queue (PATCH /api/employees/update-requests/[id]) or the Photos tab
+ * (/api/employees/avatar-approvals).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+type PhotoRequestRow = { id?: string; oldValue?: string | null; newValue?: string } | null;
+
+/** Live + pending photo state of an employee (avatarPending is a runtime column → raw SQL). */
+async function readEmployeePhotoState(db: Record<string, unknown>, employeeId: string): Promise<{ currentAvatar: string; pendingAvatar: string } | null> {
+  try {
+    await ensureEmployeeWriteColumns(db as unknown as PrismaClient);
+    const rows = (await rawDb(db).$queryRawUnsafe(
+      `SELECT "avatar", "avatarPending" FROM "Employee" WHERE "id" = $1 LIMIT 1`,
+      employeeId,
+    )) as Array<{ avatar?: string | null; avatarPending?: string | null }>;
+    const row = rows?.[0];
+    if (!row) return null;
+    return { currentAvatar: asStoredString(row.avatar), pendingAvatar: asStoredString(row.avatarPending) };
+  } catch {
+    return null;
+  }
+}
+
+/** Cancel any older pending photo request for the employee (one at a time, like the header-widget flow). */
+async function cancelPendingPhotoRequests(db: Record<string, unknown>, employeeId: string): Promise<void> {
+  try {
+    await rawDb(db).$executeRawUnsafe(
+      `UPDATE "EmployeeUpdateRequest" SET "status" = 'cancelled', "updatedAt" = NOW()
+       WHERE "employeeId" = $1 AND "fieldName" = $2 AND "status" = 'pending'`,
+      employeeId,
+      PROFILE_PHOTO_FIELD,
+    );
+  } catch { /* non-fatal */ }
+}
+
+/** Bell + email every active HR/Admin so the photo lands in the Photos queue immediately. */
+async function notifyPhotoSubmitted(
+  db: Record<string, unknown>,
+  opts: { auth: RequesterAuth; employeeId: string; employeeName: string; origin?: string | null },
+): Promise<void> {
+  if (!opts.auth.tenantId) return;
+  try {
+    const { dispatchNotification } = await import('@/lib/notification-center');
+    const admins = (await rawDb(db).$queryRawUnsafe(
+      `SELECT "id" FROM "User" WHERE role IN ('super_admin','tenant_admin','ceo','admin','hr_admin','company_hr_admin') AND status = 'active' AND id <> $1 LIMIT 100`,
+      opts.auth.userId,
+    )) as Array<{ id: string }>;
+    if (!admins.length) return;
+    await dispatchNotification({
+      tenantId: opts.auth.tenantId,
+      module: 'core_hr',
+      eventKey: 'core_hr.profile.photo_submitted',
+      recipients: admins.map((a) => ({ userId: String(a.id) })),
+      vars: {
+        Employee_Name: opts.employeeName,
+        Submitted_At: new Date().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }),
+        Review_Link: '/employees/update-requests?tab=photos',
+      },
+      entity: { type: 'employee_profile', id: opts.employeeId, link: '/employees/update-requests?tab=photos' },
+      origin: opts.origin || undefined,
+    });
+  } catch (e) {
+    console.warn('[employee-update-request] photo_submitted alert failed (non-fatal):', (e as Error).message);
+  }
+}
+
+/**
+ * Submit a profile-photo change request: validate the image, park it in
+ * avatarPending, create the pending request row (old photo URL → new image).
+ */
+export async function submitProfilePhotoChange(
+  db: Record<string, unknown>,
+  opts: {
+    auth: RequesterAuth;
+    employeeId: string;
+    newValue: string;
+    reason?: string;
+    origin?: string | null;
+    req?: Request;
+    documentId?: string | null;
+  },
+): Promise<FieldChangeResult> {
+  const { auth, employeeId } = opts;
+  const nextPhoto = String(opts.newValue || '');
+  const avatarError = profilePhotoPayloadError(nextPhoto);
+  if (avatarError) return { ok: false, status: 400, error: avatarError, applied: false };
+
+  const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { id: true, firstName: true, lastName: true } });
+  if (!emp) return { ok: false, status: 404, error: 'Employee not found', applied: false };
+
+  const photo = await readEmployeePhotoState(db, employeeId);
+  const currentAvatar = photo?.currentAvatar || '';
+  if (nextPhoto === currentAvatar) {
+    return { ok: false, status: 400, error: 'The new photo is the same as the current photo.', applied: false };
+  }
+  if (nextPhoto === photo?.pendingAvatar) {
+    return { ok: false, status: 409, error: 'This photo is already waiting for HR approval.', applied: false };
+  }
+
+  // Park the photo — the same write the My Profile header widget performs.
+  try {
+    await rawDb(db).$executeRawUnsafe(
+      `UPDATE "Employee" SET "avatarPending" = $1, "avatarPendingAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $2`,
+      nextPhoto, employeeId,
+    );
+  } catch (e) {
+    console.error('[employee-update-request] photo park failed:', (e as Error).message);
+    return { ok: false, status: 500, error: 'Could not store the new photo', applied: false };
+  }
+
+  await cancelPendingPhotoRequests(db, employeeId);
+
+  const cleanReason = sanitizeMultiLineText(opts.reason || 'Profile photo update requested', 500) || 'Profile photo update requested';
+  let request: PhotoRequestRow = null;
+  try {
+    request = await engineDb(db).employeeUpdateRequest.create({
+      data: {
+        employeeId,
+        fieldName: PROFILE_PHOTO_FIELD,
+        fieldLabel: 'Profile Photo',
+        category: PROFILE_PHOTO_CATEGORY,
+        oldValue: currentAvatar || null,
+        newValue: nextPhoto,
+        reason: cleanReason,
+        status: 'pending',
+        currentTier: 0,
+        requestedById: auth.userId,
+        documentId: opts.documentId || null,
+      },
+    });
+  } catch (e) {
+    console.error('[employee-update-request] photo request row failed:', (e as Error).message);
+    return { ok: false, status: 500, error: 'Could not create the photo request', applied: false };
+  }
+
+  const employeeName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'An employee';
+  await notifyPhotoSubmitted(db, { auth, employeeId, employeeName, origin: opts.origin || null });
+
+  return { ok: true, applied: false, request: request ?? undefined, message: 'Profile photo submitted for HR approval' };
+}
+
+/** Drop the parked photo when its request is rejected or withdrawn (the live photo is untouched). */
+export async function clearPendingProfilePhoto(db: Record<string, unknown>, employeeId: string): Promise<void> {
+  try {
+    await rawDb(db).$executeRawUnsafe(
+      `UPDATE "Employee" SET "avatarPending" = NULL, "avatarPendingAt" = NULL, "updatedAt" = NOW() WHERE "id" = $1`,
+      employeeId,
+    );
+  } catch { /* non-fatal */ }
+}
+
+/**
+ * Apply an APPROVED profile-photo request: the request's own image (data URL)
+ * wins, otherwise the parked avatarPending is promoted. Keeps User.avatar and
+ * the /api/auth/me cache in sync and tells open chat sessions about the new
+ * picture — the same post-approval steps as /api/employees/avatar-approvals.
+ * Returns the photo that is now live (or null when none could be applied).
+ */
+export async function applyApprovedProfilePhoto(
+  db: Record<string, unknown>,
+  employeeId: string,
+  requestedValue: string | null | undefined,
+): Promise<string | null> {
+  const requested = typeof requestedValue === 'string' ? requestedValue : '';
+  const inlineImage = isImageValue(requested) ? requested : null;
+  const applied = (await rawDb(db).$executeRawUnsafe(
+    `UPDATE "Employee"
+        SET "avatar" = COALESCE($1, "avatarPending", "avatar"),
+            "avatarPending" = NULL, "avatarPendingAt" = NULL, "updatedAt" = NOW()
+      WHERE "id" = $2`,
+    inlineImage, employeeId,
+  )) ?? 0;
+  if (!applied) return null;
+
+  let liveAvatar: string | null = null;
+  let userId: string | null = null;
+  try {
+    const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { avatar: true, userId: true } });
+    liveAvatar = emp?.avatar ? String(emp.avatar) : null;
+    userId = emp?.userId ? String(emp.userId) : null;
+  } catch { /* best-effort */ }
+
+  if (userId) {
+    try { await engineDb(db).user.update({ where: { id: userId }, data: { avatar: liveAvatar } }); } catch { /* non-fatal */ }
+    try { invalidateMeCacheForUser(userId); } catch { /* non-fatal */ }
+  }
+  try { broadcastAvatarUpdate(employeeId, liveAvatar || ''); } catch { /* non-fatal */ }
+  return liveAvatar;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

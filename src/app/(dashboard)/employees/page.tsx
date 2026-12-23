@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, type ChangeEvent, type SyntheticEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, SearchBox, toast,
@@ -13,39 +13,34 @@ import PresenceDot from '@/components/presence/PresenceDot';
  * Task 9 — §14 HR Admin Employee Management page
  *
  * 8 lifecycle tabs + per-record expandable detail panel that lazy-loads:
- *   • Onboarding Progress (13-section bar)
- *   • Section Verification Status (13 sections + last action + verifier)
+ *   • Onboarding Progress (8 employee-section bar — BUG_474: aligned with the
+ *     Onboarding Tracker; Health / Statutory and HR-owned sections are gone)
+ *   • Section Verification Status (8 sections + last action + verifier)
  *   • Document Verification Status (versions per document)
  *   • Correction History (needs_correction / send_back / resubmit)
  *   • Approval History (activation approval chain + lifecycle history)
  *   • Invitation Status (sent / accepted / expired / revoked)
  *   • Current Lifecycle Status (prominent badge)
  *
- * The /api/employees endpoint does not currently return lifecycleStatus on
- * each row, so we DERIVE a display lifecycle status client-side from
- * `status` / `employeeStatus` / `userId`. The expansion panel then pulls
- * the authoritative value from /api/employees/lifecycle (see note in the
- * task summary — the API could be extended to return lifecycleStatus on
- * the list payload to avoid the derivation).
- * ────────────────────────────────────────────────────────────────────────── */
+ * /api/employees returns lifecycleStatus on each row; when it is missing
+ * (legacy rows) we DERIVE a display lifecycle status client-side from
+ * `status` / `employeeStatus` / `userId`. The expansion panel then pulls the
+ * authoritative value from /api/employees/lifecycle.
+ * ──────────────────────────────────────────────────────────────────────────── */
 
-// §5.2 — the 13 onboarding profile sections (mirrors
-// src/lib/employee-lifecycle.ts PROFILE_SECTIONS so the count + labels match
-// the server-side verification flow exactly).
+// §5.2 — the 8 employee-filled onboarding sections. Mirrors EMPLOYEE_SECTIONS in
+// the Onboarding Tracker so "Onboarding Progress" denominators match it
+// (BUG_474 — the old list carried 13 keys incl. Health / Statutory, which were
+// removed from onboarding, and HR-owned sections the employee never fills).
 const PROFILE_SECTIONS: { key: string; name: string }[] = [
-  { key: 'overview', name: 'Overview' },
   { key: 'personal', name: 'Personal Details' },
   { key: 'address', name: 'Address' },
-  { key: 'employment', name: 'Employment' },
   { key: 'bank', name: 'Bank Details' },
   { key: 'emergency', name: 'Emergency Contact' },
-  { key: 'health', name: 'Health' },
-  { key: 'statutory', name: 'Statutory' },
+  { key: 'family', name: 'Family & Dependents' },
   { key: 'overseas', name: 'Overseas' },
-  { key: 'experience', name: 'Experience' },
+  { key: 'experience', name: 'Experience & Education' },
   { key: 'documents', name: 'Documents' },
-  { key: 'policies', name: 'Policies' },
-  { key: 'company_mapping', name: 'Company Mapping' },
 ];
 
 const LIFECYCLE_LABELS: Record<string, string> = {
@@ -123,17 +118,90 @@ const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'inactive', label: 'Inactive' },
 ];
 
+// ─── row shapes (loose — /api/employees returns ~40 HR fields read by name) ──
+
+/** One employee row from /api/employees before display fields are derived. */
+type EmpRow = Record<string, unknown> & { id: string };
+
+/** Display fields derived once per fetch (prefixed with `_`). */
+interface RowMeta {
+  _name: string;
+  _empId: string;
+  _dept: string;
+  _desig: string;
+  _branch: string;
+  _mgr: string;
+  _type: string;
+  _doj: string;
+  _lifecycle: string;
+  _typeRaw: string;
+  _statusRaw: string;
+  _email: string;
+  // BUG_452 — extra HR-entered columns for the column selector
+  _company: string;
+  _grade: string;
+  _statusLabel: string;
+  _phone: string;
+  _workMode: string;
+  _gender: string;
+  _costCenter: string;
+  _shift: string;
+  _sourceOfHire: string;
+  _experience: string;
+  _languages: string;
+}
+
+type ListRow = EmpRow & RowMeta;
+
+// BUG_452 — column selector: every HR-entered field the list API returns can
+// be shown as a list column (added to Company / Grade / Work Email / Status:
+// Phone, Work Mode, Gender, Cost Center, Shift, Source of Hire, Experience,
+// Languages). DOJ / Branch / Reporting Manager / Employee Type are already
+// fixed columns of the table. The selection persists in localStorage so HR
+// keeps their view between visits. (Skill / Sub Type / Personal Email are not
+// part of the /api/employees payload, so they cannot be offered here.)
+type ExtraCol = { key: string; label: string; get: (r: ListRow) => string };
+const EXTRA_LIST_COLS: ExtraCol[] = [
+  { key: 'company', label: 'Company / Legal Entity', get: (r) => r._company },
+  { key: 'grade', label: 'Grade', get: (r) => r._grade },
+  { key: 'workEmail', label: 'Work Email', get: (r) => r._email || '—' },
+  { key: 'status', label: 'Status (activation)', get: (r) => r._statusLabel },
+  { key: 'phone', label: 'Mobile / Phone', get: (r) => r._phone },
+  { key: 'workMode', label: 'Work Mode', get: (r) => r._workMode },
+  { key: 'gender', label: 'Gender', get: (r) => r._gender },
+  { key: 'costCenter', label: 'Cost Center', get: (r) => r._costCenter },
+  { key: 'shift', label: 'Shift', get: (r) => r._shift },
+  { key: 'sourceOfHire', label: 'Source of Hire', get: (r) => r._sourceOfHire },
+  { key: 'experience', label: 'Experience (yrs)', get: (r) => r._experience },
+  { key: 'languages', label: 'Languages Known', get: (r) => r._languages },
+];
+
 // ─── helpers ────────────────────────────────────────────────────────────────
-function fmtDate(d: any): string {
+
+const str = (v: unknown): string => {
+  if (typeof v === 'string') return v;
+  if (v == null) return '';
+  return typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
+};
+
+const titleCase = (s: string): string => (s ? s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : s);
+
+/** Nested object field read: `pick(e, 'department', 'name')`. */
+const pick = (e: Record<string, unknown>, key: string, prop: string): unknown => {
+  const v = e[key];
+  return v && typeof v === 'object' ? (v as Record<string, unknown>)[prop] : undefined;
+};
+
+function fmtDate(d: unknown): string {
   if (!d) return '—';
-  const dt = new Date(d);
+  const dt = new Date(d as string);
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-function fmtDateTime(d: any): string {
+function fmtDateTime(d: unknown): string {
   if (!d) return '—';
-  const dt = new Date(d);
+  const dt = new Date(d as string);
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleString('en-IN', {
     day: '2-digit',
@@ -144,52 +212,66 @@ function fmtDateTime(d: any): string {
   });
 }
 
-function fmtName(e: any): string {
+function fmtName(e: EmpRow): string {
+  const middle = str(e.middleName);
   return (
-    e.name ||
-    `${e.firstName || ''} ${e.middleName ? e.middleName + ' ' : ''}${e.lastName || ''}`.trim() ||
+    str(e.name) ||
+    `${str(e.firstName)} ${middle ? middle + ' ' : ''}${str(e.lastName)}`.trim() ||
     '—'
   );
 }
 
-function fmtEmpId(e: any): string {
-  return e.employeeId || e.employeeCode || e.id || '';
+function fmtEmpId(e: EmpRow): string {
+  return str(e.employeeId) || str(e.employeeCode) || e.id || '';
 }
 
-function fmtDept(e: any): string {
-  return e.department?.name || e.department || '—';
+function fmtDept(e: EmpRow): string {
+  return str(pick(e, 'department', 'name')) || str(e.department) || '—';
 }
-function fmtDesig(e: any): string {
-  return e.designation?.title || e.designation?.name || e.designation || '—';
+function fmtDesig(e: EmpRow): string {
+  return str(pick(e, 'designation', 'title')) || str(pick(e, 'designation', 'name')) || str(e.designation) || '—';
 }
-function fmtBranch(e: any): string {
-  return e.branch?.name || e.branch || e.location || '—';
+function fmtBranch(e: EmpRow): string {
+  return str(pick(e, 'branch', 'name')) || str(e.branch) || str(e.location) || '—';
 }
-function fmtManager(e: any): string {
-  if (!e.reportingManager) return '—';
+function fmtManager(e: EmpRow): string {
   const m = e.reportingManager;
-  return `${m.firstName || ''} ${m.lastName || ''}`.trim() || m.name || '—';
+  if (!m || typeof m !== 'object') return '—';
+  const mgr = m as Record<string, unknown>;
+  return `${str(mgr.firstName)} ${str(mgr.lastName)}`.trim() || str(mgr.name) || '—';
 }
-function fmtEmpType(e: any): string {
-  const t = e.employeeType || e.type || '';
-  return EMPLOYEE_TYPE_LABELS[t] || (t ? t.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—');
+function fmtEmpType(e: EmpRow): string {
+  const t = str(e.employeeType) || str(e.type);
+  return EMPLOYEE_TYPE_LABELS[t] || (t ? titleCase(t) : '—');
+}
+
+/** Primary legal-entity name (company relation or the first primary mapping). */
+function fmtCompany(e: EmpRow): string {
+  const fromRel = str(pick(e, 'company', 'name'));
+  if (fromRel) return fromRel;
+  const maps = Array.isArray(e.companyMappings) ? (e.companyMappings as Record<string, unknown>[]) : [];
+  const primary = maps.find((m) => m.isPrimary) || maps[0] || {};
+  return str(pick(primary, 'company', 'name')) || '—';
 }
 
 /**
  * Derive a display lifecycle status from the fields /api/employees actually
- * returns today (no lifecycleStatus on the row payload). The expansion panel
- * later pulls the authoritative value from /api/employees/lifecycle.
+ * returns (lifecycleStatus first; legacy rows fall back to the status columns).
  */
-function deriveLifecycle(e: any): string {
-  if (e.lifecycleStatus) return e.lifecycleStatus;
-  const status = (e.status || '').toLowerCase();
-  const empStatus = (e.employeeStatus || '').toLowerCase();
+function deriveLifecycle(e: EmpRow): string {
+  const lc = str(e.lifecycleStatus);
+  if (lc) return lc;
+  const status = str(e.status).toLowerCase();
+  const empStatus = str(e.employeeStatus).toLowerCase();
   if (['terminated', 'resigned', 'inactive', 'separated', 'exit'].includes(status) || empStatus === 'separated') {
     return 'exited';
   }
   if (['active', 'on_leave'].includes(status) || status === 'probation' || status === 'notice') {
     return 'active';
   }
+  // Some legacy rows carry a lifecycle key in `status` (pending_joining,
+  // invitation_sent…) — honour it before guessing (BUG_474).
+  if (LIFECYCLE_LABELS[status]) return status;
   // No login → onboarding has not started (HR record exists, ESS account not yet created).
   if (!e.userId && !e.user) {
     return 'pending_joining';
@@ -198,6 +280,18 @@ function deriveLifecycle(e: any): string {
     return 'profile_in_progress';
   }
   return 'active';
+}
+
+/**
+ * BUG_474 — the "Status" column follows the LIFECYCLE, never the legacy
+ * `status` column (it defaults to 'active' at creation, so every new joiner
+ * read "Active" before any approval). Only lifecycle = active prints "Active";
+ * pre-activation stages read "Not Activated".
+ */
+function activationStatusLabel(lifecycle: string): string {
+  if (lifecycle === 'active') return 'Active';
+  if (lifecycle === 'exited') return 'Exited';
+  return 'Not Activated';
 }
 
 function lifecycleBadge(lc: string) {
@@ -233,12 +327,88 @@ function sectionStatusLabel(s: string): string {
     needs_correction: 'Needs Correction',
     resubmitted: 'Resubmitted',
   };
-  return map[s] || (s ? s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : 'Not Started');
+  return map[s] || (s ? titleCase(s) : 'Not Started');
 }
 
 function safeJson<T>(p: Promise<Response>): Promise<T> {
   return p.then((r) => (r.ok ? r.json() : r.json().catch(() => ({})))).catch(() => ({} as T));
 }
+
+// ─── expanded-detail API shapes ──────────────────────────────────────────────
+
+type SectionApiRow = {
+  sectionKey: string;
+  status?: string;
+  lastActionAt?: string;
+  updatedAt?: string;
+  createdAt?: string;
+  lastActionByName?: string;
+  verifierName?: string;
+};
+/** EmployeeSectionVerification history row (correction trail). */
+type VerificationHistoryRow = {
+  id: string;
+  sectionKey?: string;
+  action?: string;
+  createdAt: string;
+  actorName?: string | null;
+  actorEmail?: string | null;
+  actorRole?: string | null;
+  remarks?: string | null;
+};
+/** EmployeeLifecycleHistory row (lifecycle transitions). */
+type LifecycleHistoryApiRow = {
+  id: string;
+  fromStatus?: string | null;
+  toStatus?: string | null;
+  reason?: string | null;
+  remarks?: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
+  createdAt: string;
+};
+type ActivationApiRow = {
+  id: string;
+  tier: number;
+  approverType?: string;
+  approverName?: string | null;
+  status: string;
+  actedAt?: string | null;
+  comments?: string | null;
+};
+type DocVersionApiRow = { id: string; versionNumber?: number; status?: string; createdAt?: string };
+type DocApiRow = {
+  id: string;
+  name?: string;
+  type?: string;
+  category?: string;
+  status?: string;
+  uploadedAt?: string;
+  currentVersion?: DocVersionApiRow | null;
+  versions?: DocVersionApiRow[];
+};
+type InvitationApiRow = {
+  id: string;
+  status: string;
+  sentAt?: string;
+  createdAt?: string;
+  expiresAt?: string;
+  acceptedAt?: string;
+  deliveryStatus?: string;
+  sentByName?: string;
+};
+
+type ApiError = { error?: string };
+
+type ExpandedData = {
+  lifecycle?: { currentStatus?: string; currentStatusLabel?: string; employee?: { lifecycleStatus?: string }; history?: LifecycleHistoryApiRow[] };
+  sections?: { sections?: SectionApiRow[]; history?: VerificationHistoryRow[] };
+  activation?: { approvals?: ActivationApiRow[]; lifecycleHistory?: LifecycleHistoryApiRow[]; allApproved?: boolean; anyRejected?: boolean; currentTierPending?: number | null };
+  invitations?: { invitations?: InvitationApiRow[] };
+  documents?: { documents?: DocApiRow[] };
+  editLog?: { entries?: unknown[] };
+  errors: Partial<Record<'lifecycle' | 'sections' | 'activation' | 'invitations' | 'documents' | 'editLog', string>>;
+};
 
 // ─── main page ──────────────────────────────────────────────────────────────
 export default function EmployeeListPage() {
@@ -250,7 +420,7 @@ export default function EmployeeListPage() {
   const canProfileExport = empAccess.can('Employee Profile', 'Export');
   const canBulkOps = empAccess.can('Bulk Operations', 'Create');
 
-  const [raw, setRaw] = useState<any[]>([]);
+  const [raw, setRaw] = useState<EmpRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<string>('all');
   const [search, setSearch] = useState('');
@@ -268,16 +438,21 @@ export default function EmployeeListPage() {
   const [companyCtxActive, setCompanyCtxActive] = useState(false);
   const [companyCtxLabel, setCompanyCtxLabel] = useState('');
   useEffect(() => {
-    try {
-      const st = JSON.parse(localStorage.getItem('tb_company_ctx_v3') || '{}')?.state;
-      if (st?.selectedCompanyId) {
-        setCompanyCtxActive(true);
-        setCompanyCtxLabel(st.selectedCompanyName || '');
-      } else {
-        setCompanyCtxActive(false);
-        setCompanyCtxLabel('');
-      }
-    } catch { /* ignore malformed context */ }
+    // localStorage is client-only; read after mount in a frame callback so no
+    // state is set synchronously inside the effect body.
+    const frame = requestAnimationFrame(() => {
+      try {
+        const st = JSON.parse(localStorage.getItem('tb_company_ctx_v3') || '{}')?.state;
+        if (st?.selectedCompanyId) {
+          setCompanyCtxLabel(st.selectedCompanyName || '');
+          setCompanyCtxActive(true);
+          return;
+        }
+      } catch { /* ignore malformed context */ }
+      setCompanyCtxLabel('');
+      setCompanyCtxActive(false);
+    });
+    return () => cancelAnimationFrame(frame);
   }, []);
 
   // Fetch the FULL list by paging through the API. The endpoint caps each
@@ -290,12 +465,14 @@ export default function EmployeeListPage() {
     const PAGE = 100;
     const MAX_PAGES = 20;
     (async () => {
-      const collected: any[] = [];
+      const collected: EmpRow[] = [];
       let total = Infinity;
       for (let p = 1; p <= MAX_PAGES; p++) {
         try {
           const r = await fetch(apiUrl(`/api/employees?limit=${PAGE}&page=${p}`), { headers: getAuthHeaders() });
-          const d = await r.json().catch(() => ({}));
+          const d = (await r.json().catch(() => ({}))) as {
+            employees?: EmpRow[]; data?: EmpRow[]; items?: EmpRow[]; pagination?: { total?: number };
+          };
           const list = d.employees || d.data || d.items || [];
           const rows = Array.isArray(list) ? list : [];
           collected.push(...rows);
@@ -315,9 +492,9 @@ export default function EmployeeListPage() {
   }, []);
 
   // Normalise + derive lifecycle status once per fetch.
-  const rows = useMemo(
+  const rows = useMemo<ListRow[]>(
     () =>
-      raw.map((e: any) => ({
+      raw.map((e) => ({
         ...e,
         _name: fmtName(e),
         _empId: fmtEmpId(e),
@@ -328,13 +505,22 @@ export default function EmployeeListPage() {
         _type: fmtEmpType(e),
         _doj: fmtDate(e.dateOfJoining || e.doj || e.joiningDate),
         _lifecycle: deriveLifecycle(e),
-        _typeRaw: e.employeeType || e.type || '',
-        _statusRaw: (e.status || '').toLowerCase(),
-        _email: e.email || e.officialEmail || '',
+        _typeRaw: str(e.employeeType) || str(e.type),
+        _statusRaw: str(e.status).toLowerCase(),
+        _email: str(e.email) || str(e.officialEmail),
         // BUG_452 — extra HR-entered columns for the column selector
-        _company: e.company?.name || (e.companyMappings || []).find((m: any) => m.isPrimary)?.company?.name || (e.companyMappings || [])[0]?.company?.name || '—',
-        _grade: e.grade || '—',
-        _statusLabel: (e.status || '').toLowerCase() === 'active' ? 'Active' : (e.status || '—'),
+        _company: fmtCompany(e),
+        _grade: str(e.grade) || '—',
+        // BUG_474 — lifecycle-derived, see activationStatusLabel().
+        _statusLabel: activationStatusLabel(deriveLifecycle(e)),
+        _phone: str(e.phone) || str(e.alternatePhone) || '—',
+        _workMode: titleCase(str(e.workMode)) || '—',
+        _gender: str(e.gender) || '—',
+        _costCenter: str(e.costCenter) || '—',
+        _shift: str(e.shift) || '—',
+        _sourceOfHire: titleCase(str(e.sourceOfHire)) || '—',
+        _experience: typeof e.experienceYears === 'number' ? String(e.experienceYears) : '—',
+        _languages: str(e.languagesKnown) || '—',
       })),
     [raw],
   );
@@ -374,27 +560,22 @@ export default function EmployeeListPage() {
     return Array.from(s).sort();
   }, [rows]);
 
-  // BUG_452 — column selector: every HR-entered field can be shown as a list
-  // column (Company / Legal Entity, Grade, Work Email, Status). Persisted in
-  // localStorage so HR keeps their view between visits.
-  const EXTRA_LIST_COLS: { key: string; label: string }[] = [
-    { key: 'company', label: 'Company / Legal Entity' },
-    { key: 'grade', label: 'Grade' },
-    { key: 'workEmail', label: 'Work Email' },
-    { key: 'status', label: 'Status' },
-  ];
+  // BUG_452 — column selector (EXTRA_LIST_COLS above). Persisted in localStorage
+  // so HR keeps their view between visits.
   const [extraCols, setExtraCols] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('emp_list_cols') || '["company"]'); } catch { return ['company']; }
   });
   useEffect(() => { try { localStorage.setItem('emp_list_cols', JSON.stringify(extraCols)); } catch { /* ignore */ } }, [extraCols]);
   const toggleCol = (k: string) => setExtraCols((c) => (c.includes(k) ? c.filter((x) => x !== k) : [...c, k]));
-  const cellFor = (r: any, key: string): string =>
-    key === 'company' ? r._company : key === 'grade' ? r._grade : key === 'workEmail' ? r._email || '—' : key === 'status' ? r._statusLabel : '—';
+  const visibleCols = useMemo<ExtraCol[]>(
+    () => EXTRA_LIST_COLS.filter((c) => extraCols.includes(c.key)),
+    [extraCols],
+  );
 
   // Combined filter: tab → filters → search.
   const filtered = useMemo(() => {
     const tabDef = TAB_DEFS.find((t) => t.key === tab);
-    let r = rows;
+    let r: ListRow[] = rows;
     if (tabDef && tabDef.statuses) {
       r = r.filter((e) => tabDef.statuses!.includes(e._lifecycle));
     }
@@ -489,7 +670,7 @@ export default function EmployeeListPage() {
           <SearchBox
             placeholder="Search by name, ID, email…"
             value={search}
-            onChange={(e: any) => setSearch(e.target.value)}
+            onChange={(e: ChangeEvent<HTMLInputElement>) => setSearch(e.target.value)}
             w={240}
           />
           <FilterSelect
@@ -536,7 +717,7 @@ export default function EmployeeListPage() {
             </summary>
             <div className="emp-colsel-pop">
               {EXTRA_LIST_COLS.map((c) => (
-                <label key={c.key} className="chk" onClick={(ev: any) => { ev.preventDefault(); toggleCol(c.key); }}>
+                <label key={c.key} className="chk" onClick={(ev: SyntheticEvent<HTMLElement>) => { ev.preventDefault(); toggleCol(c.key); }}>
                   <span className={`cbx ${extraCols.includes(c.key) ? 'on' : ''}`}>{extraCols.includes(c.key) && <Icon name="check" size={11} stroke={3} />}</span>
                   {c.label}
                 </label>
@@ -573,12 +754,11 @@ export default function EmployeeListPage() {
                   <th>Designation</th>
                   <th>Branch</th>
                   <th>Reporting Manager</th>
-                  {extraCols.includes('company') && <th>Company / Legal Entity</th>}
-                  {extraCols.includes('grade') && <th>Grade</th>}
-                  {extraCols.includes('workEmail') && <th>Work Email</th>}
+                  {visibleCols.map((c) => (
+                    <th key={c.key}>{c.label}</th>
+                  ))}
                   <th>Emp Type</th>
                   <th>Joined</th>
-                  {extraCols.includes('status') && <th>Status</th>}
                   <th>Lifecycle</th>
                   <th style={{ width: 110, textAlign: 'right' }}>Actions</th>
                 </tr>
@@ -590,7 +770,7 @@ export default function EmployeeListPage() {
                     <RowPair
                       key={e.id}
                       e={e}
-                      extraCols={extraCols}
+                      visibleCols={visibleCols}
                       open={open}
                       onToggle={() => toggleExpand(e.id)}
                       onView={() => router.push(`/employees/${e.id}`)}
@@ -638,7 +818,7 @@ function FilterSelect({
       <select
         className="inp"
         value={value}
-        onChange={(e: any) => onChange(e.target.value)}
+        onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(e.target.value)}
         title={label}
       >
         <option value="">{label}</option>
@@ -656,19 +836,17 @@ function FilterSelect({
 // ─── Row + expandable detail pair ────────────────────────────────────────────
 function RowPair({
   e,
-  extraCols,
+  visibleCols,
   open,
   onToggle,
   onView,
 }: {
-  e: any;
-  extraCols: string[];
+  e: ListRow;
+  visibleCols: { key: string; get: (r: ListRow) => string }[];
   open: boolean;
   onToggle: () => void;
   onView: () => void;
 }) {
-  const cellFor = (key: string): string =>
-    key === 'company' ? (e._company || '—') : key === 'grade' ? (e._grade || '—') : key === 'workEmail' ? (e._email || '—') : key === 'status' ? (e._statusLabel || '—') : '—';
   return (
     <>
       <tr className={`emp-row ${open ? 'sel' : ''}`} onClick={onToggle}>
@@ -680,7 +858,7 @@ function RowPair({
         <td>
           <div className="row g10">
             <PresenceDot employeeId={e.id}>
-              <Avatar name={e._name} size={32} photo={e.avatar} />
+              <Avatar name={e._name} size={32} photo={str(e.avatar) || undefined} />
             </PresenceDot>
             <div style={{ minWidth: 0 }}>
               <div className="strong">{e._name}</div>
@@ -695,14 +873,13 @@ function RowPair({
         <td>{e._desig}</td>
         <td>{e._branch}</td>
         <td>{e._mgr}</td>
-        {extraCols.includes('company') && <td className="xs">{cellFor('company')}</td>}
-        {extraCols.includes('grade') && <td className="xs">{cellFor('grade')}</td>}
-        {extraCols.includes('workEmail') && <td className="xs">{cellFor('workEmail')}</td>}
+        {visibleCols.map((c) => (
+          <td key={c.key} className="xs">{c.get(e)}</td>
+        ))}
         <td>
           <Badge tone="gray">{e._type}</Badge>
         </td>
         <td className="xs">{e._doj}</td>
-        {extraCols.includes('status') && <td className="xs">{cellFor('status')}</td>}
         <td>{lifecycleBadge(e._lifecycle)}</td>
         <td style={{ textAlign: 'right' }}>
           <div className="row g6" style={{ justifyContent: 'flex-end' }} onClick={(ev) => ev.stopPropagation()}>
@@ -717,7 +894,7 @@ function RowPair({
       </tr>
       {open && (
         <tr className="emp-exp">
-          <td colSpan={11 + extraCols.length}>
+          <td colSpan={11 + visibleCols.length}>
             <ExpandedDetails employee={e} />
           </td>
         </tr>
@@ -747,17 +924,7 @@ const SUB_TABS: { key: SubTab; label: string; icon: string }[] = [
 // Module-level cache so re-opening the same row is instant. Keyed by employeeId.
 const detailCache = new Map<string, ExpandedData>();
 
-type ExpandedData = {
-  lifecycle?: any;
-  sections?: any;
-  activation?: any;
-  invitations?: any;
-  documents?: any;
-  editLog?: any;
-  errors: Partial<Record<'lifecycle' | 'sections' | 'activation' | 'invitations' | 'documents' | 'editLog', string>>;
-};
-
-function ExpandedDetails({ employee }: { employee: any }) {
+function ExpandedDetails({ employee }: { employee: ListRow }) {
   const [sub, setSub] = useState<SubTab>('progress');
   const [data, setData] = useState<ExpandedData>(() => detailCache.get(employee.id) || { errors: {} });
   const [loading, setLoading] = useState(!detailCache.has(employee.id));
@@ -769,12 +936,12 @@ function ExpandedDetails({ employee }: { employee: any }) {
     const headers = getAuthHeaders();
     const id = employee.id;
     Promise.all([
-      safeJson<any>(fetch(apiUrl(`/api/employees/lifecycle?employeeId=${id}`), { headers })),
-      safeJson<any>(fetch(apiUrl(`/api/employees/section-verification?employeeId=${id}`), { headers })),
-      safeJson<any>(fetch(apiUrl(`/api/employees/activation/${id}`), { headers })),
-      safeJson<any>(fetch(apiUrl(`/api/employees/invitations?employeeId=${id}`), { headers })),
-      safeJson<any>(fetch(apiUrl(`/api/employees/${id}/document-versions`), { headers })),
-      safeJson<any>(fetch(apiUrl(`/api/employees/edit-log?employeeId=${id}&limit=50`), { headers })),
+      safeJson<ExpandedData['lifecycle'] & ApiError>(fetch(apiUrl(`/api/employees/lifecycle?employeeId=${id}`), { headers })),
+      safeJson<ExpandedData['sections'] & ApiError>(fetch(apiUrl(`/api/employees/section-verification?employeeId=${id}`), { headers })),
+      safeJson<ExpandedData['activation'] & ApiError>(fetch(apiUrl(`/api/employees/activation/${id}`), { headers })),
+      safeJson<ExpandedData['invitations'] & ApiError>(fetch(apiUrl(`/api/employees/invitations?employeeId=${id}`), { headers })),
+      safeJson<ExpandedData['documents'] & ApiError>(fetch(apiUrl(`/api/employees/${id}/document-versions`), { headers })),
+      safeJson<ExpandedData['editLog'] & ApiError>(fetch(apiUrl(`/api/employees/edit-log?employeeId=${id}&limit=50`), { headers })),
     ])
       .then(([lc, sv, ac, inv, docs, el]) => {
         if (cancelled) return;
@@ -814,16 +981,17 @@ function ExpandedDetails({ employee }: { employee: any }) {
   const realLabel: string =
     data.lifecycle?.currentStatusLabel || LIFECYCLE_LABELS[realLifecycle] || realLifecycle;
 
-  // 13-section progress — sections come from /api/employees/section-verification.
-  // If the employee has no EmployeeProfileSection rows yet, every section is
-  // "Not Started" (the bar still renders 0/13 so HR can see onboarding hasn't
-  // started).
-  const sections: { key: string; name: string; status: string; lastActionAt?: string; verifier?: string }[] =
+  // 8-section progress (BUG_474 — same employee sections as the Onboarding
+  // Tracker). Sections come from /api/employees/section-verification; if the
+  // employee has no EmployeeProfileSection rows yet, every section is "Not
+  // Started" (the bar still renders 0/8 so HR can see onboarding hasn't started).
+  type DisplaySection = { key: string; name: string; status: string; lastActionAt?: string; verifier?: string };
+  const sections: DisplaySection[] =
     useMemo(() => {
       const sv = data.sections;
-      const byKey: Record<string, any> = {};
+      const byKey: Record<string, SectionApiRow> = {};
       if (Array.isArray(sv?.sections)) {
-        sv.sections.forEach((s: any) => {
+        sv!.sections!.forEach((s) => {
           byKey[s.sectionKey] = s;
         });
       }
@@ -847,27 +1015,27 @@ function ExpandedDetails({ employee }: { employee: any }) {
 
   // Correction history — filter the section-verification history to the
   // correction actions per the task spec.
-  const corrections: any[] = useMemo(() => {
-    const hist = Array.isArray(data.sections?.history) ? data.sections!.history : [];
+  const corrections: VerificationHistoryRow[] = useMemo(() => {
+    const hist = Array.isArray(data.sections?.history) ? data.sections!.history! : [];
     return hist.filter(
-      (h: any) =>
+      (h) =>
         h.action === 'needs_correction' || h.action === 'send_back' || h.action === 'resubmit',
     );
   }, [data.sections]);
 
-  const invitations: any[] = Array.isArray(data.invitations?.invitations)
-    ? data.invitations!.invitations
+  const invitations: InvitationApiRow[] = Array.isArray(data.invitations?.invitations)
+    ? data.invitations!.invitations!
     : [];
-  const documents: any[] = Array.isArray(data.documents?.documents)
-    ? data.documents!.documents
+  const documents: DocApiRow[] = Array.isArray(data.documents?.documents)
+    ? data.documents!.documents!
     : [];
-  const approvals: any[] = Array.isArray(data.activation?.approvals)
-    ? data.activation!.approvals
+  const approvals: ActivationApiRow[] = Array.isArray(data.activation?.approvals)
+    ? data.activation!.approvals!
     : [];
-  const lifecycleHistory: any[] = Array.isArray(data.activation?.lifecycleHistory)
-    ? data.activation!.lifecycleHistory
+  const lifecycleHistory: LifecycleHistoryApiRow[] = Array.isArray(data.activation?.lifecycleHistory)
+    ? data.activation!.lifecycleHistory!
     : Array.isArray(data.lifecycle?.history)
-      ? data.lifecycle!.history
+      ? data.lifecycle!.history!
       : [];
 
   const subTabCounts: Record<SubTab, number> = {
@@ -1056,7 +1224,7 @@ function SectionsPanel({
   );
 }
 
-function DocumentsPanel({ documents, error }: { documents: any[]; error?: string }) {
+function DocumentsPanel({ documents, error }: { documents: DocApiRow[]; error?: string }) {
   if (error) return <div className="lc-err">Could not load document versions — {error}</div>;
   if (documents.length === 0) {
     return (
@@ -1081,7 +1249,7 @@ function DocumentsPanel({ documents, error }: { documents: any[]; error?: string
         </thead>
         <tbody>
           {documents.map((d) => {
-            const versions: any[] = Array.isArray(d.versions) ? d.versions : [];
+            const versions: DocVersionApiRow[] = Array.isArray(d.versions) ? d.versions : [];
             const current = d.currentVersion || versions[0] || null;
             return (
               <tr key={d.id}>
@@ -1098,8 +1266,8 @@ function DocumentsPanel({ documents, error }: { documents: any[]; error?: string
                 </td>
                 <td>
                   {current ? (
-                    <Badge tone={docStatusTone(current.status || d.status)}>
-                      {docStatusLabel(current.status || d.status)}
+                    <Badge tone={docStatusTone(current.status || d.status || '')}>
+                      {docStatusLabel(current.status || d.status || '')}
                     </Badge>
                   ) : (
                     <span className="muted xs">—</span>
@@ -1116,6 +1284,7 @@ function DocumentsPanel({ documents, error }: { documents: any[]; error?: string
 }
 
 function docStatusTone(s: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' {
+  // Same palette as the tracker's DocStatus pill (BUG_424).
   switch ((s || '').toLowerCase()) {
     case 'active':
     case 'verified':
@@ -1126,8 +1295,9 @@ function docStatusTone(s: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' {
     case 'under_review':
       return 'amber';
     case 'rejected':
-    case 'superseded':
+    case 'needs_correction':
       return 'red';
+    case 'superseded':
     case 'draft':
       return 'gray';
     default:
@@ -1136,10 +1306,10 @@ function docStatusTone(s: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' {
 }
 function docStatusLabel(s: string): string {
   if (!s) return '—';
-  return s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  return titleCase(s);
 }
 
-function CorrectionsPanel({ corrections, error }: { corrections: any[]; error?: string }) {
+function CorrectionsPanel({ corrections, error }: { corrections: VerificationHistoryRow[]; error?: string }) {
   if (error) return <div className="lc-err">Could not load correction history — {error}</div>;
   if (corrections.length === 0) {
     return (
@@ -1183,9 +1353,9 @@ function ApprovalsPanel({
   activation,
   error,
 }: {
-  approvals: any[];
-  lifecycleHistory: any[];
-  activation?: any;
+  approvals: ActivationApiRow[];
+  lifecycleHistory: LifecycleHistoryApiRow[];
+  activation?: ExpandedData['activation'];
   error?: string;
 }) {
   if (error) return <div className="lc-err">Could not load approval chain — {error}</div>;
@@ -1193,6 +1363,9 @@ function ApprovalsPanel({
   const allApproved = activation?.allApproved;
   const anyRejected = activation?.anyRejected;
   const currentTier = activation?.currentTierPending;
+  const currentApprover = currentTier
+    ? approvals.find((a) => a.tier === currentTier)?.approverName
+    : undefined;
 
   const banner = allApproved ? (
     <div className="lc-banner ok">
@@ -1209,15 +1382,14 @@ function ApprovalsPanel({
       <Icon name="clock" size={16} />
       <span>
         Awaiting Tier {currentTier} approval
-        {approvals.find((a) => a.tier === currentTier)?.approverName
-          ? ` — ${approvals.find((a) => a.tier === currentTier).approverName}`
-          : ''}.
+        {currentApprover ? ` — ${currentApprover}` : ''}.
       </span>
     </div>
   ) : approvals.length === 0 ? (
     <div className="lc-banner info">
       <Icon name="info" size={16} />
-      <span>No activation approval chain created yet — it is created automatically when all 13 sections are verified.</span>
+      {/* BUG_474 — real employee-section count (8). */}
+      <span>No activation approval chain created yet — it is created automatically when all {PROFILE_SECTIONS.length} sections are verified.</span>
     </div>
   ) : null;
 
@@ -1275,13 +1447,13 @@ function ApprovalsPanel({
                 <tr key={h.id}>
                   <td className="xs">{fmtDateTime(h.createdAt)}</td>
                   <td>
-                    <Badge tone={LIFECYCLE_TONES[h.fromStatus as string] || 'gray'}>
-                      {LIFECYCLE_LABELS[h.fromStatus as string] || h.fromStatus || '—'}
+                    <Badge tone={LIFECYCLE_TONES[h.fromStatus || ''] || 'gray'}>
+                      {LIFECYCLE_LABELS[h.fromStatus || ''] || h.fromStatus || '—'}
                     </Badge>
                   </td>
                   <td>
-                    <Badge tone={LIFECYCLE_TONES[h.toStatus as string] || 'gray'}>
-                      {LIFECYCLE_LABELS[h.toStatus as string] || h.toStatus || '—'}
+                    <Badge tone={LIFECYCLE_TONES[h.toStatus || ''] || 'gray'}>
+                      {LIFECYCLE_LABELS[h.toStatus || ''] || h.toStatus || '—'}
                     </Badge>
                   </td>
                   <td className="xs">
@@ -1315,7 +1487,7 @@ function approvalTone(s: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' {
   }
 }
 
-function InvitationsPanel({ invitations, error }: { invitations: any[]; error?: string }) {
+function InvitationsPanel({ invitations, error }: { invitations: InvitationApiRow[]; error?: string }) {
   if (error) return <div className="lc-err">Could not load invitation history — {error}</div>;
   if (invitations.length === 0) {
     return (
@@ -1385,5 +1557,5 @@ function invitationTone(s: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' 
 }
 function invitationLabel(s: string): string {
   if (!s) return 'Pending';
-  return s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  return titleCase(s);
 }

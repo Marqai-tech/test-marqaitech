@@ -36,8 +36,19 @@ const SOURCE_OF_ACTION: Record<string, string> = {
   update_request_applied: 'Update Request',
   update_request_rejected: 'Update Request',
   update_request_withdrawn: 'Update Request',
+  // BUG_450 — low-risk self-applied changes (no approver) and photo reviews
+  self_service_applied: 'Self Service',
+  PROFILE_PHOTO_REVIEW: 'Update Request',
   bulk_import: 'Bulk Import',
 };
+
+/** Readable column header for a structured audit row (camelCase key → words). */
+function fieldLabelOf(fieldName: string | null | undefined): string {
+  const key = String(fieldName || '').trim();
+  if (!key) return '';
+  const spaced = key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
 
 // Tracker / lifecycle actions arrive as HR_SECTION_VERIFY, HR_SECTION_VERIFY_ALL,
 // HR_SECTION_NEEDS_CORRECTION, EMPLOYEE_ACTIVATION_DIRECT, …
@@ -105,7 +116,7 @@ export async function GET(req: NextRequest) {
       employeeCode: r.targetEmployeeId ? (empMap.get(r.targetEmployeeId)?.code || '—') : null,
       section: r.section || null,
       fieldName: r.fieldName || null,
-      fieldLabel: r.fieldName || r.details || r.action,
+      fieldLabel: fieldLabelOf(r.fieldName) || r.details || r.action,
       oldValue: r.oldValue ?? null,
       newValue: r.newValue ?? null,
       reason: r.reason || null,

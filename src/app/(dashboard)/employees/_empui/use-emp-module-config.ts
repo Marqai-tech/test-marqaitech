@@ -25,6 +25,10 @@ export function useEmpModuleConfig() {
   const [sections, setSections] = useState<Record<string, any> | null>(null)
   const [saved, setSaved] = useState<Record<string, any> | null>(null)
   const [series, setSeries] = useState<SeriesRow[]>([])
+  // BUG_434 — the Employee Code series are part of the Employee Code section:
+  // adding / editing / deleting one marks the section unsaved so the page-level
+  // "Save Changes" lights up instead of saying "Nothing to save".
+  const [savedSeries, setSavedSeries] = useState<SeriesRow[]>([])
   const [customFields, setCustomFields] = useState<CustomFieldRow[]>([])
   const [departments, setDepartments] = useState<DeptInfo[]>([])
   const [companies, setCompanies] = useState<any[]>([])
@@ -50,6 +54,7 @@ export function useEmpModuleConfig() {
       setSections(secs)
       setSaved(JSON.parse(JSON.stringify(secs)))
       setSeries(data.series || [])
+      setSavedSeries(JSON.parse(JSON.stringify(data.series || [])))
       setCustomFields(data.customFields || [])
       setDepartments(data.departments || [])
       setCompanies(data.companies || [])
@@ -67,17 +72,31 @@ export function useEmpModuleConfig() {
     setSections(s => (s ? { ...s, [key]: value } : s))
   }, [])
 
-  const isDirty = useCallback((key: string) => {
+  const seriesDirty = useMemo(
+    () => JSON.stringify(series) !== JSON.stringify(savedSeries),
+    [series, savedSeries],
+  )
+
+  const sectionDiffers = useCallback((key: string) => {
     if (!sections || !saved) return false
     return JSON.stringify(sections[key]) !== JSON.stringify(saved[key])
   }, [sections, saved])
 
+  // BUG_434 — 'employee_code' is dirty when the format panel changed OR when a
+  // series row was added / edited / removed since the last save.
+  const isDirty = useCallback((key: string) => {
+    if (key === 'employee_code') return sectionDiffers(key) || seriesDirty
+    return sectionDiffers(key)
+  }, [sectionDiffers, seriesDirty])
+
   const dirtyKeys = useMemo(() => {
     if (!sections || !saved) return [] as string[]
-    return Object.keys(sections)
+    const keys = Object.keys(sections)
       .filter(k => !k.startsWith('__'))
-      .filter(k => JSON.stringify(sections[k]) !== JSON.stringify(saved[k]))
-  }, [sections, saved])
+      .filter(k => sectionDiffers(k))
+    if (seriesDirty && !keys.includes('employee_code')) keys.push('employee_code')
+    return keys
+  }, [sections, saved, sectionDiffers, seriesDirty])
 
   /** Mirror the flattened legacy keys so the Add Employee form keeps working. */
   const mirror = useCallback((key: string, value: any) => {
@@ -100,6 +119,11 @@ export function useEmpModuleConfig() {
 
   const saveSection = useCallback(async (key: string) => {
     if (!sections || !sections[key]) return
+    // BUG_434 — series rows are persisted by their own API; saving the
+    // Employee Code section after a series change persists the format panel
+    // (and re-syncs the Default series), so the button is never a dead
+    // "Nothing to save".
+    const onlySeriesChanged = key === 'employee_code' && seriesDirty && !sectionDiffers(key)
     if (!isDirty(key)) { toast('Nothing to save — no changes yet', { icon: 'ℹ️' }); return }
     setSaving(true)
     try {
@@ -112,14 +136,15 @@ export function useEmpModuleConfig() {
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       setSaved(s => (s ? { ...s, [key]: JSON.parse(JSON.stringify(value)) } : s))
+      if (key === 'employee_code') setSavedSeries(JSON.parse(JSON.stringify(series)))
       mirror(key, value)
-      toast.success('Settings saved')
+      toast.success(onlySeriesChanged ? 'Settings saved — Employee Code series synced' : 'Settings saved')
     } catch (e: any) {
       toast.error(e.message || 'Failed to save settings')
     } finally {
       setSaving(false)
     }
-  }, [sections, isDirty, mirror])
+  }, [sections, series, isDirty, sectionDiffers, seriesDirty, mirror])
 
   const resetSection = useCallback((key: string) => {
     setSections(s => {
@@ -127,9 +152,13 @@ export function useEmpModuleConfig() {
       const next = { ...s, [key]: JSON.parse(JSON.stringify(saved[key])) }
       return next
     })
+    // BUG_434 — series rows are already persisted through their own API, so
+    // there is nothing to roll back for them; clearing the flag here keeps the
+    // Save button honest (nothing unsaved remains).
+    if (key === 'employee_code') setSavedSeries(JSON.parse(JSON.stringify(series)))
     if (saveTimer.current) clearTimeout(saveTimer.current)
     saveTimer.current = setTimeout(() => toast('Restored last saved values', { icon: '↺' }), 50)
-  }, [saved])
+  }, [saved, series])
 
   return {
     sections, saved, series, setSeries, customFields, setCustomFields,

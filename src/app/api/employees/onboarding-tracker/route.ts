@@ -19,9 +19,16 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
-import { PROFILE_SECTIONS, LIFECYCLE_STATUS_LABELS, type LifecycleStatus } from '@/lib/employee-lifecycle';
+import { LIFECYCLE_STATUS_LABELS, type LifecycleStatus } from '@/lib/employee-lifecycle';
 import { getTokenFromHeaders } from '@/lib/auth';
 import { employeeIdsWithStoredPhoto, employeePhotoApiPath } from '@/lib/profile-photo';
+// BUG_422/454 — activation gate computed from EmployeeProfileSection rows.
+import {
+  EMPLOYEE_SECTION_KEYS,
+  employeeSectionName,
+  pendingActivationSections,
+  describePendingSections,
+} from '../_lib/activation-gate';
 
 function corsHeaders() {
   return {
@@ -47,6 +54,52 @@ const ONBOARDING_STATUSES: LifecycleStatus[] = [
   'pending_approval',
   'active',
 ];
+
+/** Raw-SQL fallback shape (snake_case aliases). The Prisma path returns the
+ *  relations; both are normalised into the joiner payload below. */
+type TrackerEmployeeRow = {
+  id: string;
+  employeeId?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  email?: string | null;
+  personalEmail?: string | null;
+  lifecycleStatus?: string | null;
+  employeeType?: string | null;
+  dateOfJoining?: Date | string | null;
+  credentialsInvitedAt?: Date | string | null;
+  hrApproved?: boolean | null;
+  activatedAt?: Date | string | null;
+  onboardingCompletedAt?: Date | string | null;
+  updatedAt?: Date | string | null;
+  department?: { name: string } | null;
+  designation?: { title?: string | null; name?: string | null } | null;
+  branch?: { name: string } | null;
+  reportingManager?: { firstName?: string | null; lastName?: string | null } | null;
+  user?: { role?: string | null } | null;
+  // raw-SQL aliases
+  dept_name?: string | null;
+  desig_title?: string | null;
+  branch_name?: string | null;
+  mgr_first?: string | null;
+  mgr_last?: string | null;
+  user_role?: string | null;
+};
+
+type SectionSummaryRow = {
+  employeeId: string;
+  sectionKey: string;
+  sectionName: string;
+  status: string;
+  submittedAt: Date | null;
+  verifiedAt: Date | null;
+  verifiedByName: string | null;
+  remarks: string | null;
+  submissionVersion: number;
+};
+
+/** Minimal query surface employeeIdsWithStoredPhoto() needs. */
+type RawQueryDb = { $queryRawUnsafe: (sql: string, ...values: unknown[]) => Promise<unknown> };
 
 /**
  * GET /api/employees/onboarding-tracker
@@ -77,7 +130,7 @@ export async function GET(request: Request) {
     else lifecycleFilter = ONBOARDING_STATUSES as string[];
 
     // Fetch employees in onboarding lifecycle stages
-    let employees: any[] = [];
+    let employees: TrackerEmployeeRow[] = [];
     try {
       employees = await db.employee.findMany({
         where: {
@@ -85,7 +138,9 @@ export async function GET(request: Request) {
         },
         include: {
           department: { select: { name: true } },
-          designation: { select: { title: true, name: true } },
+          // Designation has no `name` column — selecting it threw a Prisma
+          // validation error and silently forced the raw-SQL fallback below.
+          designation: { select: { title: true } },
           branch: { select: { name: true } },
           reportingManager: { select: { id: true, firstName: true, lastName: true } },
           user: { select: { role: true, email: true } },
@@ -97,7 +152,7 @@ export async function GET(request: Request) {
       // Fallback to raw SQL if schema drift
       try {
         const placeholders = lifecycleFilter.map((_, i) => `$${i + 1}`).join(',');
-        employees = await db.$queryRawUnsafe(
+        employees = await db.$queryRawUnsafe<TrackerEmployeeRow[]>(
           `SELECT e.*, d."name" as dept_name, des."title" as desig_title,
                   b."name" as branch_name,
                   rm."firstName" as mgr_first, rm."lastName" as mgr_last,
@@ -111,7 +166,7 @@ export async function GET(request: Request) {
            WHERE e."lifecycleStatus" IN (${placeholders})
            ORDER BY e."dateOfJoining" DESC LIMIT 200`,
           ...lifecycleFilter,
-        ) as any[];
+        );
       } catch {
         // If lifecycleStatus column doesn't exist yet, fall back to employeeStatus
         try {
@@ -124,7 +179,7 @@ export async function GET(request: Request) {
             },
             include: {
               department: { select: { name: true } },
-              designation: { select: { title: true, name: true } },
+              designation: { select: { title: true } },
               branch: { select: { name: true } },
               reportingManager: { select: { id: true, firstName: true, lastName: true } },
               user: { select: { role: true, email: true } },
@@ -139,8 +194,8 @@ export async function GET(request: Request) {
     }
 
     // For each employee, fetch their section verification summary
-    const employeeIds = employees.map((e: any) => e.id);
-    let sectionSummaries: Record<string, any[]> = {};
+    const employeeIds = employees.map((e) => e.id);
+    const sectionSummaries = new Map<string, SectionSummaryRow[]>();
     if (employeeIds.length > 0) {
       try {
         const sections = await db.employeeProfileSection.findMany({
@@ -158,8 +213,9 @@ export async function GET(request: Request) {
           },
         });
         for (const s of sections) {
-          if (!sectionSummaries[s.employeeId]) sectionSummaries[s.employeeId] = [];
-          sectionSummaries[s.employeeId].push(s);
+          const list = sectionSummaries.get(s.employeeId) || [];
+          list.push(s);
+          sectionSummaries.set(s.employeeId, list);
         }
       } catch {
         // table might not exist yet — non-fatal
@@ -171,10 +227,10 @@ export async function GET(request: Request) {
     // joiner appears) + HR approval flag (flag 0/1).
     let photoMap = new Set<string>();
     try {
-      photoMap = await employeeIdsWithStoredPhoto(db as any, employees.map((e: any) => e.id));
+      photoMap = await employeeIdsWithStoredPhoto(db as unknown as RawQueryDb, employeeIds);
     } catch { /* non-fatal — fall back to initials avatars */ }
     const reqToken = getTokenFromHeaders(request);
-    const joiners = employees.map((e: any) => {
+    const joiners = employees.map((e) => {
       const dept = e.department?.name || e.dept_name || '—';
       const desig = e.designation?.title || e.designation?.name || e.desig_title || '—';
       const branch = e.branch?.name || e.branch_name || '—';
@@ -182,15 +238,15 @@ export async function GET(request: Request) {
         ? `${e.reportingManager.firstName || e.mgr_first || ''} ${e.reportingManager.lastName || e.mgr_last || ''}`.trim()
         : '—';
       const lifecycleStatus = (e.lifecycleStatus || 'pending_joining') as LifecycleStatus;
-      const sections = sectionSummaries[e.id] || [];
+      const sections = sectionSummaries.get(e.id) || [];
 
-      // Compute section summary
-      const verifiedCount = sections.filter((s: any) => s.status === 'verified').length;
-      const submittedCount = sections.filter((s: any) => ['submitted', 'under_review', 'verified'].includes(s.status)).length;
-      const needsCorrectionCount = sections.filter((s: any) => s.status === 'needs_correction').length;
-      const completionPct = sections.length > 0
-        ? Math.round((submittedCount / PROFILE_SECTIONS.length) * 100)
-        : 0;
+      // Only the 8 employee-filled sections count (BUG_474 — the summary used the
+      // full 15-key PROFILE_SECTIONS list, so denominators never matched the UI).
+      const employeeRows = sections.filter((s) => EMPLOYEE_SECTION_KEYS.includes(s.sectionKey));
+      const verifiedCount = employeeRows.filter((s) => s.status === 'verified').length;
+      const submittedCount = employeeRows.filter((s) => ['submitted', 'under_review', 'verified'].includes(s.status)).length;
+      const needsCorrectionCount = employeeRows.filter((s) => s.status === 'needs_correction').length;
+      const completionPct = Math.round((submittedCount / EMPLOYEE_SECTION_KEYS.length) * 100);
 
       return {
         id: e.id,
@@ -214,9 +270,11 @@ export async function GET(request: Request) {
         activatedAt: e.activatedAt || null,
         onboardingCompletedAt: e.onboardingCompletedAt || null,
         // Section summary
-        sections: sections.map((s: any) => ({
+        // Only employee-filled sections are listed (HR-owned / legacy rows are not
+        // part of tracker verification — BUG_418/419).
+        sections: employeeRows.map((s) => ({
           sectionKey: s.sectionKey,
-          sectionName: s.sectionName,
+          sectionName: s.sectionName || employeeSectionName(s.sectionKey),
           status: s.status,
           submittedAt: s.submittedAt,
           verifiedAt: s.verifiedAt,
@@ -225,11 +283,11 @@ export async function GET(request: Request) {
           submissionVersion: s.submissionVersion,
         })),
         sectionSummary: {
-          total: PROFILE_SECTIONS.length,
+          total: EMPLOYEE_SECTION_KEYS.length,
           verified: verifiedCount,
           submitted: submittedCount,
           needsCorrection: needsCorrectionCount,
-          notStarted: PROFILE_SECTIONS.length - sections.length,
+          notStarted: EMPLOYEE_SECTION_KEYS.length - employeeRows.length,
           completionPercentage: completionPct,
         },
         // Legacy fields for back-compat with older UI code
@@ -295,6 +353,26 @@ export async function PATCH(request: Request) {
         }
       } catch (e) {
         console.warn('[onboarding-tracker] activate guard failed (non-fatal):', e);
+      }
+      // BUG_422/454 — activation is gated on profile verification. Computed
+      // from EmployeeProfileSection rows directly: every employee section the
+      // tenant requires must exist AND be 'verified' (allSectionsVerified()
+      // only inspects rows that exist, so an untouched section passed).
+      const pendingSections = await pendingActivationSections(db, employeeId, auth.tenantId);
+      if (pendingSections.length > 0) {
+        await writeAuditLog(db, {
+          userId: auth.userId,
+          action: 'EMPLOYEE_ACTIVATION_BLOCKED',
+          module: 'employees',
+          details: `Activation blocked — ${pendingSections.length} section(s) not verified: ${describePendingSections(pendingSections)}`,
+          targetEmployeeId: employeeId,
+          reason: comments || null,
+        });
+        return NextResponse.json({
+          error: `Cannot activate — ${pendingSections.length} profile section${pendingSections.length === 1 ? ' is' : 's are'} not verified: ${describePendingSections(pendingSections)}. Verify ${pendingSections.length === 1 ? 'it' : 'them'} in the Onboarding Tracker first.`,
+          code: 'SECTIONS_NOT_VERIFIED',
+          pendingSections,
+        }, { status: 400, headers: corsHeaders() });
       }
       try {
         await transitionLifecycle(db, employeeId, 'active', {

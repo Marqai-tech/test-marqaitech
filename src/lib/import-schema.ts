@@ -106,8 +106,11 @@ export const BASE_SECTIONS: ImportSection[] = [
     // BUG_397 — only fields HR is REQUIRED to enter in Add Employee are
     // mandatory in bulk import; mobile is optional there, so req = 0.
     F('mobile', 'Mobile Number', 'mobile', 0, null, { aliases: ['mobile', 'phone', 'contact number', 'mobile no'], example: '9876543210' }),
-    F('dob', 'Date of Birth', 'date', 1, null, { aliases: ['dob', 'birth date'], example: '2001-04-14' }),
-    F('gender', 'Gender', 'select', 1, 'genders', { aliases: ['sex'] }),
+    // BUG_397 — DOB and Gender are filled by the EMPLOYEE in onboarding. They
+    // stay in the registry so a file that contains them is still validated and
+    // imported, but they are never mandatory in the HR bulk import.
+    F('dob', 'Date of Birth', 'date', 0, null, { aliases: ['dob', 'birth date'], example: '2001-04-14' }),
+    F('gender', 'Gender', 'select', 0, 'genders', { aliases: ['sex'] }),
   ]),
   S('Personal Information', [
     F('bloodGroup', 'Blood Group', 'select', 0, 'bloodGroups', { aliases: ['blood'] }),
@@ -295,6 +298,16 @@ export function hrFields(): ImportField[] {
   return BASE_SECTIONS.flatMap((s) =>
     s.fields.filter((f) => f.owner === 'hr').map((f) => ({ ...f, section: s.title })),
   );
+}
+
+/** Registry ownership of a field key — 'employee' for employee-owned keys, 'hr' otherwise. */
+export function fieldOwner(key: string): 'hr' | 'employee' {
+  return EMPLOYEE_OWNER_KEYS.has(key) ? 'employee' : 'hr'
+}
+
+/** True when the key belongs to an employee-owned (onboarding) field. */
+export function isEmployeeOwnedField(key: string): boolean {
+  return fieldOwner(key) === 'employee'
 }
 
 export function fieldByKey(key: string): ImportField | undefined {

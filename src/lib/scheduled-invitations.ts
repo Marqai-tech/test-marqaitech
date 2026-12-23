@@ -45,7 +45,9 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
   result.checked = due.length;
   if (!due.length) return result;
 
-  const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT, decryptForInvitation } = await import('@/lib/invitation-email');
+  const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
+  const { decryptForInvitation } = await import('@/lib/invitation-crypto');
+  const { loadEmployeeCreationPrefs, profileCompletionDueDate } = await import('@/lib/employee-creation-prefs');
 
   for (const inv of due) {
     const emp = inv.employee;
@@ -70,6 +72,18 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
         if (t?.name) tenantName = t.name;
       } catch { /* non-fatal */ }
 
+      // BUG_401 — the HR's "Profile Completion Due" choice (Add Employee) is
+      // persisted with the employee; repeat the complete-by date here so the
+      // scheduled email matches the immediate send.
+      let completeBy: string | null = null;
+      try {
+        const prefs = await loadEmployeeCreationPrefs(db, emp?.id || '');
+        if (prefs?.profileCompletionDue) {
+          const doj = await db.employee.findUnique({ where: { id: emp.id }, select: { dateOfJoining: true } }).catch(() => null);
+          completeBy = profileCompletionDueDate(prefs.profileCompletionDue, doj?.dateOfJoining)?.label || null;
+        }
+      } catch { /* non-fatal */ }
+
       const origin = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '';
       const loginUrl = `${origin || ''}/login`;
       const onboardingLink = `${origin || ''}/onboarding-portal?token=${inv.token}`;
@@ -86,6 +100,7 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
         loginUrl,
         credentialExpiryDays: days,
         tempValidity: null,
+        completeBy,
       });
       const subject = INVITATION_EMAIL_SUBJECT(tenantName);
 

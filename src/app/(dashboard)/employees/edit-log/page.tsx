@@ -1,7 +1,8 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 import { useState, useEffect, useMemo } from 'react';
 import {
-  Icon, Avatar, Badge, Btn, PageHeader, Card, Input, Select, Table, SearchBox, toast, getAuthHeaders, apiUrl,
+  Icon, Avatar, Badge, Btn, PageHeader, Card, Select, Table, SearchBox, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import '../emp-styles.css';
@@ -12,6 +13,15 @@ import '../emp-styles.css';
 // (employee / section / source / date range); employees see their own record.
 
 const SRC_TONE: Record<string, string> = { 'HR Admin edit': 'blue', 'Bulk Import': 'purple', 'Update Request': 'green', 'Self Service': 'green', 'Onboarding Tracker': 'amber', Manual: 'blue', System: 'gray' };
+// BUG_451 — approval status as shown in the Status column (raw keys → words)
+const STATUS_TONE: Record<string, string> = { applied: 'blue', approved: 'green', rejected: 'red', withdrawn: 'gray', cancelled: 'gray', pending: 'amber', needs_correction: 'red' };
+// BUG_383 — a missing old / new value reads "Not provided" (never '—').
+const MISSING = 'Not provided';
+function statusLabel(v: string): string {
+  if (!v) return '—';
+  const spaced = v.replace(/_/g, ' ').trim();
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -38,6 +48,8 @@ export default function EditLogPage() {
     if (daysFilter === 'Last 7 days') q.set('days', '7');
     if (daysFilter === 'Last 30 days') q.set('days', '30');
     if (daysFilter === 'Last 90 days') q.set('days', '90');
+    // Filter change → reload: the loading flag must be raised before the fetch.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setLoading(true);
     fetch(apiUrl(`/api/employees/audit-log?${q.toString()}`), { headers: getAuthHeaders() })
       .then(r => r.json())
@@ -52,10 +64,11 @@ export default function EditLogPage() {
     emp: l.employeeName ? `${l.employeeName}${l.employeeCode ? ` · ${l.employeeCode}` : ''}` : '—',
     sec: l.section || 'Employee',
     field: l.fieldLabel || l.fieldName || l.details || '—',
-    old: l.oldValue ?? '—',
-    newVal: l.newValue ?? '—',
+    old: l.oldValue === null || l.oldValue === undefined || String(l.oldValue).trim() === '' ? MISSING : String(l.oldValue),
+    newVal: l.newValue === null || l.newValue === undefined || String(l.newValue).trim() === '' ? MISSING : String(l.newValue),
     src: l.source || 'Manual',
     status: l.approvalStatus || '',
+    reason: l.reason || '—',
     ref: l.requestId || l.id || '—',
   })), [logs]);
 
@@ -86,8 +99,8 @@ export default function EditLogPage() {
 
   const downloadCsv = () => {
     try {
-      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Field', 'Old Value', 'New Value', 'Source', 'Status'];
-      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, r.field, r.old, r.newVal, r.src, r.status].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
+      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Field', 'Old Value', 'New Value', 'Source', 'Status', 'Reason'];
+      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, r.field, r.old, r.newVal, r.src, r.status, r.reason].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
       const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -124,6 +137,9 @@ export default function EditLogPage() {
             { k: 'old', h: 'Old Value', r: (r: any) => <s className="muted">{r.old}</s> },
             { k: 'newVal', h: 'New Value', r: (r: any) => <span className="new-v">{r.newVal}</span> },
             { k: 'src', h: 'Source', r: (r: any) => <Badge tone={SRC_TONE[r.src] || 'gray'}>{r.src}</Badge> },
+            // BUG_451 — Status (approvalStatus) and Reason columns were never rendered
+            { k: 'status', h: 'Status', r: (r: { status: string }) => r.status ? <Badge tone={STATUS_TONE[r.status] || 'gray'}>{statusLabel(r.status)}</Badge> : <span className="muted">—</span> },
+            { k: 'reason', h: 'Reason', r: (r: { reason: string }) => <span className="xs">{r.reason}</span> },
             { k: 'ref', h: 'Reference', r: (r: any) => <span className="muted xs mono">{String(r.ref).slice(0, 10)}</span> },
           ]} rows={filtered} />
         )}

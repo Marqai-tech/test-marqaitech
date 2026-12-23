@@ -34,6 +34,18 @@
  *     (Completed / Pending / Fix needed) and blocks Submit until all required
  *     sections are complete.
  *
+ * Bug sheet 429-464 (joiner portal package):
+ *   • BUG_431/462 — resubmit after a correction round works (lifecycle edges +
+ *     self-heal on the final submit); HR is notified on every final submit.
+ *   • BUG_459/460/429 — Documents step has MANDATORY upload slots (PAN, Aadhaar
+ *     front + back, cancelled cheque, degree certificate, photo, signed offer
+ *     letter; relieving letter + payslips for experienced joiners). Each slot
+ *     shows the file with View / Replace / Remove only.
+ *   • BUG_457 — "Salary account created?" gates the Bank step; the account
+ *     number must be unique per tenant.
+ *   • BUG_464 — education / identification rules; BUG_441 — DOB < DOJ.
+ *   • BUG_458 — Documents step: skeleton loader + error with Retry.
+ *
  * Flow (unchanged contracts):
  *   1. Employee opens /onboarding-portal?token=XXX (or is redirected here
  *      from the dashboard after logging in with the credentials HR sent).
@@ -47,12 +59,20 @@
  *   7. Submitted screen shows the lifecycle status; HR verifies afterwards.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
-import { validateSectionData } from '@/lib/onboarding-validation';
+import {
+  validateSectionData,
+  DOCUMENT_SLOTS,
+  missingDocumentSlots,
+  experiencedFromSectionData,
+  bankSalaryAccountNotCreated,
+  type DocumentSlot,
+  type DocumentRowLike,
+} from '@/lib/onboarding-validation';
 import '../employees/emp-styles.css';
 import './ob-wizard.css';
 
@@ -152,6 +172,8 @@ interface SectionsResponse {
   sections: SectionRow[];
   enabledSections: string[];
   summary: Record<string, number>;
+  /** Server answer to "is this an experienced joiner?" (Experience rows or a filled employer) — BUG_459. */
+  isExperienced?: boolean;
 }
 
 interface SubmitStatusResponse {
@@ -218,6 +240,9 @@ export default function OnboardingPortalPage() {
   const [view, setView] = useState<'loading' | 'invalid' | 'welcome' | 'form' | 'submitted'>('loading');
   const [invitation, setInvitation] = useState<InvitationResponse | null>(null);
   const [inviteError, setInviteError] = useState<string>('');
+  // Heading of the error card — defaults to the token wording, switched for
+  // the "record not found" / "could not load" cases (BUG_458 portal side).
+  const [inviteErrorTitle, setInviteErrorTitle] = useState<string>('Invitation link not valid');
   const [sections, setSections] = useState<SectionsResponse | null>(null);
   const [submitStatus, setSubmitStatus] = useState<SubmitStatusResponse | null>(null);
   const [accepting, setAccepting] = useState(false);
@@ -230,16 +255,39 @@ export default function OnboardingPortalPage() {
         fetch(apiUrl('/api/employees/onboarding-portal/submit'),    { headers: getAuthHeaders(), cache: 'no-store' }),
       ]);
       if (secRes.status === 401) {
+        setInviteErrorTitle('Login required');
         setInviteError('Please log in to continue with your onboarding. Click the button below to go to the login page, then return to this link.');
         setView('invalid');
         return;
       }
-      const secData: SectionsResponse = secRes.ok ? await secRes.json() : null as any;
+      // BUG_458 (portal side) — a failed sections GET used to fall through to
+      // the wizard with sections = null, which rendered the LoadingScreen
+      // forever. Surface the failure with a Retry instead.
+      if (!secRes.ok) {
+        let detail = '';
+        try { detail = String((await secRes.json())?.error || ''); } catch { detail = ''; }
+        setInviteErrorTitle('Could not load your onboarding');
+        setInviteError(`Your onboarding sections could not be loaded${detail ? ` (${detail})` : ''}. Please try again in a moment.`);
+        setView('invalid');
+        return;
+      }
+      const secData: SectionsResponse = await secRes.json();
       const subData: SubmitStatusResponse | null = subRes.ok ? await subRes.json() : null;
       setSections(secData);
-      setSubmitStatus(subData);
 
       const ls = subData?.lifecycleStatus || secData?.employee.lifecycleStatus || 'profile_in_progress';
+      // When the status GET failed but the sections GET worked, derive the
+      // status from the section rows so the Submitted screen never renders
+      // without data (which used to spin forever on the fallback below).
+      const effectiveStatus: SubmitStatusResponse | null = subData || (secData
+        ? {
+            lifecycleStatus: ls,
+            sections: secData.sections.map((s) => ({ sectionKey: s.sectionKey, sectionName: s.sectionName, status: s.status, remarks: s.remarks })),
+            enabledSections: secData.enabledSections,
+          }
+        : null);
+      setSubmitStatus(effectiveStatus);
+
       if (ls === 'submitted_for_verification' || ls === 'verification_in_progress' || ls === 'pending_approval') {
         setView('submitted');
       } else {
@@ -248,6 +296,7 @@ export default function OnboardingPortalPage() {
         setView('form');
       }
     } catch (e) {
+      setInviteErrorTitle('Could not load your onboarding');
       setInviteError(e instanceof Error ? e.message : 'Network error while loading onboarding state');
       setView('invalid');
     }
@@ -266,12 +315,22 @@ export default function OnboardingPortalPage() {
           await loadFormState();
           return;
         }
+        if (probe.status === 404) {
+          // Signed in, but no Employee row is linked to this User — the old
+          // "No invitation token was found" copy was simply wrong here.
+          setInviteErrorTitle('Onboarding record not found');
+          setInviteError('We could not find your onboarding record. Please log in with the credentials HR sent you, or contact HR if the problem persists.');
+          setView('invalid');
+          return;
+        }
       } catch { /* fall through to the invalid screen */ }
+      setInviteErrorTitle('Invitation link not valid');
       setInviteError('No invitation token was found in the link. Please open the link from your invitation email, or sign in with the credentials HR sent you.');
       setView('invalid');
       return;
     }
-    setView('loading');
+    // The caller (Retry button) already switched to the loading view; nothing
+    // is set synchronously here so the mount effect stays render-pure.
     try {
       const res = await fetch(apiUrl(`/api/employees/invitations/${encodeURIComponent(token)}`), {
         headers: getAuthHeaders(),
@@ -279,6 +338,7 @@ export default function OnboardingPortalPage() {
       });
       const data: InvitationResponse = await res.json().catch(() => ({ valid: false, error: 'Invalid response from server' }));
       if (!res.ok || !data.valid) {
+        setInviteErrorTitle('Invitation link not valid');
         setInviteError(data.error || (res.status === 404 ? 'Invitation not found' : 'Invalid or expired invitation'));
         setView('invalid');
         return;
@@ -291,12 +351,13 @@ export default function OnboardingPortalPage() {
         await loadFormState();
       }
     } catch (e) {
+      setInviteErrorTitle('Invitation link not valid');
       setInviteError(e instanceof Error ? e.message : 'Network error while validating invitation');
       setView('invalid');
     }
   }, [token, loadFormState]);
 
-  useEffect(() => { validateToken(); }, [validateToken]);
+  useEffect(() => { (async () => { await validateToken(); })(); }, [validateToken]);
 
   // ─── Step 2: accept the invitation ───
   const acceptInvitation = async () => {
@@ -328,7 +389,15 @@ export default function OnboardingPortalPage() {
   }
 
   if (view === 'invalid') {
-    return <ErrorScreen message={inviteError} onLogin={() => router.push('/login')} />;
+    return (
+      <ErrorScreen
+        title={inviteErrorTitle || 'Invitation link not valid'}
+        message={inviteError}
+        showInviteInfo={(inviteErrorTitle || 'Invitation link not valid') === 'Invitation link not valid'}
+        onRetry={() => { setView('loading'); validateToken(); }}
+        onLogin={() => router.push('/login')}
+      />
+    );
   }
 
   if (view === 'welcome' && invitation?.employee) {
@@ -356,8 +425,17 @@ export default function OnboardingPortalPage() {
     );
   }
 
-  // Fallback — shouldn't usually hit
-  return <LoadingScreen />;
+  // Fallback — a view without its data (e.g. sections GET failed). Never an
+  // endless spinner: offer the same Retry as the error screen.
+  return (
+    <ErrorScreen
+      title="Could not load your onboarding"
+      message="Something went wrong while loading your onboarding. Please try again."
+      showInviteInfo={false}
+      onRetry={() => { setView('loading'); validateToken(); }}
+      onLogin={() => router.push('/login')}
+    />
+  );
 }
 
 // ─── Loading screen ───────────────────────────────────────────────────────
@@ -373,8 +451,16 @@ function LoadingScreen() {
   );
 }
 
-// ─── Error screen (invalid / expired token) ───────────────────────────────
-function ErrorScreen({ message, onLogin }: { message: string; onLogin: () => void }) {
+// ─── Error screen (invalid / expired token, record not found, load failure) ─
+function ErrorScreen({
+  title, message, showInviteInfo = true, onRetry, onLogin,
+}: {
+  title?: string;
+  message: string;
+  showInviteInfo?: boolean;
+  onRetry?: () => void;
+  onLogin: () => void;
+}) {
   return (
     <div className="content-in" style={{ paddingTop: 60, paddingBottom: 60, maxWidth: 640, margin: '0 auto' }}>
       <div className="card">
@@ -382,23 +468,26 @@ function ErrorScreen({ message, onLogin }: { message: string; onLogin: () => voi
           <div style={{ width: 60, height: 60, borderRadius: '50%', background: '#fef2f2', color: 'var(--red)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
             <Icon name="alert" size={28} />
           </div>
-          <h2 style={{ margin: '14px 0 6px', fontSize: 19 }}>Invitation link not valid</h2>
+          <h2 style={{ margin: '14px 0 6px', fontSize: 19 }}>{title || 'Invitation link not valid'}</h2>
           <p className="muted sm" style={{ maxWidth: 460, margin: '0 auto 18px', lineHeight: 1.55 }}>
             {message || 'This invitation link is invalid, expired, or has already been used.'}
           </p>
           <div className="row g8" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+            {onRetry && <Btn icon="refresh" onClick={onRetry}>Try again</Btn>}
             <Btn icon="mail" onClick={() => toast('Please reach out to your HR contact for a new invitation.', 'blue')}>Contact HR</Btn>
             <Btn variant="primary" icon="key" onClick={onLogin}>Go to Login</Btn>
           </div>
         </div>
       </div>
-      <div className="info-b" style={{ marginTop: 16 }}>
-        <Icon name="info" size={15} />
-        <div>
-          Invitation links expire after 7 days for security. If your link has expired, your HR contact
-          can resend a new invitation from the Preboarding module.
+      {showInviteInfo && (
+        <div className="info-b" style={{ marginTop: 16 }}>
+          <Icon name="info" size={15} />
+          <div>
+            Invitation links expire after 7 days for security. If your link has expired, your HR contact
+            can resend a new invitation from the Preboarding module.
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -559,17 +648,87 @@ function SubmittedScreen({
 // The design-matched wizard
 // ═══════════════════════════════════════════════════════════════════════════
 
-// "Keep handy" checklist from the design's right rail
+// "Keep handy" checklist from the design's right rail — mirrors the mandatory
+// Documents slots (BUG_459)
 const KEEP_HANDY = [
   'PAN card',
-  'Aadhaar card',
-  'Cancelled cheque or passbook',
-  'Degree certificates',
-  'Relieving letter & payslips',
-  'Passport-size photographs',
+  'Aadhaar card (front & back)',
+  'Cancelled cheque or passbook first page',
+  'Degree certificate',
+  'Passport-size photograph',
+  'Signed offer letter',
+  'Relieving letter & payslips (experienced hires)',
 ];
 
 // BUG_366 validation lives in @/lib/onboarding-validation (shared with the server).
+
+// ─── Live document rows of the joiner (Documents step) ─────────────────────
+// Loaded once per wizard mount and reloaded after every upload / remove. A
+// failure is surfaced to the Documents step with a Retry (BUG_458) instead of
+// being swallowed as an empty list.
+/** Fetch the joiner's document rows — throws with the server message on failure. */
+async function fetchEmployeeDocuments(employeeId: string): Promise<DocumentRowLike[]> {
+  const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
+    headers: getAuthHeaders(),
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    let detail = '';
+    try { detail = String((await res.json())?.error || ''); } catch { detail = ''; }
+    throw new Error(detail || `Request failed (${res.status})`);
+  }
+  const json = await res.json();
+  return Array.isArray(json?.documents) ? json.documents : [];
+}
+
+function useEmployeeDocuments(employeeId: string) {
+  const [docs, setDocs] = useState<DocumentRowLike[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string>('');
+
+  // Initial load — state is only set after the request settles (never synchronously in the effect).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const rows = await fetchEmployeeDocuments(employeeId);
+        if (cancelled) return;
+        setDocs(rows);
+        setError('');
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : 'Network error');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [employeeId]);
+
+  // Silent reload — used after every upload / remove (the slot list stays on screen).
+  const reload = useCallback(async () => {
+    if (!employeeId) return;
+    try {
+      setDocs(await fetchEmployeeDocuments(employeeId));
+      setError('');
+    } catch (e) {
+      // Keep the last known list — only flag the failure so the step can retry.
+      setError(e instanceof Error ? e.message : 'Network error');
+    } finally {
+      setLoading(false);
+    }
+  }, [employeeId]);
+  // Retry (BUG_458) — shows the skeleton again, then reloads. Called from the
+  // step's Retry button, never from an effect.
+  const retry = useCallback(async () => {
+    setLoading(true);
+    await reload();
+  }, [reload]);
+
+  return { docs, loading, error, reload, retry };
+}
+
+/** Shape of a Document row as returned by GET /api/employees/[id]/documents. */
+type UploadedDocRow = DocumentRowLike & { id?: string; name?: string; createdAt?: string; uploadedAt?: string };
 
 function OnboardingWizard({
   sections,
@@ -598,36 +757,6 @@ function OnboardingWizard({
 
   const rowFor = useCallback((key: string) => rows.find(r => r.sectionKey === key), [rows]);
 
-  // Progress: submitted required sections (Overseas is optional and excluded).
-  // BUG_365: only the sections that remain in the wizard are counted.
-  // BUG_431: a section HR sent back for correction no longer counts as done —
-  // submittedAt stays set on needs_correction rows, so it must be excluded or
-  // the banner shows 100% and Submit stays enabled.
-  const requiredSteps = steps.filter(s => s.key !== 'review' && !s.optional);
-  const doneCount = requiredSteps.filter(s => {
-    const r = rowFor(s.key);
-    return !!r?.submittedAt && r.status !== 'needs_correction';
-  }).length;
-  const requiredTotal = requiredSteps.length;
-  const allRequiredDone = requiredTotal > 0 && doneCount >= requiredTotal;
-  const pct = requiredTotal ? Math.round((doneCount / requiredTotal) * 100) : 0;
-
-  // Deadline: joining date minus 7 days (design: "Complete by 08 Dec" for a
-  // 15 Dec joiner); fall back to today + 7 days.
-  const deadline = useMemo(() => {
-    if (emp.dateOfJoining) {
-      const dt = new Date(emp.dateOfJoining);
-      if (!isNaN(dt.getTime())) {
-        dt.setDate(dt.getDate() - 7);
-        return dt;
-      }
-    }
-    const d = new Date();
-    d.setDate(d.getDate() + 7);
-    return d;
-  }, [emp.dateOfJoining]);
-  const daysLeft = Math.max(0, Math.ceil((deadline.getTime() - Date.now()) / 86400000));
-
   const [activeKey, setActiveKey] = useState<string>(steps[0]?.key || 'personal');
   const [submittingProfile, setSubmittingProfile] = useState(false);
   const [declared, setDeclared] = useState(false);
@@ -637,6 +766,7 @@ function OnboardingWizard({
   const activeStep = steps[activeIdx];
   const activeRow = activeStep?.key === 'review' ? null : rowFor(activeStep.key);
   const needsCorrection = activeRow?.status === 'needs_correction';
+  const onDocuments = activeStep?.key === 'documents';
 
   // Section data cache — local edits per section, seeded from the row data
   const [dataMap, setDataMap] = useState<Record<string, Record<string, any>>>({});
@@ -663,6 +793,71 @@ function OnboardingWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey]);
 
+  // Live document rows of the joiner (Documents step) — BUG_459/458
+  const docState = useEmployeeDocuments(emp.id);
+  // BUG_459 — "experienced joiner" = Experience rows on record (server answer)
+  // or a filled employer in the Experience data typed so far.
+  const experienced = !!sections.isExperienced
+    || experiencedFromSectionData(dataMap.experience || rowFor('experience')?.data);
+  // BUG_457 — a cancelled cheque is not demanded while the joiner has no salary account.
+  const salaryNotCreated = bankSalaryAccountNotCreated(dataMap.bank || rowFor('bank')?.data);
+  // Mandatory slots without an uploaded file. While the list is loading or
+  // could not be loaded we do not block here — the sections API and the final
+  // submit re-check against the Document table.
+  const missingDocs: DocumentSlot[] = (docState.loading || docState.error)
+    ? []
+    : missingDocumentSlots(docState.docs, { experienced, salaryAccountNotCreated: salaryNotCreated });
+
+  // Context shared with the server-side validator (same rules on both sides).
+  // Plain object — cheap to build, and the values come straight from state.
+  const documentsReady = !docState.loading && !docState.error;
+  const validationCtx = {
+    dateOfJoining: emp.dateOfJoining || null,
+    documents: documentsReady ? docState.docs : undefined,
+    experienced,
+    salaryAccountNotCreated: salaryNotCreated,
+  };
+
+  // A step counts as done once submitted — unless HR sent it back or the
+  // joiner re-saved it as a draft after a correction (submittedAt stays set
+  // on needs_correction / in_progress rows), or, for Documents, a mandatory
+  // file was removed after saving (BUG_459).
+  const isStepDone = (key: string) => {
+    const r = rowFor(key);
+    if (!r?.submittedAt || r.status === 'needs_correction' || r.status === 'in_progress' || r.status === 'not_started') return false;
+    if (key === 'documents') return missingDocs.length === 0;
+    return true;
+  };
+
+  // Progress: submitted required sections (Overseas is optional and excluded).
+  // BUG_365: only the sections that remain in the wizard are counted.
+  // BUG_431: a section HR sent back for correction no longer counts as done —
+  // submittedAt stays set on needs_correction rows, so it must be excluded or
+  // the banner shows 100% and Submit stays enabled.
+  const requiredSteps = steps.filter(s => s.key !== 'review' && !s.optional);
+  const doneCount = requiredSteps.filter(s => isStepDone(s.key)).length;
+  const requiredTotal = requiredSteps.length;
+  const allRequiredDone = requiredTotal > 0 && doneCount >= requiredTotal;
+  const pct = requiredTotal ? Math.round((doneCount / requiredTotal) * 100) : 0;
+
+  // Deadline: joining date minus 7 days (design: "Complete by 08 Dec" for a
+  // 15 Dec joiner); fall back to today + 7 days.
+  const deadline = useMemo(() => {
+    if (emp.dateOfJoining) {
+      const dt = new Date(emp.dateOfJoining);
+      if (!isNaN(dt.getTime())) {
+        dt.setDate(dt.getDate() - 7);
+        return dt;
+      }
+    }
+    const d = new Date();
+    d.setDate(d.getDate() + 7);
+    return d;
+  }, [emp.dateOfJoining]);
+  // "Today" is read once per mount (lazy initialiser) — never during a re-render.
+  const [today] = useState(() => Date.now());
+  const daysLeft = Math.max(0, Math.ceil((deadline.getTime() - today) / 86400000));
+
   const setData = (key: string, patch: Record<string, any>) =>
     setDataMap(prev => {
       // Bundled patches (PIN auto-fill) arrive as { __pinpatch: {...} } and are
@@ -683,30 +878,48 @@ function OnboardingWizard({
     if (!activeStep || activeStep.key === 'review') return;
     // BUG_366 — validate mandatory fields on Save & Continue. "Save for
     // later" stays a no-validation draft so employees can park incomplete
-    // work, exactly like the design's draft promise.
+    // work, exactly like the design's draft promise. The documents step also
+    // needs the live file list (BUG_459) and the Personal step the joining
+    // date (BUG_441) — both travel in validationCtx.
     if (action === 'submit') {
-      const errs = validateSectionData(activeStep.key, dataMap[activeStep.key] || {});
+      const errs = validateSectionData(activeStep.key, dataMap[activeStep.key] || {}, validationCtx);
       setFieldErrors(errs);
       if (Object.keys(errs).length > 0) {
-        toast(`${Object.keys(errs).length} required field${Object.keys(errs).length !== 1 ? 's' : ''} need your attention`, 'red');
+        const n = Object.keys(errs).length;
+        toast(onDocuments
+          ? `${n} mandatory document${n !== 1 ? 's' : ''} still to upload`
+          : `${n} required field${n !== 1 ? 's' : ''} need your attention`, 'red');
         return; // do not proceed until the mandatory fields are filled
       }
     } else {
       setFieldErrors({});
     }
+    // Documents: the section JSON keeps a snapshot of what was uploaded at
+    // save time (HR sees it in previousData); validation uses the live rows.
+    const payload = activeStep.key === 'documents'
+      ? {
+          uploaded: docState.docs.map((d) => {
+            const row = d as UploadedDocRow;
+            return { id: row.id, name: row.name, category: d.category, type: d.type, uploadedAt: row.createdAt || row.uploadedAt || null };
+          }),
+        }
+      : dataMap[activeStep.key] || {};
     setSavingState(action);
     try {
       const res = await fetch(apiUrl('/api/employees/onboarding-portal/sections'), {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ sectionKey: activeStep.key, data: dataMap[activeStep.key] || {}, action }),
+        body: JSON.stringify({ sectionKey: activeStep.key, data: payload, action }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast(data.error || `Failed to save ${activeStep.name}`, 'red');
-        // Server-side validation errors (BUG_366) → show inline on fields
+        // Server-side validation errors (BUG_366) and the bank-account 409
+        // (BUG_457) arrive as { fields } → shown inline on the step.
         if (data.fields && typeof data.fields === 'object') {
-          setFieldErrors(data.fields);
+          setFieldErrors(data.fields as Record<string, string>);
+        } else {
+          setFieldErrors({ __request: String(data.error || '') });
         }
         return;
       }
@@ -738,6 +951,15 @@ function OnboardingWizard({
       if (!res.ok) {
         toast(data.error || 'Failed to submit profile', 'red');
         if (data.missingSections?.length) toast(`Missing: ${data.missingSections.join(', ')}`, 'red');
+        // BUG_459 — the server found mandatory documents missing: take the
+        // joiner straight to the step that lists them inline.
+        if (Array.isArray(data.missingSections) && data.missingSections.includes('documents')) {
+          setFieldErrors(Object.fromEntries(
+            (Array.isArray(data.missingDocuments) ? data.missingDocuments : missingDocs.map((s) => s.key))
+              .map((k: string) => [`doc-${k}`, 'This document is required']),
+          ));
+          setActiveKey('documents');
+        }
         return;
       }
       toast('Profile submitted for HR verification!');
@@ -794,7 +1016,7 @@ function OnboardingWizard({
           {steps.map((s, i) => {
             const row = s.key === 'review' ? null : rowFor(s.key);
             // BUG_431 — needs_correction is not done, even though submittedAt is set
-            const done = s.key === 'review' ? allRequiredDone : (!!row?.submittedAt && row.status !== 'needs_correction');
+            const done = s.key === 'review' ? allRequiredDone : isStepDone(s.key);
             const isOn = s.key === activeKey;
             const isOpt = s.optional;
             return (
@@ -833,9 +1055,11 @@ function OnboardingWizard({
               <div className="obw-body">
                 {steps.filter(s => s.key !== 'review').map((s) => {
                   const row = rowFor(s.key);
-                  // BUG_431 — needs_correction is not done (submittedAt stays set)
-                  const done = !!row?.submittedAt && row.status !== 'needs_correction';
-                  const fixNeeded = row?.status === 'needs_correction';
+                  // BUG_431 — needs_correction is not done (submittedAt stays set);
+                  // BUG_459 — Documents is not done while a mandatory file is missing.
+                  const docsMissing = s.key === 'documents' && missingDocs.length > 0;
+                  const fixNeeded = row?.status === 'needs_correction' || docsMissing;
+                  const done = isStepDone(s.key);
                   // BUG_367 — real per-section status, never a blanket "Completed"
                   const label = fixNeeded ? 'Fix needed' : done ? 'Completed' : 'Pending';
                   return (
@@ -844,16 +1068,18 @@ function OnboardingWizard({
                       <div style={{ minWidth: 0 }}>
                         <b>{s.name}</b>
                         <div className="muted xs">
-                          {done
-                            ? fixNeeded
-                              ? 'HR requested corrections — open the section to fix them'
-                              : `Submitted ${fmtDateTime(row?.submittedAt)}`
-                            : 'Pending — fill this section before submitting'}
+                          {fixNeeded
+                            ? docsMissing
+                              ? `Mandatory documents missing — ${missingDocs.map((m) => m.label).join(', ')}`
+                              : 'HR requested corrections — open the section to fix them'
+                            : done
+                              ? `Submitted ${fmtDateTime(row?.submittedAt)}`
+                              : 'Pending — fill this section before submitting'}
                           {s.optional ? ' · Optional section' : ''}
                         </div>
                       </div>
                       <span className="rev-st">{label}</span>
-                      <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'Edit' : 'Fill'}</Btn>
+                      <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'Edit' : fixNeeded ? 'Fix' : 'Fill'}</Btn>
                     </div>
                   );
                 })}
@@ -910,14 +1136,22 @@ function OnboardingWizard({
                     </div>
                   </div>
                 )}
-                {Object.keys(fieldErrors).length > 0 && (
+                {/* Documents renders its own missing-files list (BUG_459); a
+                    request-level server error is shown here for every step. */}
+                {fieldErrors.__request && (
+                  <div className="warn" style={{ marginBottom: 16 }}>
+                    <Icon name="alert" size={15} />
+                    <div><b>Could not save this section</b> — {fieldErrors.__request}</div>
+                  </div>
+                )}
+                {!onDocuments && Object.keys(fieldErrors).filter((k) => k !== '__request').length > 0 && (
                   <div className="warn" style={{ marginBottom: 16 }}>
                     <Icon name="alert" size={15} />
                     <div>
                       <b>Some required fields are missing or invalid</b> — they are highlighted below.
-                      {Object.values(fieldErrors).length > 0 && (
-                        <div style={{ marginTop: 4 }}>{Object.values(fieldErrors).slice(0, 4).join(' · ')}</div>
-                      )}
+                      <div style={{ marginTop: 4 }}>
+                        {Object.entries(fieldErrors).filter(([k]) => k !== '__request').slice(0, 4).map(([, v]) => v).join(' · ')}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -928,6 +1162,14 @@ function OnboardingWizard({
                   emp={emp}
                   employeeId={emp.id}
                   errors={fieldErrors}
+                  docs={docState.docs}
+                  docsLoading={docState.loading}
+                  docsError={docState.error}
+                  reloadDocs={docState.reload}
+                  retryDocs={docState.retry}
+                  missingDocs={missingDocs}
+                  salaryNotCreated={salaryNotCreated}
+                  experienced={experienced}
                 />
               </div>
               <div className="obw-foot">
@@ -1062,16 +1304,18 @@ function F({
   );
 }
 
-function YesNo({ label, req, value, onChange, err }: { label: string; req?: boolean; value: any; onChange: (v: string) => void; err?: string }) {
+function YesNo({
+  label, req, value, onChange, err, hint, wide,
+}: { label: string; req?: boolean; value: string | null | undefined; onChange: (v: string) => void; err?: string; hint?: string; wide?: boolean }) {
   return (
-    <div className="obw-f">
+    <div className={`obw-f ${wide ? 'wide' : ''}`}>
       <label>{label}{req && <span className="req">*</span>}</label>
       <div className="obw-seg">
         {['Yes', 'No'].map(o => (
           <button key={o} type="button" className={value === o ? 'on' : ''} onClick={() => onChange(o)}>{o}</button>
         ))}
       </div>
-      {err ? <span className="obw-err">{err}</span> : null}
+      {err ? <span className="obw-err">{err}</span> : hint ? <span className="obw-hint">{hint}</span> : null}
     </div>
   );
 }
@@ -1079,7 +1323,7 @@ function YesNo({ label, req, value, onChange, err }: { label: string; req?: bool
 function FilePick({ label, hint, file, onPick, onClear }: {
   label: string; hint: string; file?: { name: string } | null; onPick: (f: File) => void; onClear: () => void;
 }) {
-  const id = useMemo(() => `fp-${Math.random().toString(36).slice(2, 9)}`, []);
+  const id = `fp-${useId()}`; // stable unique id (no Math.random during render)
   return (
     <div className="obw-f wide">
       <label>{label}</label>
@@ -1105,7 +1349,7 @@ function FilePick({ label, hint, file, onPick, onClear }: {
 function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: string) => void }) {
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const id = useMemo(() => `pp-${Math.random().toString(36).slice(2, 9)}`, []);
+  const id = `pp-${useId()}`; // stable unique id (no Math.random during render)
   const shown = preview || value || null;
 
   const compress = (file: File): Promise<string> =>
@@ -1171,13 +1415,25 @@ function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: st
 
 function SectionFields({
   step, data, set, emp, employeeId, errors = {},
+  docs = [], docsLoading = false, docsError = '', reloadDocs, retryDocs, missingDocs = [], salaryNotCreated = false, experienced = false,
 }: {
   step: WizardSectionDef;
-  data: Record<string, any>;
-  set: (k: string, v: any) => void;
+  data: Record<string, unknown>;
+  set: (k: string, v: unknown) => void;
   emp: PortalEmployee;
   employeeId: string;
   errors?: Record<string, string>;
+  // Documents step (BUG_459/458) — live rows, load state and missing slots
+  docs?: DocumentRowLike[];
+  docsLoading?: boolean;
+  docsError?: string;
+  reloadDocs?: () => Promise<void>;
+  retryDocs?: () => Promise<void>;
+  missingDocs?: DocumentSlot[];
+  /** Bank step answered "No" → the cancelled cheque is not demanded yet (BUG_457). */
+  salaryNotCreated?: boolean;
+  /** Experienced joiner → relieving letter + payslips are mandatory (BUG_459). */
+  experienced?: boolean;
 }) {
   const err = errors;
 
@@ -1187,13 +1443,14 @@ function SectionFields({
     // BUG_357: no Domicile of Gujarat.  BUG_358: no Driving Licence Number.
     case 'personal': return (
       <div className="obw-fgrid">
-        <ProfilePhotoPick value={data.photoPreview} onName={(n) => set('photoName', n)} />
+        <ProfilePhotoPick value={data.photoPreview as string | undefined} onName={(n) => set('photoName', n)} />
 
         <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Basic Details</div>
         <F f={{ k: 'salutation', label: 'Salutation', type: 'select', options: ['Mr.', 'Mrs.', 'Ms.', 'Dr.'], hint: 'How we address you' }} value={data.salutation} onChange={v => set('salutation', v)} />
         <F f={{ k: 'firstName', label: 'First Name', req: true, lock: true }} value={data.firstName ?? emp.firstName} onChange={() => {}} />
         <F f={{ k: 'middleName', label: 'Middle Name', hint: 'Optional' }} value={data.middleName} onChange={v => set('middleName', v)} />
         <F f={{ k: 'lastName', label: 'Last Name', req: true, lock: true }} value={data.lastName ?? emp.lastName} onChange={() => {}} />
+        {/* BUG_441 — must be in the past, 18+ and before the joining date */}
         <F f={{ k: 'dob', label: 'Date of Birth', req: true, type: 'date' }} value={data.dob} onChange={v => set('dob', v)} err={err.dob} />
         <F f={{ k: 'gender', label: 'Gender', req: true, type: 'select', options: ['Female', 'Male', 'Other'] }} value={data.gender} onChange={v => set('gender', v)} err={err.gender} />
         <F f={{ k: 'maritalStatus', label: 'Marital Status', req: true, type: 'select', options: ['Single', 'Married', 'Divorced', 'Widowed'] }} value={data.maritalStatus} onChange={v => set('maritalStatus', v)} err={err.maritalStatus} />
@@ -1213,10 +1470,11 @@ function SectionFields({
         <div className="obw-hint" style={{ gridColumn: '1/-1', marginTop: -6 }}>
           Enter identification details as per your ID — upload the copies in the Documents section.
         </div>
-        <F f={{ k: 'aadhaar', label: 'Aadhaar Number', hint: '12 digits' }} value={data.aadhaar} onChange={v => set('aadhaar', v.replace(/\D/g, '').slice(0, 12))} err={err.aadhaar} />
-        <F f={{ k: 'aadhaarName', label: 'Name as on Aadhaar', hint: 'As printed on card' }} value={data.aadhaarName} onChange={v => set('aadhaarName', v)} />
+        {/* BUG_464 — Aadhaar number + name on card and PAN + name on card are all mandatory */}
+        <F f={{ k: 'aadhaar', label: 'Aadhaar Number', req: true, hint: '12 digits' }} value={data.aadhaar} onChange={v => set('aadhaar', v.replace(/\D/g, '').slice(0, 12))} err={err.aadhaar} />
+        <F f={{ k: 'aadhaarName', label: 'Name as on Aadhaar', req: true, hint: 'Exactly as printed on the card' }} value={data.aadhaarName} onChange={v => set('aadhaarName', v)} err={err.aadhaarName} />
         <F f={{ k: 'pan', label: 'PAN Number', req: true, hint: '10 characters, e.g. ABCDE1234F' }} value={data.pan} onChange={v => set('pan', v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10))} err={err.pan} />
-        <F f={{ k: 'panName', label: 'Name as on PAN', hint: 'As printed on PAN card' }} value={data.panName} onChange={v => set('panName', v)} />
+        <F f={{ k: 'panName', label: 'Name as on PAN', req: true, hint: 'Exactly as printed on the PAN card' }} value={data.panName} onChange={v => set('panName', v)} err={err.panName} />
         <F f={{ k: 'voterId', label: 'Voter ID', hint: 'Optional' }} value={data.voterId} onChange={v => set('voterId', v)} />
 
         <div className="info-b" style={{ gridColumn: '1/-1' }}>
@@ -1229,25 +1487,8 @@ function SectionFields({
     // ── 2. Address — BUG_359: no "Preview as worker" ──
     case 'address': return <AddressFields data={data} set={set} emp={emp} errors={err} />;
 
-    // ── 3. Bank — BUG_360: no UPI ID ──
-    case 'bank': return (
-      <div className="obw-fgrid">
-        <div className="obw-f wide" style={{ background: 'var(--gbg)', border: '1px solid var(--gbd)', borderRadius: 10, padding: '10px 14px', fontSize: 12, color: '#1a3d2c' }}>
-          Salary will be credited to this account. The account holder name should match your PAN.
-        </div>
-        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Salary Account</div>
-        <F f={{ k: 'accountHolderName', label: 'Account Holder Name', req: true }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} err={err.accountHolderName} />
-        <F f={{ k: 'bankName', label: 'Bank Name', req: true }} value={data.bankName} onChange={v => set('bankName', v)} err={err.bankName} />
-        <F f={{ k: 'accountType', label: 'Account Type', req: true, type: 'select', options: ['Savings', 'Current'] }} value={data.accountType} onChange={v => set('accountType', v)} err={err.accountType} />
-        <F f={{ k: 'accountNumber', label: 'Account Number', req: true, hint: 'Enter account number' }} value={data.accountNumber} onChange={v => set('accountNumber', v.replace(/\s/g, ''))} err={err.accountNumber} />
-        <F f={{ k: 'confirmAccountNumber', label: 'Confirm Account Number', req: true, hint: 'Re-enter account number' }} value={data.confirmAccountNumber} onChange={v => set('confirmAccountNumber', v.replace(/\s/g, ''))} err={err.confirmAccountNumber} />
-        <F f={{ k: 'ifsc', label: 'IFSC Code', req: true, hint: '11 characters, e.g. HDFC0001234' }} value={data.ifsc} onChange={v => set('ifsc', v.toUpperCase().slice(0, 11))} err={err.ifsc} />
-        <F f={{ k: 'branch', label: 'Branch', hint: 'Branch name' }} value={data.branch} onChange={v => set('branch', v)} />
-
-        <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Proof</div>
-        <BankProofPick data={data} set={set} employeeId={employeeId} />
-      </div>
-    );
+    // ── 3. Bank — BUG_360: no UPI ID; BUG_457: "Salary account created?" gate ──
+    case 'bank': return <BankFields data={data} set={set} errors={err} employeeId={employeeId} />;
 
     // ── 4. Emergency ──
     case 'emergency': return <RepeatableContacts data={data} set={set} errors={err} />;
@@ -1261,8 +1502,8 @@ function SectionFields({
         <YesNo label="Do you hold a valid passport?" value={data.holdsPassport} onChange={v => set('holdsPassport', v)} />
         {data.holdsPassport === 'Yes' && (
           <>
-            <F f={{ k: 'passportNumber', label: 'Passport number' }} value={data.passportNumber} onChange={v => set('passportNumber', v.toUpperCase())} />
-            <F f={{ k: 'passportValidUntil', label: 'Valid until', type: 'date' }} value={data.passportValidUntil} onChange={v => set('passportValidUntil', v)} />
+            <F f={{ k: 'passportNumber', label: 'Passport number' }} value={data.passportNumber} onChange={v => set('passportNumber', v.toUpperCase())} err={err.passportNumber} />
+            <F f={{ k: 'passportValidUntil', label: 'Valid until', type: 'date' }} value={data.passportValidUntil} onChange={v => set('passportValidUntil', v)} err={err.passportValidUntil} />
             <F f={{ k: 'visaType', label: 'Visa / work permit type' }} value={data.visaType} onChange={v => set('visaType', v)} />
             <F f={{ k: 'workPermitDetails', label: 'Work permit details', type: 'textarea', wide: true }} value={data.workPermitDetails} onChange={v => set('workPermitDetails', v)} />
           </>
@@ -1277,12 +1518,68 @@ function SectionFields({
     // ── 7. Experience — employment history + education (reference design) ──
     case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} errors={err} />;
 
-    // ── 8. Documents — BUG_364: no Driving Licence slot ──
-    case 'documents': return <DocumentsFields employeeId={employeeId} />;
+    // ── 8. Documents — BUG_364: no Driving Licence slot; BUG_459/460/458 ──
+    case 'documents': return (
+      <DocumentsFields
+        employeeId={employeeId}
+        docs={docs}
+        loading={docsLoading}
+        error={docsError}
+        reload={reloadDocs}
+        retry={retryDocs}
+        missing={missingDocs}
+        errors={err}
+        salaryNotCreated={salaryNotCreated}
+        experienced={experienced}
+      />
+    );
 
     default:
       return <div className="muted">This section has no fields.</div>;
   }
+}
+
+// ─── Bank — "Salary account created?" gate (BUG_457) ──────────────────────
+function BankFields({ data, set, errors = {}, employeeId }: {
+  data: Record<string, unknown>; set: (k: string, v: unknown) => void; errors?: Record<string, string>; employeeId: string;
+}) {
+  // Answer must be explicit — legacy rows without the toggle count as "not answered yet".
+  const answered = data.salaryAccountCreated === 'Yes' || data.salaryAccountCreated === 'No';
+  const salaryCreated = data.salaryAccountCreated === 'Yes';
+  const req = salaryCreated; // bank fields mandatory only with "Yes"
+
+  return (
+    <div className="obw-fgrid">
+      <YesNo
+        wide
+        label="Salary account created?"
+        req
+        value={data.salaryAccountCreated}
+        onChange={v => set('salaryAccountCreated', v)}
+        err={errors.salaryAccountCreated}
+        hint={salaryCreated
+          ? 'Salary will be credited to this account — the account holder name should match your PAN.'
+          : answered
+            ? 'No problem — you can add the salary account later from My Profile. HR will follow up before payroll.'
+            : 'Select Yes to enter your salary account now, or No to add it later.'}
+      />
+      <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Salary Account</div>
+      <F f={{ k: 'accountHolderName', label: 'Account Holder Name', req }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} err={errors.accountHolderName} />
+      <F f={{ k: 'bankName', label: 'Bank Name', req }} value={data.bankName} onChange={v => set('bankName', v)} err={errors.bankName} />
+      <F f={{ k: 'accountType', label: 'Account Type', req, type: 'select', options: ['Savings', 'Current'] }} value={data.accountType} onChange={v => set('accountType', v)} err={errors.accountType} />
+      <F f={{ k: 'accountNumber', label: 'Account Number', req, hint: 'Enter account number' }} value={data.accountNumber} onChange={v => set('accountNumber', v.replace(/\s/g, ''))} err={errors.accountNumber} />
+      <F f={{ k: 'confirmAccountNumber', label: 'Confirm Account Number', req, hint: 'Re-enter account number' }} value={data.confirmAccountNumber} onChange={v => set('confirmAccountNumber', v.replace(/\s/g, ''))} err={errors.confirmAccountNumber} />
+      <F f={{ k: 'ifsc', label: 'IFSC Code', req, hint: '11 characters, e.g. HDFC0001234' }} value={data.ifsc} onChange={v => set('ifsc', v.toUpperCase().slice(0, 11))} err={errors.ifsc} />
+      <F f={{ k: 'branch', label: 'Branch', hint: 'Branch name' }} value={data.branch} onChange={v => set('branch', v)} />
+
+      {salaryCreated && (
+        <>
+          <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Proof</div>
+          <BankProofPick data={data} set={set} employeeId={employeeId} />
+        </>
+      )}
+    </div>
+  );
 }
 
 // ─── PIN code auto-fill (India Post lookup via our own proxy) ─────────────
@@ -1401,7 +1698,6 @@ function AddressFields({ data, set, emp, errors = {} }: {
 
 // ─── Bank proof upload (cancelled cheque / passbook) ──────────────────────
 function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string }) {
-  const [busy, setBusy] = useState(false);
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -1416,7 +1712,6 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
       file={data.bankProofName ? { name: data.bankProofName } : null}
       onPick={async (f) => {
         if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
-        setBusy(true);
         try {
           const dataUrl = await fileToDataUrl(f);
           const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
@@ -1428,7 +1723,6 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
           set('bankProofName', f.name);
           toast('Bank proof uploaded');
         } catch { toast('Upload failed', 'red'); }
-        finally { setBusy(false); }
       }}
       onClear={() => set('bankProofName', '')}
     />
@@ -1754,29 +2048,83 @@ function ExperienceFields({ data, set, employeeId, errors = {} }: {
   );
 }
 
-// ─── Documents upload slots — BUG_364: no Driving Licence slot ────────────
-function DocumentsFields({ employeeId }: { employeeId: string }) {
-  const [docs, setDocs] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+// ─── Documents step — mandatory slots with View / Replace / Remove ────────
+// BUG_459/460/429: every listed document is mandatory (relieving letter +
+// payslips for experienced joiners); once a file is uploaded the slot shows the
+// file name and View / Replace / Remove ONLY — no leftover "Click to upload".
+// BUG_460: two-sided documents (Aadhaar) are two slots, front and back.
+type DocRow = DocumentRowLike & { id?: string; name?: string; createdAt?: string; uploadedAt?: string };
+
+/** Data URLs cannot be navigated to directly in modern browsers → short-lived blob URL. */
+function dataUrlToBlobUrl(dataUrl: string): string | null {
+  try {
+    const [meta, b64] = dataUrl.split(',');
+    const mime = meta.slice(5).split(';')[0] || 'application/octet-stream';
+    const bin = atob(b64 || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return null;
+  }
+}
+
+/** View — open the file in a new tab (PDF viewer / image), never a download. */
+function openDocument(d: { name?: string; fileUrl?: string | null }) {
+  const url = String(d?.fileUrl || '');
+  if (!url) { toast('This document has no file attached', 'red'); return; }
+  if (!url.startsWith('data:')) {
+    const w = window.open(url, '_blank', 'noopener,noreferrer');
+    if (!w) toast('Your browser blocked the preview — allow pop-ups for this site', 'red');
+    return;
+  }
+  const blobUrl = dataUrlToBlobUrl(url);
+  if (!blobUrl) { toast('Could not open the file', 'red'); return; }
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+}
+
+const SKELETON_STYLE = `@keyframes obw-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}`;
+
+function DocumentSkeletonRow() {
+  return (
+    <div className="obw-f wide" aria-hidden="true">
+      <div style={{ height: 12, width: '38%', borderRadius: 6, background: '#e6ece9', marginBottom: 8 }} />
+      <div
+        style={{
+          height: 58,
+          borderRadius: 10,
+          border: '1px solid #edf1ef',
+          background: 'linear-gradient(90deg, #eef2f0 25%, #f7faf8 50%, #eef2f0 75%)',
+          backgroundSize: '200% 100%',
+          animation: 'obw-shimmer 1.4s linear infinite',
+        }}
+      />
+    </div>
+  );
+}
+
+function DocumentsFields({
+  employeeId, docs = [], loading = false, error = '', reload, retry, missing = [], errors = {}, salaryNotCreated = false, experienced = false,
+}: {
+  employeeId: string;
+  docs?: DocumentRowLike[];
+  loading?: boolean;
+  error?: string;
+  reload?: () => Promise<void>;
+  retry?: () => Promise<void>;
+  missing?: DocumentSlot[];
+  errors?: Record<string, string>;
+  salaryNotCreated?: boolean;
+  experienced?: boolean;
+}) {
   const [uploading, setUploading] = useState<string | null>(null);
-
-  const fetchDocs = useCallback(async () => {
-    if (!employeeId) return;
-    setLoading(true);
-    try {
-      const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
-        headers: getAuthHeaders(),
-        cache: 'no-store',
-      });
-      if (res.ok) {
-        const json = await res.json();
-        setDocs(json.documents || []);
-      }
-    } catch { /* leave empty */ }
-    finally { setLoading(false); }
-  }, [employeeId]);
-
-  useEffect(() => { fetchDocs(); }, [fetchDocs]);
 
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
@@ -1786,16 +2134,10 @@ function DocumentsFields({ employeeId }: { employeeId: string }) {
       reader.readAsDataURL(file);
     });
 
-  const SLOTS: { category: string; type: string; label: string; note: string }[] = [
-    { category: 'identification', type: 'pan_card',  label: 'PAN card',            note: 'Clear photo of both sides' },
-    { category: 'identification', type: 'aadhaar',   label: 'Aadhaar card',        note: 'Masked copy accepted' },
-    { category: 'qualifications', type: 'education', label: 'Degree certificate',  note: 'Highest qualification' },
-    { category: 'identification', type: 'id_proof',  label: 'Passport-size photo', note: 'Recent, white background' },
-    { category: 'onboarding',     type: 'contract',  label: 'Signed offer letter', note: 'If you received one' },
-    { category: 'lifecycle',      type: 'other',     label: 'Other document',      note: 'Anything HR requested' },
-  ];
+  const docsFor = (slot: DocumentSlot): DocRow[] =>
+    docs.filter(d => d.category === slot.category && d.type === slot.type && d.status !== 'requested' && d.status !== 'archived') as DocRow[];
 
-  const upload = async (file: File, slot: { category: string; type: string; label: string }) => {
+  const upload = async (file: File, slot: DocumentSlot) => {
     if (file.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
     // BUG_430 — instant client-side type feedback (server already whitelists
     // pdf/jpeg/png; accept="" alone lets unrelated files through).
@@ -1803,7 +2145,8 @@ function DocumentsFields({ employeeId }: { employeeId: string }) {
       toast('Only PDF, JPG or PNG files are accepted', 'red');
       return;
     }
-    setUploading(`${slot.category}/${slot.type}`);
+    const key = `${slot.category}/${slot.type}`;
+    setUploading(key);
     try {
       const dataUrl = await fileToDataUrl(file);
       const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
@@ -1814,59 +2157,141 @@ function DocumentsFields({ employeeId }: { employeeId: string }) {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) { toast(json.error || 'Failed to upload', 'red'); return; }
       toast(`${slot.label} uploaded`);
-      await fetchDocs();
+      await reload?.(); // silent — keep the slot list on screen
     } catch { toast('Upload failed', 'red'); }
     finally { setUploading(null); }
   };
 
-  const remove = async (docId: string) => {
+  const remove = async (docId: string, label: string) => {
+    if (!window.confirm(`Remove "${label}"? You can upload it again any time.`)) return;
     try {
       const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents?docId=${encodeURIComponent(docId)}`), {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
-      if (res.ok) { toast('Document removed'); await fetchDocs(); }
+      if (res.ok) { toast('Document removed'); await reload?.(); }
       else toast('Failed to delete', 'red');
     } catch { toast('Network error', 'red'); }
   };
 
-  const docsFor = (slot: { category: string; type: string }) =>
-    docs.filter(d => d.category === slot.category && d.type === slot.type);
+  // How a slot is labelled: mandatory for everyone, mandatory for experienced
+  // joiners, or mandatory once the salary account exists (BUG_457).
+  const tagFor = (slot: DocumentSlot): { text: string; tone: 'req' | 'opt' } => {
+    if (slot.required) return { text: 'Required', tone: 'req' };
+    if (slot.experiencedOnly) return { text: experienced ? 'Required — experienced hire' : 'Experienced hires', tone: experienced ? 'req' : 'opt' };
+    if (slot.needsSalaryAccount) return { text: salaryNotCreated ? 'Later — no salary account yet' : 'Required', tone: salaryNotCreated ? 'opt' : 'req' };
+    return { text: 'Optional', tone: 'opt' };
+  };
 
   return (
     <div>
+      <style>{SKELETON_STYLE}</style>
       <div className="info-b" style={{ marginBottom: 16 }}>
         <Icon name="upload" size={15} />
-        <div>Upload clear copies — PDF, JPG or PNG up to 5MB each. HR verifies every document before your profile is approved.</div>
+        <div>
+          Upload clear copies — PDF, JPG or PNG up to 5MB each. Every document marked <b>Required</b> must be uploaded before you can continue.
+          HR verifies every document before your profile is approved.
+        </div>
       </div>
+      {/* BUG_458 — a failed fetch is shown with a Retry instead of an empty list */}
+      {error && (
+        <div className="warn" style={{ marginBottom: 16, alignItems: 'center' }}>
+          <Icon name="alert" size={15} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <b>Could not load your documents</b>
+            <div style={{ marginTop: 2 }}>{error}</div>
+          </div>
+          <Btn small icon="refresh" onClick={() => (retry || reload)?.()}>Retry</Btn>
+        </div>
+      )}
+      {!loading && missing.length > 0 && (
+        <div className="warn" style={{ marginBottom: 16 }}>
+          <Icon name="alert" size={15} />
+          <div>
+            <b>Mandatory documents still to upload:</b> {missing.map((m) => m.label).join(', ')}
+          </div>
+        </div>
+      )}
       {loading ? (
-        <div className="muted" style={{ padding: 24 }}>Loading documents…</div>
+        <div className="obw-fgrid" role="status" aria-live="polite" aria-label="Loading your documents">
+          {[0, 1, 2, 3].map((i) => <DocumentSkeletonRow key={i} />)}
+          <span className="sr-only">Loading your documents…</span>
+        </div>
       ) : (
         <div className="obw-fgrid">
-          {SLOTS.map(slot => {
+          {DOCUMENT_SLOTS.map((slot) => {
             const mine = docsFor(slot);
             const key = `${slot.category}/${slot.type}`;
+            const inputId = `doc-${slot.key}`;
+            const slotErr = errors[`doc-${slot.key}`];
+            const isUploading = uploading === key;
+            const tag = tagFor(slot);
+            const hint = `${slot.note} · PDF / JPG / PNG · max 5MB`;
+            const mandatory = slot.required || (!!slot.experiencedOnly && experienced) || (!!slot.needsSalaryAccount && !salaryNotCreated);
             return (
-              <div className="obw-f wide" key={key}>
-                <label>{slot.label}</label>
-                {mine.length > 0 && mine.map((d: any) => (
-                  <div className="obw-doc" style={{ marginBottom: 8 }} key={d.id}>
-                    <span className="doc-ic"><Icon name="check" size={15} /></span>
-                    <div className="doc-n"><b>{d.name}</b><span>Uploaded {fmtDate(d.createdAt)}</span></div>
-                    <span className="doc-del" onClick={() => remove(d.id)}><Icon name="trash" size={14} /></span>
-                  </div>
-                ))}
+              <div className="obw-f wide" key={slot.key}>
+                <label>
+                  {slot.label}
+                  {mandatory && <span className="req">*</span>}
+                  <span
+                    style={{
+                      marginLeft: 6, fontSize: 8.5, fontWeight: 800, letterSpacing: '.06em', textTransform: 'uppercase',
+                      borderRadius: 4, padding: '1.5px 5px',
+                      color: tag.tone === 'req' ? '#92400e' : '#6b7a75',
+                      background: tag.tone === 'req' ? '#fef3c7' : '#eef2f0',
+                    }}
+                  >
+                    {tag.text}
+                  </span>
+                </label>
                 <input
                   type="file"
                   accept=".pdf,.jpg,.jpeg,.png"
                   style={{ display: 'none' }}
-                  id={`doc-${key}`}
-                  onChange={(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) upload(f, slot); (e.target as HTMLInputElement).value = ''; }}
+                  id={inputId}
+                  onChange={(e) => {
+                    const f = (e.target as HTMLInputElement).files?.[0];
+                    if (f) upload(f, slot);
+                    (e.target as HTMLInputElement).value = '';
+                  }}
                 />
-                <label className="obw-upload" htmlFor={`doc-${key}`} style={uploading === key ? { opacity: 0.6, pointerEvents: 'none' } : undefined}>
-                  <span className="up-ic"><Icon name="upload" size={15} /></span>
-                  <div><b>{uploading === key ? 'Uploading…' : 'Click to upload'}</b><span>{slot.note} · PDF / JPG / PNG · max 5MB</span></div>
-                </label>
+                {mine.length > 0 ? (
+                  // Uploaded → file name + View / Replace / Remove only (BUG_460)
+                  mine.map((d) => (
+                    <div className="obw-doc" key={d.id || `${key}-${d.name}`} style={{ marginBottom: 6 }}>
+                      <span className="doc-ic"><Icon name="check" size={15} /></span>
+                      <div className="doc-n">
+                        <b>{d.name || slot.label}</b>
+                        <span>Uploaded {fmtDate(d.createdAt || d.uploadedAt)}</span>
+                      </div>
+                      <div className="row g8" style={{ flex: 'none', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11 }} onClick={() => openDocument(d)}>
+                          <Icon name="eye" size={13} /> View
+                        </button>
+                        <label
+                          className="obw-btn ghost"
+                          htmlFor={inputId}
+                          style={{ height: 28, padding: '0 8px', fontSize: 11, cursor: isUploading ? 'wait' : 'pointer', opacity: isUploading ? 0.6 : 1, pointerEvents: isUploading ? 'none' : undefined }}
+                        >
+                          <Icon name="upload" size={13} /> {isUploading ? 'Uploading…' : 'Replace'}
+                        </label>
+                        <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11, color: 'var(--red)' }} onClick={() => remove(String(d.id), String(d.name || slot.label))}>
+                          <Icon name="trash" size={13} /> Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <label
+                    className="obw-upload"
+                    htmlFor={inputId}
+                    style={isUploading ? { opacity: 0.6, pointerEvents: 'none' } : undefined}
+                  >
+                    <span className="up-ic"><Icon name="upload" size={15} /></span>
+                    <div><b>{isUploading ? 'Uploading…' : 'Click to upload'}</b><span>{hint}</span></div>
+                  </label>
+                )}
+                {slotErr ? <span className="obw-err">{slotErr}</span> : mine.length > 0 ? <span className="obw-hint">{hint}</span> : null}
               </div>
             );
           })}

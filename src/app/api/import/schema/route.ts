@@ -97,12 +97,23 @@ export async function GET(req: NextRequest) {
 
     // ── Employee Settings overrides (profile_fields — mandatory / visible) ──
     // The Configuration page stores ProfileField rows keyed by field LABEL
-    // under EmployeeModuleSetting 'profile_fields'. Labels that match a
-    // registry field toggle its mandatory flag; hidden labels are dropped.
-    const overrides: Record<string, { req?: boolean; vis?: boolean; lock?: boolean }> = {};
+    // under EmployeeModuleSetting 'profile_fields'.
+    //
+    // BUG_397 — the overrides drive the HR BULK IMPORT, so they are applied
+    // ONLY to HR-owned registry fields (the ones HR enters in Add Employee):
+    //   • employee-owned fields (DOB, gender, bank, PAN, emergency…) keep the
+    //     registry defaults — their "mandatory" belongs to onboarding, not to
+    //     the HR file (defaults mark Gender / Date of Birth / Bank Name /
+    //     Reporting Manager / Grade as M, which made every HR-template row fail);
+    //   • a row that is system-locked, or staged outside "At Creation (HR)"
+    //     (During Onboarding / Before Confirmation / Optional), is NOT an
+    //     at-creation requirement — its req override is ignored so the import
+    //     never demands a field the Configuration says HR fills later;
+    //   • visibility still hides the field from the import when vis = false.
+    const overrides: Record<string, { req?: boolean; vis?: boolean; lock?: boolean; stage?: string }> = {};
     try {
       const rules = await getEmpModuleRules(db, tenantId);
-      const pf = rules?.profileFields as { sections?: Record<string, { n: string; req?: boolean; vis?: boolean; lock?: boolean }[]> } | undefined;
+      const pf = rules?.profileFields as { sections?: Record<string, { n: string; req?: boolean; vis?: boolean; lock?: boolean; stage?: string }[]> } | undefined;
       if (pf?.sections) {
         for (const rows of Object.values(pf.sections)) {
           for (const row of rows || []) {
@@ -112,15 +123,16 @@ export async function GET(req: NextRequest) {
       }
     } catch { /* config optional — base registry stands */ }
 
-    // Merge overrides over the base registry
+    // Merge overrides over the base registry (HR-owned fields only)
     const sections: ImportSection[] = BASE_SECTIONS.map((s) => ({
       title: s.title,
       fields: s.fields
         .map((f): ImportField & { enabled?: boolean } => {
-          const o = overrides[f.label];
+          const o = f.owner === 'hr' ? overrides[f.label] : undefined;
           if (!o) return { ...f, enabled: true };
           const out: ImportField & { enabled?: boolean } = { ...f, enabled: true };
-          if (!o.lock && o.req !== undefined) out.req = !!o.req;
+          const atCreation = !o.lock && (!o.stage || o.stage === 'At Creation (HR)');
+          if (atCreation && o.req !== undefined) out.req = !!o.req;
           if (o.vis === false) out.enabled = false;
           return out;
         })

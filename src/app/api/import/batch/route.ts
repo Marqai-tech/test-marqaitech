@@ -109,7 +109,18 @@ export async function GET(req: NextRequest) {
         `${b.id} ${b.file} ${b.by}`.toLowerCase().includes(q)
       );
     }
-    const list = batches.slice(0, limit);
+    // BUG_399/402 — "Invites" counts REAL sends only: when a batch carries its
+    // invitation rows, derive the number from the ones the provider actually
+    // delivered (sandbox / failed sends were never real sends). Older records
+    // without the per-invitation detail keep their stored counter.
+    const list = batches.slice(0, limit).map((b) => {
+      const inv = b.invitations;
+      if (Array.isArray(inv) && inv.length) {
+        const delivered = inv.filter((i) => (i as { status?: string } | null)?.status === 'Sent').length;
+        return { ...b, invites: delivered };
+      }
+      return b;
+    });
 
     return NextResponse.json({ imports: list, total: batches.length }, { headers: corsHeaders() });
   } catch (error: unknown) {

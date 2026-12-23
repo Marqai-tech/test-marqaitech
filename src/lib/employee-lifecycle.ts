@@ -67,7 +67,12 @@ export const SECTION_STATUS_LABELS: Record<SectionStatus, string> = {
   resubmitted: 'Resubmitted',
 };
 
-// ─── §5.2 The 13 onboarding profile sections ────────────────────────────
+// ─── §5.2 The onboarding profile sections ──────────────────────────────
+// BUG_365/474: Health, Nominees and Statutory were removed from the wizard
+// (BUG_361/362/363) — they must not be listed here either, otherwise every
+// denominator built from this list (HR tracker, section verification) counts
+// sections a joiner can never fill. Ghost EmployeeProfileSection rows for the
+// removed keys are simply ignored by every reader (they are not in this list).
 export const PROFILE_SECTIONS: { key: string; name: string }[] = [
   { key: 'overview', name: 'Overview' },
   { key: 'personal', name: 'Personal Details' },
@@ -75,12 +80,9 @@ export const PROFILE_SECTIONS: { key: string; name: string }[] = [
   { key: 'employment', name: 'Employment' },
   { key: 'bank', name: 'Bank Details' },
   { key: 'emergency', name: 'Emergency Contact' },
-  { key: 'health', name: 'Health' },
   // BUG_353: Family and Nominees are separate sections (each with its own
   // form in the onboarding wizard) — previously folded into Health.
   { key: 'family', name: 'Family' },
-  { key: 'nominees', name: 'Nominees' },
-  { key: 'statutory', name: 'Statutory' },
   { key: 'overseas', name: 'Overseas' },
   { key: 'experience', name: 'Experience' },
   { key: 'documents', name: 'Documents' },
@@ -143,6 +145,12 @@ export function hashFileBuffer(buf: Buffer): string {
  *
  * needs_correction can also branch from submitted_for_verification or
  * verification_in_progress.
+ *
+ * BUG_431/462: after HR returns a section the joiner fixes it and clicks
+ * Submit again — needs_correction and resubmitted can go DIRECTLY to
+ * submitted_for_verification (previously only → resubmitted /
+ * verification_in_progress, so the final submit failed with "Invalid lifecycle
+ * transition" and the joiner was locked out of the wizard forever).
  */
 const ALLOWED_TRANSITIONS: Record<LifecycleStatus, LifecycleStatus[]> = {
   draft: ['pending_joining'],
@@ -155,8 +163,8 @@ const ALLOWED_TRANSITIONS: Record<LifecycleStatus, LifecycleStatus[]> = {
   profile_in_progress: ['submitted_for_verification', 'needs_correction', 'active'],
   submitted_for_verification: ['verification_in_progress', 'needs_correction', 'active'],
   verification_in_progress: ['needs_correction', 'pending_approval', 'resubmitted', 'active'],
-  needs_correction: ['resubmitted', 'profile_in_progress', 'active'],
-  resubmitted: ['verification_in_progress', 'needs_correction', 'active'],
+  needs_correction: ['resubmitted', 'submitted_for_verification', 'profile_in_progress', 'active'],
+  resubmitted: ['submitted_for_verification', 'verification_in_progress', 'needs_correction', 'active'],
   pending_approval: ['active', 'needs_correction'],
   active: ['exited'],
   exited: [],
