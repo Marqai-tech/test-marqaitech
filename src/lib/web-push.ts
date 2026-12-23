@@ -69,9 +69,13 @@ export interface NewMessagePushPayload {
   title: string;
   body: string;
   conversationId: string;
-  /** Deep link into the conversation, e.g. /collaboration/chat?conversation=<id>. */
+  /** Sender's Employee.id — drives the per-sender Action-Center tag + deep link. */
+  senderId?: string;
+  /** true when THIS recipient was @-mentioned (Windows shows the alert flag). */
+  mentioned?: boolean;
+  /** Deep link into the conversation, e.g. /collaboration/chat?conversation=<id>&userId=<senderId>. */
   url: string;
-  /** System-notification tag — identical tags collapse/dedupe per conversation. */
+  /** System-notification tag — identical tags collapse/dedupe per sender. */
   tag?: string;
 }
 
@@ -193,30 +197,56 @@ export async function sendIncomingCallPush(params: {
 }
 
 /**
- * Fire the new-message push for a chat conversation. Recipients that hold a
- * live socket (their Employee.id appears in `onlineIds`) are SKIPPED — they
- * already got the message in-app; only likely-offline members get notified.
- * When `onlineIds` is null/undefined (presence service unreachable) every
- * recipient is pushed — harmless duplicates are deduped by the sw tag.
- * TTL 3600 so a notification arriving while the phone is offline still
- * clicks through to the conversation when the user comes back.
+ * Fire the new-message push for a chat conversation (Issue 6 — Windows
+ * desktop notification "You got a HRMS message" when the recipient has the
+ * app/tab closed or is not actively viewing that conversation).
+ *
+ * GATING
+ *   - `viewerIds` (people with a socket INSIDE conv_<id> — chat actually open)
+ *     wins; `onlineIds` (any live socket) is the fallback when the viewer
+ *     probe is unavailable. "Busy" recipients already got the message
+ *     in-app, so they are skipped.
+ *   - `mentionedIds` are ALWAYS pushed (Issue 1 priority — an @mention must
+ *     reach the user even if they are viewing a different conversation).
+ *   - When both probes are unavailable (presence service unreachable) every
+ *     recipient is pushed — harmless duplicates are deduped by the SW tag.
+ *
+ * TTL 60 + urgency 'high' per the Issue 6 spec: the toast must surface
+ * immediately while the user is away, and expire quickly after.
  */
 export async function sendMessagePush(params: {
   db: PushDb;
   recipientIds: string[];
-  /** Employee.ids currently holding a live socket; null = presence unknown. */
+  /** Employee.ids actively VIEWING the conversation (chat open in a tab). */
+  viewerIds?: string[] | null;
+  /** Employee.ids holding any live socket; fallback when viewerIds is null. */
   onlineIds?: string[] | null;
+  /** Sender's Employee.id — drives the per-sender Action-Center tag. */
+  senderId?: string;
+  /** @-mentioned recipient ids — ALWAYS pushed, even when viewing. */
+  mentionedIds?: string[];
   title: string;
   body: string;
   url: string;
   conversationId: string;
   tag?: string;
 }): Promise<{ sent: number; pruned: number }> {
-  const { db, recipientIds, onlineIds, title, body, url, conversationId, tag } = params;
+  const {
+    db, recipientIds, viewerIds, onlineIds, senderId, mentionedIds,
+    title, body, url, conversationId, tag,
+  } = params;
   if (!Array.isArray(recipientIds) || recipientIds.length === 0) return { sent: 0, pruned: 0 };
 
-  const online = Array.isArray(onlineIds) ? new Set(onlineIds.map(String)) : null;
-  const targets = online ? recipientIds.filter((id) => !online.has(String(id))) : recipientIds;
+  // Active viewers win; live-socket holders are the fallback; null = unknown.
+  const busy =
+    Array.isArray(viewerIds) ? new Set(viewerIds.map(String))
+    : Array.isArray(onlineIds) ? new Set(onlineIds.map(String))
+    : null;
+  const mentioned = new Set((Array.isArray(mentionedIds) ? mentionedIds : []).map(String));
+
+  const targets = recipientIds.filter(
+    (id) => mentioned.has(String(id)) || !busy || !busy.has(String(id)),
+  );
   if (targets.length === 0) return { sent: 0, pruned: 0 };
 
   const payload: NewMessagePushPayload = {
@@ -225,7 +255,9 @@ export async function sendMessagePush(params: {
     body,
     conversationId,
     url,
+    ...(senderId ? { senderId: String(senderId) } : {}),
+    ...(mentioned.size > 0 ? { mentioned: true } : {}),
     ...(tag ? { tag } : {}),
   };
-  return deliverPush({ db, userIds: targets, payload, ttl: 3600 });
+  return deliverPush({ db, userIds: targets, payload, ttl: 60 });
 }

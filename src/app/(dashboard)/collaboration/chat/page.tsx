@@ -716,7 +716,10 @@ export default function ChatPage() {
       if (!data || data.type !== 'navigate-to-chat' || typeof data.url !== 'string' || !data.url.startsWith('/')) return;
       try {
         const target = new URL(data.url, window.location.origin);
-        const convId = target.searchParams.get('conversation') || target.searchParams.get('room');
+        const convId =
+          target.searchParams.get('conversation') ||
+          target.searchParams.get('conversationId') ||
+          target.searchParams.get('room');
         if (convId) {
           window.history.replaceState({}, '', `/collaboration/chat?conversation=${encodeURIComponent(convId)}`);
           void selectConversationRef.current(convId);
@@ -1054,12 +1057,25 @@ export default function ChatPage() {
     return () => clearInterval(interval);
   }, [realtime.isConnected, loadFeed]);
 
-  /* Deep link: /collaboration/chat?conversation=<id> (legacy ?room=) —
-     auto-selects after the first inbox load; URL cleaned via replaceState. */
+  /* Deep link: /collaboration/chat?conversation=<id> (spec ?conversationId=,
+     legacy ?room=, or ?userId=<senderId> from the Windows desktop push —
+     opens the DM with that sender when it exists in the inbox). Auto-
+     selects after the first inbox load; URL cleaned via replaceState. */
   useEffect(() => {
     if (!inboxLoaded || selectedIdRef.current) return;
     const params = new URLSearchParams(window.location.search);
-    const target = params.get('conversation') || params.get('room');
+    const userIdParam = params.get('userId');
+    const target =
+      params.get('conversation') ||
+      params.get('conversationId') ||
+      params.get('room') ||
+      (userIdParam
+        ? conversationsRef.current.find(
+            (c) =>
+              c.type === 'direct' &&
+              c.members.some((m) => String(m.userId) === String(userIdParam)),
+          )?.id || null
+        : null);
     if (!target) return;
     window.history.replaceState({}, '', window.location.pathname);
     queueMicrotask(() => { void selectConversationRef.current(target); });

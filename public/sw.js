@@ -161,7 +161,8 @@ const CALL_NOTIFICATION_TAG_PREFIX = 'incoming-call';
 // Mirrors RINGING_TTL_MS on the server (30s) — auto-dismiss so a missed call
 // does not linger on screen for hours.
 const CALL_RING_WINDOW_MS = 30_000;
-const NOTIFICATION_ICON = '/icons/icon-192x192.png';
+// Issue 6 spec icon — /logo192.png (Windows toast + Action Center)
+const NOTIFICATION_ICON = '/logo192.png';
 const NOTIFICATION_BADGE = '/icons/icon-192x192.png';
 
 /** Windows Action Center tag — per ROOM so a second call in the same room
@@ -283,19 +284,23 @@ self.addEventListener('push', (event) => {
   // ─── Issue 6 — incoming CHAT MESSAGE desktop notification ───
   // Delivered only to recipients who are NOT actively viewing the
   // conversation (the messages API subtracts the realtime service's
-  // room viewers / live sockets before firing this push). Title = sender
-  // display name; clicking it opens the sender's conversation directly.
+  // room viewers / live sockets before firing this push). Fixed spec title
+  // "You got a HRMS message" with "<Sender>: <text>" body; clicking it
+  // opens the sender's conversation directly.
+  // Fires with ZERO HRMS tabs open too — the SW itself shows the toast.
   if (data && data.type === 'new-message' && (data.conversationId || data.senderId)) {
     event.waitUntil((async () => {
-      const title = data.mentioned ? `${data.title || 'New message'} mentioned you` : (data.title || 'New message');
-      const body = (typeof data.body === 'string' && data.body.trim()) ? data.body.trim() : 'Sent you a message';
+      // Issue 6 spec — server sends the fixed title + "<Sender>: <text>" body.
+      const title = data.title || 'You got a HRMS message';
+      let body = (typeof data.body === 'string' && data.body.trim()) ? data.body.trim() : 'Sent you a message';
+      if (data.mentioned) body = `${body} (@mentioned you)`;
       await self.registration.showNotification(title, {
         body,
         icon: NOTIFICATION_ICON,
         badge: NOTIFICATION_BADGE,
-        // Windows Action Center groups per SENDER (spec tag chat-msg-<senderId>)
+        // Windows Action Center groups per SENDER (spec tag hrms-chat-<senderId>)
         // — a burst from one person replaces the previous banner.
-        tag: data.tag || `chat-msg-${data.senderId || data.conversationId || 'unknown'}`,
+        tag: data.tag || `hrms-chat-${data.senderId || data.conversationId || 'unknown'}`,
         renotify: true,
         data,
         // A message is not as demanding as a ringing call — auto-dismiss.

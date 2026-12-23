@@ -391,11 +391,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // or fully offline — gets the push. Falls back to presence-based
     // gating when the viewer probe is unavailable, and to push-everyone
     // when presence is unknown (duplicates are deduped by the SW tag).
+    // @-mentioned recipients (Issue 1) are ALWAYS pushed — priority alert.
     const senderName = getEmployeeDisplayName(employee);
-    const preview =
+    // Spec payload — Windows Action Center shows:
+    //   title: "You got a HRMS message"
+    //   body:  "<Sender Full Name>: <Message Text>" | "<Sender Full Name> sent an attachment"
+    const pushBody =
       message.messageType === 'file' || message.messageType === 'image'
-        ? `📎 ${message.fileName || 'Attachment'}`
-        : truncateSafely(content, 120) || 'New message';
+        ? `${senderName} sent an attachment`
+        : `${senderName}: ${truncateSafely(content, 120) || 'New message'}`;
     const viewerIds = await getRoomViewerIds(id);
     const onlineIds = viewerIds === null ? await getOnlineEmployeeIds() : null;
     void sendMessagePush({
@@ -408,15 +412,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           : {}),
       senderId: String(employee.id),
       mentionedIds: mentionedUserIds,
-      title: senderName || 'New message',
-      body: preview,
+      title: 'You got a HRMS message',
+      body: pushBody,
       // Deep link into THIS conversation; `userId` names the sender so the
       // chat page can highlight them on arrival (notification click).
       url: `/collaboration/chat?conversation=${encodeURIComponent(id)}&userId=${encodeURIComponent(String(employee.id))}`,
       conversationId: id,
-      // Spec tag — per SENDER so a burst from one person replaces the
-      // previous banner instead of stacking.
-      tag: `chat-msg-${String(employee.id)}`,
+      // Spec tag — hrms-chat-<senderId> so a burst from one person replaces
+      // the previous banner instead of stacking.
+      tag: `hrms-chat-${String(employee.id)}`,
     }).catch(() => null);
 
     return NextResponse.json({ message: dto }, { status: 201 });
