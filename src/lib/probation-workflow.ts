@@ -183,15 +183,6 @@ export async function applyFinalProbationDecision(params: {
   }
 
   if (decision === 'confirm') {
-    await ensureDocumentWorkflowColumns(db);
-    const letter = confirmationLetterText(employee, effectiveDate);
-    letterEmailHtml = `<div style="white-space:pre-line;border:1px solid #ddd;padding:16px;margin-top:16px">${letter.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>`;
-    const { jsPDF } = await import('jspdf');
-    const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(11);
-    pdf.text(pdf.splitTextToSize(letter, 490), 52, 70);
-    const fileUrl = pdf.output('datauristring');
     // BUG_493 — confirmationMode 'manual' only gates WHO approves the
     // decision (the approval chain); once the authorized final decision is
     // submitted here, the status change always applies.
@@ -248,20 +239,37 @@ export async function applyFinalProbationDecision(params: {
       // Notice-period config is optional — confirmation proceeds without it.
       console.warn('[probation-workflow] notice period update skipped:', noticeErr instanceof Error ? noticeErr.message : noticeErr);
     }
-    letterDocument = await db.document.create({
-      data: {
-        employeeId,
-        name: `Confirmation Letter - ${new Date(effectiveDate).toLocaleDateString('en-CA')}.pdf`,
-        type: 'confirmation_letter',
-        category: 'lifecycle',
-        fileUrl,
-        description: `Automatically generated after probation confirmation. Payroll eligible from ${new Date(effectiveDate).toLocaleDateString('en-IN')}.`,
-        uploadedById: params.actorId,
-      },
-    });
-    data.confirmationLetter = letterDocument.id;
-    data.payrollEligible = true;
-    data.payrollEligibilityDate = effectiveDate;
+    // Letter generation is BEST-EFFORT: a PDF/storage failure must never
+    // block the confirmation itself (status, notice period, audits and the
+    // employee notification all apply above regardless).
+    try {
+      await ensureDocumentWorkflowColumns(db);
+      const letter = confirmationLetterText(employee, effectiveDate);
+      letterEmailHtml = `<div style="white-space:pre-line;border:1px solid #ddd;padding:16px;margin-top:16px">${letter.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>`;
+      const { jsPDF } = await import('jspdf');
+      const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(11);
+      pdf.text(pdf.splitTextToSize(letter, 490), 52, 70);
+      const fileUrl = pdf.output('datauristring');
+      letterDocument = await db.document.create({
+        data: {
+          employeeId,
+          name: `Confirmation Letter - ${new Date(effectiveDate).toLocaleDateString('en-CA')}.pdf`,
+          type: 'confirmation_letter',
+          category: 'lifecycle',
+          fileUrl,
+          description: `Automatically generated after probation confirmation. Payroll eligible from ${new Date(effectiveDate).toLocaleDateString('en-IN')}.`,
+          uploadedById: params.actorId,
+        },
+      });
+      data.confirmationLetter = letterDocument.id;
+      data.payrollEligible = true;
+      data.payrollEligibilityDate = effectiveDate;
+    } catch (letterErr) {
+      console.warn('[probation-workflow] confirmation letter generation failed (non-fatal):', letterErr instanceof Error ? letterErr.message : letterErr);
+      letterEmailHtml = '';
+    }
   } else if (decision === 'extend') {
     const months = Number(params.extensionPeriod || data.extensionPeriod || 0);
     data.extensionPeriod = months;
