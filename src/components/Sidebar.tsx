@@ -91,6 +91,30 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
   // on mount from the unified attendance requests API.
   const [badgeCounts, setBadgeCounts] = useState<Record<string, number>>({});
   const isApproverRole = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'].includes(userRole);
+
+  // ─── Dynamic "My Approvals" visibility (approval workflow assignment) ───
+  // The nav entry is shown only when the logged-in user is assigned as an
+  // approver in at least one active workflow (Employees > Approval Config) or
+  // holds an override role. Resolved from the lightweight approval-scopes
+  // endpoint; the page + inbox API enforce the same gate server-side.
+  // null = still resolving (keep the item visible to avoid flicker).
+  const [approverNavAllowed, setApproverNavAllowed] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = typeof window !== 'undefined' ? (localStorage.getItem('tb_token') || sessionStorage.getItem('tb_token')) : null;
+        if (!token) { if (!cancelled) setApproverNavAllowed(null); return; }
+        const res = await fetch('/api/employees/approval-scopes', {
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) { if (!cancelled) setApproverNavAllowed(null); return; }
+        const data = await res.json();
+        if (!cancelled) setApproverNavAllowed(data?.allowed === true);
+      } catch { /* non-fatal — nav entry stays visible, page/API still gate */ }
+    })();
+    return () => { cancelled = true; };
+  }, [userRole]);
   useEffect(() => {
     if (!isApproverRole) return; // badge only meaningful for approver roles
     let cancelled = false;
@@ -191,6 +215,11 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
             if (isSelfServiceRole(userRole) && !item.roles && !isSelfServicePathAllowed(item.href)) {
               return false;
             }
+            // 2b. Dynamic "My Approvals" gate — hidden unless the user is an
+            // approver in an active approval workflow (null = still loading).
+            if (itemPath === '/employees/my-approvals' && approverNavAllowed === false) {
+              return false;
+            }
             // 3. No moduleKey and no roles → default to admin-only for safety
             if (!item.moduleKey && !item.roles) {
               return effectiveRoles.some(r => ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(r));
@@ -216,7 +245,7 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
         }),
       }))
       .filter((section) => section.items.length > 0);
-  }, [userRole, tenantSlug, effectiveRoles, enabledModules, user, rbacPermissions, permissionsLoaded, bgvRestricted]);
+  }, [userRole, tenantSlug, effectiveRoles, enabledModules, user, rbacPermissions, permissionsLoaded, bgvRestricted, approverNavAllowed]);
 
   // Filter pinned items based on role (same logic as above)
   const visiblePinnedItems = useMemo(() => {

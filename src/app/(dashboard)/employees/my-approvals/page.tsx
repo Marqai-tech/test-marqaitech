@@ -77,6 +77,9 @@ export default function MyApprovalsPage() {
         if (!d || d.allowed !== true) { setAccess('restricted'); setLoading(false); return; }
         setAccess('allowed');
         const labels = (d.types || []).map((t: { label?: string }) => t.label).filter(Boolean) as string[];
+        // Probation rows can surface as 'Probation Confirmation' OR 'Probation
+        // Extension' — both belong to the probation_confirmation workflow.
+        if (labels.includes('Probation Confirmation') && !labels.includes('Probation Extension')) labels.push('Probation Extension');
         if (labels.length) setAssignedTypes(labels);
         const all: any[] = [];
         // Profile Update Requests — only the ones on MY current approval turn
@@ -220,37 +223,62 @@ export default function MyApprovalsPage() {
 
   const sel = rows.find(r => r.id === selId) || rows[0];
 
-  // BUG_408 — profile update requests are approved/rejected through
-  // PATCH /api/employees/update-requests/[id] { action, comments } (the route
-  // has no POST handler, so the previous POST call could never act on them).
-  const decide = async (item: { id?: string; apiType?: string; raw?: { id?: string } | null }, action: 'approve' | 'reject', comments: string) => {
+  // Decision routing — each lifecycle type has its own decision endpoint:
+  //   update-request → PATCH /api/employees/update-requests/[id] {action, comments}
+  //   probation      → PATCH /api/employees/probation/[id]          {action, comments}
+  //   transfer       → PATCH /api/employees/transfer                {transferId, action, rejectionReason}
+  //   termination    → PATCH /api/employees/termination/[id]        {action, rejectionReason}
+  //   resignation    → PATCH /api/employees/resignation/[id]        {action, comments}
+  // Multi-tier chains: the API returns status 'pending'/'pending_approval' +
+  // finalized:false when an intermediate tier approved — the row then moves to
+  // "Upcoming" (curLevel++) instead of leaving the queue.
+  const decide = async (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
+    const rid = String(item.raw?.id ?? item.id ?? '');
+    let url = '';
+    let body: Record<string, unknown> = {};
+    switch (item.apiType) {
+      case 'update-request':
+        url = `/api/employees/update-requests/${rid}`;
+        body = { action, comments };
+        break;
+      case 'probation':
+        url = `/api/employees/probation/${rid}`;
+        body = { action, comments };
+        break;
+      case 'transfer':
+        url = '/api/employees/transfer';
+        body = { transferId: rid, action, rejectionReason: action === 'reject' ? comments : undefined };
+        break;
+      case 'termination':
+        url = `/api/employees/termination/${rid}`;
+        body = { action, rejectionReason: action === 'reject' ? comments : undefined };
+        break;
+      case 'resignation':
+        url = `/api/employees/resignation/${rid}`;
+        body = { action, comments };
+        break;
+      default:
+        toast('Unknown request type', 'red');
+        return;
+    }
     try {
-      const apiMap: Record<string, string> = {
-        'update-request': `/api/employees/update-requests/${item.raw?.id ?? item.id ?? ''}`,
-        'probation': `/api/employees/probation`,
-        'transfer': `/api/employees/transfer`,
-        'termination': `/api/employees/termination`,
-        'resignation': `/api/employees/resignation`,
-      };
-      const url = apiMap[item.apiType ?? ''];
-      if (!url) { toast('Unknown request type', 'red'); return; }
-      const isUpdateRequest = item.apiType === 'update-request';
-      const res = await fetch(apiUrl(url), {
-        method: isUpdateRequest ? 'PATCH' : 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(isUpdateRequest ? { action, comments } : { id: item.raw?.id ?? item.id, action, comments }),
-      });
+      const res = await fetch(apiUrl(url), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(body) });
       const d = await res.json();
       if (d.error) { toast(d.error, 'red'); }
+      else if (d.status === 'pending' || d.status === 'pending_approval' || d.finalized === false) {
+        // Intermediate tier approved — the record advances to the next approver
+        toast(d.message || 'Approved — moved to the next approver', 'blue');
+        setItems(prev => prev.map(r => r.id === item.id ? { ...r, curLevel: Math.max(0, Number(r.curLevel ?? 0)) + 1 } : r));
+      }
       else {
         toast(`${item.id} ${action === 'approve' ? 'approved' : 'rejected'}`, action === 'approve' ? 'green' : 'blue');
-        setItems(items.filter(r => r.id !== item.id));
+        setItems(prev => prev.filter(r => r.id !== item.id));
       }
-    } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
+    } catch (e: unknown) { toast('Failed: ' + (e instanceof Error ? e.message : ''), 'red'); }
   };
 
-  const approve = (item: { id?: string; apiType?: string; raw?: { id?: string } | null }) => decide(item, 'approve', 'Approved');
-  const reject = (item: { id?: string; apiType?: string; raw?: { id?: string } | null }, comments: string) => decide(item, 'reject', comments);
+  const approve = (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }) => decide(item, 'approve', 'Approved');
+  const reject = (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }, comments: string) => decide(item, 'reject', comments);
 
   return (
     <div className="content-in">

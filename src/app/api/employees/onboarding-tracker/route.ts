@@ -334,8 +334,37 @@ export async function PATCH(request: Request) {
     const { transitionLifecycle, writeAuditLog } = await import('@/lib/employee-lifecycle');
 
     if (action === 'activate') {
-      // Direct activate — only for admin/HR (shortcut for seeded employees)
-      if (!['admin', 'hr_admin', 'hr_head', 'tenant_admin', 'super_admin'].includes(auth.role)) {
+      // ─── Dynamic approver gate (Employees > Approval Config) ───
+      // When HR configured an Employee Activation workflow, the resolved
+      // approvers of its tiers (or the super_admin/tenant_admin/ceo override
+      // audience) replace the static HR-role shortcut — assignment is per
+      // request type, exactly like termination / resignation / transfer.
+      let activationConfigured = false;
+      try {
+        const { loadActiveWorkflowTiers } = await import('@/lib/approvalScopes');
+        const { resolveTierApprovers } = await import('@/lib/approverResolve');
+        const wfTiers = await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, auth.tenantId, 'employee_activation');
+        if (wfTiers && wfTiers.length) {
+          activationConfigured = true;
+          const overrideAudience = ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role);
+          if (!overrideAudience) {
+            const allowedUserIds = new Set<string>();
+            for (const tier of wfTiers) {
+              try {
+                const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, tier, employeeId);
+                for (const uid of resolved.userIds || []) allowedUserIds.add(uid);
+              } catch { /* skip unresolvable tier */ }
+            }
+            if (!allowedUserIds.has(auth.userId)) {
+              return NextResponse.json({ error: 'Forbidden — you are not an assigned approver in the Employee Activation workflow. Ask HR to add you under Employees > Approval Config.' }, { status: 403, headers: corsHeaders() });
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[onboarding-tracker] activation workflow gate failed (non-fatal, legacy role path):', e);
+      }
+      // Legacy shortcut (no workflow configured) — only for admin/HR
+      if (!activationConfigured && !['admin', 'hr_admin', 'hr_head', 'tenant_admin', 'super_admin'].includes(auth.role)) {
         return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
       }
       // BUG_454 — an Active employee must have the mandatory Branch / Work

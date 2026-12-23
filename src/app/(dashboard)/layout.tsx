@@ -63,6 +63,26 @@ export default function DashboardLayout({
   const [explicitModuleKey, setExplicitModuleKey] = useState<string | null>(null);
   const userRole = navRoleOrLeastPrivilege(user?.role);
 
+  // ─── Dynamic "My Approvals" visibility (approval workflow assignment) ───
+  // Mirrors Sidebar.tsx: the nav entry is hidden when the logged-in user is
+  // not an approver in any active approval workflow. null = still resolving.
+  const [approverNavAllowed, setApproverNavAllowed] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (!token) { if (!cancelled) setApproverNavAllowed(null); return; }
+      try {
+        const res = await fetch('/api/employees/approval-scopes', {
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) { if (!cancelled) setApproverNavAllowed(null); return; }
+        const data = await res.json();
+        if (!cancelled) setApproverNavAllowed(data?.allowed === true);
+      } catch { /* non-fatal — the page + inbox API still gate server-side */ }
+    })();
+    return () => { cancelled = true; };
+  }, [token, userRole]);
+
   // Task 153 — footer is always [2 left] + raised CENTER AI button + [2 right]
   // so the AI Assistant dock button sits perfectly centered (PhonePe-style).
   const leftNavItems = useMemo(() => {
@@ -139,6 +159,11 @@ export default function DashboardLayout({
             const hasRole = effectiveRoles.some(r => item.roles!.includes(r));
             if (!hasRole) return false;
           }
+          // 2b. Dynamic "My Approvals" gate — hidden unless the user is an
+          // approver in an active approval workflow (null = still loading).
+          if ((item.href || '').split('?')[0] === '/employees/my-approvals' && approverNavAllowed === false) {
+            return false;
+          }
           // 3. No moduleKey and no roles → admin-only for safety
           if (!item.moduleKey && !item.roles) {
             return effectiveRoles.some(r => ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(r));
@@ -147,7 +172,7 @@ export default function DashboardLayout({
         }),
       }))
       .filter((section) => section.items.length > 0);
-  }, [userRole, effectiveRoles, user]);
+  }, [userRole, effectiveRoles, user, approverNavAllowed]);
 
   // Auto-detect current module from pathname
   // NOTE: item.href may contain a query string (e.g. '/recruitment?tab=jobs'),
