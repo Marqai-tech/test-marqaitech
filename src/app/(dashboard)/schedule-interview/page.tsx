@@ -140,9 +140,12 @@ export default function ScheduleInterviewPage() {
   const planRound = plan[autoRound - 1] || null;
   const roundType = planRound?.type || 'technical';
 
-  /* Same-date duplicate guard (server enforces too — mirror it here) */
+  /* Same-date duplicate guard (server enforces too — mirror it here).
+   * E2E fix: only ACTIVE interviews (scheduled/rescheduled) block the date —
+   * a COMPLETED earlier round must not stop "R1 morning, R2 afternoon" same-
+   * day scheduling, which the server-side guard already permits. */
   const sameDateInterview = selectedAppId && form.date
-    ? interviews.find(i => i.jobApplicationId === selectedAppId && i.status !== 'cancelled' && i.date?.slice(0, 10) === form.date)
+    ? interviews.find(i => i.jobApplicationId === selectedAppId && ['scheduled', 'rescheduled'].includes(i.status) && i.date?.slice(0, 10) === form.date)
     : null;
 
   /* Past-date guard */
@@ -208,7 +211,7 @@ export default function ScheduleInterviewPage() {
     }
     if (!form.date) { toast.error('Pick a date'); return; }
     if (pastDate) { toast.error('Interview date cannot be in the past'); return; }
-    if (sameDateInterview) { toast.error(`This candidate already has an interview on ${fmtDate(sameDateInterview.date)} — two interviews cannot share a date`); return; }
+    if (sameDateInterview) { toast.error(`This candidate already has an active interview on ${fmtDate(sameDateInterview.date)} — finish, cancel or reschedule it before booking another on that date`); return; }
     if (availableSelected.length === 0) { toast.error('Select at least one available panel member'); return; }
     setScheduling(true);
     try {
