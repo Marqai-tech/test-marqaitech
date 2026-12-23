@@ -249,6 +249,25 @@ export async function POST(request: Request) {
 
       const newVersion = (existing?.submissionVersion || 0) + 1;
 
+      // LIVE BUG (joiner stuck at final submit): only the DRAFT branch moved
+      // the lifecycle forward. A joiner who fills every section and clicks
+      // "Save & Continue" (action: 'submit') straight through NEVER passes
+      // through profile_in_progress — the final /submit then fails with
+      // "Invalid lifecycle transition: invitation_sent →
+      // submitted_for_verification" and the joiner is stuck forever. Move
+      // the lifecycle forward on submit too, exactly like the draft branch.
+      if (employee.lifecycleStatus === 'pending_joining' || employee.lifecycleStatus === 'invitation_sent' || !employee.lifecycleStatus) {
+        try {
+          await transitionLifecycle(db, employee.id, 'profile_in_progress', {
+            actorUserId: auth.userId,
+            actorName: `${employee.firstName} ${employee.lastName}`,
+            reason: 'Employee submitted an onboarding section',
+          });
+        } catch {
+          // Non-fatal — the section itself was validated and will be saved.
+        }
+      }
+
       await db.employeeProfileSection.upsert({
         where: { employeeId_sectionKey: { employeeId: employee.id, sectionKey } },
         create: {

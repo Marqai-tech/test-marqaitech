@@ -124,7 +124,37 @@ export async function GET(request: Request) {
     });
     const queryMs = Date.now() - tQ;
 
-    const formattedRoles = roles.map((role) => ({
+    // LIVE FIX (role dropdown duplicates): the same role can exist BOTH as a
+    // global row (tenantId null) and as a tenant-specific copy — and repeated
+    // seed/repair runs can leave same-key rows. Every role dropdown in the UI
+    // (Add Employee, Tenant Management RBAC, user assignment) reads this one
+    // endpoint, so de-duplicate HERE: one role per lowercase key (tenant
+    // copies win over global ones), then one per lowercase display name.
+    const seenKey = new Map<string, number>();
+    roles.forEach((r, idx) => {
+      const k = String(r.key || '').trim().toLowerCase();
+      if (!k) return;
+      const prev = seenKey.get(k);
+      if (prev === undefined) { seenKey.set(k, idx); return; }
+      // Prefer the tenant-specific row (tenantId set) over the global copy.
+      const prevRole = roles[prev];
+      if (r.tenantId && !prevRole.tenantId) seenKey.set(k, idx);
+    });
+    const byKeyDeduped = roles.filter((r, idx) => {
+      const k = String(r.key || '').trim().toLowerCase();
+      if (!k) return true;
+      return seenKey.get(k) === idx;
+    });
+    const seenName = new Set<string>();
+    const crossScopeDeduped = byKeyDeduped.filter((r) => {
+      const n = String(r.name || r.key || '').trim().toLowerCase();
+      if (!n) return true;
+      if (seenName.has(n)) return false;
+      seenName.add(n);
+      return true;
+    });
+
+    const formattedRoles = crossScopeDeduped.map((role) => ({
       id: role.id,
       name: role.name,
       key: role.key,

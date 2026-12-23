@@ -116,6 +116,15 @@ export default function CompleteProfilePage() {
         }
         const data = await res.json();
         if (cancelled) return;
+        // LIVE FIX ("complete-profile not showing / not moving forward"):
+        // an employee whose profile is ALREADY completed (or whose onboarding
+        // was submitted for verification) has no business filling this form
+        // again — the dashboard gate is released, so send them straight to
+        // the dashboard instead of a dead-end form.
+        if (data.profileCompleted === true && !cancelled) {
+          router.replace('/dashboard');
+          return;
+        }
         setEmployee(data.employee || null);
         const e = data.employee || {};
         setForm((f) => ({

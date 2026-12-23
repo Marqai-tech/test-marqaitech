@@ -673,8 +673,6 @@ export async function GET(request: Request) {
             department: { select: { id: true, name: true } },
             designation: { select: { id: true, title: true } },
             branch: { select: { id: true, name: true } },
-            // BUG_452 — Company / Legal Entity list column
-            company: { select: { id: true, name: true } },
             user: { select: { id: true, email: true, role: true } }, isManagement: true,
             reportingManager: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
             // Task 137 — spans only (stripped after experienceYears is computed)
@@ -686,6 +684,24 @@ export async function GET(request: Request) {
         }),
         queryDb.employee.count({ where }),
       ]);
+      // BUG_452 / live fix — Company / Legal Entity list column.
+      // Employee.companyId is a BARE string in the Prisma schema (no `company`
+      // relation), so a nested relation select throws "Unknown field `company`"
+      // and the whole list API 503s. Resolve the names with a second query and
+      // attach a { id, name } object — the exact shape the list column reads.
+      try {
+        const cIds = Array.from(new Set(employeesRaw.map((e: any) => e.companyId).filter(Boolean))) as string[];
+        if (cIds.length) {
+          const companyRows = await queryDb.company.findMany({
+            where: { id: { in: cIds } },
+            select: { id: true, name: true },
+          }).catch(() => [] as Array<{ id: string; name: string }>);
+          const cm = new Map(companyRows.map((c) => [c.id, c]));
+          for (const e of employeesRaw) {
+            (e as any).company = cm.get((e as any).companyId) || null;
+          }
+        }
+      } catch { /* company lookup must never break the list */ }
       // BUG_452 — grade is a raw (non-Prisma) column; merge it into the rows
       try {
         const gIds = employeesRaw.map((e: any) => e.id).filter(Boolean);

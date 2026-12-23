@@ -22,6 +22,7 @@ import { FiLock, FiEye, FiEyeOff, FiShield, FiCheckCircle } from 'react-icons/fi
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import '@/lib/token-storage';
+import { getToken } from '@/lib/token-storage';
 import { homeHrefForRole } from '@/lib/roleAccess';
 
 export default function SetNewPasswordPage() {
@@ -39,9 +40,14 @@ export default function SetNewPasswordPage() {
   const [done, setDone] = useState(false);
 
   // Auth gate — the employee just logged in, so a token must exist.
+  // FIX (live bug): the gate used to read `(window as any).getToken?.()` — a
+  // global that is NEVER assigned anywhere — so after a page refresh or a
+  // hard navigation the gate saw no token and bounced the joiner back to
+  // /login in a loop (login → set-new-password → login …). Read the real
+  // per-tab token from the token-storage module instead.
   useEffect(() => {
     let t: string | null = null;
-    try { t = (window as any).getToken?.() || null; } catch { /* ignore */ }
+    try { t = getToken(); } catch { /* ignore */ }
     if (!t && token) t = token;
     if (!t) {
       router.replace('/login');
@@ -75,7 +81,7 @@ export default function SetNewPasswordPage() {
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       try {
-        const t = (window as any).getToken?.();
+        const t = getToken();
         if (t) headers['Authorization'] = `Bearer ${t}`;
       } catch { /* ignore */ }
       const res = await fetch('/api/auth/change-password', {

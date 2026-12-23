@@ -72,6 +72,24 @@ export async function POST(request: Request) {
       }, { status: 400 });
     }
 
+    // LIVE BUG self-heal (joiners stuck before the section-submit fix):
+    // joiners whose sections were all submitted while the lifecycle was
+    // still invitation_sent / pending_joining could never complete this
+    // final step — "Invalid lifecycle transition". When every required
+    // section is already submitted, walk the lifecycle through
+    // profile_in_progress first so the transition below is always valid.
+    if (
+      employee.lifecycleStatus === 'invitation_sent' ||
+      employee.lifecycleStatus === 'pending_joining' ||
+      !employee.lifecycleStatus
+    ) {
+      await transitionLifecycle(db, employee.id, 'profile_in_progress', {
+        actorUserId: auth.userId,
+        actorName: `${employee.firstName} ${employee.lastName}`,
+        reason: 'Auto-advance: all required sections submitted (joiner recovery)',
+      });
+    }
+
     // Transition to submitted_for_verification
     await transitionLifecycle(db, employee.id, 'submitted_for_verification', {
       actorUserId: auth.userId,
