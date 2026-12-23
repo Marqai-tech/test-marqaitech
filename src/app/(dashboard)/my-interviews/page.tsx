@@ -119,6 +119,11 @@ export default function MyInterviewsPage() {
   const dayLabel = new Date(selectedDay).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
   const calendarHours = [9, 10, 11, 12, 13, 14];
 
+  // Offline interview support: readable mode + where to report for the day agenda.
+  const modeTxt = (i: MyInterview) => i.mode === 'onsite'
+    ? (i.location ? `In-Person · ${i.location}` : 'In-Person')
+    : i.mode === 'phone' ? 'Phone call' : 'Video';
+
   /* Respond (accept/decline) — reschedule requests go through the request-time page */
   const respond = async (interviewId: string, action: 'accept' | 'decline', reason?: string) => {
     if (action === 'decline' && !(reason || '').trim()) { toast.error('A reason is required when declining'); return; }
@@ -195,10 +200,10 @@ export default function MyInterviewsPage() {
                 const events = dayInterviews.filter(i => Number((i.time || '09:00').split(':')[0]) === hour);
                 return <div className="calcell" key={hour}>{events.map(i => {
                   const me = myRow(i);
-                  return <div className="cal-event" key={i.id}>
+                  return <div className={`cal-event ${i.mode === 'onsite' ? 'amber' : ''}`} key={i.id}>
                     <b>{fmtTime(i.time)} · {i.candidateName} — {i.type} R{i.round}</b>
-                    <small>{i.jobTitle} · {i.mode || 'Video'} · {i.duration || 60} min · You {me?.confirmationStatus || '—'}</small>
-                    <div className="calendar-actions">{canPage('view') && <button onClick={() => router.push(`/interviews/candidate/${i.jobApplicationId}`)}>View profile</button>}{i.meetingUrl && <a href={i.meetingUrl} target="_blank" rel="noreferrer">Join interview</a>}</div>
+                    <small>{i.jobTitle} · {modeTxt(i)} · {i.duration || 60} min · You {me?.confirmationStatus || '—'}</small>
+                    <div className="calendar-actions">{canPage('view') && <button onClick={() => router.push(`/interviews/candidate/${i.jobApplicationId}`)}>View profile</button>}{i.meetingUrl && <a href={i.meetingUrl} target="_blank" rel="noreferrer">Join interview</a>}{!i.meetingUrl && i.mode === 'onsite' && i.location && <span className="locnote">Report at: {i.location}</span>}{!i.meetingUrl && i.mode === 'phone' && <span className="locnote">Phone the candidate</span>}</div>
                   </div>;
                 })}</div>;
               })}</div>

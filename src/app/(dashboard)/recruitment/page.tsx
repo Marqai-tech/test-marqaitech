@@ -40,6 +40,7 @@ import {
   FiUserCheck,
   FiXCircle,
   FiClock,
+  FiVideo,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { validateEmail, validatePhone, phoneInputFilter } from '@/lib/validators';
@@ -1294,7 +1295,9 @@ export default function RecruitmentPage() {
   const [modalDepartments, setModalDepartments] = useState<Array<{ id: string; name: string; companyName?: string }>>([]);
   const [modalDepartmentsLoaded, setModalDepartmentsLoaded] = useState(false);
   const [interviewForm, setInterviewForm] = useState({
-    type: 'technical', date: '', time: '10:00', duration: 60, location: '', meetingUrl: '',
+    type: 'technical', date: '', time: '10:00', duration: 60,
+    // Offline interview support: 'online' (video) | 'onsite' (in-person) | 'phone'.
+    mode: 'online', location: '', meetingUrl: '', instructions: '',
   });
   const [panelMembers, setPanelMembers] = useState<Array<{id: string; userId: string; name: string; email: string; designation: string; department: string; role: string; availability: string; reason: string; conflictTime: string}>>([]);
   const [selectedPanelIds, setSelectedPanelIds] = useState<string[]>([]); // user IDs
@@ -1311,6 +1314,12 @@ export default function RecruitmentPage() {
     if (selectedDate < today) { toast.error('Interview date cannot be in the past'); return; }
     if (!scheduleAppDept) { toast.error('Please select a department'); return; }
     if (selectedPanelIds.length === 0) { toast.error('Select at least one panel member'); return; }
+    // Offline interview support: an in-person interview must tell the panel
+    // and the candidate exactly where to report — location is mandatory.
+    if (interviewForm.mode === 'onsite' && !interviewForm.location.trim()) {
+      toast.error('Location is required for an offline (in-person) interview — add the office/room details');
+      return;
+    }
     // Task 167: BLOCK Busy/On Leave from being selected (not just warn)
     const unavailableMembers = selectedPanelIds.filter(uid => {
       const m = panelMembers.find(p => p.userId === uid);
@@ -1329,11 +1338,15 @@ export default function RecruitmentPage() {
         body: JSON.stringify({
           jobApplicationId: scheduleAppId,
           type: interviewForm.type,
+          // Offline interview support: forward the chosen mode so the server,
+          // emails, and candidate portal all treat it as in-person/phone.
+          mode: interviewForm.mode,
           date: interviewForm.date,
           time: interviewForm.time,
           duration: Number(interviewForm.duration) || 60,
-          location: interviewForm.location || undefined,
-          meetingUrl: interviewForm.meetingUrl || undefined,
+          location: interviewForm.location.trim() || undefined,
+          meetingUrl: interviewForm.meetingUrl.trim() || undefined,
+          instructions: interviewForm.instructions.trim() || undefined,
           panelMemberIds: selectedPanelIds, // send user IDs, not emails
         }),
       });
@@ -1343,7 +1356,7 @@ export default function RecruitmentPage() {
       setScheduleAppId(null);
       setSelectedPanelIds([]);
       setPanelMembers([]);
-      setInterviewForm({ type: 'technical', date: '', time: '10:00', duration: 60, location: '', meetingUrl: '' });
+      setInterviewForm({ type: 'technical', date: '', time: '10:00', duration: 60, mode: 'online', location: '', meetingUrl: '', instructions: '' });
       fetchData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to schedule interview');
@@ -3767,12 +3780,41 @@ export default function RecruitmentPage() {
             <div className="p-5 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-thb-text-secondary mb-1">Interview Type *</label>
-                <select value={interviewForm.type} onChange={(e) => setInterviewForm({ ...interviewForm, type: e.target.value })} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm">
+                <select value={interviewForm.type} onChange={(e) => {
+                  const t = e.target.value;
+                  // "Panel Interview (Offline)" implies an in-person interview —
+                  // flip the mode selector automatically so the required
+                  // Location field lights up.
+                  setInterviewForm(prev => ({ ...prev, type: t, mode: t === 'offline_panel' ? 'onsite' : prev.mode }));
+                }} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm">
                   <option value="technical">Technical Interview</option>
                   <option value="hr">HR Interview</option>
                   <option value="ai">AI Interview</option>
                   <option value="offline_panel">Panel Interview (Offline)</option>
                 </select>
+              </div>
+              {/* Offline interview support: explicit Online / Offline / Phone picker */}
+              <div>
+                <label className="block text-xs font-medium text-thb-text-secondary mb-1">Interview Mode *</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {([
+                    { value: 'online', label: 'Online', sub: 'Video call', icon: <FiVideo className="w-4 h-4" /> },
+                    { value: 'onsite', label: 'Offline', sub: 'In-person', icon: <FiMapPin className="w-4 h-4" /> },
+                    { value: 'phone', label: 'Phone', sub: 'Phone call', icon: <FiPhone className="w-4 h-4" /> },
+                  ] as const).map((m) => (
+                    <button
+                      type="button"
+                      key={m.value}
+                      onClick={() => setInterviewForm(prev => ({ ...prev, mode: m.value }))}
+                      className={`flex flex-col items-center gap-0.5 px-2 py-2.5 rounded-lg border text-sm transition ${interviewForm.mode === m.value ? 'border-green-500 bg-green-50 text-green-700 ring-1 ring-green-200' : 'border-thb-border text-thb-text-secondary hover:bg-slate-50'}`}
+                      aria-pressed={interviewForm.mode === m.value}
+                    >
+                      {m.icon}
+                      <span className="font-medium text-xs">{m.label}</span>
+                      <span className="text-[10px] text-thb-text-muted">{m.sub}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -3784,19 +3826,45 @@ export default function RecruitmentPage() {
                   <input type="time" value={interviewForm.time} onChange={(e) => setInterviewForm({ ...interviewForm, time: e.target.value })} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className={interviewForm.mode === 'onsite' ? 'grid grid-cols-2 gap-3' : ''}>
                 <div>
                   <label className="block text-xs font-medium text-thb-text-secondary mb-1">Duration (mins)</label>
                   <input type="number" value={interviewForm.duration} onChange={(e) => setInterviewForm({ ...interviewForm, duration: Number(e.target.value) })} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-thb-text-secondary mb-1">Location</label>
-                  <input value={interviewForm.location} onChange={(e) => setInterviewForm({ ...interviewForm, location: e.target.value })} placeholder="e.g. Conference Room A" className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
-                </div>
+                {interviewForm.mode === 'onsite' && (
+                  <div>
+                    <label className="block text-xs font-medium text-thb-text-secondary mb-1">Location *</label>
+                    <input value={interviewForm.location} onChange={(e) => setInterviewForm(prev => ({ ...prev, location: e.target.value }))} placeholder="e.g. Head Office — Conference Room A, 4th Floor" className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
+                    <p className="text-[11px] text-thb-text-muted mt-1">Where the panel and candidate will report.</p>
+                  </div>
+                )}
               </div>
+              {interviewForm.mode === 'online' && (
+                <div>
+                  <label className="block text-xs font-medium text-thb-text-secondary mb-1">Meeting Link</label>
+                  <input value={interviewForm.meetingUrl} onChange={(e) => setInterviewForm(prev => ({ ...prev, meetingUrl: e.target.value }))} placeholder="e.g. https://meet.google.com/..." className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
+                  <p className="text-[11px] text-thb-text-muted mt-1">Paste the video-call link — the candidate receives it after every panel member accepts.</p>
+                </div>
+              )}
+              {interviewForm.mode === 'onsite' && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-800">
+                  <span className="font-semibold">Offline interview:</span> panel members and the candidate will be told to report at the location above. Add reporting details in Instructions below.
+                </div>
+              )}
+              {interviewForm.mode === 'phone' && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-800">
+                  <span className="font-semibold">Phone interview:</span> the interviewer calls the candidate on their registered mobile number — no link or location needed.
+                </div>
+              )}
               <div>
-                <label className="block text-xs font-medium text-thb-text-secondary mb-1">Meeting Link (optional)</label>
-                <input value={interviewForm.meetingUrl} onChange={(e) => setInterviewForm({ ...interviewForm, meetingUrl: e.target.value })} placeholder="e.g. https://meet.google.com/..." className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
+                <label className="block text-xs font-medium text-thb-text-secondary mb-1">Instructions for the candidate (optional)</label>
+                <textarea
+                  rows={2}
+                  value={interviewForm.instructions}
+                  onChange={(e) => setInterviewForm(prev => ({ ...prev, instructions: e.target.value }))}
+                  placeholder={interviewForm.mode === 'onsite' ? 'e.g. Report at reception 10 minutes early; carry a government ID and a printed resume' : 'e.g. Join 5 minutes early; keep your resume handy'}
+                  className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm resize-none"
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium text-thb-text-secondary mb-1">Department (panel members will be drawn from this department) *</label>

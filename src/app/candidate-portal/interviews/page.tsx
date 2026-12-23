@@ -131,6 +131,16 @@ export default function CandidateInterviewsPage() {
                   <span className="px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600">
                     {roundLabel(interview)}
                   </span>
+                  {/* Offline interview support: how this interview will take place */}
+                  {interview.mode && (
+                    <span className={`px-3 py-1 rounded-full text-xs font-medium ${
+                      interview.mode === 'onsite' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
+                      interview.mode === 'phone' ? 'bg-slate-100 text-slate-600 border border-slate-200' :
+                      'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    }`}>
+                      {interview.mode === 'onsite' ? 'In-Person Interview' : interview.mode === 'phone' ? 'Phone Interview' : 'Video Interview'}
+                    </span>
+                  )}
                 </div>
 
                 <h3 className="text-lg font-semibold text-slate-900 mb-3">{interview.jobTitle || 'Position'}</h3>
@@ -144,7 +154,7 @@ export default function CandidateInterviewsPage() {
                     <FiClock className="w-4 h-4" />
                     <span>{interview.time || 'TBD'} ({interview.duration || 60} min)</span>
                   </div>
-                  {interview.location && (
+                  {interview.location && interview.mode !== 'onsite' && (
                     <div className="flex items-center gap-2 text-slate-600">
                       <FiMapPin className="w-4 h-4" />
                       <span>{interview.location}</span>
@@ -153,10 +163,33 @@ export default function CandidateInterviewsPage() {
                   {interview.meetingUrl && (
                     <div className="flex items-center gap-2 text-slate-600">
                       <FiVideo className="w-4 h-4" />
-                      <a href={interview.meetingUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{interview.meetingUrl}</a>
+                      <a href={interview.meetingUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">Join video interview</a>
                     </div>
                   )}
                 </div>
+
+                {/* Offline interview support: prominent "where to report" card */}
+                {interview.mode === 'onsite' && interview.location && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 mb-4 flex items-start gap-3">
+                    <FiMapPin className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-amber-900">In-person interview — where to report</p>
+                      <p className="text-sm text-amber-800 mt-0.5">{interview.location}</p>
+                      <p className="text-xs text-amber-700 mt-1">Please arrive 10 minutes early and carry a government ID.</p>
+                    </div>
+                  </div>
+                )}
+
+                {/* Offline interview support: phone-call note */}
+                {interview.mode === 'phone' && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 flex items-start gap-3">
+                    <FiUser className="w-5 h-5 text-slate-500 mt-0.5 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-800">Phone interview</p>
+                      <p className="text-sm text-slate-600 mt-0.5">The interviewer will call you on your registered mobile number at the scheduled time. Keep your phone reachable.</p>
+                    </div>
+                  </div>
+                )}
 
                 {interview.instructions && (
                   <div className="bg-blue-50 rounded-lg p-3 mb-4 text-sm text-slate-600">

@@ -58,7 +58,7 @@ export async function POST(req: NextRequest) {
         // 1. Reminders 24h before
         try {
           const upcoming24h = await db.$queryRawUnsafe(
-            `SELECT i."id", i."date", i."time", i."type", i."location", i."meetingUrl",
+            `SELECT i."id", i."date", i."time", i."type", i."location", i."meetingUrl", i."mode",
                     i."confirmationDeadline", i."feedbackDeadline",
                     ja."candidateName", ja."candidateEmail",
                     jp."title" AS "jobTitle"
@@ -93,7 +93,10 @@ export async function POST(req: NextRequest) {
                     Job_Title: interview.jobTitle || 'a position',
                     Interview_Date: interview.time || 'TBD',
                     Interview_Time: interview.time || 'TBD',
-                    Interview_Mode: interview.location || interview.meetingUrl || 'TBD',
+                    // Offline interview support: mode-aware label (In-Person shows where to report)
+                    Interview_Mode: interview.mode === 'onsite'
+                      ? `In-Person — ${interview.location || 'office (details in My Interviews)'}`
+                      : interview.mode === 'phone' ? 'Phone call' : interview.meetingUrl || 'TBD',
                   },
                   entity: { type: 'interview', id: interview.id, link: '/my-interviews' },
                 });
@@ -113,7 +116,10 @@ export async function POST(req: NextRequest) {
                     Job_Title: interview.jobTitle || 'a position',
                     Interview_Date: interview.date ? new Date(interview.date).toLocaleDateString() : 'TBD',
                     Interview_Time: interview.time || 'TBD',
-                    Interview_Mode: interview.location || interview.meetingUrl || 'TBD',
+                    // Offline interview support: mode-aware label for the candidate
+                    Interview_Mode: interview.mode === 'onsite'
+                      ? `In-Person — ${interview.location || 'the office (details in your portal)'}`
+                      : interview.mode === 'phone' ? 'Phone call — keep your mobile reachable' : interview.meetingUrl || 'TBD',
                   },
                   entity: { type: 'interview', id: interview.id, link: '/careers' },
                   suppressInApp: true,
@@ -132,7 +138,7 @@ export async function POST(req: NextRequest) {
         if (timings.lastHourReminderEnabled) {
         try {
           const upcoming1h = await db.$queryRawUnsafe(
-            `SELECT i."id", i."date", i."time", i."type", i."location", i."meetingUrl",
+            `SELECT i."id", i."date", i."time", i."type", i."location", i."meetingUrl", i."mode",
                     ja."candidateName"
              FROM "Interview" i
              LEFT JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
@@ -161,7 +167,10 @@ export async function POST(req: NextRequest) {
                     Job_Title: 'Interview',
                     Interview_Date: 'Today',
                     Interview_Time: interview.time || 'TBD',
-                    Interview_Mode: 'Starting in 1 hour',
+                    // Offline interview support: 1h reminder tells the panel where to report
+                    Interview_Mode: interview.mode === 'onsite'
+                      ? `Starting in 1 hour — report at ${interview.location || 'the office'}`
+                      : 'Starting in 1 hour',
                   },
                   entity: { type: 'interview', id: interview.id, link: '/my-interviews' },
                 });

@@ -259,8 +259,8 @@ export default function InterviewManagementPage() {
                     </span>
                   </div>
                   <div className="scheduled-card-meta">
-                    <span>{i.type} · Round {i.round}{i.planTotal ? ` of ${i.planTotal}` : ''}</span>
-                    <span>{accepted} panel accepted{pending ? ` · ${pending} awaiting` : ''}</span>
+                    <span>{i.type} · Round {i.round}{i.planTotal ? ` of ${i.planTotal}` : ''}{i.mode === 'onsite' ? ' · In-Person' : i.mode === 'phone' ? ' · Phone' : ''}</span>
+                    <span>{accepted} panel accepted{pending ? ` · ${pending} awaiting` : ''}{i.mode === 'onsite' ? (i.location ? ` · ${i.location}` : ' · location TBD') : ''}{i.mode === 'phone' ? ' · call the candidate' : ''}</span>
                   </div>
                   <div className="scheduled-card-actions">
                     {canPage('view') && <button className="scheduled-view" onClick={() => openProfile(i.jobApplicationId)}>View profile <span aria-hidden="true">↗</span></button>}

@@ -465,6 +465,26 @@ export async function POST(req: NextRequest) {
     const validTypes = ['ai', 'technical', 'hr', 'offline_panel'];
     const interviewType = validTypes.includes(type) ? type : 'technical';
 
+    // ─── Offline interview support: normalise + validate the interview mode ───
+    // 'online' (video) | 'onsite' (offline, in-person) | 'phone'.
+    // Legacy callers that never sent a mode (old recruitment modal) are
+    // migrated by inference: type=offline_panel or a location with no meeting
+    // link → on-site; anything else → online.
+    const validModes = ['online', 'onsite', 'phone'];
+    let interviewMode: string;
+    if (validModes.includes(mode)) {
+      interviewMode = mode;
+    } else if (type === 'offline_panel' || (location && !meetingUrl)) {
+      interviewMode = 'onsite';
+    } else {
+      interviewMode = 'online';
+    }
+    // An offline (in-person) interview must tell the panel AND the candidate
+    // exactly where to report — location is mandatory.
+    if (interviewMode === 'onsite' && !location) {
+      return NextResponse.json({ error: 'Location is required for an offline (in-person) interview — please provide the office/room details.' }, { status: 400, headers: corsHeaders() });
+    }
+
     // Phase 8 fix: Validate duration (must be positive, max 480 min = 8 hours)
     const durationNum = Number(duration) || 60;
     if (durationNum < 5 || durationNum > 480) {
@@ -589,7 +609,7 @@ export async function POST(req: NextRequest) {
         interviewId, jobApplicationId, interviewType,
         new Date(date), time || null, duration || null,
         location || null, meetingUrl || null, interviewerStr || null,
-        computedRound, mode || 'online',
+        computedRound, interviewMode,
         confirmationDeadline ? new Date(confirmationDeadline) : null,
         feedbackDeadline ? new Date(feedbackDeadline) : null,
         instructions || null, evaluationAreas || null,
@@ -731,7 +751,15 @@ export async function POST(req: NextRequest) {
               Job_Title: jobTitle,
               Interview_Date: dateStr,
               Interview_Time: timeStr,
-              Interview_Mode: location ? `Offline — ${location}` : meetingUrl ? `Online — ${meetingUrl}` : 'TBD',
+              // Offline interview support: derive the label from the STORED mode
+              // (previously guessed from location/link presence).
+              Interview_Mode: interviewMode === 'onsite'
+                ? `Offline (In-Person) — ${location || 'Office (details in My Interviews)'}`
+                : interviewMode === 'phone'
+                ? 'Phone Call — call the candidate on their registered mobile number'
+                : meetingUrl ? `Online — ${meetingUrl}` : 'Online — link TBD',
+              Interview_Location: location || '',
+              Instructions: instructions || '',
               Interviewer_Name: typeLabel,
             },
             entity: { type: 'interview', id: interviewId, link: '/my-interviews' },
@@ -758,6 +786,7 @@ export async function POST(req: NextRequest) {
       jobApplicationId,
       type: interviewType,
       date, time, duration, location, meetingUrl,
+      mode: interviewMode,
       panelMembers: panelMembers,
       status: 'scheduled',
       // FIX: surface the computed round so the client can render the correct
@@ -828,7 +857,7 @@ export async function PATCH(req: NextRequest) {
       if (!HR_ROLES.includes((decoded.role as string) || '')) {
         return NextResponse.json({ error: 'Only HR/Admin can reschedule interviews' }, { status: 403, headers: corsHeaders() });
       }
-      const { newDate, newTime, newDuration } = body;
+      const { newDate, newTime, newDuration, newMode, newLocation, newMeetingUrl } = body;
       if (!newDate) return NextResponse.json({ error: 'newDate is required for reschedule' }, { status: 400, headers: corsHeaders() });
 
       // Past date validation
@@ -837,9 +866,42 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: 'Cannot reschedule to a past date' }, { status: 400, headers: corsHeaders() });
       }
 
+      // ─── Offline interview support: optional mode change while rescheduling ───
+      // When HR switches an interview to on-site ('onsite'), a location (new
+      // or the existing one) is mandatory and any stale meeting link is
+      // cleared. Switching to online/phone clears the location unless a new
+      // one is explicitly provided.
+      const modeChange = newMode && ['online', 'onsite', 'phone'].includes(newMode) ? newMode : null;
+      if (modeChange === 'onsite') {
+        let existingLocation = '';
+        try {
+          const curRows = await db.$queryRawUnsafe(
+            `SELECT "location" FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+          ) as any[];
+          existingLocation = String(curRows[0]?.location || '');
+        } catch {}
+        if (!(newLocation || existingLocation)) {
+          return NextResponse.json({ error: 'Location is required for an offline (in-person) interview — please provide the office/room details.' }, { status: 400, headers: corsHeaders() });
+        }
+      }
+
       await db.$executeRawUnsafe(
-        `UPDATE "Interview" SET "date" = $1, "time" = $2, "duration" = $3, "status" = 'rescheduled', "updatedAt" = NOW() WHERE "id" = $4`,
+        `UPDATE "Interview" SET
+           "date" = $1, "time" = $2, "duration" = $3, "status" = 'rescheduled',
+           "mode" = COALESCE($5, "mode"),
+           "location" = CASE
+             WHEN $5::text IS NULL THEN COALESCE($6, "location")
+             WHEN $5::text = 'onsite' THEN COALESCE($6, "location")
+             ELSE COALESCE($6, NULL)
+           END,
+           "meetingUrl" = CASE
+             WHEN $5::text = 'onsite' THEN NULL
+             ELSE COALESCE($7, "meetingUrl")
+           END,
+           "updatedAt" = NOW()
+         WHERE "id" = $4`,
         new Date(newDate), newTime || null, newDuration ? Number(newDuration) : null, id,
+        modeChange, newLocation || null, newMeetingUrl || null,
       );
 
       // Reset all panel member confirmations to pending

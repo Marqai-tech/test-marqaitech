@@ -91,6 +91,9 @@
 .interview-mock.route-content{margin-left:0!important;max-width:none!important;width:100%;padding:26px 32px 52px}
 .interview-mock .calendar-actions{display:flex;gap:6px;margin-top:5px}
 .interview-mock .calendar-actions button,.interview-mock .calendar-actions a{border:1px solid #cfe6d9;background:#f4fbf7;color:var(--green);padding:4px 6px;border-radius:6px;font-size:8px;font-weight:800;cursor:pointer}
+/* Offline interview support: "report at" note inside a calendar event (in-person / phone) */
+.interview-mock .calendar-actions .locnote{display:inline-flex;align-items:center;color:#7b5a20;background:#fff8e9;border:1px solid #ecd9a8;padding:4px 8px;border-radius:6px;font-size:8px;font-weight:800}
+.recruitment-interview .calendar-actions .locnote{font-size:12px;padding:7px 9px}
 @media(max-width:1120px){.interview-mock .board{grid-template-columns:repeat(2,minmax(170px,1fr))}.interview-mock .attentiongrid{grid-template-columns:1fr}.interview-mock .weekstrip{grid-template-columns:repeat(4,1fr)}}
 @media(max-width:700px){.interview-mock.route-content{margin:0!important;padding:16px 12px}.interview-mock .board{grid-template-columns:1fr}.interview-mock .weekstrip{grid-template-columns:repeat(4,1fr)}.interview-mock .calendargrid{grid-template-columns:45px 1fr}.interview-mock .head{flex-direction:column}.interview-mock .tabs{width:100%}.interview-mock .tabs a{flex:1;text-align:center}.interview-mock .metrics{grid-template-columns:repeat(2,1fr)}.interview-mock .actioncard .buttons{flex-wrap:wrap}}
 .interview-mock.fullmain h1{font-size:24px;letter-spacing:-.6px;color:var(--ink);font-weight:800;margin:0 0 4px}

@@ -134,7 +134,7 @@ export async function POST(
 
     // Fetch interview + candidate details for notifications
     const interviewRows = await db.$queryRawUnsafe(
-      `SELECT i."date", i."time", i."type", i."duration", i."location", i."meetingUrl", i."round", ja."candidateName", ja."candidateEmail", jp."title" AS "jobTitle"
+      `SELECT i."date", i."time", i."type", i."duration", i."location", i."meetingUrl", i."mode", i."instructions", i."round", ja."candidateName", ja."candidateEmail", jp."title" AS "jobTitle"
        FROM "Interview" i
        JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
        LEFT JOIN "JobPosting" jp ON jp."id" = ja."jobPostingId"
@@ -159,7 +159,14 @@ export async function POST(
           : interview.type === 'ai' ? 'AI Interview' : 'Panel Interview';
         const round = Number(interview.round || 1);
         const roundLabel = round > 1 ? ` (Round ${round})` : '';
-        const modeLabel = interview.location ? `Offline — ${interview.location}` : interview.meetingUrl ? `Online — ${interview.meetingUrl}` : 'TBD';
+        // Offline interview support: derive the label from the STORED mode —
+        // an on-site interview tells the candidate WHERE to report; a phone
+        // interview says they will be called; online shares the join link.
+        const modeLabel = interview.mode === 'onsite'
+          ? `Offline (In-Person) — ${interview.location || 'Office (see your candidate portal for details)'}`
+          : interview.mode === 'phone'
+          ? 'Phone Call — you will be called on your registered mobile number'
+          : interview.meetingUrl ? `Online — ${interview.meetingUrl}` : 'Online — the link is available in your candidate portal';
         // Template-driven confirmation email (Notification Center; admin-editable).
         // The helper internally falls back to tenant SMTP on failure.
         const result = await sendConfiguredEmail({
@@ -169,7 +176,7 @@ export async function POST(
           toName: interview.candidateName || undefined,
           vars: {
             Decision: `confirmed${roundLabel} — action required`,
-            Reason: `All ${totalMembers} interviewer${totalMembers > 1 ? 's have' : ' has'} accepted your ${interview.jobTitle || 'interview'} interview (Type: ${typeLabel}). You must ACCEPT this interview in your candidate portal to confirm your participation. If you do not accept in time, the interview will be automatically cancelled. You will also receive daily reminders until you accept.`,
+            Reason: `All ${totalMembers} interviewer${totalMembers > 1 ? 's have' : ' has'} accepted your ${interview.jobTitle || 'interview'} interview (Type: ${typeLabel}). You must ACCEPT this interview in your candidate portal to confirm your participation. If you do not accept in time, the interview will be automatically cancelled. You will also receive daily reminders until you accept.${interview.instructions ? ` Instructions: ${interview.instructions}` : ''}`,
             Job_Title: interview.jobTitle || 'interview',
             Interview_Date: dateStr,
             Interview_Time: interview.time || 'TBD',
