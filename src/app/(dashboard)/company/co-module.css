@@ -173,9 +173,9 @@
 
 /* ── quick actions ── */
 .co-qa { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.co-qa button { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 12px 8px; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
-.co-qa button:hover { border-color: #86efac; background: var(--green-50); color: var(--green-d); }
-.co-qa button .qi { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--qbg); color: var(--qc); }
+.co-qa button, .co-qa a { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 12px 8px; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--ink-2); text-decoration: none; }
+.co-qa button:hover, .co-qa a:hover { border-color: #86efac; background: var(--green-50); color: var(--green-d); }
+.co-qa button .qi, .co-qa a .qi { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--qbg); color: var(--qc); }
 
 /* ── form primitives ── */
 .co-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
