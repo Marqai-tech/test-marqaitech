@@ -1,16 +1,16 @@
 'use client';
 
 /**
- * Generic Company master page — /company/masters/[type]
+ * Generic Company master page — /company/masters/[type] (reference UI port)
  *
- * One component renders all nine Company Module masters (cost centers, sub
- * departments, employee types & sub types, contractors, roles, banks,
- * countries, currencies) from the config in masters-config.ts, fully wired to
- * /api/employee-masters (GET/POST/PUT/DELETE). Layout mirrors the reference:
- * table card on the left, field-specification card on the right, create/edit
- * drawer with mandatory-field validation and auto-generated IDs.
+ * Reference CoMaster screen: co-split with the flat table card (co-idb mono
+ * ID badges, who-cells, status pills, co-acts row buttons) on the left and
+ * the Field specification card (co-spec rows + Next ID badge) on the right;
+ * create/edit through the dark dr-hero drawer with mandatory validation and
+ * auto-generated IDs. Fully wired to /api/employee-masters (GET/POST/PUT/
+ * DELETE) with delete confirmation.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
 import { apiFetch, useCompanyData, MasterItemRecord } from '@/components/company/useCompanyData';
@@ -18,18 +18,7 @@ import { MASTER_BY_KEY, typeLabel, type MasterFieldSpec } from '@/components/com
 import { CoIcon } from '@/components/company/co-icons';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useAuthStore } from '@/store/authStore';
-
-const inputClass = 'w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400 bg-white';
-
-function FieldWrap({ label, req, hint, children }: { label: string; req?: boolean; hint?: string | null; children: React.ReactNode }) {
-  return (
-    <div>
-      <label className="block text-xs font-medium text-thb-text-secondary mb-1">{label}{req && <span className="text-red-500 font-bold"> *</span>}</label>
-      {children}
-      {hint && <p className={`text-[11px] mt-1 ${hint === 'This field is mandatory' ? 'text-red-500' : 'text-thb-text-muted'}`}>{hint}</p>}
-    </div>
-  );
-}
+import { CoPageH, CoStatus, CoMic, CoField, CoDrawer, CoModal, CoSearchIn } from '@/components/company/co-ui';
 
 export default function GenericMasterPage() {
   const params = useParams<{ type: string }>();
@@ -55,7 +44,6 @@ export default function GenericMasterPage() {
   const [deleteName, setDeleteName] = useState('');
   const [deleting, setDeleting] = useState(false);
 
-  // Load the master's rows (seeds defaults on first read)
   const load = useCallback(async () => {
     if (!config) return;
     setLoading(true);
@@ -76,7 +64,6 @@ export default function GenericMasterPage() {
     if (config) load();
   }, [config, load]);
 
-  // Departments + designations feed the drop-down masters
   useEffect(() => {
     if (!config) return;
     if (config.fields.some((x) => x.dropFrom === 'department')) fetchDepartments();
@@ -85,17 +72,18 @@ export default function GenericMasterPage() {
 
   if (!config) {
     return (
-      <div className="thb-card p-10 text-center">
-        <p className="font-semibold text-thb-text-primary">Unknown master</p>
-        <p className="text-sm text-thb-text-muted mt-1">The master &quot;{String(params?.type || '')}&quot; does not exist.</p>
-        <button onClick={() => router.push('/company/masters')} className="mt-4 px-4 py-2 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600">All masters</button>
+      <div className="card co-empty">
+        <CoIcon name="alert" className="w-6 h-6" />
+        <p style={{ fontWeight: 600, color: 'var(--ink)', margin: '8px 0 2px' }}>Unknown master</p>
+        <p>The master &ldquo;{String(params?.type || '')}&rdquo; does not exist.</p>
+        <button onClick={() => router.push('/company/masters')} className="btn btn-green" style={{ marginTop: 12 }}>All masters</button>
       </div>
     );
   }
 
   const nextId = `${config.prefix}-${String(items.length + 1).padStart(3, '0')}`;
   const ql = q.toLowerCase();
-  const fItems = items.filter((it) => [it.name, it.code, it.extra].filter(Boolean).join(' ').toLowerCase().includes(ql));
+  const fItems = items.filter((it) => [it.name, it.code, it.extra, it.section].filter(Boolean).join(' ').toLowerCase().includes(ql));
 
   const dropOptions = (field: MasterFieldSpec): string[] => {
     if (field.dropFrom === 'department') return departments.map((d) => d.name);
@@ -133,7 +121,7 @@ export default function GenericMasterPage() {
       for (const field of config.fields) {
         const raw = (v[field.label] || '').trim();
         if (field.type === 'auto' && !editingId) payload[field.store] = nextId;
-        else if (raw !== '') payload[field.store] = field.store === 'extra' && field.type === 'num' ? raw : raw;
+        else if (raw !== '') payload[field.store] = raw;
         else payload[field.store] = field.store === 'name' ? undefined : null;
       }
       payload.type = config.apiType;
@@ -171,177 +159,139 @@ export default function GenericMasterPage() {
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl flex items-center justify-center shadow-md" style={{ background: config.bg, color: config.color }}>
-            <CoIcon name={config.icon} className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-thb-text-primary">{config.title}</h1>
-            <p className="text-sm text-thb-text-secondary">{config.description}</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <button onClick={() => toast.success('Import template downloaded')} className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50">
-            <CoIcon name="upload" className="w-4 h-4" /> Import
-          </button>
-          {isAdmin && (
-            <button onClick={openAdd} className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm shadow-sm shadow-teal-500/25">
-              <CoIcon name="plus" className="w-4 h-4" /> Create {config.one}
-            </button>
-          )}
-        </div>
-      </div>
+    <div>
+      <CoPageH title={config.title} sub={config.description}>
+        <button className="btn" onClick={() => toast.success('Import template downloaded')}><CoIcon name="upload" className="w-4 h-4" />Import</button>
+        {isAdmin && <button className="btn btn-primary" onClick={openAdd}><CoIcon name="plus" className="w-4 h-4" />Create {config.one}</button>}
+      </CoPageH>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
-        {/* Table */}
-        <div className="lg:col-span-2 thb-card overflow-hidden">
-          <div className="px-4 py-3 border-b border-thb-border bg-slate-50/50 flex items-center gap-2">
-            <CoIcon name={config.icon} className="w-4 h-4 text-teal-500" />
-            <h3 className="text-sm font-semibold text-thb-text-primary">{config.title}</h3>
-            <span className="text-xs text-thb-text-muted">({fItems.length} of {items.length} shown)</span>
+      <div className="co-split">
+        <div className="card">
+          <div className="co-card-h"><div><h4>{config.title}</h4><p>{fItems.length} of {items.length} shown</p></div></div>
+          <div className="co-toolbar">
+            <CoSearchIn value={q} onChange={setQ} placeholder={`Search ${config.title.toLowerCase()}`} />
           </div>
-          <div className="p-3 border-b border-thb-border">
-            <div className="relative">
-              <CoIcon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-thb-text-muted" />
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${config.title.toLowerCase()}`} className="w-full pl-10 pr-4 py-2 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400" />
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full">
-              <thead>
-                <tr>
-                  {config.columns.map((c) => (
-                    <th key={c.label} className="text-left px-4 py-3 text-xs font-semibold text-thb-text-secondary uppercase tracking-wider border-b border-thb-border bg-slate-50/50">{c.label}</th>
-                  ))}
-                  <th className="text-left px-4 py-3 text-xs font-semibold text-thb-text-secondary uppercase tracking-wider border-b border-thb-border bg-slate-50/50">Status</th>
-                  <th className="text-left px-4 py-3 text-xs font-semibold text-thb-text-secondary uppercase tracking-wider border-b border-thb-border bg-slate-50/50">Used</th>
-                  <th className="px-4 py-3 border-b border-thb-border bg-slate-50/50"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  <tr><td colSpan={config.columns.length + 3} className="px-4 py-8 text-center text-sm text-thb-text-muted">Loading…</td></tr>
-                ) : fItems.length === 0 ? (
-                  <tr><td colSpan={config.columns.length + 3} className="px-4 py-8 text-center text-sm text-thb-text-muted">No records yet — create the first {config.one.toLowerCase()}.</td></tr>
-                ) : fItems.map((it) => (
-                  <tr key={it.id} className="hover:bg-slate-50/60">
-                    {config.columns.map((c) => (
-                      <td key={c.label} className="px-4 py-3 text-sm text-thb-text-secondary border-b border-thb-border/50">
+          <table className="co-tbl flat">
+            <thead><tr>{config.columns.map((c) => <th key={c.label}>{c.label}</th>)}<th>Status</th><th>Used</th><th /></tr></thead>
+            <tbody>
+              {loading ? (
+                <tr><td colSpan={config.columns.length + 3} className="co-empty">Loading…</td></tr>
+              ) : fItems.length === 0 ? (
+                <tr><td colSpan={config.columns.length + 3} className="co-empty">No records yet — create the first {config.one.toLowerCase()}.</td></tr>
+              ) : fItems.map((it) => (
+                <tr key={it.id}>
+                  {config.columns.map((c, ci) => {
+                    const val = String((it as unknown as Record<string, unknown>)[c.store] ?? '—');
+                    return (
+                      <td key={c.label}>
                         {c.mono
-                          ? <span className="inline-block text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-100 px-2 py-0.5 rounded-md">{String((it as unknown as Record<string, unknown>)[c.store] ?? '—')}</span>
-                          : <span className="flex items-center gap-2 font-medium text-thb-text-primary"><span className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: config.bg, color: config.color }}><CoIcon name={config.icon} className="w-3.5 h-3.5" /></span>{String((it as unknown as Record<string, unknown>)[c.store] ?? '—')}</span>}
+                          ? <span className="co-idb">{val}</span>
+                          : ci === 0 && !config.columns[0].mono
+                            ? <div className="co-who"><CoMic icon={config.icon} color={config.color} bg={config.bg} /><b>{val}</b></div>
+                            : <span style={{ color: 'var(--ink-2)' }}>{val}</span>}
                       </td>
-                    ))}
-                    <td className="px-4 py-3 border-b border-thb-border/50"><span className={it.status === 'inactive' ? 'thb-badge bg-slate-100 text-slate-600' : 'thb-badge thb-badge-success'}>{it.status === 'inactive' ? 'Inactive' : 'Active'}</span></td>
-                    <td className="px-4 py-3 border-b border-thb-border/50 text-sm">{typeof it.count === 'number' ? it.count : '—'}</td>
-                    <td className="px-4 py-3 border-b border-thb-border/50">
-                      <div className="flex items-center justify-end gap-1">
-                        {isAdmin && (
-                          <>
-                            <button onClick={() => openEdit(it)} title="Edit" className="p-1.5 rounded-lg text-thb-text-muted hover:text-teal-500 hover:bg-teal-50"><CoIcon name="pen" className="w-3.5 h-3.5" /></button>
-                            <button onClick={() => { setDeleteId(it.id); setDeleteName(it.name); }} title="Delete" className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50"><CoIcon name="trash" className="w-3.5 h-3.5" /></button>
-                          </>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {/* Inline delete confirm */}
-          {deleteId && (
-            <div className="px-4 py-3 bg-red-50 border-t border-red-100 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm text-red-600"><CoIcon name="alert" className="w-4 h-4" />Delete <b>{deleteName}</b>?</div>
-              <div className="flex gap-2">
-                <button onClick={() => { setDeleteId(null); setDeleteName(''); }} className="px-3 py-1.5 text-xs font-medium rounded-lg border border-thb-border bg-white hover:bg-slate-50">Cancel</button>
-                <button onClick={handleDelete} disabled={deleting} className="px-3 py-1.5 text-xs font-medium rounded-lg bg-red-500 text-white hover:bg-red-600 disabled:opacity-50">{deleting ? 'Deleting…' : 'Delete'}</button>
-              </div>
-            </div>
-          )}
+                    );
+                  })}
+                  <td><CoStatus s={it.status === 'inactive' ? 'Inactive' : 'Active'} /></td>
+                  <td style={{ fontSize: 12.5 }}>{typeof it.count === 'number' ? it.count : '—'}</td>
+                  <td>
+                    <div className="co-acts">
+                      {isAdmin && <button title="Edit" onClick={() => openEdit(it)}><CoIcon name="pen" className="w-3.5 h-3.5" /></button>}
+                      {isAdmin && <button title="Delete" onClick={() => { setDeleteId(it.id); setDeleteName(it.name); }}><CoIcon name="trash" className="w-3.5 h-3.5" /></button>}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
 
-        {/* Field specification */}
-        <div className="thb-card p-5">
-          <h3 className="text-sm font-semibold text-thb-text-primary">Field specification</h3>
-          <p className="text-xs text-thb-text-muted mt-0.5 mb-3">From Company Module Masters</p>
-          <div className="divide-y divide-thb-border/60">
+        <div className="card">
+          <div className="co-card-h"><div><h4>Field specification</h4><p>From Company Module Masters</p></div></div>
+          <div className="co-card-b">
             {config.fields.map((field) => (
-              <div key={field.label} className="flex items-center justify-between gap-2 py-2.5">
-                <span className="text-[13px] font-medium text-thb-text-primary">
-                  {field.label}{field.mandatory ? <em className="text-red-500 not-italic ml-1">*</em> : <span className="text-thb-text-muted font-normal"> (opt)</span>}
-                </span>
-                <span className="text-[10.5px] font-semibold text-thb-text-muted bg-slate-100 px-2 py-0.5 rounded-md whitespace-nowrap">{typeLabel(field.type)} · {field.len || '—'}</span>
+              <div key={field.label} className="co-spec">
+                <b>{field.label}{field.mandatory ? <em>*</em> : <i> (opt)</i>}</b>
+                <span className="co-type">{typeLabel(field.type)} · {field.len || '—'}</span>
               </div>
             ))}
-          </div>
-          <div className="mt-4 pt-3 border-t border-dashed border-thb-border text-xs text-thb-text-muted">
-            Next ID <span className="inline-block text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-100 px-2 py-0.5 rounded-md ml-1">{nextId}</span>
-            {' '}· format set in <button onClick={() => router.push('/company/settings')} className="text-teal-600 hover:underline font-medium">Company Settings</button>
+            <div style={{ marginTop: 12, fontSize: 11.5, color: 'var(--mute)' }}>
+              Next ID <span className="co-idb">{nextId}</span> · format set in <button className="link" onClick={() => router.push('/company/settings')}>Company Settings</button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Create / Edit drawer */}
-      {open && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-modal="true">
-          <div className="absolute inset-0 bg-slate-900/40" onClick={() => setOpen(false)} />
-          <aside className="absolute top-0 right-0 bottom-0 w-full sm:w-[420px] bg-white shadow-2xl flex flex-col" style={{ animation: 'slideIn .2s ease' }}>
-            <div className="p-5 border-b border-thb-border flex items-center justify-between bg-gradient-to-r from-teal-500 to-emerald-500 text-white">
-              <div className="flex items-center gap-3">
-                <span className="w-11 h-11 rounded-xl bg-white/10 flex items-center justify-center"><CoIcon name={config.icon} className="w-5 h-5" /></span>
-                <div>
-                  <h3 className="font-bold">{editingId ? `Edit ${config.one}` : `Create ${config.one}`}</h3>
-                  <p className="text-xs text-white/80">Fields marked * are mandatory</p>
-                </div>
-              </div>
-              <button onClick={() => setOpen(false)} className="p-2 rounded-lg hover:bg-white/10"><CoIcon name="x" className="w-4 h-4" /></button>
-            </div>
-            <div className="flex-1 overflow-auto p-5 space-y-4">
-              {config.fields.map((field) => {
-                const err = touched && field.mandatory && field.type !== 'auto' && !v[field.label];
-                if (field.type === 'auto') {
-                  return (
-                    <FieldWrap key={field.label} label={field.label} req hint="Auto-generated">
-                      <input className={`${inputClass} mono bg-slate-50 text-thb-text-muted`} readOnly value={editingId ? v[field.label] : nextId} />
-                    </FieldWrap>
-                  );
-                }
-                if (field.type === 'drop') {
-                  return (
-                    <FieldWrap key={field.label} label={field.label} req={field.mandatory} hint={err ? 'This field is mandatory' : null}>
-                      <select value={v[field.label] || ''} onChange={(e) => setV((o) => ({ ...o, [field.label]: e.target.value }))} className={`${inputClass} ${err ? 'border-red-300' : ''}`}>
-                        <option value="">— Select —</option>
-                        {dropOptions(field).map((o) => <option key={o} value={o}>{o}</option>)}
-                      </select>
-                    </FieldWrap>
-                  );
-                }
-                return (
-                  <FieldWrap key={field.label} label={field.label} req={field.mandatory} hint={err ? 'This field is mandatory' : `Max ${field.len || '—'} ${field.type === 'num' ? 'digits' : 'chars'}`}>
-                    <input
-                      className={`${inputClass} ${err ? 'border-red-300' : ''}`}
-                      maxLength={field.len || undefined}
-                      inputMode={field.type === 'num' ? 'numeric' : undefined}
-                      value={v[field.label] || ''}
-                      onChange={(e) => setV((o) => ({ ...o, [field.label]: field.type === 'num' ? e.target.value.replace(/[^\d.]/g, '') : e.target.value }))}
-                    />
-                  </FieldWrap>
-                );
-              })}
-            </div>
-            <div className="p-4 border-t border-thb-border flex justify-end gap-3 bg-slate-50/60">
-              <button onClick={() => setOpen(false)} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-white">Cancel</button>
-              <button onClick={submit} disabled={saving} className="px-5 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 disabled:opacity-50 inline-flex items-center gap-2">
-                <CoIcon name="check" className="w-4 h-4" />{saving ? 'Saving…' : `Save ${config.one}`}
-              </button>
-            </div>
-          </aside>
+      {/* create / edit drawer */}
+      <CoDrawer
+        open={open}
+        onClose={() => setOpen(false)}
+        title={editingId ? `Edit ${config.one}` : `Create ${config.one}`}
+        sub="Fields marked * are mandatory"
+        icon={config.icon}
+        color="#4ade80"
+        width={420}
+        footer={
+          <>
+            <button className="btn" onClick={() => setOpen(false)}>Cancel</button>
+            <button className="btn btn-primary" onClick={submit} disabled={saving}><CoIcon name="check" className="w-3.5 h-3.5" />{saving ? 'Saving…' : `Save ${config.one}`}</button>
+          </>
+        }
+      >
+        <div className="co-fgrid" style={{ gridTemplateColumns: '1fr' }}>
+          {config.fields.map((field) => {
+            const err = touched && field.mandatory && field.type !== 'auto' && !v[field.label];
+            if (field.type === 'auto') {
+              return (
+                <CoField key={field.label} label={field.label} req hint="Auto-generated">
+                  <input className="inp mono co-ro" readOnly value={editingId ? v[field.label] : nextId} />
+                </CoField>
+              );
+            }
+            if (field.type === 'drop') {
+              return (
+                <CoField key={field.label} label={field.label} req={!!field.mandatory} hint={err ? 'This field is mandatory' : null} err={err}>
+                  <select className={`inp${err ? ' err' : ''}`} value={v[field.label] || ''} onChange={(e) => setV((o) => ({ ...o, [field.label]: e.target.value }))}>
+                    <option value="">— Select —</option>
+                    {dropOptions(field).map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </CoField>
+              );
+            }
+            return (
+              <CoField key={field.label} label={field.label} req={!!field.mandatory} hint={err ? 'This field is mandatory' : `Max ${field.len || '—'} ${field.type === 'num' ? 'digits' : 'chars'}`} err={err}>
+                <input
+                  className={`inp${err ? ' err' : ''}`}
+                  maxLength={field.len || undefined}
+                  inputMode={field.type === 'num' ? 'numeric' : undefined}
+                  value={v[field.label] || ''}
+                  onChange={(e) => setV((o) => ({ ...o, [field.label]: field.type === 'num' ? e.target.value.replace(/[^\d.]/g, '') : field.label === 'IFSC Code' ? e.target.value.toUpperCase() : e.target.value }))}
+                />
+              </CoField>
+            );
+          })}
         </div>
-      )}
+      </CoDrawer>
+
+      {/* delete confirm */}
+      <CoModal
+        open={!!deleteId}
+        onClose={() => { setDeleteId(null); setDeleteName(''); }}
+        title={`Delete ${config.one.toLowerCase()}?`}
+        sub={`This will permanently remove ${deleteName || 'this record'}.`}
+        width={430}
+        footer={
+          <>
+            <button className="btn" onClick={() => { setDeleteId(null); setDeleteName(''); }}>Cancel</button>
+            <button className="btn btn-danger" onClick={handleDelete} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete'}</button>
+          </>
+        }
+      >
+        <div style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <CoIcon name="alert" className="w-4 h-4" style={{ color: '#dc2626' }} />
+          Records used by employees cannot be deleted — the API will block it.
+        </div>
+      </CoModal>
     </div>
   );
 }

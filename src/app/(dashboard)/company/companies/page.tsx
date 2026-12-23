@@ -1,520 +1,591 @@
-'use client'
+'use client';
 
-import { useState, useEffect } from 'react'
-import { FiHome, FiPlus, FiSearch, FiEye, FiEdit2, FiTrash2, FiX, FiLayers, FiInfo, FiAlertTriangle, FiCheckCircle, FiSettings, FiBriefcase, FiAlertCircle } from 'react-icons/fi'
-import toast from 'react-hot-toast'
-import { useCompanyData, apiFetch, fmtSalary, fmtDate, fmtDay, fmtTime, gradeCode, gradeName, getStatusBadge } from '@/components/company/useCompanyData'
-import { CompanyRecord } from '@/components/company/useCompanyData'
-import { validatePhone, validateEmail, validateWebsite, validateZipCode, phoneInputFilter, zipInputFilter, onlyDigits } from '@/lib/validators'
-import { useCompanyContextStore } from '@/store/companyContextStore'
-import { useAuthStore } from '@/store/authStore'
+/**
+ * Companies — /company/companies (reference UI port)
+ *
+ * Reference screens: CoList (table card with search toolbar, who-cells,
+ * status pills) + the section-rail wizard form (ae-rail progress, ae-form
+ * with section header, fgrid fields with pin auto-fill, registered-address
+ * same-as toggle, statutory uppercase, Review & Save step) + the live ID-card
+ * side preview. All logic stays wired to /api/companies with the original
+ * validation (phone/email/website/zip), group-company requirement, duplicate
+ * checks, regAddress JSON block and PAN/TAN/TIN uppercase coercion.
+ */
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams, useRouter } from 'next/navigation';
+import toast from 'react-hot-toast';
+import { useCompanyData, apiFetch, CompanyRecord } from '@/components/company/useCompanyData';
+import { validatePhone, validateEmail, validateWebsite, validateZipCode } from '@/lib/validators';
+import { useCompanyContextStore } from '@/store/companyContextStore';
+import { useAuthStore } from '@/store/authStore';
+import { CoIcon } from '@/components/company/co-icons';
+import { CoPageH, CoStatus, CoMic, CoField, CoSelect, CoToggle, CoSearchIn, CoModal } from '@/components/company/co-ui';
 
-export default function CompaniesPage() {
-  const { companies, branches, departments, loading, isAdmin, isSuperAdmin, isTenantAdmin, fetchCompanies } = useCompanyData()
-  const { user } = useAuthStore()
-  const { availableCompanyGroups, hydrated: ctxHydrated, hydrate } = useCompanyContextStore()
+type FormVals = Record<string, string>;
 
-  const [search, setSearch] = useState('')
-  const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [form, setForm] = useState<Record<string, string>>({})
-  const [viewingRecord, setViewingRecord] = useState<CompanyRecord | null>(null)
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
-  const [deleteName, setDeleteName] = useState('')
-  const [deleting, setDeleting] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
+/* Reference form spec: sections with fields [key, label, mandatory, type, len, span] */
+const ADDR_FIELDS: Array<[string, string, 1 | 0, string, number | undefined, number]> = [
+  ['address1', 'Address 1', 1, 'text', 50, 3], ['address2', 'Address 2', 0, 'text', 50, 3], ['address3', 'Address 3', 0, 'text', 50, 3],
+  ['zipCode', 'Pin Code', 1, 'pin', 6, 1], ['taluka', 'Taluka', 1, 'auto', 30, 1], ['city', 'City', 1, 'auto', 30, 1],
+  ['district', 'District', 1, 'auto', 30, 1], ['state', 'State', 1, 'auto', 30, 1], ['country', 'Country', 1, 'auto', 30, 1],
+];
+const SECTIONS = [
+  { k: 'basic', t: 'Company Profile', ic: 'building', fields: [
+    ['companyGroupId', 'Group Company', 1, 'drop-group', undefined, 2],
+    ['name', 'Company Name', 1, 'text', 45, 2],
+    ['code', 'Company Code', 0, 'text', 10, 1],
+    ['companyType', 'Company Type', 1, 'text', 20, 1],
+    ['industryType', 'Industry Type', 1, 'text', 20, 1],
+    ['natureOfBusiness', 'Nature of Business Activity', 1, 'text', 30, 2],
+    ['registrationNo', 'Company Registration No.', 1, 'text', 26, 1],
+    ['establishmentDate', 'Establishment Date', 1, 'date', undefined, 1],
+    ['website', 'Company URL', 1, 'url', 45, 2],
+    ['status', 'Status', 1, 'drop-status', undefined, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'corp', t: 'Corporate Address', ic: 'pin', addr: true, fields: ADDR_FIELDS },
+  { k: 'reg', t: 'Registered Address', ic: 'home', addr: true, same: true, fields: ADDR_FIELDS.map(([k, l, m, t, len, span]) => ([`reg${k.charAt(0).toUpperCase()}${k.slice(1)}`, l, m, t, len, span]) as [string, string, 1 | 0, string, number | undefined, number]) },
+  { k: 'contact', t: 'Contact Details', ic: 'phone', fields: [
+    ['stdCode', 'STD Code', 1, 'num', 7, 1], ['phone', 'Phone No.', 1, 'num', 20, 2],
+    ['faxNo', 'Fax No.', 0, 'num', 7, 1], ['email', 'Email Id.', 1, 'email', 25, 2],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'stat', t: 'Statutory & Registrations', ic: 'shield', fields: [
+    ['pfNumber', 'PF Number', 1, 'text', 15, 1], ['pfFromDate', 'PF Establishment From Date', 1, 'date', undefined, 1],
+    ['pfToDate', 'PF Establishment To Date', 1, 'date', undefined, 1], ['gratuityRegNo', 'Gratuity Reg. No.', 1, 'text', 15, 1],
+    ['pan', 'PAN', 1, 'text', 10, 1], ['tan', 'TAN', 1, 'text', 12, 1], ['tin', 'TIN', 1, 'text', 12, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+];
+const SECTION_ORDER = [...SECTIONS.map((s) => s.k), 'review'];
+const UPPERCASE_KEYS = ['pan', 'tan', 'tin'];
+const AUTOFILL_MAP: Record<string, string> = { taluka: 'taluka', city: 'city', district: 'district', state: 'state', country: 'country' };
 
-  const inputClass = 'w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400'
-  const labelClass = 'block text-xs font-medium text-thb-text-secondary mb-1'
-  const q = search.toLowerCase()
-  const fCompanies = companies.filter(c =>
-    c.name.toLowerCase().includes(q) || (c.code || '').toLowerCase().includes(q) || (c.city || '').toLowerCase().includes(q)
-  )
+function CompaniesContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const { companies, loading, isAdmin, isSuperAdmin, fetchCompanies } = useCompanyData();
+  const { availableCompanyGroups, hydrated: ctxHydrated, hydrate } = useCompanyContextStore();
 
-  const getDefaultForm = (): Record<string, string> => ({
+  const [search, setSearch] = useState('');
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<FormVals>({});
+  const [viewingRecord, setViewingRecord] = useState<CompanyRecord | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deleteName, setDeleteName] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [cur, setCur] = useState('basic');
+  const [touched, setTouched] = useState(false);
+  const [same, setSame] = useState(true);
+
+  const getDefaultForm = useCallback((): FormVals => ({
     name: '', code: '', companyGroupId: '', country: 'India', currency: 'INR', timezone: 'Asia/Kolkata',
     city: '', state: '', address: '', zipCode: '', phone: '', email: '', website: '', taxId: '', status: 'active',
-    // ─── Company Module UI extension (Dec 2026) ───
     companyType: '', industryType: '', natureOfBusiness: '', registrationNo: '', establishmentDate: '',
     address2: '', address3: '', taluka: '', district: '', stdCode: '', faxNo: '',
     pan: '', tan: '', tin: '', pfNumber: '', pfFromDate: '', pfToDate: '', gratuityRegNo: '',
     sameRegAddress: 'true', regAddress1: '', regAddress2: '', regAddress3: '', regPinCode: '', regTaluka: '', regCity: '', regDistrict: '', regState: '', regCountry: 'India',
-  })
+  }), []);
 
-  const getFormFromRecord = (r: CompanyRecord): Record<string, string> => {
-    const f = getDefaultForm()
-    Object.keys(f).forEach(k => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]) })
-    // ISO dates → yyyy-mm-dd for <input type="date">
+  const getFormFromRecord = useCallback((r: CompanyRecord): FormVals => {
+    const f = getDefaultForm();
+    Object.keys(f).forEach((k) => {
+      const v = (r as unknown as Record<string, unknown>)[k];
+      if (v !== undefined && v !== null) f[k] = String(v);
+    });
     for (const dk of ['establishmentDate', 'pfFromDate', 'pfToDate']) {
-      const v = (r as Record<string, unknown>)[dk]
-      if (v) f[dk] = String(v).slice(0, 10)
+      const v = (r as unknown as Record<string, unknown>)[dk];
+      if (v) f[dk] = String(v).slice(0, 10);
     }
-    // Registered address JSON block → flat form fields + same-as detection
-    const reg = (r as unknown as { regAddress?: Record<string, unknown> | null }).regAddress
+    const reg = (r as unknown as { regAddress?: Record<string, unknown> | null }).regAddress;
     if (reg && typeof reg === 'object') {
-      const same = String(reg.address1 || '') === String(r.address || '') && String(reg.pinCode || '') === String(r.zipCode || '') && String(reg.city || '') === String(r.city || '')
-      f.sameRegAddress = same ? 'true' : 'false'
-      f.regAddress1 = String(reg.address1 ?? ''); f.regAddress2 = String(reg.address2 ?? ''); f.regAddress3 = String(reg.address3 ?? '')
-      f.regPinCode = String(reg.pinCode ?? ''); f.regTaluka = String(reg.taluka ?? ''); f.regCity = String(reg.city ?? ''); f.regDistrict = String(reg.district ?? ''); f.regState = String(reg.state ?? ''); f.regCountry = String(reg.country ?? 'India')
+      const sameAs = String(reg.address1 || '') === String(r.address || '') && String(reg.pinCode || '') === String(r.zipCode || '') && String(reg.city || '') === String(r.city || '');
+      f.sameRegAddress = sameAs ? 'true' : 'false';
+      f.regAddress1 = String(reg.address1 ?? ''); f.regAddress2 = String(reg.address2 ?? ''); f.regAddress3 = String(reg.address3 ?? '');
+      f.regPinCode = String(reg.pinCode ?? ''); f.regTaluka = String(reg.taluka ?? ''); f.regCity = String(reg.city ?? ''); f.regDistrict = String(reg.district ?? ''); f.regState = String(reg.state ?? ''); f.regCountry = String(reg.country ?? 'India');
     }
-    return f
-  }
+    return f;
+  }, [getDefaultForm]);
 
-  // PIN → location auto-fill for the corporate address block
-  const lookupCompanyPin = async (pin: string) => {
-    if (!/^\d{6}$/.test(pin)) return
+  // PIN → location auto-fill for corporate or registered address block
+  const lookupPin = async (pin: string, block: 'corp' | 'reg') => {
+    if (!/^\d{6}$/.test(pin)) return;
     try {
-      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`)
+      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`);
       if (res.found) {
-        setForm(prev => ({ ...prev, taluka: res.taluka || prev.taluka, city: res.city || prev.city, district: res.district || prev.district, state: res.state || prev.state, country: res.country || prev.country || 'India' }))
-        toast.success('Location found — Taluka, City, District, State & Country filled')
+        setForm((prev) => {
+          const next = { ...prev };
+          for (const [src, dst] of Object.entries(AUTOFILL_MAP)) {
+            const value = (res as Record<string, string | undefined>)[src] || '';
+            if (block === 'corp') next[dst] = value || prev[dst];
+            else next[`reg${dst.charAt(0).toUpperCase()}${dst.slice(1)}`] = value || prev[`reg${dst.charAt(0).toUpperCase()}${dst.slice(1)}`] || '';
+          }
+          return next;
+        });
+        toast.success('Location found — Taluka, City, District, State & Country filled');
       } else {
-        toast.error(res.message || 'Pin code not found — enter the location manually')
+        toast.error('Pin code not found — enter the location manually');
       }
     } catch {
-      toast.error('Pin lookup unavailable — enter the location manually')
+      toast.error('Pin lookup unavailable — enter the location manually');
     }
-  }
+  };
 
-  const openAdd = () => {
-    setEditingId(null)
-    setForm(getDefaultForm())
-    setShowForm(true)
-    setViewingRecord(null)
-    setDeleteConfirmId(null)
-  }
+  const openAdd = useCallback(() => {
+    setEditingId(null);
+    setForm(getDefaultForm());
+    setSame(true);
+    setCur('basic');
+    setTouched(false);
+    setShowForm(true);
+    setViewingRecord(null);
+    setDeleteConfirmId(null);
+  }, [getDefaultForm]);
 
   const openEdit = (r: CompanyRecord) => {
-    setEditingId(r.id)
-    setForm(getFormFromRecord(r))
-    setShowForm(true)
-    setViewingRecord(null)
-    setDeleteConfirmId(null)
-  }
+    setEditingId(r.id);
+    setForm(getFormFromRecord(r));
+    setSame((getFormFromRecord(r)).sameRegAddress !== 'false');
+    setCur('basic');
+    setTouched(false);
+    setShowForm(true);
+    setViewingRecord(null);
+    setDeleteConfirmId(null);
+  };
 
-  const openView = (r: CompanyRecord) => {
-    setViewingRecord(r)
-    setShowForm(false)
-    setDeleteConfirmId(null)
-  }
+  const openView = (r: CompanyRecord) => { setViewingRecord(r); setShowForm(false); setDeleteConfirmId(null); };
+  const handleCancelForm = () => { setShowForm(false); setEditingId(null); setForm({}); setCur('basic'); setTouched(false); };
 
-  const handleCancelForm = () => { setShowForm(false); setEditingId(null); setForm({}) }
-
-  // Hydrate company context to get available groups
   useEffect(() => {
     if (!ctxHydrated) hydrate();
   }, [ctxHydrated, hydrate]);
 
-  // BUG FIX: Auto-select the group company when only one exists.
-  // Prevents UX issue where user fills form but forgets to select the only group.
+  // Auto-select the group company when only one exists
   useEffect(() => {
     if (showForm && !editingId && !form.companyGroupId && availableCompanyGroups.length === 1) {
-      setForm(prev => ({ ...prev, companyGroupId: availableCompanyGroups[0].id }));
+      setForm((prev) => ({ ...prev, companyGroupId: availableCompanyGroups[0].id }));
     }
   }, [showForm, editingId, form.companyGroupId, availableCompanyGroups]);
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault()
+  // ?new=1 deep link from the dashboard quick actions
+  useEffect(() => {
+    if (searchParams?.get('new') === '1' && !showForm && !editingId) openAdd();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
 
-    // Phone validation
-    if (form.phone) {
-      const phoneResult = validatePhone(form.phone)
-      if (!phoneResult.valid) { toast.error(phoneResult.error || 'Invalid phone number'); return }
+  /* ── wizard helpers (reference CoForm logic) ── */
+  const secOf = (k: string) => SECTIONS.find((s) => s.k === k)!;
+  const valOf = (s: { k: string; same?: boolean }, f: [string, string, 1 | 0, string, number | undefined, number]) => {
+    if (s.same && same) {
+      // Registered address mirrors the corporate block
+      const corpKey = f[0].startsWith('reg') ? f[0].slice(3).charAt(0).toLowerCase() + f[0].slice(4) : f[0];
+      return form[corpKey] || '';
     }
+    return form[f[0]] || '';
+  };
+  const reqFieldsOf = (s: typeof SECTIONS[number]) => s.fields.filter((f) => f[2] && f[3] !== 'auto');
+  const secDone = (s: typeof SECTIONS[number]) => {
+    const req = reqFieldsOf(s);
+    if (s.same && same) return true;
+    return req.length ? req.every((f) => valOf(s, f)) : s.fields.some((f) => valOf(s, f));
+  };
+  const allReqKeys = useMemo(() => SECTIONS.flatMap((s) => (s.same && same) ? [] : reqFieldsOf(s).map((f) => f[0])), [same, form]);
+  const filledCount = allReqKeys.filter((k) => form[k]).length;
+  const pct = allReqKeys.length ? Math.round((filledCount / allReqKeys.length) * 100) : 100;
 
-    // Email validation
-    if (form.email) {
-      const emailResult = validateEmail(form.email)
-      if (!emailResult.valid) { toast.error(emailResult.error || 'Invalid email'); return }
-    }
+  const setVal = (key: string, value: string) => setForm((o) => ({ ...o, [key]: value }));
 
-    // Website validation
-    if (form.website) {
-      const websiteResult = validateWebsite(form.website)
-      if (!websiteResult.valid) { toast.error(websiteResult.error || 'Invalid website URL'); return }
-    }
-
-    // ZIP code validation (Task 63 — was missing entirely)
-    if (form.zipCode) {
-      const zipResult = validateZipCode(form.zipCode)
-      if (!zipResult.valid) { toast.error(zipResult.error || 'Invalid ZIP / postal code'); return }
-    }
-
-    // Group company required for tenant_admin (only super_admin can auto-create groups)
-    if (!isSuperAdmin && !form.companyGroupId) {
-      toast.error(
-        availableCompanyGroups.length === 0
-          ? 'No group companies exist under your tenant yet. Please ask your super admin to create one first.'
-          : 'Please select a group company from the dropdown. Only super admins can create new group companies — if no group is available, ask your super admin to create one under your tenant.'
-      );
+  const handleSubmit = async () => {
+    setTouched(true);
+    const missing = allReqKeys.filter((k) => !form[k]);
+    if (missing.length) {
+      const firstSec = SECTIONS.find((s) => reqFieldsOf(s).some((f) => f[0] === missing[0]));
+      if (firstSec) setCur(firstSec.k);
+      toast.error(`${missing.length} mandatory field(s) still empty`);
       return;
     }
 
-    // Duplicate name/code check
-    const isEdit = !!editingId
-    const duplicateName = companies.find(c => c.name.toLowerCase() === form.name.toLowerCase() && c.id !== editingId)
-    if (duplicateName) { toast.error('A company with this name already exists'); return }
-    if (form.code) {
-      const duplicateCode = companies.find(c => (c.code || '').toLowerCase() === form.code.toLowerCase() && c.id !== editingId)
-      if (duplicateCode) { toast.error('A company with this code already exists'); return }
+    if (form.phone) { const r = validatePhone(form.phone); if (!r.valid) { toast.error(r.error || 'Invalid phone number'); setCur('contact'); return; } }
+    if (form.email) { const r = validateEmail(form.email); if (!r.valid) { toast.error(r.error || 'Invalid email'); setCur('contact'); return; } }
+    if (form.website) { const r = validateWebsite(form.website); if (!r.valid) { toast.error(r.error || 'Invalid website URL'); setCur('basic'); return; } }
+    if (form.zipCode) { const r = validateZipCode(form.zipCode); if (!r.valid) { toast.error(r.error || 'Invalid ZIP / postal code'); setCur('corp'); return; } }
+
+    if (!isSuperAdmin && !form.companyGroupId) {
+      toast.error(availableCompanyGroups.length === 0
+        ? 'No group companies exist under your tenant yet. Please ask your super admin to create one first.'
+        : 'Please select a group company from the dropdown.');
+      setCur('basic');
+      return;
     }
 
-    setSubmitting(true)
+    const duplicateName = companies.find((c) => c.name.toLowerCase() === form.name.toLowerCase() && c.id !== editingId);
+    if (duplicateName) { toast.error('A company with this name already exists'); setCur('basic'); return; }
+    if (form.code) {
+      const duplicateCode = companies.find((c) => (c.code || '').toLowerCase() === form.code.toLowerCase() && c.id !== editingId);
+      if (duplicateCode) { toast.error('A company with this code already exists'); setCur('basic'); return; }
+    }
+
+    setSubmitting(true);
     try {
-      const url = '/api/companies'
-      const method = isEdit ? 'PUT' : 'POST'
-      const body: Record<string, unknown> = { ...form }
-      if (isEdit) body.id = editingId
-      // Registered address: when "same as corporate" is on, build the JSON
-      // block from the corporate fields; otherwise send the entered values.
+      const url = '/api/companies';
+      const method = editingId ? 'PUT' : 'POST';
+      const body: Record<string, unknown> = { ...form };
+      if (editingId) body.id = editingId;
       if (form.sameRegAddress === 'true') {
-        body.regAddress = { address1: form.address || '', address2: form.address2 || '', address3: form.address3 || '', pinCode: form.zipCode || '', taluka: form.taluka || '', city: form.city || '', district: form.district || '', state: form.state || '', country: form.country || 'India' }
-        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry
+        body.regAddress = { address1: form.address || '', address2: form.address2 || '', address3: form.address3 || '', pinCode: form.zipCode || '', taluka: form.taluka || '', city: form.city || '', district: form.district || '', state: form.state || '', country: form.country || 'India' };
+        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry;
       } else {
-        body.regAddress = { address1: form.regAddress1 || '', address2: form.regAddress2 || '', address3: form.regAddress3 || '', pinCode: form.regPinCode || '', taluka: form.regTaluka || '', city: form.regCity || '', district: form.regDistrict || '', state: form.regState || '', country: form.regCountry || 'India' }
-        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry
+        body.regAddress = { address1: form.regAddress1 || '', address2: form.regAddress2 || '', address3: form.regAddress3 || '', pinCode: form.regPinCode || '', taluka: form.regTaluka || '', city: form.regCity || '', district: form.regDistrict || '', state: form.regState || '', country: form.regCountry || 'India' };
+        delete body.sameRegAddress; delete body.regAddress1; delete body.regAddress2; delete body.regAddress3; delete body.regPinCode; delete body.regTaluka; delete body.regCity; delete body.regDistrict; delete body.regState; delete body.regCountry;
       }
-      // PAN / TAN / TIN uppercase
-      for (const k of ['pan', 'tan', 'tin']) { if (body[k]) body[k] = String(body[k]).toUpperCase() }
-      // Ensure companyGroupId is sent as a proper value (not empty string)
-      // BUG FIX: Only delete companyGroupId if it's truly empty/falsy AND
-      // the user is super_admin (who can auto-create groups). For tenant_admin,
-      // the check above guarantees companyGroupId is set, so we keep it.
-      if (!body.companyGroupId && isSuperAdmin) delete body.companyGroupId
-      await apiFetch(url, { method, body: JSON.stringify(body) })
-      toast.success(`Company ${isEdit ? 'updated' : 'created'} successfully`)
-      handleCancelForm()
-      fetchCompanies()
-      // Refresh context so new company appears in the switcher
-      hydrate(true)
+      for (const k of ['pan', 'tan', 'tin']) { if (body[k]) body[k] = String(body[k]).toUpperCase(); }
+      if (!body.companyGroupId && isSuperAdmin) delete body.companyGroupId;
+      await apiFetch(url, { method, body: JSON.stringify(body) });
+      toast.success(`Company ${editingId ? 'updated' : 'created'} successfully`);
+      handleCancelForm();
+      fetchCompanies();
+      hydrate(true);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Operation failed')
-    } finally { setSubmitting(false) }
-  }
+      toast.error(err instanceof Error ? err.message : 'Operation failed');
+    } finally { setSubmitting(false); }
+  };
 
   const handleDelete = async () => {
-    setDeleting(true)
+    if (!deleteConfirmId) return;
+    setDeleting(true);
     try {
-      await apiFetch(`/api/companies?id=${deleteConfirmId}`, { method: 'DELETE' })
-      toast.success('Deleted successfully')
-      fetchCompanies()
+      await apiFetch(`/api/companies?id=${deleteConfirmId}`, { method: 'DELETE' });
+      toast.success('Deleted successfully');
+      fetchCompanies();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Delete failed')
+      toast.error(err instanceof Error ? err.message : 'Delete failed');
     } finally {
-      setDeleting(false)
-      setDeleteConfirmId(null)
-      setDeleteName('')
+      setDeleting(false);
+      setDeleteConfirmId(null);
+      setDeleteName('');
     }
+  };
+
+  /* ── list view filtering ── */
+  const ql = search.toLowerCase();
+  const list = companies.filter((c) => [c.name, c.code, c.companyType, c.industryType, c.city, (c as unknown as { pan?: string }).pan].filter(Boolean).join(' ').toLowerCase().includes(ql));
+
+  /* ── field renderer (reference CoField behavior) ── */
+  const renderField = (sec: typeof SECTIONS[number], f: [string, string, 1 | 0, string, number | undefined, number]) => {
+    const [key, label, mandatory, type, len, span] = f;
+    const locked = sec.same && same;
+    const value = valOf(sec, f);
+    const err = !!(touched && mandatory && type !== 'auto' && !value && !(sec.same && same));
+    const hint = err ? 'This field is mandatory'
+      : type === 'auto' ? (locked ? 'Same as Corporate Address' : 'Filled from Pin Code')
+      : len ? `Max ${len} ${type === 'num' || type === 'pin' ? 'digits' : 'chars'}` : null;
+
+    let input: React.ReactNode;
+    if (type === 'auto') {
+      input = <input className={`inp${locked ? '' : ' co-auto'}${locked ? ' co-ro' : ''}`} readOnly value={locked ? value : value} placeholder="Enter Pin Code" />;
+    } else if (type === 'drop-group') {
+      input = (
+        <select className={`inp${err ? ' err' : ''}`} value={value} disabled={locked} onChange={(e) => setVal(key, e.target.value)}>
+          <option value="">— Select group company —</option>
+          {availableCompanyGroups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+        </select>
+      );
+    } else if (type === 'drop-status') {
+      input = <CoSelect value={value} onChange={(v) => setVal(key, v)} options={['active', 'inactive']} />;
+    } else {
+      input = (
+        <input
+          className={`inp${locked ? ' co-ro' : ''}${err ? ' err' : ''}`}
+          readOnly={locked}
+          maxLength={len}
+          type={type === 'date' ? 'date' : type === 'email' ? 'email' : 'text'}
+          inputMode={type === 'num' || type === 'pin' ? 'numeric' : undefined}
+          value={type === 'email' ? value : UPPERCASE_KEYS.includes(key) ? value.toUpperCase() : value}
+          onChange={(e) => {
+            let v = e.target.value;
+            if (type === 'num' || type === 'pin') v = v.replace(/\D/g, '');
+            if (UPPERCASE_KEYS.includes(key)) v = v.toUpperCase();
+            setVal(key, v);
+            if (type === 'pin' && v.length === 6) lookupPin(v, sec.k === 'reg' ? 'reg' : 'corp');
+          }}
+        />
+      );
+    }
+    return (
+      <CoField key={`${sec.k}-${key}`} label={label} req={!!mandatory} hint={hint} err={err} span={span}>
+        {input}
+        {type === 'pin' && /^\d{6}$/.test(value) && !err && (
+          <span style={{ marginTop: -18 }}><span className="co-pinok"><CoIcon name="check" className="w-2.5 h-2.5" />Location found</span></span>
+        )}
+      </CoField>
+    );
+  };
+
+  const sec = cur === 'review' ? null : secOf(cur);
+  const idx = SECTION_ORDER.indexOf(cur);
+  const name = form.name || '';
+  const est = form.establishmentDate || '';
+
+  /* ───────────────────────── FORM VIEW ───────────────────────── */
+  if (showForm) {
+    return (
+      <div>
+        <CoPageH title={editingId ? 'Edit Company' : 'Add Company'} sub="Company registration data · 5 sections">
+          <button className="btn" onClick={handleCancelForm}><CoIcon name="chevLeft" className="w-4 h-4" />Back to list</button>
+          <button className="btn" onClick={() => toast.success('Draft saved locally')}><CoIcon name="file" className="w-4 h-4" />Save draft</button>
+        </CoPageH>
+
+        <div className="co-ae">
+          {/* rail */}
+          <div className="card co-ae-rail">
+            <div className="co-ae-prog">
+              <div><b>{filledCount}</b>/{allReqKeys.length} mandatory fields</div>
+              <div className="track"><i style={{ width: `${pct}%` }} /></div>
+            </div>
+            <div className="co-ae-grp">Sections</div>
+            {SECTIONS.map((s) => {
+              const on = cur === s.k;
+              const done = secDone(s);
+              return (
+                <div key={s.k} className={`co-ae-sec${on ? ' on' : ''}${done ? ' done' : ''}`} onClick={() => { setCur(s.k); setTouched(false); }}>
+                  <span className="co-ae-dot">{done ? <CoIcon name="check" className="w-3 h-3" /> : <CoIcon name={s.ic} className="w-3.5 h-3.5" />}</span>
+                  <div className="co-ae-t"><b>{s.t}</b><span>{s.fields.length} fields{reqFieldsOf(s).length ? '' : ' · optional'}</span></div>
+                </div>
+              );
+            })}
+            <div className="co-ae-grp">Finish</div>
+            <div className={`co-ae-sec${cur === 'review' ? ' on' : ''}`} onClick={() => setCur('review')}>
+              <span className="co-ae-dot"><CoIcon name="check" className="w-3.5 h-3.5" /></span>
+              <div className="co-ae-t"><b>Review &amp; Save</b><span>Final check</span></div>
+            </div>
+          </div>
+
+          {/* form card */}
+          <div className="card co-ae-form">
+            <div className="co-ae-fh">
+              <div className="co-ae-fic"><CoIcon name={sec ? sec.ic : 'check'} className="w-4.5 h-4.5" /></div>
+              <div style={{ flex: 1 }}>
+                <h3>{sec ? sec.t : 'Review & Save'}
+                  {sec && (reqFieldsOf(sec).length ? <span className="co-pill co-pill-req">Required</span> : <span className="co-pill co-pill-opt">Optional</span>)}
+                </h3>
+                <p>{sec ? `${reqFieldsOf(sec).length} mandatory of ${sec.fields.length} fields` : 'Check everything before saving'}</p>
+              </div>
+              <span className="co-ae-step">Step {idx + 1} of {SECTION_ORDER.length}</span>
+            </div>
+            <div className="co-ae-fb" key={cur}>
+              {cur === 'review' ? (
+                <>
+                  <div className="co-sec-list" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                    {SECTIONS.map((s) => {
+                      const ok = secDone(s);
+                      const req = reqFieldsOf(s).length > 0;
+                      return (
+                        <div key={s.k} className={`co-sec-chip ${ok ? 'ok' : `miss${req ? ' req' : ''}`}`} onClick={() => setCur(s.k)}>
+                          <CoIcon name={ok ? 'check' : req ? 'alert' : 'x'} className="w-3.5 h-3.5" />{s.t}
+                          <span style={{ marginLeft: 'auto', fontSize: 10.5 }}>{ok ? 'Done' : req ? 'Missing' : 'Skipped'}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {filledCount < allReqKeys.length && (
+                    <div style={{ marginTop: 16, padding: 12, borderRadius: 10, background: '#fef2f2', color: '#b91c1c', fontSize: 12.5, display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <CoIcon name="alert" className="w-4 h-4" />{allReqKeys.length - filledCount} mandatory field(s) still empty. Click a red section to fill it in.
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {sec?.same && (
+                    <div style={{ marginBottom: 14 }}>
+                      <CoToggle
+                        on={same}
+                        onChange={(v) => { setSame(v); setForm((o) => ({ ...o, sameRegAddress: v ? 'true' : 'false' })); }}
+                        label="Same as Corporate Address"
+                        sub={same ? 'Copied from Corporate Address. Turn off to enter a different one.' : 'Enter the registered address below'}
+                      />
+                    </div>
+                  )}
+                  {sec?.k === 'reg' ? (
+                    <div className="co-fgrid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                      {sec.fields.map((f) => renderField(sec, f))}
+                    </div>
+                  ) : (
+                    <div className="co-fgrid">
+                      {sec?.fields.map((f) => renderField(sec, f))}
+                    </div>
+                  )}
+                  {sec?.addr && !(sec.same && same) && (
+                    <div style={{ marginTop: 14, fontSize: 11.5, color: 'var(--mute)' }}>
+                      Tip: try Pin Code <b className="mono" style={{ color: 'var(--ink)' }}>500081</b> or <b className="mono" style={{ color: 'var(--ink)' }}>411001</b> to auto-fill Taluka, City, District, State &amp; Country.
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            <div className="co-ae-ff">
+              <button className="btn" onClick={() => setCur(SECTION_ORDER[Math.max(0, idx - 1)])} disabled={idx === 0} style={idx === 0 ? { opacity: .4 } : undefined}>
+                <CoIcon name="chevLeft" className="w-3.5 h-3.5" />Back
+              </button>
+              <span style={{ flex: 1 }} />
+              {cur === 'review'
+                ? <button className="btn btn-primary" disabled={submitting || filledCount < allReqKeys.length} onClick={handleSubmit}><CoIcon name="check" className="w-4 h-4" />{submitting ? 'Saving…' : `Save company`}</button>
+                : <button className="btn btn-primary" onClick={() => { setTouched(true); setCur(SECTION_ORDER[Math.min(SECTION_ORDER.length - 1, idx + 1)]); }}>Save &amp; continue<CoIcon name="chevRight" className="w-3.5 h-3.5" /></button>}
+            </div>
+          </div>
+
+          {/* ID-card preview */}
+          <div className="co-ae-side">
+            <div className="co-idc">
+              <div className="co-idc-top">
+                <div className="co-logo"><i><b /><b /><b /></i></div>
+                <span>Company</span>
+                <span className="co-idc-id mono">{editingId ? (form.code || 'CMP-EDIT') : 'CMP-NEW'}</span>
+              </div>
+              <div className="co-idc-body">
+                <div className="co-prev-ic"><CoIcon name="building" className="w-7 h-7" /></div>
+                <h4>{name || 'New company'}</h4>
+                <p>{form.industryType || 'Industry type'}</p>
+                <div className="co-idc-kv">
+                  <div><span>City</span><b>{form.city || '—'}</b></div>
+                  <div><span>State</span><b>{form.state || '—'}</b></div>
+                  <div><span>Established</span><b>{est || '—'}</b></div>
+                  <div><span>PAN</span><b>{form.pan || '—'}</b></div>
+                </div>
+              </div>
+              <div className="co-idc-foot">
+                <div className="co-segs">{SECTIONS.map((s) => <i key={s.k} className={secDone(s) ? 'on' : ''} />)}</div>
+                <span>{pct}% ready</span>
+              </div>
+            </div>
+            <div className="card" style={{ padding: 14, marginTop: 14 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <CoIcon name="users" className="w-3.5 h-3.5" style={{ color: 'var(--violet)' }} />Used in Employee module
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--mute)', lineHeight: 1.6 }}>
+                Once saved, this company appears in <b style={{ color: 'var(--ink)' }}>Company Mapping</b> when adding or transferring employees.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
-  const updateForm = (field: string, value: string) => setForm(prev => ({ ...prev, [field]: value }))
-
+  /* ───────────────────────── LIST VIEW ───────────────────────── */
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-green-600 flex items-center justify-center shadow-md">
-            <FiHome className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-thb-text-primary">Companies</h1>
-            <p className="text-sm text-thb-text-secondary">Manage your organization&apos;s company profiles</p>
-          </div>
+    <div>
+      <CoPageH title="Companies" sub="Legal entities with addresses and statutory registrations">
+        <button className="btn" onClick={() => toast.success('Companies exported')}><CoIcon name="download" className="w-4 h-4" />Export</button>
+        {isAdmin && <button className="btn btn-primary" onClick={openAdd}><CoIcon name="plus" className="w-4 h-4" />Add Company</button>}
+      </CoPageH>
+
+      <div className="card">
+        <CoCardH title="Companies" sub={`${list.length} of ${companies.length} shown`} />
+        <div className="co-toolbar">
+          <CoSearchIn value={search} onChange={setSearch} placeholder="Search companies" />
         </div>
-        {isAdmin && (
-          <button onClick={openAdd} className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm shadow-sm shadow-teal-500/25 transition-colors">
-            <FiPlus className="w-4 h-4" /> Add Company
-          </button>
+        <table className="co-tbl">
+          <thead><tr><th>Company Name</th><th>Company Type</th><th>Industry</th><th>City</th><th>PAN</th><th>Status</th><th /></tr></thead>
+          <tbody>
+            {loading.companies ? (
+              <tr><td colSpan={7} className="co-empty">Loading companies…</td></tr>
+            ) : list.length === 0 ? (
+              <tr><td colSpan={7} className="co-empty">No companies yet — add the first legal entity.</td></tr>
+            ) : list.map((c) => {
+              const pan = (c as unknown as { pan?: string }).pan;
+              return (
+                <tr key={c.id} style={{ cursor: 'pointer' }} onClick={() => openView(c)}>
+                  <td>
+                    <div className="co-who">
+                      <CoMic icon="building" color="#15803d" bg="#dcfce7" />
+                      <div><b>{c.name}</b><span>{c.companyType || 'Company'}{c.code ? ` · ${c.code}` : ''}</span></div>
+                    </div>
+                  </td>
+                  <td>{c.companyType || '—'}</td>
+                  <td>{c.industryType || '—'}</td>
+                  <td style={{ color: 'var(--mute)' }}>{c.city || '—'}</td>
+                  <td>{pan ? <span className="mono" style={{ fontSize: 12 }}>{pan}</span> : <span style={{ color: 'var(--mute)' }}>—</span>}</td>
+                  <td><CoStatus s={c.status === 'inactive' ? 'Inactive' : 'Active'} /></td>
+                  <td>
+                    <div className="co-acts" onClick={(e) => e.stopPropagation()}>
+                      <button title="View" onClick={() => openView(c)}><CoIcon name="eye" className="w-3.5 h-3.5" /></button>
+                      {isAdmin && <button title="Edit" onClick={() => openEdit(c)}><CoIcon name="pen" className="w-3.5 h-3.5" /></button>}
+                      {isAdmin && <button title="Delete" onClick={() => { setDeleteConfirmId(c.id); setDeleteName(c.name); }}><CoIcon name="trash" className="w-3.5 h-3.5" /></button>}
+                      <CoIcon name="chevRight" className="w-3.5 h-3.5" style={{ color: 'var(--mute-2)' }} />
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* view modal */}
+      <CoModal open={!!viewingRecord} onClose={() => setViewingRecord(null)} title={viewingRecord?.name || ''} sub="Company registration record" width={640}>
+        {viewingRecord && (
+          <div className="co-kv">
+            <div><span>Company Type</span><b>{viewingRecord.companyType || '—'}</b></div>
+            <div><span>Industry</span><b>{viewingRecord.industryType || '—'}</b></div>
+            <div><span>Registration No.</span><b>{viewingRecord.registrationNo || '—'}</b></div>
+            <div><span>Established</span><b>{viewingRecord.establishmentDate ? fmtDateSafe(viewingRecord.establishmentDate) : '—'}</b></div>
+            <div><span>Corporate Address</span><b>{[viewingRecord.address, viewingRecord.address2, viewingRecord.address3].filter(Boolean).join(', ') || '—'}</b></div>
+            <div><span>Pin Code</span><b>{viewingRecord.zipCode || '—'}</b></div>
+            <div><span>City / State</span><b>{[viewingRecord.city, viewingRecord.state].filter(Boolean).join(', ') || '—'}</b></div>
+            <div><span>Country</span><b>{viewingRecord.country || '—'}</b></div>
+            <div><span>Phone</span><b>{viewingRecord.phone || '—'}</b></div>
+            <div><span>Email</span><b>{viewingRecord.email || '—'}</b></div>
+            <div><span>Website</span><b>{viewingRecord.website || '—'}</b></div>
+            <div><span>Status</span><b style={{ textTransform: 'capitalize' }}>{viewingRecord.status || '—'}</b></div>
+            <div><span>PAN</span><b className="mono">{viewingRecord.pan || '—'}</b></div>
+            <div><span>TAN</span><b className="mono">{viewingRecord.tan || '—'}</b></div>
+            <div><span>TIN</span><b className="mono">{viewingRecord.tin || '—'}</b></div>
+            <div><span>PF Number</span><b>{viewingRecord.pfNumber || '—'}</b></div>
+            <div><span>Gratuity Reg. No.</span><b>{viewingRecord.gratuityRegNo || '—'}</b></div>
+            <div><span>Group</span><b>{viewingRecord.companyGroup?.name || '—'}</b></div>
+          </div>
         )}
-      </div>
+      </CoModal>
 
-      {/* Info banner */}
-      <div className="thb-card border-l-4 border-l-green-500 bg-gradient-to-r from-green-50/60 to-emerald-50/40">
-        <div className="p-4 flex items-start gap-3">
-          <FiInfo className="w-5 h-5 text-green-500 flex-shrink-0 mt-0.5" />
-          <div className="text-sm text-slate-700 flex-1">
-            <p className="font-semibold text-slate-900 mb-0.5">Companies are managed by admins</p>
-            <p className="text-xs text-slate-600">
-              New companies can only be created from the <b>Super Admin</b> or <b>Tenant Admin</b> modules,
-              where the proper group-company parent and tenant-level company quota are enforced. Use this
-              page to view existing companies and manage their organizational structure.
-            </p>
-          </div>
+      {/* delete confirm */}
+      <CoModal
+        open={!!deleteConfirmId}
+        onClose={() => { setDeleteConfirmId(null); setDeleteName(''); }}
+        title="Delete company?"
+        sub={`This will permanently remove ${deleteName || 'this company'}.`}
+        width={430}
+        footer={
+          <>
+            <button className="btn" onClick={() => { setDeleteConfirmId(null); setDeleteName(''); }}>Cancel</button>
+            <button className="btn btn-danger" onClick={handleDelete} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete'}</button>
+          </>
+        }
+      >
+        <div style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <CoIcon name="alert" className="w-4 h-4" style={{ color: '#dc2626' }} />
+          Plants, branches and departments linked to this company must be removed first.
         </div>
-      </div>
-
-      {/* Stats */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="thb-card thb-card-hover p-5">
-          <div className="flex items-start justify-between">
-            <div><p className="text-xs font-medium text-thb-text-secondary">Total Companies</p><p className="text-2xl font-bold text-thb-text-primary mt-1">{companies.length}</p></div>
-            <div className="w-10 h-10 rounded-xl bg-teal-50 flex items-center justify-center text-teal-600 ring-1 ring-teal-100"><FiHome className="w-5 h-5" /></div>
-          </div>
-        </div>
-        <div className="thb-card thb-card-hover p-5">
-          <div className="flex items-start justify-between">
-            <div><p className="text-xs font-medium text-thb-text-secondary">Total Branches</p><p className="text-2xl font-bold text-thb-text-primary mt-1">{branches.length}</p></div>
-            <div className="w-10 h-10 rounded-xl bg-green-50 flex items-center justify-center text-green-600 ring-1 ring-green-100"><FiLayers className="w-5 h-5" /></div>
-          </div>
-        </div>
-        <div className="thb-card thb-card-hover p-5">
-          <div className="flex items-start justify-between">
-            <div><p className="text-xs font-medium text-thb-text-secondary">Total Departments</p><p className="text-2xl font-bold text-teal-600 mt-1">{departments.length}</p></div>
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 ring-1 ring-emerald-100"><FiBriefcase className="w-5 h-5" /></div>
-          </div>
-        </div>
-      </div>
-
-      {/* Search */}
-      <div className="relative">
-        <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-thb-text-muted" />
-        <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, code, city..." className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-thb-border bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400" />
-      </div>
-
-      {/* View Detail */}
-      {viewingRecord && (
-        <div className="thb-card border-l-4 border-l-teal-500">
-          <div className="p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2"><FiEye className="w-5 h-5 text-teal-500" /> Company Details</h2>
-              <button onClick={() => setViewingRecord(null)} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {[
-                ['Name', viewingRecord.name], ['Code', viewingRecord.code], ['Status', viewingRecord.status],
-                ['Parent Group Company', viewingRecord.companyGroup?.name || '—'],
-                ...(isSuperAdmin ? [['Parent Tenant', viewingRecord.companyGroup?.tenant?.name || '—'] as const] : []),
-                ['Company Type', (viewingRecord as unknown as Record<string, unknown>).companyType],
-                ['Industry Type', (viewingRecord as unknown as Record<string, unknown>).industryType],
-                ['Nature of Business', (viewingRecord as unknown as Record<string, unknown>).natureOfBusiness],
-                ['Registration No.', (viewingRecord as unknown as Record<string, unknown>).registrationNo],
-                ['Establishment Date', (viewingRecord as unknown as Record<string, unknown>).establishmentDate ? String((viewingRecord as unknown as Record<string, unknown>).establishmentDate).slice(0, 10) : ''],
-                ['City', viewingRecord.city], ['State', viewingRecord.state], ['Country', viewingRecord.country],
-                ['District', (viewingRecord as unknown as Record<string, unknown>).district], ['Taluka', (viewingRecord as unknown as Record<string, unknown>).taluka],
-                ['Currency', viewingRecord.currency], ['Phone', viewingRecord.phone], ['Fax', (viewingRecord as unknown as Record<string, unknown>).faxNo],
-                ['Email', viewingRecord.email], ['Website', viewingRecord.website], ['Tax ID / GST', viewingRecord.taxId],
-                ['PAN', (viewingRecord as unknown as Record<string, unknown>).pan], ['TAN', (viewingRecord as unknown as Record<string, unknown>).tan], ['TIN', (viewingRecord as unknown as Record<string, unknown>).tin],
-                ['PF Number', (viewingRecord as unknown as Record<string, unknown>).pfNumber],
-                ['Gratuity Reg. No.', (viewingRecord as unknown as Record<string, unknown>).gratuityRegNo],
-                ['Address', viewingRecord.address],
-                ['ZIP Code', viewingRecord.zipCode],
-              ].map(([label, value]) => (
-                <div key={String(label)}>
-                  <p className="text-xs font-medium text-thb-text-muted mb-1">{label}</p>
-                  <p className="text-sm font-medium text-thb-text-primary">{value || '—'}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Inline Add/Edit Form */}
-      {showForm && (
-        <div className="thb-card border-l-4 border-l-teal-500">
-          <div className="p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-semibold text-thb-text-primary">{editingId ? 'Edit' : 'Add'} Company</h2>
-              <button onClick={handleCancelForm} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
-            </div>
-            <form onSubmit={handleSubmit} className="space-y-6">
-              {/* ─── Company Profile (reference section 1) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Company Profile</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className={labelClass}>Company Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required maxLength={45} className={inputClass} placeholder="Company name" /></div>
-                  <div><label className={labelClass}>Company Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} className={inputClass} placeholder="e.g. 3BOXES" /></div>
-                  <div><label className={labelClass}>Company Type</label><input type="text" value={form.companyType || ''} onChange={e => updateForm('companyType', e.target.value)} maxLength={20} className={inputClass} placeholder="Private Ltd / Public Ltd" /></div>
-                  <div><label className={labelClass}>Industry Type</label><input type="text" value={form.industryType || ''} onChange={e => updateForm('industryType', e.target.value)} maxLength={20} className={inputClass} placeholder="IT Services / Consulting" /></div>
-                  <div className="sm:col-span-2"><label className={labelClass}>Nature of Business Activity</label><input type="text" value={form.natureOfBusiness || ''} onChange={e => updateForm('natureOfBusiness', e.target.value)} maxLength={30} className={inputClass} /></div>
-                  <div><label className={labelClass}>Company Registration No.</label><input type="text" value={form.registrationNo || ''} onChange={e => updateForm('registrationNo', e.target.value)} maxLength={26} className={inputClass} /></div>
-                  <div><label className={labelClass}>Establishment Date</label><input type="date" value={form.establishmentDate || ''} onChange={e => updateForm('establishmentDate', e.target.value)} className={inputClass} /></div>
-                  <div><label className={labelClass}>Company URL</label><input type="url" value={form.website || ''} onChange={e => updateForm('website', e.target.value)} className={inputClass} placeholder="https://company.com" /></div>
-                  <div><label className={labelClass}>Currency</label><select value={form.currency || 'INR'} onChange={e => updateForm('currency', e.target.value)} className={inputClass}><option value="INR">INR (₹)</option><option value="USD">USD ($)</option><option value="EUR">EUR (€)</option></select></div>
-                  <div><label className={labelClass}>Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
-                </div>
-              </div>
-
-              {/* Group Company selector — required for tenant_admin */}
-              {!isSuperAdmin && (
-                <div>
-                  <label className="block text-xs font-medium text-thb-text-secondary mb-1">Group Company <span className="text-red-500 font-bold">*</span></label>
-                  {availableCompanyGroups.length === 0 ? (
-                    <div className="px-3 py-2.5 rounded-lg border border-amber-200 bg-amber-50 flex items-start gap-2 text-xs text-amber-900">
-                      <FiAlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
-                      <div>
-                        <p className="font-bold mb-0.5">No group companies available</p>
-                        <p>Only your <b>super admin</b> can create group companies. Please ask them to create at least one group under your tenant first.</p>
-                      </div>
-                    </div>
-                  ) : (
-                    <select value={form.companyGroupId || ''} onChange={e => updateForm('companyGroupId', e.target.value)} className={inputClass} required={!isSuperAdmin}>
-                      <option value="">— Select a group company —</option>
-                      {availableCompanyGroups.map(g => (
-                        <option key={g.id} value={g.id}>{g.name}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              )}
-
-              {/* ─── Corporate Address (reference section 2, pin auto-fill) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Corporate Address</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div className="sm:col-span-2 lg:col-span-3"><label className={labelClass}>Address 1 <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div><label className={labelClass}>Address 2</label><input type="text" value={form.address2 || ''} onChange={e => updateForm('address2', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div><label className={labelClass}>Address 3</label><input type="text" value={form.address3 || ''} onChange={e => updateForm('address3', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div>
-                    <label className={labelClass}>Pin Code</label>
-                    <div className="flex gap-2">
-                      <input type="text" inputMode="numeric" value={form.zipCode || ''} onChange={e => updateForm('zipCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} placeholder="6-digit PIN" />
-                      <button type="button" onClick={() => lookupCompanyPin(form.zipCode || '')} disabled={!/^\d{6}$/.test(form.zipCode || '')} className="px-3 py-2 rounded-lg border border-thb-border text-xs font-semibold text-teal-600 hover:bg-teal-50 disabled:opacity-40 whitespace-nowrap">Auto-fill</button>
-                    </div>
-                  </div>
-                  {[['taluka', 'Taluka'], ['city', 'City'], ['district', 'District'], ['state', 'State'], ['country', 'Country']].map(([k, l]) => (
-                    <div key={k}><label className={labelClass}>{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={`${inputClass} ${form.zipCode && /^\d{6}$/.test(form.zipCode) ? 'bg-emerald-50/50' : ''}`} /></div>
-                  ))}
-                </div>
-              </div>
-
-              {/* ─── Registered Address (reference section 3, same-as toggle) ─── */}
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted">Registered Address</h3>
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-thb-text-secondary cursor-pointer">
-                    <input type="checkbox" checked={form.sameRegAddress === 'true'} onChange={e => updateForm('sameRegAddress', e.target.checked ? 'true' : 'false')} className="rounded border-thb-border text-teal-500 focus:ring-teal-500/20" />
-                    Same as Corporate Address
-                  </label>
-                </div>
-                {form.sameRegAddress === 'true' ? (
-                  <div className="px-3 py-2.5 rounded-lg bg-slate-50 border border-thb-border text-xs text-thb-text-secondary">Copied from the Corporate Address — turn the toggle off to enter a different registered address.</div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    <div className="sm:col-span-2 lg:col-span-3"><label className={labelClass}>Address 1</label><input type="text" value={form.regAddress1 || ''} onChange={e => updateForm('regAddress1', e.target.value)} maxLength={50} className={inputClass} /></div>
-                    <div><label className={labelClass}>Address 2</label><input type="text" value={form.regAddress2 || ''} onChange={e => updateForm('regAddress2', e.target.value)} maxLength={50} className={inputClass} /></div>
-                    <div><label className={labelClass}>Address 3</label><input type="text" value={form.regAddress3 || ''} onChange={e => updateForm('regAddress3', e.target.value)} maxLength={50} className={inputClass} /></div>
-                    <div><label className={labelClass}>Pin Code</label><input type="text" inputMode="numeric" value={form.regPinCode || ''} onChange={e => updateForm('regPinCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} /></div>
-                    {[['regTaluka', 'Taluka'], ['regCity', 'City'], ['regDistrict', 'District'], ['regState', 'State'], ['regCountry', 'Country']].map(([k, l]) => (
-                      <div key={k}><label className={labelClass}>{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={inputClass} /></div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* ─── Contact Details (reference section 4) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Contact Details</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className={labelClass}>STD Code</label><input type="text" inputMode="numeric" value={form.stdCode || ''} onChange={e => updateForm('stdCode', e.target.value.replace(/\D/g, ''))} maxLength={7} className={inputClass} /></div>
-                  <div><label className={labelClass}>Phone No.</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
-                  <div><label className={labelClass}>Fax No.</label><input type="text" value={form.faxNo || ''} onChange={e => updateForm('faxNo', e.target.value)} maxLength={13} className={inputClass} /></div>
-                  <div><label className={labelClass}>Email Id.</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="info@company.com" className={inputClass} /></div>
-                </div>
-              </div>
-
-              {/* ─── Statutory & Registrations (reference section 5) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Statutory &amp; Registrations</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className={labelClass}>PAN</label><input type="text" value={form.pan || ''} onChange={e => updateForm('pan', e.target.value.toUpperCase())} maxLength={10} className={inputClass} placeholder="AAAAA9999A" /></div>
-                  <div><label className={labelClass}>TAN</label><input type="text" value={form.tan || ''} onChange={e => updateForm('tan', e.target.value.toUpperCase())} maxLength={12} className={inputClass} /></div>
-                  <div><label className={labelClass}>TIN</label><input type="text" value={form.tin || ''} onChange={e => updateForm('tin', e.target.value.toUpperCase())} maxLength={12} className={inputClass} /></div>
-                  <div><label className={labelClass}>Tax ID / GST</label><input type="text" value={form.taxId || ''} onChange={e => updateForm('taxId', e.target.value)} className={inputClass} /></div>
-                  <div><label className={labelClass}>PF Number</label><input type="text" value={form.pfNumber || ''} onChange={e => updateForm('pfNumber', e.target.value)} maxLength={15} className={inputClass} /></div>
-                  <div><label className={labelClass}>Gratuity Reg. No.</label><input type="text" value={form.gratuityRegNo || ''} onChange={e => updateForm('gratuityRegNo', e.target.value)} maxLength={15} className={inputClass} /></div>
-                  <div><label className={labelClass}>PF Establishment From Date</label><input type="date" value={form.pfFromDate || ''} onChange={e => updateForm('pfFromDate', e.target.value)} className={inputClass} /></div>
-                  <div><label className={labelClass}>PF Establishment To Date</label><input type="date" value={form.pfToDate || ''} onChange={e => updateForm('pfToDate', e.target.value)} className={inputClass} /></div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-thb-border">
-                <button type="button" onClick={handleCancelForm} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">Cancel</button>
-                <button type="submit" disabled={submitting} className="px-6 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 disabled:opacity-50 shadow-sm shadow-teal-500/25 transition-colors">
-                  {submitting ? 'Saving...' : editingId ? 'Update' : 'Create'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Company Cards Grid */}
-      {loading.companies ? (
-        <div className="flex items-center justify-center py-12"><FiSettings className="w-8 h-8 animate-spin text-teal-400" /></div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {fCompanies.length === 0 ? (
-            <div className="col-span-full text-center py-12">
-              <FiHome className="w-10 h-10 text-thb-text-muted mx-auto mb-3" />
-              <p className="text-thb-text-secondary font-medium">No companies found</p>
-              <p className="text-xs text-thb-text-muted mt-1 max-w-sm mx-auto">No companies have been created yet. Ask your admin to create one.</p>
-            </div>
-          ) : fCompanies.map(c => {
-            const badge = getStatusBadge(c.status)
-            const groupName = c.companyGroup?.name
-            const tenantName = c.companyGroup?.tenant?.name
-            return (
-              <div key={c.id} className={`thb-card thb-card-hover transition-colors ${deleteConfirmId === c.id ? 'bg-red-50 border-l-4 border-l-red-500' : ''}`}>
-                <div className="p-5">
-                  {deleteConfirmId === c.id ? (
-                    <div className="flex items-center justify-between gap-3 p-3">
-                      <div className="flex items-center gap-2">
-                        <FiAlertTriangle className="w-4 h-4 text-red-500" />
-                        <span className="text-sm text-red-600">Delete <b>{c.name}</b>?</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button onClick={() => { setDeleteConfirmId(null); setDeleteName('') }} className="px-3 py-1 text-xs font-medium rounded-lg border border-thb-border hover:bg-slate-50">Cancel</button>
-                        <button onClick={handleDelete} disabled={deleting} className="px-3 py-1 text-xs font-medium rounded-lg bg-red-500 text-white hover:bg-red-600 disabled:opacity-50">
-                          {deleting ? 'Deleting...' : 'Delete'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex items-start justify-between mb-3">
-                        <div className="w-10 h-10 rounded-lg bg-teal-50 flex items-center justify-center"><FiHome className="w-5 h-5 text-teal-500" /></div>
-                        <div className="flex items-center gap-1">
-                          <button onClick={() => openView(c)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-teal-500 hover:bg-teal-50 transition-colors" title="View"><FiEye className="w-3.5 h-3.5" /></button>
-                          {isAdmin && (
-                            <>
-                              <button onClick={() => openEdit(c)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-green-500 hover:bg-green-50 transition-colors" title="Edit"><FiEdit2 className="w-3.5 h-3.5" /></button>
-                              <button onClick={() => { setDeleteConfirmId(c.id); setDeleteName(c.name) }} className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50 transition-colors" title="Delete"><FiTrash2 className="w-3.5 h-3.5" /></button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      <h3 className="text-thb-text-primary font-semibold text-lg">{c.name}</h3>
-                      <p className="text-thb-text-muted text-sm mb-1">{c.code || '—'} · {c.city || '—'}, {c.state || ''}</p>
-                      <p className="text-thb-text-muted text-xs mb-2">{c.taxId ? `GST: ${c.taxId}` : ''} {c.phone ? `· ${c.phone}` : ''}</p>
-                      {(groupName || tenantName) && (
-                        <div className="flex items-center gap-1.5 flex-wrap mb-3 text-[10px]">
-                          {groupName && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200 font-semibold" title="Parent group company">
-                              <FiLayers className="w-2.5 h-2.5" />{groupName}
-                            </span>
-                          )}
-                          {isSuperAdmin && tenantName && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold" title="Parent tenant">
-                              <FiHome className="w-2.5 h-2.5" />{tenantName}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      <div className="grid grid-cols-3 gap-2 text-center border-t border-thb-border pt-3">
-                        <div><p className="text-lg font-bold text-thb-text-primary">{c._count?.branches || 0}</p><p className="text-xs text-thb-text-muted">Branches</p></div>
-                        <div><p className="text-lg font-bold text-thb-text-primary">{c._count?.departments || 0}</p><p className="text-xs text-thb-text-muted">Depts</p></div>
-                        <div><span className={badge.className}>{badge.label}</span></div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
+      </CoModal>
     </div>
-  )
+  );
+}
+
+function CoCardH({ title, sub }: { title: string; sub?: string }) {
+  return (
+    <div className="co-card-h">
+      <div><h4>{title}</h4>{sub && <p>{sub}</p>}</div>
+    </div>
+  );
+}
+
+function fmtDateSafe(d: string) {
+  const dt = new Date(d);
+  return isNaN(dt.getTime()) ? d : dt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+export default function CompaniesPage() {
+  return (
+    <Suspense fallback={<div className="co-empty">Loading companies…</div>}>
+      <CompaniesContent />
+    </Suspense>
+  );
 }

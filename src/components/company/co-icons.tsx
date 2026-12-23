@@ -10,7 +10,7 @@ import {
   FiGitBranch, FiUsers, FiUser, FiTool, FiShield, FiCreditCard, FiGlobe,
   FiPocket, FiGrid, FiSettings, FiPlus, FiSearch, FiDownload, FiFileText,
   FiCheck, FiAlertTriangle, FiX, FiEdit2, FiTrash2, FiChevronRight,
-  FiChevronLeft, FiHash, FiLock, FiCalendar, FiEye, FiUpload, FiInfo,
+  FiChevronLeft, FiChevronDown, FiHash, FiLock, FiCalendar, FiEye, FiUpload, FiInfo,
   FiDatabase, FiBarChart2, FiClock, FiPhone, FiMail, FiExternalLink,
 } from 'react-icons/fi';
 import type { ComponentType } from 'react';
@@ -46,6 +46,7 @@ export const CO_ICONS: Record<string, ComponentType<{ className?: string }>> = {
   trash: FiTrash2,
   chevRight: FiChevronRight,
   chevLeft: FiChevronLeft,
+  chevDown: FiChevronDown,
   hash: FiHash,
   lock: FiLock,
   calendar: FiCalendar,

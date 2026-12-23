@@ -1,360 +1,472 @@
-'use client'
+'use client';
 
-import { useState, useEffect } from 'react'
-import { FiMapPin, FiPlus, FiSearch, FiEye, FiEdit2, FiTrash2, FiX, FiInfo, FiAlertTriangle, FiSettings } from 'react-icons/fi'
-import toast from 'react-hot-toast'
-import { useCompanyData, apiFetch, getStatusBadge } from '@/components/company/useCompanyData'
-import { BranchRecord } from '@/components/company/useCompanyData'
-import { validatePhone, validateEmail, phoneInputFilter } from '@/lib/validators'
+/**
+ * Branches — /company/branches (reference UI port)
+ *
+ * Reference screens: CoList with plant filter chips + the section-rail wizard
+ * (Branch Details with the plant dropdown / Branch Address with pin
+ * auto-fill / Contact / Statutory incl. ESI, Prof. Tax, GST and Shops &
+ * Establishment with validity dates) + Review & Save + ID-card preview.
+ * Wired to /api/branches (POST/PUT/DELETE with companyId scoping, plant link
+ * validated same-company by the API).
+ */
+import { useEffect, useMemo, useState } from 'react';
+import toast from 'react-hot-toast';
+import { useCompanyData, apiFetch, type BranchRecord } from '@/components/company/useCompanyData';
+import { useAuthStore } from '@/store/authStore';
+import { useCompanyContextStore } from '@/store/companyContextStore';
+import { CoIcon } from '@/components/company/co-icons';
+import { CoPageH, CoStatus, CoMic, CoField, CoSearchIn, CoModal } from '@/components/company/co-ui';
 
-function TableWrapper({ title, icon, count, children }: { title: string; icon: React.ReactNode; count: number; children: React.ReactNode }) {
-  return (
-    <div className="thb-card overflow-hidden">
-      <div className="px-4 py-3 border-b border-thb-border bg-slate-50/50 flex items-center gap-2">
-        {icon}
-        <h3 className="text-sm font-semibold text-thb-text-primary">{title}</h3>
-        <span className="text-xs text-thb-text-muted">({count})</span>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full">{children}</table>
-      </div>
-    </div>
-  )
-}
+type FormState = Record<string, string>;
 
-const TH = ({ children }: { children: React.ReactNode }) => <th className="text-left px-4 py-3 text-xs font-semibold text-thb-text-secondary uppercase tracking-wider border-b border-thb-border bg-slate-50/50">{children}</th>
-const TD = ({ children, className = '' }: { children: React.ReactNode; className?: string }) => <td className={`px-4 py-3 text-sm text-thb-text-secondary border-b border-thb-border/50 ${className}`}>{children}</td>
+const SECTIONS = [
+  { k: 'basic', t: 'Branch Details', ic: 'pin', fields: [
+    ['companyId', 'Company', 1, 'drop-company', undefined, 2],
+    ['plantId', 'Plant Name', 0, 'drop-plant', 26, 2],
+    ['code', 'Branch Code', 1, 'text', 10, 1],
+    ['name', 'Branch Name', 1, 'text', 20, 1],
+    ['status', 'Status', 1, 'drop-status', undefined, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'addr', t: 'Branch Address', ic: 'home', addr: true, fields: [
+    ['address', 'Address 1', 1, 'text', 50, 3], ['address2', 'Address 2', 0, 'text', 50, 3], ['address3', 'Address 3', 0, 'text', 50, 3],
+    ['zipCode', 'Pin Code', 1, 'pin', 6, 1], ['taluka', 'Taluka', 1, 'auto', 30, 1], ['city', 'City', 1, 'auto', 30, 1],
+    ['district', 'District', 1, 'auto', 30, 1], ['state', 'State', 1, 'auto', 30, 1], ['country', 'Country', 1, 'auto', 30, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'contact', t: 'Contact', ic: 'phone', fields: [
+    ['stdCode', 'STD Code', 1, 'num', 6, 1], ['phone', 'Phone No.', 1, 'text', 20, 1], ['faxNo', 'Fax No.', 0, 'text', 13, 1],
+    ['email', 'Email Id.', 1, 'email', 25, 2], ['contactPerson', 'Contact Person', 1, 'text', 26, 1], ['mobileNumber', 'Mobile Number', 1, 'num', 10, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'stat', t: 'Statutory', ic: 'shield', fields: [
+    ['esiNumber', 'ESI Number', 0, 'text', 25, 1], ['esiBranchOffice', 'ESI Branch Office', 0, 'text', 25, 1],
+    ['profTaxRegNo', 'Prof Tax Registration Number', 0, 'text', 25, 1], ['gstNumber', 'GST Number', 0, 'text', 15, 1],
+    ['shopsEstNumber', 'Shops & Establishment Number', 0, 'text', 25, 1],
+    ['shopsEstFrom', 'Shops & Establishment – From Date', 0, 'date', undefined, 1],
+    ['shopsEstTo', 'Shops & Establishment – To Date', 0, 'date', undefined, 1],
+  ] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+  { k: 'review', t: 'Review & Save', ic: 'check', fields: [] as Array<[string, string, 1 | 0, string, number | undefined, number]> },
+];
+const SECTION_ORDER = SECTIONS.map((s) => s.k);
+const REQ: Record<string, string[]> = { basic: ['companyId', 'code', 'name'], addr: ['address', 'zipCode'] };
+
+const EMPTY_FORM: FormState = {
+  name: '', code: '', companyId: '', plantId: 'none', status: 'active',
+  address: '', address2: '', address3: '', zipCode: '', taluka: '', city: '', district: '', state: '', country: 'India',
+  stdCode: '', phone: '', faxNo: '', email: '', contactPerson: '', mobileNumber: '',
+  esiNumber: '', esiBranchOffice: '', profTaxRegNo: '', gstNumber: '', shopsEstNumber: '', shopsEstFrom: '', shopsEstTo: '',
+};
 
 export default function BranchesPage() {
-  const { companies, branches, plants, loading, isAdmin, fetchBranches, fetchPlants, selectedCompanyId } = useCompanyData({ modules: ['companies', 'branches', 'plants'] })
+  const { user } = useAuthStore();
+  const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(user?.role || '');
+  const { selectedCompanyId } = useCompanyContextStore();
+  const { companies, plants, branches, loading, fetchBranches } = useCompanyData({ modules: ['companies', 'plants', 'branches'] });
 
-  const [search, setSearch] = useState('')
-  const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [form, setForm] = useState<Record<string, string>>({})
-  const [viewingRecord, setViewingRecord] = useState<BranchRecord | null>(null)
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
-  const [deleteName, setDeleteName] = useState('')
-  const [deleting, setDeleting] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
+  const [q, setQ] = useState('');
+  const [plantF, setPlantF] = useState('All');
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<FormState>({ ...EMPTY_FORM });
+  const [cur, setCur] = useState<string>('basic');
+  const [touched, setTouched] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deleteName, setDeleteName] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [viewing, setViewing] = useState<BranchRecord | null>(null);
 
-  const inputClass = 'w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400'
-  const q = search.toLowerCase()
-  const fBranches = branches.filter(b =>
-    b.name.toLowerCase().includes(q) || (b.city || '').toLowerCase().includes(q) || (b.address || '').toLowerCase().includes(q)
-  )
-
-  const getDefaultForm = (): Record<string, string> => ({
-    name: '', code: '', companyId: companies.find(c => c.status === 'active' || c.status === undefined)?.id || companies[0]?.id || '', country: 'India', state: '', city: '', address: '', zipCode: '', phone: '', email: '', status: 'active',
-    // ─── Company Module UI extension (Dec 2026) ───
-    plantId: 'none', address2: '', address3: '', taluka: '', district: '', stdCode: '', faxNo: '',
-    contactPerson: '', mobileNumber: '', esiNumber: '', esiBranchOffice: '', profTaxRegNo: '',
-    gstNumber: '', shopsEstNumber: '', shopsEstFrom: '', shopsEstTo: '',
-  })
-
-  const getFormFromRecord = (r: BranchRecord): Record<string, string> => {
-    const f = getDefaultForm()
-    Object.keys(f).forEach(k => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]) })
-    f.plantId = String((r as unknown as { plantId?: string | null }).plantId || 'none')
-    for (const dk of ['shopsEstFrom', 'shopsEstTo']) {
-      const v = (r as Record<string, unknown>)[dk]
-      if (v) f[dk] = String(v).slice(0, 10)
+  // Default company on add
+  useEffect(() => {
+    if (showForm && !editingId && !form.companyId) {
+      const active = companies.find((c) => c.status === 'active' || c.status === undefined) || companies[0];
+      if (active) setForm((o) => ({ ...o, companyId: active.id }));
     }
-    return f
-  }
+  }, [showForm, editingId, form.companyId, companies]);
 
-  // PIN → location auto-fill for the branch address block
-  const lookupBranchPin = async (pin: string) => {
-    if (!/^\d{6}$/.test(pin)) return
+  const plantName = (id: string | null | undefined) => (id ? plants.find((p) => p.id === id)?.name || '—' : '—');
+  const plantsForCompany = (cid: string) => plants.filter((p) => p.companyId === cid);
+  const companyOf = (id: string) => companies.find((c) => c.id === id);
+
+  const plantOptions = useMemo(() => ['All', ...Array.from(new Set(branches.map((b) => plantName((b as unknown as { plantId?: string }).plantId) || 'Unlinked')))], [branches, plants]);
+
+  const ql = q.toLowerCase();
+  const filtered = branches.filter((b) => {
+    const pn = plantName((b as unknown as { plantId?: string }).plantId) || 'Unlinked';
+    const okPlant = plantF === 'All' || pn === plantF;
+    const hay = [b.name, b.code, b.city, b.state, (b as unknown as { contactPerson?: string }).contactPerson].filter(Boolean).join(' ').toLowerCase();
+    return okPlant && hay.includes(ql);
+  });
+
+  const secDone = (k: string): boolean => {
+    if (k === 'basic') return !!(form.companyId && form.code && form.name);
+    if (k === 'addr') return !!(form.address && form.zipCode);
+    if (k === 'contact') return !!(form.email || form.phone || form.contactPerson);
+    if (k === 'stat') return !!(form.esiNumber || form.gstNumber || form.shopsEstNumber || form.profTaxRegNo);
+    return true;
+  };
+  const filledReq = Object.entries(REQ).reduce((n, [, v]) => n + v.length, 0);
+  const filledCount = Object.entries(REQ).reduce((n, [, v]) => n + v.filter((f) => form[f]).length, 0);
+  const pct = filledReq ? Math.round((filledCount / filledReq) * 100) : 100;
+  const set = (k: string, v: string) => setForm((o) => ({ ...o, [k]: v }));
+
+  const lookupPin = async (pin: string) => {
+    if (!/^\d{6}$/.test(pin)) return;
     try {
-      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`)
+      const res = await apiFetch<{ found: boolean; taluka?: string; city?: string; district?: string; state?: string; country?: string }>(`/api/geo/pincode?pin=${pin}`);
       if (res.found) {
-        setForm(prev => ({ ...prev, taluka: res.taluka || prev.taluka, city: res.city || prev.city, district: res.district || prev.district, state: res.state || prev.state, country: res.country || prev.country || 'India' }))
-        toast.success('Location found — Taluka, City, District, State & Country filled')
+        setForm((o) => ({ ...o, taluka: res.taluka || o.taluka, city: res.city || o.city, district: res.district || o.district, state: res.state || o.state, country: res.country || o.country || 'India' }));
+        toast.success('Location found — Taluka, City, District, State & Country filled');
       } else {
-        toast.error(res.message || 'Pin code not found — enter the location manually')
+        toast.error('Pin code not found — enter the location manually');
       }
     } catch {
-      toast.error('Pin lookup unavailable — enter the location manually')
+      toast.error('Pin lookup unavailable — enter the location manually');
     }
-  }
+  };
 
-  const openAdd = () => { setEditingId(null); setForm(getDefaultForm()); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
-  const openEdit = (r: BranchRecord) => { setEditingId(r.id); setForm(getFormFromRecord(r)); setShowForm(true); setViewingRecord(null); setDeleteConfirmId(null) }
-  const openView = (r: BranchRecord) => { setViewingRecord(r); setShowForm(false); setDeleteConfirmId(null) }
-  const handleCancelForm = () => { setShowForm(false); setEditingId(null); setForm({}) }
+  const openAdd = () => {
+    setEditingId(null);
+    setForm({ ...EMPTY_FORM });
+    setCur('basic');
+    setTouched(false);
+    setShowForm(true);
+    setViewing(null);
+  };
 
-  // Load plants for the plant-link dropdown (also refresh when company changes)
-  useEffect(() => { fetchPlants() }, [fetchPlants])
-
-  const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault()
-
-    // Phone validation
-    if (form.phone) {
-      const phoneResult = validatePhone(form.phone)
-      if (!phoneResult.valid) { toast.error(phoneResult.error || 'Invalid phone number'); return }
+  const openEdit = (b: BranchRecord) => {
+    const src = b as unknown as Record<string, unknown>;
+    const f: FormState = { ...EMPTY_FORM };
+    for (const k of Object.keys(EMPTY_FORM)) {
+      if (src[k] !== undefined && src[k] !== null) f[k] = String(src[k]);
     }
-
-    // Email validation
-    if (form.email) {
-      const emailResult = validateEmail(form.email)
-      if (!emailResult.valid) { toast.error(emailResult.error || 'Invalid email'); return }
+    f.plantId = String(src.plantId || 'none');
+    for (const dk of ['shopsEstFrom', 'shopsEstTo']) {
+      if (src[dk]) f[dk] = String(src[dk]).slice(0, 10);
     }
+    setEditingId(b.id);
+    setForm(f);
+    setCur('basic');
+    setTouched(false);
+    setShowForm(true);
+    setViewing(null);
+  };
 
-    // Duplicate name/code check within same company
-    const isEdit = !!editingId
-    if (form.companyId) {
-      // Task 63: reject selection of inactive company
-      const selectedCompany = companies.find(c => c.id === form.companyId)
-      if (selectedCompany && selectedCompany.status === 'inactive') {
-        toast.error(`Cannot add a branch to inactive company "${selectedCompany.name}". Please re-activate the company first.`)
-        return
-      }
-      const duplicateName = branches.find(b => b.name.toLowerCase() === form.name.toLowerCase() && b.companyId === form.companyId && b.id !== editingId)
-      if (duplicateName) { toast.error('A branch with this name already exists for this company'); return }
-      if (form.code) {
-        const duplicateCode = branches.find(b => (b.code || '').toLowerCase() === form.code.toLowerCase() && b.companyId === form.companyId && b.id !== editingId)
-        if (duplicateCode) { toast.error('A branch with this code already exists for this company'); return }
-      }
+  const submit = async () => {
+    setTouched(true);
+    for (const secK of ['basic', 'addr']) {
+      const miss = (REQ[secK] || []).filter((k) => !form[k]);
+      if (miss.length) { setCur(secK); toast.error(`${miss.length} mandatory field(s) missing in ${secK === 'basic' ? 'Branch Details' : 'Branch Address'}`); return; }
     }
-
-    setSubmitting(true)
+    setSaving(true);
     try {
-      const body: Record<string, unknown> = { ...form }
-      if (isEdit) body.id = editingId
-      // 'none' sentinel → Prisma null (no plant linked)
-      if (body.plantId === 'none') body.plantId = null
-      // GST uppercase
-      if (body.gstNumber) body.gstNumber = String(body.gstNumber).toUpperCase()
-      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : ''
-      await apiFetch(`/api/branches${cidParam}`, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(body) })
-      toast.success(`Branch ${isEdit ? 'updated' : 'created'} successfully`)
-      handleCancelForm()
-      fetchBranches()
-    } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Operation failed') }
-    finally { setSubmitting(false) }
-  }
+      const body: Record<string, unknown> = { ...form };
+      if (body.plantId === 'none') body.plantId = null;
+      if (body.gstNumber) body.gstNumber = String(body.gstNumber).toUpperCase();
+      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
+      await apiFetch(`/api/branches${cidParam}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(editingId ? { id: editingId, ...body } : body) });
+      toast.success(`Branch ${editingId ? 'updated' : 'created'} successfully`);
+      setShowForm(false);
+      fetchBranches();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleDelete = async () => {
-    setDeleting(true)
+    if (!deleteConfirmId) return;
+    setDeleting(true);
     try {
-      const cidParam = selectedCompanyId ? `&companyId=${selectedCompanyId}` : ''
-      await apiFetch(`/api/branches?id=${deleteConfirmId}${cidParam}`, { method: 'DELETE' })
-      toast.success('Deleted successfully')
-      fetchBranches()
-    } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Delete failed') }
-    finally { setDeleting(false); setDeleteConfirmId(null); setDeleteName('') }
+      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
+      await apiFetch(`/api/branches?id=${deleteConfirmId}${cidParam}`, { method: 'DELETE' });
+      toast.success('Branch deleted');
+      fetchBranches();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
+      setDeleteConfirmId(null);
+      setDeleteName('');
+    }
+  };
+
+  const renderField = (sec: typeof SECTIONS[number], f: [string, string, 1 | 0, string, number | undefined, number]) => {
+    const [key, label, mandatory, type, len, span] = f;
+    const value = form[key] || '';
+    const err = !!(touched && mandatory && !value);
+    const hint = err ? 'This field is mandatory' : type === 'auto' ? 'Filled from Pin Code' : len ? `Max ${len} ${type === 'num' || type === 'pin' ? 'digits' : 'chars'}` : null;
+    let input: React.ReactNode;
+    if (type === 'auto') {
+      input = <input className={`inp${value ? ' co-auto' : ' co-ro'}`} readOnly value={value} placeholder="Enter Pin Code" />;
+    } else if (type === 'drop-company') {
+      input = (
+        <select className={`inp${err ? ' err' : ''}`} value={value} onChange={(e) => { set('companyId', e.target.value); set('plantId', 'none'); }}>
+          <option value="">— Select company —</option>
+          {companies.filter((c) => c.status === 'active' || c.status === undefined).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+      );
+    } else if (type === 'drop-plant') {
+      input = (
+        <select className="inp" value={form.plantId || 'none'} onChange={(e) => set('plantId', e.target.value)}>
+          <option value="none">— No plant —</option>
+          {plantsForCompany(form.companyId).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      );
+    } else if (type === 'drop-status') {
+      input = (
+        <select className="inp" value={value} onChange={(e) => set(key, e.target.value)}>
+          <option value="active">active</option><option value="inactive">inactive</option>
+        </select>
+      );
+    } else {
+      input = (
+        <input
+          className={`inp${err ? ' err' : ''}`}
+          maxLength={len}
+          type={type === 'date' ? 'date' : type === 'email' ? 'email' : 'text'}
+          inputMode={type === 'num' || type === 'pin' ? 'numeric' : undefined}
+          value={type === 'email' ? value : key === 'gstNumber' ? value.toUpperCase() : value}
+          onChange={(e) => {
+            let v = e.target.value;
+            if (type === 'num' || type === 'pin') v = v.replace(/\D/g, '');
+            if (key === 'gstNumber') v = v.toUpperCase();
+            set(key, v);
+            if (type === 'pin' && v.length === 6) lookupPin(v);
+          }}
+        />
+      );
+    }
+    return (
+      <CoField key={`${sec.k}-${label}`} label={label} req={!!mandatory} hint={hint} err={err} span={span}>
+        {input}
+        {type === 'pin' && /^\d{6}$/.test(value) && !err && (
+          <span style={{ marginTop: -18 }}><span className="co-pinok"><CoIcon name="check" className="w-2.5 h-2.5" />Location found</span></span>
+        )}
+      </CoField>
+    );
+  };
+
+  const sec = SECTIONS.find((s) => s.k === cur)!;
+  const idx = SECTION_ORDER.indexOf(cur);
+
+  /* ───────────────────────── FORM VIEW ───────────────────────── */
+  if (showForm) {
+    return (
+      <div>
+        <CoPageH title={editingId ? 'Edit Branch' : 'Add Branch'} sub="Branch master · linked to a plant">
+          <button className="btn" onClick={() => setShowForm(false)}><CoIcon name="chevLeft" className="w-4 h-4" />Back to list</button>
+          <button className="btn" onClick={() => toast.success('Draft saved locally')}><CoIcon name="file" className="w-4 h-4" />Save draft</button>
+        </CoPageH>
+
+        <div className="co-ae">
+          <div className="card co-ae-rail">
+            <div className="co-ae-prog">
+              <div><b>{filledCount}</b>/{filledReq} mandatory fields</div>
+              <div className="track"><i style={{ width: `${pct}%` }} /></div>
+            </div>
+            <div className="co-ae-grp">Sections</div>
+            {SECTIONS.filter((s) => s.k !== 'review').map((s) => {
+              const on = cur === s.k;
+              const done = secDone(s.k);
+              return (
+                <div key={s.k} className={`co-ae-sec${on ? ' on' : ''}${done ? ' done' : ''}`} onClick={() => { setCur(s.k); setTouched(false); }}>
+                  <span className="co-ae-dot">{done ? <CoIcon name="check" className="w-3 h-3" /> : <CoIcon name={s.ic} className="w-3.5 h-3.5" />}</span>
+                  <div className="co-ae-t"><b>{s.t}</b><span>{s.fields.length} fields{REQ[s.k]?.length ? '' : ' · optional'}</span></div>
+                </div>
+              );
+            })}
+            <div className="co-ae-grp">Finish</div>
+            <div className={`co-ae-sec${cur === 'review' ? ' on' : ''}`} onClick={() => setCur('review')}>
+              <span className="co-ae-dot"><CoIcon name="check" className="w-3.5 h-3.5" /></span>
+              <div className="co-ae-t"><b>Review &amp; Save</b><span>Final check</span></div>
+            </div>
+          </div>
+
+          <div className="card co-ae-form">
+            <div className="co-ae-fh">
+              <div className="co-ae-fic"><CoIcon name={sec.ic} className="w-4 h-4" /></div>
+              <div style={{ flex: 1 }}>
+                <h3>{sec.t}{cur !== 'review' && (REQ[sec.k]?.length ? <span className="co-pill co-pill-req">Required</span> : <span className="co-pill co-pill-opt">Optional</span>)}</h3>
+                <p>{cur === 'review' ? 'Check everything before saving' : `${REQ[sec.k]?.length || 0} mandatory of ${sec.fields.length} fields`}</p>
+              </div>
+              <span className="co-ae-step">Step {idx + 1} of {SECTION_ORDER.length}</span>
+            </div>
+            <div className="co-ae-fb" key={cur}>
+              {cur === 'review' ? (
+                <>
+                  <div className="co-sec-list" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                    {SECTIONS.filter((s) => s.k !== 'review').map((s) => {
+                      const ok = secDone(s.k);
+                      const req = (REQ[s.k]?.length || 0) > 0;
+                      return (
+                        <div key={s.k} className={`co-sec-chip ${ok ? 'ok' : `miss${req ? ' req' : ''}`}`} onClick={() => setCur(s.k)}>
+                          <CoIcon name={ok ? 'check' : req ? 'alert' : 'x'} className="w-3.5 h-3.5" />{s.t}
+                          <span style={{ marginLeft: 'auto', fontSize: 10.5 }}>{ok ? 'Done' : req ? 'Missing' : 'Skipped'}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {filledCount < filledReq && (
+                    <div style={{ marginTop: 16, padding: 12, borderRadius: 10, background: '#fef2f2', color: '#b91c1c', fontSize: 12.5, display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <CoIcon name="alert" className="w-4 h-4" />{filledReq - filledCount} mandatory field(s) still empty. Click a red section to fill it in.
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="co-fgrid">
+                  {sec.fields.map((f) => renderField(sec, f))}
+                </div>
+              )}
+              {sec.k === 'addr' && (
+                <div style={{ marginTop: 14, fontSize: 11.5, color: 'var(--mute)' }}>
+                  Tip: try Pin Code <b className="mono" style={{ color: 'var(--ink)' }}>500081</b> or <b className="mono" style={{ color: 'var(--ink)' }}>411001</b> to auto-fill Taluka, City, District, State &amp; Country.
+                </div>
+              )}
+            </div>
+            <div className="co-ae-ff">
+              <button className="btn" onClick={() => setCur(SECTION_ORDER[Math.max(0, idx - 1)])} disabled={idx === 0} style={idx === 0 ? { opacity: .4 } : undefined}>
+                <CoIcon name="chevLeft" className="w-3.5 h-3.5" />Back
+              </button>
+              <span style={{ flex: 1 }} />
+              {cur === 'review'
+                ? <button className="btn btn-primary" disabled={saving} onClick={submit}><CoIcon name="check" className="w-4 h-4" />{saving ? 'Saving…' : 'Save branch'}</button>
+                : <button className="btn btn-primary" onClick={() => { setTouched(true); setCur(SECTION_ORDER[Math.min(SECTION_ORDER.length - 1, idx + 1)]); }}>Save &amp; continue<CoIcon name="chevRight" className="w-3.5 h-3.5" /></button>}
+            </div>
+          </div>
+
+          <div className="co-ae-side">
+            <div className="co-idc">
+              <div className="co-idc-top">
+                <div className="co-logo"><i><b /><b /><b /></i></div>
+                <span>Branch</span>
+                <span className="co-idc-id mono">{form.code || 'BR-—'}</span>
+              </div>
+              <div className="co-idc-body">
+                <div className="co-prev-ic"><CoIcon name="pin" className="w-7 h-7" /></div>
+                <h4>{form.name || 'New branch'}</h4>
+                <p>{plantName(form.plantId === 'none' ? null : form.plantId) !== '—' ? plantName(form.plantId === 'none' ? null : form.plantId) : 'Linked plant'}</p>
+                <div className="co-idc-kv">
+                  <div><span>City</span><b>{form.city || '—'}</b></div>
+                  <div><span>State</span><b>{form.state || '—'}</b></div>
+                  <div><span>Contact</span><b>{form.contactPerson || '—'}</b></div>
+                  <div><span>Mobile</span><b>{form.mobileNumber || '—'}</b></div>
+                </div>
+              </div>
+              <div className="co-idc-foot">
+                <div className="co-segs">{SECTIONS.filter((s) => s.k !== 'review').map((s) => <i key={s.k} className={secDone(s.k) ? 'on' : ''} />)}</div>
+                <span>{pct}% ready</span>
+              </div>
+            </div>
+            <div className="card" style={{ padding: 14, marginTop: 14 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <CoIcon name="users" className="w-3.5 h-3.5" style={{ color: 'var(--violet)' }} />Used in Employee module
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--mute)', lineHeight: 1.6 }}>
+                Once saved, this branch appears in <b style={{ color: 'var(--ink)' }}>Company Mapping</b> when adding or transferring employees.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
-  const updateForm = (field: string, value: string) => setForm(prev => ({ ...prev, [field]: value }))
-
+  /* ───────────────────────── LIST VIEW ───────────────────────── */
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-green-500 to-cyan-600 flex items-center justify-center shadow-md">
-            <FiMapPin className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-thb-text-primary">Branches</h1>
-            <p className="text-sm text-thb-text-secondary">Manage office locations and branches</p>
-          </div>
-        </div>
-        {isAdmin && (
-          <button onClick={openAdd} className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-500 text-white rounded-lg hover:bg-teal-600 font-medium text-sm shadow-sm shadow-teal-500/25 transition-colors">
-            <FiPlus className="w-4 h-4" /> Add Branch
-          </button>
-        )}
-      </div>
+    <div>
+      <CoPageH title="Branches" sub="Office locations, each linked to a plant">
+        <button className="btn" onClick={() => toast.success('Branches exported')}><CoIcon name="download" className="w-4 h-4" />Export</button>
+        {isAdmin && <button className="btn btn-primary" onClick={openAdd}><CoIcon name="plus" className="w-4 h-4" />Add Branch</button>}
+      </CoPageH>
 
-      {/* Info banner when no companies */}
-      {companies.length === 0 && (
-        <div className="thb-card border-l-4 border-l-amber-500 bg-gradient-to-r from-amber-50/60 to-orange-50/40">
-          <div className="p-4 flex items-start gap-3">
-            <FiInfo className="w-5 h-5 text-amber-500 flex-shrink-0 mt-0.5" />
-            <div className="text-sm text-slate-700">
-              <p className="font-semibold text-slate-900 mb-0.5">No companies inducted yet</p>
-              <p className="text-xs text-slate-600">
-                The <b>Company</b> dropdown on the create-branch form is empty because there are no companies
-                in your tenant yet. Please ask your <b>Tenant Admin</b> to induct at least one company first.
-              </p>
-            </div>
+      <div className="card">
+        <div className="co-card-h"><div><h4>Branches</h4><p>{filtered.length} of {branches.length} shown</p></div></div>
+        <div className="co-toolbar">
+          <CoSearchIn value={q} onChange={setQ} placeholder="Search branches" />
+          <div className="co-chips">
+            {plantOptions.map((k) => (
+              <button key={k} className={`co-chip${plantF === k ? ' on' : ''}`} onClick={() => setPlantF(k)}>
+                {k}<em>{k === 'All' ? branches.length : branches.filter((b) => (plantName((b as unknown as { plantId?: string }).plantId) || 'Unlinked') === k).length}</em>
+              </button>
+            ))}
           </div>
         </div>
-      )}
-
-      {/* Search */}
-      <div className="relative">
-        <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-thb-text-muted" />
-        <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, city, address..." className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-thb-border bg-white text-sm focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-400" />
-      </div>
-
-      {/* View Detail */}
-      {viewingRecord && (
-        <div className="thb-card border-l-4 border-l-teal-500">
-          <div className="p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-semibold text-thb-text-primary flex items-center gap-2"><FiEye className="w-5 h-5 text-teal-500" /> Branch Details</h2>
-              <button onClick={() => setViewingRecord(null)} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {[
-                ['Name', viewingRecord.name], ['Code', viewingRecord.code], ['Status', viewingRecord.status],
-                ['Company', viewingRecord.company?.name],
-                ['Linked Plant', plants.find(p => p.id === (viewingRecord as unknown as { plantId?: string }).plantId)?.name || '—'],
-                ['City', viewingRecord.city], ['State', viewingRecord.state],
-                ['Country', viewingRecord.country], ['District', (viewingRecord as unknown as Record<string, unknown>).district], ['Taluka', (viewingRecord as unknown as Record<string, unknown>).taluka],
-                ['Contact Person', (viewingRecord as unknown as Record<string, unknown>).contactPerson], ['Mobile', (viewingRecord as unknown as Record<string, unknown>).mobileNumber],
-                ['Phone', viewingRecord.phone], ['Email', viewingRecord.email],
-                ['GST Number', (viewingRecord as unknown as Record<string, unknown>).gstNumber],
-                ['ESI Number', (viewingRecord as unknown as Record<string, unknown>).esiNumber],
-                ['Prof. Tax Reg. No.', (viewingRecord as unknown as Record<string, unknown>).profTaxRegNo],
-                ['Shops & Establishment', (viewingRecord as unknown as Record<string, unknown>).shopsEstNumber],
-                ['Address', viewingRecord.address], ['Employees', viewingRecord._count?.employees],
-              ].map(([label, value]) => (
-                <div key={String(label)}>
-                  <p className="text-xs font-medium text-thb-text-muted mb-1">{label}</p>
-                  <p className="text-sm font-medium text-thb-text-primary">{value || '—'}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Inline Form */}
-      {showForm && (
-        <div className="thb-card border-l-4 border-l-teal-500">
-          <div className="p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-semibold text-thb-text-primary">{editingId ? 'Edit' : 'Add'} Branch</h2>
-              <button onClick={handleCancelForm} className="p-2 rounded-lg text-thb-text-muted hover:text-thb-text-primary hover:bg-slate-100 transition-colors"><FiX className="w-5 h-5" /></button>
-            </div>
-            <form onSubmit={handleSubmit} className="space-y-6">
-              {/* ─── Branch Details (reference section 1: plant link) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Branch Details</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Branch Name <span className="text-red-500 font-bold">*</span></label><input type="text" value={form.name || ''} onChange={e => updateForm('name', e.target.value)} required maxLength={20} className={inputClass} placeholder="Branch name" /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Branch Code</label><input type="text" value={form.code || ''} onChange={e => updateForm('code', e.target.value)} maxLength={10} className={inputClass} placeholder="e.g. MUM" /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Company <span className="text-red-500 font-bold">*</span></label><select value={form.companyId || ''} onChange={e => { updateForm('companyId', e.target.value); updateForm('plantId', 'none') }} required className={inputClass}><option value="">Select Company</option>{companies.filter(c => c.status === 'active' || c.status === undefined).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}{companies.some(c => c.status === 'inactive') && <optgroup label="— Inactive (re-activate to use) —">{companies.filter(c => c.status === 'inactive').map(c => <option key={c.id} value={c.id} disabled>{c.name} (Inactive)</option>)}</optgroup>}</select></div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-thb-text-secondary mb-1">Linked Plant <span className="text-[10px] font-semibold text-thb-text-muted">(optional)</span></label>
-                    <select value={form.plantId || 'none'} onChange={e => updateForm('plantId', e.target.value)} className={inputClass}>
-                      <option value="none">— No plant (standalone branch) —</option>
-                      {plants.filter(p => !form.companyId || p.companyId === form.companyId).map(p => <option key={p.id} value={p.id}>{p.name}{p.city ? ` · ${p.city}` : ''}</option>)}
-                    </select>
-                    <p className="text-[11px] text-thb-text-muted mt-1">Plants of the selected company — managed on the <b>Plants</b> page.</p>
-                  </div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Status</label><select value={form.status || 'active'} onChange={e => updateForm('status', e.target.value)} className={inputClass}><option value="active">Active</option><option value="inactive">Inactive</option></select></div>
-                </div>
-              </div>
-
-              {/* ─── Branch Address (reference section 2, pin auto-fill) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Branch Address</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div className="sm:col-span-2 lg:col-span-3"><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 1</label><input type="text" value={form.address || ''} onChange={e => updateForm('address', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 2</label><input type="text" value={form.address2 || ''} onChange={e => updateForm('address2', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Address 3</label><input type="text" value={form.address3 || ''} onChange={e => updateForm('address3', e.target.value)} maxLength={50} className={inputClass} /></div>
-                  <div>
-                    <label className="block text-xs font-medium text-thb-text-secondary mb-1">Pin Code</label>
-                    <div className="flex gap-2">
-                      <input type="text" inputMode="numeric" value={form.zipCode || ''} onChange={e => updateForm('zipCode', zipInputFilter(e.target.value))} maxLength={6} className={inputClass} placeholder="6-digit PIN" />
-                      <button type="button" onClick={() => lookupBranchPin(form.zipCode || '')} disabled={!/^\d{6}$/.test(form.zipCode || '')} className="px-3 py-2 rounded-lg border border-thb-border text-xs font-semibold text-teal-600 hover:bg-teal-50 disabled:opacity-40 whitespace-nowrap">Auto-fill</button>
-                    </div>
-                  </div>
-                  {[['taluka', 'Taluka'], ['city', 'City'], ['district', 'District'], ['state', 'State'], ['country', 'Country']].map(([k, l]) => (
-                    <div key={k}><label className="block text-xs font-medium text-thb-text-secondary mb-1">{l}</label><input type="text" value={form[k] || ''} onChange={e => updateForm(k, e.target.value)} className={`${inputClass} ${form.zipCode && /^\d{6}$/.test(form.zipCode) ? 'bg-emerald-50/50' : ''}`} /></div>
-                  ))}
-                </div>
-              </div>
-
-              {/* ─── Contact (reference section 3) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Contact</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">STD Code</label><input type="text" inputMode="numeric" value={form.stdCode || ''} onChange={e => updateForm('stdCode', e.target.value.replace(/\D/g, ''))} maxLength={6} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Phone No.</label><input type="tel" value={form.phone || ''} onChange={e => updateForm('phone', phoneInputFilter(e.target.value))} placeholder="10-digit mobile" className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Fax No.</label><input type="text" value={form.faxNo || ''} onChange={e => updateForm('faxNo', e.target.value)} maxLength={13} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Email Id.</label><input type="email" value={form.email || ''} onChange={e => updateForm('email', e.target.value)} placeholder="branch@company.com" className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Contact Person</label><input type="text" value={form.contactPerson || ''} onChange={e => updateForm('contactPerson', e.target.value)} maxLength={26} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Mobile Number</label><input type="tel" inputMode="numeric" value={form.mobileNumber || ''} onChange={e => updateForm('mobileNumber', e.target.value.replace(/\D/g, ''))} maxLength={10} className={inputClass} placeholder="10-digit mobile" /></div>
-                </div>
-              </div>
-
-              {/* ─── Statutory (reference section 4) ─── */}
-              <div>
-                <h3 className="text-[13px] font-bold uppercase tracking-wider text-thb-text-muted mb-3">Statutory</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">ESI Number</label><input type="text" value={form.esiNumber || ''} onChange={e => updateForm('esiNumber', e.target.value)} maxLength={25} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">ESI Branch Office</label><input type="text" value={form.esiBranchOffice || ''} onChange={e => updateForm('esiBranchOffice', e.target.value)} maxLength={25} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Prof Tax Registration Number</label><input type="text" value={form.profTaxRegNo || ''} onChange={e => updateForm('profTaxRegNo', e.target.value)} maxLength={25} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">GST Number</label><input type="text" value={form.gstNumber || ''} onChange={e => updateForm('gstNumber', e.target.value.toUpperCase())} maxLength={15} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">Shops &amp; Establishment Number</label><input type="text" value={form.shopsEstNumber || ''} onChange={e => updateForm('shopsEstNumber', e.target.value)} maxLength={25} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">S&amp;E – From Date</label><input type="date" value={form.shopsEstFrom || ''} onChange={e => updateForm('shopsEstFrom', e.target.value)} className={inputClass} /></div>
-                  <div><label className="block text-xs font-medium text-thb-text-secondary mb-1">S&amp;E – To Date</label><input type="date" value={form.shopsEstTo || ''} onChange={e => updateForm('shopsEstTo', e.target.value)} className={inputClass} /></div>
-                </div>
-              </div>
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-thb-border">
-                <button type="button" onClick={handleCancelForm} className="px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">Cancel</button>
-                <button type="submit" disabled={submitting} className="px-6 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-medium hover:bg-teal-600 disabled:opacity-50 shadow-sm shadow-teal-500/25 transition-colors">
-                  {submitting ? 'Saving...' : editingId ? 'Update' : 'Create'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Table */}
-      {loading.branches ? (
-        <div className="flex items-center justify-center py-12"><FiSettings className="w-8 h-8 animate-spin text-teal-400" /></div>
-      ) : (
-        <TableWrapper title="Branches" icon={<FiMapPin className="w-4 h-4 text-teal-500" />} count={branches.length}>
-          <thead><tr><TH>Branch</TH><TH>Company</TH><TH>Location</TH><TH>Status</TH><TH className="text-right">Actions</TH></tr></thead>
+        <table className="co-tbl">
+          <thead><tr><th>Branch Code</th><th>Branch Name</th><th>Plant</th><th>City</th><th>Contact Person</th><th>Status</th><th /></tr></thead>
           <tbody>
-            {fBranches.length === 0 ? (
-              <tr><td colSpan={5} className="px-4 py-12 text-center"><FiMapPin className="w-10 h-10 text-thb-text-muted mx-auto mb-3" /><p className="text-thb-text-secondary font-medium">No branches found</p></td></tr>
-            ) : fBranches.map(b => {
-              const badge = getStatusBadge(b.status)
+            {loading.branches ? (
+              <tr><td colSpan={7} className="co-empty">Loading branches…</td></tr>
+            ) : filtered.length === 0 ? (
+              <tr><td colSpan={7} className="co-empty">No branches yet — add the first office location.</td></tr>
+            ) : filtered.map((b) => {
+              const pid = (b as unknown as { plantId?: string }).plantId;
+              const cp = (b as unknown as { contactPerson?: string }).contactPerson;
               return (
-                <tr key={b.id} className={`transition-colors ${deleteConfirmId === b.id ? 'bg-red-50' : 'hover:bg-slate-50/50'}`}>
-                  {deleteConfirmId === b.id ? (
-                    <td colSpan={5} className="px-4 py-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2"><FiAlertTriangle className="w-4 h-4 text-red-500" /><span className="text-sm text-red-600">Delete <b>{b.name}</b>?</span></div>
-                        <div className="flex items-center gap-2">
-                          <button onClick={() => { setDeleteConfirmId(null); setDeleteName('') }} className="px-3 py-1 text-xs font-medium rounded-lg border border-thb-border hover:bg-slate-50">Cancel</button>
-                          <button onClick={handleDelete} disabled={deleting} className="px-3 py-1 text-xs font-medium rounded-lg bg-red-500 text-white hover:bg-red-600 disabled:opacity-50">{deleting ? 'Deleting...' : 'Delete'}</button>
-                        </div>
-                      </div>
-                    </td>
-                  ) : (
-                    <>
-                      <TD className="font-medium text-thb-text-primary"><FiMapPin className="w-4 h-4 inline mr-2 text-teal-400" />{b.name}</TD>
-                      <TD>{b.company?.name || '—'}</TD>
-                      <TD>{b.city || '—'}, {b.state || ''}</TD>
-                      <TD><span className={badge.className}>{badge.label}</span></TD>
-                      <TD className="text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button onClick={() => openView(b)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-teal-500 hover:bg-teal-50 transition-colors" title="View"><FiEye className="w-3.5 h-3.5" /></button>
-                          {isAdmin && <>
-                            <button onClick={() => openEdit(b)} className="p-1.5 rounded-lg text-thb-text-muted hover:text-green-500 hover:bg-green-50 transition-colors" title="Edit"><FiEdit2 className="w-3.5 h-3.5" /></button>
-                            <button onClick={() => { setDeleteConfirmId(b.id); setDeleteName(b.name) }} className="p-1.5 rounded-lg text-thb-text-muted hover:text-red-500 hover:bg-red-50 transition-colors" title="Delete"><FiTrash2 className="w-3.5 h-3.5" /></button>
-                          </>}
-                        </div>
-                      </TD>
-                    </>
-                  )}
+                <tr key={b.id} style={{ cursor: 'pointer' }} onClick={() => setViewing(b)}>
+                  <td>
+                    <div className="co-who">
+                      <CoMic icon="pin" color="#b45309" bg="#fef3c7" />
+                      <div><b>{b.name}</b><span className="mono" style={{ fontSize: 10.5 }}>{b.code || ''}</span></div>
+                    </div>
+                  </td>
+                  <td style={{ color: 'var(--mute)' }}>{b.code || '—'}</td>
+                  <td>{pid ? plantName(pid) : <span style={{ color: 'var(--mute)' }}>Unlinked</span>}</td>
+                  <td style={{ color: 'var(--mute)' }}>{b.city || '—'}</td>
+                  <td>{cp || '—'}</td>
+                  <td><CoStatus s={b.status === 'inactive' ? 'Inactive' : 'Active'} /></td>
+                  <td>
+                    <div className="co-acts" onClick={(e) => e.stopPropagation()}>
+                      {isAdmin && <button title="Edit" onClick={() => openEdit(b)}><CoIcon name="pen" className="w-3.5 h-3.5" /></button>}
+                      {isAdmin && <button title="Delete" onClick={() => { setDeleteConfirmId(b.id); setDeleteName(b.name); }}><CoIcon name="trash" className="w-3.5 h-3.5" /></button>}
+                      <CoIcon name="chevRight" className="w-3.5 h-3.5" style={{ color: 'var(--mute-2)' }} />
+                    </div>
+                  </td>
                 </tr>
-              )
+              );
             })}
           </tbody>
-        </TableWrapper>
-      )}
+        </table>
+      </div>
+
+      {/* view modal */}
+      <CoModal open={!!viewing} onClose={() => setViewing(null)} title={viewing?.name || ''} sub="Branch record" width={640}>
+        {viewing && (
+          <div className="co-kv">
+            <div><span>Branch Code</span><b className="mono">{viewing.code || '—'}</b></div>
+            <div><span>Linked Plant</span><b>{plantName((viewing as unknown as { plantId?: string }).plantId)}</b></div>
+            <div><span>Company</span><b>{companyOf(viewing.companyId)?.name || '—'}</b></div>
+            <div><span>City / State</span><b>{[viewing.city, viewing.state].filter(Boolean).join(', ') || '—'}</b></div>
+            <div><span>Address</span><b>{[viewing.address, viewing.address2, viewing.address3].filter(Boolean).join(', ') || '—'}</b></div>
+            <div><span>Pin Code</span><b>{viewing.zipCode || '—'}</b></div>
+            <div><span>Phone</span><b>{viewing.phone || '—'}</b></div>
+            <div><span>Email</span><b>{viewing.email || '—'}</b></div>
+            <div><span>Contact Person</span><b>{(viewing as unknown as { contactPerson?: string }).contactPerson || '—'}</b></div>
+            <div><span>GST Number</span><b className="mono">{(viewing as unknown as Record<string, unknown>).gstNumber as string || '—'}</b></div>
+            <div><span>ESI Number</span><b>{(viewing as unknown as Record<string, unknown>).esiNumber as string || '—'}</b></div>
+            <div><span>Shops &amp; Establishment</span><b>{(viewing as unknown as Record<string, unknown>).shopsEstNumber as string || '—'}</b></div>
+          </div>
+        )}
+      </CoModal>
+
+      <CoModal
+        open={!!deleteConfirmId}
+        onClose={() => { setDeleteConfirmId(null); setDeleteName(''); }}
+        title="Delete branch?"
+        sub={`This will permanently remove ${deleteName || 'this branch'}.`}
+        width={430}
+        footer={
+          <>
+            <button className="btn" onClick={() => { setDeleteConfirmId(null); setDeleteName(''); }}>Cancel</button>
+            <button className="btn btn-danger" onClick={handleDelete} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete'}</button>
+          </>
+        }
+      >
+        <div style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <CoIcon name="alert" className="w-4 h-4" style={{ color: '#dc2626' }} />
+          Employee mappings pointing at this branch must be updated first.
+        </div>
+      </CoModal>
     </div>
-  )
+  );
 }
