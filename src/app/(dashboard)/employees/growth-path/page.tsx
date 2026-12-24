@@ -563,6 +563,7 @@ export default function GrowthPathHistoryPage() {
   const emp = detail?.employee;
   const events = detail?.events || [];
   const j = journey;
+  const first = events[0];
   const nowFrac = new Date().getFullYear() + new Date().getMonth() / 12;
   const withCompany = first ? dur(ym(first.date), j?.exitDate ? ym(j.exitDate) : nowFrac) : '—';
   const chips = first
