@@ -262,7 +262,8 @@ export default function PromotionPage() {
     queueMicrotask(() => { void fetchDetail(activeEmpId); });
   }, [activeEmpId, fetchDetail]);
 
-  const pickEmp = (opt: string) => {
+  const pickEmp = (evOrOpt: React.ChangeEvent<HTMLSelectElement> | string) => {
+    const opt = typeof evOrOpt === 'string' ? evOrOpt : evOrOpt?.target?.value || '';
     const id = opt.slice(opt.lastIndexOf('·') + 1).trim();
     const row = employees.find((e: { id?: unknown; employeeId?: unknown }) => String(e.employeeId ?? e.id) === id || String(e.id) === id);
     const realId = String(row?.id ?? id);
@@ -483,7 +484,7 @@ export default function PromotionPage() {
                 <Select value={empOpt} onChange={pickEmp} options={empOptions} placeholder={empOptions.length ? 'Select employee' : 'No employees found'} />
               </Field>
               <Field label="Promotion Type" req>
-                <Select value={fType} onChange={(v: string) => setFType(v)} options={PROMO_TYPES} />
+                <Select value={fType} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFType(e.target.value)} options={PROMO_TYPES} />
               </Field>
             </Grid>
           </Section>
@@ -492,11 +493,11 @@ export default function PromotionPage() {
             {emp ? (
               <div className="xfer">
                 <div className="xf-h"><span /><b>Current</b><span /><b>Proposed</b></div>
-                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(v: string) => setRoleChoice({ emp: activeEmpId, role: v })} options={roleOptions} /></div>
-                <div className="xf-r"><span className="lbl">Grade / Level <em>*</em></span><div className="xf-cur">{emp.level}</div><Icon name="right" size={14} /><Select value={fLevel} onChange={(v: string) => setFLevel(v)} options={LEVEL_OPTIONS} /></div>
+                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setRoleChoice({ emp: activeEmpId, role: e.target.value })} options={roleOptions} /></div>
+                <div className="xf-r"><span className="lbl">Grade / Level <em>*</em></span><div className="xf-cur">{emp.level}</div><Icon name="right" size={14} /><Select value={fLevel} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFLevel(e.target.value)} options={LEVEL_OPTIONS} /></div>
                 <div className="xf-r"><span className="lbl">Department</span><div className="xf-cur">{emp.department || '—'}</div><Icon name="right" size={14} /><div className="xf-cur xf-static">{emp.department || '—'}</div></div>
-                <div className="xf-r"><span className="lbl">Branch</span><div className="xf-cur">{emp.branch || '—'}</div><Icon name="right" size={14} /><Select value={fBranch} onChange={(v: string) => setFBranch(v)} options={branchOptions} /></div>
-                <div className="xf-r"><span className="lbl">Reporting Manager</span><div className="xf-cur">{emp.managerName || '—'}</div><Icon name="right" size={14} /><Select value={fMgr} onChange={(v: string) => setFMgr(v)} options={managerOptions} /></div>
+                <div className="xf-r"><span className="lbl">Branch</span><div className="xf-cur">{emp.branch || '—'}</div><Icon name="right" size={14} /><Select value={fBranch} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFBranch(e.target.value)} options={branchOptions} /></div>
+                <div className="xf-r"><span className="lbl">Reporting Manager</span><div className="xf-cur">{emp.managerName || '—'}</div><Icon name="right" size={14} /><Select value={fMgr} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFMgr(e.target.value)} options={managerOptions} /></div>
               </div>
             ) : (
               <div className="muted xs" style={{ padding: '10px 0' }}>
@@ -529,14 +530,14 @@ export default function PromotionPage() {
                   <Input type="date" value={eff} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEff(e.target.value)} />
                 </Field>
                 <Field label="Arrears"><Radio options={['Not applicable', 'Pay with next payroll']} value={arrears} onChange={(v: string) => setArrears(v)} /></Field>
-                <Field label="Probation in new role"><Select value={probation} onChange={(v: string) => setProbation(v)} options={['None', '3 months', '6 months']} /></Field>
+                <Field label="Probation in new role"><Select value={probation} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setProbation(e.target.value)} options={['None', '3 months', '6 months']} /></Field>
               </Grid>
             </div>
           </Section>
 
           <Section title="Justification">
             <Grid cols={3}>
-              <Field label="Reason for Promotion" req><Select value={reason} onChange={(v: string) => setReason(v)} options={PROMO_REASONS} /></Field>
+              <Field label="Reason for Promotion" req><Select value={reason} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setReason(e.target.value)} options={PROMO_REASONS} /></Field>
               <Field label="Latest Rating"><LockedInput value="Not recorded — connect the appraisal module" /></Field>
               <Field label="Time in Current Role"><LockedInput value={emp?.dateOfJoining ? `Since ${fmtDate(emp.dateOfJoining)}` : '—'} /></Field>
               <Field label="Justification" req span={3} hint="Shown to approvers; a short version is used in the letter">
@@ -700,7 +701,7 @@ export default function PromotionPage() {
               </div>
               <span className="lbl mt16" style={{ display: 'block' }}>Signatory</span>
               <div className="mt8">
-                <Select value={signatory} onChange={(v: string) => setSignatory(v)} options={['HR Head', 'Department Head', 'CEO']} />
+                <Select value={signatory} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSignatory(e.target.value)} options={['HR Head', 'Department Head', 'CEO']} />
               </div>
               <div className="info-b g mt16"><Icon name="shield" size={15} />Letter is locked once sent. A copy is stored in the employee&apos;s documents.</div>
             </div>
