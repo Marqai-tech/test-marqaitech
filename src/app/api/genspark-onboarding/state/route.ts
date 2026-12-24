@@ -121,26 +121,27 @@ export async function GET(request: NextRequest) {
     const hrName = (meRows[0]?.name || 'HR Admin').trim();
 
     /* ── 1. The onboarding population (mirrors /api/onboarding/dashboard) ── */
-    type EmpRow = {
-      id: string; code: string; firstName: string; lastName: string; email: string; phone: string | null;
-      dateOfJoining: string | Date | null; onboardingStatus: string | null; employeeType: string | null;
-      salary: number | null; dept: string | null; title: string | null; manager: string | null;
-      pbcId: string | null; bgv: string | null; buddy: string | null; offeredSalary: number | null;
-      closureStatus: string | null; tasksTotal: number;
-    };
-    const empRows = (await db.$queryRawUnsafe(
-      `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."phone",
-              e."dateOfJoining", e."onboardingStatus", e."employeeType", e."salary",
-              d."name" AS dept, dg."title" AS title,
-              (m."firstName" || ' ' || m."lastName") AS manager,
-              pbc."id" AS "pbcId", pbc."backgroundCheckStatus" AS bgv,
-              (b."firstName" || ' ' || b."lastName") AS buddy, pbc."offeredSalary",
-              oc."status" AS "closureStatus",
-              (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id") AS "tasksTotal"
-         FROM "Employee" e
-         LEFT JOIN "Department" d ON d."id" = e."departmentId"
-         LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
-         LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"
+  type EmpRow = {
+    id: string; code: string; firstName: string; lastName: string; email: string; phone: string | null;
+    dateOfJoining: string | Date | null; onboardingStatus: string | null; employeeType: string | null;
+    salary: number | null; dept: string | null; title: string | null; manager: string | null;
+    pbcId: string | null; bgv: string | null; buddy: string | null; offeredSalary: number | null;
+    closureStatus: string | null; company: string | null; city: string | null; tasksTotal: number;
+  };
+  const empRows = (await db.$queryRawUnsafe(
+    `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."phone",
+            e."dateOfJoining", e."onboardingStatus", e."employeeType", e."salary",
+            d."name" AS dept, dg."title" AS title, c."name" AS company, e."city" AS "city",
+            (m."firstName" || ' ' || m."lastName") AS manager,
+            pbc."id" AS "pbcId", pbc."backgroundCheckStatus" AS bgv,
+            (b."firstName" || ' ' || b."lastName") AS buddy, pbc."offeredSalary",
+            oc."status" AS "closureStatus",
+            (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id") AS "tasksTotal"
+       FROM "Employee" e
+       LEFT JOIN "Department" d ON d."id" = e."departmentId"
+       LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+       LEFT JOIN "Company" c ON c."id" = e."companyId"
+       LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"
          LEFT JOIN "PreboardingCandidate" pbc ON pbc."id" = e."preboardingCandidateId"
          LEFT JOIN "Employee" b ON b."id" = pbc."buddyEmployeeId"
          LEFT JOIN "OnboardingClosure" oc ON oc."employeeId" = e."id"
@@ -350,17 +351,18 @@ export async function GET(request: NextRequest) {
         doj,
         manager: r.manager || '',
         buddy: r.buddy || '',
-        loc: '',
+        loc: r.city || '',
         ctc: Number(r.salary || r.offeredSalary || 0),
         type: /intern/i.test(String(r.employeeType || '')) ? 'Intern' : /contract/i.test(String(r.employeeType || '')) ? 'Contract' : 'Full-time',
-        company: '',
+        company: r.company || '',
         hr: hrName,
         itOwner: 'IT Admin',
         tpl: '', tplName: '',
         duration: 90,
         target: '',
         created: doj,
-        status: String(r.closureStatus || '') === 'closed' || String(r.onboardingStatus || '') === 'completed' ? 'Completed' : 'Active',
+        status: String(r.closureStatus || '') === 'closed' || String(r.onboardingStatus || '') === 'completed' ? 'Completed'
+          : String(r.onboardingStatus || '') === 'pending_approval' ? 'Pending Approval' : 'Active',
         holdReason: '',
         recruiter: '', req: '',
         dayOne: { time: '09:30', venue: 'Office – Reception', contact: r.manager || hrName },
@@ -417,7 +419,7 @@ export async function GET(request: NextRequest) {
       accepted: iso(c.offerDate),
       recruiter: '',
       ctc: Number(c.offeredSalary || 0),
-      status: 'Offer Accepted',
+      status: c.status === 'deferred' ? 'Deferred' : 'Offer Accepted',
       req: '',
       pb: c.id,
       stage: c.status,

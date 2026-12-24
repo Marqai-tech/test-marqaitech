@@ -200,7 +200,7 @@ function pickTemplate(templates, dept, type) {
   return act.find(t => t.types.includes(type) && t.depts.includes(dept)) || act.find(t => t.types.includes(type) && !t.depts.length) || act.find(t => t.isDefault) || act[0];
 }
 function ownerName(role, o) {
-  return { 'HR': o.hr, 'IT': o.itOwner || 'Ramesh K', 'Reporting Manager': o.manager, 'Buddy': o.buddy || '(Buddy – unassigned)', 'Payroll': 'Kavya Nair', 'Facilities': 'Suresh B', 'New Joiner': o.name }[role] || o.hr;
+  return { 'HR': o.hr, 'IT': o.itOwner || 'Ramesh K', 'Reporting Manager': o.manager, 'Buddy': o.buddy || '(Buddy – unassigned)', 'Payroll': o.payrollOwner || o.hr, 'Facilities': 'Suresh B', 'New Joiner': o.name }[role] || o.hr;
 }
 function genTasks(o, tpl, startIdx) {
   return tpl.tasks.filter(t => !t.key || !/^r\d+$/.test(t.key) || tpl.reviews.includes(+t.key.slice(1))).map((t, i) => ({
@@ -453,6 +453,7 @@ function tier1Label(d) {
 const OB = {
   startOnboarding(p) {
     let notifySpec = null;
+    let createdTasks = null, tplNameUsed = '', needsApprovalFlag = false;
     const o = mut(d => {
       const n = d.onb.length + 1; const id = d.settings.general.idPrefix + String(n).padStart(3, '0');
       const tpl = d.templates.find(t => t.id === p.tpl);
@@ -460,7 +461,7 @@ const OB = {
       const approver = tier1Label(d);
       // Employee ID comes from preboarding for live joiners (Marq###);
       // manual joiners fall back to the settings prefix rule.
-      const o = { id, emp: p.empCode || (d.settings.general.empPrefix + (3120 + n)), empDbId: p.employeeDbId || '', name: p.name, email: p.email, workEmail: p.workEmail, phone: p.phone, dept: p.dept, title: p.title, doj: p.doj, manager: p.manager, buddy: p.buddy, loc: p.loc, ctc: +p.ctc || 0, type: p.type, company: p.company, hr: p.hr, itOwner: p.itOwner, tpl: tpl.id, tplName: tpl.name, duration: +p.duration, target: addDays(p.doj, +p.duration), created: TODAY, status: needsApproval ? 'Pending Approval' : 'Active', recruiter: p.recruiter || '—', req: p.req || '—', dayOne: p.dayOne, history: [], cand: p.cand || '' };
+      const o = { id, emp: p.empCode || (d.settings.general.empPrefix + (3120 + n)), empDbId: p.employeeDbId || '', name: p.name, email: p.email, workEmail: p.workEmail, phone: p.phone, dept: p.dept, title: p.title, doj: p.doj, manager: p.manager, buddy: p.buddy, loc: p.loc, ctc: +p.ctc || 0, type: p.type, company: p.company, hr: p.hr, itOwner: p.itOwner, payrollOwner: p.payrollOwner || '', tpl: tpl.id, tplName: tpl.name, duration: +p.duration, target: addDays(p.doj, +p.duration), created: TODAY, status: needsApproval ? 'Pending Approval' : 'Active', recruiter: p.recruiter || '—', req: p.req || '—', dayOne: p.dayOne, history: [], cand: p.cand || '' };
       o.docs = DOC_TYPES.filter(x => p.docs.includes(x.name)).map(x => ({ name: x.name, mand: x.mand, status: 'Pending', file: '', reason: '', on: '' }));
       // Background verification happens in PREBOARDING — joiners only reach
       // this wizard after documents + BGV are cleared and the employee record
@@ -474,6 +475,7 @@ const OB = {
       o.reviews = tpl.reviews.map(x => ({ type: x, due: addDays(p.doj, x), reviewer: p.manager, status: 'Scheduled', outcome: '', ratings: null, comments: '', actions: '', emp: '', on: '' }));
       const tasks = genTasks(o, tpl, d.tasks.length + 1);
       (p.extraTasks || []).forEach((t, i) => tasks.push({ id: 'TSK-' + String(d.tasks.length + tasks.length + 1).padStart(4, '0'), onb: id, title: t.title, cat: 'General', phase: phaseOf(diffDays(t.due, p.doj)), owner: 'HR', assignee: p.hr, due: t.due, mandatory: false, approval: false, approver: '', key: '', status: 'Not Started', comments: [], done: '' }));
+      createdTasks = tasks; tplNameUsed = tpl.name; needsApprovalFlag = needsApproval;
       d.tasks.push(...tasks);
       if (p.itNow) d.it.push({ id: 'ITP-00' + (200 + n), onb: id, email: p.workEmail, username: p.workEmail.split('@')[0], apps: p.apps, role: p.title, vpn: true, device: 'Laptop', itOwner: p.itOwner, status: 'Requested', date: TODAY, remarks: 'Auto-raised from Start Onboarding' });
       if (d.settings.training.autoAssignInduction) d.sessions.forEach(s => { if (tpl.sessions.includes(s.id) && s.date >= TODAY && !s.parts.includes(id)) s.parts.push(id); });
@@ -498,6 +500,33 @@ const OB = {
       return o;
     }, null);
     if (notifySpec && notifySpec.employeeIds.length) pushNotify(notifySpec);
+    // ── LIVE WIRING: persist the started onboarding server-side (Employee
+    //    links + OnboardingTask rows) so it survives re-hydration and is
+    //    visible to every user/device via /api/genspark-onboarding/state. ──
+    try {
+      fetch('/api/genspark-onboarding/start-record', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+        credentials: 'include',
+        body: JSON.stringify({
+          employeeDbId: p.employeeDbId || '', empCode: p.empCode || '',
+          name: p.name, email: p.email, phone: p.phone, dept: p.dept, title: p.title,
+          type: p.type, doj: p.doj, workEmail: p.workEmail, ctc: +p.ctc || 0,
+          manager: p.manager || '', buddy: p.buddy === '__later' ? '' : (p.buddy || ''),
+          hr: p.hr || '', itOwner: p.itOwner || '', payrollOwner: p.payrollOwner || '',
+          company: p.company || '', req: p.req || '', recruiter: p.recruiter || '',
+          tplName: tplNameUsed, duration: +p.duration || 0, dayOne: p.dayOne || {},
+          itNow: !!p.itNow, apps: p.apps || [], pendingApproval: needsApprovalFlag,
+          tasks: (createdTasks || []).map(t => ({ title: t.title, cat: t.cat, offset: diffDays(t.due, p.doj), owner: t.owner, mandatory: t.mandatory, approval: t.approval, key: t.key || '' })),
+        }),
+      }).then(r => r.json()).then(j => {
+        if (j && j.error) { toast('Saved locally — server sync failed: ' + j.error, 'err'); return; }
+        if (j && j.ok && !p.employeeDbId && j.employeeId) {
+          // manual joiner — carry the formal employee code onto the local record
+          mut(d => { const rec = d.onb.find(x => x.id === o.id); if (rec) rec.emp = j.employeeId; });
+        }
+      }).catch(() => toast('Saved locally — server sync failed (offline?)', 'err'));
+    } catch (e) { /* silent — local record already created */ }
     return o;
   },
   approveStart(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Active'; if (o.bgv.caseId && o.bgv.status === 'Not Started') { o.bgv.status = 'In Progress'; o.bgv.initiated = TODAY; o.bgv.checks.forEach(c => c.status = 'In Progress'); } hist(o, 'Onboarding start approved'); hist(o, 'Welcome email & joiner portal invite sent', 'System'); }, 'Approved — onboarding is now active and the joiner has been invited'); },
@@ -642,8 +671,40 @@ const OB = {
   saveTemplate(t) { mut(d => { t.updated = TODAY; t.by = ME; if (!t.tasks || !t.tasks.length) t.tasks = withIds(BASE_TASKS, 'ts' + Date.now()); const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } }, 'Template saved'); },
   delTemplate(id) { mut(d => { d.templates = d.templates.filter(t => t.id !== id); }, 'Template deleted'); },
   saveSettings(s) { mut(d => { d.settings = s; }, 'Settings saved'); },
-  addCandidate(c) { mut(d => { d.candidates.unshift({ id: 'CAN-' + (2100 + d.candidates.length), status: 'Offer Accepted', accepted: TODAY, offer: TODAY, ...c }); }, 'Joiner added to Ready to Onboard'); },
-  setCand(id, status, reason) { mut(d => { const c = d.candidates.find(x => x.id === id); c.status = status; c.reason = reason; }, `Candidate marked ${status}`); },
+  addCandidate(c) {
+    let srvId = '';
+    mut(d => { const rec = { id: 'CAN-' + (2100 + d.candidates.length), status: 'Offer Accepted', accepted: TODAY, offer: TODAY, ...c }; d.candidates.unshift(rec); srvId = rec.id; }, 'Joiner added to Ready to Onboard');
+    // ── LIVE WIRING: persist the manual joiner as a PreboardingCandidate
+    //    (status offer_accepted) so it survives re-hydration and enters the
+    //    standard preboarding → onboarding cascade. ──
+    try {
+      fetch('/api/genspark-onboarding/candidates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+        credentials: 'include',
+        body: JSON.stringify({ name: c.name, email: c.email, phone: c.phone, dept: c.dept, title: c.title, doj: c.doj, type: c.type, ctc: c.ctc, recruiter: c.recruiter, company: c.company, req: c.req }),
+      }).then(r => r.json()).then(j => {
+        if (j && j.error) { toast('Added locally — server sync failed: ' + j.error, 'err'); return; }
+        if (j && j.ok && j.id) mut(d => { const rec = d.candidates.find(x => x.id === srvId); if (rec) rec.srvId = j.id; });
+      }).catch(() => toast('Added locally — server sync failed (offline?)', 'err'));
+    } catch (e) { /* silent */ }
+  },
+  setCand(id, status, reason) {
+    mut(d => { const c = d.candidates.find(x => x.id === id); c.status = status; c.reason = reason; }, `Candidate marked ${status}`);
+    // ── LIVE WIRING: persist queue status changes for candidates that exist
+    //    server-side (PB-* = preboarding queue id; srvId = manual joiner). ──
+    const c = getState().candidates.find(x => x.id === id);
+    const srvId = c ? (c.srvId || (String(c.id).startsWith('PB-') ? String(c.id).slice(3) : '')) : '';
+    if (!srvId) return;
+    try {
+      fetch('/api/genspark-onboarding/candidates', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+        credentials: 'include',
+        body: JSON.stringify({ id: srvId, status, reason: reason || '' }),
+      }).catch(() => null);
+    } catch (e) { /* silent */ }
+  },
   readNotifs() { mut(d => d.notifs.forEach(n => n.read = true)); },
   addSchedule(s) { mut(d => { d.scheduled.push({ id: 'SCH-' + (d.scheduled.length + 1), ...s }); }, 'Report scheduled'); },
   delSchedule(id) { mut(d => { d.scheduled = d.scheduled.filter(s => s.id !== id); }, 'Schedule removed'); },
@@ -668,6 +729,9 @@ const OB = {
       employees: data.employees || [],
       itOwners: data.itOwners || [],
       hrTeam: data.hrTeam || [],
+      payrollOwners: data.payrollOwners || [],
+      locations: data.locations || [],
+      companies: data.companies || [],
       requisitions: data.requisitions || [],
       joiners: data.joiners || [],
       approvalWorkflow: data.approvalWorkflow || { tiers: [{ tier: 1, approverType: 'tenant_admin', approverUserId: null, label: 'Tenant Admin' }], source: 'default' },

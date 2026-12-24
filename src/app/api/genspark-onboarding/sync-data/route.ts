@@ -240,6 +240,11 @@ export async function GET(req: NextRequest) {
       (e) => e.role === 'it_admin' || /information technology|^it(\s|$|-| &)/i.test(e.departmentName || ''),
     );
     const hrTeamOut = employeesOut.filter((e) => /human resource|^hr(\s|$|-| &)/i.test(e.departmentName || ''));
+    // Payroll owners — Finance/Payroll/Accounts team (feeds the Payroll Owner
+    // field on Start Onboarding instead of the hardcoded prototype name)
+    const payrollOwnersOut = employeesOut.filter(
+      (e) => /finance|payroll|account/i.test(e.departmentName || '') || /payroll/i.test(e.designation || ''),
+    );
 
     // ── Joiners: ONLY preboarding-complete employees enter onboarding ──
     // Gate = PreboardingCandidate.employeeId is set (convert-to-employee ran:
@@ -297,9 +302,57 @@ export async function GET(req: NextRequest) {
           };
         })
         .filter(Boolean);
+
+      // ── Exclude joiners whose onboarding already started (Start Onboarding
+      //    wizard created their OnboardingTask rows / set onboardingStatus) —
+      //    they belong to the onboarding population now, not the queue. ──
+      try {
+        const allLinkIds = Array.from(new Set(joinersOut.map((j: any) => j.employeeDbId).filter(Boolean))) as string[];
+        const started = new Set<string>();
+        if (allLinkIds.length) {
+          const taskRows = (await db.$queryRawUnsafe(
+            `SELECT DISTINCT "employeeId" FROM "OnboardingTask" WHERE "employeeId" = ANY($1::text[])`,
+            allLinkIds,
+          ).catch(() => [])) as Array<{ employeeId: string }>;
+          taskRows.forEach((r) => started.add(r.employeeId));
+          const statusRows = (await db.$queryRawUnsafe(
+            `SELECT "id" FROM "Employee" WHERE "id" = ANY($1::text[])
+               AND COALESCE("onboardingStatus",'') <> ''`,
+            allLinkIds,
+          ).catch(() => [])) as Array<{ id: string }>;
+          statusRows.forEach((r) => started.add(r.id));
+        }
+        if (started.size) joinersOut = joinersOut.filter((j: any) => !started.has(j.employeeDbId));
+      } catch { /* queue stays as-is on failure */ }
     } catch (e) {
       console.error('[genspark-onboarding/sync-data] joiners fetch failed:', e);
     }
+
+    // ── Work locations (Branch master — office names feed the Work Location
+    //    dropdown on Start Onboarding instead of hardcoded prototype cities) ──
+    let locations: string[] = [];
+    try {
+      const branchRows = await db.branch.findMany({
+        where: { status: 'active' },
+        select: { name: true, city: true },
+        orderBy: { name: 'asc' },
+        take: 50,
+      });
+      locations = [...new Set(branchRows.map((b) => b.name || b.city || '').filter(Boolean))] as string[];
+    } catch { /* keep empty — client falls back to settings */ }
+
+    // ── Companies (Company master — feeds the Company/Entity field so records
+    //    stop carrying prototype names like "TechNova Solutions") ──
+    let companies: string[] = [];
+    try {
+      const companyRows = await db.company.findMany({
+        where: { status: 'active' },
+        select: { name: true },
+        orderBy: { name: 'asc' },
+        take: 50,
+      });
+      companies = companyRows.map((c) => c.name).filter(Boolean) as string[];
+    } catch { /* keep empty — client falls back */ }
 
     // ── Approval workflow ────────────────────────────────────────────
     let approvalWorkflow: { tiers: Array<{ tier: number; approverType: string; approverUserId: string | null; label?: string }>; source: string } = {
@@ -351,6 +404,9 @@ export async function GET(req: NextRequest) {
         employees: employeesOut,
         itOwners: itOwnersOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
         hrTeam: hrTeamOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
+        payrollOwners: payrollOwnersOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
+        locations,
+        companies,
         joiners: joinersOut,
         requisitions: requisitions.map((r: any) => ({
           id: r.id,

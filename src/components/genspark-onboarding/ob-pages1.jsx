@@ -188,13 +188,18 @@ function StartPage({ s, nav, params }) {
       { k: 'name', label: 'Candidate', r: c => <Emp name={c.name} sub={c.id} /> }, { k: 'title', label: 'Role' }, { k: 'doj', label: 'Planned DOJ', r: c => fmtD(c.doj) },
       { k: 'status', label: 'Status', r: c => <Pill s={c.status} tone={c.status === 'Onboarding Initiated' ? 'blue' : c.status === 'Deferred' ? 'purple' : 'red'} /> }, { k: 'reason', label: 'Reason', r: c => c.reason || '—' },
       { k: 'a', label: '', nosort: true, stop: true, r: c => c.status === 'Deferred' ? <Btn size="xs" onClick={() => OB.setCand(c.id, 'Offer Accepted', '')}>Move back to queue</Btn> : null }]} /></div>}
-    {add && <AddJoinerModal onClose={() => setAdd(false)} />}
+    {add && <AddJoinerModal s={s} onClose={() => setAdd(false)} />}
     {rej && rej.c && <Confirm title={rej.st === 'Deferred' ? 'Defer joining' : 'Mark as withdrawn / no-show'} danger={rej.st !== 'Deferred'} withReason msg={`${rej.c.name} will be removed from the Ready to Onboard queue.`} okLabel={rej.st === 'Deferred' ? 'Defer' : 'Mark Withdrawn'} onClose={() => setRej(null)} onOk={r => OB.setCand(rej.c.id, rej.st, r)} />}
     {rej && rej.o && <Confirm title="Reject onboarding request" danger withReason msg={`The request for ${rej.o.name} will be sent back. The candidate returns to the Ready to Onboard queue.`} okLabel="Reject" onClose={() => setRej(null)} onOk={r => OB.rejectStart(rej.o.id, r)} />}
   </div>;
 }
-function AddJoinerModal({ onClose }) {
-  const [f, setF] = useState({ name: '', email: '', phone: '', dept: '', title: '', loc: '', type: 'Full-time', company: COMPANIES[0], doj: '', ctc: '', recruiter: 'Shalini Rao', req: '' });
+function AddJoinerModal({ s, onClose }) {
+  // ── Live masters (same wiring as the Start wizard) ──
+  const deptOpts = (s?.sync?.departments?.length ? s.sync.departments : (s?.settings?.masters?.depts?.length ? s.settings.masters.depts : DEPTS));
+  const locOpts = (s?.sync?.locations?.length ? s.sync.locations : (s?.settings?.masters?.locations?.length ? s.settings.masters.locations : LOCATIONS));
+  const typeOpts = (s?.settings?.masters?.empTypes?.length ? s.settings.masters.empTypes : EMP_TYPES);
+  const companyOpts = (s?.sync?.companies?.length ? s.sync.companies : COMPANIES);
+  const [f, setF] = useState({ name: '', email: '', phone: '', dept: '', title: '', loc: '', type: 'Full-time', company: companyOpts[0], doj: '', ctc: '', recruiter: s?.sync?.me?.name || '', req: '' });
   const [e, setE] = useState({}); const u = (k, v) => { setF({ ...f, [k]: v }); setE({ ...e, [k]: '' }); };
   const save = () => { const er = validate(f, { name: { req: 1, label: 'Full name' }, email: { req: 1, email: 1, label: 'Email' }, phone: { req: 1, phone: 1, label: 'Mobile' }, dept: { req: 1, label: 'Department' }, title: { req: 1, label: 'Designation' }, loc: { req: 1, label: 'Location' }, doj: { req: 1, label: 'Date of joining', fn: v => v < TODAY ? 'Date of joining cannot be in the past' : '' } }); setE(er); if (Object.keys(er).length) return; OB.addCandidate({ ...f, ctc: +f.ctc || 0 }); onClose(); };
   return <Modal title="Add Joiner Manually" sub="Use this for direct hires or referrals that didn't come through the ATS" icon="userPlus" w={680} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="check" onClick={save}>Add to Ready to Onboard</Btn></>}>
@@ -203,10 +208,10 @@ function AddJoinerModal({ onClose }) {
       <Field label="Personal Email" req err={e.email}><Inp value={f.email} bad={e.email} onChange={x => u('email', x.target.value)} placeholder="name@gmail.com" /></Field>
       <Field label="Mobile Number" req err={e.phone}><Inp value={f.phone} bad={e.phone} onChange={x => u('phone', x.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="10-digit mobile" /></Field>
       <Field label="Date of Joining" req err={e.doj}><Inp type="date" value={f.doj} bad={e.doj} onChange={x => u('doj', x.target.value)} /></Field>
-      <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => u('dept', v)} options={DEPTS} placeholder="Select department" /></Field>
+      <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => u('dept', v)} options={deptOpts} placeholder="Select department" /></Field>
       <Field label="Designation" req err={e.title}><Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} placeholder="e.g. Software Engineer" /></Field>
-      <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>
-      <Field label="Employment Type" req><Sel value={f.type} onChange={v => u('type', v)} options={EMP_TYPES} /></Field>
+      <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={locOpts} placeholder="Select location" /></Field>
+      <Field label="Employment Type" req><Sel value={f.type} onChange={v => u('type', v)} options={typeOpts} /></Field>
       <Field label="Annual CTC (₹)"><Inp value={f.ctc} onChange={x => u('ctc', x.target.value.replace(/\D/g, ''))} placeholder="e.g. 1200000" /></Field>
     </div>
   </Modal>;
@@ -223,13 +228,21 @@ function StartWizard({ s, cand, onCancel, onDone }) {
   const reqOpts = (s.sync?.requisitions || []).map(r => ({ value: r.code, label: `${r.code} — ${r.designation || r.department}${r.openings ? ` · ${r.openings} opening${r.openings > 1 ? 's' : ''}` : ''}` }));
   const hrOpts = (s.sync?.hrTeam?.length ? s.sync.hrTeam.map(h => h.name) : PEOPLE.hr);
   const itOpts = (s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it);
+  // Payroll owner — live Finance/Payroll team, falls back to the Settings approver
+  const payrollOpts = (s.sync?.payrollOwners?.length ? s.sync.payrollOwners.map(p => p.name) : [s.settings.payroll?.approver || 'Payroll Manager']);
+  // Work locations — Branch master (live) → Settings masters → prototype defaults
+  const locOpts = (s.sync?.locations?.length ? s.sync.locations : (s.settings.masters?.locations?.length ? s.settings.masters.locations : LOCATIONS));
+  // Employment types — Settings masters → prototype defaults
+  const typeOpts = (s.settings.masters?.empTypes?.length ? s.settings.masters.empTypes : EMP_TYPES);
+  // Company / Entity — Company master (live) → prototype defaults
+  const companyOpts = (s.sync?.companies?.length ? s.sync.companies : COMPANIES);
   const mgrsForDept = dept => { const m = dept ? mgrs.filter(x => x.departmentName === dept) : []; return m.length ? m : mgrs; };
   const [f, setF] = useState(() => ({
-    cand: cand?.id || '', name: cand?.name || '', email: cand?.email || '', phone: cand?.phone || '', dept: cand?.dept || '', title: cand?.title || '', loc: cand?.loc || '', type: cand?.type || 'Full-time', company: cand?.company || COMPANIES[0], doj: cand?.doj || '', ctc: cand?.ctc || '', recruiter: cand?.recruiter || '', req: cand?.req || '',
+    cand: cand?.id || '', name: cand?.name || '', email: cand?.email || '', phone: cand?.phone || '', dept: cand?.dept || '', title: cand?.title || '', loc: cand?.loc || '', type: cand?.type || 'Full-time', company: cand?.company || companyOpts[0], doj: cand?.doj || '', ctc: cand?.ctc || '', recruiter: cand?.recruiter || '', req: cand?.req || '',
     empCode: cand?.empCode || '', employeeDbId: cand?.employeeDbId || '',
     workEmail: cand ? cand.name.toLowerCase().replace(/[^a-z ]/g, '').split(' ').filter(Boolean).join('.') + '@technova.com' : '',
     tpl: initTpl?.id || '', duration: initTpl?.duration || s.settings.general.duration,
-    manager: cand ? (mgrsForDept(cand.dept)[0] || {}).name || '' : '', buddy: '', hr: hrOpts[0] || ME, itOwner: itOpts[0] || 'Ramesh K',
+    manager: cand ? (mgrsForDept(cand.dept)[0] || {}).name || '' : '', buddy: '', hr: hrOpts[0] || ME, itOwner: itOpts[0] || 'Ramesh K', payrollOwner: payrollOpts[0] || '',
     docs: initTpl?.docs || DOC_TYPES.map(d => d.name), itNow: true, apps: ['Microsoft 365', 'Slack'], welcome: true,
     dayOne: { time: '09:30', venue: (cand?.loc || 'Bengaluru') + ' Office – Reception', contact: cand ? (mgrsForDept(cand.dept)[0] || {}).name || ME : ME }, extraTasks: [],
   }));
@@ -277,11 +290,12 @@ function StartWizard({ s, cand, onCancel, onDone }) {
             <Field label="Mobile Number" req err={e.phone} hint={cand?.portal ? 'Auto-fetched from candidate portal' : ''}><Inp value={f.phone} bad={e.phone} onChange={x => u('phone', x.target.value.replace(/\D/g, '').slice(0, 10))} /></Field>
             <Field label="Department" req err={e.dept}><Sel value={f.dept} bad={e.dept} onChange={v => { u('dept', v); setF(p => ({ ...p, tpl: '', title: '', manager: (mgrsForDept(v)[0] || {}).name || '', dayOne: { ...p.dayOne, contact: pocFor(v)[0] || p.dayOne.contact } })); }} options={(s.settings.masters?.depts?.length ? s.settings.masters.depts : DEPTS)} placeholder="Select department" /></Field>
             <Field label="Designation" req err={e.title} hint={desigList.length ? 'From Designation master' : ''}>{desigList.length ? <Sel value={f.title} bad={e.title} onChange={v => u('title', v)} options={desigList} placeholder="Select designation" /> : <Inp value={f.title} bad={e.title} onChange={x => u('title', x.target.value)} />}</Field>
-            <Field label="Employment Type" req><Sel value={f.type} onChange={v => { u('type', v); setF(p => ({ ...p, tpl: '' })); }} options={EMP_TYPES} /></Field>
-            <Field label="Work Location" req err={e.loc}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={LOCATIONS} placeholder="Select location" /></Field>
+            <Field label="Employment Type" req><Sel value={f.type} onChange={v => { u('type', v); setF(p => ({ ...p, tpl: '' })); }} options={typeOpts} /></Field>
+            <Field label="Work Location" req err={e.loc} hint={s.sync?.locations?.length ? 'Live from Branch master' : ''}><Sel value={f.loc} bad={e.loc} onChange={v => u('loc', v)} options={locOpts} placeholder="Select location" /></Field>
             <Field label="Date of Joining" req err={e.doj} hint={f.doj && !e.doj ? `${diffDays(f.doj, TODAY)} days from today` : ''}><Inp type="date" value={f.doj} bad={e.doj} onChange={x => u('doj', x.target.value)} /></Field>
             <Field label="Official Email (to be created)" req err={e.workEmail} hint="HR suggests it here — the mailbox itself is created by IT"><Inp value={f.workEmail} bad={e.workEmail} onChange={x => u('workEmail', x.target.value.toLowerCase())} /></Field>
             <Field label="Annual CTC (₹)" hint="Carried to Payroll Setup"><Inp value={f.ctc} onChange={x => u('ctc', x.target.value.replace(/\D/g, ''))} /></Field>
+            <Field label="Company / Entity" hint={s.sync?.companies?.length ? 'Live from Company master' : ''}><Sel value={f.company} onChange={v => { u('company', v); setF(p => ({ ...p, workEmail: /@technova\.com$/.test(p.workEmail) ? p.workEmail.split('@')[0] + '@' + v.toLowerCase().replace(/[^a-z0-9]/g, '') + '.com' : p.workEmail })); }} options={companyOpts} /></Field>
             <Field label="Requisition / Job ID" hint={reqOpts.length ? 'Live from Recruitment requisitions' : ''}>{reqOpts.length ? <Sel value={f.req} onChange={v => u('req', v)} options={[...reqOpts, ...(f.req && !reqOpts.some(r => r.value === f.req) ? [{ value: f.req, label: f.req }] : [])]} placeholder="Select requisition" /> : <Inp value={f.req} onChange={x => u('req', x.target.value)} placeholder="REQ-XXX-000" />}</Field>
           </div>}
           {step === 1 && <div>
@@ -316,7 +330,7 @@ function StartWizard({ s, cand, onCancel, onDone }) {
               <Field label="Reporting Manager" req err={e.manager} hint={f.dept ? `Managers & HODs of ${f.dept}` : 'Owns Day-1 welcome, goals and 30-60-90 reviews'}><Sel value={f.manager} bad={e.manager} onChange={v => u('manager', v)} options={mgrsForDept(f.dept).map(m => ({ value: m.name, label: `${m.name} — ${m.title || 'Manager'}${m.isHead ? ' (HOD)' : ''}` }))} placeholder="Select manager" /></Field>
               <Field label="HR SPOC" req err={e.hr} hint="Owns documents and closure"><Sel value={f.hr} onChange={v => u('hr', v)} options={hrOpts} /></Field>
               <Field label="IT Owner" req err={e.itOwner} hint="IT Admins — roles are managed in Company module"><Sel value={f.itOwner} onChange={v => u('itOwner', v)} options={itOpts} /></Field>
-              <Field label="Payroll Owner"><Inp readOnly value="Kavya Nair (from Settings)" /></Field>
+              <Field label="Payroll Owner" hint={s.sync?.payrollOwners?.length ? 'Live — Finance/Payroll team' : 'Default approver from Settings'}><Sel value={f.payrollOwner} onChange={v => u('payrollOwner', v)} options={payrollOpts} /></Field>
             </div>
             <div className="sect-t mt16">Onboarding Buddy {tpl?.buddy && <Pill tone="amber">Required by template</Pill>} <span className="xs mut">· same-department employees only</span></div>
             {e.buddy && <div className="note red mb12"><Icon n="alert" s={16} />{e.buddy}</div>}
@@ -345,7 +359,7 @@ function StartWizard({ s, cand, onCancel, onDone }) {
             <div className="grid g2">
               {[['Joiner', [['Name', f.name], ['Role', `${f.title} · ${f.dept}`], ['Type / Location', `${f.type} · ${f.loc}`], ['DOJ', fmtD(f.doj)], ['Official email', f.workEmail]], 0],
                 ['Plan', [['Template', tpl?.name], ['Duration', f.duration + ' days'], ['Target completion', fmtD(addDays(f.doj, +f.duration))], ['Tasks', tplTasks.length + f.extraTasks.length], ['Reviews', tpl?.reviews.map(r => r + '-day').join(', ')]], 1],
-                ['Owners', [['Manager', f.manager], ['Buddy', f.buddy === '__later' ? 'Assign later' : f.buddy || '—'], ['HR SPOC', f.hr], ['IT owner', f.itOwner]], 2],
+                ['Owners', [['Manager', f.manager], ['Buddy', f.buddy === '__later' ? 'Assign later' : f.buddy || '—'], ['HR SPOC', f.hr], ['IT owner', f.itOwner], ['Payroll owner', f.payrollOwner]], 2],
                 ['Pre-boarding', [['Documents', f.docs.length + ' to collect'], ['BGV', f.employeeDbId ? 'Clear — completed in preboarding' : 'Later (Documents & BGV)'], ['IT request', f.itNow ? f.apps.join(', ') : 'Later'], ['Day 1', `${f.dayOne.time} · ${f.dayOne.venue}`]], 3]].map(([t, kv, st]) =>
                 <div key={t} className="card" style={{ padding: 14 }}><div className="row mb12"><b>{t}</b><span className="sp" /><button className="lnk" onClick={() => setStep(st)}><Icon n="edit" s={12} />Edit</button></div><dl className="kv" style={{ margin: 0 }}>{kv.map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v || '—'}</dd></Fragment>)}</dl></div>)}
             </div>
