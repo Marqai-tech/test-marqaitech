@@ -565,7 +565,7 @@ export default function GrowthPathHistoryPage() {
   const j = journey;
   const first = events[0];
   const nowFrac = new Date().getFullYear() + new Date().getMonth() / 12;
-  const withCompany = first ? dur(ym(first.date), j?.exitDate ? ym(j.exitDate) : nowFrac) : '—';
+  const withCompany = first ? dur(0, Math.max(0, (j?.exitDate ? ym(j.exitDate) : nowFrac) - ym(first.date))) : '—';
   const chips = first
     ? [
         j?.firstDesignation ? `${j.firstDesignation} → ${j.nowDesignation || emp?.designation || ''}` : '',
