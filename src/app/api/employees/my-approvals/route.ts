@@ -521,7 +521,7 @@ export async function POST(req: NextRequest) {
     if (!decision) return NextResponse.json({ error: 'decision must be "approved" or "rejected"' }, { status: 400, headers: corsHeaders() });
     const comments = body.comments ? String(body.comments).slice(0, 2000) : null;
 
-    const reqInfo = await getRequestByNo(db as any, auth.tenantId, requestNo);
+    const reqInfo = await getRequestByNo(db as any, requestNo, auth.tenantId);
     if (!reqInfo) return NextResponse.json({ ok: false, error: `Approval request ${requestNo} not found` }, { status: 404, headers: corsHeaders() });
     if (reqInfo.status !== 'in_progress') {
       return NextResponse.json({ ok: false, error: `Request ${requestNo} is already ${reqInfo.status}` }, { status: 409, headers: corsHeaders() });

@@ -170,7 +170,8 @@ async function decideEngineRequest(
   auth: { userId: string; role: string; tenantId: string },
   args: DecideEngineArgs,
 ): Promise<{ ok: boolean; status: number; error?: string; request?: ApprovalRequestInfo }> {
-  const reqInfo = await getRequestByNo(db as any, auth.tenantId, args.requestNo);
+  // (db, requestNo, tenantId) — the arguments were swapped, which 404'd every decide call.
+  const reqInfo = await getRequestByNo(db as any, args.requestNo, auth.tenantId);
   if (!reqInfo) return { ok: false, status: 404, error: `Approval request ${args.requestNo} not found` };
   if (reqInfo.status !== 'in_progress') {
     return { ok: false, status: 409, error: `Request ${args.requestNo} is already ${reqInfo.status}` };
@@ -250,7 +251,7 @@ export async function GET(req: NextRequest) {
     if (view === 'request') {
       const requestNo = String(url.searchParams.get('requestNo') || '').trim();
       if (!requestNo) return NextResponse.json({ error: 'requestNo is required' }, { status: 400, headers: corsHeaders() });
-      const q = await getRequestByNo(db as any, auth.tenantId, requestNo);
+      const q = await getRequestByNo(db as any, requestNo, auth.tenantId);
       if (!q) return NextResponse.json({ error: `Approval request ${requestNo} not found` }, { status: 404, headers: corsHeaders() });
       const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
       const allowed = ADMIN_ROLES.includes(auth.role)
