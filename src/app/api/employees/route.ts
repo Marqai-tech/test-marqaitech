@@ -886,20 +886,36 @@ export async function POST(request: Request) {
     const resolvedDesignationId = await resolveByName(designationName, body.designationId, 'designation');
     const resolvedBranchId = await resolveByName(branchName, body.branchId, 'branch');
 
-    // ─── BUG_496 — Company / Legal Entity is no longer an Add Employee field ───
-    // The form no longer sends body.company / body.companyId (the field was
-    // removed — the legal entity comes from the tenant context). Ignore both:
-    // resolve the company from the request scope (CompanySwitcher selection →
-    // resolveCompanyScope, or the caller's own company for non-admins) and
-    // fall back to the first active company of the tenant — the same
-    // "first available company" fallback the auto-created-department path
-    // below uses. EmployeeCompanyMapping below keeps receiving this resolved
-    // company (harmless, other code reads mappings).
+    // ─── Company Mapping — map the Company picked in the Add Employee form ───
+    // The Company Mapping card sends the company chosen from the
+    // CompanySwitcher list (body.companyId UUID, body.company display name as
+    // fallback). The explicit choice wins — validated to exist in THIS
+    // tenant's DB — then the request scope (CompanySwitcher selection →
+    // resolveCompanyScope, or the caller's own company for non-admins), then
+    // the first active company of the tenant. The resolved company lands on
+    // Employee.companyId AND the primary EmployeeCompanyMapping row below.
     let resolvedCompanyId: string | undefined;
-    try {
-      const postScope = await resolveCompanyScope(request).catch(() => null);
-      resolvedCompanyId = postScope?.companyId || undefined;
-    } catch { /* fall through to the tenant default */ }
+    const explicitCompanyKey = String(body.companyId || body.company || '').trim();
+    if (explicitCompanyKey) {
+      try {
+        const co = await db.company.findFirst({
+          where: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(explicitCompanyKey)
+            ? { id: explicitCompanyKey }
+            : { name: explicitCompanyKey },
+          select: { id: true },
+        });
+        if (co) resolvedCompanyId = co.id;
+        else console.warn(`[employees POST] explicit company "${explicitCompanyKey}" not found in tenant DB — falling back to scope`);
+      } catch (coErr) {
+        console.warn('[employees POST] explicit company resolve failed:', coErr);
+      }
+    }
+    if (!resolvedCompanyId) {
+      try {
+        const postScope = await resolveCompanyScope(request).catch(() => null);
+        resolvedCompanyId = postScope?.companyId || undefined;
+      } catch { /* fall through to the tenant default */ }
+    }
     if (!resolvedCompanyId) {
       try {
         const firstCo = await db.company.findFirst({ where: { status: 'active' }, select: { id: true } });
