@@ -3,7 +3,7 @@ import React, { useState, useMemo, useEffect, type ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field,
-  Grid, Modal, ProfileAvatar, toast,
+  Grid, Modal, ProfileAvatar, toast, LockedInput,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useRoles, useLeavePolicies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
@@ -20,11 +20,13 @@ import { EMPLOYMENT_TYPE_OPTIONS, seriesAppliesToAll, seriesAppliesToTypes } fro
 // BUG_401 — the preview modal renders the SAME model the server emails.
 import { buildInvitationEmailPreview } from '@/lib/invitation-email';
 import { profileCompletionDueDate, PROFILE_COMPLETION_DUE_OPTIONS } from '@/lib/employee-creation-prefs';
-// Company Mapping — the Company dropdown reads the SAME data the header
-// CompanySwitcher renders (companyContextStore hydrated from /api/me/context:
-// the selected tenant's companies for admins, the user's mapped companies
-// otherwise, ownCompany as the last resort).
+// Company Mapping — the Company field is AUTO-BOUND to the header
+// CompanySwitcher (companyContextStore hydrated from /api/me/context): it
+// mirrors whatever the switcher currently shows, and the shown company is
+// mapped to the created employee. To file the employee under another
+// company, the user switches it in the header first — the field follows.
 import { useCompanyContextStore } from '@/store/companyContextStore';
+import { useAuthStore } from '@/store/authStore';
 
 // ─── Constants ───
 // BUG-19: Added 'Probation' employment type
@@ -109,10 +111,10 @@ const INIT: FormState = {
   // Details emails are gone from the form.
   email: '', mobile: '', companyEmail: '', loginEmailChoice: 'personal',
   doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
-  // Company Mapping — the Company (legal entity) this employee is mapped to.
-  // Holds the display name; the id is resolved from the switcher list at save
-  // time and sent as payload.companyId (the server validates + maps it).
-  company: '',
+  // Company Mapping — NO form-state Company key: the Company field is a
+  // locked mirror of the header CompanySwitcher (auto-bound), so there is
+  // nothing to store here — the bound company id/name is derived from the
+  // switcher context at save time and sent as payload.companyId.
   mgr: '', branch: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
   contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '',
@@ -238,42 +240,27 @@ export default function AddEmployeePage() {
   const { companyName } = useCompanyInfo();
   const { roles, loading: rolesLoading } = useRoles();
 
-  // ─── Company Mapping — options straight from the CompanySwitcher ───
-  // Same source the header switcher renders: the selected tenant's companies
-  // (admins) or the user's mapped companies (everyone else); ownCompany
-  // covers roles whose switcher is a static badge. Deduped by id.
-  const ctxCompanies = useCompanyContextStore(s => s.availableCompanies);
-  const ctxMappedCompanies = useCompanyContextStore(s => s.mappedCompanies);
-  const ctxOwnCompany = useCompanyContextStore(s => s.ownCompany);
-  const ctxSelectedCompanyId = useCompanyContextStore(s => s.selectedCompanyId);
-  const ctxOwnCompanyId = useCompanyContextStore(s => s.ownCompanyId);
-
-  const companyObjs = useMemo(() => {
-    const byId = new Map<string, { id: string; name: string; code: string | null }>();
-    for (const c of ctxCompanies) if (c?.id && c?.name) byId.set(c.id, { id: c.id, name: c.name, code: c.code ?? null });
-    for (const c of ctxMappedCompanies) if (c?.id && c?.name && !byId.has(c.id)) byId.set(c.id, { id: c.id, name: c.name, code: c.code ?? null });
-    if (!byId.size && ctxOwnCompany?.id) byId.set(ctxOwnCompany.id, { id: ctxOwnCompany.id, name: ctxOwnCompany.name, code: ctxOwnCompany.code ?? null });
-    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [ctxCompanies, ctxMappedCompanies, ctxOwnCompany]);
-  const companyOptions = useMemo(() => {
-    const opts = companyObjs.map(c => c.name);
-    // Append-current-value rule (same as Plant / Cost Centre): a resumed
-    // draft's saved company stays selectable even if the switcher list
-    // changed since the draft was stored.
-    if (f.company && !opts.includes(f.company)) opts.unshift(f.company);
-    return opts;
-  }, [companyObjs, f.company]);
-
-  // Default the Company field to the switcher's CURRENT company (the selected
-  // company, else the user's own) so the mapping follows the header context
-  // until HR explicitly picks another company from the same list. Derived at
-  // render (no effect): the display/save value falls back to the switcher
-  // company while the form state stays untouched unless HR picks one.
-  const defaultCompanyName = useMemo(() => {
-    const selectedId = ctxSelectedCompanyId || ctxOwnCompanyId;
-    return (selectedId && companyObjs.find(c => c.id === selectedId)?.name) || '';
-  }, [ctxSelectedCompanyId, ctxOwnCompanyId, companyObjs]);
-  const companyValue = f.company || defaultCompanyName;
+  // ─── Company Mapping — AUTO-BOUND to the header CompanySwitcher ───
+  // The field mirrors EXACTLY what the switcher button renders
+  // (effectiveCompanyLabel — the SAME store method the switcher uses, with
+  // the same role precedence). effectiveCompanyId() resolves the bound
+  // company id: the selected company (admins), the selected mapped company
+  // (multi-company employees) or the user's own company. When a specific
+  // company is in scope, save sends its id + name and the server maps it to
+  // the created employee; at an "all companies" scope nothing is sent and
+  // the server maps the tenant's default company.
+  const { user } = useAuthStore();
+  const companyCtx = useCompanyContextStore();
+  const boundCompanyId = companyCtx.effectiveCompanyId();
+  const boundCompany = boundCompanyId
+    ? companyCtx.availableCompanies.find(c => c.id === boundCompanyId)
+      || companyCtx.mappedCompanies.find(c => c.id === boundCompanyId)
+      || (companyCtx.ownCompany?.id === boundCompanyId ? companyCtx.ownCompany : null)
+    : null;
+  // The display mirrors the switcher 1:1 — company name when a specific
+  // company is in scope, the switcher's own scope label ("Group X (group)" /
+  // "Tenant (all)") otherwise.
+  const companyDisplayName = boundCompany?.name || companyCtx.effectiveCompanyLabel(user?.role);
 
   // ─── WP-A masters wiring (endpoint task) — the Employment / Company Mapping
   // / Payroll dropdowns read the tenant's Employee Configuration masters and
@@ -494,11 +481,7 @@ export default function AddEmployeePage() {
   // BUG_500 — inline validation: the company email is required when the
   // credentials go to the company email (blocks submit together with `valid`).
   const companyEmailMissing = f.loginEmailChoice === 'company' && !String(f.companyEmail || '').trim();
-  // Company Mapping — required whenever the switcher offers companies (the
-  // field is pre-filled with the current switcher company); optional when the
-  // scope has none, in which case the server falls back to the tenant default.
-  const companyMissing = companyOptions.length > 0 && !companyValue;
-  const valid = !missing.length && emailFmt && !mobileLenErr && !companyEmailMissing && !companyMissing;
+  const valid = !missing.length && emailFmt && !mobileLenErr && !companyEmailMissing;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -771,11 +754,13 @@ export default function AddEmployeePage() {
         reportingManager: f.mgr,
         branch: f.branch,
         branchId: branchObj?.id, // BUG-01: send UUID directly
-        // Company Mapping — the company picked from the CompanySwitcher list
-        // is sent explicitly (UUID + display name) so the server maps THIS
-        // company to the employee instead of the first-active fallback.
-        company: companyValue || undefined,
-        companyId: companyObjs.find(c => c.name === companyValue)?.id || undefined,
+        // Company Mapping — AUTO-BOUND to the company switcher: when a
+        // specific company is in scope its id + name are sent so the server
+        // maps THIS company to the employee; at an "all companies" scope
+        // nothing is sent and the server maps the tenant default company.
+        ...(boundCompanyId
+          ? { companyId: boundCompanyId, ...(boundCompany ? { company: boundCompany.name } : {}) }
+          : {}),
         plant: f.plant,
         posting: f.posting,
         costCentre: f.cc,
@@ -1144,15 +1129,15 @@ export default function AddEmployeePage() {
             </Grid>
           </Card>
 
-          {/* 3. Company mapping — the Company (legal entity) dropdown is fed
-              by the SAME list the header CompanySwitcher shows and the picked
-              company is mapped to the created employee (companyId + the
-              primary EmployeeCompanyMapping row, resolved server-side). */}
-          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="The company comes from your company switcher and is mapped to this employee — branch, plant and cost centre drive attendance, payroll and statutory mapping">
+          {/* 3. Company mapping — the Company field is a locked mirror of the
+              header CompanySwitcher: whichever company the switcher shows is
+              the company mapped to the created employee (companyId + the
+              primary EmployeeCompanyMapping row, resolved server-side). To
+              map another company, switch it in the header first. */}
+          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="Company is auto-bound to your company switcher — the company shown there is mapped to this employee. Branch, plant and cost centre drive attendance, payroll and statutory mapping">
             <Grid cols={3}>
-              <Field label="Company" req={companyOptions.length > 0} hint={companyOptions.length ? 'From your company switcher · mapped to this employee' : 'No companies in your switcher scope — the tenant default company will be used'}>
-                <DD value={companyValue} onChange={set('company')} options={companyOptions} err={tried && companyMissing} placeholder={companyOptions.length ? 'Select company' : 'No companies available'} />
-                <Err show={tried && companyMissing}>Required</Err>
+              <Field label="Company" hint={boundCompanyId ? 'Auto-bound to your company switcher — to map a different company, switch it in the header first' : 'Company switcher is on an all-companies scope — the tenant default company will be mapped. Pick a company in the header switcher to pin one.'}>
+                <LockedInput value={companyDisplayName || 'Following the company switcher…'} hint="Bound to the company switcher" />
               </Field>
               {/* BUG-05: Plant is now OPTIONAL — options from /api/plants */}
               <Field label="Plant" hint={plantNames.length ? 'Optional · from Company → Plants' : 'Optional · no plants configured'}>
