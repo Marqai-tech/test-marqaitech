@@ -32,6 +32,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } from '@/lib/signature';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 function corsHeaders() {
   return {
@@ -96,7 +98,7 @@ export async function GET(request: NextRequest) {
     const [agreements, docs] = await Promise.all([
       db.$queryRawUnsafe(
         `SELECT "id", "name", "category", "version", "source", "status", "dueDate", "generatedAt",
-                "sentAt", "viewedAt", "signedAt", "signedByName", "acknowledgedAt", "notes", "fileUrl"
+                "sentAt", "viewedAt", "signedAt", "signedByName", "signatureData", "acknowledgedAt", "notes", "fileUrl"
            FROM "OnboardingAgreement" WHERE "employeeId" = $1
            ORDER BY "createdAt" ASC`,
         employeeId,
@@ -284,13 +286,20 @@ export async function PATCH(request: NextRequest) {
       if (!['sent', 'viewed'].includes(String(agreement.status))) {
         return NextResponse.json({ error: 'Agreement must be sent (and not yet signed) before it can be signed', currentStatus: agreement.status }, { status: 409, headers: corsHeaders() });
       }
+      // Hand-drawn pen signature from the SignaturePad (mouse/touch/stylus),
+      // stored alongside the printed name so HR can see the actual signature.
+      const signatureData = sanitizeSignatureImage(body.signatureData);
+      if (body.signatureData && !signatureData) {
+        return NextResponse.json({ error: 'Invalid signature image — please draw your signature again' }, { status: 400, headers: corsHeaders() });
+      }
+      await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
       // NOTE: this records an electronic acknowledgement of receipt.
       // A checkbox is not a legal signature; never email secrets. Wet-ink /
       // e-sign vendor execution remains the company's legal process where
       // legally required.
       await db.$executeRawUnsafe(
-        `UPDATE "OnboardingAgreement" SET "status" = 'signed', "signedAt" = NOW(), "signedByName" = $2, "updatedAt" = NOW() WHERE "id" = $1`,
-        agreementId, signedByName,
+        `UPDATE "OnboardingAgreement" SET "status" = 'signed', "signedAt" = NOW(), "signedByName" = $2, "signatureData" = $3, "updatedAt" = NOW() WHERE "id" = $1`,
+        agreementId, signedByName, signatureData,
       );
       try {
         await db.auditLog.create({ data: { userId, action: 'ONBOARDING_AGREEMENT_SIGNED', module: 'onboarding', details: `${label} signed by ${signedByName} (recorded by ${who})` } });

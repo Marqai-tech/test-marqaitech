@@ -4,13 +4,14 @@
  * /offer/[token] — PUBLIC candidate offer acceptance page.
  *
  * Candidates open the secure link shared by HR (no login required), review
- * the offer, and Accept (typed-name e-signature) or Decline with optional
- * comments. Works on any tenant subdomain — the middleware resolves the
- * tenant from the host.
+ * the offer, and Accept (hand-drawn pen signature + printed name) or Decline
+ * with optional comments. Works on any tenant subdomain — the middleware
+ * resolves the tenant from the host.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { FiCheckCircle, FiXCircle, FiFileText, FiCalendar, FiUser, FiBriefcase, FiAward, FiLoader } from 'react-icons/fi';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 interface OfferData {
   id: string;
@@ -29,6 +30,7 @@ interface OfferData {
   respondedAt?: string | null;
   candidateSignature?: string | null;
   candidateSignedAt?: string | null;
+  signatureData?: string | null; // hand-drawn pen signature PNG
   responseNotes?: string | null;
 }
 
@@ -47,6 +49,7 @@ export default function OfferAcceptancePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [signature, setSignature] = useState('');
+  const [penSignature, setPenSignature] = useState<string | null>(null); // hand-drawn pen signature PNG
   const [comments, setComments] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ action: 'accept' | 'decline'; message: string } | null>(null);
@@ -60,6 +63,10 @@ export default function OfferAcceptancePage() {
       if (!res.ok) throw new Error(data.error || 'Failed to load offer');
       setOffer(data.offer);
       setCompanyName(data.companyName || null);
+      /* Prefill the printed name from the offer (candidate is not logged in). */
+      if (data.offer?.candidateName) {
+        setSignature(prev => prev.trim() ? prev : String(data.offer.candidateName));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load offer');
     } finally { setLoading(false); }
@@ -68,7 +75,8 @@ export default function OfferAcceptancePage() {
   useEffect(() => { load(); }, [load]);
 
   const respond = async (action: 'accept' | 'decline') => {
-    if (action === 'accept' && !signature.trim()) { setError('Please type your full name to sign the offer.'); return; }
+    if (action === 'accept' && !signature.trim()) { setError('Please enter your full name.'); return; }
+    if (action === 'accept' && isBlankSignature(penSignature)) { setError('Please draw your signature in the signature pad — like signing with a pen.'); return; }
     if (action === 'decline' && !window.confirm('Are you sure you want to decline this offer?')) return;
     setSubmitting(true);
     setError('');
@@ -76,7 +84,7 @@ export default function OfferAcceptancePage() {
       const res = await fetch(`/api/offers/accept/${token}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, signatureName: signature.trim(), comments }),
+        body: JSON.stringify({ action, signatureName: signature.trim(), signatureData: penSignature || undefined, comments }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to submit');
@@ -153,23 +161,35 @@ export default function OfferAcceptancePage() {
               <div className={`rounded-2xl shadow-sm p-6 text-center ${result.action === 'accept' ? 'bg-emerald-50' : 'bg-amber-50'}`}>
                 <FiCheckCircle className={`w-10 h-10 mx-auto mb-3 ${result.action === 'accept' ? 'text-emerald-600' : 'text-amber-600'}`} />
                 <p className={`text-sm font-semibold ${result.action === 'accept' ? 'text-emerald-800' : 'text-amber-800'}`}>{result.message}</p>
+                {result.action === 'accept' && penSignature && (
+                  <div className="mt-3 flex flex-col items-center gap-1">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">Your signature on this offer</p>
+                    <SignatureThumb src={penSignature} name={signature} />
+                  </div>
+                )}
                 {result.action === 'accept' && <p className="text-xs text-emerald-700 mt-2">HR has been notified and will share your onboarding details shortly.</p>}
               </div>
             ) : actionable ? (
               <div className="bg-white rounded-2xl shadow-sm p-6 space-y-4">
                 <h3 className="text-sm font-semibold text-slate-800">Record Your Response</h3>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Type your full name (e-signature) *</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Full name (printed) *</label>
                   <input value={signature} onChange={(e) => setSignature(e.target.value)} placeholder="Your full legal name" className="w-full px-3 py-2.5 border border-slate-200 rounded-lg text-sm" />
-                  <p className="text-[10px] text-slate-400 mt-1">Typing your full name acts as your legally binding electronic signature on this offer.</p>
                 </div>
+                <SignaturePad
+                  value={penSignature}
+                  onChange={setPenSignature}
+                  label="Sign to accept the offer"
+                  hint="Draw your signature with your mouse, finger or stylus — like signing with a pen on paper. Required to accept."
+                  id="public-offer-signature"
+                />
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Comments (optional)</label>
                   <textarea value={comments} onChange={(e) => setComments(e.target.value)} rows={2} className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm" placeholder="Any note for HR (optional)" />
                 </div>
                 {error && <p className="text-xs text-red-600 bg-red-50 rounded-lg px-3 py-2">{error}</p>}
                 <div className="flex flex-col sm:flex-row gap-3">
-                  <button onClick={() => respond('accept')} disabled={submitting} className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50">
+                  <button onClick={() => respond('accept')} disabled={submitting || !signature.trim() || isBlankSignature(penSignature)} title={isBlankSignature(penSignature) ? 'Draw your signature in the pad to accept' : undefined} className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed">
                     <FiCheckCircle className="w-4 h-4" /> {submitting ? 'Submitting…' : 'Accept Offer'}
                   </button>
                   <button onClick={() => respond('decline')} disabled={submitting} className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-white border border-slate-200 text-slate-600 text-sm font-medium hover:bg-slate-50 disabled:opacity-50">
@@ -183,7 +203,13 @@ export default function OfferAcceptancePage() {
                   {offer.status === 'accepted' ? 'You have accepted this offer' : offer.status === 'rejected' ? 'You declined this offer' : `This offer is currently "${offer.status}"`}
                   {offer.respondedAt ? ` — ${fmtDate(offer.respondedAt)}` : ''}
                 </p>
-                {offer.status === 'accepted' && offer.candidateSignature && <p className="text-xs text-slate-500 mt-1">Signed: {offer.candidateSignature}</p>}
+                {offer.status === 'accepted' && offer.signatureData && (
+                  <div className="mt-3 flex flex-col items-center gap-1">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">Signature</p>
+                    <SignatureThumb src={offer.signatureData} name={offer.candidateSignature || undefined} />
+                  </div>
+                )}
+                {offer.status === 'accepted' && !offer.signatureData && offer.candidateSignature && <p className="text-xs text-slate-500 mt-1">Signed: {offer.candidateSignature}</p>}
               </div>
             )}
           </>

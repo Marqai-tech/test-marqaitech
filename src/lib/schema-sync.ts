@@ -693,6 +693,15 @@ const SYNC_STATEMENTS: string[] = [
   `ALTER TABLE "Offer" ADD COLUMN IF NOT EXISTS "signedAt" TIMESTAMP(3)`,
   `ALTER TABLE "Offer" ADD COLUMN IF NOT EXISTS "signedById" TEXT`,
 
+  // ─── Hand-drawn digital signatures (SignaturePad) ───
+  // Pen-style signature PNGs captured on policy acknowledgments, joining
+  // documents, offer acceptance and the preboarding declaration.
+  `ALTER TABLE "PolicyAcknowledgment" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+  `ALTER TABLE "OnboardingAgreement" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+  `ALTER TABLE "Offer" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+  `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "declarationSignature" TEXT`,
+  `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "bgvConsentSignature" TEXT`,
+
   // 16) PreboardingCandidate — extend with cascade wiring columns (REQ-ONB-01/05/08)
   `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "employeeId" TEXT`,
   `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "requisitionId" TEXT`,

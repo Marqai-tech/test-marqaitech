@@ -80,7 +80,7 @@ export async function GET(req: NextRequest) {
       where: { employeeId: emp.id },
       orderBy: { acknowledgedAt: 'desc' },
       take: 500,
-      select: { policyId: true, policyVersion: true, action: true, acknowledgedAt: true, comments: true },
+      select: { policyId: true, policyVersion: true, action: true, acknowledgedAt: true, comments: true, signatureData: true },
     }) || [];
 
     const statusFor = (policyId: string, version: string) => {
@@ -103,6 +103,7 @@ export async function GET(req: NextRequest) {
         rejectionReason: null,
         rejectedAt: null,
         acknowledgedAt: ack.acknowledgedAt as Date,
+        signatureData: (ack as { signatureData?: string | null }).signatureData || null,
       };
     };
 

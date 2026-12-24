@@ -9,7 +9,10 @@
  *                     Pending, IT Setup Pending, Training Pending, Policy
  *                     Acknowledgement Pending, Onboarding Completed)
  *   pipeline        — Onboarding Pipeline: Assigned → Started → Verification
- *                     Pending → Ready to Join → Joined
+ *                     Pending → Ready to Join → Joined. Verification Pending
+ *                     is driven by REAL document review + BGV state (open
+ *                     hr_docs/compliance tasks + unapproved OnboardingDocuments
+ *                     + uncleared BGV), not just task categories.
  *   byDepartment    — Department-wise Onboarding (bar)
  *   progress        — Employee Onboarding Progress donut {completed,inProgress,pending}
  *   pendingByDept   — Pending Tasks by Department (top 6, open tasks)
@@ -20,6 +23,9 @@
  *   trainingStatus  — Training Completion Status {completed, inProgress, pending, rate}
  *   upcomingFollowUps — Day 7/15/30/60/90 follow-ups due within 14 days (top 8)
  *   statuses        — count per derived onboarding status (for list links)
+ *   documentStatus  — REAL preboarding document verification counts
+ *                     {pendingUpload, awaitingReview, rejected, approved, total}
+ *   bgvStatus       — REAL BGV verification counts {pending, inProgress, cleared, failed}
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
@@ -79,7 +85,7 @@ export async function GET(request: NextRequest) {
     const rows = (await db.$queryRawUnsafe(
       `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."dateOfJoining",
               e."onboardingStatus", d."name" AS "departmentName",
-              pbc."id" AS "pbcId", pbc."joinedFinalizedAt",
+              pbc."id" AS "pbcId", pbc."joinedFinalizedAt", pbc."backgroundCheckStatus",
               oc."status" AS "closureStatus", oc."progressPercent" AS "closureProgress",
               (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id") AS "tasksTotal",
               (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id" AND t."status" = 'completed') AS "tasksCompleted",
@@ -96,6 +102,22 @@ export async function GET(request: NextRequest) {
       ...scopeParams,
     ).catch(() => [])) as any[];
 
+    /* ── REAL document verification per employee (preboarding upload → HR review) ──
+     * OnboardingDocument lives in a runtime-created table; query it separately so
+     * a missing table degrades to zero instead of breaking the whole dashboard. */
+    const docsOpenByEmp = new Map<string, number>();
+    await db.$queryRawUnsafe(
+      `SELECT e."id" AS "employeeId", COUNT(od."id")::int AS "docsOpen"
+         FROM "Employee" e
+         JOIN "PreboardingCandidate" pbc ON pbc."id" = e."preboardingCandidateId"
+         LEFT JOIN "OnboardingDocument" od ON od."preboardingCandidateId" = pbc."id"
+              AND od."status" IN ('pending','submitted','rejected')
+        WHERE e."status" = 'active' ${scopeWhere}
+        GROUP BY e."id"`,
+      ...scopeParams,
+    ).then((r: any[]) => { for (const row of r) docsOpenByEmp.set(String(row.employeeId), Number(row.docsOpen || 0)); })
+     .catch(() => { /* table may not exist yet — docs simply count as 0 */ });
+
     const onboarded = rows.filter((r) => Number(r.tasksTotal || 0) > 0 || r.pbcId);
 
     const derived = (r: any) => {
@@ -106,7 +128,15 @@ export async function GET(request: NextRequest) {
       return Number(r.tasksTotal || 0) > 0 ? 'in_progress' : 'not_started';
     };
 
-    const withDerived = onboarded.map((r) => ({ ...r, derived: derived(r) }));
+    const withDerived = onboarded.map((r) => ({
+      ...r,
+      derived: derived(r),
+      /* REAL verification state: open hr_docs/compliance tasks + unapproved
+       * preboarding documents + uncleared BGV (the actual preboarding
+       * upload → HR review → BGV flow, not just task categories). */
+      docsOpen: docsOpenByEmp.get(String(r.id)) || 0,
+      bgvOpen: ['pending', 'in_progress', 'failed'].includes(String(r.backgroundCheckStatus || '')) ? 1 : 0,
+    }));
     const statuses: Record<string, number> = {};
     for (const r of withDerived) statuses[r.derived] = (statuses[r.derived] || 0) + 1;
 
@@ -119,7 +149,7 @@ export async function GET(request: NextRequest) {
       startedThisMonth: withDerived.filter((r) => r.dateOfJoining && new Date(r.dateOfJoining) >= monthStart).length,
       tasksPending: withDerived.reduce((s, r) => s + Number(r.tasksOpen || 0), 0),
       tasksOverdue: withDerived.filter((r) => Number(r.tasksOverdue || 0) > 0).length,
-      documentsPending: withDerived.reduce((s, r) => s + Number(r.verificationOpen || 0), 0),
+      documentsPending: withDerived.reduce((s, r) => s + Number(r.docsOpen || 0), 0), // REAL preboarding docs awaiting upload/review/re-upload
       itSetupPending: 0, // filled below
       trainingPending: 0, // filled below
       policyPending: 0, // filled below
@@ -127,10 +157,12 @@ export async function GET(request: NextRequest) {
     };
 
     // ── Pipeline (BRD figure 9): Assigned → Started → Verification → Ready to Join → Joined ──
+    // Verification Pending now reflects the REAL flow: open hr_docs/compliance
+    // tasks OR preboarding documents not yet approved OR BGV not cleared.
     const pipeline = {
       assigned: onboarded.length,
       started: withDerived.filter((r) => Number(r.tasksStarted || 0) > 0 || Number(r.tasksCompleted || 0) > 0).length,
-      verificationPending: withDerived.filter((r) => Number(r.verificationOpen || 0) > 0).length,
+      verificationPending: withDerived.filter((r) => Number(r.verificationOpen || 0) + Number(r.docsOpen || 0) + Number(r.bgvOpen || 0) > 0).length,
       readyToJoin: withDerived.filter((r) => Number(r.tasksTotal || 0) > 0 && Number(r.tasksOpen || 0) === 0 && r.derived !== 'completed').length,
       joined: withDerived.filter((r) => r.joinedFinalizedAt || r.derived === 'completed').length,
     };
@@ -244,6 +276,47 @@ export async function GET(request: NextRequest) {
       }
     } catch { /* training tables may not exist yet */ }
 
+    // ── REAL document verification + BGV aggregates (preboarding flow) ──
+    // HR sees the tenant-wide verification funnel: candidate uploads → HR review
+    // → BGV. Wrapped so a missing table degrades to zeros, never a 500.
+    let documentStatus: { pendingUpload: number; awaitingReview: number; rejected: number; approved: number; total: number } | null = null;
+    let bgvStatus: { pending: number; inProgress: number; cleared: number; failed: number } | null = null;
+    if (isHr) {
+      const docRows = (await db.$queryRawUnsafe(
+        `SELECT
+           (SELECT COUNT(*)::int FROM "OnboardingDocument" WHERE "status" = 'pending') AS "pendingUpload",
+           (SELECT COUNT(*)::int FROM "OnboardingDocument" WHERE "status" = 'submitted') AS "awaitingReview",
+           (SELECT COUNT(*)::int FROM "OnboardingDocument" WHERE "status" = 'rejected') AS "rejected",
+           (SELECT COUNT(*)::int FROM "OnboardingDocument" WHERE "status" = 'approved') AS "approved"`,
+      ).catch(() => [])) as any[];
+      if (docRows[0]) {
+        const pendingUpload = Number(docRows[0].pendingUpload || 0);
+        const awaitingReview = Number(docRows[0].awaitingReview || 0);
+        const rejected = Number(docRows[0].rejected || 0);
+        const approved = Number(docRows[0].approved || 0);
+        documentStatus = { pendingUpload, awaitingReview, rejected, approved, total: pendingUpload + awaitingReview + rejected + approved };
+      } else {
+        documentStatus = { pendingUpload: 0, awaitingReview: 0, rejected: 0, approved: 0, total: 0 };
+      }
+      const bgvRows = (await db.$queryRawUnsafe(
+        `SELECT
+           (SELECT COUNT(*)::int FROM "PreboardingCandidate" WHERE "backgroundCheckStatus" = 'pending') AS "pending",
+           (SELECT COUNT(*)::int FROM "PreboardingCandidate" WHERE "backgroundCheckStatus" = 'in_progress') AS "inProgress",
+           (SELECT COUNT(*)::int FROM "PreboardingCandidate" WHERE "backgroundCheckStatus" IN ('cleared','approved','passed')) AS "cleared",
+           (SELECT COUNT(*)::int FROM "PreboardingCandidate" WHERE "backgroundCheckStatus" = 'failed') AS "failed"`,
+      ).catch(() => [])) as any[];
+      if (bgvRows[0]) {
+        bgvStatus = {
+          pending: Number(bgvRows[0].pending || 0),
+          inProgress: Number(bgvRows[0].inProgress || 0),
+          cleared: Number(bgvRows[0].cleared || 0),
+          failed: Number(bgvRows[0].failed || 0),
+        };
+      } else {
+        bgvStatus = { pending: 0, inProgress: 0, cleared: 0, failed: 0 };
+      }
+    }
+
     // ── New joiners this month ──
     const newJoiners = withDerived
       .filter((r) => r.dateOfJoining && new Date(r.dateOfJoining) >= monthStart)
@@ -289,6 +362,8 @@ export async function GET(request: NextRequest) {
       assetStatus,
       policyStatus,
       trainingStatus,
+      documentStatus,
+      bgvStatus,
     }, { headers: corsHeaders() });
   } catch (error) {
     console.error('[onboarding/dashboard] GET failed:', error);

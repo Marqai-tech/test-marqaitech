@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/dialog';
 import { useAuthStore } from '@/store/authStore';
 import { EmployeePicker, getAuthHeaders, fmtDate, useOnboardingEmployees, type OnboardingEmployee } from '@/components/onboarding/employee-picker';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
 
@@ -52,6 +53,7 @@ interface Agreement {
   viewedAt: string | null;
   signedAt: string | null;
   signedByName: string | null;
+  signatureData?: string | null;
   acknowledgedAt: string | null;
   notes: string | null;
 }
@@ -123,6 +125,7 @@ function JdInner() {
   /* dialogs */
   const [signA, setSignA] = useState<Agreement | null>(null);
   const [signName, setSignName] = useState('');
+  const [signSig, setSignSig] = useState<string | null>(null); // hand-drawn pen signature PNG
 
   const [rejectA, setRejectA] = useState<Agreement | null>(null);
   const [rejectReason, setRejectReason] = useState('');
@@ -260,8 +263,10 @@ function JdInner() {
 
   const submitSign = async () => {
     if (!signA) return;
-    if (signName.trim().length < 3) { toast.error('Type the signer name (min 3 characters)'); return; }
-    await patchAgreement(signA, { action: 'sign', signedByName: signName.trim() }, 'Agreement signed');
+    if (signName.trim().length < 3) { toast.error('Enter the signer name (min 3 characters)'); return; }
+    if (isBlankSignature(signSig)) { toast.error('Draw the signer\u2019s signature in the signature pad'); return; }
+    await patchAgreement(signA, { action: 'sign', signedByName: signName.trim(), signatureData: signSig }, 'Agreement signed');
+    setSignSig(null);
   };
 
   const submitReject = async () => {
@@ -503,7 +508,14 @@ function JdInner() {
                         <td className="px-3 py-3 text-xs text-slate-600">{fmtDate(a.dueDate)}</td>
                         <td className="px-3 py-3 text-xs text-slate-600">{fmtDate(a.generatedAt)} / {fmtDate(a.sentAt)}</td>
                         <td className="px-3 py-3 text-xs text-slate-600">{fmtDate(a.signedAt)}</td>
-                        <td className="px-3 py-3 text-xs text-slate-600">{a.signedByName || <span className="text-slate-300">—</span>}</td>
+                        <td className="px-3 py-3 text-xs text-slate-600">
+                          {a.signatureData ? (
+                            <span className="flex flex-col gap-1">
+                              <SignatureThumb src={a.signatureData} name={a.signedByName || undefined} />
+                              <span className="text-[10px] text-slate-400">{a.signedByName || ''}</span>
+                            </span>
+                          ) : (a.signedByName || <span className="text-slate-300">—</span>)}
+                        </td>
                         <td className="px-3 py-3">
                           <div className="flex flex-wrap items-center justify-end gap-1">
                             {/* HR: send (pending only) */}
@@ -603,20 +615,28 @@ function JdInner() {
       )}
 
       {/* Sign dialog */}
-      <Dialog open={!!signA} onOpenChange={o => { if (!o) setSignA(null); }}>
+      <Dialog open={!!signA} onOpenChange={o => { if (!o) { setSignA(null); setSignSig(null); } }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Sign agreement — {signA?.name}</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-slate-500">
-            Type the signer&apos;s full legal name (min 3 characters). This records an electronic acknowledgement of receipt —
-            a checkbox is not a legal signature; wet-ink / e-sign vendor execution remains the company&apos;s legal process where required.
+            Draw the signer&rsquo;s signature below (mouse, finger or stylus) and enter the printed full legal name.
+            This records an electronic acknowledgement of receipt — wet-ink / e-sign vendor execution remains the company&rsquo;s legal process where required.
           </p>
-          <input value={signName} onChange={e => setSignName(e.target.value)} placeholder="Full legal name"
+          <SignaturePad
+            value={signSig}
+            onChange={setSignSig}
+            label="Signer's signature"
+            hint="Sign here — the signature image is stored with the agreement alongside the printed name."
+            id="hr-sign-agreement-signature"
+            className="mt-1"
+          />
+          <input value={signName} onChange={e => setSignName(e.target.value)} placeholder="Full legal name (printed)"
             className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-emerald-400 focus:outline-none" />
           <DialogFooter>
-            <button onClick={() => setSignA(null)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">Cancel</button>
-            <button onClick={submitSign} disabled={busyId === signA?.id || signName.trim().length < 3}
+            <button onClick={() => { setSignA(null); setSignSig(null); }} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">Cancel</button>
+            <button onClick={submitSign} disabled={busyId === signA?.id || signName.trim().length < 3 || isBlankSignature(signSig)}
               className="inline-flex items-center gap-2 rounded-lg bg-teal-600 px-5 py-2 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-50">
               {busyId === signA?.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <PenLine className="h-4 w-4" />} Sign
             </button>

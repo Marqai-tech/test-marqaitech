@@ -56,7 +56,7 @@ export async function GET(req: NextRequest) {
                   o."probationPeriod", o."reportingTo", o."status", o."generatedPdfUrl",
                   o."offerLetterUrl",
                   o."accessToken", o."respondedAt", o."candidateSignature", o."candidateSignedAt",
-                  o."responseNotes", o."signedPdfUrl", o."sentAt", o."createdAt"
+                  o."responseNotes", o."signedPdfUrl", o."sentAt", o."createdAt", o."signatureData"
              FROM "Offer" o
             WHERE LOWER(o."candidateEmail") = LOWER($1)
               AND o."status" IN ('sent', 'approved', 'accepted', 'rejected')

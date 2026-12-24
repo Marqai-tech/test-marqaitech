@@ -168,6 +168,15 @@ async function main() {
     `ALTER TABLE "BgvReport" ADD COLUMN IF NOT EXISTS "vendorPdfData" TEXT`,
     `ALTER TABLE "BgvReport" ADD COLUMN IF NOT EXISTS "hrDecisionNotes" TEXT`,
 
+    // ─── Hand-drawn digital signatures (SignaturePad) ───
+    // Pen-style signature PNGs captured on policy acknowledgments, joining
+    // documents, offer acceptance and the preboarding declaration.
+    `ALTER TABLE "PolicyAcknowledgment" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+    `ALTER TABLE "OnboardingAgreement" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+    `ALTER TABLE "Offer" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+    `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "declarationSignature" TEXT`,
+    `ALTER TABLE "PreboardingCandidate" ADD COLUMN IF NOT EXISTS "bgvConsentSignature" TEXT`,
+
     // ─── Employee: backfill ALL missing columns (the 0_init migration is older
     //     than the current schema.prisma — many fields were added later but
     //     CREATE TABLE IF NOT EXISTS won't add them to the existing table).

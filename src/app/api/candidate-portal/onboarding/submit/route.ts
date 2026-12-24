@@ -53,6 +53,14 @@ export async function POST(request: Request) {
     if (declarationName.length < 3) {
       return NextResponse.json({ error: 'Please type your full name to sign the declaration.', code: 'SIGNATURE_REQUIRED' }, { status: 400, headers: CORS });
     }
+    // Hand-drawn pen signature from the SignaturePad — REQUIRED to submit.
+    const { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } = await import('@/lib/signature');
+    const declarationSignature = sanitizeSignatureImage(body.declarationSignature);
+    if (!declarationSignature) {
+      return NextResponse.json({ error: 'Please draw your signature in the signature pad to sign the declaration.', code: 'SIGNATURE_IMAGE_REQUIRED' }, { status: 400, headers: CORS });
+    }
+    const { ensureSchemaSynced } = await import('@/lib/schema-sync');
+    await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
 
     const pbRows = await db.$queryRawUnsafe(
       `SELECT id, "candidateName", "portalDetails", "portalSubmittedAt" FROM "PreboardingCandidate" WHERE "candidateEmail" = $1 ORDER BY "createdAt" DESC LIMIT 1`, candidateEmail,
@@ -89,9 +97,10 @@ export async function POST(request: Request) {
     await db.$executeRawUnsafe(
       `UPDATE "PreboardingCandidate"
        SET "portalSubmittedAt" = NOW(), "declarationAcceptedAt" = NOW(), "declarationName" = $1,
+           "declarationSignature" = $2,
            "correctionNote" = NULL, "correctionSetAt" = NULL, "updatedAt" = NOW()
-       WHERE "id" = $2`,
-      declarationName, pb.id,
+       WHERE "id" = $3`,
+      declarationName, declarationSignature, pb.id,
     );
 
     // Candidate-facing confirmation message (their portal Messages)

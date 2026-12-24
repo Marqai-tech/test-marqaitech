@@ -13,6 +13,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { sendConfiguredEmail } from '@/lib/configured-email';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
+import { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } from '@/lib/signature';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 const PUBLIC_SELECT = {
   id: true,
@@ -33,6 +35,7 @@ const PUBLIC_SELECT = {
   candidateSignature: true,
   candidateSignedAt: true,
   responseNotes: true,
+  signatureData: true,
 };
 
 /**
@@ -125,6 +128,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tok
     if (action === 'accept' && !String(body.signatureName || '').trim()) {
       return NextResponse.json({ error: 'Please type your full name to sign the offer' }, { status: 400, headers: corsHeaders() });
     }
+    // Hand-drawn pen signature from the SignaturePad — REQUIRED to accept.
+    const signatureData = sanitizeSignatureImage(body.signatureData);
+    if (action === 'accept' && !signatureData) {
+      return NextResponse.json({ error: 'Please draw your signature in the signature pad to accept the offer' }, { status: 400, headers: corsHeaders() });
+    }
+    if (body.signatureData && !signatureData) {
+      return NextResponse.json({ error: 'Invalid signature image — please draw your signature again' }, { status: 400, headers: corsHeaders() });
+    }
+    if (signatureData) await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
 
     // C-014 fix: Require a decline reason when declining
     if (action === 'decline' && !String(body.comments || '').trim()) {
@@ -143,6 +155,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tok
       updateData.candidateSignature = sanitizeMultiLineText(String(body.signatureName).trim(), 120);
       updateData.candidateSignedAt = new Date();
       updateData.esignProvider = 'internal_self_service';
+      if (signatureData) updateData.signatureData = signatureData;
     }
 
     // C-010 fix: Atomic conditional update — reject if someone else already responded
@@ -332,6 +345,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tok
       offer: {
         id: updated.id, status: updated.status, respondedAt: updated.respondedAt,
         candidateSignature: updated.candidateSignature, candidateSignedAt: updated.candidateSignedAt,
+        signatureData: updated.signatureData || null,
       },
     }, { headers: corsHeaders() });
   } catch (error) {

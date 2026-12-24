@@ -173,6 +173,7 @@ export async function GET(request: Request) {
       portalSubmittedAt: pb.portalSubmittedAt || null,
       declarationAcceptedAt: pb.declarationAcceptedAt || null,
       declarationName: pb.declarationName || null,
+      declarationSignature: pb.declarationSignature || null,
       correctionNote: pb.correctionNote || null,
       correctionSetAt: pb.correctionSetAt || null,
       documents: docs.map((d:any) => ({

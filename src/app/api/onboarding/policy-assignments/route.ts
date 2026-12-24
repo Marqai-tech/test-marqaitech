@@ -15,6 +15,8 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureOnboardingSchema } from '@/lib/onboarding-schema-guard';
 import { createNotification } from '@/lib/notifications';
+import { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } from '@/lib/signature';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 function corsHeaders() {
   return {
@@ -260,6 +262,16 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (action === 'acknowledge') {
+      // Hand-drawn pen signature from the SignaturePad — REQUIRED for the
+      // employee self-service flow (HR admin_marked keeps it optional).
+      const signatureData = sanitizeSignatureImage(body.signatureData);
+      if (!isHr && !signatureData) {
+        return NextResponse.json({ error: 'Please draw your signature in the signature pad to acknowledge' }, { status: 400, headers: corsHeaders() });
+      }
+      if (body.signatureData && !signatureData) {
+        return NextResponse.json({ error: 'Invalid signature image — please draw your signature again' }, { status: 400, headers: corsHeaders() });
+      }
+      await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
       // Record PolicyAcknowledgment (idempotent per policy+employee+version).
       const policyId = await resolvePolicyId();
       if (policyId) {
@@ -274,8 +286,8 @@ export async function PATCH(request: NextRequest) {
         try {
           await db.policyAcknowledgment.upsert({
             where: { policyId_employeeId_policyVersion: { policyId: String(policyId), employeeId: task.employeeId, policyVersion: version } },
-            update: { action: 'accepted', method, acknowledgedAt: new Date(), acknowledgedById: String((decoded as any).userId || ''), comments: body.comments || null },
-            create: { policyId: String(policyId), employeeId: task.employeeId, policyVersion: version, action: 'accepted', method, acknowledgedById: String((decoded as any).userId || ''), comments: body.comments || null },
+            update: { action: 'accepted', method, acknowledgedAt: new Date(), acknowledgedById: String((decoded as any).userId || ''), comments: body.comments || null, signatureData: signatureData || undefined },
+            create: { policyId: String(policyId), employeeId: task.employeeId, policyVersion: version, action: 'accepted', method, acknowledgedById: String((decoded as any).userId || ''), comments: body.comments || null, ...(signatureData ? { signatureData } : {}) },
           });
         } catch (e) {
           console.error('[policy-assignments] ack upsert failed (non-fatal):', e);

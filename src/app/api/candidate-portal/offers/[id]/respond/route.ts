@@ -67,7 +67,7 @@ export async function POST(
     }
 
     const body = await req.json();
-    const { action, signatureName, comments, signedCopyDataUrl } = body;
+    const { action, signatureName, comments, signedCopyDataUrl, signatureData: rawSignature } = body;
     if (!['accept', 'decline'].includes(action)) {
       return NextResponse.json({ error: 'action must be accept or decline' }, { status: 400, headers: corsHeaders() });
     }
@@ -152,6 +152,15 @@ export async function POST(
       ? signedCopyDataUrl.slice(0, 5 * 1024 * 1024) // cap at 5MB
       : null;
 
+    // Hand-drawn pen signature from the SignaturePad — REQUIRED to accept.
+    const { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } = await import('@/lib/signature');
+    const signatureData = sanitizeSignatureImage(rawSignature);
+    if (action === 'accept' && !signatureData) {
+      return NextResponse.json({ error: 'Please draw your signature in the signature pad to accept the offer.' }, { status: 400, headers: corsHeaders() });
+    }
+    const { ensureSchemaSynced } = await import('@/lib/schema-sync');
+    await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
+
     // Atomic conditional update — reject if someone else already responded.
     let updated: Record<string, unknown>;
     type DbLike = {
@@ -172,6 +181,7 @@ export async function POST(
             ? {
                 candidateSignature: safeSignature,
                 candidateSignedAt: new Date(),
+                signatureData,
                 ...(safeSignedCopy ? { signedPdfUrl: safeSignedCopy } : {}),
               }
             : {}),

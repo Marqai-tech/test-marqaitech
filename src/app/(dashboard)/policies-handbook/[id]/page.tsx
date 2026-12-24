@@ -18,6 +18,7 @@ import {
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 interface PolicyDetail {
   id: string;
@@ -39,6 +40,7 @@ interface PolicyDetail {
     rejectionReason: string | null;
     rejectedAt: string | null;
     acknowledgedAt: string | null;
+    signatureData?: string | null;
   };
 }
 
@@ -57,6 +59,7 @@ export default function PolicyViewerPage() {
   const [submitting, setSubmitting] = useState(false);
   const [policy, setPolicy] = useState<PolicyDetail | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [signature, setSignature] = useState<string | null>(null);
   const [showReject, setShowReject] = useState(false);
   const [reason, setReason] = useState('');
 
@@ -85,12 +88,16 @@ export default function PolicyViewerPage() {
       toast.error('Please provide a reason for rejection');
       return;
     }
+    if (action === 'accepted' && isBlankSignature(signature)) {
+      toast.error('Please draw your signature in the signature pad to acknowledge');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch('/api/policies/acknowledgments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(authHeaders || {}) },
-        body: JSON.stringify({ policyId: id, action, comments: action === 'rejected' ? reason.trim() : undefined }),
+        body: JSON.stringify({ policyId: id, action, comments: action === 'rejected' ? reason.trim() : undefined, signatureData: action === 'accepted' ? signature : undefined }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to record acknowledgment');
@@ -98,6 +105,7 @@ export default function PolicyViewerPage() {
       setShowReject(false);
       setReason('');
       setConfirmed(false);
+      setSignature(null);
       await load();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Failed to record acknowledgment');
@@ -243,6 +251,12 @@ export default function PolicyViewerPage() {
                 <p className="text-xs text-emerald-600 mt-1">
                   You accepted version {policy.version} on {policy.my.acknowledgedAt ? fmtDate(policy.my.acknowledgedAt) : '—'}. No further action needed.
                 </p>
+                {policy.my.signatureData && (
+                  <div className="mt-3 flex flex-col items-center gap-1">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-600">Your signature</p>
+                    <SignatureThumb src={policy.my.signatureData} name={policy.title} className="max-w-full" />
+                  </div>
+                )}
               </div>
             ) : (
               <>
@@ -266,10 +280,18 @@ export default function PolicyViewerPage() {
                   </span>
                 </label>
 
+                <SignaturePad
+                  value={signature}
+                  onChange={setSignature}
+                  label="Sign to acknowledge"
+                  hint="Draw your signature with your mouse, finger or stylus — like a pen on paper. Required to acknowledge."
+                  id="policy-ack-signature"
+                />
+
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    disabled={!confirmed || submitting}
+                    disabled={!confirmed || submitting || isBlankSignature(signature)}
                     onClick={() => submit('accepted')}
                     className="flex-1 px-4 py-2.5 rounded-lg bg-teal-500 text-white text-sm font-semibold hover:bg-teal-600 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm shadow-teal-500/25 transition-colors"
                   >

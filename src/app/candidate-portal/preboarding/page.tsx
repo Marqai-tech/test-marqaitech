@@ -24,6 +24,7 @@ import {
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import CandidatePortalNav, { fetchPortalState, type PortalState } from '@/components/candidate-portal/CandidatePortalNav';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 function getPortalHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_candidate_token') : null;
@@ -115,6 +116,7 @@ interface WizardData {
   portalSubmittedAt: string | null;
   declarationAcceptedAt: string | null;
   declarationName: string | null;
+  declarationSignature?: string | null;
   correctionNote: string | null;
   correctionSetAt: string | null;
   documents: OnboardingDocument[];
@@ -215,6 +217,7 @@ export default function CandidatePreboardingWizardPage() {
   const [currentEmployment, setCurrentEmployment] = useState<CurrentEmploymentForm>(EMPTY_CURRENT_EMPLOYMENT);
   const [declarationAccepted, setDeclarationAccepted] = useState(false);
   const [declarationName, setDeclarationName] = useState('');
+  const [declarationSig, setDeclarationSig] = useState<string | null>(null); // hand-drawn pen signature PNG
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const hydrateForms = useCallback((d: WizardData) => {
@@ -439,12 +442,13 @@ export default function CandidatePreboardingWizardPage() {
 
   async function handleSubmitToHr() {
     if (!declarationAccepted) { toast.error('Please accept the declaration first (Review & Declaration step)'); setActiveStep(6); return; }
-    if (declarationName.trim().length < 3) { toast.error('Please type your full name to sign the declaration'); setActiveStep(6); return; }
+    if (declarationName.trim().length < 3) { toast.error('Please enter your full name to sign the declaration'); setActiveStep(6); return; }
+    if (isBlankSignature(declarationSig)) { toast.error('Please draw your signature in the signature pad — like signing with a pen'); setActiveStep(6); return; }
     setSubmitting(true);
     try {
       const res = await fetch('/api/candidate-portal/onboarding/submit', {
         method: 'POST', headers: getPortalHeaders(),
-        body: JSON.stringify({ declarationAccepted: true, declarationName: declarationName.trim() }),
+        body: JSON.stringify({ declarationAccepted: true, declarationName: declarationName.trim(), declarationSignature: declarationSig }),
       });
       const result = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -747,6 +751,7 @@ export default function CandidatePreboardingWizardPage() {
               <ReviewStep data={data} declarationAccepted={declarationAccepted}
                 setDeclarationAccepted={setDeclarationAccepted}
                 declarationName={declarationName} setDeclarationName={setDeclarationName}
+                declarationSig={declarationSig} setDeclarationSig={setDeclarationSig}
                 locked={locked}
                 onSubmit={() => { handleSubmitToHr(); }} submitting={submitting} />
             )}
@@ -1229,8 +1234,8 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
 }
 
 // ─────────────────── Step 8: Review & Declaration ───────────────────
-function ReviewStep({ data, declarationAccepted, setDeclarationAccepted, declarationName, setDeclarationName, locked, onSubmit, submitting }:
-  { data: WizardData; declarationAccepted: boolean; setDeclarationAccepted: (v: boolean) => void; declarationName: string; setDeclarationName: (v: string) => void; locked: boolean; onSubmit: () => void; submitting: boolean }) {
+function ReviewStep({ data, declarationAccepted, setDeclarationAccepted, declarationName, setDeclarationName, declarationSig, setDeclarationSig, locked, onSubmit, submitting }:
+  { data: WizardData; declarationAccepted: boolean; setDeclarationAccepted: (v: boolean) => void; declarationName: string; setDeclarationName: (v: string) => void; declarationSig: string | null; setDeclarationSig: (v: string | null) => void; locked: boolean; onSubmit: () => void; submitting: boolean }) {
   const pd = data.portalDetails || {};
   const p = pd.personal || {}, a = pd.address || {}, f = pd.family || {};
   const edu = pd.education || {};
@@ -1271,12 +1276,27 @@ function ReviewStep({ data, declarationAccepted, setDeclarationAccepted, declara
           </span>
         </label>
         {!locked && (
-          <div className="mt-3 sm:ml-7">
-            <TextField label="Signature — type your full name" required value={declarationName} onChange={setDeclarationName} disabled={locked} />
+          <div className="mt-3 sm:ml-7 space-y-3">
+            <TextField label="Full name (printed)" required value={declarationName} onChange={setDeclarationName} disabled={locked} />
+            <SignaturePad
+              value={declarationSig}
+              onChange={setDeclarationSig}
+              label="Sign the declaration"
+              hint="Draw your signature with your mouse, finger or stylus — like signing with a pen. Required to submit to HR."
+              id="declaration-signature"
+            />
           </div>
         )}
-        {locked && data.declarationName && (
-          <p className="text-xs text-emerald-700 mt-2 sm:ml-7">Signed by <strong>{data.declarationName}</strong> on {data.declarationAcceptedAt ? new Date(data.declarationAcceptedAt).toLocaleString('en-IN') : '—'}</p>
+        {locked && (
+          <div className="mt-2 sm:ml-7">
+            <p className="text-xs text-emerald-700">Signed by <strong>{data.declarationName}</strong> on {data.declarationAcceptedAt ? new Date(data.declarationAcceptedAt).toLocaleString('en-IN') : '—'}</p>
+            {data.declarationSignature && (
+              <div className="mt-2 flex flex-col items-start gap-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">Signature on declaration</p>
+                <SignatureThumb src={data.declarationSignature} name={data.declarationName || undefined} />
+              </div>
+            )}
+          </div>
         )}
       </div>
 

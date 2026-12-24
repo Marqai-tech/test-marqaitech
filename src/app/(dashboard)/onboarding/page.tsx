@@ -9,11 +9,13 @@
  * Overview (top → bottom):
  *   1. Filters row (BRD C) — Department / Onboarding Status / Task Status /
  *      Employee Type. Applies to the Task Management table below (client-side).
- *   2. 10 clickable metric cards (BRD A) → navigate to their module screens.
- *   3. Quick Actions row (BRD D) — emerald outline buttons.
- *   4. Widgets grid (BRD B) — pipeline stepper, department bars, progress /
- *      policy / training / asset donuts, overdue tasks, new joiners, and
- *      Day 7/30/60/90 follow-ups.
+ *   2. ALL 10 clickable metric cards (BRD A) → navigate to their module screens.
+ *   3. Quick Actions row (BRD D) — all six emerald outline buttons.
+ *   4. Widgets grid (BRD B) — pipeline stepper (Verification Pending wired to
+ *      REAL doc review + BGV state), overall completion donut with status
+ *      chips, new joiners, department bars, pending tasks by department,
+ *      asset / policy / training donuts, Documents & BGV verification panel,
+ *      upcoming Day 7/30/60/90 follow-ups, and overdue tasks.
  *   5. Existing "Task Management" CRUD panel (search/filter/add/edit/delete).
  *   6. Existing per-employee "Onboarding Progress" panel.
  *   7. ModuleTips + ModuleWorkflow.
@@ -120,6 +122,9 @@ interface DashboardData {
   assetStatus: { allocated: number; pending: number; acknowledged: number };
   policyStatus: { acknowledged: number; pending: number; rate: number };
   trainingStatus: { completed: number; inProgress: number; pending: number; rate: number };
+  /* REAL preboarding document verification + BGV funnel (HR only; null for managers) */
+  documentStatus: { pendingUpload: number; awaitingReview: number; rejected: number; approved: number; total: number } | null;
+  bgvStatus: { pending: number; inProgress: number; cleared: number; failed: number } | null;
 }
 
 const EMPTY_DASH: DashboardData = {
@@ -140,6 +145,8 @@ const EMPTY_DASH: DashboardData = {
   assetStatus: { allocated: 0, pending: 0, acknowledged: 0 },
   policyStatus: { acknowledged: 0, pending: 0, rate: 0 },
   trainingStatus: { completed: 0, inProgress: 0, pending: 0, rate: 0 },
+  documentStatus: null,
+  bgvStatus: null,
 };
 
 /* ── Helpers ── */
@@ -864,9 +871,9 @@ function OnboardingContent() {
         <DashErrorNotice onRetry={() => { fetchDash(); }} />
       ) : (
         <>
-          {/* 2 — Key metrics: the remaining detail stays in the dedicated widgets below. */}
-          <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
-            {METRIC_CARDS.slice(0, 4).map(c => (
+          {/* 2 — All 10 BRD metric cards, each wired to its live aggregate. */}
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+            {METRIC_CARDS.map(c => (
               <StatCard
                 key={c.label}
                 label={c.label}
@@ -880,9 +887,9 @@ function OnboardingContent() {
             ))}
           </div>
 
-          {/* 3 — Quick actions (BRD D) */}
+          {/* 3 — Quick actions (BRD D) — all six */}
           <div className="flex items-center gap-2.5 flex-wrap">
-            {QUICK_ACTIONS.slice(0, 4).map(a => (
+            {QUICK_ACTIONS.map(a => (
               <Link
                 key={a.label}
                 href={a.href}
@@ -932,6 +939,13 @@ function OnboardingContent() {
                     <LegendRow color="#F59E0B" label="In progress" value={dprog.inProgress} />
                     <LegendRow color="#CBD5E1" label="Not started" value={dprog.pending} />
                     <p className="border-t border-slate-100 pt-2 text-xs text-slate-500">Across {dash.cards.totalOnboardings} active hires</p>
+                    {Object.keys(dash.statuses).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 border-t border-slate-100 pt-2">
+                        {Object.entries(dash.statuses).map(([st, n]) => (
+                          <span key={st} className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">{st.replace(/_/g, ' ')}: {n}</span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               </Panel>
@@ -940,8 +954,8 @@ function OnboardingContent() {
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <Panel title="New joiners" icon={<FiUserPlus className="w-4 h-4" />} accent="text-emerald-500" action={<span className="text-xs font-semibold text-slate-500">{dash.newJoinersCount} this month</span>}>
-              <div className="space-y-3">
-                {dash.newJoiners.length === 0 ? <WidgetEmpty message="No new joiners this month yet" /> : dash.newJoiners.slice(0, 3).map(person => (
+              <div className="space-y-3 max-h-[300px] overflow-y-auto">
+                {dash.newJoiners.length === 0 ? <WidgetEmpty message="No new joiners this month yet" /> : dash.newJoiners.map(person => (
                   <div key={person.id} className="flex items-center gap-3 rounded-xl border border-slate-100 p-2.5">
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-bold text-emerald-700">{getInitials(person.name)}</div>
                     <div className="min-w-0 flex-1">
@@ -966,22 +980,121 @@ function OnboardingContent() {
               </div>
             </Panel>
 
-            <Panel title="A clear first 90 days" icon={<FiCalendar className="w-4 h-4" />} accent="text-violet-500">
-              <p className="mb-4 text-xs leading-relaxed text-slate-500">A simple path keeps new hires supported from day one.</p>
-              <div className="space-y-3">
-                {[
-                  { day: 'Before day one', title: 'Get ready', detail: 'Documents, access and equipment', tone: 'bg-emerald-100 text-emerald-700' },
-                  { day: 'First week', title: 'Feel welcome', detail: 'Meet the buddy and team', tone: 'bg-sky-100 text-sky-700' },
-                  { day: 'Days 30–90', title: 'Grow with support', detail: 'Training and manager check-ins', tone: 'bg-violet-100 text-violet-700' },
-                ].map((milestone, index) => (
-                  <div key={milestone.day} className="flex items-center gap-3">
-                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${milestone.tone}`}>{String(index + 1).padStart(2, '0')}</div>
-                    <div className="min-w-0"><p className="text-xs font-semibold text-slate-800">{milestone.title} <span className="font-normal text-slate-400">· {milestone.day}</span></p><p className="text-[11px] text-slate-500">{milestone.detail}</p></div>
+            <Panel title="Pending tasks by department" icon={<FiBarChart2 className="w-4 h-4" />} accent="text-rose-500" href="/onboarding/tasks">
+              <div className="space-y-4">
+                {dash.pendingByDept.length === 0 ? <WidgetEmpty message="No pending onboarding tasks right now" /> : dash.pendingByDept.map(d => (
+                  <div key={d.department}>
+                    <div className="mb-1.5 flex items-center justify-between gap-3 text-xs">
+                      <span className="truncate font-medium text-slate-700">{d.department}</span>
+                      <span className="shrink-0 text-slate-500">{d.count} open</span>
+                    </div>
+                    <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
+                      <div className="h-full rounded-full bg-gradient-to-r from-rose-400 to-amber-500 transition-all" style={{ width: `${Math.max(6, Math.round((d.count / maxPendingCount) * 100))}%` }} />
+                    </div>
                   </div>
                 ))}
               </div>
             </Panel>
           </div>
+
+          {/* BRD B widget row — asset / policy / training status donuts (live aggregates) */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <Panel title="Asset allocation" icon={<FiMonitor className="w-4 h-4" />} accent="text-teal-500" href="/onboarding/assets"
+              action={<span className="rounded-full bg-teal-50 px-2.5 py-1 text-xs font-bold text-teal-700">{assetAckRate}% ack</span>}>
+              <div className="flex items-center justify-center gap-5 py-1">
+                <Donut size={118} strokeWidth={14} centerValue={`${assetAckRate}%`} centerLabel="acknowledged"
+                  segments={[
+                    { value: ast.acknowledged, color: '#14B8A6' },
+                    { value: Math.max(0, ast.allocated - ast.acknowledged), color: '#F59E0B' },
+                    { value: ast.pending, color: '#CBD5E1' },
+                  ]} />
+                <div className="min-w-[120px] flex-1 space-y-2.5">
+                  <LegendRow color="#14B8A6" label="Acknowledged" value={ast.acknowledged} />
+                  <LegendRow color="#F59E0B" label="Allocated" value={ast.allocated} />
+                  <LegendRow color="#CBD5E1" label="Pending setup" value={ast.pending} />
+                </div>
+              </div>
+            </Panel>
+            <Panel title="Policy acknowledgement" icon={<FiShield className="w-4 h-4" />} accent="text-rose-500" href="/onboarding/policies"
+              action={<span className="rounded-full bg-rose-50 px-2.5 py-1 text-xs font-bold text-rose-700">{pol.rate}% done</span>}>
+              <div className="flex items-center justify-center gap-5 py-1">
+                <Donut size={118} strokeWidth={14} centerValue={`${pol.rate}%`} centerLabel="acknowledged"
+                  segments={[
+                    { value: pol.acknowledged, color: '#F43F5E' },
+                    { value: pol.pending, color: '#CBD5E1' },
+                  ]} />
+                <div className="min-w-[120px] flex-1 space-y-2.5">
+                  <LegendRow color="#F43F5E" label="Acknowledged" value={pol.acknowledged} />
+                  <LegendRow color="#CBD5E1" label="Pending" value={pol.pending} />
+                  <p className="border-t border-slate-100 pt-2 text-[11px] text-slate-500">Signed with pen-style signatures in My Onboarding.</p>
+                </div>
+              </div>
+            </Panel>
+            <Panel title="Training completion" icon={<FiBookOpen className="w-4 h-4" />} accent="text-violet-500" href="/onboarding/training"
+              action={<span className="rounded-full bg-violet-50 px-2.5 py-1 text-xs font-bold text-violet-700">{trn.rate}% done</span>}>
+              <div className="flex items-center justify-center gap-5 py-1">
+                <Donut size={118} strokeWidth={14} centerValue={`${trn.rate}%`} centerLabel="completed"
+                  segments={[
+                    { value: trn.completed, color: '#8B5CF6' },
+                    { value: trn.inProgress, color: '#F59E0B' },
+                    { value: trn.pending, color: '#CBD5E1' },
+                  ]} />
+                <div className="min-w-[120px] flex-1 space-y-2.5">
+                  <LegendRow color="#8B5CF6" label="Completed" value={trn.completed} />
+                  <LegendRow color="#F59E0B" label="In progress" value={trn.inProgress} />
+                  <LegendRow color="#CBD5E1" label="Pending" value={trn.pending} />
+                </div>
+              </div>
+            </Panel>
+          </div>
+
+          {/* REAL preboarding flow wiring: document upload → HR review → BGV */}
+          {dash.documentStatus && dash.bgvStatus && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Panel title="Documents & BGV verification" icon={<FiFileText className="w-4 h-4" />} accent="text-emerald-500" href="/preboarding/documents">
+                <div className="grid grid-cols-2 gap-3">
+                  <Link href="/preboarding/documents" className="rounded-xl border border-slate-100 p-3 transition hover:border-emerald-200 hover:bg-emerald-50/40">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Documents</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      <span className="font-bold text-slate-900">{dash.documentStatus.pendingUpload}</span> pending upload · <span className="font-bold text-amber-600">{dash.documentStatus.awaitingReview}</span> awaiting review · <span className="font-bold text-rose-600">{dash.documentStatus.rejected}</span> rejected · <span className="font-bold text-emerald-600">{dash.documentStatus.approved}</span> approved
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-400">Candidate uploads → HR review (Preboarding → Review Documents)</p>
+                  </Link>
+                  <Link href="/onboarding/bgv" className="rounded-xl border border-slate-100 p-3 transition hover:border-emerald-200 hover:bg-emerald-50/40">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Background verification</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      <span className="font-bold text-slate-900">{dash.bgvStatus.pending}</span> pending · <span className="font-bold text-amber-600">{dash.bgvStatus.inProgress}</span> in progress · <span className="font-bold text-emerald-600">{dash.bgvStatus.cleared}</span> cleared · <span className="font-bold text-rose-600">{dash.bgvStatus.failed}</span> failed
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-400">BGV is initiated after all documents are approved</p>
+                  </Link>
+                </div>
+                {(dash.documentStatus.awaitingReview > 0 || dash.bgvStatus.inProgress > 0) && (
+                  <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-700">
+                    {dash.documentStatus.awaitingReview > 0 && <>{dash.documentStatus.awaitingReview} document{dash.documentStatus.awaitingReview > 1 ? 's' : ''} awaiting your review in Preboarding. </>}
+                    {dash.bgvStatus.inProgress > 0 && <>{dash.bgvStatus.inProgress} BGV check{dash.bgvStatus.inProgress > 1 ? 's' : ''} in progress.</>}
+                  </p>
+                )}
+              </Panel>
+              <Panel title="Upcoming follow-ups" icon={<FiCalendar className="w-4 h-4" />} accent="text-sky-500" href="/onboarding/follow-ups"
+                action={<span className="text-xs font-semibold text-slate-500">next 14 days</span>}>
+                {dash.upcomingFollowUps.length === 0 ? (
+                  <WidgetEmpty message="No Day 7/30/60/90 follow-ups due in the next 14 days" />
+                ) : (
+                  <div className="max-h-[180px] space-y-2 overflow-y-auto">
+                    {dash.upcomingFollowUps.map(f => (
+                      <div key={f.id} className="flex items-center justify-between gap-3 rounded-xl border border-slate-100 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-semibold text-slate-800">{f.employeeName}</p>
+                          <p className="truncate text-[11px] text-slate-500">{f.task}</p>
+                        </div>
+                        <span className="shrink-0 rounded-full bg-sky-50 px-2 py-1 text-[10px] font-bold text-sky-700">due {formatDate(f.dueDate)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Panel>
+            </div>
+          )}
 
           <Panel title="Needs attention" icon={<FiAlertTriangle className="w-4 h-4" />} accent="text-amber-500" href="/onboarding/tasks" action={<span className="text-xs font-semibold text-slate-500">{dash.overdueTasks.length} overdue</span>}>
             {dash.overdueTasks.length === 0 ? (

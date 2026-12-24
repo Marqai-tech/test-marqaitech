@@ -1181,6 +1181,9 @@ model OnboardingAgreement {
   viewedAt               DateTime?
   signedAt               DateTime?
   signedByName           String?
+  // Hand-drawn pen signature (PNG data URL from the SignaturePad) captured
+  // when the employee signed this joining document.
+  signatureData          String?
   acknowledgedAt         DateTime?
   fileUrl                String?
   notes                  String?
@@ -2394,6 +2397,9 @@ model PolicyAcknowledgment {
   acknowledgedAt DateTime @default(now())
   acknowledgedById String? // userId who recorded the acknowledgment
   comments       String?  // optional comment; MANDATORY rejection reason when action='rejected'
+  // Hand-drawn pen signature (PNG data URL from the SignaturePad) captured
+  // when the employee acknowledged the policy.
+  signatureData   String?
 
   @@unique([policyId, employeeId, policyVersion])
   @@index([policyId])
@@ -3252,8 +3258,11 @@ model Offer {
 
   // ─── Candidate self-service acceptance (secure token link) ───
   accessToken        String?   @unique // public link /offer/<token>
-  candidateSignature String?   // typed full name accepted as e-signature
+  candidateSignature String?   // printed full name recorded with the acceptance
   candidateSignedAt  DateTime?
+  // Hand-drawn pen signature (PNG data URL from the SignaturePad) — the
+  // candidate signs with mouse/touch/stylus like pen on paper.
+  signatureData      String?
 
   // ─── REQ-OFR-04: Decline survey back-reference ───
   declineSurvey     OfferDeclineSurvey?
@@ -3506,6 +3515,9 @@ model PreboardingCandidate {
   portalSubmittedAt      DateTime?
   declarationAcceptedAt  DateTime?
   declarationName        String?
+  // Hand-drawn pen signature (PNG data URL from the SignaturePad) captured
+  // alongside the typed/recorded name in the candidate portal declaration.
+  declarationSignature   String?
   // When HR returns details for correction: note shown to the candidate,
   // portal reopens for editing (portalSubmittedAt cleared).
   correctionNote         String?
@@ -3548,6 +3560,7 @@ model PreboardingCandidate {
   bgvConsentAcceptedAt   DateTime?
   bgvConsentName         String?
   bgvConsentSource       String?
+  bgvConsentSignature    String?
   // PB-39: authorized readiness waivers (requirement → {reason, by, at}).
   readinessWaivers       Json?
   // PB-31/36/37: provisional hire tracking — joinedFinalizedAt is set only by the

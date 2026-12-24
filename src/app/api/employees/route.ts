@@ -632,6 +632,7 @@ export async function GET(request: Request) {
             userId: true, departmentId: true, designationId: true, branchId: true,
             companyId: true, phone: true, status: true, employeeStatus: true,
             employeeType: true, dateOfJoining: true, reportingManagerId: true,
+            onboardingStatus: true,
             createdAt: true, updatedAt: true,
             gender: true, maritalStatus: true,
             leavePolicyId: true,

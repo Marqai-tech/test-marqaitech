@@ -14,6 +14,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
+import { sanitizeSignatureImage, SIGNATURE_SCHEMA_STATEMENTS } from '@/lib/signature';
+import { ensureSchemaSynced } from '@/lib/schema-sync';
 
 const REJECTION_REASON_MAX = 500;
 
@@ -162,10 +164,22 @@ export async function POST(req: NextRequest) {
     const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role);
     const method = isAdmin ? 'admin_marked' : 'self_service';
 
+    // Hand-drawn pen signature from the SignaturePad — REQUIRED when an
+    // employee accepts a policy themselves (admins marking on behalf keep
+    // it optional).
+    const signatureData = sanitizeSignatureImage(body.signatureData);
+    if (action === 'accepted' && !isAdmin && !signatureData) {
+      return NextResponse.json({ error: 'Please draw your signature in the signature pad to acknowledge' }, { status: 400, headers: corsHeaders() });
+    }
+    if (body.signatureData && !signatureData) {
+      return NextResponse.json({ error: 'Invalid signature image — please draw your signature again' }, { status: 400, headers: corsHeaders() });
+    }
+    if (signatureData) await ensureSchemaSynced({ statements: SIGNATURE_SCHEMA_STATEMENTS });
+
     const acknowledgment = existing
       ? await (db as any).policyAcknowledgment?.update({
           where: { id: existing.id },
-          data: { action, method, acknowledgedById: auth.userId, acknowledgedAt: new Date(), comments: reason ?? (typeof comments === 'string' && comments.trim() ? sanitizeMultiLineText(comments, 300) : null) },
+          data: { action, method, acknowledgedById: auth.userId, acknowledgedAt: new Date(), comments: reason ?? (typeof comments === 'string' && comments.trim() ? sanitizeMultiLineText(comments, 300) : null), ...(signatureData ? { signatureData } : {}) },
         })
       : await (db as any).policyAcknowledgment?.create({
           data: {
@@ -176,6 +190,7 @@ export async function POST(req: NextRequest) {
             method,
             acknowledgedById: auth.userId,
             comments: reason ?? (typeof comments === 'string' && comments.trim() ? sanitizeMultiLineText(comments, 300) : null),
+            ...(signatureData ? { signatureData } : {}),
           },
         });
 

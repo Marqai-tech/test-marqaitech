@@ -23,6 +23,7 @@ import {
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import CandidatePortalNav, { fetchPortalState, type PortalState } from '@/components/candidate-portal/CandidatePortalNav';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 interface OfferData {
   id: string;
@@ -43,6 +44,7 @@ interface OfferData {
   respondedAt?: string | null;
   candidateSignature?: string | null;
   candidateSignedAt?: string | null;
+  signatureData?: string | null; // hand-drawn pen signature PNG
   responseNotes?: string | null;
   sentAt?: string | null;
   createdAt: string;
@@ -65,6 +67,7 @@ export default function CandidateOffersPage() {
   // Per-offer response UI state (one set per offer; tracked by offer id)
   const [respondingId, setRespondingId] = useState<string | null>(null);
   const [signatures, setSignatures] = useState<Record<string, string>>({});
+  const [padSignatures, setPadSignatures] = useState<Record<string, string | null>>({}); // hand-drawn pen signatures
   const [termsAccepted, setTermsAccepted] = useState<Record<string, boolean>>({});
   const [comments, setComments] = useState<Record<string, string>>({});
   const [signedCopies, setSignedCopies] = useState<Record<string, string>>({});
@@ -117,7 +120,11 @@ export default function CandidateOffersPage() {
 
   const respond = async (offerId: string, action: 'accept' | 'decline') => {
     if (action === 'accept' && !signatures[offerId]?.trim()) {
-      toast.error('Please type your full name to e-sign the offer.');
+      toast.error('Please enter your full name (printed).');
+      return;
+    }
+    if (action === 'accept' && isBlankSignature(padSignatures[offerId])) {
+      toast.error('Please draw your signature in the signature pad — like signing with a pen.');
       return;
     }
     if (action === 'decline' && !comments[offerId]?.trim()) {
@@ -134,6 +141,7 @@ export default function CandidateOffersPage() {
         body: JSON.stringify({
           action,
           signatureName: signatures[offerId]?.trim() || undefined,
+          signatureData: action === 'accept' ? padSignatures[offerId] || undefined : undefined,
           comments: comments[offerId]?.trim() || undefined,
           signedCopyDataUrl: action === 'accept' ? signedCopies[offerId] : undefined,
         }),
@@ -319,21 +327,25 @@ export default function CandidateOffersPage() {
                         <span className="text-[13px] text-slate-700">I have read the offer terms.</span>
                       </label>
 
-                      {/* E-signature input */}
+                      {/* E-signature: printed name + hand-drawn pen signature */}
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Type your full name (e-signature) <span className="text-emerald-600">*</span>
+                          Full name (printed) <span className="text-emerald-600">*</span>
                         </label>
                         <input
-                          value={signatures[offer.id] || ''}
+                          value={signatures[offer.id] || offer.candidateName || ''}
                           onChange={(e) => setSignatures((prev) => ({ ...prev, [offer.id]: e.target.value }))}
                           placeholder="Your full legal name"
                           className="w-full px-3 py-2.5 border border-slate-200 rounded-lg text-sm"
                         />
-                        <p className="text-[10px] text-slate-400 mt-1">
-                          Typing your full name acts as your legally binding electronic signature on this offer.
-                        </p>
                       </div>
+                      <SignaturePad
+                        value={padSignatures[offer.id] || null}
+                        onChange={(v) => setPadSignatures((prev) => ({ ...prev, [offer.id]: v }))}
+                        label="Sign to accept the offer"
+                        hint="Draw your signature with your mouse, finger or stylus — like signing with a pen on paper. Required to accept."
+                        id={`offer-signature-${offer.id}`}
+                      />
 
                       {/* Upload signed copy (optional) */}
                       <div>
@@ -379,8 +391,8 @@ export default function CandidateOffersPage() {
                       <div className="flex flex-col sm:flex-row gap-3">
                         <button
                           onClick={() => respond(offer.id, 'accept')}
-                          disabled={respondingId === offer.id || !termsAccepted[offer.id]}
-                          title={!termsAccepted[offer.id] ? 'Tick "I have read the offer terms" to enable' : undefined}
+                          disabled={respondingId === offer.id || !termsAccepted[offer.id] || !(signatures[offer.id] || offer.candidateName || '').trim() || isBlankSignature(padSignatures[offer.id])}
+                          title={!termsAccepted[offer.id] ? 'Tick "I have read the offer terms" to enable' : (!signatures[offer.id]?.trim() && !offer.candidateName) ? 'Enter your full name' : isBlankSignature(padSignatures[offer.id]) ? 'Draw your signature in the pad to accept' : undefined}
                           className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <FiCheckCircle className="w-4 h-4" />
@@ -403,6 +415,12 @@ export default function CandidateOffersPage() {
                       <p className={`text-sm font-semibold ${myResult.action === 'accept' ? 'text-emerald-800' : 'text-red-800'}`}>
                         {myResult.message}
                       </p>
+                      {myResult.action === 'accept' && offer.signatureData && (
+                        <div className="mt-3 flex flex-col gap-1">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">Your signature on this offer</p>
+                          <SignatureThumb src={offer.signatureData} name={offer.candidateSignature || offer.candidateName} className="self-start" />
+                        </div>
+                      )}
                       {myResult.action === 'accept' && (
                         <p className="text-xs text-emerald-700 mt-2">HR has been notified and will share your onboarding details shortly.</p>
                       )}

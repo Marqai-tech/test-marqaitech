@@ -20,6 +20,7 @@ import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { Panel } from '@/components/dashboard/smarthr-widgets';
 import { getAuthHeaders, fmtDate } from '@/components/onboarding/employee-picker';
+import SignaturePad, { SignatureThumb, isBlankSignature } from '@/components/signature/SignaturePad';
 
 interface TaskRow {
   id: string;
@@ -40,6 +41,7 @@ interface AgreementRow {
   version: string;
   status: string;
   dueDate: string | null;
+  signatureData?: string | null;
 }
 
 interface CheckinRow {
@@ -100,6 +102,7 @@ interface PolicyAckRow {
   method: string;
   acknowledgedAt: string;
   comments: string | null;
+  signatureData?: string | null;
 }
 
 interface AssetAssignmentRow {
@@ -210,6 +213,8 @@ export default function MyOnboardingPage() {
   /* Task 4-f — hand-rolled dialog state (replaces window.prompt/confirm) */
   const [signDoc, setSignDoc] = useState<AgreementRow | null>(null);
   const [signName, setSignName] = useState('');
+  const [signImageData, setSignImageData] = useState<string | null>(null); // pen signature PNG
+  const [ackPolicySig, setAckPolicySig] = useState<string | null>(null); // pen signature PNG for policy ack
   const [feedbackCheckin, setFeedbackCheckin] = useState<CheckinRow | null>(null);
   const [feedbackText, setFeedbackText] = useState('');
   const [completeTraining, setCompleteTraining] = useState<TrainingEnrollmentRow | null>(null);
@@ -345,17 +350,22 @@ export default function MyOnboardingPage() {
 
   const submitAckPolicy = async () => {
     if (!ackPolicy) return;
+    if (isBlankSignature(ackPolicySig)) {
+      toast.error('Please draw your signature in the signature pad');
+      return;
+    }
     setDialogBusy(true);
     try {
       const res = await fetch('/api/onboarding/policy-assignments', {
         method: 'PATCH',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ taskId: ackPolicy.id, action: 'acknowledge' }),
+        body: JSON.stringify({ taskId: ackPolicy.id, action: 'acknowledge', signatureData: ackPolicySig }),
       });
       const json = await res.json();
       if (res.ok) {
         toast.success('Policy acknowledged');
         setAckPolicy(null);
+        setAckPolicySig(null);
         load();
       } else {
         toast.error(json?.error || 'Failed to acknowledge policy');
@@ -447,14 +457,19 @@ export default function MyOnboardingPage() {
   const submitSignDoc = async () => {
     if (!signDoc) return;
     if (signName.trim().length < 3) {
-      toast.error('Type your full legal name (min 3 characters) to sign');
+      toast.error('Enter your full legal name (min 3 characters)');
+      return;
+    }
+    if (isBlankSignature(signImageData)) {
+      toast.error('Please draw your signature in the signature pad — like signing with a pen');
       return;
     }
     setDialogBusy(true);
-    await agreementAction(signDoc, 'sign', { signedByName: signName.trim() });
+    await agreementAction(signDoc, 'sign', { signedByName: signName.trim(), signatureData: signImageData });
     setDialogBusy(false);
     setSignDoc(null);
     setSignName('');
+    setSignImageData(null);
   };
 
   const isOverdue = (t: TaskRow) =>
@@ -774,7 +789,10 @@ export default function MyOnboardingPage() {
                             {statusLabel(a.action)}
                           </span>
                         </span>
-                        <span className="text-thb-text-muted">{fmtDate(a.acknowledgedAt)}</span>
+                        <span className="flex items-center gap-2">
+                          <SignatureThumb src={a.signatureData} />
+                          <span className="text-thb-text-muted">{fmtDate(a.acknowledgedAt)}</span>
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -949,7 +967,11 @@ export default function MyOnboardingPage() {
                       )}
                       {['sent', 'viewed'].includes(a.status) && (
                         <button
-                          onClick={() => { setSignDoc(a); setSignName(''); }}
+                          onClick={() => {
+                            setSignDoc(a);
+                            setSignName(employee ? [employee.firstName, employee.lastName].filter(Boolean).join(' ').trim() : '');
+                            setSignImageData(null);
+                          }}
                           className="px-3 py-2 rounded-lg bg-green-600 text-white text-xs font-medium hover:bg-green-700"
                         >
                           Sign
@@ -960,7 +982,10 @@ export default function MyOnboardingPage() {
                           Acknowledge
                         </button>
                       )}
-                      {a.status === 'acknowledged' && <span className="text-xs text-green-600 font-semibold">Signed &amp; acknowledged</span>}
+                      {['signed', 'acknowledged'].includes(a.status) && a.signatureData && (
+                        <SignatureThumb src={a.signatureData} name={a.name} />
+                      )}
+                      {a.status === 'acknowledged' && !a.signatureData && <span className="text-xs text-green-600 font-semibold">Signed &amp; acknowledged</span>}
                       {a.status === 'rejected' && <span className="text-xs text-red-600 font-semibold">Rejected — contact HR</span>}
                     </div>
                   </div>
@@ -1003,22 +1028,22 @@ export default function MyOnboardingPage() {
 
           {/* ══════════ Task 4-f — hand-rolled dialogs ══════════ */}
 
-          {/* Sign joining document (replaces window.prompt) */}
+          {/* Sign joining document (pen signature + printed name) */}
           {signDoc && (
             <ModalShell
               title={`Sign "${signDoc.name}"`}
-              onClose={() => { setSignDoc(null); setSignName(''); }}
+              onClose={() => { setSignDoc(null); setSignName(''); setSignImageData(null); }}
               footer={
                 <>
                   <button
-                    onClick={() => { setSignDoc(null); setSignName(''); }}
+                    onClick={() => { setSignDoc(null); setSignName(''); setSignImageData(null); }}
                     className="min-h-[44px] px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50"
                   >
                     Cancel
                   </button>
                   <button
                     onClick={submitSignDoc}
-                    disabled={dialogBusy || signName.trim().length < 3}
+                    disabled={dialogBusy || signName.trim().length < 3 || isBlankSignature(signImageData)}
                     className="min-h-[44px] px-4 py-2.5 rounded-lg bg-green-600 text-white text-sm font-semibold hover:bg-green-700 disabled:opacity-50"
                   >
                     Confirm Sign
@@ -1027,14 +1052,22 @@ export default function MyOnboardingPage() {
               }
             >
               <p className="text-sm text-thb-text-secondary">
-                You are signing <span className="font-semibold">{signDoc.name} ({signDoc.version})</span>. Type your full legal name below — minimum 3 characters — to record your electronic signature.
+                You are signing <span className="font-semibold">{signDoc.name} ({signDoc.version})</span>. Sign in the pad below with your mouse, finger or stylus — exactly like signing with a pen.
               </p>
+              <SignaturePad
+                value={signImageData}
+                onChange={setSignImageData}
+                label="Your signature"
+                hint="Draw your signature above — your printed name below is recorded alongside it."
+                id="sign-doc-signature"
+                className="mt-3"
+              />
+              <label className="mt-3 block text-xs font-medium text-thb-text-muted">Full legal name (printed)</label>
               <input
                 value={signName}
                 onChange={(e) => setSignName(e.target.value)}
                 placeholder="Full legal name"
-                className={`mt-3 ${inputCls}`}
-                autoFocus
+                className={`mt-1 ${inputCls}`}
               />
               {signName.trim().length > 0 && signName.trim().length < 3 && (
                 <p className="mt-1.5 text-xs text-red-600">Name must be at least 3 characters.</p>
@@ -1124,22 +1157,22 @@ export default function MyOnboardingPage() {
             </ModalShell>
           )}
 
-          {/* Acknowledge policy (confirm) */}
+          {/* Acknowledge policy (pen signature) */}
           {ackPolicy && (
             <ModalShell
               title={`Acknowledge "${ackPolicy.task}"`}
-              onClose={() => setAckPolicy(null)}
+              onClose={() => { setAckPolicy(null); setAckPolicySig(null); }}
               footer={
                 <>
                   <button
-                    onClick={() => setAckPolicy(null)}
+                    onClick={() => { setAckPolicy(null); setAckPolicySig(null); }}
                     className="min-h-[44px] px-4 py-2.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50"
                   >
                     Cancel
                   </button>
                   <button
                     onClick={submitAckPolicy}
-                    disabled={dialogBusy}
+                    disabled={dialogBusy || isBlankSignature(ackPolicySig)}
                     className="min-h-[44px] px-4 py-2.5 rounded-lg bg-green-600 text-white text-sm font-semibold hover:bg-green-700 disabled:opacity-50"
                   >
                     I Acknowledge
@@ -1148,8 +1181,16 @@ export default function MyOnboardingPage() {
               }
             >
               <p className="text-sm text-thb-text-secondary">
-                By acknowledging you confirm that you have <span className="font-semibold">read and understood</span> this policy and agree to comply with it. This is recorded with your name and the policy version.
+                By acknowledging you confirm that you have <span className="font-semibold">read and understood</span> this policy and agree to comply with it. Sign below with your mouse, finger or stylus — your signature is recorded with the policy version, date &amp; time.
               </p>
+              <SignaturePad
+                value={ackPolicySig}
+                onChange={setAckPolicySig}
+                label="Your signature"
+                hint="Drawing your signature confirms you have read and accept this policy."
+                id="ack-policy-signature"
+                className="mt-3"
+              />
             </ModalShell>
           )}
 
