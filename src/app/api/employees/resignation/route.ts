@@ -328,6 +328,13 @@ export async function GET(request: Request) {
         r.lastWorkingDate && !isNaN(new Date(r.lastWorkingDate).getTime()),
       );
 
+      // Notice Period Tracker — when the notice period was manually adjusted
+      // (buyout applied or extension granted) the STORED noticePeriodDays is
+      // authoritative over the Probation & Notice config projection.
+      const approvalHistoryOut = parseJsonbArray(r.approvalHistory);
+      const noticeAdjusted =
+        Boolean(r.buyoutDays) || approvalHistoryOut.some((h) => h?.action === 'extend');
+
       return {
         id: r.id,
         employeeId: r.employeeId,
@@ -339,6 +346,7 @@ export async function GET(request: Request) {
         lastWorkingDate: r.lastWorkingDate,
         // BUG_533 — projection fields consumed by the Notice Period Tracker
         configNoticeDays,
+        noticeAdjusted,
         projectedLastWorkingDate: projectedLastWorkingDate,
         lwdAuthoritative: r.status === 'approved' && storedLwdValid,
         reasonCategory: r.reasonCategory || '',
@@ -352,7 +360,7 @@ export async function GET(request: Request) {
         rejectionReason: r.rejectionReason || null,
         decisionDate: r.decisionDate || null,
         surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
-        approvalHistory: parseJsonbArray(r.approvalHistory),
+        approvalHistory: approvalHistoryOut,
         exitChecklist: parseExitChecklist(r.exitChecklist),
         buyoutDays: r.buyoutDays ?? null,
         earlyRelease: Boolean(r.earlyRelease),

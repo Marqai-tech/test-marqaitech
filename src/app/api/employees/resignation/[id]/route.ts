@@ -96,8 +96,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const action = String(body.action || '').toLowerCase();
     const comments = sanitizeMultiLineText(body.comments || body.rejectionReason, 2000);
 
-    if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist'].includes(action)) {
-      return NextResponse.json({ error: 'Action must be approve, reject, cancel, buyout, early_release, or checklist.' }, { status: 400 });
+    if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist', 'extend'].includes(action)) {
+      return NextResponse.json({ error: 'Action must be approve, reject, cancel, buyout, early_release, checklist, or extend.' }, { status: 400 });
     }
     if (action === 'reject' && !comments) {
       return NextResponse.json({ error: 'A rejection reason is required.' }, { status: 400 });
@@ -136,7 +136,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     // Status gates — approve/reject/cancel behave exactly as before;
     // buyout / early release also work once notice is being served.
-    if (action === 'buyout' || action === 'early_release' || action === 'checklist') {
+    if (action === 'buyout' || action === 'early_release' || action === 'checklist' || action === 'extend') {
       if (!['pending', 'pending_approval', 'approved'].includes(resignation.status)) {
         return NextResponse.json({ error: `Resignation request is already ${resignation.status}.` }, { status: 409 });
       }
@@ -295,6 +295,84 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         success: true,
         action: 'buyout',
         buyoutDays,
+        lastWorkingDate: effectiveLwd.toISOString(),
+        decisionDate,
+      });
+    }
+
+    // ─── Notice Period Tracker — extend the notice period (HR/admin) ───
+    // Symmetric to the buyout: moves the last working date LATER by N days
+    // and bumps the stored noticePeriodDays so the tracker progress math
+    // stays consistent. Applies immediately and is recorded in the approval
+    // history + audit log (there is no separate extend-approval workflow).
+    if (action === 'extend') {
+      if (!isAdmin) {
+        return NextResponse.json({ error: 'Only HR/Admin can extend a notice period.' }, { status: 403 });
+      }
+      const requested = Math.round(Number(body.extendDays));
+      if (!Number.isFinite(requested) || requested <= 0) {
+        return NextResponse.json({ error: 'A positive number of extendDays is required.' }, { status: 400 });
+      }
+      const noticeDays = Math.max(0, Number(resignation.noticePeriodDays) || 0);
+      const newNoticeDays = noticeDays + requested;
+      // Extended LWD = today + newNoticeDays, but never EARLIER than the
+      // already-stored LWD (an extension can only push the date out).
+      const newLwd = addUtcDays(startOfTodayUtc(), newNoticeDays);
+      let effectiveLwd = newLwd;
+      if (resignation.lastWorkingDate) {
+        const currentLwd = new Date(resignation.lastWorkingDate);
+        if (!isNaN(currentLwd.getTime()) && currentLwd.getTime() > effectiveLwd.getTime()) {
+          effectiveLwd = currentLwd;
+        }
+      }
+      history.push({
+        action: 'extend',
+        actorId,
+        comments: comments || null,
+        decisionDate: decisionDate.toISOString(),
+        extendDays: requested,
+        noticeDays: newNoticeDays,
+        lastWorkingDate: effectiveLwd.toISOString(),
+      });
+      await db.$executeRawUnsafe(
+        `UPDATE "Resignation" SET "lastWorkingDate"=$1,"noticePeriodDays"=$2,"withdrawalReason"=COALESCE($3,"withdrawalReason"),"approvalHistory"=$4::jsonb,"updatedAt"=NOW() WHERE "id"=$5`,
+        effectiveLwd,
+        newNoticeDays,
+        comments || null,
+        JSON.stringify(history),
+        id,
+      );
+      await writeAuditLog(db, {
+        userId: actorId,
+        action: 'RESIGNATION_NOTICE_EXTEND',
+        module: 'employees',
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, extendDays: requested, noticeDays: newNoticeDays, lastWorkingDate: effectiveLwd.toISOString() }),
+        targetEmployeeId: resignation.employeeId,
+        oldValue: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null,
+        newValue: effectiveLwd.toISOString(),
+        reason: comments || null,
+        approvalStatus: resignation.status,
+      });
+      // Notify the employee
+      try {
+        const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
+        if (empRows[0]?.userId) {
+          await createNotification({
+            tenantId: auth?.tenantId || '',
+            userId: empRows[0].userId,
+            title: 'Notice Period Extended',
+            message: `Your notice period was extended by ${requested} day(s). Your last working date is now ${fmtIsoDate(effectiveLwd)}.`,
+            type: 'info',
+            category: 'workflow',
+            link: '/employees/resignation',
+          }).catch(() => null);
+        }
+      } catch { /* best-effort */ }
+      return NextResponse.json({
+        success: true,
+        action: 'extend',
+        extendDays: requested,
+        noticePeriodDays: newNoticeDays,
         lastWorkingDate: effectiveLwd.toISOString(),
         decisionDate,
       });

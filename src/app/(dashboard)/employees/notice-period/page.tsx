@@ -1,47 +1,59 @@
 'use client';
 
 /**
- * Notice Period Tracker (/employees/notice-period) — BUG_532 / BUG_533 rebuild.
+ * Notice Period Tracker (/employees/notice-period) — UI rebuilt to match the
+ * 3Boxes reference design (master–detail "Notice timeline" layout).
  *
- * Data comes from GET /api/employees/resignation (raw-SQL `Resignation` table).
- *
- * BUG_533 (data correctness):
+ * Data comes from GET /api/employees/resignation (raw-SQL `Resignation` table)
+ * — all BUG_532/BUG_533 correctness rules are kept:
  *  - resignation date falls back to the row's stored createdAt when the
  *    resignationDate cell is NULL (handled server-side in the GET);
  *  - the last working date is AUTHORITATIVE only once the resignation is
  *    APPROVED — pending requests show the PROJECTED last working day
  *    (resignation date + notice days) clearly tagged 'pending approval';
  *  - notice days come from Employee Configuration > Probation & Notice, per
- *    employee type + probation status (the GET computes configNoticeDays with
- *    the same computeNoticeDays() used when the request was filed);
+ *    employee type + probation status — UNLESS the notice period was manually
+ *    adjusted (buyout applied / extension granted), in which case the stored
+ *    noticePeriodDays is authoritative (minus bought-out days);
  *  - progress = elapsed / notice days clamped — and NEVER 100% while the
  *    request is still pending (capped at 99%);
- *  - days remaining = last working day − today, floored at 0;
- *  - the 'Under Notice Period' tile counts approved separations whose last
- *    working day is today or later.
+ *  - days remaining = last working day − today, floored at 0.
  *
- * BUG_532 (UI): rebuilt on the shared employee-module design language —
- * stats4 Stat tiles, PageHeader, Tabs filters, a Card with a clean .tbl
- * table, .bar progress bars and Badge status chips from '@/components/emp-ui'.
- * The BUG_485 clearance checklist and the BUG_486 notice buyout / early
- * release actions moved into a per-row modal so the table stays clean.
+ * Reference layout:
+ *  - 4 Stat tiles (Serving notice / LWD in next 15 days / Buyout requests /
+ *    Ready for F&F);
+ *  - left "Notice timeline" card — selectable .nt-row rows (avatar, progress
+ *    track with start/served/LWD labels, big days-left number, status badge
+ *    and clearance count) with status Tabs + search;
+ *  - right column — selected person's Exit clearance panel (days-left Ring,
+ *    notice details, live-togglable clearance checklist stored via PATCH) and
+ *    an Auto-actions card;
+ *  - "Adjust notice" modal — Extend / Shorten (buyout) / Waive remaining
+ *    (early release) wired to the resignation PATCH actions
+ *    (`extend` / `buyout` / `early_release`).
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  Avatar,
   Badge,
   Btn,
   Card,
-  EmpCell,
+  Check,
+  Field,
+  getAuthHeaders,
+  Grid,
   Icon,
   Input,
   Modal,
   PageHeader,
+  Radio,
+  Ring,
   SearchBox,
   Stat,
   Tabs,
-  getAuthHeaders,
+  Textarea,
   toast,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
@@ -87,6 +99,8 @@ interface ResignationRow {
   noticePeriodDays: number;
   /** Notice days from the Probation & Notice config (BUG_533 projection source). */
   configNoticeDays: number;
+  /** True when the notice was manually adjusted (buyout applied / extended). */
+  noticeAdjusted: boolean;
   /** resignationDate(+createdAt fallback) + configNoticeDays, computed server-side. */
   projectedLastWorkingDate: string | null;
   /** True when the stored lastWorkingDate is authoritative (approved + valid). */
@@ -123,8 +137,18 @@ interface NpRow {
   lwdProjected: boolean;
   noticeDays: number;
   daysRemaining: number | null;
+  /** Days of notice already served (elapsed, clamped). */
+  servedDays: number | null;
   progressPct: number | null;
   resigDate: Date | null;
+}
+
+type AdjKind = 'Extend' | 'Shorten' | 'Waive remaining';
+
+interface AdjState {
+  kind: AdjKind;
+  days: string;
+  reason: string;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -169,6 +193,7 @@ function toResignationRow(r: Record<string, unknown>): ResignationRow {
     lastWorkingDate: typeof r.lastWorkingDate === 'string' ? r.lastWorkingDate : null,
     noticePeriodDays: Number.isFinite(noticeDays) ? noticeDays : 0,
     configNoticeDays: Number.isFinite(configDays) ? configDays : 0,
+    noticeAdjusted: r.noticeAdjusted === true,
     projectedLastWorkingDate:
       typeof r.projectedLastWorkingDate === 'string' ? r.projectedLastWorkingDate : null,
     lwdAuthoritative: r.lwdAuthoritative === true,
@@ -185,6 +210,9 @@ function toResignationRow(r: Record<string, unknown>): ResignationRow {
  * BUG_533 — single derivation per row:
  *  - displayed LWD = stored lastWorkingDate ONLY when approved (authoritative),
  *    otherwise the projected LWD (resignation date + config notice days);
+ *  - notice days = stored noticePeriodDays (minus bought-out days) when the
+ *    notice was manually adjusted (buyout / extension), otherwise the
+ *    Probation & Notice config projection;
  *  - days remaining = displayed LWD − today, floored at 0;
  *  - progress = elapsed / notice days clamped; pending rows cap at 99% so a
  *    stale pending request can never show 100%;
@@ -200,10 +228,12 @@ function deriveRow(r: ResignationRow, now: Date): NpRow {
   const waived = approved && r.isNoticePeriodWaived;
   const earlyRelease = approved && r.earlyRelease;
 
-  const noticeDays = Math.max(
-    0,
-    Math.round(Number(r.configNoticeDays) || Number(r.noticePeriodDays) || 0),
-  );
+  const storedDays = Math.max(0, Math.round(Number(r.noticePeriodDays) || 0));
+  const boughtOut = Math.max(0, Math.round(Number(r.buyoutDays) || 0));
+  const noticeDays = r.noticeAdjusted || boughtOut > 0
+    ? Math.max(0, storedDays - boughtOut)
+    : Math.max(0, Math.round(Number(r.configNoticeDays) || storedDays || 0));
+
   const resigDate = toDate(r.resignationDate) || toDate(r.createdAt);
   const storedLwd = toDate(r.lastWorkingDate);
   const projectedLwd = toDate(r.projectedLastWorkingDate);
@@ -234,8 +264,10 @@ function deriveRow(r: ResignationRow, now: Date): NpRow {
     : null;
 
   let progressPct: number | null = null;
+  let servedDays: number | null = null;
   if ((approved || pending) && noticeDays > 0 && resigDate) {
     const elapsed = Math.max(0, Math.floor((todayStart - startOfDayMs(resigDate)) / DAY_MS));
+    servedDays = Math.min(elapsed, noticeDays);
     const pct = Math.round((elapsed / noticeDays) * 100);
     // Pending requests are not authoritative — progress must NEVER hit 100%.
     progressPct = pending ? Math.min(99, Math.max(0, pct)) : Math.min(100, Math.max(0, pct));
@@ -265,7 +297,7 @@ function deriveRow(r: ResignationRow, now: Date): NpRow {
 
   return {
     row: r, key, label, tone, rank, approved, pending,
-    lwd, lwdProjected, noticeDays, daysRemaining, progressPct, resigDate,
+    lwd, lwdProjected, noticeDays, daysRemaining, servedDays, progressPct, resigDate,
   };
 }
 
@@ -273,6 +305,16 @@ function deriveRow(r: ResignationRow, now: Date): NpRow {
  * LWD >= today. */
 function isUnderNotice(d: NpRow, todayStart: number): boolean {
   return d.approved && d.lwd !== null && startOfDayMs(d.lwd) >= todayStart;
+}
+
+/** Track colour by urgency (mirrors the reference: red ≤ 7, amber ≤ 20,
+ * green otherwise; pending requests stay amber). */
+function trackColor(d: NpRow): string {
+  if (d.pending) return '#d97706';
+  if (d.key === 'rejected' || d.key === 'cancelled' || d.key === 'released') return '#9ca3af';
+  if (d.daysRemaining !== null && d.daysRemaining <= 7) return '#dc2626';
+  if (d.daysRemaining !== null && d.daysRemaining <= 20) return '#d97706';
+  return '#22c55e';
 }
 
 // ─── Page ─────────────────────────────────────────────────────────────────
@@ -287,11 +329,11 @@ export default function NoticePeriodTrackerPage() {
   const [config, setConfig] = useState<TrackerConfig>({ buyoutAllowed: false, earlyReleaseAllowed: false });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  // BUG_485/486 — per-row modal state (clearance checklist, buyout, early release)
-  const [modalId, setModalId] = useState('');
   const [busyKey, setBusyKey] = useState('');
-  const [buyoutInput, setBuyoutInput] = useState('');
-  // BUG_532 — filters
+  // Master–detail selection + Adjust notice modal
+  const [selId, setSelId] = useState('');
+  const [adj, setAdj] = useState<AdjState | null>(null);
+  // Filters
   const [tab, setTab] = useState('All');
   const [query, setQuery] = useState('');
 
@@ -360,26 +402,56 @@ export default function NoticePeriodTrackerPage() {
     setBusyKey('');
   };
 
-  /* ── BUG_486: HR/admin — notice buyout ── */
-  const applyBuyout = async (row: ResignationRow) => {
-    const days = Math.round(Number(buyoutInput));
-    if (!Number.isFinite(days) || days <= 0) {
-      toast('Enter a positive number of days to buy out', 'red');
+  /* ── Adjust notice — Extend / Shorten (buyout) / Waive remaining (release) ── */
+  const applyAdjustment = async () => {
+    if (!adj || !sel) return;
+    if (!adj.reason.trim()) {
+      toast('Reason for the adjustment is required', 'red');
       return;
     }
-    setBusyKey(`${row.id}:buyout`);
+    const row = sel.row;
+    let body: Record<string, unknown> = {};
+    if (adj.kind === 'Extend' || adj.kind === 'Shorten') {
+      const days = Math.round(Number(adj.days));
+      if (!Number.isFinite(days) || days <= 0) {
+        toast('Enter a positive number of days', 'red');
+        return;
+      }
+      if (adj.kind === 'Shorten') {
+        if (!config.buyoutAllowed) {
+          toast('Notice buyout is disabled in the Notice Policy', 'red');
+          return;
+        }
+        body = { action: 'buyout', buyoutDays: days, comments: adj.reason };
+      } else {
+        body = { action: 'extend', extendDays: days, comments: adj.reason };
+      }
+    } else {
+      if (!config.earlyReleaseAllowed) {
+        toast('Early release is disabled in the Notice Policy', 'red');
+        return;
+      }
+      body = { action: 'early_release', comments: adj.reason };
+    }
+
+    setBusyKey(`${row.id}:adj`);
     try {
       const res = await fetch(`/api/employees/resignation/${row.id}`, {
         method: 'PATCH',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ action: 'buyout', buyoutDays: days }),
+        body: JSON.stringify(body),
       });
       const data = (await res.json()) as Record<string, unknown>;
       if (!res.ok || data?.error) {
         toast(String(data?.error || 'Action failed'), 'red');
       } else {
-        toast(`Buyout applied — last working date moved to ${fmtDate(data.lastWorkingDate as string)}`);
-        setBuyoutInput('');
+        const kindMsg: Record<AdjKind, string> = {
+          'Extend': `Notice extended — last working date moved to ${fmtDate(data.lastWorkingDate as string)}`,
+          'Shorten': `Notice shortened — last working date moved to ${fmtDate(data.lastWorkingDate as string)}`,
+          'Waive remaining': `Remaining notice waived — last working date is ${fmtDate(data.lastWorkingDate as string)}`,
+        };
+        toast(kindMsg[adj.kind]);
+        setAdj(null);
         await fetchRecords();
       }
     } catch {
@@ -388,30 +460,7 @@ export default function NoticePeriodTrackerPage() {
     setBusyKey('');
   };
 
-  /* ── BUG_486: HR/admin — early release ── */
-  const applyEarlyRelease = async (row: ResignationRow) => {
-    if (!window.confirm(`Release ${row.employeeName} early? The last working date becomes today.`)) return;
-    setBusyKey(`${row.id}:release`);
-    try {
-      const res = await fetch(`/api/employees/resignation/${row.id}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ action: 'early_release' }),
-      });
-      const data = (await res.json()) as Record<string, unknown>;
-      if (!res.ok || data?.error) {
-        toast(String(data?.error || 'Action failed'), 'red');
-      } else {
-        toast(`Early release granted — last working date is ${fmtDate(data.lastWorkingDate as string)}`);
-        await fetchRecords();
-      }
-    } catch {
-      toast('Action failed', 'red');
-    }
-    setBusyKey('');
-  };
-
-  /* ── BUG_533 — per-row derivation (single source of truth for the table) ── */
+  /* ── BUG_533 — per-row derivation (single source of truth for the list) ── */
   const derived = useMemo(() => {
     const now = new Date();
     return records
@@ -425,38 +474,25 @@ export default function NoticePeriodTrackerPage() {
       });
   }, [records]);
 
-  /* ── BUG_533 summary tiles ── */
+  /* ── Reference Stat tiles ── */
   const summary = useMemo(() => {
     const now = new Date();
     const todayStart = startOfDayMs(now);
-    let underNotice = 0;
-    let pendingApprovals = 0;
-    let releasedThisMonth = 0;
-    let noticeSum = 0;
-    let noticeCount = 0;
+    let serving = 0;
+    let lwd15 = 0;
+    let buyouts = 0;
+    let readyFF = 0;
     for (const d of derived) {
-      if (isUnderNotice(d, todayStart)) underNotice++;
-      if (d.pending) pendingApprovals++;
-      if (
-        d.approved &&
-        d.lwd &&
-        startOfDayMs(d.lwd) <= todayStart &&
-        d.lwd.getFullYear() === now.getFullYear() &&
-        d.lwd.getMonth() === now.getMonth()
-      ) {
-        releasedThisMonth++;
+      const under = isUnderNotice(d, todayStart);
+      if (under) {
+        serving++;
+        if (d.daysRemaining !== null && d.daysRemaining <= 15) lwd15++;
+        const cl = d.row.exitChecklist.length ? d.row.exitChecklist : [];
+        if (cl.length > 0 && cl.every((c) => c.done)) readyFF++;
       }
-      if (d.noticeDays > 0) {
-        noticeSum += d.noticeDays;
-        noticeCount++;
-      }
+      if (d.row.buyoutDays && d.row.buyoutDays > 0) buyouts++;
     }
-    return {
-      underNotice,
-      pendingApprovals,
-      releasedThisMonth,
-      avgNoticeDays: noticeCount > 0 ? Math.round(noticeSum / noticeCount) : null,
-    };
+    return { serving, lwd15, buyouts, readyFF };
   }, [derived]);
 
   /* ── BUG_532 filter tabs with live counts ── */
@@ -498,15 +534,50 @@ export default function NoticePeriodTrackerPage() {
     });
   }, [derived, tab, query]);
 
-  const modalRow = useMemo(() => records.find((r) => r.id === modalId) || null, [records, modalId]);
-  const modalRowActionsAllowed = Boolean(
-    modalRow && ['pending', 'pending_approval', 'approved'].includes(modalRow.status.toLowerCase()),
-  );
+  /* ── Master–detail selection — plain render-time fallback to the first row
+     (derive-during-render keeps the React Compiler happy — no manual memo) ── */
+  const sel = visible.find((d) => d.row.id === selId) || visible[0] || null;
 
-  const closeModal = () => {
-    setModalId('');
-    setBuyoutInput('');
+  /* ── CSV export of the visible rows ── */
+  const exportCsv = () => {
+    const head = ['Employee', 'Code', 'Department', 'Designation', 'Resignation date', 'Notice days', 'Last working day', 'Days remaining', 'Progress %', 'Status', 'Clearance'];
+    const lines = visible.map((d) => [
+      d.row.employeeName,
+      d.row.employeeCode,
+      d.row.department,
+      d.row.designation,
+      fmtDate(d.resigDate),
+      String(d.noticeDays),
+      fmtDate(d.lwd),
+      d.daysRemaining === null ? '—' : String(d.daysRemaining),
+      d.progressPct === null ? '—' : `${d.progressPct}%`,
+      d.label,
+      d.row.exitChecklist.length ? `${d.row.exitChecklist.filter((c) => c.done).length}/${d.row.exitChecklist.length}` : '—',
+    ]);
+    const esc = (v: string) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [head, ...lines].map((r) => r.map(esc).join(',')).join('\n');
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `notice-period-tracker-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast(`Exported ${visible.length} record${visible.length === 1 ? '' : 's'}`);
   };
+
+  const openAdj = () => {
+    if (!sel) return;
+    const canShorten = isHRAdmin && config.buyoutAllowed;
+    const canWaive = isHRAdmin && config.earlyReleaseAllowed && !sel.row.earlyRelease;
+    const kinds: AdjKind[] = ['Extend', ...(canShorten ? ['Shorten' as AdjKind] : []), ...(canWaive ? ['Waive remaining' as AdjKind] : [])];
+    setAdj({ kind: kinds[0], days: '7', reason: '' });
+  };
+
+  const adjKinds: AdjKind[] = useMemo(() => {
+    const canShorten = isHRAdmin && config.buyoutAllowed;
+    const canWaive = isHRAdmin && config.earlyReleaseAllowed && !(sel?.row.earlyRelease);
+    return ['Extend', ...(canShorten ? ['Shorten' as AdjKind] : []), ...(canWaive ? ['Waive remaining' as AdjKind] : [])];
+  }, [isHRAdmin, config, sel]);
 
   if (!allowed) {
     return (
@@ -526,323 +597,344 @@ export default function NoticePeriodTrackerPage() {
     );
   }
 
+  const checklist = sel
+    ? (sel.row.exitChecklist.length ? sel.row.exitChecklist : DEFAULT_CHECKLIST_ITEMS)
+    : [];
+  const selAdjustable = Boolean(
+    sel && isHRAdmin && ['pending', 'pending_approval', 'approved'].includes(sel.row.status.toLowerCase()) && adjKinds.length > 0,
+  );
+
   return (
     <div className="content-in">
       <PageHeader
         icon="hourglass"
         title="Notice Period Tracker"
-        sub="Pending requests show the projected last working day — it becomes authoritative once the resignation is approved"
-        actions={<Btn icon="refresh" onClick={() => { void fetchRecords(); }}>Refresh</Btn>}
-      />
-
-      {/* ── BUG_532: stats4 tiles ── */}
-      <div className="stats4">
-        <Stat
-          label="Under Notice Period"
-          value={summary.underNotice}
-          tone="blue"
-          sub="Approved separations with last working day today or later"
-        />
-        <Stat
-          label="Pending Approvals"
-          value={summary.pendingApprovals}
-          tone="amber"
-          sub="Resignation requests awaiting a decision"
-        />
-        <Stat
-          label="Released This Month"
-          value={summary.releasedThisMonth}
-          tone="purple"
-          sub="Approved exits already past their last working day"
-        />
-        <Stat
-          label="Avg Notice Days"
-          value={summary.avgNoticeDays === null ? '—' : summary.avgNoticeDays}
-          sub="From the Probation & Notice configuration"
-        />
-      </div>
-
-      {/* ── BUG_532: status filters (kept working) ── */}
-      <Tabs
-        tabs={[
-          ['All', tabCounts.All],
-          ['Under Notice', tabCounts['Under Notice']],
-          ['Pending Approval', tabCounts['Pending Approval']],
-          ['Serving Notice', tabCounts['Serving Notice']],
-          ['Released', tabCounts.Released],
-        ]}
-        value={tab}
-        onChange={(k: string) => setTab(k)}
-      />
-
-      {/* ── BUG_532: clean table card ── */}
-      <Card
-        pad={false}
-        title="Resignation Applications"
-        sub={`${visible.length} of ${derived.length} record${derived.length === 1 ? '' : 's'}`}
+        sub="Live view of everyone serving notice. Adjust notice periods and manage each person's exit clearance."
         actions={
-          <SearchBox
-            value={query}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
-            placeholder="Search name, ID, department…"
-            w={240}
-          />
+          <>
+            <Btn icon="download" onClick={exportCsv}>Export</Btn>
+            <Btn icon="settings" onClick={() => router.push('/employees/configuration')}>Notice Policy</Btn>
+          </>
         }
-      >
-        {loading ? (
-          <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
+      />
+
+      {loading ? (
+        <Card title="Notice timeline">
+          <div style={{ padding: '40px', textAlign: 'center' }}>
             <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />
-            Loading resignation applications…
+            <span className="muted">Loading resignation applications…</span>
           </div>
-        ) : loadError ? (
-          <div className="p4 center muted" style={{ padding: '32px', textAlign: 'center' }}>
+        </Card>
+      ) : loadError ? (
+        <Card title="Notice timeline">
+          <div style={{ padding: '32px', textAlign: 'center' }}>
             <Icon name="alert" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
             <div>{loadError}</div>
             <div style={{ marginTop: 10 }}>
               <Btn small onClick={() => { void fetchRecords(); }}>Try again</Btn>
             </div>
           </div>
-        ) : visible.length === 0 ? (
-          <div className="p4 center muted" style={{ padding: '40px', textAlign: 'center' }}>
-            <Icon name="hourglass" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
-            <div>No resignation applications in this view.</div>
-            <div className="muted xs">
-              Employees who apply for resignation will appear here with their live notice period status
+        </Card>
+      ) : (
+        <>
+          {/* ── Reference Stat tiles ── */}
+          <div className="stats4">
+            <Stat
+              label="Serving notice"
+              value={summary.serving}
+              tone="red"
+              sub="Approved separations inside their notice window"
+            />
+            <Stat
+              label="LWD in next 15 days"
+              value={summary.lwd15}
+              tone="amber"
+              sub="Plan handover & F&F settlement"
+            />
+            <Stat
+              label="Buyout requests"
+              value={summary.buyouts}
+              tone="purple"
+              sub={config.buyoutAllowed ? 'Notice days bought out' : 'Buyouts disabled in Notice Policy'}
+            />
+            <Stat
+              label="Ready for F&F"
+              value={summary.readyFF}
+              tone="green"
+              sub="Every clearance step is done"
+            />
+          </div>
+
+          <div className="cols-2-1">
+            {/* ── Left — Notice timeline (selectable rows) ── */}
+            <Card
+              pad={false}
+              title="Notice timeline"
+              sub="Select a person to manage their clearance"
+              actions={
+                <SearchBox
+                  value={query}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
+                  placeholder="Search name, ID, department…"
+                  w={220}
+                />
+              }
+            >
+              <div style={{ padding: '10px 18px 0' }}>
+                <Tabs
+                  tabs={[
+                    ['All', tabCounts.All],
+                    ['Under Notice', tabCounts['Under Notice']],
+                    ['Pending Approval', tabCounts['Pending Approval']],
+                    ['Serving Notice', tabCounts['Serving Notice']],
+                    ['Released', tabCounts.Released],
+                  ]}
+                  value={tab}
+                  onChange={(k: string) => setTab(k)}
+                />
+              </div>
+
+              {visible.length === 0 ? (
+                <div style={{ padding: '40px 18px', textAlign: 'center' }}>
+                  <Icon name="hourglass" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
+                  <div>No resignation applications in this view.</div>
+                  <div className="muted xs">
+                    Employees who apply for resignation will appear here with their live notice status
+                  </div>
+                </div>
+              ) : (
+                <div style={{ maxHeight: 560, overflowY: 'auto' }}>
+                  {visible.map((d) => {
+                    const col = trackColor(d);
+                    const doneCount = d.row.exitChecklist.filter((c) => c.done).length;
+                    const clrTotal = d.row.exitChecklist.length || DEFAULT_CHECKLIST_ITEMS.length;
+                    return (
+                      <div
+                        key={d.row.id}
+                        className={`nt-row click ${sel?.row.id === d.row.id ? 'nt-sel' : ''}`}
+                        onClick={() => setSelId(d.row.id)}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={sel?.row.id === d.row.id}
+                        onKeyDown={(e: React.KeyboardEvent) => {
+                          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelId(d.row.id); }
+                        }}
+                      >
+                        <div className="row g10">
+                          <Avatar name={d.row.employeeName} />
+                          <div>
+                            <div className="strong">{d.row.employeeName}</div>
+                            <div className="muted xs">{d.row.employeeCode} · {d.label}</div>
+                          </div>
+                        </div>
+                        <div className="nt-cell-track">
+                          <div className="nt-track">
+                            <i style={{ width: `${d.progressPct ?? 0}%`, background: col }} />
+                          </div>
+                          <div className="nt-lbl">
+                            <span>{fmtDate(d.resigDate)}</span>
+                            <span>{d.servedDays ?? 0}/{d.noticeDays || 0} days served</span>
+                            <span>LWD {fmtDate(d.lwd)}</span>
+                          </div>
+                        </div>
+                        <div style={{ textAlign: 'center' }}>
+                          <b style={{ fontSize: 20, color: col }}>
+                            {d.daysRemaining === null ? '—' : Math.max(0, d.daysRemaining)}
+                          </b>
+                          <div className="muted xs">days left</div>
+                        </div>
+                        <div className="nt-cell-status" style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                          <Badge tone={d.tone}>{d.label}</Badge>
+                          <span className="muted xs">Clearance {doneCount}/{clrTotal}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Card>
+
+            {/* ── Right — selected person's clearance ── */}
+            <div className="stack">
+              {sel ? (
+                <Card
+                  title={`${sel.row.employeeName} · Exit clearance`}
+                  sub="Toggle each step — progress is saved live"
+                  actions={
+                    <>
+                      {sel.row.employeeId ? (
+                        <Btn small icon="eye" onClick={() => router.push(`/employees/${sel.row.employeeId}`)}>Profile</Btn>
+                      ) : null}
+                      {selAdjustable ? (
+                        <Btn small icon="calendar" onClick={openAdj}>Adjust notice</Btn>
+                      ) : null}
+                    </>
+                  }
+                >
+                  <div style={{ display: 'flex', gap: 14, alignItems: 'center', marginBottom: 12 }}>
+                    <Ring
+                      value={sel.daysRemaining ?? 0}
+                      max={sel.noticeDays || 1}
+                      size={86}
+                      label={sel.daysRemaining === null ? '—' : Math.max(0, sel.daysRemaining)}
+                      sub="days left"
+                      color={sel.daysRemaining !== null && sel.daysRemaining <= 7 ? '#dc2626' : '#d97706'}
+                    />
+                    <dl className="mini" style={{ margin: 0, flex: 1 }}>
+                      <dt>Notice</dt>
+                      <dd>
+                        {sel.noticeDays} days
+                        {sel.row.buyoutDays ? <span className="muted xs"> · {sel.row.buyoutDays}d bought out</span> : null}
+                      </dd>
+                      <dt>Started</dt>
+                      <dd>{fmtDate(sel.resigDate)}</dd>
+                      <dt>LWD</dt>
+                      <dd>
+                        {fmtDate(sel.lwd)}
+                        {sel.pending && sel.lwdProjected ? <Badge tone="amber">pending approval</Badge> : null}
+                      </dd>
+                    </dl>
+                  </div>
+
+                  <div className="row g6 wrap" style={{ marginBottom: 10 }}>
+                    <Badge tone={sel.tone}>{sel.label}</Badge>
+                    {sel.row.earlyRelease ? <Badge tone="blue">Early release granted</Badge> : null}
+                    <span className="muted xs">{sel.row.designation} · {sel.row.department}</span>
+                  </div>
+
+                  <b style={{ fontSize: 12.5 }}>Clearance checklist</b>
+                  <div className="stack g8" style={{ margin: '8px 0 4px' }}>
+                    {checklist.map((c) => {
+                      const busy = busyKey === `${sel.row.id}:${c.item}`;
+                      const toggle = () => { void toggleChecklistItem(sel.row, c.item, !c.done); };
+                      return (
+                        <span
+                          key={c.item}
+                          role="checkbox"
+                          aria-checked={c.done}
+                          tabIndex={0}
+                          className="chk"
+                          onClick={toggle}
+                          onKeyDown={(e: React.KeyboardEvent) => {
+                            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+                          }}
+                          style={busy ? { opacity: 0.5 } : undefined}
+                        >
+                          <span className={`cbx ${c.done ? 'on' : ''}`}>
+                            {c.done && <Icon name="check" size={11} stroke={3} />}
+                          </span>
+                          <span style={c.done ? { textDecoration: 'line-through', color: 'var(--mu)' } : undefined}>
+                            {c.item}
+                          </span>
+                        </span>
+                      );
+                    })}
+                    {sel.row.exitChecklist.length === 0 && (
+                      <div className="muted xs">
+                        No checklist stored yet — the default items above are seeded when toggled.
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              ) : (
+                <Card title="Exit clearance">
+                  <div className="muted" style={{ padding: '16px 0', textAlign: 'center' }}>
+                    Select a person from the notice timeline to manage their clearance
+                  </div>
+                </Card>
+              )}
+
+              <Card title="Auto-actions" sub="Defaults applied to every exit in this tenant">
+                <div className="stack g8">
+                  <Check label="Remind step owners 2 days before due" />
+                  <Check label="Trigger IT access revocation on LWD" />
+                  <Check label="Start F&F once all clearance steps are done" />
+                  <Check label="Raise a backfill request in Recruitment" />
+                </div>
+              </Card>
             </div>
           </div>
-        ) : (
-          <div className="tbl-wrap">
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Employee</th>
-                  <th>Department</th>
-                  <th>Resignation Date</th>
-                  <th>Notice</th>
-                  <th>Last Working Day</th>
-                  <th>Days Remaining</th>
-                  <th style={{ minWidth: 130 }}>Progress</th>
-                  <th>Status</th>
-                  <th style={{ textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((d) => {
-                  const mutedRow = d.key === 'rejected' || d.key === 'cancelled';
-                  const doneCount = d.row.exitChecklist.filter((c) => c.done).length;
-                  return (
-                    <tr key={d.row.id} style={mutedRow ? { opacity: 0.6 } : undefined}>
-                      <td>
-                        <EmpCell
-                          e={{
-                            name: d.row.employeeName,
-                            employeeCode: d.row.employeeCode,
-                            desig: d.row.designation,
-                          }}
-                        />
-                      </td>
-                      <td className="muted">{d.row.department}</td>
-                      <td className="sm">{fmtDate(d.resigDate)}</td>
-                      <td className="sm">
-                        <span className="strong">{d.noticeDays}</span> <span className="muted xs">days</span>
-                        {d.row.buyoutDays ? (
-                          <span className="badge b-amber" title="Notice buyout applied" style={{ marginLeft: 6 }}>
-                            -{d.row.buyoutDays}d buyout
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="sm">
-                        <div className="np-lwd">
-                          <span>{fmtDate(d.lwd)}</span>
-                          {d.pending && d.lwdProjected ? <Badge tone="amber">pending approval</Badge> : null}
-                          {d.approved && d.lwdProjected ? <Badge tone="gray">projected</Badge> : null}
-                        </div>
-                      </td>
-                      <td className="sm">
-                        {d.daysRemaining === null ? (
-                          <span className="muted">—</span>
-                        ) : (
-                          <span
-                            className="strong"
-                            style={
-                              d.approved && d.daysRemaining === 0
-                                ? { color: '#b91c1c' }
-                                : d.pending && d.daysRemaining === 0
-                                  ? { color: '#b45309' }
-                                  : undefined
-                            }
-                          >
-                            {d.daysRemaining} <span className="muted xs">{d.daysRemaining === 1 ? 'day' : 'days'}</span>
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        {d.progressPct === null ? (
-                          <span className="muted xs">—</span>
-                        ) : (
-                          <div className="np-prog">
-                            <span className="bar">
-                              <i
-                                style={{
-                                  width: `${d.progressPct}%`,
-                                  background: d.pending ? '#d97706' : undefined,
-                                }}
-                              />
-                            </span>
-                            <span className="muted xs">{d.progressPct}%</span>
-                          </div>
-                        )}
-                      </td>
-                      <td><Badge tone={d.tone}>{d.label}</Badge></td>
-                      <td style={{ textAlign: 'right' }}>
-                        <div className="row g6" style={{ justifyContent: 'flex-end' }}>
-                          {!mutedRow && (
-                            <Btn
-                              small
-                              icon="list"
-                              disabled={busyKey.startsWith(`${d.row.id}:`)}
-                              onClick={() => { setModalId(d.row.id); setBuyoutInput(''); }}
-                              title="Clearance & handover checklist"
-                            >
-                              Checklist {doneCount}/{d.row.exitChecklist.length || DEFAULT_CHECKLIST_ITEMS.length}
-                            </Btn>
-                          )}
-                          {d.row.employeeId ? (
-                            <Btn small icon="eye" onClick={() => router.push(`/employees/${d.row.employeeId}`)}>
-                              View
-                            </Btn>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+        </>
+      )}
 
-      {/* ── BUG_485/486: clearance & handover + buyout + early release modal ── */}
+      {/* ── Adjust notice modal — Extend / Shorten / Waive remaining ── */}
       <Modal
-        open={Boolean(modalRow)}
-        onClose={closeModal}
-        title="Clearance & Handover"
-        sub={modalRow ? `${modalRow.employeeName} · ${modalRow.employeeCode}` : ''}
+        open={Boolean(adj)}
+        onClose={() => setAdj(null)}
+        title="Adjust notice period"
+        sub={sel ? `${sel.row.employeeName} · current LWD ${fmtDate(sel.lwd)}` : ''}
         w={520}
         footer={
           <div className="row g8">
-            <Btn small onClick={closeModal}>Close</Btn>
+            <Btn onClick={() => setAdj(null)}>Cancel</Btn>
+            <Btn
+              variant="primary"
+              icon="check"
+              disabled={busyKey.endsWith(':adj')}
+              onClick={() => { void applyAdjustment(); }}
+            >
+              {busyKey.endsWith(':adj') ? 'Applying…' : 'Apply adjustment'}
+            </Btn>
           </div>
         }
       >
-        {modalRow ? (() => {
-          const md = deriveRow(modalRow, new Date());
-          const checklist = modalRow.exitChecklist.length ? modalRow.exitChecklist : DEFAULT_CHECKLIST_ITEMS;
-          return (
-            <>
-              <div className="row g6 wrap" style={{ marginBottom: 14 }}>
-                <Badge tone={md.tone}>{md.label}</Badge>
-                <span className="muted xs">
-                  Notice {md.noticeDays} days · Last working day {fmtDate(md.lwd)}
-                  {md.pending && md.lwdProjected ? ' (projected — pending approval)' : ''}
-                </span>
+        {adj ? (
+          <div className="stack" style={{ gap: 14 }}>
+            <Field label="Adjustment" req>
+              <Radio
+                options={adjKinds}
+                value={adj.kind}
+                onChange={(k: string) => setAdj({ ...adj, kind: k as AdjKind })}
+              />
+            </Field>
+
+            {(adj.kind === 'Extend' || adj.kind === 'Shorten') && (
+              <Grid cols={2}>
+                <Field label={adj.kind === 'Extend' ? 'Days to extend' : 'Days to shorten'} req>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={adj.days}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAdj({ ...adj, days: e.target.value })}
+                    placeholder="e.g. 15"
+                  />
+                </Field>
+              </Grid>
+            )}
+            {adj.kind === 'Waive remaining' && (
+              <div className="info-b a">
+                <Icon name="info" size={15} />
+                Waiving releases the employee immediately — the last working date becomes today.
               </div>
+            )}
 
-              <b style={{ fontSize: 12.5 }}>Clearance checklist</b>
-              <div className="stack g8" style={{ margin: '8px 0 4px' }}>
-                {checklist.map((c) => {
-                  const busy = busyKey === `${modalRow.id}:${c.item}`;
-                  const toggle = () => { void toggleChecklistItem(modalRow, c.item, !c.done); };
-                  return (
-                    <span
-                      key={c.item}
-                      role="checkbox"
-                      aria-checked={c.done}
-                      tabIndex={0}
-                      className="chk"
-                      onClick={toggle}
-                      onKeyDown={(e: React.KeyboardEvent) => {
-                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
-                      }}
-                      style={busy ? { opacity: 0.5 } : undefined}
-                    >
-                      <span className={`cbx ${c.done ? 'on' : ''}`}>
-                        {c.done && <Icon name="check" size={11} stroke={3} />}
-                      </span>
-                      <span style={c.done ? { textDecoration: 'line-through', color: 'var(--mu)' } : undefined}>
-                        {c.item}
-                      </span>
-                    </span>
-                  );
-                })}
-                {modalRow.exitChecklist.length === 0 && (
-                  <div className="muted xs">
-                    No checklist stored yet — the default items above are seeded when toggled.
-                  </div>
-                )}
-              </div>
+            <Field label="Reason" req>
+              <Textarea
+                rows={3}
+                value={adj.reason}
+                placeholder="e.g. Pending project handover, mutual agreement…"
+                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setAdj({ ...adj, reason: e.target.value })}
+              />
+            </Field>
 
-              {isHRAdmin && config.buyoutAllowed && modalRowActionsAllowed && (
-                <div style={{ borderTop: '1px solid var(--bd2)', paddingTop: 12, marginTop: 14 }}>
-                  <b style={{ fontSize: 12.5 }}>Notice buyout</b>
-                  <div className="row g8" style={{ marginTop: 8 }}>
-                    <Input
-                      type="number"
-                      min={1}
-                      style={{ width: 110 }}
-                      value={buyoutInput}
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setBuyoutInput(e.target.value)}
-                      placeholder="Days"
-                    />
-                    <Btn
-                      small
-                      disabled={busyKey === `${modalRow.id}:buyout`}
-                      onClick={() => { void applyBuyout(modalRow); }}
-                    >
-                      {busyKey === `${modalRow.id}:buyout` ? 'Applying…' : 'Apply buyout'}
-                    </Btn>
-                    <span className="muted xs">Shortens the last working date by the bought-out days</span>
-                  </div>
-                </div>
-              )}
-
-              {isHRAdmin && config.earlyReleaseAllowed && modalRowActionsAllowed && !modalRow.earlyRelease && (
-                <div style={{ borderTop: '1px solid var(--bd2)', paddingTop: 12, marginTop: 14 }}>
-                  <b style={{ fontSize: 12.5 }}>Early release</b>
-                  <div className="row g8" style={{ marginTop: 8 }}>
-                    <Btn
-                      small
-                      variant="primary"
-                      icon="logout"
-                      disabled={busyKey === `${modalRow.id}:release`}
-                      onClick={() => { void applyEarlyRelease(modalRow); }}
-                    >
-                      Release early (last working day = today)
-                    </Btn>
-                  </div>
-                </div>
-              )}
-
-              {modalRow.earlyRelease && (
-                <div style={{ marginTop: 14 }}>
-                  <Badge tone="blue">Early release granted</Badge>
-                </div>
-              )}
-            </>
-          );
-        })() : null}
+            <div className="info-b a">
+              <Icon name="info" size={15} />
+              Adjustments apply immediately and are recorded in the request&apos;s approval history.
+            </div>
+          </div>
+        ) : null}
       </Modal>
 
       <style>{`
+        .nt-row { cursor: pointer; transition: background .15s; }
+        .nt-sel { background: #f2f9f5; box-shadow: inset 3px 0 0 #16a34a; }
+        @media (max-width: 860px) {
+          .nt-row { grid-template-columns: 1fr 92px; row-gap: 10px; }
+          .nt-cell-track { grid-column: 1 / -1; grid-row: 2; }
+          .nt-cell-status { grid-column: 1 / -1; grid-row: 3; flex-direction: row !important; align-items: center !important; justify-content: space-between; }
+        }
         @media (max-width: 760px) {
           .stats4 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-        }
-        .np-prog { display: flex; align-items: center; gap: 8px; min-width: 120px; }
-        .np-prog .bar { flex: 1; min-width: 64px; }
-        .np-lwd { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-        @media (max-width: 760px) {
-          .np-prog { min-width: 90px; }
         }
       `}</style>
     </div>

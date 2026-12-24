@@ -196,6 +196,22 @@ export function Tabs({ tabs, value, onChange }: any) { return <div className="ta
 export function CountUp({ to, dur = 900 }: any) { const [v, set] = useState(0); useEffect(() => { let s: any = null, raf: any; const f = (t: number) => { if (s == null) s = t; const p = Math.min(1, (t - s) / dur); set(Math.round(to * (1 - Math.pow(1 - p, 3)))); if (p < 1) raf = requestAnimationFrame(f); }; raf = requestAnimationFrame(f); return () => cancelAnimationFrame(raf); }, [to]); return <>{v.toLocaleString('en-IN')}</>; }
 export function Stat({ label, value, tone = 'gray', sub }: any) { const num = typeof value === 'number' ? value : (/^\d+$/.test(String(value)) ? +value : null); return <div className={`stat st-${tone}`}><span>{label}</span><b>{num != null ? <CountUp to={num} /> : value}</b>{sub && <small>{sub}</small>}</div>; }
 export function Modal({ open, onClose, title, sub, children, footer, w = 560 }: any) { if (!open) return null; return <div className="mdl-bg" onClick={onClose}><div className="mdl" style={{ width: w }} onClick={(e: any) => e.stopPropagation()}><div className="card-h"><div><h3>{title}</h3>{sub && <p>{sub}</p>}</div><Btn small variant="ghost" icon="x" onClick={onClose} /></div><div className="card-b">{children}</div>{footer && <div className="mdl-f">{footer}</div>}</div></div>; }
+/** Circular progress ring (draws the .ring/.arc classes from emp-styles.css).
+ * Used by the Notice Period Tracker and the Growth Path History page. */
+export function Ring({ value, max, size = 120, color = '#16a34a', label, sub }: { value: number; max: number; size?: number; color?: string; label?: React.ReactNode; sub?: React.ReactNode }) {
+  const r = (size - 14) / 2, c = 2 * Math.PI * r;
+  const ratio = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
+  const off = c * (1 - ratio);
+  return (
+    <div className="ring" style={{ width: size, height: size }}>
+      <svg width={size} height={size} style={{ transform: 'rotate(-90deg)' }}>
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#eef2f0" strokeWidth="10" />
+        <circle className="arc" cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth="10" strokeLinecap="round" strokeDasharray={c} strokeDashoffset={off} />
+      </svg>
+      <div className="rv-in"><b>{label}</b>{sub && <span>{sub}</span>}</div>
+    </div>
+  );
+}
 export function LockedInput({ value, hint }: any) { return <div className="locked" title={hint || 'System-generated · not editable'}><Icon name="lock" size={13} /><span>{value}</span></div>; }
 export function Table({ cols, rows, onRow }: any) { return <div className="tbl-wrap"><table className="tbl"><thead><tr>{cols.map((c: any) => <th key={c.k} style={{ width: c.w, textAlign: c.align }}>{c.h}</th>)}</tr></thead><tbody>{rows.map((r: any, i: number) => <tr key={i} onClick={onRow ? () => onRow(r) : undefined} className={onRow ? 'click' : ''}>{cols.map((c: any) => <td key={c.k} style={{ textAlign: c.align }}>{c.r ? c.r(r) : r[c.k]}</td>)}</tr>)}</tbody></table></div>; }
 /* BUG_536 — show the PUBLIC Employee ID (e.g. TECH-055), never the internal row cuid: e.id (the DB primary key) used to win the priority and leaked cmxq0hfx… strings into list columns; duplicates with the same name are now distinguishable via the code. */

@@ -1,0 +1,341 @@
+import { NextResponse } from 'next/server';
+import { getDb } from '@/lib/tenant-db';
+import { getTokenFromHeaders, verifyToken } from '@/lib/auth';
+
+/**
+ * Growth Path History API — /api/employees/growth-path
+ *
+ * GET                          → employee picker list (id, name, code, dept,
+ *                                designation, DOJ, salary, status)
+ * GET ?employeeId=...          → one employee + every journey event we can
+ *                                honestly reconstruct from the tenant DB
+ *
+ * Event sources (each wrapped in try/catch — a tenant DB missing a table
+ * just contributes no events):
+ *  - join        Employee.dateOfJoining (+ designation/department/salary)
+ *  - promo       Promotion rows (status = 'approved')
+ *  - transfer    Transfer rows (status = 'approved')
+ *  - exit        Resignation rows (status = 'approved')
+ *  - termination Termination rows (status = 'approved')
+ *  - rejoin      Rejoin rows (status = 'approved')
+ *  - award       Recognition rows given to the employee
+ *
+ * The FRONTEND derives levels (distinct designation sequence), the ascent
+ * chart, time-at-level ladder, promotion readiness and CTC growth from these
+ * events — the API stays a thin, honest aggregator.
+ */
+
+const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
+
+const corsHeaders = () => ({
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+});
+
+export async function OPTIONS() {
+  return new NextResponse(null, { status: 204, headers: corsHeaders() });
+}
+
+function iso(v: unknown): string | null {
+  if (!v) return null;
+  const d = new Date(String(v));
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function str(v: unknown): string {
+  return v === null || v === undefined ? '' : String(v);
+}
+
+export async function GET(request: Request) {
+  const db = await getDb(request);
+  try {
+    const token = getTokenFromHeaders(request);
+    if (!token) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    }
+    const decoded = await verifyToken(token);
+    if (!decoded) {
+      return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    }
+    const role = String(decoded.role ?? '');
+    if (!ALLOWED_ROLES.includes(role)) {
+      return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
+    }
+
+    const { searchParams } = new URL(request.url);
+    const employeeId = (searchParams.get('employeeId') || '').trim();
+    const companyId = (searchParams.get('companyId') || '').trim();
+
+    const EMP_SELECT = `
+      e."id", e."employeeId" AS "code", e."firstName", e."lastName",
+      e."dateOfJoining", e."salary", e."salaryCurrency", e."status", e."employeeStatus",
+      e."createdAt", e."companyId",
+      d."name" AS "department", des."title" AS "designation", b."name" AS "branch"`;
+    const EMP_JOINS = `
+      LEFT JOIN "Department" d ON d."id" = e."departmentId"
+      LEFT JOIN "Designation" des ON des."id" = e."designationId"
+      LEFT JOIN "Branch" b ON b."id" = e."branchId"`;
+
+    // ─── Detail mode — one employee + aggregated events ───
+    if (employeeId) {
+      const empRows = await db.$queryRawUnsafe(
+        `SELECT ${EMP_SELECT} FROM "Employee" e ${EMP_JOINS} WHERE e."id" = $1 LIMIT 1`,
+        employeeId,
+      ) as Array<Record<string, unknown>>;
+      const emp = empRows?.[0];
+      if (!emp) {
+        return NextResponse.json({ error: 'Employee not found' }, { status: 404, headers: corsHeaders() });
+      }
+
+      type Ev = {
+        date: string;
+        type: 'join' | 'promo' | 'transfer' | 'award' | 'exit' | 'rejoin';
+        title: string;
+        detail: string;
+        designation: string | null;
+        ctc: number | null;
+        ctcDelta: number | null;
+        by: string;
+      };
+      const events: Ev[] = [];
+
+      // join — the very first step of the journey
+      const doj = iso(emp.dateOfJoining) || iso(emp.createdAt);
+      if (doj) {
+        const parts = [str(emp.department), str(emp.branch)].filter(Boolean);
+        events.push({
+          date: doj,
+          type: 'join',
+          title: str(emp.designation) ? `Joined as ${str(emp.designation)}` : 'Joined the company',
+          detail: parts.length ? parts.join(' · ') : '',
+          designation: str(emp.designation) || null,
+          ctc: Number(emp.salary) > 0 ? Number(emp.salary) : null,
+          ctcDelta: null,
+          by: 'Talent acquisition',
+        });
+      }
+
+      // promo — approved promotions
+      try {
+        const promos = await db.promotion.findMany({
+          where: { employeeId, status: 'approved' },
+          orderBy: { effectiveDate: 'asc' },
+        }).catch(() => []);
+        for (const p of promos) {
+          const d = iso(p.effectiveDate);
+          if (!d) continue;
+          const change = Number(p.salaryChange);
+          events.push({
+            date: d,
+            type: 'promo',
+            title: p.toDesignation ? `Promoted to ${p.toDesignation}` : 'Promoted',
+            detail: [`${p.fromDesignation} → ${p.toDesignation}`, str(p.reason)].filter(Boolean).join(' · '),
+            designation: str(p.toDesignation) || null,
+            ctc: null,
+            ctcDelta: Number.isFinite(change) && change >= 1000 ? change : null,
+            by: str(p.approvedBy) || 'Management',
+          });
+        }
+      } catch { /* Promotion table unavailable in this tenant DB */ }
+
+      // transfer — approved transfers
+      try {
+        const rows = await db.$queryRawUnsafe(
+          `SELECT t."transferDate", t."reason", t."transferType",
+                  d1."name" AS "fromDept", d2."name" AS "toDept",
+                  b1."name" AS "fromBranch", b2."name" AS "toBranch",
+                  des2."title" AS "toDesig"
+           FROM "Transfer" t
+           LEFT JOIN "Department" d1 ON d1."id" = t."fromDepartmentId"
+           LEFT JOIN "Department" d2 ON d2."id" = t."toDepartmentId"
+           LEFT JOIN "Branch" b1 ON b1."id" = t."fromBranchId"
+           LEFT JOIN "Branch" b2 ON b2."id" = t."toBranchId"
+           LEFT JOIN "Designation" des2 ON des2."id" = t."toDesignationId"
+           WHERE t."employeeId" = $1 AND t."status" = 'approved'
+           ORDER BY t."transferDate" ASC`,
+          employeeId,
+        ) as Array<Record<string, unknown>>;
+        for (const t of rows || []) {
+          const d = iso(t.transferDate);
+          if (!d) continue;
+          const dest = str(t.toBranch) || str(t.toDept) || '';
+          events.push({
+            date: d,
+            type: 'transfer',
+            title: dest ? `Transferred to ${dest}` : 'Transferred',
+            detail: str(t.reason) || [str(t.fromDept) || str(t.fromBranch), dest].filter(Boolean).join(' → '),
+            designation: str(t.toDesig) || null,
+            ctc: null,
+            ctcDelta: null,
+            by: str(t.transferType) || 'HR',
+          });
+        }
+      } catch { /* Transfer table unavailable */ }
+
+      // exit — approved resignations
+      try {
+        const rows = await db.$queryRawUnsafe(
+          `SELECT "resignationDate", "lastWorkingDate", "reasonCategory", "detailedReason"
+           FROM "Resignation"
+           WHERE "employeeId" = $1 AND "status" = 'approved'
+           ORDER BY "createdAt" ASC`,
+          employeeId,
+        ) as Array<Record<string, unknown>>;
+        for (const r of rows || []) {
+          const d = iso(r.lastWorkingDate) || iso(r.resignationDate);
+          if (!d) continue;
+          events.push({
+            date: d,
+            type: 'exit',
+            title: 'Resigned',
+            detail: [str(r.reasonCategory), str(r.detailedReason)].filter(Boolean).join(' · '),
+            designation: null,
+            ctc: null,
+            ctcDelta: null,
+            by: 'HR',
+          });
+        }
+      } catch { /* Resignation table unavailable */ }
+
+      // exit — approved terminations
+      try {
+        const rows = await db.$queryRawUnsafe(
+          `SELECT "terminationDate", "terminationType", "reasonCategory", "detailedReason"
+           FROM "Termination"
+           WHERE "employeeId" = $1 AND "status" = 'approved'
+           ORDER BY "terminationDate" ASC`,
+          employeeId,
+        ) as Array<Record<string, unknown>>;
+        for (const r of rows || []) {
+          const d = iso(r.terminationDate);
+          if (!d) continue;
+          events.push({
+            date: d,
+            type: 'exit',
+            title: str(r.terminationType) ? `Terminated — ${str(r.terminationType)}` : 'Terminated',
+            detail: [str(r.reasonCategory), str(r.detailedReason)].filter(Boolean).join(' · '),
+            designation: null,
+            ctc: null,
+            ctcDelta: null,
+            by: 'Management',
+          });
+        }
+      } catch { /* Termination table unavailable */ }
+
+      // rejoin — approved rejoins
+      try {
+        const rows = await db.$queryRawUnsafe(
+          `SELECT r."rejoinDate", r."rejoinReason", des."title" AS "toDesig"
+           FROM "Rejoin" r
+           LEFT JOIN "Designation" des ON des."id" = r."newDesignationId"
+           WHERE r."employeeId" = $1 AND r."status" = 'approved'
+           ORDER BY r."rejoinDate" ASC`,
+          employeeId,
+        ) as Array<Record<string, unknown>>;
+        for (const r of rows || []) {
+          const d = iso(r.rejoinDate);
+          if (!d) continue;
+          events.push({
+            date: d,
+            type: 'rejoin',
+            title: str(r.toDesig) ? `Rejoined as ${str(r.toDesig)}` : 'Rejoined the company',
+            detail: str(r.rejoinReason),
+            designation: str(r.toDesig) || null,
+            ctc: null,
+            ctcDelta: null,
+            by: 'HR',
+          });
+        }
+      } catch { /* Rejoin table unavailable */ }
+
+      // award — Recognition rows for this employee
+      const recognitions: Array<Record<string, unknown>> = [];
+      try {
+        const recs = await db.recognition.findMany({
+          where: { toId: employeeId },
+          orderBy: { createdAt: 'asc' },
+        }).catch(() => []);
+        for (const r of recs) {
+          const d = iso(r.createdAt);
+          if (!d) continue;
+          const rec = {
+            date: d,
+            type: str(r.type) || 'kudos',
+            title: str(r.title) || str(r.type) || 'Recognition',
+            message: str(r.message),
+            category: str(r.category),
+            points: Number(r.points) || 0,
+          };
+          recognitions.push(rec);
+          events.push({
+            date: d,
+            type: 'award',
+            title: rec.title,
+            detail: rec.message,
+            designation: null,
+            ctc: null,
+            ctcDelta: null,
+            by: rec.category || str(r.type) || 'Recognition',
+          });
+        }
+      } catch { /* Recognition table unavailable */ }
+
+      events.sort((a, b) => a.date.localeCompare(b.date));
+
+      return NextResponse.json(
+        {
+          employee: {
+            id: str(emp.id),
+            code: str(emp.code) || '—',
+            name: `${str(emp.firstName)} ${str(emp.lastName)}`.trim() || 'Unknown',
+            department: str(emp.department) || '—',
+            designation: str(emp.designation) || '—',
+            branch: str(emp.branch) || '',
+            dateOfJoining: iso(emp.dateOfJoining),
+            salary: Number(emp.salary) > 0 ? Number(emp.salary) : null,
+            salaryCurrency: str(emp.salaryCurrency) || 'INR',
+            status: str(emp.status),
+            employeeStatus: str(emp.employeeStatus),
+          },
+          events,
+          recognitions,
+        },
+        { headers: corsHeaders() },
+      );
+    }
+
+    // ─── List mode — picker ───
+    const params: unknown[] = [];
+    let where = '';
+    if (companyId) {
+      params.push(companyId);
+      where = `WHERE e."companyId" = $${params.length}`;
+    }
+    const rows = await db.$queryRawUnsafe(
+      `SELECT ${EMP_SELECT} FROM "Employee" e ${EMP_JOINS} ${where}
+       ORDER BY e."firstName" ASC, e."lastName" ASC LIMIT 500`,
+      ...params,
+    ) as Array<Record<string, unknown>>;
+
+    return NextResponse.json(
+      {
+        employees: (rows || []).map((e) => ({
+          id: str(e.id),
+          code: str(e.code) || '—',
+          name: `${str(e.firstName)} ${str(e.lastName)}`.trim() || 'Unknown',
+          department: str(e.department) || '—',
+          designation: str(e.designation) || '—',
+          dateOfJoining: iso(e.dateOfJoining),
+          salary: Number(e.salary) > 0 ? Number(e.salary) : null,
+          status: str(e.status),
+        })),
+      },
+      { headers: corsHeaders() },
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[growth-path GET] error:', msg);
+    return NextResponse.json({ error: msg }, { status: 500, headers: corsHeaders() });
+  }
+}

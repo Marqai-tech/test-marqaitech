@@ -254,6 +254,8 @@ export const navSections: NavSection[] = [
       // BUG_485 — Notice Period Tracker for employees serving notice
       { label: 'Notice Period Tracker', href: '/employees/notice-period', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
       { label: 'Employee Transfer', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      // Growth Path History — every step of an employee's journey (roles, levels, moves, pay, recognition)
+      { label: 'Growth Path History', href: '/employees/growth-path', icon: <FiTrendingUp className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'], isNew: true },
       { label: 'Employee Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Employee Rejoining', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
 
