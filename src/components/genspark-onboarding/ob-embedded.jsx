@@ -67,6 +67,18 @@ function EmbeddedOnboarding() {
           OB.setSync(data);
         }
       } catch (e) { /* silent — local demo data stays */ }
+      // ── LIVE WIRING: full store state from the real HRMS tables ──
+      // Onboardings, tasks, preboarding documents & BGV, policy acks,
+      // assets, trainings, follow-up reviews. Replaces the prototype seed
+      // so the Dashboard (and every screen) renders REAL data.
+      try {
+        const res = await fetch('/api/genspark-onboarding/state', { headers: getAuthHeaders(), credentials: 'include' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (alive && data && typeof data === 'object' && Array.isArray(data.onb)) {
+          OB.hydrateLive(data);
+        }
+      } catch (e) { /* silent — local demo data stays */ }
     })();
     return () => { alive = false; };
   }, []);

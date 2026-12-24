@@ -55,7 +55,7 @@ function DashboardPage({ s, nav }) {
       <div style={{ width: 76, height: 76, borderRadius: 18, background: '#fff', display: 'grid', placeItems: 'center', boxShadow: 'var(--sh)', color: 'var(--g)', zIndex: 1 }}><Icon n="rocket" s={38} w={1.6} /></div>
       <div style={{ zIndex: 1 }}><h1 style={{ fontSize: 24, fontWeight: 800, color: '#0f2a3d' }}>Onboarding Dashboard</h1><p style={{ fontSize: 14, color: 'var(--ink2)', marginTop: 4 }}>Track and manage new joiner progress at a glance</p>
         <div className="row mt12" style={{ gap: 8 }}><Btn v="primary" icon="userPlus" onClick={() => nav('start')}>Start Onboarding</Btn>{appr > 0 && <Btn v="outline" icon="checkCircle" onClick={() => nav('tasks', { tab: 'approvals' })}>{appr} awaiting your approval</Btn>}</div></div>
-      <span className="sp" /><div className="welcome" style={{ zIndex: 1 }}>Welcome Aboard!</div>
+      <span className="sp" /><div className="welcome" style={{ zIndex: 1 }}>Welcome Aboard!{s.live ? <span style={{ marginLeft: 10, fontSize: 11, fontWeight: 700, letterSpacing: .4, color: '#15965f', background: '#eaf7f0', border: '1px solid #bfe6cf', borderRadius: 99, padding: '3px 10px', verticalAlign: 'middle' }}>● LIVE DATA</span> : null}</div>
     </div>
     <HowTo storageKey="dash" title="End-to-end onboarding process" steps={[
       { t: 'Offer Accepted', d: 'Recruitment hands over the joiner', who: 'Recruiter' }, { t: 'Start Onboarding', d: 'Pick template, owners & timeline', who: 'HR' },

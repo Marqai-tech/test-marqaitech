@@ -7,7 +7,10 @@ import { Field, Check, toast, Card } from './ob-ui';
 import { getAuthHeaders } from '@/lib/token-storage';
 
 /* ===== Onboarding data store + workflow engine ===== */
-const TODAY = '2026-12-17';
+/* TODAY is LIVE: real current date (was hardcoded '2026-12-17' in the
+   prototype). Reassigned by OB.hydrateLive() when real server state lands;
+   ESM live bindings make every importer see the update instantly. */
+let TODAY = (typeof window !== 'undefined' && localStorage.getItem('ob_live_today')) || new Date().toISOString().slice(0, 10);
 const D = s => new Date(s + 'T00:00:00');
 const addDays = (s, n) => { const d = D(s); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
 const diffDays = (a, b) => Math.round((D(a) - D(b)) / 86400000);
@@ -699,6 +702,36 @@ const OB = {
     const keepLocal = (d.candidates || []).filter(c => !liveIds.has(c.id) && (c.status !== 'Offer Accepted' || !c.portal));
     d.candidates = [...merged, ...keepLocal];
     _state = d;
+    try { localStorage.setItem(LS_KEY, JSON.stringify(_state)); } catch (e) { }
+    _subs.forEach(f => f(_state));
+  },
+  /* ─── LIVE WIRING: replace the prototype seed with REAL server state ───
+     GET /api/genspark-onboarding/state returns the full store shape built
+     from the real HRMS tables (Employees, OnboardingTask, OnboardingDocument
+     = the preboarding upload/review flow, PreboardingCandidate BGV, Policy
+     acknowledgements, Asset assignments, Trainings, follow-up reviews).
+     Called once on module mount; if it fails the prototype keeps its local
+     demo data, so nothing breaks offline. */
+  hydrateLive(api) {
+    if (!api || typeof api !== 'object' || !Array.isArray(api.onb)) return;
+    const d = structuredClone(_state);
+    if (api.today) {
+      TODAY = String(api.today).slice(0, 10);
+      try { localStorage.setItem('ob_live_today', TODAY); } catch (e) { }
+    }
+    d.onb = api.onb;
+    if (Array.isArray(api.tasks)) d.tasks = api.tasks;
+    if (Array.isArray(api.candidates)) d.candidates = api.candidates;
+    if (Array.isArray(api.assets)) d.assets = api.assets;
+    if (Array.isArray(api.it)) d.it = api.it;
+    if (Array.isArray(api.policies)) d.policies = api.policies;
+    if (Array.isArray(api.sessions)) d.sessions = api.sessions.map(s => ({ ...s, att: s.att || {}, parts: s.parts || [] }));
+    if (Array.isArray(api.checkins)) d.checkins = api.checkins;
+    if (Array.isArray(api.notifs)) d.notifs = api.notifs;
+    if (Array.isArray(api.survey)) d.survey = api.survey;
+    d.live = api.live !== false;
+    d.liveAt = new Date().toISOString();
+    _state = syncAll(d);
     try { localStorage.setItem(LS_KEY, JSON.stringify(_state)); } catch (e) { }
     _subs.forEach(f => f(_state));
   },

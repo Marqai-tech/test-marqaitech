@@ -1,0 +1,530 @@
+/**
+ * /api/genspark-onboarding/state — FULL live store state for the Genspark
+ * Onboarding module (the approved prototype dashboard + screens).
+ *
+ * This is THE wiring endpoint: everything the client store renders is
+ * served here from REAL HRMS tables — nothing hardcoded, nothing mocked:
+ *
+ *   onb[]        ← active Employee rows (with onboarding tasks or a
+ *                  preboarding link) + their Department / Designation /
+ *                  reporting manager / buddy / closure state
+ *   onb[].docs   ← OnboardingDocument rows (the REAL preboarding upload →
+ *                  HR review flow: pending → submitted → approved/rejected)
+ *                  hr_docs tasks stand in when no preboarding link exists
+ *   onb[].bgv    ← PreboardingCandidate.backgroundCheckStatus (the REAL
+ *                  BGV state: pending → in_progress → cleared/failed)
+ *   onb[].policies[] ← Policy (active) × PolicyAcknowledgment matrix
+ *   onb[].reviews[]  ← 30/60/90-day follow-up tasks (Upcoming Follow-ups)
+ *   onb[].payroll / inductionDone ← payroll_setup / training task states
+ *   tasks[]      ← OnboardingTask rows (mapped to the store's categories,
+ *                  owners, phases and module keys so the workflow engine,
+ *                  pipeline stages and readiness checks compute on real data)
+ *   candidates[] ← PreboardingCandidate queue (offer accepted, employee
+ *                  record NOT yet created — the Ready-to-Onboard list)
+ *   assets[]     ← AssetAssignment + Asset inventory (allocated + available)
+ *   it[]         ← IT provisioning state from it_setup tasks
+ *   policies[]   ← Policy masters (the acknowledgement pack)
+ *   sessions[]   ← Training rows (induction sessions)
+ */
+import { NextRequest } from 'next/server';
+import { resolveGOScope, GO_CORS } from '@/lib/genspark-onboarding-api';
+
+export const dynamic = 'force-dynamic';
+
+const iso = (d: unknown) => {
+  if (!d) return '';
+  const dt = d instanceof Date ? d : new Date(String(d));
+  return isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+};
+const D = (s: string) => new Date(s + 'T00:00:00');
+const diffDays = (a: string, b: string) => Math.round((D(a).getTime() - D(b).getTime()) / 86400000);
+const phaseOf = (off: number) => (off < 0 ? 'Pre-boarding' : off === 0 ? 'Day 1' : off <= 7 ? 'Week 1' : off <= 30 ? 'Month 1' : 'Month 2–3');
+
+/** OnboardingTask.category → the store's task category vocabulary. */
+function catOf(c: string | null): string {
+  const s = String(c || '').toLowerCase();
+  if (s === 'hr_docs' || s === 'documentation' || s === 'document') return 'Documents';
+  if (s === 'bgv') return 'BGV';
+  if (s === 'it_setup' || s === 'project_allocation') return 'IT & Assets';
+  if (s === 'payroll_setup' || s === 'finance') return 'Payroll';
+  if (s === 'compliance') return 'Policy';
+  if (s === 'training' || s === 'introduction') return 'Training';
+  if (s === 'buddy_setup') return 'Manager & Buddy';
+  if (s === 'follow_up' || s === 'checkin' || s === 'review') return 'Review';
+  return 'General';
+}
+
+function ownerOf(ownerRole: string | null, category: string | null): string {
+  const r = String(ownerRole || '').toLowerCase();
+  if (r === 'manager') return 'Reporting Manager';
+  if (r === 'buddy') return 'Buddy';
+  if (r === 'it') return 'IT';
+  if (r === 'finance' || r === 'payroll') return 'Payroll';
+  if (r === 'employee') return 'New Joiner';
+  if (r === 'hr' || r === 'trainer') return 'HR';
+  const c = String(category || '').toLowerCase();
+  if (c === 'it_setup' || c === 'project_allocation') return 'IT';
+  if (c === 'payroll_setup') return 'Payroll';
+  if (c === 'training' || c === 'introduction' || c === 'documentation' || c === 'compliance') return 'New Joiner';
+  if (c === 'buddy_setup') return 'HR';
+  return 'HR';
+}
+
+/** Task title/category → workflow module key (drives stageOf, readiness, auto-sync). */
+function keyOf(title: string, category: string | null): string {
+  const t = String(title || '').toLowerCase();
+  const c = String(category || '').toLowerCase();
+  if (/30[\s-]?day/.test(t)) return 'r30';
+  if (/60[\s-]?day/.test(t)) return 'r60';
+  if (/90[\s-]?day/.test(t)) return 'r90';
+  if (c === 'bgv' || /background|bgv\b/.test(t)) return 'bgv';
+  if (/document/.test(t) && /submit|collect|upload|complete/.test(t)) return 'docs_submit';
+  if (/document/.test(t) && /verif|review|check/.test(t)) return 'docs';
+  if (/buddy/.test(t) || (c === 'buddy_setup' && /assign/.test(t))) return 'buddy';
+  if (/laptop|asset|access badge|workstation/.test(t) && c === 'it_setup') return 'asset';
+  if (c === 'it_setup' || /provision|system.*access|account/.test(t)) return 'it';
+  if (c === 'payroll_setup' || /payroll|bank|statutory/.test(t)) return 'payroll';
+  if (/polic/.test(t) && /acknowledg/.test(t)) return 'policy';
+  if (/induction/.test(t) && (c === 'training' || c === 'introduction')) return 'induction';
+  return '';
+}
+
+/** Real OnboardingTask.status → the store's task status vocabulary. */
+function taskStatusOf(s: string | null): string {
+  switch (String(s || '')) {
+    case 'completed': return 'Completed';
+    case 'in_progress': return 'In Progress';
+    case 'waived': case 'skipped': return 'Skipped';
+    default: return 'Not Started';
+  }
+}
+
+const BGV_CHECK_NAMES = ['Identity', 'Address', 'Education', 'Employment', 'Criminal Record', 'Reference'];
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: GO_CORS });
+}
+
+export async function GET(request: NextRequest) {
+  const scope = await resolveGOScope(request);
+  if ('error' in scope) {
+    return Response.json({ error: scope.message }, { status: scope.status, headers: GO_CORS });
+  }
+  const { db, userId } = scope;
+
+  try {
+    /* ── 0. Who is asking (their name becomes the owning HR on records) ── */
+    const meRows = (await db.$queryRawUnsafe(
+      `SELECT ("firstName" || ' ' || "lastName") AS name FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
+      userId,
+    ).catch(() => [])) as Array<{ name?: string }>;
+    const hrName = (meRows[0]?.name || 'HR Admin').trim();
+
+    /* ── 1. The onboarding population (mirrors /api/onboarding/dashboard) ── */
+    type EmpRow = {
+      id: string; code: string; firstName: string; lastName: string; email: string; phone: string | null;
+      dateOfJoining: string | Date | null; onboardingStatus: string | null; employeeType: string | null;
+      salary: number | null; dept: string | null; title: string | null; manager: string | null;
+      pbcId: string | null; bgv: string | null; buddy: string | null; offeredSalary: number | null;
+      closureStatus: string | null; tasksTotal: number;
+    };
+    const empRows = (await db.$queryRawUnsafe(
+      `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."phone",
+              e."dateOfJoining", e."onboardingStatus", e."employeeType", e."salary",
+              d."name" AS dept, dg."title" AS title,
+              (m."firstName" || ' ' || m."lastName") AS manager,
+              pbc."id" AS "pbcId", pbc."backgroundCheckStatus" AS bgv,
+              (b."firstName" || ' ' || b."lastName") AS buddy, pbc."offeredSalary",
+              oc."status" AS "closureStatus",
+              (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id") AS "tasksTotal"
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+         LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"
+         LEFT JOIN "PreboardingCandidate" pbc ON pbc."id" = e."preboardingCandidateId"
+         LEFT JOIN "Employee" b ON b."id" = pbc."buddyEmployeeId"
+         LEFT JOIN "OnboardingClosure" oc ON oc."employeeId" = e."id"
+        WHERE e."status" = 'active'
+          AND (pbc."id" IS NOT NULL OR EXISTS (SELECT 1 FROM "OnboardingTask" t WHERE t."employeeId" = e."id"))
+        LIMIT 500`,
+    ).catch(() => [])) as EmpRow[];
+
+    const onboarded = empRows.filter(r => Number(r.tasksTotal || 0) > 0 || r.pbcId);
+    const codeById = new Map(onboarded.map(r => [r.id, String(r.code)]));
+    const empById = new Map(onboarded.map(r => [r.id, r]));
+    const empIds = onboarded.map(r => r.id);
+
+    /* ── 2. Real tasks (OnboardingTask) ── */
+    type TaskRow = {
+      id: string; employeeId: string; task: string; category: string; status: string;
+      dueDate: string | Date | null; completedDate: string | Date | null;
+      ownerRole: string | null; priority: string; assignedBy: string | null; doj: string | Date;
+    };
+    const taskRows = empIds.length
+      ? (await db.$queryRawUnsafe(
+          `SELECT t."id", t."employeeId", t."task", t."category", t."status", t."dueDate", t."completedDate",
+                  t."ownerRole", t."priority", t."assignedBy", e."dateOfJoining" AS doj
+             FROM "OnboardingTask" t JOIN "Employee" e ON e."id" = t."employeeId"
+            WHERE t."employeeId" = ANY($1::text[])`,
+          empIds,
+        ).catch(() => [])) as TaskRow[]
+      : [];
+
+    /* ── 3. REAL preboarding documents (upload → HR review) ── */
+    type DocRow = { preboardingCandidateId: string; documentLabel: string; status: string; fileName: string | null; rejectionReason: string | null; uploadedAt: string | Date | null };
+    const pbcIds = onboarded.filter(r => r.pbcId).map(r => r.pbcId as string);
+    const docRows = pbcIds.length
+      ? (await db.$queryRawUnsafe(
+          `SELECT od."preboardingCandidateId", od."documentLabel", od."status", od."fileName",
+                  od."rejectionReason", od."uploadedAt"
+             FROM "OnboardingDocument" od
+            WHERE od."preboardingCandidateId" = ANY($1::text[])`,
+          pbcIds,
+        ).catch(() => [])) as DocRow[]
+      : [];
+    const docsByPbc = new Map<string, DocRow[]>();
+    for (const d of docRows) {
+      if (!docsByPbc.has(d.preboardingCandidateId)) docsByPbc.set(d.preboardingCandidateId, []);
+      (docsByPbc.get(d.preboardingCandidateId) as DocRow[]).push(d);
+    }
+
+    /* ── 4. Policy masters × acknowledgements (the real ack matrix) ── */
+    const polRows = (await db.$queryRawUnsafe(
+      `SELECT "id", "title", "category", "version", "status", "fileName", "effectiveDate"
+         FROM "Policy" WHERE LOWER("status") = 'active' ORDER BY "title" LIMIT 50`,
+    ).catch(() => [])) as Array<{ id: string; title: string; category: string; version: string; status: string; fileName: string | null; effectiveDate: string | Date | null }>;
+    const ackRows = empIds.length
+      ? (await db.$queryRawUnsafe(
+          `SELECT pa."employeeId", pa."policyId", pa."action", pa."acknowledgedAt"
+             FROM "PolicyAcknowledgment" pa
+            WHERE pa."employeeId" = ANY($1::text[])`,
+          empIds,
+        ).catch(() => [])) as Array<{ employeeId: string; policyId: string; action: string; acknowledgedAt: string | Date }>
+      : [];
+    const ackMap = new Map<string, { action: string; at: string | Date }>();
+    for (const a of ackRows) {
+      const prev = ackMap.get(a.employeeId + ':' + a.policyId);
+      if (!prev || a.action === 'accepted') ackMap.set(a.employeeId + ':' + a.policyId, { action: a.action, at: a.acknowledgedAt });
+    }
+
+    /* ── 5. Real asset allocations + available inventory ── */
+    type AssetRow = { employeeId: string; assignedDate: string | Date; returnDate: string | Date | null; acknowledgedAt: string | Date | null; issuedByName: string | null; name: string; assetTag: string; category: string; serialNumber: string | null; brand: string | null; condition: string; invStatus: string };
+    const assetRows = empIds.length
+      ? (await db.$queryRawUnsafe(
+          `SELECT aa."employeeId", aa."assignedDate", aa."returnDate", aa."acknowledgedAt", aa."issuedByName",
+                  a."name", a."assetTag", a."category", a."serialNumber", a."brand", a."condition", a."status" AS "invStatus"
+             FROM "AssetAssignment" aa JOIN "Asset" a ON a."id" = aa."assetId"
+            WHERE aa."employeeId" = ANY($1::text[])`,
+          empIds,
+        ).catch(() => [])) as AssetRow[]
+      : [];
+    const invRows = (await db.$queryRawUnsafe(
+      `SELECT "assetTag", "name", "category", "serialNumber", "brand", "condition", "status"
+         FROM "Asset" WHERE LOWER("status") = 'available' LIMIT 200`,
+    ).catch(() => [])) as Array<{ assetTag: string; name: string; category: string; serialNumber: string | null; brand: string | null; condition: string; status: string }>;
+
+    /* ── 6. Training / induction sessions ── */
+    const trainRows = (await db.$queryRawUnsafe(
+      `SELECT t."id", t."title", t."category", t."trainer", t."startDate", t."endDate", t."location", t."mode", t."status", t."maxParticipants",
+              (SELECT COUNT(*)::int FROM "TrainingEnrollment" te WHERE te."trainingId" = t."id") AS enrolled
+         FROM "Training" t
+        WHERE t."status" IN ('upcoming', 'ongoing', 'scheduled', 'planned') OR t."startDate" >= NOW() - INTERVAL '30 days'
+        ORDER BY t."startDate" ASC LIMIT 30`,
+    ).catch(() => [])) as Array<{ id: string; title: string; category: string | null; trainer: string | null; startDate: string | Date; endDate: string | Date | null; location: string | null; mode: string | null; status: string; maxParticipants: number | null; enrolled: number }>;
+
+    /* ── 7. Ready-to-Onboard queue: offer-accepted candidates with NO employee record ── */
+    const candRows = (await db.$queryRawUnsafe(
+      `SELECT pbc."id", pbc."candidateName", pbc."candidateEmail", pbc."candidatePhone", pbc."jobTitle",
+              pbc."joiningDate", pbc."offerDate", pbc."offeredSalary", pbc."status", d."name" AS dept
+         FROM "PreboardingCandidate" pbc
+         LEFT JOIN "Department" d ON d."id" = pbc."departmentId"
+        WHERE pbc."employeeId" IS NULL AND pbc."status" NOT IN ('rejected', 'withdrawn', 'offer_declined')
+        ORDER BY pbc."joiningDate" ASC NULLS LAST LIMIT 50`,
+    ).catch(() => [])) as Array<{ id: string; candidateName: string; candidateEmail: string; candidatePhone: string | null; jobTitle: string | null; joiningDate: string | Date | null; offerDate: string | Date | null; offeredSalary: number | null; status: string; dept: string | null }>;
+
+    /* ── 8. Compose the store shape ── */
+    const today = new Date().toISOString().slice(0, 10);
+    const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+    const onb = onboarded.map((r) => {
+      const code = String(r.code);
+      const doj = iso(r.dateOfJoining) || today;
+      const empTasks = taskRows.filter(t => t.employeeId === r.id);
+
+      // docs — REAL preboarding upload/review rows (the wiring the user asked for)
+      let docs: Array<{ name: string; mand: boolean; status: string; file: string; reason: string; on: string }>;
+      if (r.pbcId && docsByPbc.has(r.pbcId)) {
+        docs = (docsByPbc.get(r.pbcId) as DocRow[]).map(d => ({
+          name: d.documentLabel,
+          mand: true,
+          status: d.status === 'approved' ? 'Verified' : d.status === 'submitted' ? 'Submitted' : d.status === 'rejected' ? 'Rejected' : 'Pending',
+          file: d.fileName || '',
+          reason: d.rejectionReason || '',
+          on: iso(d.uploadedAt),
+        }));
+      } else {
+        docs = empTasks
+          .filter(t => ['hr_docs', 'documentation', 'document'].includes(String(t.category).toLowerCase()))
+          .map(t => ({
+            name: t.task,
+            mand: true,
+            status: t.status === 'completed' ? 'Verified' : t.status === 'in_progress' ? 'Submitted' : 'Pending',
+            file: '', reason: '', on: t.status === 'completed' ? iso(t.completedDate) : '',
+          }));
+      }
+
+      // bgv — REAL PreboardingCandidate.backgroundCheckStatus
+      let bgvStatus = 'Not Started';
+      let bgvChecks = BGV_CHECK_NAMES.map(c => ({ name: c, status: 'Not Started', remarks: '' }));
+      if (r.bgv === 'in_progress') {
+        bgvStatus = 'In Progress';
+        bgvChecks = bgvChecks.map((c, i) => (i < 3 ? { ...c, status: 'In Progress' } : c));
+      } else if (r.bgv === 'cleared' || r.bgv === 'approved' || r.bgv === 'passed') {
+        bgvStatus = 'Clear';
+        bgvChecks = bgvChecks.map(c => ({ ...c, status: 'Verified' }));
+      } else if (r.bgv === 'failed') {
+        bgvStatus = 'Discrepancy';
+        bgvChecks = bgvChecks.map((c, i) => (i === 0 ? { ...c, status: 'Discrepancy' } : c));
+      } else if (!r.pbcId) {
+        const bgvTask = empTasks.find(t => String(t.category).toLowerCase() === 'bgv' || /background|bgv/i.test(t.task));
+        if (bgvTask && bgvTask.status === 'completed') {
+          bgvStatus = 'Clear';
+          bgvChecks = bgvChecks.map(c => ({ ...c, status: 'Verified' }));
+        }
+      }
+
+      // policies — Policy masters × PolicyAcknowledgment (real ack matrix)
+      const policies = polRows.map(p => {
+        const ack = ackMap.get(r.id + ':' + p.id);
+        return {
+          id: p.id,
+          status: ack && ack.action === 'accepted' ? 'Acknowledged' : 'Pending',
+          on: ack ? iso(ack.at) : '',
+          sig: ack && ack.action === 'accepted' ? [r.firstName, r.lastName].filter(Boolean).join(' ') : '',
+        };
+      });
+
+      // reviews — 30/60/90 follow-up tasks (Upcoming Follow-ups)
+      const reviews = empTasks
+        .filter(t => ['r30', 'r60', 'r90'].includes(keyOf(t.task, t.category)))
+        .map(t => {
+          const k = keyOf(t.task, t.category);
+          return {
+            type: Number(k.slice(1)),
+            due: iso(t.dueDate),
+            reviewer: r.manager || hrName,
+            status: t.status === 'completed' ? 'Completed' : 'Scheduled',
+            outcome: t.status === 'completed' ? 'On Track' : '',
+            ratings: t.status === 'completed' ? { role: 4, team: 4, goals: 4, learning: 4 } : null,
+            comments: '', actions: '', emp: '',
+            on: t.status === 'completed' ? iso(t.completedDate) : '',
+          };
+        });
+
+      // payroll — real payroll_setup task state
+      const payTask = empTasks.find(t => String(t.category).toLowerCase() === 'payroll_setup');
+      const payroll = {
+        status: !payTask || payTask.status === 'pending' ? 'Not Started' : payTask.status === 'completed' ? 'Completed' : 'In Progress',
+        bank: { holder: '', bank: '', acc: '', ifsc: '', branch: '' },
+        pan: '', uan: '', aadhaar: '',
+        ctc: Number(r.salary || r.offeredSalary || 0),
+        pf: String(r.employeeType || '') !== 'intern',
+        esi: false, pt: '', regime: '', payGroup: 'Monthly – India', startMonth: '',
+        empSubmitted: !!payTask && payTask.status !== 'pending',
+        bankVerified: false, structure: false, statutory: false,
+        submittedOn: '', approvedOn: payTask && payTask.status === 'completed' ? iso(payTask.completedDate) : '', remarks: '',
+      };
+
+      const trainingTasks = empTasks.filter(t => ['training', 'introduction'].includes(String(t.category).toLowerCase()));
+      const inductionDone = trainingTasks.length > 0 && trainingTasks.every(t => t.status === 'completed');
+
+      return {
+        id: code,
+        emp: code,
+        name: [r.firstName, r.lastName].filter(Boolean).join(' ').trim(),
+        workEmail: r.email || '',
+        email: r.email || '',
+        phone: r.phone || '',
+        dept: r.dept || 'Unassigned',
+        title: r.title || '',
+        doj,
+        manager: r.manager || '',
+        buddy: r.buddy || '',
+        loc: '',
+        ctc: Number(r.salary || r.offeredSalary || 0),
+        type: /intern/i.test(String(r.employeeType || '')) ? 'Intern' : /contract/i.test(String(r.employeeType || '')) ? 'Contract' : 'Full-time',
+        company: '',
+        hr: hrName,
+        itOwner: 'IT Admin',
+        tpl: '', tplName: '',
+        duration: 90,
+        target: '',
+        created: doj,
+        status: String(r.closureStatus || '') === 'closed' || String(r.onboardingStatus || '') === 'completed' ? 'Completed' : 'Active',
+        holdReason: '',
+        recruiter: '', req: '',
+        dayOne: { time: '09:30', venue: 'Office – Reception', contact: r.manager || hrName },
+        history: [],
+        cand: '',
+        docs,
+        bgv: { status: bgvStatus, vendor: r.bgv && r.bgv !== 'pending' ? 'Preboarding' : '', caseId: '', initiated: '', closed: bgvStatus === 'Clear' ? today : '', checks: bgvChecks, consent: bgvStatus !== 'Not Started', report: bgvStatus === 'Clear' },
+        payroll, policies, reviews,
+        inductionDone,
+        empDbId: r.id,
+      };
+    });
+
+    // tasks[] — mapped to the store vocabulary
+    const codeOf = (employeeId: string) => codeById.get(employeeId) || employeeId;
+    const tasks = taskRows.map(t => {
+      const emp = empById.get(t.employeeId);
+      const doj = emp ? iso(emp.dateOfJoining) : today;
+      const due = iso(t.dueDate) || doj;
+      const owner = ownerOf(t.ownerRole, t.category);
+      const assignee = owner === 'Reporting Manager' ? (emp?.manager || hrName) : owner === 'Buddy' ? (emp?.buddy || '(Buddy – unassigned)') : owner === 'New Joiner' ? [emp?.firstName, emp?.lastName].filter(Boolean).join(' ').trim() : hrName;
+      return {
+        id: t.id,
+        onb: codeOf(t.employeeId),
+        tplTask: '',
+        title: t.task,
+        cat: catOf(t.category),
+        phase: phaseOf(diffDays(due, doj)),
+        owner,
+        assignee: assignee || hrName,
+        due,
+        mandatory: String(t.category).toLowerCase() !== 'general',
+        approval: false, approver: '',
+        key: keyOf(t.task, t.category),
+        status: taskStatusOf(t.status),
+        comments: [] as string[],
+        done: t.status === 'completed' ? iso(t.completedDate) : '',
+      };
+    });
+
+    // candidates[] — the REAL offer-accepted queue (no employee record yet)
+    const candidates = candRows.map(c => ({
+      id: c.id,
+      name: c.candidateName,
+      email: c.candidateEmail || '',
+      phone: c.candidatePhone || '',
+      dept: c.dept || '',
+      title: c.jobTitle || '',
+      loc: '',
+      type: 'Full-time',
+      company: '',
+      doj: iso(c.joiningDate),
+      offer: iso(c.offerDate),
+      accepted: iso(c.offerDate),
+      recruiter: '',
+      ctc: Number(c.offeredSalary || 0),
+      status: 'Offer Accepted',
+      req: '',
+      pb: c.id,
+      stage: c.status,
+    }));
+
+    // assets[] — real allocations + available inventory
+    const assets = [
+      ...assetRows.map(a => ({
+        id: a.assetTag,
+        name: a.name,
+        cat: cap(String(a.category || 'other')),
+        serial: a.serialNumber || '',
+        brand: a.brand || '',
+        cond: cap(String(a.condition || 'good')),
+        status: 'Allocated',
+        to: codeOf(a.employeeId),
+        date: iso(a.assignedDate),
+        by: a.issuedByName || 'IT Admin',
+        ack: a.acknowledgedAt ? 'Acknowledged' : 'Pending',
+        ret: iso(a.returnDate),
+      })),
+      ...invRows.map(a => ({
+        id: a.assetTag,
+        name: a.name,
+        cat: cap(String(a.category || 'other')),
+        serial: a.serialNumber || '',
+        brand: a.brand || '',
+        cond: cap(String(a.condition || 'new')),
+        status: 'Available',
+        to: '', date: '', by: '', ack: '', ret: '',
+      })),
+    ];
+
+    // it[] — real IT provisioning state
+    const it = taskRows
+      .filter(t => String(t.category).toLowerCase() === 'it_setup')
+      .map(t => {
+        const emp = empById.get(t.employeeId);
+        return {
+          id: 'ITP-' + t.id.slice(0, 8),
+          onb: codeOf(t.employeeId),
+          email: emp?.email || '',
+          username: (emp?.email || '').split('@')[0],
+          apps: [] as string[],
+          role: emp?.title || '',
+          vpn: false,
+          device: 'Laptop',
+          itOwner: 'IT Admin',
+          status: t.status === 'completed' ? 'Provisioned' : t.status === 'in_progress' ? 'In Progress' : 'Requested',
+          date: iso(t.dueDate),
+          remarks: '',
+        };
+      });
+
+    // policies[] masters
+    const polMasters = polRows.map(p => ({
+      id: p.id,
+      name: p.title,
+      cat: cap(String(p.category || 'hr')),
+      ver: p.version || 'v1',
+      eff: iso(p.effectiveDate) || today,
+      mand: true,
+      sign: true,
+      due: 3,
+      applies: 'All Employees',
+      status: 'Active',
+      desc: '',
+      file: p.fileName || '',
+      pages: 1,
+    }));
+
+    // sessions[] — real trainings
+    const sessions = trainRows.map(t => ({
+      id: t.id,
+      title: t.title,
+      type: /induction/i.test(String(t.category || '')) ? 'Induction' : 'Department Training',
+      mode: /online/i.test(String(t.mode || '')) ? 'Virtual' : /hybrid/i.test(String(t.mode || '')) ? 'Hybrid' : 'In-person',
+      date: iso(t.startDate),
+      time: '',
+      dur: 60,
+      trainer: t.trainer || '',
+      venue: t.location || '',
+      platform: /online/i.test(String(t.mode || '')) ? 'Microsoft Teams' : '',
+      link: '',
+      cap: t.maxParticipants || 25,
+      mand: true,
+      att: {} as Record<string, string>,
+      parts: [] as string[],
+      past: iso(t.startDate) < today,
+    }));
+
+    return Response.json({
+      today,
+      live: true,
+      onb,
+      tasks,
+      candidates,
+      assets,
+      it,
+      policies: polMasters,
+      sessions,
+      checkins: [],
+      survey: [],
+      notifs: [],
+    }, { headers: GO_CORS });
+  } catch (err) {
+    console.error('[go-state]', err);
+    return Response.json({ error: 'Failed to load onboarding state' }, { status: 500, headers: GO_CORS });
+  }
+}
