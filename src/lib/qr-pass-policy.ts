@@ -128,6 +128,32 @@ export function needsExpiryAlert(
  * permission/gate passes: first scan = OUT, final = IN. No manual
  * toggles for the guard to get wrong.
  */
+/**
+ * Selfie plan for an EMPLOYEE permission QR (2026-12-24 flow re-do):
+ *  - pass doesn't require a selfie            → 'none'
+ *  - requester HAS an approved face training  → 'enrollment' (every punch
+ *    verifies against the enrollment — the strict, unchanged path)
+ *  - requester has NO enrolled face           → the FIRST punch CAPTURES the
+ *    selfie as the pass's reference; the SECOND punch verifies against that
+ *    first-punch selfie. The same person must hold the QR both times — a
+ *    shared QR still fails on the second punch.
+ */
+export type PermissionSelfiePlan =
+  | 'none'
+  | 'enrollment'
+  | 'capture_reference'
+  | 'verify_first_punch';
+
+export function permissionSelfiePlan(input: {
+  selfieRequired: boolean;
+  hasEnrollment: boolean;
+  usedCount: number;
+}): PermissionSelfiePlan {
+  if (!input.selfieRequired) return 'none';
+  if (input.hasEnrollment) return 'enrollment';
+  return input.usedCount === 0 ? 'capture_reference' : 'verify_first_punch';
+}
+
 export function scanRoleFor(
   purpose: string,
   maxUses: number,

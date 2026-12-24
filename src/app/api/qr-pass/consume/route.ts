@@ -36,6 +36,7 @@ import { getDb } from '@/lib/tenant-db';
 import { createToken } from '@/lib/auth';
 import { compareSelfieToEnrollment, validateSelfieDataUrl, MATCH_MAX_DISTANCE } from '@/lib/selfie-face-match';
 import { parseQrPayload, hashToken, consumePredicateSql } from '@/lib/qr-pass';
+import { permissionSelfiePlan } from '@/lib/qr-pass-policy';
 import { scanRoleFor, validateSelfieDataUrlLight } from '@/lib/qr-pass-policy';
 
 export { OPTIONS };
@@ -84,8 +85,14 @@ export async function POST(request: Request) {
 
     if (prePass.selfieRequired && !isTempLogin) {
       if (prePass.purpose === 'short_permission') {
-        /* S1 — employee permission QR: compare vs the requester's
-         * approved enrollment (colleagues fail → no burn). */
+        /* S1 — employee permission QR (2026-12-24 re-do):
+         *  - requester HAS an approved enrollment → every punch compares the
+         *    selfie against that enrollment (colleagues fail → no burn);
+         *  - requester has NO enrolled face → the FIRST punch stores the
+         *    captured selfie as the pass reference, and the SECOND punch
+         *    validates against that first-punch selfie — the person who
+         *    punched out must be the person who punches back in, so shared
+         *    QRs still fail (the owner's selfie-fallback rule). */
         if (!selfieDataUrl) {
           await logScan(db, prePass.id, 'single', guardUser, null, null, 'rejected_no_selfie', body);
           return fail('Selfie verification required for this pass — capture the holder\'s selfie in the QR Scanner', 422);
@@ -98,18 +105,47 @@ export async function POST(request: Request) {
           orderBy: { createdAt: 'desc' },
           select: { frontImage: true, leftImage: true, rightImage: true },
         }).catch(() => null);
-        if (!enrollment) {
-          await logScan(db, prePass.id, 'single', guardUser, selfieDataUrl, null, 'rejected_no_enrollment', body);
-          return fail('The requester has no approved face training — they must complete the selfie setup before this pass works', 403);
-        }
-        const verdict = await compareSelfieToEnrollment(selfieDataUrl, enrollment);
-        selfieMatchDistance = verdict.distance;
-        if (!verdict.match) {
-          await logScan(db, prePass.id, 'single', guardUser, selfieDataUrl, verdict.distance, 'rejected_selfie_mismatch', body);
-          return fail(
-            `Selfie verification failed — the captured selfie does not match the pass holder (distance ${verdict.distance.toFixed(2)}, threshold ${MATCH_MAX_DISTANCE}). Shared QRs do NOT work. The holder must scan it themselves. Retake in good light.`,
-            422,
-          );
+        const plan = permissionSelfiePlan({
+          selfieRequired: true,
+          hasEnrollment: !!enrollment,
+          usedCount: prePass.usedCount || 0,
+        });
+        if (plan === 'enrollment') {
+          const verdict = await compareSelfieToEnrollment(selfieDataUrl, enrollment!);
+          selfieMatchDistance = verdict.distance;
+          if (!verdict.match) {
+            await logScan(db, prePass.id, 'single', guardUser, selfieDataUrl, verdict.distance, 'rejected_selfie_mismatch', body);
+            return fail(
+              `Selfie verification failed — the captured selfie does not match the pass holder (distance ${verdict.distance.toFixed(2)}, threshold ${MATCH_MAX_DISTANCE}). Shared QRs do NOT work. The holder must scan it themselves. Retake in good light.`,
+              422,
+            );
+          }
+        } else if (plan === 'capture_reference') {
+          // No enrolled face — FIRST punch: this selfie becomes the reference.
+          const check = validateSelfieDataUrl(selfieDataUrl);
+          if (!check.ok) {
+            return fail(`Selfie invalid: ${check.error}`, 422);
+          }
+          entrySelfieToStore = selfieDataUrl;
+        } else {
+          // No enrolled face — SECOND punch: compare against the first-punch selfie.
+          if (!prePass.entrySelfieUrl) {
+            await logScan(db, prePass.id, 'in', guardUser, selfieDataUrl, null, 'rejected_no_entry_selfie', body);
+            return fail('No first-punch selfie on file for this pass — the OUT scan must capture the reference selfie first', 409);
+          }
+          const verdict = await compareSelfieToEnrollment(selfieDataUrl, {
+            frontImage: prePass.entrySelfieUrl,
+            leftImage: prePass.entrySelfieUrl,
+            rightImage: prePass.entrySelfieUrl,
+          });
+          selfieMatchDistance = verdict.distance;
+          if (!verdict.match) {
+            await logScan(db, prePass.id, 'in', guardUser, selfieDataUrl, verdict.distance, 'rejected_selfie_mismatch', body);
+            return fail(
+              `Selfie verification failed — the captured selfie does not match the first-punch selfie (distance ${verdict.distance.toFixed(2)}, threshold ${MATCH_MAX_DISTANCE}). The person who punched OUT must punch back IN. Retake in good light.`,
+              422,
+            );
+          }
         }
       } else if (prePass.purpose === 'visitor_pass') {
         /* S2 — visitor QR: ENTRY captures the reference selfie; EXIT
@@ -236,7 +272,8 @@ export async function POST(request: Request) {
     const scanRole = scanRoleFor(result.purpose, result.maxUses, result.usedCount);
     const remaining = result.maxUses - result.usedCount;
 
-    // Visitor entry: persist the selfie reference now that the scan burned.
+    // Visitor entry / permission first punch: persist the selfie reference
+    // now that the scan burned.
     if (entrySelfieToStore) {
       await db.qrPass.update({
         where: { id: result.id },
@@ -249,13 +286,76 @@ export async function POST(request: Request) {
       ? `Visitor ${result.issuedTo || ''}`.trim()
       : result.issuedTo || 'Holder';
 
+    /* ── Reflect the punch in the TENANT ADMIN's records (2026-12-24 rule):
+     * an accepted employee permission punch (OUT at the gate / IN on return)
+     * writes a PunchEvent — the punch list — with the selfie proof attached,
+     * and mirrors the actual out/in times onto the source attendance request
+     * so the admin's request screen shows them (exactly like the legacy
+     * GP-… gate-scan flow). Visitor passes have no employee punch record. */
+    let punchMirrored = false;
+    if (result.purpose === 'short_permission' && result.subjectRef && (scanRole === 'out' || scanRole === 'in')) {
+      const punchType = scanRole === 'out' ? 'checkout' : 'checkin';
+      const now = new Date();
+      // The tenant's business timezone is IST — allocate the punch to the
+      // employee's LOCAL calendar day (same allocation rule as the punch
+      // module) so the punch list groups it with that working day.
+      const localDate = new Date(now.getTime() + 5.5 * 3600 * 1000);
+      localDate.setUTCHours(0, 0, 0, 0);
+      await db.punchEvent.create({
+        data: {
+          employeeId: result.subjectRef,
+          type: punchType,
+          date: localDate,
+          timestamp: now,
+          gpsLat: typeof body.lat === 'number' ? body.lat : null,
+          gpsLng: typeof body.lng === 'number' ? body.lng : null,
+          gpsAccuracy: null,
+          gpsLabel: 'QR Scanner (gate)',
+          method: 'qr',
+          notes: `Hourly permission QR — ${scanRole.toUpperCase()} at the gate`,
+          selfieData: selfieDataUrl,
+          selfieMatch: result.selfieRequired ? true : null,
+          selfieDistance: selfieMatchDistance,
+        },
+      } as any).then(() => { punchMirrored = true; }).catch((e: unknown) => {
+        console.error('[qr-pass consume] punch mirror failed', e);
+      });
+
+      // Mirror the actual out/in times onto the source attendance request
+      // (the admin's request detail shows Out:/In: like the GP-… flow).
+      if ((result as any).requestId && (result as any).sourceType === 'attendance_request') {
+        const srcReq = await db.attendanceRequest.findUnique({
+          where: { id: (result as any).requestId },
+          select: { payload: true },
+        }).catch(() => null);
+        const payload: Record<string, unknown> =
+          (srcReq && typeof srcReq.payload === 'object' && !Array.isArray(srcReq.payload) && srcReq.payload)
+            ? { ...(srcReq.payload as Record<string, unknown>) }
+            : {};
+        await db.attendanceRequest.update({
+          where: { id: (result as any).requestId },
+          data: {
+            payload: {
+              ...payload,
+              actualOutTime: scanRole === 'out' ? now.toISOString() : (payload.actualOutTime ?? null),
+              actualInTime: scanRole === 'in' ? now.toISOString() : (payload.actualInTime ?? null),
+            } as any,
+          },
+        }).catch((e: unknown) => console.error('[qr-pass consume] request mirror failed', e));
+      }
+    }
+
     const messages: Record<string, string> = {
       entry: 'ENTRY accepted — visitor selfie captured as the exit reference',
       exit: result.purpose === 'visitor_pass'
         ? 'EXIT accepted — visitor selfie matches the entry selfie'
         : 'IN scan accepted — pass complete',
-      out: 'OUT scan accepted — scan the same pass on return (IN)',
-      in: 'IN scan accepted — pass complete',
+      out: entrySelfieToStore && result.purpose === 'short_permission'
+        ? 'OUT accepted — selfie stored as the first-punch reference (no enrolled face) — the IN punch must be the same person'
+        : 'OUT scan accepted — scan the same pass on return (IN)',
+      in: result.purpose === 'short_permission' && selfieMatchDistance !== null
+        ? 'IN accepted — selfie matches the first-punch selfie — pass complete'
+        : 'IN scan accepted — pass complete',
       single: 'Pass accepted — single use consumed',
     };
     return ok({
@@ -271,6 +371,7 @@ export async function POST(request: Request) {
       usedCount: result.usedCount,
       maxUses: result.maxUses,
       expiresAt: result.expiresAt,
+      punchMirrored,
     });
   } catch (e: unknown) {
     console.error('[qr-pass consume]', e);

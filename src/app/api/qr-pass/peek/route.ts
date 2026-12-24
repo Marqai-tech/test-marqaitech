@@ -9,7 +9,7 @@
 import { requireUser, isAdminRole, parseBody, ok, fail, OPTIONS } from '@/lib/attendance-leave-api';
 import { getDb } from '@/lib/tenant-db';
 import { parseQrPayload, hashToken, TTL_POLICY } from '@/lib/qr-pass';
-import { scanRoleFor } from '@/lib/qr-pass-policy';
+import { scanRoleFor, permissionSelfiePlan, type PermissionSelfiePlan } from '@/lib/qr-pass-policy';
 
 export { OPTIONS };
 
@@ -33,6 +33,22 @@ export async function POST(request: Request) {
     const pass = await db.qrPass.findUnique({ where: { tokenHash: hashToken(rawToken) } });
     if (!pass) return fail('Unknown token', 404);
 
+    // Employee permission QRs: which selfie path applies to the NEXT punch?
+    // (enrolled face → verify against enrollment; no enrolled face → the
+    // first punch stores the reference selfie, the second verifies vs it)
+    let selfiePlan: PermissionSelfiePlan | null = null;
+    if (pass.selfieRequired && pass.purpose === 'short_permission') {
+      const enrollment = await db.selfieEnrollment.findFirst({
+        where: { employeeId: pass.subjectRef || '', status: 'approved' },
+        select: { id: true },
+      }).catch(() => null);
+      selfiePlan = permissionSelfiePlan({
+        selfieRequired: true,
+        hasEnrollment: !!enrollment,
+        usedCount: pass.usedCount,
+      });
+    }
+
     // null expiresAt = no time limit — the pass only dies when its punches
     // are used up (OUT + IN / entry + exit).
     const expired = !!pass.expiresAt && Date.now() > new Date(pass.expiresAt).getTime();
@@ -54,11 +70,14 @@ export async function POST(request: Request) {
       selfieRequired: !!pass.selfieRequired,
       nextScanRole: nextRole,
       // entry (first) scan of a selfie-proof visitor pass captures the reference selfie
-      selfieMode: pass.selfieRequired && pass.purpose === 'visitor_pass' && pass.usedCount === 0
+      selfieMode: selfiePlan === 'capture_reference'
         ? 'capture_reference'
-        : pass.selfieRequired
-          ? 'verify'
-          : null,
+        : pass.selfieRequired && pass.purpose === 'visitor_pass' && pass.usedCount === 0
+          ? 'capture_reference'
+          : pass.selfieRequired
+            ? 'verify'
+            : null,
+      selfiePlan,
     });
   } catch (e: unknown) {
     return fail(e instanceof Error ? e.message : 'Peek failed', 500);

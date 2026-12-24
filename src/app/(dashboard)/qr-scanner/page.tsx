@@ -37,6 +37,7 @@ function getAuthHeaders() {
 interface PeekInfo {
   id?: string; holder?: string; purpose?: string; selfieRequired?: boolean;
   selfieMode?: 'capture_reference' | 'verify' | null;
+  selfiePlan?: 'none' | 'enrollment' | 'capture_reference' | 'verify_first_punch' | null;
   nextScanRole?: string; scansLeft?: number; usedCount?: number; maxUses?: number;
   expiresSoon?: boolean; visitorName?: string | null;
 }
@@ -224,9 +225,15 @@ export default function QrScannerPage() {
     selfieStreamRef.current?.getTracks().forEach(t => t.stop());
   }, [stopQrCamera]);
 
-  const selfieHint = peek?.selfieMode === 'capture_reference'
+  const selfieHint = peek?.purpose === 'visitor_pass' || peek?.selfieMode === 'capture_reference'
     ? 'Capture the VISITOR\'S face — it becomes the reference checked at their exit.'
-    : 'Capture the holder\'s face for verification.';
+    : peek?.selfiePlan === 'capture_reference'
+      ? 'No enrolled face on file — capture the holder\'s face: it becomes the reference checked on their return punch.'
+      : peek?.selfiePlan === 'verify_first_punch'
+        ? 'Capture the holder\'s face — it is verified against the selfie captured at their first punch.'
+        : peek?.selfiePlan === 'enrollment'
+          ? 'Capture the holder\'s face — it is verified against their enrolled face.'
+          : 'Capture the holder\'s face for verification.';
 
   return (
     <div className="max-w-2xl mx-auto">
@@ -277,25 +284,31 @@ export default function QrScannerPage() {
         </div>
       </div>
 
-      {/* Peek card — what this pass requires */}
-      {peek && !selfieOn && (
+      {/* Peek card — the QR was scanned and VALIDATED server-side. Stays
+          visible through the selfie step (2026-12-24 re-do: the guard must
+          see the pass info BEFORE capturing the selfie, not jump blind
+          into selfie validation). */}
+      {peek && (
         <div className="rounded-2xl border border-violet-200 bg-violet-50 p-4 mb-4">
           <span className="flex items-center gap-2 text-sm font-bold text-violet-800">
-            <FiUser className="w-4 h-4" /> {peek.holder}
+            <FiCheckCircle className="w-4 h-4 text-emerald-500" /> QR validated — {peek.holder}
           </span>
           <p className="text-xs text-violet-700 mt-1">
-            Purpose {peek.purpose} · next scan: <b>{peek.nextScanRole}</b> · {peek.scansLeft} scan(s) left
-            {peek.selfieRequired ? ' · selfie verification required' : ''}
+            Purpose {peek.purpose} · punch <b>{Math.min((peek.usedCount ?? 0) + 1, peek.maxUses ?? 1)} of {peek.maxUses}</b> ({peek.nextScanRole})
+            {' '}· {peek.scansLeft} scan(s) left after this
+            {peek.selfieRequired ? ` · selfie step required (${peek.nextScanRole} punch)` : ''}
           </p>
         </div>
       )}
 
-      {/* Selfie stage */}
+      {/* Selfie stage — shown UNDER the validated pass card */}
       {selfieOn && (
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 mb-4">
           <span className="flex items-center gap-2 text-sm font-bold text-amber-800">
-            <FiAlertTriangle className="w-4 h-4" /> Selfie required — {selfieHint}
+            <FiAlertTriangle className="w-4 h-4" /> Selfie step — {peek?.holder || 'holder'}
+            {' '}· {peek?.nextScanRole} punch ({Math.min((peek?.usedCount ?? 0) + 1, peek?.maxUses ?? 1)}/{peek?.maxUses ?? 1})
           </span>
+          <p className="text-xs text-amber-700 mt-1">{selfieHint}</p>
           <div className="mt-3 grid place-items-center">
             <video
               ref={selfieVideoRef}
