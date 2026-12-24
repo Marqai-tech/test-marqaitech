@@ -303,7 +303,7 @@ export default function PromotionPage() {
     Array.from(new Set([fBranch, ...companyBranches].filter(Boolean))),
   [companyBranches, fBranch]);
 
-  const managerOptions = useMemo(() => Array.from(new Set([fMgr, ...managers]).filter(Boolean)), [managers, fMgr]);
+  const managerOptions = useMemo(() => Array.from(new Set([fMgr, ...managers].filter(Boolean))), [managers, fMgr]);
 
   const currentCtc = emp?.salary || 0;
   const newCtc = currentCtc * (1 + pct / 100);
