@@ -228,56 +228,69 @@ export const navSections: NavSection[] = [
       { label: 'Settings', key: 'settings', icon: <FiSettings className="w-4 h-4" />, isNew: true },
     ],
     items: [
-      // ── My Profile (available to all roles — self-service) ──
-      { label: 'My Profile', href: '/my-profile', icon: <FiUser className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
-
-      // ── Employee Dashboard ──
+      // ── Overview (BUG-EMP-003 / BUG-ESS-001 — Dashboard first, then My Profile) ──
+      { label: 'Overview', href: '#overview-divider', icon: <FiGrid className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'], isDivider: true },
       { label: 'Employee Dashboard', href: '/employees/dashboard', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Employee Dashboard', href: '/dashboards/employee', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee', 'manager'] },
+      { label: 'My Profile', href: '/my-profile', icon: <FiUser className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
 
-      // ── Employee Management ──
-      { label: 'Employee Management', href: '#emp-mgmt-divider', icon: <FiUsers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
-      { label: 'Employee List', href: '/employees', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      { label: 'Manager List', href: '/employees/management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      { label: 'Employee Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
-      // BUG_480 — employees get their own requests page (the /employees one is a reviewer queue)
-      { label: 'My Update Requests', href: '/my-profile/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee'] },
-      { label: 'Employee Audit Log', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
-      { label: 'Resignation Management', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
-
-      // ── Lifecycle ──
-      { label: 'Lifecycle', href: '#lifecycle-divider', icon: <FiRefreshCw className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
+      // ── Employee Lifecycle (BUG-EMP-001 — business workflow order) ──
+      { label: 'Employee Lifecycle', href: '#lifecycle-divider', icon: <FiRefreshCw className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'], isDivider: true },
       { label: 'Add Employee', href: '/employees/add', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
-      { label: 'New Joiners & Invites', href: '/employees/joiners', icon: <FiMail className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
-      { label: 'Onboarding Tracker (HR Verifies)', href: '/employees/onboarding-tracker', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'], isNew: true },
+      { label: 'New Joiners & Invitations', href: '/employees/joiners', icon: <FiMail className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isNew: true },
+      // BUG-EMP-001 — 'Onboarding Tracker (HR Verifies)' renamed to 'Onboarding'
+      { label: 'Onboarding', href: '/employees/onboarding-tracker', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'], isNew: true },
+      { label: 'Employee List', href: '/employees', icon: <FiUsers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
       { label: 'Probation Management', href: '/employees/probation', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
-      // BUG_485 — Notice Period Tracker for employees serving notice
-      { label: 'Notice Period Tracker', href: '/employees/notice-period', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
-      { label: 'Employee Transfer', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Employee Transfers', href: '/employees/transfer', icon: <FiRefreshCw className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      // Promotion — propose a promotion, route it for approval, issue the letter
+      { label: 'Promotion', href: '/employees/promotion', icon: <FiTrendingUp className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'], isNew: true },
+      { label: 'Employee Rejoining', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      // BUG-EMP-001 — 'Notice Period Tracker' renamed to 'Notice Period'
+      { label: 'Notice Period', href: '/employees/notice-period', icon: <FiClock className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
+      // BUG-EMP-004 — Resignation moved into Employee Lifecycle, after Notice Period, renamed 'Resignations'
+      { label: 'Resignations', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'] },
+      { label: 'Employee Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       // Growth Path History — every step of an employee's journey (roles, levels, moves, pay, recognition)
       { label: 'Growth Path History', href: '/employees/growth-path', icon: <FiTrendingUp className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'], isNew: true },
-      { label: 'Employee Termination', href: '/employees/termination', icon: <FiAlertCircle className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
-      { label: 'Employee Rejoining', href: '/employees/rejoin', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
 
-      // ── Structure ──
-      { label: 'Structure', href: '#structure-divider', icon: <FiLayers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
+      // ── Employee Management (BUG-EMP-002 — HR/Admin-only queues live here) ──
+      { label: 'Employee Management', href: '#emp-mgmt-divider', icon: <FiUsers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager'], isDivider: true },
+      { label: 'Manager List', href: '/employees/management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+      // BUG-EMP-002 — 'Employee Update Requests' renamed 'Profile Update Requests' and restricted to HR/Admin
+      { label: 'Profile Update Requests', href: '/employees/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'] },
+      // BUG-EMP-002 — 'Employee Audit Log' renamed 'Employee Activity Log' and restricted to HR/Admin
+      { label: 'Employee Activity Log', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'] },
+
+      // ── Organization Structure ──
+      { label: 'Organization Structure', href: '#structure-divider', icon: <FiLayers className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
       { label: 'Organization Chart', href: '/org-chart', icon: <FiLayers className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
 
       // ── Approvals ──
       { label: 'Approvals', href: '#approvals-divider', icon: <FiCheckSquare className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'], isDivider: true },
       { label: 'My Approvals', href: '/employees/my-approvals', icon: <FiInbox className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'manager', 'employee'] },
-      { label: 'Proxy Management', href: '/employees/proxy-management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'] },
+      // BUG-EMP-001 — 'Proxy Management' renamed 'Proxy Approvals'
+      { label: 'Proxy Approvals', href: '/employees/proxy-management', icon: <FiUserCheck className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin'] },
 
       // ── Settings ──
       { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'], isDivider: true },
       { label: 'Employee Settings', href: '/employees/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Employee Configuration', href: '/employees/configuration', icon: <FiSliders className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
       { label: 'Bulk Employee Import', href: '/employees/bulk-import', icon: <FiUpload className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
-      { label: 'Approval Workflow Settings', href: '/employees/approval-config', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
+      { label: 'Approval Workflow', href: '/employees/approval-config', icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin'] },
 
       // ── Reports ──
       { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'], isDivider: true },
       { label: 'Employee Reports', href: '/employees/reports', icon: <FiBarChart2 className="w-4 h-4" />, moduleKey: 'employees', roles: ['super_admin', 'tenant_admin', 'admin', 'manager'] },
+
+      // ── ESS: My Requests (BUG-ESS-002/003 — employee-specific views with ESS naming) ──
+      { label: 'My Requests', href: '#my-requests-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'employees', roles: ['employee'], isDivider: true },
+      // BUG_480 — employees get their own requests page (the /employees one is a reviewer queue)
+      { label: 'My Update Requests', href: '/my-profile/update-requests', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee'] },
+      // BUG-ESS-003 — employees submit & track their OWN resignation (page is role-aware)
+      { label: 'My Resignation', href: '/employees/resignation', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee'] },
+      // BUG-ESS-002 — employee-specific activity history (server scopes to own record)
+      { label: 'My Activity', href: '/employees/edit-log', icon: <FiList className="w-4 h-4" />, moduleKey: 'employees', roles: ['employee'] },
     ],
   },
 

@@ -318,6 +318,39 @@ export async function GET(request: Request) {
       ...params,
     ) as Array<Record<string, unknown>>;
 
+    // Recently promoted — employees whose latest APPROVED Promotion is most
+    // recent (drives the picker's default "5 recently promoted" view).
+    type RecentPromoRow = Record<string, unknown>;
+    let recentlyPromoted: RecentPromoRow[] = [];
+    try {
+      const promoRows = await db.$queryRawUnsafe(
+        `SELECT DISTINCT ON (p."employeeId")
+                p."employeeId", p."effectiveDate"
+         FROM "Promotion" p
+         WHERE p."status" = 'approved'
+         ORDER BY p."employeeId", p."effectiveDate" DESC`,
+      ) as Array<{ employeeId: string; effectiveDate: Date | string }>;
+      if (promoRows.length) {
+        const byId = new Map(rows.map((e) => [str(e.id), e]));
+        const ordered = promoRows
+          .map((p) => ({ emp: byId.get(str(p.employeeId)), at: iso(p.effectiveDate) }))
+          .filter((x): x is { emp: Record<string, unknown>; at: string } => Boolean(x.emp) && Boolean(x.at))
+          .sort((a, b) => (a.at < b.at ? 1 : -1))
+          .slice(0, 8);
+        recentlyPromoted = ordered.map(({ emp: e, at }) => ({
+          id: str(e.id),
+          code: str(e.code) || '—',
+          name: `${str(e.firstName)} ${str(e.lastName)}`.trim() || 'Unknown',
+          department: str(e.department) || '—',
+          designation: str(e.designation) || '—',
+          dateOfJoining: iso(e.dateOfJoining),
+          salary: Number(e.salary) > 0 ? Number(e.salary) : null,
+          status: str(e.status),
+          lastPromotionDate: at,
+        }));
+      }
+    } catch { /* Promotion table unavailable in this tenant DB */ }
+
     return NextResponse.json(
       {
         employees: (rows || []).map((e) => ({
@@ -330,6 +363,7 @@ export async function GET(request: Request) {
           salary: Number(e.salary) > 0 ? Number(e.salary) : null,
           status: str(e.status),
         })),
+        recentlyPromoted,
       },
       { headers: corsHeaders() },
     );

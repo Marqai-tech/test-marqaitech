@@ -67,6 +67,12 @@ interface EmpSummary {
   status: string;
 }
 
+/** Employees whose latest APPROVED promotion is most recent — powers the
+ * default "5 recently promoted" picker view. */
+interface RecentPromoted extends EmpSummary {
+  lastPromotionDate: string | null;
+}
+
 interface RecognitionRow {
   date: string;
   type: string;
@@ -363,6 +369,7 @@ export default function GrowthPathHistoryPage() {
   const allowed = ALLOWED_ROLES.includes(userRole);
 
   const [emps, setEmps] = useState<EmpSummary[]>([]);
+  const [recentPromoted, setRecentPromoted] = useState<RecentPromoted[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [selId, setSelId] = useState('');
@@ -387,6 +394,7 @@ export default function GrowthPathHistoryPage() {
         ? (data.employees as EmpSummary[])
         : [];
       setEmps(list);
+      setRecentPromoted(Array.isArray(data.recentlyPromoted) ? (data.recentlyPromoted as RecentPromoted[]) : []);
     } catch (err) {
       console.error('[GrowthPath] list fetch failed:', err);
       setListError(err instanceof Error ? err.message : 'Failed to load employees');
@@ -428,10 +436,11 @@ export default function GrowthPathHistoryPage() {
   }, [allowed, fetchList]);
 
   // Render-time selection fallback (no effect needed): unknown/absent selId
-  // resolves to the first employee so the page is never stuck without a pick.
+  // resolves to the first recently-promoted employee (matching the default
+  // picker view), else the first employee, so the page never sits without a pick.
   const sel = useMemo(
-    () => emps.find((e) => e.id === selId) || emps[0] || null,
-    [emps, selId],
+    () => emps.find((e) => e.id === selId) || recentPromoted[0] || emps[0] || null,
+    [emps, recentPromoted, selId],
   );
 
   useEffect(() => {
@@ -447,13 +456,17 @@ export default function GrowthPathHistoryPage() {
     return buildJourney(detail.events, now);
   }, [detail]);
 
-  /* ── Picker search ── */
+  /* ── Picker — by default only the 5 most recently promoted employees;
+     typing a search expands to everyone who matches. ── */
+  const searching = query.trim().length > 0;
   const pickList = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return emps;
+    if (!q) {
+      return recentPromoted.length ? recentPromoted.slice(0, 5) : emps.slice(0, 5);
+    }
     return emps.filter((e) =>
       [e.name, e.code, e.department, e.designation].some((v) => v.toLowerCase().includes(q)));
-  }, [emps, query]);
+  }, [emps, recentPromoted, query]);
 
   /* ── Journey filter chips (only types that actually exist) ── */
   const filterTypes = useMemo(() => {
@@ -587,14 +600,20 @@ export default function GrowthPathHistoryPage() {
         }
       />
 
-      {/* ── Employee picker strip ── */}
-      <div style={{ marginBottom: 12 }}>
+      {/* ── Employee picker strip — default: 5 recently promoted ── */}
+      <div style={{ marginBottom: 12, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
         <SearchBox
           value={query}
           onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
           placeholder={`Search ${emps.length} employees by name, ID, department…`}
           w={340}
         />
+        {!searching && recentPromoted.length > 0 && (
+          <span className="gp-hint">
+            <Icon name="trend" size={12} />
+            Showing {Math.min(5, recentPromoted.length)} recently promoted — search to see everyone
+          </span>
+        )}
       </div>
       <div className="gp-pick">
         {pickList.map((p) => (
@@ -859,6 +878,7 @@ export default function GrowthPathHistoryPage() {
         .lv-r.now .lv-bar i { background: var(--g); }
         .lv-r.now > span { color: var(--g); font-weight: 700; }
         .lv-r.none { opacity: .45; }
+        .gp-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--mu); background: var(--gbg); border: 1px solid var(--gbd); border-radius: 12px; padding: 3px 10px; }
         @media (max-width: 900px) {
           .gp-hero { grid-template-columns: 1fr; }
           .gp-id { border-right: 0; border-bottom: 1px solid #ffffff12; }

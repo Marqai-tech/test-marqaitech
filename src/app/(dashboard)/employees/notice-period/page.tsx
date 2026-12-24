@@ -962,6 +962,10 @@ export default function NoticePeriodTrackerPage() {
       <style>{`
         .nt-row { cursor: pointer; transition: background .15s; }
         .nt-sel { background: #f2f9f5; box-shadow: inset 3px 0 0 #16a34a; }
+        /* BUG-EMP-005 — the three nt-lbl labels (start / served / LWD) collided
+           into one string at narrow widths; wrap them instead. */
+        .nt-lbl { flex-wrap: wrap; gap: 2px 10px; }
+        .nt-lbl span { white-space: nowrap; }
         /* ── Exit clearance editor (ported from the 3Boxes reference) ── */
         .clr-top { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 8px; }
         .clr-top b { font-size: 22px; font-weight: 700; }

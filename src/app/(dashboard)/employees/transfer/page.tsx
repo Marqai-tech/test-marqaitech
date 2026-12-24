@@ -1,6 +1,7 @@
 'use client';
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (same pattern as the other employees module pages) */
 import { useState, useEffect, useMemo } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
   Section, Radio, Check, Timeline, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
@@ -58,6 +59,10 @@ const statusTone = (t: any) => {
 export default function TransferPage() {
   const [type, setType] = useState('Inter-branch');
   const [selectedEmpOpt, setSelectedEmpOpt] = useState('');
+  // BUG-EMP-004 (UX flow) — picking "Promotion with transfer" hands the
+  // proposal over to the dedicated Promotion module, preloaded with the
+  // selected employee, instead of duplicating the promotion form here.
+  const router = useRouter();
   const [rp, setRp] = useState<any>({});
   const [transfers, setTransfers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -409,8 +414,23 @@ export default function TransferPage() {
             <Field label="Select Employee" req span={2}>
               <Select options={empOptions} value={selectedEmpOpt} onChange={(e: any) => setSelectedEmpOpt(e.target.value)} placeholder="Select employee" />
             </Field>
-            <Field label="Transfer Type" req hint={isPromotion ? 'Promotion form — details are applied to the employee record on submit' : undefined}>
-              <Select options={TRANSFER_TYPES} value={type} onChange={(e: any) => setType(e.target.value)} />
+            <Field label="Transfer Type" req hint={isPromotion ? 'Opens the Promotion page with this employee preloaded' : undefined}>
+              <Select
+                options={TRANSFER_TYPES}
+                value={type}
+                onChange={(e: any) => {
+                  const v = String(e?.target?.value ?? e ?? '');
+                  if (v === 'Promotion with transfer') {
+                    if (!selectedEmp?.id) {
+                      toast('Select the employee first — then choose “Promotion with transfer”', 'red');
+                      return;
+                    }
+                    router.push(`/employees/promotion?employeeId=${encodeURIComponent(String(selectedEmp.id))}&type=${encodeURIComponent('Promotion with transfer')}`);
+                    return;
+                  }
+                  setType(v);
+                }}
+              />
             </Field>
           </Grid></Section>
 
