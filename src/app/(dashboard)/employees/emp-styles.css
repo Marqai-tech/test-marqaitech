@@ -652,6 +652,14 @@ fieldset.xf.off .inp,fieldset.xf.off .locked{background:#f3f5f4}
   .lc-hero .lc-bigbadge{margin-left:0}
   .lc-tier{grid-template-columns:50px 1fr;grid-template-rows:auto auto}
   .lc-tier>span:last-child{grid-column:1/-1}
+  /* Mobile (Company Mapping / Add Employee responsiveness): .cols-2-1 keeps a
+     fixed 340px sidebar column on phones, leaving minmax(0,1fr) ≈ 10px for the
+     whole form column — every card collapsed to 10px wide. Stack the layout
+     and the inline repeat(N,…) form grids to a single column instead
+     (!important beats the Grid component's inline gridTemplateColumns). */
+  .cols-2-1{grid-template-columns:minmax(0,1fr)}
+  .cols-split{grid-template-columns:minmax(0,1fr)}
+  .fgrid{grid-template-columns:minmax(0,1fr)!important}
 }
 
 /* ─── Profile photo picker (2026-12-18) — shared by emp-ui ProfileAvatar ─── */
