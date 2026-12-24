@@ -11163,20 +11163,58 @@ model GOActivityLog {
 model QrPass {
   id          String    @id @default(cuid())
   tokenHash   String    @unique // SHA-256 hex of the raw token (raw token only lives in the QR image)
-  purpose     String    // gate_pass | short_permission | temp_login
-  subjectRef  String?   // employeeId / gatepass requestId / permission requestId
+  purpose     String    // gate_pass | short_permission | temp_login | visitor_pass
+  subjectRef  String?   // employeeId of the requester (who sees/extends the pass)
+  requestId   String?   // AttendanceRequest.id this pass was issued for (hourly permission / visitor gate pass)
+  visitorName String?   // visitor_pass: the individual visitor this QR belongs to
   issuedBy    String?   // issuing user id (HR/security/admin)
   issuedTo    String?   // display name of the holder for the guard console
   branchId    String?   // branch scope the guard console validates against
-  maxUses     Int       @default(1) // gate_pass = 2 (OUT + IN); others 1
+  maxUses     Int       @default(1) // gate_pass/visitor_pass/permission = 2 (entry + exit); others 1
   usedCount   Int       @default(0)
   expiresAt   DateTime
   lastUsedAt  DateTime?
   revokedAt   DateTime?
+  // S1: selfie mandatory on every scan of this pass (anti pass-sharing)
+  selfieRequired Boolean   @default(false)
+  // S2: visitor selfie proof — captured at ENTRY, compared at EXIT
+  entrySelfieUrl String?
+  entrySelfieAt DateTime?
+  // S2: extension request → admin review
+  extensionRequestedAt DateTime?
+  extensionRequestedBy String?
+  extensionReason     String?
+  extensionMinutes    Int?
+  extensionStatus     String? // pending | approved | rejected
+  extensionReviewedAt DateTime?
+  extensionReviewedBy String?
   notes       String?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  scans       QrPassScan[]
+
   @@index([purpose, expiresAt])
   @@index([subjectRef])
+  @@index([requestId])
+}
+
+// One row per physical scan at the gate (audit trail for the QR SCANNER
+// module: who scanned, selfie proof, match distance, verdict).
+model QrPassScan {
+  id          String   @id @default(cuid())
+  qrPassId    String
+  qrPass      QrPass   @relation(fields: [qrPassId], references: [id], onDelete: Cascade)
+  scanRole    String   // entry | exit | out | in | single
+  byUserId    String?  // the gate security user on the QR SCANNER module
+  byName      String?
+  selfieUrl   String?  // captured selfie proof (data URL, ≤1MB) — visitor entry reference / evidence
+  selfieMatchDistance Float? // dHash distance when compared against a reference
+  verdict     String   // accepted | rejected_selfie_mismatch | rejected_no_selfie | rejected_expired | rejected_revoked | rejected_fully_used | rejected_unknown
+  lat         Float?
+  lng         Float?
+  createdAt   DateTime @default(now())
+
+  @@index([qrPassId])
+  @@index([createdAt])
 }

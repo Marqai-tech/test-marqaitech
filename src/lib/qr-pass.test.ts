@@ -72,6 +72,16 @@ test('TTL_POLICY: the three R&D workflows exist with correct constraints', () =>
     'gate pass lives longer than a short permission');
 });
 
+test('TTL_POLICY: visitor_pass — 2 scans (entry selfie + exit compare)', () => {
+  assert.equal(TTL_POLICY.visitor_pass.maxUses, 2, 'entry + exit = 2 scans');
+  assert.ok(TTL_POLICY.visitor_pass.ttlSeconds >= 3600, 'at least an hour of validity by default');
+  // admin-chosen validity wins within sane bounds
+  const custom = ttlSecondsFor('visitor_pass', { durationMinutes: 30 });
+  assert.equal(custom, 30 * 60);
+  const capped = ttlSecondsFor('visitor_pass', { durationMinutes: 24 * 60 });
+  assert.ok(capped <= 12 * 3600, 'validity capped at 12 h');
+});
+
 test('ttlSecondsFor: gate pass uses requested duration, temp login bounded', () => {
   const gp = ttlSecondsFor('gate_pass', { durationMinutes: 180 });
   assert.equal(gp, 180 * 60);

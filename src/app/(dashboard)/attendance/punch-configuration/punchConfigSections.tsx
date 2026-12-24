@@ -1050,3 +1050,165 @@ export function FenceMatrix() {
     </div>
   );
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * SECTION 5 — QR Pass Policies (owner's scenarios 2026-12-24)
+ *   • Which punch channel validates an approved hourly permission
+ *     (selfie / biometric / web / QR).
+ *   • When QR: selfie MANDATORY toggle — a shared QR still fails the
+ *     colleague's face verification (anti pass-sharing loophole).
+ *   • Visitor gate passes: selfie proof (entry selfie captured, compared
+ *     at exit) + default QR validity in minutes.
+ * LIVES at /attendance/punch-configuration/qr-policies (tenant-admin only)
+ * via ../qr-policies. Persisted through /api/attendance/punch-config.
+ * ═══════════════════════════════════════════════════════════════════════ */
+type QrPolicyConfig = {
+  permissionPunchType?: 'selfie' | 'biometric' | 'web' | 'qr';
+  permissionQrSelfieMandatory?: boolean;
+  visitorSelfieProof?: boolean;
+  visitorQrDefaultMinutes?: number;
+};
+
+const PUNCH_TYPE_OPTIONS: { key: NonNullable<QrPolicyConfig['permissionPunchType']>; title: string; desc: string }[] = [
+  { key: 'selfie', title: 'Selfie', desc: 'The employee self-punches with a verified selfie' },
+  { key: 'biometric', title: 'Biometric', desc: 'Fingerprint / face terminal at the office' },
+  { key: 'web', title: 'Web', desc: 'Browser punch from the office network' },
+  { key: 'qr', title: 'QR', desc: 'Admin issues a gate QR pass beside the approved request' },
+];
+
+export function QrPolicyCards() {
+  const [cfg, setCfg] = useState<QrPolicyConfig | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/attendance/punch-config', { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setCfg({
+          permissionPunchType: data.config?.permissionPunchType || 'web',
+          permissionQrSelfieMandatory: !!data.config?.permissionQrSelfieMandatory,
+          visitorSelfieProof: data.config?.visitorSelfieProof !== false,
+          visitorQrDefaultMinutes: Number(data.config?.visitorQrDefaultMinutes) || 240,
+        });
+      }
+    } catch { /* defaults are fine */ }
+    setLoaded(true);
+  }, []);
+  useEffect(() => { load() }, [load]);
+
+  const set = <K extends keyof QrPolicyConfig>(key: K, value: QrPolicyConfig[K]) =>
+    setCfg(c => (c ? { ...c, [key]: value } : c));
+
+  const save = async () => {
+    if (!cfg) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/attendance/punch-config', {
+        method: 'PATCH', headers: authHeaders(), body: JSON.stringify(cfg),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.config) {
+        setCfg({
+          permissionPunchType: data.config.permissionPunchType,
+          permissionQrSelfieMandatory: !!data.config.permissionQrSelfieMandatory,
+          visitorSelfieProof: data.config.visitorSelfieProof !== false,
+          visitorQrDefaultMinutes: Number(data.config.visitorQrDefaultMinutes) || 240,
+        });
+      }
+      toast.success(res.ok ? 'QR pass policies saved' : String(data.error || 'Save failed').slice(0, 140));
+    } catch { toast.error('Save failed'); } finally { setSaving(false); }
+  };
+
+  if (!loaded || !cfg) {
+    return <div className="thb-card p-6 text-sm text-slate-400">Loading QR pass policies…</div>;
+  }
+
+  const permIsQr = cfg.permissionPunchType === 'qr';
+
+  return (
+    <div className="space-y-4">
+      {/* Policy 1 — hourly permission validation channel */}
+      <div className="thb-card p-5">
+        <h3 className="text-sm font-bold text-thb-text-primary mb-1">Hourly permission — gate validation</h3>
+        <p className="text-xs text-thb-text-muted mb-3">
+          When an hourly permission is approved, this is the punch that validates it at the gate.
+          Choose <b>QR</b> to issue a QR pass beside the approved request.
+        </p>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+          {PUNCH_TYPE_OPTIONS.map(o => (
+            <button key={o.key} type="button" onClick={() => set('permissionPunchType', o.key)}
+              className={`p-3 rounded-xl border-2 text-left transition-all ${
+                cfg.permissionPunchType === o.key
+                  ? 'border-violet-400 bg-violet-50 shadow-sm'
+                  : 'border-slate-200 bg-white hover:border-violet-200'}`}
+              aria-pressed={cfg.permissionPunchType === o.key}>
+              <span className="block text-sm font-bold text-thb-text-primary">{o.title}</span>
+              <span className="block text-[10.5px] text-thb-text-muted mt-0.5 leading-snug">{o.desc}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* Anti pass-sharing toggle — only meaningful when QR is chosen */}
+        <label className={`mt-3 flex items-start gap-2.5 p-3 rounded-xl border-2 transition-all ${
+          permIsQr ? 'border-amber-200 bg-amber-50' : 'border-slate-200 bg-slate-50 opacity-60'}`}>
+          <input
+            type="checkbox" checked={!!cfg.permissionQrSelfieMandatory} disabled={!permIsQr}
+            onChange={e => set('permissionQrSelfieMandatory', e.target.checked)}
+            className="mt-0.5 w-4 h-4 accent-amber-600"
+          />
+          <span>
+            <span className="block text-xs font-bold text-thb-text-primary">Selfie mandatory on permission QR scans</span>
+            <span className="block text-[10.5px] text-thb-text-muted mt-0.5 leading-snug">
+              Closes the sharing loophole: an employee who forwards the QR to a colleague still fails
+              the face verification at the gate — every scan is checked against the requester&apos;s
+              enrolled face.
+            </span>
+          </span>
+        </label>
+      </div>
+
+      {/* Policy 2 — visitor gate pass selfie proof */}
+      <div className="thb-card p-5">
+        <h3 className="text-sm font-bold text-thb-text-primary mb-1">Visitor gate passes</h3>
+        <p className="text-xs text-thb-text-muted mb-3">
+          Visitor QRs are generated per visitor beside the approved gate pass request, with an
+          optional time validity set at issue.
+        </p>
+        <label className="flex items-start gap-2.5 p-3 rounded-xl border-2 border-emerald-200 bg-emerald-50">
+          <input
+            type="checkbox" checked={cfg.visitorSelfieProof !== false}
+            onChange={e => set('visitorSelfieProof', e.target.checked)}
+            className="mt-0.5 w-4 h-4 accent-emerald-600"
+          />
+          <span>
+            <span className="block text-xs font-bold text-thb-text-primary">Selfie proof on visitor QRs</span>
+            <span className="block text-[10.5px] text-thb-text-muted mt-0.5 leading-snug">
+              The visitor&apos;s selfie is captured at ENTRY and stored on their QR; the EXIT scan
+              compares a fresh selfie against it — a different person cannot walk out with the pass.
+              Mismatch → retry.
+            </span>
+          </span>
+        </label>
+        <div className="mt-3">
+          <label className="text-xs font-semibold text-slate-500">Default QR validity when the admin leaves it optional (minutes)</label>
+          <input
+            type="number" min="15" max="720" value={cfg.visitorQrDefaultMinutes || 240}
+            onChange={e => set('visitorQrDefaultMinutes', Math.max(15, Math.min(720, Number(e.target.value) || 240)))}
+            className="mt-1 w-40 px-3 py-2 border border-thb-border rounded-lg text-sm font-mono"
+          />
+        </div>
+      </div>
+
+      {/* Save */}
+      <div className="flex justify-end gap-2">
+        <button onClick={load} className="px-4 py-2 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50">Reload</button>
+        <button onClick={save} disabled={saving}
+          className="px-5 py-2 rounded-lg bg-violet-600 text-white text-xs font-bold hover:bg-violet-700 disabled:opacity-50">
+          {saving ? 'Saving…' : 'Save QR Policies'}
+        </button>
+      </div>
+    </div>
+  );
+}

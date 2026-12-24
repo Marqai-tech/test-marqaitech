@@ -57,6 +57,8 @@ export async function GET(request: Request) {
     } else if (q.subjectRef) {
       where.subjectRef = q.subjectRef;
     }
+    if (q.requestId) where.requestId = q.requestId;
+    if (q.extensionPending === '1') where.extensionStatus = 'pending';
     if (q.active === '1') {
       where.revokedAt = null;
       where.expiresAt = { gt: new Date() };
@@ -70,6 +72,10 @@ export async function GET(request: Request) {
         id: true, purpose: true, subjectRef: true, issuedTo: true, branchId: true,
         maxUses: true, usedCount: true, expiresAt: true, lastUsedAt: true,
         revokedAt: true, notes: true, createdAt: true,
+        requestId: true, visitorName: true, selfieRequired: true,
+        entrySelfieAt: true,
+        extensionStatus: true, extensionReason: true, extensionRequestedAt: true, extensionMinutes: true,
+        scans: { orderBy: { createdAt: 'desc' }, take: 10, select: { id: true, scanRole: true, verdict: true, byName: true, createdAt: true } },
         // tokenHash never leaves the server; the raw token is only shown
         // once at issue time (and on temp-login auto-refresh).
       },

@@ -76,6 +76,7 @@ const C: Record<string, string> = {
   external:     'from-teal-500 to-teal-600',
   marketplace:  'from-rose-500 to-pink-600',
   support:      'from-yellow-500 to-orange-600',
+  qrscanner:    'from-violet-500 to-fuchsia-600',
   collaboration:'from-teal-500 to-emerald-600',
   knowledge:    'from-green-500 to-cyan-600',
   governance:   'from-gray-500 to-slate-600',
@@ -778,6 +779,22 @@ export const navSections: NavSection[] = [
       // ── Reports ──
       { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'travel', isDivider: true },
       { label: 'Travel & Expense Reports', href: '/travel/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'travel', isNew: true },
+    ],
+  },
+
+  // ─── 12b. QR SCANNER MODULE ───
+  // Gate entry/exit console for the security desk: scan QR passes
+  // (visitor / hourly permission / gate pass), capture selfie proof when
+  // the pass requires it. Assign this module to the gate personnel's
+  // role in Tenant Admin → RBAC.
+  {
+    key: 'qr-scanner',
+    label: 'QR Scanner',
+    sectionIcon: FiAperture,
+    sectionColor: C.qrscanner,
+    description: 'Gate QR scan console — verify passes with selfie proof',
+    items: [
+      { label: 'QR Scanner', href: '/qr-scanner', icon: <FiAperture className="w-4 h-4" />, moduleKey: 'qr-scanner', roles: ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'it_admin', 'security'], isNew: true },
     ],
   },
 

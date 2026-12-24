@@ -101,6 +101,23 @@ async function main() {
   // script is safe to re-run. We only ADD columns — never drop, never rename,
   // never change types. This means it cannot cause data loss.
   const statements = [
+    // ─── QrPass (QR workflows 2026-12-24): extend the table created by
+    // _generated-tables.js with the scenario columns (visitor + selfie +
+    // extension). Idempotent — safe to re-run on every deploy. ───
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "requestId" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "visitorName" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "selfieRequired" BOOLEAN NOT NULL DEFAULT false`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "entrySelfieUrl" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "entrySelfieAt" TIMESTAMP(3)`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionRequestedAt" TIMESTAMP(3)`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionRequestedBy" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReason" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionMinutes" INTEGER`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionStatus" TEXT`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReviewedAt" TIMESTAMP(3)`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReviewedBy" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "QrPass_requestId_idx" ON "QrPass"("requestId")`,
+
     // ─── Tenant: new SRS columns (REQ-GL-01/03/06, REQ-SA-02) ───
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'en'`,
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "baseCurrency" TEXT NOT NULL DEFAULT 'INR'`,

@@ -76,6 +76,18 @@ const CARDS: CardDef[] = [
     tags: ['Circle / area fences', 'Departments', 'Grades'],
     cta: 'Configure geo fences',
   },
+  {
+    key: 'qr-policies',
+    step: '04',
+    title: 'QR Pass Policies',
+    desc: 'Pre-configure the QR workflows: which punch validates an approved hourly permission, mandatory selfie on permission QRs (anti pass-sharing), visitor selfie proof and default QR validity.',
+    href: '/attendance/punch-configuration/qr-policies',
+    image: '/images/punch-config/punch-types.png',
+    icon: <FiGrid className="w-5 h-5" />,
+    accent: 'linear-gradient(135deg,#8b5cf6,#d946ef)',
+    tags: ['Hourly permission', 'Visitor QR', 'Selfie proof', 'Validity'],
+    cta: 'Configure QR policies',
+  },
 ];
 
 export default function PunchConfigurationPage() {
@@ -98,7 +110,7 @@ export default function PunchConfigurationPage() {
       </div>
 
       {/* ═══ the three configuration cards ═══ */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         {CARDS.map((c, i) => (
           <button
             key={c.key}
@@ -170,7 +182,7 @@ export default function PunchConfigurationPage() {
           assignments take effect on the employee&rsquo;s very next punch.
         </span>
         <span className="text-[10.5px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">
-          3 configuration screens
+          4 configuration screens
         </span>
       </div>
     </div>

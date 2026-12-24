@@ -7,10 +7,10 @@
  *  - Admins: all requests + gate-pass QR scan console
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FiPlus, FiRefreshCw, FiClock, FiGitBranch, FiZap, FiShield, FiCheckCircle,
-  FiXCircle, FiEye, FiX, FiArrowRight, FiList, FiCalendar,
+  FiXCircle, FiEye, FiX, FiArrowRight, FiList, FiCalendar, FiAperture, FiCamera,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
@@ -43,6 +43,16 @@ interface AttRequest {
   qrToken?: string | null; createdAt: string;
   employee?: { id: string; firstName: string; lastName: string; employeeId: string; email: string };
   approvals?: Approval[];
+}
+
+/** A QrPass row linked to a request (GET /api/qr-pass?requestId=…). */
+interface QrPassRow {
+  id: string; purpose: string; subjectRef?: string | null; issuedTo?: string | null;
+  requestId?: string | null; visitorName?: string | null; selfieRequired: boolean;
+  maxUses: number; usedCount: number; expiresAt: string; revokedAt?: string | null;
+  extensionStatus?: string | null; extensionReason?: string | null; extensionMinutes?: number | null;
+  entrySelfieAt?: string | null;
+  scans?: { id: string; scanRole: string; verdict: string; byName?: string | null; createdAt: string }[];
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -83,6 +93,28 @@ export default function AttendanceRequestsPage() {
   const [comments, setComments] = useState('');
   const [scanToken, setScanToken] = useState('');
   const [scanType, setScanType] = useState<'out' | 'in'>('out');
+
+  // ─── QR passes linked to requests (scenarios 1 & 2) ───
+  const [qrPasses, setQrPasses] = useState<QrPassRow[]>([]);
+  const [nowSec, setNowSec] = useState(Math.floor(Date.now() / 1000));
+  useEffect(() => { const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000); return () => clearInterval(t); }, []);
+
+  const fetchQrPasses = useCallback(async () => {
+    try {
+      const res = await fetch('/api/qr-pass', { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (res.ok) setQrPasses(data.passes || []);
+    } catch { /* non-fatal */ }
+  }, []);
+  useEffect(() => { fetchQrPasses(); }, [fetchQrPasses, scope, items]);
+
+  const passesByRequest = useMemo(() => {
+    const map: Record<string, QrPassRow[]> = {};
+    for (const p of qrPasses) {
+      if (p.requestId) (map[p.requestId] ||= []).push(p);
+    }
+    return map;
+  }, [qrPasses]);
 
   const fetchItems = useCallback(async () => {
     setLoading(true);
@@ -237,6 +269,15 @@ export default function AttendanceRequestsPage() {
                   </button>
                 </div>
               </div>
+              {/* QR pass side-panel (scenarios 1 & 2) — shown beside the
+                  request when passes exist or an admin can generate one */}
+              <RequestQrPanel
+                request={r}
+                passes={passesByRequest[r.id] || []}
+                isAdmin={isAdmin}
+                nowSec={nowSec}
+                onRefresh={() => void fetchQrPasses()}
+              />
             </div>
           );
         })}
@@ -285,6 +326,15 @@ export default function AttendanceRequestsPage() {
                 )}
               </div>
             )}
+
+            {/* QR pass panel — generate (admin) / view + extend (employee) */}
+            <RequestQrPanel
+              request={detail}
+              passes={passesByRequest[detail.id] || []}
+              isAdmin={isAdmin}
+              nowSec={nowSec}
+              onRefresh={() => void fetchQrPasses()}
+            />
 
             {/* Approval timeline */}
             <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2">Approval Workflow</h4>
@@ -340,6 +390,209 @@ export default function AttendanceRequestsPage() {
 }
 
 // ═════════════════════════════════════════════════════════════════════
+//  Request QR Panel — the QR side of a request (scenarios 1 & 2)
+//   • Admin, post-approval: generate the QR with an OPTIONAL validity,
+//     per visitor for visitor gate passes.
+//   • Employee: see the QR beside the request (re-issue on view), live
+//     countdown, "expiring soon" alert and the extension request form.
+//  ═════════════════════════════════════════════════════════════════════
+function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
+  request: AttRequest;
+  passes: QrPassRow[];
+  isAdmin: boolean;
+  nowSec: number;
+  onRefresh: () => void;
+}) {
+  const [genMinutes, setGenMinutes] = useState('');
+  const [genBusy, setGenBusy] = useState(false);
+  const [policyNote, setPolicyNote] = useState<string | null>(null);
+  const [tokens, setTokens] = useState<Record<string, string>>({});
+  const [extReason, setExtReason] = useState<Record<string, string>>({});
+  const [extBusy, setExtBusy] = useState(false);
+
+  const isHourly = request.requestType === 'HOURLY_PERMISSION';
+  const isVisitor = request.requestType === 'GATE_PASS' && String(request.subtype || '') === 'visitor';
+  const canGenerate = isAdmin && request.status === 'approved' && (isHourly || isVisitor);
+  const livePasses = passes.filter(p => !p.revokedAt && Date.parse(p.expiresAt) > nowSec * 1000 && p.usedCount < p.maxUses);
+  if (!canGenerate && passes.length === 0) return null;
+
+  const visitors = Array.isArray(request.payload?.visitors)
+    ? (request.payload?.visitors as { name: string; company?: string | null; phone?: string | null }[])
+    : [];
+
+  const generate = async () => {
+    setGenBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/issue-for-request', {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({
+          requestId: request.id,
+          validityMinutes: genMinutes ? Number(genMinutes) : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(data.exists
+          ? 'A live QR already exists for this request'
+          : isVisitor
+            ? `Visitor QR passes issued (${(data.passes || []).length})`
+            : 'Hourly permission QR issued');
+        setPolicyNote(null);
+        onRefresh();
+      } else {
+        setPolicyNote(data.error || 'Could not issue QR');
+        toast.error(data.error || 'Could not issue QR');
+      }
+    } catch { toast.error('Could not issue QR'); }
+    finally { setGenBusy(false); }
+  };
+
+  const showQr = async (passId: string) => {
+    try {
+      const res = await fetch(`/api/qr-pass/reissue?id=${encodeURIComponent(passId)}`, { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        setTokens(prev => ({ ...prev, [passId]: data.token }));
+        onRefresh();
+      } else toast.error(data.error || 'Cannot show this QR');
+    } catch { toast.error('Cannot show this QR'); }
+  };
+
+  const requestExtension = async (passId: string) => {
+    const reason = (extReason[passId] || '').trim();
+    if (!reason) return toast.error('Add a reason for the extension');
+    setExtBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/extend', {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({ id: passId, reason, minutes: genMinutes ? Number(genMinutes) : undefined }),
+      });
+      const data = await res.json();
+      if (res.ok) { toast.success('Extension requested — an admin will review it'); onRefresh(); }
+      else toast.error(data.error || 'Could not request extension');
+    } catch { toast.error('Could not request extension'); }
+    finally { setExtBusy(false); }
+  };
+
+  const reviewExtension = async (passId: string, action: 'approve' | 'reject', addMinutes?: number) => {
+    setExtBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/extend', {
+        method: 'PATCH', headers: getAuthHeaders(),
+        body: JSON.stringify({ id: passId, action, ...(addMinutes ? { addMinutes } : {}) }),
+      });
+      const data = await res.json();
+      if (res.ok) { toast.success(action === 'approve' ? `Extended by ${data.addedMinutes} min` : 'Extension rejected'); onRefresh(); }
+      else toast.error(data.error || 'Review failed');
+    } catch { toast.error('Review failed'); }
+    finally { setExtBusy(false); }
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-violet-200 bg-violet-50/50 p-3">
+      <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-violet-700 mb-2">
+        <FiAperture className="w-3.5 h-3.5" /> QR Pass{isVisitor ? 'es (per visitor)' : ''}
+      </span>
+
+      {/* Admin: generate beside the request, validity optional */}
+      {canGenerate && (
+        <div className="flex flex-wrap items-center gap-2 mb-2">
+          <input
+            type="number" min="5" max="720" value={genMinutes}
+            onChange={e => setGenMinutes(e.target.value)}
+            placeholder={isVisitor ? 'validity (min) — optional' : 'validity (min) — optional'}
+            className="w-40 px-2.5 py-1.5 rounded-lg border border-violet-200 text-xs font-mono bg-white"
+          />
+          <button onClick={generate} disabled={genBusy}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 text-white text-xs font-bold disabled:opacity-50">
+            <FiAperture className="w-3.5 h-3.5" /> {isVisitor ? 'Generate visitor QRs' : 'Generate QR'}
+          </button>
+          <span className="text-[11px] text-violet-600/70">
+            {isHourly ? 'Selfie verification follows the tenant QR policy.' : isVisitor && visitors.length ? `${visitors.length} visitor(s): ${visitors.map(v => v.name).join(', ')}` : ''}
+          </span>
+        </div>
+      )}
+      {policyNote && <p className="text-[11px] text-amber-700 mb-2">{policyNote}</p>}
+
+      {/* Pass cards */}
+      {passes.map(p => {
+        const expSec = Math.floor(Date.parse(p.expiresAt) / 1000);
+        const left = expSec - nowSec;
+        const dead = !!p.revokedAt || left <= 0;
+        const spent = p.usedCount >= p.maxUses;
+        const expiringSoon = !dead && !spent && left <= 10 * 60;
+        const tok = tokens[p.id];
+        return (
+          <div key={p.id} className="flex flex-wrap items-center gap-3 py-2 border-t border-violet-100 first:border-t-0">
+            <div className="w-12 h-12 rounded-lg bg-white border border-violet-200 grid place-items-center overflow-hidden shrink-0">
+              {dead || spent || !tok
+                ? <FiClock className="w-4 h-4 text-slate-300" />
+                // eslint-disable-next-line @next/next/no-img-element
+                : <img src={`/api/qr-pass/image?t=${encodeURIComponent(tok)}&s=48`} alt="QR" className="w-11 h-11" />}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-xs font-bold text-violet-800">
+                {p.purpose === 'visitor_pass' ? `Visitor — ${p.visitorName || p.issuedTo || '—'}` : p.issuedTo || 'Pass'}
+                {p.selfieRequired && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200"><FiCamera className="inline w-2.5 h-2.5 -mt-0.5" /> selfie</span>}
+              </p>
+              <p className="text-[11px] text-slate-500">
+                {p.revokedAt ? 'revoked' : spent ? `fully used (${p.usedCount}/${p.maxUses})` : dead ? 'expired' : `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`}
+              </p>
+            </div>
+
+            {/* Show QR (re-issue on view — rotates the token) */}
+            {!dead && !spent && (
+              <button onClick={() => void showQr(p.id)}
+                className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-white text-violet-700 border border-violet-200">
+                <FiAperture className="w-3 h-3" /> {tok ? 'Refresh QR' : 'Show QR'}
+              </button>
+            )}
+
+            {/* Expiring-soon alert + extension request (employee side) */}
+            {expiringSoon && p.extensionStatus !== 'pending' && (
+              <div className="w-full rounded-lg bg-amber-50 border border-amber-200 p-2">
+                <p className="text-[11px] font-bold text-amber-800"><FiClock className="inline w-3 h-3 -mt-0.5" /> About to expire — need more time?</p>
+                <div className="flex gap-1.5 mt-1.5">
+                  <input
+                    value={extReason[p.id] || ''} onChange={e => setExtReason(prev => ({ ...prev, [p.id]: e.target.value }))}
+                    placeholder="Reason for extension…"
+                    className="flex-1 px-2 py-1.5 rounded-lg border border-amber-200 text-[11px] bg-white"
+                  />
+                  <button onClick={() => void requestExtension(p.id)} disabled={extBusy}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-white text-[11px] font-bold disabled:opacity-50">Request extension</button>
+                </div>
+              </div>
+            )}
+            {p.extensionStatus === 'pending' && (
+              <div className="w-full rounded-lg bg-sky-50 border border-sky-200 p-2">
+                <p className="text-[11px] font-bold text-sky-800">Extension requested{p.extensionReason ? ` — “${p.extensionReason}”` : ''}{p.extensionMinutes ? ` (${p.extensionMinutes} min)` : ''}</p>
+                {isAdmin && (
+                  <div className="flex gap-1.5 mt-1.5">
+                    <input
+                      type="number" min="5" max="720" value={genMinutes}
+                      onChange={e => setGenMinutes(e.target.value)} placeholder="add minutes (default 30)"
+                      className="w-40 px-2 py-1.5 rounded-lg border border-sky-200 text-[11px] bg-white"
+                    />
+                    <button onClick={() => void reviewExtension(p.id, 'approve', genMinutes ? Number(genMinutes) : undefined)} disabled={extBusy}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold disabled:opacity-50">Approve</button>
+                    <button onClick={() => void reviewExtension(p.id, 'reject')} disabled={extBusy}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-600 text-[11px] font-bold disabled:opacity-50">Reject</button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {livePasses.length === 0 && passes.length > 0 && (
+        <p className="text-[11px] text-slate-400">No live QR passes — generate a fresh one or contact HR.</p>
+      )}
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════════════
 //  New Request Modal — dynamic form per request type
 // ═════════════════════════════════════════════════════════════════════
 function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
@@ -347,6 +600,26 @@ function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () 
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
   const set = (k: string, v: string) => setForm(p => ({ ...p, [k]: v }));
+  // S2: visitor repeater — the employee lists every visiting client/guest
+  const [visitors, setVisitors] = useState<{ name: string; company: string; phone: string }[]>([{ name: '', company: '', phone: '' }]);
+  const setVisitor = (i: number, k: 'name' | 'company' | 'phone', v: string) =>
+    setVisitors(prev => prev.map((row, idx) => idx === i ? { ...row, [k]: v } : row));
+
+  // S1: show the employee how an approved hourly permission gets validated
+  // at the gate (QR + selfie / web / selfie / biometric — admin-configured).
+  const [permPunchType, setPermPunchType] = useState<string>('');
+  const [permSelfieMandatory, setPermSelfieMandatory] = useState<boolean>(false);
+  useEffect(() => {
+    fetch('/api/attendance/punch-config', { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (d?.config) {
+          setPermPunchType(String(d.config.permissionPunchType || 'web'));
+          setPermSelfieMandatory(!!d.config.permissionQrSelfieMandatory);
+        }
+      })
+      .catch(() => null);
+  }, []);
 
   const submit = async () => {
     if (!type) return;
@@ -356,8 +629,25 @@ function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () 
       if (type === 'REGULARIZATION') { body.date = form.date; body.punchType = form.punchType || 'check_in'; body.requestedTime = `${form.date}T${form.requestedTime}`; }
       if (type === 'WFH') { body.startDate = form.startDate; body.endDate = form.endDate || form.startDate; body.remoteLocation = form.remoteLocation; }
       if (type === 'HOURLY_PERMISSION') { body.date = form.date; body.startTime = form.startTime; body.endTime = form.endTime; }
-      if (type === 'GATE_PASS') { body.date = form.date; body.departureTime = form.departureTime; body.expectedReturn = form.expectedReturn; body.destination = form.destination; }
+      if (type === 'GATE_PASS') {
+        body.date = form.date;
+        if (form.subtype === 'visitor') {
+          // S2: visitor gate pass — each visitor gets an individual QR after approval
+          body.visitors = visitors.map(v => ({ name: v.name, company: v.company || undefined, phone: v.phone || undefined }));
+          body.destination = form.destination;
+          if (form.expectedReturn) body.expectedReturn = form.expectedReturn;
+        } else {
+          body.departureTime = form.departureTime;
+          body.expectedReturn = form.expectedReturn;
+          body.destination = form.destination;
+        }
+      }
       if (type === 'HOLIDAY_WORK') { body.startDate = form.startDate; body.endDate = form.endDate || form.startDate; if (form.expectedHours) body.expectedHours = Number(form.expectedHours); }
+      if (type === 'GATE_PASS' && form.subtype === 'visitor') {
+        const named = visitors.filter(v => v.name.trim());
+        if (named.length === 0) { toast.error('Add at least one visitor name'); setBusy(false); return; }
+        body.visitors = named;
+      }
       const res = await fetch('/api/attendance/requests', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(body) });
       const data = await res.json();
       if (res.ok) {
@@ -435,6 +725,14 @@ function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () 
                   <div><label className="text-xs font-semibold text-slate-500">From</label><input type="time" value={form.startTime || ''} onChange={e => set('startTime', e.target.value)} className={`${inp} mt-1`} /></div>
                   <div><label className="text-xs font-semibold text-slate-500">To</label><input type="time" value={form.endTime || ''} onChange={e => set('endTime', e.target.value)} className={`${inp} mt-1`} /></div>
                 </div>
+                <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-100 rounded-lg px-2.5 py-2">
+                  Gate validation for approved hourly permissions: <b className="uppercase">{permPunchType || 'web'}</b>
+                  {permPunchType === 'qr'
+                    ? permSelfieMandatory
+                      ? ' QR pass with mandatory SELFIE verification — only you can use your pass.'
+                      : ' — the admin will issue a QR pass beside your approved request.'
+                    : ' punch — no QR pass is issued for this type.'}
+                </p>
               </>
             )}
 
@@ -444,13 +742,43 @@ function NewRequestModal({ onClose, onDone }: { onClose: () => void; onDone: () 
                   <select value={form.subtype || 'official'} onChange={e => set('subtype', e.target.value)} className={`${inp} mt-1`}>
                     <option value="official">Official (client visit, work errand)</option>
                     <option value="personal">Personal</option>
+                    <option value="visitor">Visitor / Client visit (individual QR per visitor)</option>
                   </select></div>
                 <div><label className="text-xs font-semibold text-slate-500">Date</label><input type="date" value={form.date || ''} onChange={e => set('date', e.target.value)} className={`${inp} mt-1`} /></div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div><label className="text-xs font-semibold text-slate-500">Departure</label><input type="time" value={form.departureTime || ''} onChange={e => set('departureTime', e.target.value)} className={`${inp} mt-1`} /></div>
-                  <div><label className="text-xs font-semibold text-slate-500">Expected return</label><input type="time" value={form.expectedReturn || ''} onChange={e => set('expectedReturn', e.target.value)} className={`${inp} mt-1`} /></div>
-                </div>
-                <div><label className="text-xs font-semibold text-slate-500">Destination</label><input value={form.destination || ''} onChange={e => set('destination', e.target.value)} placeholder="e.g. Client office — Hitech City" className={`${inp} mt-1`} /></div>
+                {(form.subtype || 'official') === 'visitor' ? (
+                  <>
+                    <div className="space-y-2">
+                      <label className="text-xs font-semibold text-slate-500">Visitors (each gets an individual QR after approval)</label>
+                      {visitors.map((v, i) => (
+                        <div key={i} className="flex gap-1.5 items-center">
+                          <input value={v.name} onChange={e => setVisitor(i, 'name', e.target.value)} placeholder="Visitor name *" className={`${inp} flex-1`} />
+                          <input value={v.company} onChange={e => setVisitor(i, 'company', e.target.value)} placeholder="Company" className={`${inp} w-28`} />
+                          <input value={v.phone} onChange={e => setVisitor(i, 'phone', e.target.value)} placeholder="Phone" className={`${inp} w-28`} />
+                          {visitors.length > 1 && (
+                            <button onClick={() => setVisitors(prev => prev.filter((_, idx) => idx !== i))} className="p-2 rounded-lg border border-slate-200 text-slate-400 hover:text-rose-500" title="Remove">
+                              <FiX className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <button onClick={() => setVisitors(prev => [...prev, { name: '', company: '', phone: '' }])}
+                        className="text-[11px] font-bold text-teal-600 hover:text-teal-700">+ add another visitor</button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div><label className="text-xs font-semibold text-slate-500">Expected end of visit (optional)</label><input type="time" value={form.expectedReturn || ''} onChange={e => set('expectedReturn', e.target.value)} className={`${inp} mt-1`} /></div>
+                      <div><label className="text-xs font-semibold text-slate-500">Purpose / destination</label><input value={form.destination || ''} onChange={e => set('destination', e.target.value)} placeholder="e.g. Quarterly review meeting" className={`${inp} mt-1`} /></div>
+                    </div>
+                    <p className="text-[11px] text-slate-400">After approval, the admin generates an individual QR for each visitor with an optional time validity — visitors scan it at the gate (selfie proof may be required at entry and exit).</p>
+                  </>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div><label className="text-xs font-semibold text-slate-500">Departure</label><input type="time" value={form.departureTime || ''} onChange={e => set('departureTime', e.target.value)} className={`${inp} mt-1`} /></div>
+                      <div><label className="text-xs font-semibold text-slate-500">Expected return</label><input type="time" value={form.expectedReturn || ''} onChange={e => set('expectedReturn', e.target.value)} className={`${inp} mt-1`} /></div>
+                    </div>
+                    <div><label className="text-xs font-semibold text-slate-500">Destination</label><input value={form.destination || ''} onChange={e => set('destination', e.target.value)} placeholder="e.g. Client office — Hitech City" className={`${inp} mt-1`} /></div>
+                  </>
+                )}
               </>
             )}
 

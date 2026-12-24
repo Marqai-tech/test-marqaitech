@@ -57,15 +57,32 @@ const DEFAULTS: PunchConfig = {
   duplicateWindowMinutes: 5,
   antiPassback: true,
   missedPunchAlert: true,
+  // ─── QR Pass policies (owner's scenarios 2026-12-24) ───
+  // S1: which punch channel validates an approved hourly permission.
+  permissionPunchType: 'web',
+  // S1: selfie mandatory on permission QR scans — closes the pass-sharing
+  // loophole (a colleague with the shared QR still fails face verification).
+  permissionQrSelfieMandatory: true,
+  // S2: visitor QR selfie proof — entry selfie captured, compared at exit.
+  visitorSelfieProof: true,
+  // S2: default QR validity (minutes) when the admin leaves it optional.
+  visitorQrDefaultMinutes: 240,
 };
 
 const KEYS = Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[];
+
+const PERMISSION_PUNCH_TYPES = ['selfie', 'biometric', 'web', 'qr'] as const;
 
 function coerceValue(key: string, raw: unknown): { value: unknown; dataType: string } | { error: string } {
   switch (key) {
     case 'selfieRequired':
       if (typeof raw !== 'string' || !(SELFIE_MASTER_LEVELS as readonly string[]).includes(raw)) {
         return { error: `selfieRequired must be one of: ${SELFIE_MASTER_LEVELS.join(', ')}` };
+      }
+      return { value: raw, dataType: 'string' };
+    case 'permissionPunchType':
+      if (typeof raw !== 'string' || !(PERMISSION_PUNCH_TYPES as readonly string[]).includes(raw)) {
+        return { error: `permissionPunchType must be one of: ${PERMISSION_PUNCH_TYPES.join(', ')}` };
       }
       return { value: raw, dataType: 'string' };
     case 'failedVerification':
@@ -96,7 +113,8 @@ function coerceValue(key: string, raw: unknown): { value: unknown; dataType: str
     }
     case 'qrRotateMinutes':
     case 'syncIntervalMinutes':
-    case 'duplicateWindowMinutes': {
+    case 'duplicateWindowMinutes':
+    case 'visitorQrDefaultMinutes': {
       const n = Number(raw);
       if (!Number.isFinite(n) || n < 1 || n > 1440) return { error: `${key} must be a number between 1 and 1440` };
       return { value: Math.round(n), dataType: 'number' };

@@ -32,14 +32,16 @@ interface PassRow {
 
 const PURPOSE_META: Record<string, { label: string; icon: React.ReactNode; tone: string }> = {
   gate_pass: { label: 'Gate Pass', icon: <FiShield className="w-4 h-4" />, tone: 'cyan' },
-  short_permission: { label: 'Short Permission', icon: <FiZap className="w-4 h-4" />, tone: 'emerald' },
+  short_permission: { label: 'Hourly Permission', icon: <FiZap className="w-4 h-4" />, tone: 'emerald' },
   temp_login: { label: 'Temp Login', icon: <FiClock className="w-4 h-4" />, tone: 'violet' },
+  visitor_pass: { label: 'Visitor Pass', icon: <FiShield className="w-4 h-4" />, tone: 'rose' },
 };
 
 const TONE_CLS: Record<string, string> = {
   cyan: 'bg-cyan-50 text-cyan-700 border-cyan-200',
   emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   violet: 'bg-violet-50 text-violet-700 border-violet-200',
+  rose: 'bg-rose-50 text-rose-700 border-rose-200',
 };
 
 function fmtDT(v?: string | null) {

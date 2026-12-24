@@ -19,7 +19,7 @@
  */
 import { randomBytes, createHash } from 'node:crypto';
 
-/** The three R&D workflows and their expiry/use rules. */
+/** The R&D workflows and their expiry/use rules. */
 export const TTL_POLICY = {
   /** Gate pass — approved exit window; OUT at the gate + IN on return. */
   gate_pass: { ttlSeconds: 4 * 3600, maxUses: 2 },
@@ -28,6 +28,9 @@ export const TTL_POLICY = {
   /** Temporary employee login — auto-refreshing 90 s window, strictly
    * single use (used_count must still be 0). */
   temp_login: { ttlSeconds: 90, maxUses: 1 },
+  /** Visitor gate pass (S2) — entry scan (selfie reference captured) +
+   * exit scan (selfie compared); validity set by the admin, default 4 h. */
+  visitor_pass: { ttlSeconds: 4 * 3600, maxUses: 2 },
 } as const;
 
 export type QrPurpose = keyof typeof TTL_POLICY;
@@ -68,8 +71,8 @@ export function ttlSecondsFor(
   purpose: QrPurpose,
   ctx: { durationMinutes?: number; slotMinutes?: number } = {},
 ): number {
-  if (purpose === 'gate_pass' && ctx.durationMinutes && ctx.durationMinutes > 0) {
-    // Approved exit window (e.g. 2–4 h) as requested on the gate pass.
+  if ((purpose === 'gate_pass' || purpose === 'visitor_pass') && ctx.durationMinutes && ctx.durationMinutes > 0) {
+    // Admin-chosen validity window (e.g. 2–4 h), capped at 12 h.
     return Math.min(ctx.durationMinutes, 12 * 60) * 60;
   }
   if (purpose === 'short_permission' && ctx.slotMinutes && ctx.slotMinutes > 0) {

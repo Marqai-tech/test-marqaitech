@@ -197,19 +197,39 @@ export async function POST(request: Request) {
       payload.endTime = endTime.toISOString();
       payload.hours = hours;
     } else {
-      // GATE_PASS
-      if (!['official', 'personal'].includes(String(subtype))) {
-        return fail('Gate pass type must be "official" or "personal"');
+      // GATE_PASS — official | personal | visitor (S2: employee applies for
+      // visiting clients/guests; each visitor gets an individual QR after
+      // approval, with optional selfie proof).
+      if (!['official', 'personal', 'visitor'].includes(String(subtype))) {
+        return fail('Gate pass type must be "official", "personal" or "visitor"');
       }
       if (!body.date) return fail('Date is required');
       startDate = new Date(String(body.date));
       if (isNaN(startDate.getTime())) return fail('Invalid date');
-      if (!body.departureTime) return fail('Departure time is required');
-      payload.departureTime = new Date(`${String(body.date)}T${String(body.departureTime)}`).toISOString();
-      if (body.expectedReturn) {
-        payload.expectedReturn = new Date(`${String(body.date)}T${String(body.expectedReturn)}`).toISOString();
+      if (String(subtype) === 'visitor') {
+        const rawVisitors = Array.isArray(body.visitors) ? body.visitors : [];
+        const visitors = rawVisitors
+          .map((v: Record<string, unknown>) => ({
+            name: sanitizeMultiLineText(String((v as any)?.name || ''), 120),
+            company: sanitizeMultiLineText(String((v as any)?.company || ''), 120) || null,
+            phone: String((v as any)?.phone || '').slice(0, 20) || null,
+          }))
+          .filter((v: { name: string }) => v.name);
+        if (visitors.length === 0) return fail('Add at least one visitor (name is required)');
+        if (visitors.length > 10) return fail('At most 10 visitors per gate pass request');
+        payload.visitors = visitors;
+        payload.destination = (body.destination as string) || null;
+        if (body.expectedReturn) {
+          payload.expectedReturn = new Date(`${String(body.date)}T${String(body.expectedReturn)}`).toISOString();
+        }
+      } else {
+        if (!body.departureTime) return fail('Departure time is required');
+        payload.departureTime = new Date(`${String(body.date)}T${String(body.departureTime)}`).toISOString();
+        if (body.expectedReturn) {
+          payload.expectedReturn = new Date(`${String(body.date)}T${String(body.expectedReturn)}`).toISOString();
+        }
+        payload.destination = (body.destination as string) || null;
       }
-      payload.destination = (body.destination as string) || null;
     }
 
     // ─── RULE ENGINE ───

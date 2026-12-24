@@ -68,6 +68,10 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   // the interim "New Onboarding" module in the registry (same access tier).
   'genspark-onboarding': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'],
   attendance: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
+  // QR SCANNER (gate entry/exit console): gate security personnel + the
+  // admin roles that supervise them. Tenant admins assign the module to
+  // the security role in Tenant Admin → RBAC.
+  'qr-scanner': ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'it_admin', 'security'],
   leave: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   payroll: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
   salary_structures: ['super_admin', 'tenant_admin', 'ceo', 'admin'],

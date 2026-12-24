@@ -17,7 +17,6 @@ import {
   mintToken,
   hashToken,
   buildQrPayload,
-  ttlSecondsFor,
   qrCodeOptions,
   TTL_POLICY,
   type QrPurpose,
@@ -52,17 +51,17 @@ export async function GET(request: Request) {
     const remainingUses = Math.max(0, pass.maxUses - pass.usedCount);
     if (remainingUses <= 0) return fail('Pass fully consumed — screenshots are NOT valid', 410);
 
+    /* Rotate the TOKEN only — the original expiry window and scan
+     * capacity stay untouched. "Show QR again" must never quietly extend
+     * an admin-set validity; rotating the hash also kills any printed /
+     * shared copy of the previous QR immediately. */
     const raw = mintToken();
-    const ttlSeconds = ttlSecondsFor(purpose);
-    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
     await db.qrPass.update({
       where: { id },
       data: {
         tokenHash: hashToken(raw),
-        // fresh window + fresh capacity for a live pass
         maxUses: pass.purpose === 'temp_login' ? TTL_POLICY.temp_login.maxUses : pass.maxUses,
-        expiresAt,
       },
     });
 
@@ -71,9 +70,9 @@ export async function GET(request: Request) {
       token: raw,
       payload: buildQrPayload(raw),
       purpose,
-      ttlSeconds,
+      ttlSeconds: Math.max(0, Math.round((new Date(pass.expiresAt).getTime() - Date.now()) / 1000)),
       maxUses: pass.maxUses,
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: new Date(pass.expiresAt).toISOString(),
       qrSvg: svg,
     });
   } catch (e: unknown) {
