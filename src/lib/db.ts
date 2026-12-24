@@ -30,8 +30,16 @@ const globalForDb = globalThis as unknown as {
   db: PrismaClient | undefined
 }
 
-// Priority: POSTGRES_PRISMA_URL (Neon pooled, the PLATFORM database `neondb`)
-// > POSTGRES_URL (Neon direct) > DATABASE_URL (fallback).
+// Priority: DATABASE_URL when it is an explicit Neon/Postgres URL (production
+// sets it to the real platform database `neondb` @ ep-round-salad-bi2cf6xx)
+// > POSTGRES_PRISMA_URL (Neon pooled, auto-set by the Vercel integration)
+// > POSTGRES_URL (Neon direct) > DATABASE_URL (any other value, e.g. local
+// file: URLs).
+// 2026-12-24: the Neon Vercel integration env (POSTGRES_PRISMA_URL /
+// POSTGRES_URL) now points at an OLD project whose quota is exhausted — every
+// platform query fails with Neon 53000 while the production DATABASE_URL
+// project is healthy. Prefer an explicitly configured postgres:// DATABASE_URL
+// so the platform DB follows production config, not the stale integration.
 // 2026-11-25 (restored): the platform DB must stay the real platform database
 // (`neondb` — Tenant "3 Boxes HRMS Demo" → group "TechCorp Global Group" with
 // TechCorp Global / ManufactPro Industries / HealthFirst Solutions). Commit
@@ -41,7 +49,12 @@ const globalForDb = globalThis as unknown as {
 // Global. QA still reaches tenant_marq locally via its own env vars, and a
 // tenant can always be routed to a dedicated DB through the TenantDatabase
 // registry (src/lib/tenant-db.ts) — never by repointing the platform DB.
-const connectionString = process.env.POSTGRES_PRISMA_URL || process.env.POSTGRES_URL || process.env.DATABASE_URL
+const isPostgresUrl = (u?: string) => !!u && /^postgres(ql)?:\/\//i.test(u)
+const connectionString =
+  (isPostgresUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : undefined) ||
+  process.env.POSTGRES_PRISMA_URL ||
+  process.env.POSTGRES_URL ||
+  process.env.DATABASE_URL
 
 // Safety log: print the connection string prefix so we can verify which DB is being used
 if (typeof window === 'undefined' && connectionString) {
