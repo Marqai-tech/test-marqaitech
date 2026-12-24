@@ -320,9 +320,18 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
 
         const officialEmail = String(rec.officialEmail || '').trim();
         const dateOfJoining = parseImportDate(rec.doj);
-        if (!officialEmail) throw new Error('Official Email is mandatory');
-        if (!rec.firstName || !rec.lastName) throw new Error('First Name and Last Name are mandatory');
-        if (!dateOfJoining || dateOfJoining === 'bad') throw new Error('Date of Joining is mandatory and must be a valid date');
+        // BUG_507 — mandatory hard throws apply to NEW mode only. In update
+        // mode the Employee ID is the match key and a blank cell means "keep
+        // the current value" (mirrors the mode-aware validate step), so a
+        // sparse row must not fail on fields the file does not carry.
+        if (mode === 'new') {
+          if (!officialEmail) throw new Error('Official Email is mandatory');
+          if (!rec.firstName || !rec.lastName) throw new Error('First Name and Last Name are mandatory');
+          if (!dateOfJoining || dateOfJoining === 'bad') throw new Error('Date of Joining is mandatory and must be a valid date');
+        } else {
+          if (rec.firstName && !rec.lastName) throw new Error('Last Name is required when First Name is provided');
+          if (dateOfJoining === 'bad') throw new Error('Date of Joining must be a valid date');
+        }
 
         // ── Direct column values (verified Employee columns only) ──
         const empData: Record<string, unknown> = {};

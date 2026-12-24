@@ -1390,7 +1390,7 @@ export default function AddEmployeePage() {
           </Card>
           <Card title="Who fills what" sub="Segregated as per the design document">
             <ul className="own-list">
-              {['Name, salutation, alias', 'Personal email & mobile', 'Plant, branch, posting', 'Type, sub type, dept, sub dept', 'Designation, grade, skill, HOD', 'Contract / trainee / probation dates', 'Payroll, PF / ESI / GGCI / EDLI / GMC / GPA', 'Notice & confirmation dates (from configuration)'].map(x => <li key={x}><Icon name="briefcase" size={12} />{x}</li>)}
+              {['Name & salutation', 'Personal email & mobile', 'Plant, branch, posting', 'Type, sub type, dept, sub dept', 'Designation, grade, skill, HOD', 'Contract / trainee / probation dates', 'Payroll, PF / ESI / GGCI / EDLI / GMC / GPA', 'Notice & confirmation dates (from configuration)'].map(x => <li key={x}><Icon name="briefcase" size={12} />{x}</li>)}
             </ul>
             <div className="muted xs" style={{ marginTop: 8, fontWeight: 600 }}>Employee fills in ESS:</div>
             <ul className="own-list">
