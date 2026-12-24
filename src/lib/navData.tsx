@@ -1130,9 +1130,9 @@ export const MODULE_GROUPS: ModuleGroup[] = [
   },
   {
     groupLabel: 'Time & Leave',
-    groupDescription: 'Attendance, leave & time tracking',
+    groupDescription: 'Attendance, leave, time tracking & gate QR scanning',
     groupIcon: FiClock,
-    sections: navSections.filter(s => ['attendance', 'leave'].includes(s.key)),
+    sections: navSections.filter(s => ['attendance', 'leave', 'qr-scanner'].includes(s.key)),
   },
   {
     groupLabel: 'Compensation',
