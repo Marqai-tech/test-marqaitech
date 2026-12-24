@@ -82,6 +82,8 @@ export async function POST(request: Request) {
 
     let selfieMatchDistance: number | null = null;
     let entrySelfieToStore: string | null = null;
+    // which selfie path verified this punch (drives the response message)
+    let selfiePath: 'enrollment' | 'capture_reference' | 'verify_first_punch' | null = null;
 
     if (prePass.selfieRequired && !isTempLogin) {
       if (prePass.purpose === 'short_permission') {
@@ -110,6 +112,7 @@ export async function POST(request: Request) {
           hasEnrollment: !!enrollment,
           usedCount: prePass.usedCount || 0,
         });
+        selfiePath = plan;
         if (plan === 'enrollment') {
           const verdict = await compareSelfieToEnrollment(selfieDataUrl, enrollment!);
           selfieMatchDistance = verdict.distance;
@@ -353,9 +356,11 @@ export async function POST(request: Request) {
       out: entrySelfieToStore && result.purpose === 'short_permission'
         ? 'OUT accepted — selfie stored as the first-punch reference (no enrolled face) — the IN punch must be the same person'
         : 'OUT scan accepted — scan the same pass on return (IN)',
-      in: result.purpose === 'short_permission' && selfieMatchDistance !== null
-        ? 'IN accepted — selfie matches the first-punch selfie — pass complete'
-        : 'IN scan accepted — pass complete',
+      in: result.purpose === 'short_permission' && selfiePath === 'enrollment'
+        ? 'IN accepted — selfie verified against the enrolled face — pass complete'
+        : result.purpose === 'short_permission' && selfiePath === 'verify_first_punch'
+          ? 'IN accepted — selfie matches the first-punch selfie — pass complete'
+          : 'IN scan accepted — pass complete',
       single: 'Pass accepted — single use consumed',
     };
     return ok({
