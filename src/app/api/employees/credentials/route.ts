@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
+import type { PrismaClient } from '@/generated/prisma/client';
 import { hashPassword, hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getDataScope, canAccessEmployeeSettings } from '@/lib/roleAccess';
 import { isServerLiveSite } from '@/lib/tenant-filter';
@@ -54,6 +55,117 @@ function generateRandomPassword(length = 12): string {
 
   // Shuffle
   return pwd.split('').sort(() => Math.random() - 0.5).join('');
+}
+
+/**
+ * BUG_535 — send the credentials email using the SAME template as
+ * Add Employee → Create & Send Invite (src/lib/invitation-email.ts), for BOTH
+ * auto-generated and manually-set passwords. The plaintext password is ONLY
+ * ever placed into the email body — never logged, never stored in audit rows
+ * and never echoed into errors. Returns an honest delivery result so the UI
+ * can say "email FAILED" instead of pretending the mail went out.
+ */
+async function sendCredentialsEmail(opts: {
+  db: PrismaClient;
+  platformDb: PrismaClient;
+  request: Request;
+  employeeId: string;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  username: string;
+  password: string;
+  emailTarget: string;
+  tenantIdHint: string | null;
+  sentById: string;
+  expiryDays: number;
+}): Promise<{ sent: boolean; error?: string }> {
+  const origin = new URL(opts.request.url).origin;
+  const loginUrl = `${origin}/login`;
+  // Degraded fallback when invitation-token creation fails — the email still
+  // goes out, just pointing at the login page instead of the onboarding link.
+  let onboardingLink = loginUrl;
+  try {
+    const { createInvitation } = await import('@/lib/employee-lifecycle');
+    const inv = await createInvitation(opts.db, opts.employeeId, {
+      sentById: opts.sentById,
+      expiryDays: opts.expiryDays,
+      emailTarget: opts.emailTarget,
+    });
+    onboardingLink = `${origin}/onboarding-portal?token=${inv.token}`;
+  } catch (invErr) {
+    console.warn(
+      '[Credentials POST] invitation token creation failed — email will carry the login link only:',
+      invErr instanceof Error ? invErr.message : invErr,
+    );
+  }
+
+  let tenantName = '3Boxes HRMS';
+  try {
+    const t = opts.tenantIdHint
+      ? await opts.platformDb.tenant.findUnique({ where: { id: opts.tenantIdHint }, select: { name: true } }).catch(() => null)
+      : null;
+    if (t?.name) {
+      tenantName = t.name;
+    } else {
+      const t2 = await opts.db.tenant.findFirst({ select: { name: true } }).catch(() => null);
+      if (t2?.name) tenantName = t2.name;
+    }
+  } catch { /* cosmetic only */ }
+
+  try {
+    const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
+    const html = buildInvitationEmailHtml({
+      tenantName,
+      firstName: opts.firstName,
+      lastName: opts.lastName,
+      employeeId: opts.employeeCode || '—',
+      username: opts.username,
+      tempPassword: opts.password,
+      onboardingLink,
+      loginUrl,
+      credentialExpiryDays: opts.expiryDays,
+    });
+    const subject = INVITATION_EMAIL_SUBJECT(tenantName);
+
+    const { sendEmail } = await import('@/lib/email');
+    const result = await sendEmail({ to: opts.emailTarget, subject, html });
+    // Delivery honesty: the Resend sandbox only reaches the account owner's
+    // mailbox, so usedFallbackFrom success must NOT count as delivered.
+    const sandboxFallback = Boolean(result.usedFallbackFrom);
+    let sent = result.success && !sandboxFallback;
+    let error: string | undefined;
+    if (!result.success) {
+      error = result.error || 'Email service failed to deliver';
+      if (result.sandboxWarning) error += ' — ' + result.sandboxWarning;
+    } else if (sandboxFallback) {
+      error = result.sandboxWarning
+        || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
+    }
+
+    // Tenant-branded channel fallback when the primary did not deliver.
+    if (!sent) {
+      try {
+        const { sendTenantEmail } = await import('@/lib/notification-channels');
+        const alt = await sendTenantEmail(opts.db, opts.tenantIdHint || '', {
+          to: opts.emailTarget,
+          subject,
+          html,
+        });
+        const altSandbox = Boolean(alt.usedFallbackFrom);
+        if (alt.success && !altSandbox) {
+          sent = true;
+          error = undefined;
+        } else if (!error) {
+          error = alt.error || (altSandbox ? alt.sandboxWarning : undefined) || 'Email delivery failed';
+        }
+      } catch { /* keep the primary error */ }
+    }
+    return { sent, error };
+  } catch (err) {
+    console.error('[Credentials POST] credentials email build/send failed:', err);
+    return { sent: false, error: err instanceof Error ? err.message : 'Email sending failed' };
+  }
 }
 
 /**
@@ -510,15 +622,19 @@ export async function POST(request: Request) {
     // Get admin user — try resolved db, then platform DB
     let admin = await db.user.findUnique({
       where: { id: decoded.userId as string },
-      select: { id: true, role: true, tenantId: true },
+      select: { id: true, role: true, tenantId: true, name: true, email: true },
     }).catch(() => null);
     if (!admin) {
       admin = await getPlatformDb().user.findUnique({
         where: { id: decoded.userId as string },
-        select: { id: true, role: true, tenantId: true },
+        select: { id: true, role: true, tenantId: true, name: true, email: true },
       });
     }
     if (!admin) return NextResponse.json({ error: 'Admin not found' }, { status: 404, headers: corsHeaders() });
+    // BUG_534 — the audit details line names the acting admin (never the password)
+    const adminLabel = (admin as { name?: string | null; email?: string | null }).name
+      || (admin as { name?: string | null; email?: string | null }).email
+      || 'admin';
 
     // ─── Employee Module rules (Configuration & Settings — DB-backed) ───
     // Access matrix ("Settings" → Edit) + Login & Security password policy
@@ -528,10 +644,14 @@ export async function POST(request: Request) {
     // BUG_504 — the Login Credentials "Username Format" decides the username
     // HR sees in the response (the User account itself always keeps a real email).
     let loginCredentials: import('@/lib/employee-module-defaults').LoginCredentialsSection | undefined;
+    // BUG_535 — the credentials email reuses the Invite settings (expiry for the
+    // onboarding link) exactly like Add Employee → Create & Send Invite.
+    let inviteExpiryDays = 7;
     if (rulesTenantId) {
       const rules = await getEmpModuleRules(db as any, rulesTenantId);
       loginSecurity = rules.loginSecurity;
       loginCredentials = rules.loginCredentials;
+      inviteExpiryDays = Number(rules.invite?.expiryDays) || 7;
       const deny = empDenyReason(rules, String(decoded.role ?? ''), 'Settings', 'Edit');
       if (deny) return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
       // A custom password must satisfy the configured policy; auto-generated
@@ -543,6 +663,16 @@ export async function POST(request: Request) {
         }
       }
     }
+
+    // BUG_535 — notifyEmail: the Directory "Save & notify" flow sends the
+    // credentials email with the invitation template. forceChange mirrors the
+    // "Ask for a new password at first login" toggle (recommended ON).
+    const notifyEmail = Boolean((body as { notifyEmail?: unknown; notify?: unknown }).notifyEmail
+      ?? (body as { notify?: unknown }).notify
+      ?? false);
+    const forceChange = (body as { forceChange?: unknown }).forceChange === undefined
+      ? true
+      : Boolean((body as { forceChange?: unknown }).forceChange);
 
     // BUG_504 — username follows the Login Credentials "Username Format":
     // 'Employee Code' → the employee code (the login route accepts the Employee
@@ -568,11 +698,25 @@ export async function POST(request: Request) {
       action: string;
       success: boolean;
       error?: string;
+      /** BUG_535 — real delivery result of the credentials email (when notifyEmail) */
+      emailSent?: boolean;
+      emailError?: string;
     }> = [];
 
     const employees = await db.employee.findMany({
       where,
-      select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, userId: true },
+      select: {
+        id: true,
+        employeeId: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        personalEmail: true,
+        userId: true,
+        // The create path reads isManagement (Task 129 CEO defaulting); the
+        // select previously omitted it so the check always saw false.
+        isManagement: true,
+      },
     });
 
     if (employees.length === 0) {
@@ -591,58 +735,85 @@ export async function POST(request: Request) {
     const platformDb = getPlatformDb();
 
     for (const emp of batch) {
+      const empName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.email || 'Employee';
+      const empCode = emp.employeeId || '';
+      // Login resolves emails case-insensitively in places (Employee-table
+      // fallback) but the direct User lookup is exact — store/compare lowercase
+      // so the credentials we write here always match what login looks up.
+      const loginEmail = (emp.email || '').toLowerCase();
+      const emailTarget = (emp.email || emp.personalEmail || '').trim();
       try {
         const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
         const hashedPwd = await hashPasswordFast(pwd);
 
+        let action = '';
+        let tenantWritten = false;
+        let platformWritten = false;
+        // The User row that now holds the new bcrypt hash (mustChangePassword
+        // targets this id; null on the legacy linked path before linking).
+        let targetUserId: string | null = emp.userId || null;
+
         if (emp.userId) {
-          // Update existing user password in tenant DB
-          await db.user.update({
-            where: { id: emp.userId },
-            data: { password: hashedPwd, status: 'active' },
-          }).catch(() => null);
+          action = 'password_reset';
+          // ─── Update the existing account's password ───
+          // BUG_534 hardening: the old code swallowed update failures with
+          // .catch(() => null). When the User row lived in another DB (or the
+          // stored userId was stale) the password write silently no-oped and
+          // login kept failing with "Invalid email, employee ID, or password".
+          // The tenant write is now checked and retried by email before we
+          // declare failure; platform mirrors stay best-effort.
+          try {
+            await db.user.update({
+              where: { id: emp.userId },
+              data: { password: hashedPwd, status: 'active' },
+            });
+            tenantWritten = true;
+          } catch (tenantUpdErr) {
+            console.warn(
+              `[Credentials POST] tenant user update by id failed for ${empCode || emp.id} — retrying by email:`,
+              tenantUpdErr instanceof Error ? tenantUpdErr.message : tenantUpdErr,
+            );
+            if (loginEmail) {
+              const byEmail = await db.user.findUnique({ where: { email: loginEmail }, select: { id: true } }).catch(() => null);
+              if (byEmail) {
+                await db.user.update({
+                  where: { id: byEmail.id },
+                  data: { password: hashedPwd, status: 'active' },
+                }).catch(() => null);
+                tenantWritten = true;
+                targetUserId = byEmail.id;
+              }
+            }
+          }
 
           // ─── CRITICAL: Also sync to platform DB ───
           // Login flow checks platform DB FIRST. If the user also exists in
           // platform DB (e.g., from an earlier seed), the platform password
           // would override the tenant DB password. We must update BOTH.
-          await platformDb.user.update({
-            where: { id: emp.userId },
-            data: { password: hashedPwd, status: 'active' },
-          }).catch(() => null);
+          try {
+            await platformDb.user.update({
+              where: { id: emp.userId },
+              data: { password: hashedPwd, status: 'active' },
+            });
+            platformWritten = true;
+          } catch { /* no platform mirror row — tenant write is authoritative */ }
 
           // Also try to find by email in platform DB (in case ID differs)
-          const platformUserByEmail = await platformDb.user.findUnique({
-            where: { email: emp.email },
-            select: { id: true },
-          }).catch(() => null);
-          if (platformUserByEmail && platformUserByEmail.id !== emp.userId) {
-            await platformDb.user.update({
-              where: { id: platformUserByEmail.id },
-              data: { password: hashedPwd, status: 'active' },
+          if (loginEmail) {
+            const platformUserByEmail = await platformDb.user.findUnique({
+              where: { email: loginEmail },
+              select: { id: true },
             }).catch(() => null);
+            if (platformUserByEmail && platformUserByEmail.id !== emp.userId) {
+              const upd = await platformDb.user.update({
+                where: { id: platformUserByEmail.id },
+                data: { password: hashedPwd, status: 'active' },
+              }).catch(() => null);
+              if (upd) platformWritten = true;
+            }
           }
-
-          // ─── Mark credentials as 'invited' on the Employee record ───
-          // This is the source-of-truth for the credentials page.
-          // Without this, the employee would still show as "No Account"
-          // even after the admin explicitly created/reset their password.
-          await db.$executeRawUnsafe(
-            `UPDATE "Employee" SET "credentialsStatus" = 'invited', "credentialsInvitedAt" = NOW(), "credentialsInvitedBy" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
-            decoded.userId,
-            emp.id,
-          ).catch(() => null);
-
-          results.push({
-            employeeId: emp.employeeId,
-            name: `${emp.firstName} ${emp.lastName}`,
-            email: emp.email,
-            username: usernameFor(emp.employeeId, emp.email),
-            password: pwd,
-            action: 'password_reset',
-            success: true,
-          });
         } else {
+          action = 'account_created';
           // Create new user account
           // Resolve tenantId for the new user. The User row is created in the
           // tenant DB (possibly switched above via tenantId/companyId params),
@@ -680,7 +851,10 @@ export async function POST(request: Request) {
           }
           const newUser = await db.user.create({
             data: {
-              email: emp.email,
+              // Lowercase the account email — login lowercases its input before
+              // the exact-match User lookup, so a mixed-case address stored here
+              // would make every email login fail with "Invalid ... password".
+              email: loginEmail,
               password: hashedPwd,
               name: `${emp.firstName} ${emp.lastName}`,
               // Task 129 — Management designees default to the CEO role.
@@ -691,6 +865,8 @@ export async function POST(request: Request) {
               status: 'active',
             },
           });
+          tenantWritten = true;
+          targetUserId = newUser.id;
           // Link employee to user AND mark credentials as 'invited'
           await db.employee.update({
             where: { id: emp.id },
@@ -711,23 +887,120 @@ export async function POST(request: Request) {
               emp.id,
             ).catch(() => null);
           });
-          results.push({
-            employeeId: emp.employeeId,
-            name: `${emp.firstName} ${emp.lastName}`,
-            email: emp.email,
-            username: usernameFor(emp.employeeId, emp.email),
-            password: pwd,
-            action: 'account_created',
-            success: true,
-          });
         }
+
+        // ─── BUG_534: a password write must have ACTUALLY happened ───
+        if (!tenantWritten && !platformWritten) {
+          results.push({
+            employeeId: empCode,
+            name: empName,
+            email: emp.email || '',
+            username: usernameFor(empCode, loginEmail),
+            password: '',
+            action: action || 'failed',
+            success: false,
+            error: 'Could not update the login account password (account row not found in any database)',
+          });
+          continue;
+        }
+
+        // ─── Mark credentials as 'invited' on the Employee record ───
+        // This is the source-of-truth for the credentials page.
+        // Without this, the employee would still show as "No Account"
+        // even after the admin explicitly created/reset their password.
+        await db.$executeRawUnsafe(
+          `UPDATE "Employee" SET "credentialsStatus" = 'invited', "credentialsInvitedAt" = NOW(), "credentialsInvitedBy" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+          decoded.userId,
+          emp.id,
+        ).catch(() => null);
+
+        // ─── "Ask for a new password at first login" toggle ───
+        // The login response carries mustChangePassword and the client forces
+        // the change-password screen before the app is usable (BUG_352 flow).
+        // Raw SQL because some tenant DB Prisma clients predate the column.
+        try {
+          if (targetUserId) {
+            await db.$executeRawUnsafe(
+              `UPDATE "User" SET "mustChangePassword" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+              forceChange,
+              targetUserId,
+            );
+          }
+        } catch { /* column may not exist yet — non-fatal */ }
+
+        // ─── BUG_535: send the credentials email (invitation template) ───
+        let emailSent = false;
+        let emailError: string | undefined;
+        if (notifyEmail) {
+          if (!emailTarget) {
+            emailError = 'No email address on the employee record — nothing was sent';
+          } else {
+            const delivery = await sendCredentialsEmail({
+              db,
+              platformDb,
+              request,
+              employeeId: emp.id,
+              employeeCode: empCode,
+              firstName: emp.firstName || '',
+              lastName: emp.lastName || '',
+              username: usernameFor(empCode, loginEmail),
+              password: pwd,
+              emailTarget,
+              tenantIdHint: rulesTenantId,
+              sentById: String(decoded.userId || ''),
+              expiryDays: inviteExpiryDays,
+            });
+            emailSent = delivery.sent;
+            emailError = delivery.error;
+          }
+          // Credential-delivery audit row — records the REAL delivery outcome
+          // (and the failure reason); the plaintext password is never logged.
+          await db.auditLog.create({
+            data: {
+              userId: String(decoded.userId || ''),
+              action: emailSent ? 'CREDENTIAL_EMAIL_SENT' : 'CREDENTIAL_EMAIL_FAILED',
+              module: 'employees',
+              details: emailSent
+                ? `Credentials email delivered to ${emailTarget} for ${empName} (${empCode || 'no code'})`
+                : `Credentials email FAILED for ${empName} (${empCode || 'no code'})${emailError ? `: ${emailError}` : ''}`,
+              targetEmployeeId: emp.id,
+              fieldName: 'credentialsEmail',
+              ...(emailError ? { reason: emailError } : {}),
+            },
+          }).catch(() => null);
+        }
+
+        // ─── BUG_534: audit the password assignment ───
+        // 'Password assigned for <employeeName> (<code>) by <admin>' — the
+        // plaintext password is NEVER written to the audit log.
+        await db.auditLog.create({
+          data: {
+            userId: String(decoded.userId || ''),
+            action: 'EMPLOYEE_PASSWORD_ASSIGNED',
+            module: 'employees',
+            details: `Password assigned for ${empName} (${empCode || 'no code'}) by ${adminLabel}`,
+            targetEmployeeId: emp.id,
+          },
+        }).catch(() => null);
+
+        results.push({
+          employeeId: empCode,
+          name: empName,
+          email: emp.email || '',
+          username: usernameFor(empCode, loginEmail),
+          password: pwd,
+          action,
+          success: true,
+          emailSent,
+          ...(emailError ? { emailError } : {}),
+        });
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : 'Unknown error';
         // Handle unique email constraint - user might already exist with different employee
         if (errorMsg.includes('Unique constraint') || errorMsg.includes('unique')) {
           // Try to find existing user by email and link
           try {
-            const existingUser = await db.user.findUnique({ where: { email: emp.email } });
+            const existingUser = await db.user.findUnique({ where: { email: loginEmail } });
             if (existingUser) {
               const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
               const hashedPwd = await hashPasswordFast(pwd);
@@ -742,7 +1015,7 @@ export async function POST(request: Request) {
               }).catch(() => null);
               // Also try by email in case ID differs in platform DB
               const platformUserByEmail = await platformDb.user.findUnique({
-                where: { email: emp.email },
+                where: { email: loginEmail },
                 select: { id: true },
               }).catch(() => null);
               if (platformUserByEmail && platformUserByEmail.id !== existingUser.id) {
@@ -761,21 +1034,74 @@ export async function POST(request: Request) {
                 decoded.userId,
                 emp.id,
               ).catch(() => null);
+
+              // BUG_534 — audit the assignment on the linked-account path too
+              await db.auditLog.create({
+                data: {
+                  userId: String(decoded.userId || ''),
+                  action: 'EMPLOYEE_PASSWORD_ASSIGNED',
+                  module: 'employees',
+                  details: `Password assigned for ${empName} (${empCode || 'no code'}) by ${adminLabel}`,
+                  targetEmployeeId: emp.id,
+                },
+              }).catch(() => null);
+
+              let emailSent = false;
+              let emailError: string | undefined;
+              if (notifyEmail) {
+                if (!emailTarget) {
+                  emailError = 'No email address on the employee record — nothing was sent';
+                } else {
+                  const delivery = await sendCredentialsEmail({
+                    db,
+                    platformDb,
+                    request,
+                    employeeId: emp.id,
+                    employeeCode: empCode,
+                    firstName: emp.firstName || '',
+                    lastName: emp.lastName || '',
+                    username: usernameFor(empCode, loginEmail),
+                    password: pwd,
+                    emailTarget,
+                    tenantIdHint: rulesTenantId,
+                    sentById: String(decoded.userId || ''),
+                    expiryDays: inviteExpiryDays,
+                  });
+                  emailSent = delivery.sent;
+                  emailError = delivery.error;
+                }
+                await db.auditLog.create({
+                  data: {
+                    userId: String(decoded.userId || ''),
+                    action: emailSent ? 'CREDENTIAL_EMAIL_SENT' : 'CREDENTIAL_EMAIL_FAILED',
+                    module: 'employees',
+                    details: emailSent
+                      ? `Credentials email delivered to ${emailTarget} for ${empName} (${empCode || 'no code'})`
+                      : `Credentials email FAILED for ${empName} (${empCode || 'no code'})${emailError ? `: ${emailError}` : ''}`,
+                    targetEmployeeId: emp.id,
+                    fieldName: 'credentialsEmail',
+                    ...(emailError ? { reason: emailError } : {}),
+                  },
+                }).catch(() => null);
+              }
+
               results.push({
-                employeeId: emp.employeeId,
-                name: `${emp.firstName} ${emp.lastName}`,
-                email: emp.email,
-                username: usernameFor(emp.employeeId, emp.email),
+                employeeId: empCode,
+                name: empName,
+                email: emp.email || '',
+                username: usernameFor(empCode, loginEmail),
                 password: pwd,
                 action: 'linked_and_reset',
                 success: true,
+                emailSent,
+                ...(emailError ? { emailError } : {}),
               });
             } else {
               results.push({
-                employeeId: emp.employeeId,
-                name: `${emp.firstName} ${emp.lastName}`,
-                email: emp.email,
-                username: usernameFor(emp.employeeId, emp.email),
+                employeeId: empCode,
+                name: empName,
+                email: emp.email || '',
+                username: usernameFor(empCode, loginEmail),
                 password: '',
                 action: 'failed',
                 success: false,
@@ -784,10 +1110,10 @@ export async function POST(request: Request) {
             }
           } catch (linkErr) {
             results.push({
-              employeeId: emp.employeeId,
-              name: `${emp.firstName} ${emp.lastName}`,
-              email: emp.email,
-              username: usernameFor(emp.employeeId, emp.email),
+              employeeId: empCode,
+              name: empName,
+              email: emp.email || '',
+              username: usernameFor(empCode, loginEmail),
               password: '',
               action: 'failed',
               success: false,
@@ -796,10 +1122,10 @@ export async function POST(request: Request) {
           }
         } else {
           results.push({
-            employeeId: emp.employeeId,
-            name: `${emp.firstName} ${emp.lastName}`,
-            email: emp.email,
-            username: usernameFor(emp.employeeId, emp.email),
+            employeeId: empCode,
+            name: empName,
+            email: emp.email || '',
+            username: usernameFor(empCode, loginEmail),
             password: '',
             action: 'failed',
             success: false,
@@ -811,11 +1137,16 @@ export async function POST(request: Request) {
 
     const successCount = results.filter(r => r.success).length;
     const failCount = results.filter(r => !r.success).length;
+    // BUG_535 — real email delivery counts so the UI can report honestly
+    const emailOkCount = results.filter(r => r.emailSent === true).length;
+    const emailFailCount = results.filter(r => r.emailSent === false).length;
 
     return NextResponse.json({
       message: hasMore
         ? `Processed ${results.length} of ${totalCount} employees: ${successCount} succeeded, ${failCount} failed. ${totalCount - MAX_BATCH_SIZE} remaining — call again to process the next batch.`
-        : `Processed ${results.length} employees: ${successCount} succeeded, ${failCount} failed`,
+        : notifyEmail
+          ? `Processed ${results.length} employees: ${successCount} succeeded, ${failCount} failed; credentials email delivered for ${emailOkCount}, FAILED for ${emailFailCount}`
+          : `Processed ${results.length} employees: ${successCount} succeeded, ${failCount} failed`,
       results,
       summary: {
         total: results.length,
@@ -828,6 +1159,9 @@ export async function POST(request: Request) {
         processedCount: results.length,  // how many we actually processed
         remainingCount: hasMore ? totalCount - MAX_BATCH_SIZE : 0,
         partial: hasMore,  // true if there are more employees to process
+        // BUG_535 — real email delivery counts (when notifyEmail was requested)
+        emailsSent: emailOkCount,
+        emailsFailed: emailFailCount,
       },
     }, { headers: corsHeaders() });
   } catch (error) {
@@ -1005,7 +1339,9 @@ export async function PUT(request: Request) {
 
         const newUser = await db.user.create({
           data: {
-            email: employee.email,
+            // Lowercase the account email — login lowercases its input before
+            // the exact-match User lookup (see POST handler BUG_534 note).
+            email: (employee.email || '').toLowerCase(),
             password: hashedPwd,
             name: `${employee.firstName} ${employee.lastName}`,
             // Task 129 — Management designees default to the CEO role.
@@ -1021,6 +1357,20 @@ export async function PUT(request: Request) {
           data: { userId: newUser.id },
         });
       }
+
+      // ─── BUG_534: audit the password reset ───
+      // Same audit trail as the POST assignment flow — the plaintext password
+      // is NEVER written to the audit log.
+      const putAdminLabel = (decoded as { email?: string }).email || 'admin';
+      await db.auditLog.create({
+        data: {
+          userId: String(decoded.userId || ''),
+          action: 'EMPLOYEE_PASSWORD_ASSIGNED',
+          module: 'employees',
+          details: `Password reset for ${employee.firstName || ''} ${employee.lastName || ''} (${employee.employeeId || 'no code'}) by ${putAdminLabel}`.replace(/\s+\(/, ' ('),
+          targetEmployeeId: employee.id,
+        },
+      }).catch(() => null);
 
       return NextResponse.json({
         message: 'Password reset successfully',

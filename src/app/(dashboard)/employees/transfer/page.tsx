@@ -1,15 +1,15 @@
 'use client';
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (same pattern as the other employees module pages) */
 import { useState, useEffect, useMemo } from 'react';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
-  Section, Radio, Check, Timeline, toast, getAuthHeaders, apiUrl, useCompanyOptions,
-  useCompanyOptionsWithIds, useEmployeeOptions, useCompanyInfo,
+  Section, Radio, Check, Timeline, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
+  useCompanyOptionsWithIds, useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
-const TRANSFER_TYPES = ['Inter-branch', 'Inter-department', 'Change of manager', 'Inter-company', 'Promotion with transfer'];
-const GRADES = ['L1 — Leadership', 'L2 — Manager', 'L3 — Senior', 'L4 — Associate', 'L5 — Entry / Intern'];
-const COST_CENTRES = ['CC-100 Corporate', 'CC-200 Engineering', 'CC-300 Operations', 'CC-400 Quality', 'CC-500 People & HR'];
+// BUG_521 — 'Inter-company' removed (single company per tenant now).
+const TRANSFER_TYPES = ['Inter-branch', 'Inter-department', 'Change of manager', 'Promotion with transfer'];
 const PROMO_REASONS = ['Annual appraisal', 'Performance', 'Business requirement', 'Skill / competency upgrade', 'Role expansion', 'Manager recommendation'];
 
 const fmtCtc = (n: any) => {
@@ -18,8 +18,45 @@ const fmtCtc = (n: any) => {
   return '₹ ' + v.toLocaleString('en-IN');
 };
 
+const todayStr = () => {
+  const t = new Date();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+};
+
+/* ─── BUG_522 — helpers for the engine-backed Approval Flow panel ─── */
+const stepSub = (s: any) => {
+  const base = s.status === 'approved'
+    ? (s.comments ? `Approved · ${s.comments}` : 'Approved')
+    : s.status === 'rejected'
+      ? (s.comments ? `Rejected · ${s.comments}` : 'Rejected')
+      : s.status === 'pending'
+        ? 'Awaiting decision'
+        : s.status === 'skipped' ? 'Skipped' : 'Not started';
+  return s.viaProxy && s.status === 'approved' ? `${base} (via proxy)` : base;
+};
+
+const flowItems = (req: any, configuredTiers: any[]) => {
+  if (req && Array.isArray(req.steps) && req.steps.length) {
+    return req.steps.map((s: any) => ({
+      t: `Level ${s.levelNo} — ${s.approverLabel || 'Approver'}`,
+      s: stepSub(s),
+      state: s.status === 'approved' ? 'done' : s.status === 'pending' ? 'cur' : '',
+    }));
+  }
+  if (configuredTiers.length) return configuredTiers.map((t: any) => ({ t: t.label, s: 'Not started' }));
+  return [{ t: 'Direct apply', s: 'No approval workflow configured — transfers apply on submission' }];
+};
+
+const statusTone = (t: any) => {
+  const label = String(t.statusLabel || t.status || '').toLowerCase();
+  if (label.startsWith('approved')) return 'green';
+  if (label.startsWith('rejected')) return 'red';
+  if (label.startsWith('pending')) return 'amber';
+  return 'gray';
+};
+
 export default function TransferPage() {
-  const [type, setType] = useState('Inter-company');
+  const [type, setType] = useState('Inter-branch');
   const [selectedEmpOpt, setSelectedEmpOpt] = useState('');
   const [rp, setRp] = useState<any>({});
   const [transfers, setTransfers] = useState<any[]>([]);
@@ -29,15 +66,15 @@ export default function TransferPage() {
   const { departments, branches, designations } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const { empOptions, managers, employees } = useEmployeeOptions();
-  const { companyName } = useCompanyInfo();
+  // BUG_516/BUG_521 — grade & cost centre come from the Employee Configuration
+  // masters API — no hardcoded lists.
+  const { names: gradeOptions } = useEmployeeMasters('grade');
+  const { names: costCentres } = useEmployeeMasters('cost_center');
   const isPromotion = type === 'Promotion with transfer';
 
   // BUG_282 fix: track relocation choice so the allowance field can be
   // enabled only when relocation is required.
   const [relocationRequired, setRelocationRequired] = useState('No');
-  // BUG_280 fix: track the chosen destination legal entity so we can warn
-  // when an Inter-company transfer picks the same entity as the current one.
-  const [newLegalEntity, setNewLegalEntity] = useState('');
   // New-assignment dropdowns are wired to state so the submitted payload
   // actually carries what HR picked (previously the values were lost).
   const [newAssign, setNewAssign] = useState<any>({});
@@ -45,6 +82,8 @@ export default function TransferPage() {
   const [effDate, setEffDate] = useState('');
   const [xferReason, setXferReason] = useState('Business requirement');
   const [remarks, setRemarks] = useState('');
+  // BUG_516 — inline per-field validation errors (client + server messages).
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   // ─── Promotion form state (Transfer Type = Promotion with transfer) ───
   const [pGrade, setPGrade] = useState('');
@@ -58,6 +97,32 @@ export default function TransferPage() {
   const [pApplyCtc, setPApplyCtc] = useState(true);
   const [pUpdateRecord, setPUpdateRecord] = useState(true);
 
+  // BUG_519 — the four on-approval options must actually reach the API.
+  const [oLetter, setOLetter] = useState(true);
+  const [oNotifyMgr, setONotifyMgr] = useState(true);
+  const [oPolicies, setOPolicies] = useState(true);
+  const [oMoveReportees, setOMoveReportees] = useState(true);
+  // BUG_518 — reportee options (wired through to the API + engine meta).
+  const [movePendingApprovals, setMovePendingApprovals] = useState(true);
+  const [notifyReporteesEmail, setNotifyReporteesEmail] = useState(true);
+
+  // BUG_517 — server-resolved current assignment (names from the DB record).
+  const [current, setCurrent] = useState<any>(null);
+  // BUG_518 — direct reports of the selected employee (server query).
+  const [reportees, setReportees] = useState<any[]>([]);
+  // BUG_520 — leave/attendance policy masters + auto-map suggestion.
+  const [policiesInfo, setPoliciesInfo] = useState<any>(null);
+  const [policySel, setPolicySel] = useState<any>({});
+  // BUG_520 — balance / cut-off choices (stored in the engine request meta).
+  const [balanceOpt, setBalanceOpt] = useState('Carry forward (pro-rated)');
+  const [attCutOff, setAttCutOff] = useState('Effective date');
+  const [pendingLeaveOpt, setPendingLeaveOpt] = useState('Re-route to new approver');
+
+  // BUG_522 — configured workflow + live engine request for the panel.
+  const [flow, setFlow] = useState<any>(null);
+  const [flowReq, setFlowReq] = useState<any>(null);
+  const [letterModal, setLetterModal] = useState<{ title: string; content: string } | null>(null);
+
   const loadTransfers = () => {
     setLoading(true);
     fetch(apiUrl('/api/employees/transfer?limit=50'), { headers: getAuthHeaders() })
@@ -66,10 +131,14 @@ export default function TransferPage() {
         const list = d.transfers || d.data || d.items || [];
         setTransfers(list);
         setLoading(false);
+        // BUG_522 — the panel mirrors the newest request that runs on the engine.
+        const withApproval = list.find((t: any) => t.approval);
+        setFlowReq(withApproval?.approval || null);
       })
       .catch(() => setLoading(false));
   };
 
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- initial load sets the loading flag synchronously (same pattern as the other employees pages)
   useEffect(() => { loadTransfers(); }, []);
 
   const parseOption = (opt: string) => {
@@ -92,6 +161,7 @@ export default function TransferPage() {
   // Full employee record (grade / salary live in extra DB columns returned by
   // the detail API, not by the list endpoint).
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset when the selection is cleared is intentional
     if (!selectedEmp?.id) { setDetail(null); return; }
     let cancelled = false;
     fetch(apiUrl(`/api/employees/${selectedEmp.id}`), { headers: getAuthHeaders() })
@@ -101,38 +171,47 @@ export default function TransferPage() {
     return () => { cancelled = true; };
   }, [selectedEmp?.id]);
 
-  const reportees = selectedEmp
-    ? employees.filter((e: any) => {
-        const mgrName = e.reportingManager
-          ? `${(e.reportingManager.firstName || '').trim()} ${(e.reportingManager.lastName || '').trim()}`.trim()
-          : '';
-        return mgrName && mgrName === selName;
+  // BUG_517/BUG_518/BUG_520/BUG_522 — everything about the selected employee
+  // is loaded from the transfer API: real current assignment, leave balance,
+  // direct reportees, policy mapping and the configured approval workflow.
+  useEffect(() => {
+    if (!selectedEmp?.id) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset when the selection is cleared is intentional
+      setCurrent(null); setReportees([]); setPoliciesInfo(null); setRp({});
+      return;
+    }
+    let cancelled = false;
+    fetch(apiUrl(`/api/employees/transfer?employeeId=${encodeURIComponent(selectedEmp.id)}&workflow=1`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled) return;
+        setCurrent(d.current || null);
+        setReportees(d.reportees || []);
+        setPoliciesInfo(d.policies || null);
+        setFlow(d.approvalFlow || null);
+        setRp({});
       })
-    : [];
-
-  const legalOptions = companyName ? [companyName] : [];
-  // BUG_280 fix: derive the current legal entity + a mismatch flag used to
-  // warn when an Inter-company transfer keeps the same entity.
-  const currentLegalEntity = selectedEmp ? (detail?.company?.name || selectedEmp.company?.name || companyName || '') : (companyName || '');
-  const entityMismatch =
-    !isPromotion &&
-    type === 'Inter-company' &&
-    !!newLegalEntity &&
-    !!currentLegalEntity &&
-    newLegalEntity === currentLegalEntity;
+      .catch(() => {
+        if (!cancelled) { setCurrent(null); setReportees([]); }
+      });
+    return () => { cancelled = true; };
+  }, [selectedEmp?.id]);
 
   const mgrNameOf = (m: any) => `${(m?.firstName || '').trim()} ${(m?.lastName || '').trim()}`.trim();
   const managerOptions = useMemo(() => managers.filter((m: string) => m !== selName), [managers, selName]);
   const managerEmployeeByName = (name: string) =>
     employees.find((e: any) => mgrNameOf(e) === name) || null;
 
-  const curDesig = selectedEmp?.designation?.title || selectedEmp?.designation || '';
-  const curDept = selectedEmp?.department?.name || '';
-  const curBranch = selectedEmp?.branch?.name || '';
-  const curMgr = selectedEmp?.reportingManager ? mgrNameOf(selectedEmp.reportingManager) : '';
+  // BUG_517 — the Current column prefers the server-resolved record
+  // (department/designation/manager NAMES resolved from the ids).
+  const dash = (v: any) => (v && v !== '—' ? v : '');
+  const curDesig = dash(current?.designation) || selectedEmp?.designation?.title || selectedEmp?.designation || '';
+  const curDept = dash(current?.department) || selectedEmp?.department?.name || '';
+  const curBranch = dash(current?.branch) || selectedEmp?.branch?.name || '';
+  const curMgr = dash(current?.reportingManager) || (selectedEmp?.reportingManager ? mgrNameOf(selectedEmp.reportingManager) : '');
   const curGrade = detail?.grade || '';
   const curCtc = detail?.salary ?? null;
-  const curCostCentre = selectedEmp?.costCenter || '';
+  const curCostCentre = current?.costCenter || selectedEmp?.costCenter || '';
 
   const idOf = (name: string, list: any[], key: string) =>
     (list.find((x: any) => x[key] === name)?.id) || null;
@@ -141,12 +220,43 @@ export default function TransferPage() {
   const incrementPct = useMemo(() => {
     if (pSalaryRev !== 'Yes' || !curCtc || !revisedCtcNum || isNaN(revisedCtcNum)) return null;
     return (((revisedCtcNum - Number(curCtc)) / Number(curCtc)) * 100).toFixed(1);
-  }, [pSalaryRev, curCtc, pRevisedCtc]);
+  }, [pSalaryRev, curCtc, revisedCtcNum]);
+
+  /* BUG_516 — client validation: at least ONE changed assignment and an
+     effective date of today or later, with inline errors beside the fields. */
+  const currentValues: Record<string, string> = {
+    'Department': curDept,
+    'Designation': curDesig,
+    'Branch': curBranch,
+    'Reporting Manager': curMgr,
+    'Cost Center': curCostCentre,
+  };
+  const changedRows = () =>
+    Object.keys(currentValues).filter(l => (newAssign[l] || '').trim() !== '' && (newAssign[l] || '').trim() !== (currentValues[l] || '').trim());
+
+  const validateForm = (): Record<string, string> => {
+    const errs: Record<string, string> = {};
+    if (!effDate) errs.transferDate = 'Effective date is required.';
+    else if (effDate < todayStr()) errs.transferDate = 'Effective date must be today or later.';
+    if (isPromotion) {
+      if (!(newAssign['Designation'] || '').trim()) errs.designation = 'Select the promoted designation.';
+      const anyChange = changedRows().length > 0 || (pSalaryRev === 'Yes' && revisedCtcNum > 0) || (newAssign['Grade / Level'] || '').trim() !== '';
+      if (!anyChange) errs.assignments = 'Select at least one change — designation, grade, department, branch, reporting manager, CTC.';
+    } else if (changedRows().length === 0) {
+      errs.assignments = 'Select at least one new assignment — department, designation, branch, reporting manager or cost centre must change.';
+    }
+    return errs;
+  };
 
   const submit = async () => {
     if (!selectedEmp) { toast('Select an employee first', 'red'); return; }
-    if (!effDate) { toast(isPromotion ? 'Promotion effective date is required' : 'Effective date is required', 'red'); return; }
-
+    const errs = validateForm();
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
+      toast(Object.values(errs)[0], 'red');
+      return;
+    }
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const newDeptId = idOf(newAssign['Department'] || curDept, deptObjs, 'name');
@@ -154,6 +264,24 @@ export default function TransferPage() {
       const newBranchId = idOf(newAssign['Branch'] || curBranch, branchObjs, 'name');
       const mgrName = newAssign['Reporting Manager'] || curMgr;
       const mgrEmp = mgrName ? managerEmployeeByName(mgrName) : null;
+      // BUG_518 — reportee plan: null newManagerId = moves with the manager.
+      const reporteePlan = reportees.map((r: any) => {
+        const chosen = String(rp[r.name] || '').trim();
+        const isMoveWithMgr = !chosen || chosen === 'Move with transferring manager';
+        return {
+          reporteeId: r.id,
+          reporteeName: r.name,
+          newManagerId: isMoveWithMgr ? null : (managerEmployeeByName(chosen)?.id || null),
+          newManagerName: isMoveWithMgr ? undefined : chosen,
+        };
+      });
+      // BUG_520 — chosen policies fall back to the auto-mapped suggestion.
+      const leavePolicyId = policySel['Leave policy']
+        ? (policiesInfo?.leave || []).find((p: any) => p.name === policySel['Leave policy'])?.id || null
+        : (policiesInfo?.suggestedLeave?.id || null);
+      const attendancePolicyId = policySel['Attendance policy']
+        ? (policiesInfo?.attendance || []).find((p: any) => p.name === policySel['Attendance policy'])?.id || null
+        : (policiesInfo?.suggestedAttendance?.id || null);
 
       const payload: any = {
         employeeId: selectedEmp.id,
@@ -168,10 +296,15 @@ export default function TransferPage() {
         transferDate: effDate,
         reason: isPromotion ? pReason : xferReason,
         comments: isPromotion ? pRemarks : remarks,
+        costCenter: (newAssign['Cost Center'] || '').trim() || null,
+        transferOptions: { generateLetter: oLetter, notifyOldNewManager: oNotifyMgr, applyPolicies: oPolicies, moveReportees: oMoveReportees },
+        reporteePlan,
+        movePendingApprovals,
+        notifyReportees: notifyReporteesEmail,
+        policies: { leavePolicyId, attendancePolicyId, balanceOnTransfer: balanceOpt, attendanceCutOff: attCutOff, pendingLeaveHandling: pendingLeaveOpt },
       };
 
       if (isPromotion) {
-        if (!newDesigId) { toast('Select the promoted designation', 'red'); setSubmitting(false); return; }
         payload.promotionDetails = {
           effectiveDate: effDate,
           reason: pReason,
@@ -206,14 +339,21 @@ export default function TransferPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        // BUG_516 — server per-field messages render inline too.
+        const serverErrors = data.fieldErrors && typeof data.fieldErrors === 'object' ? data.fieldErrors : {};
+        setFieldErrors(prev => ({ ...prev, ...serverErrors }));
         toast(data.error || 'Failed to submit', 'red');
         return;
       }
-      toast(data.message || (isPromotion ? 'Promotion applied — employee record updated' : 'Transfer sent for HR approval'));
+      setFieldErrors({});
+      toast(data.message || (isPromotion ? 'Promotion applied — employee record updated' : 'Transfer sent for approval'));
+      if (data.approval) setFlowReq(data.approval);
       loadTransfers();
       if (isPromotion) {
         setPGrade(''); setPReason(''); setPSalaryRev('No'); setPRevisedCtc('');
         setPAllowance(''); setPRemarks(''); setNewAssign({});
+      } else {
+        setNewAssign({}); setRp({}); setEffDate(''); setRemarks(''); setPolicySel({});
       }
     } catch (e: any) {
       toast(e?.message || 'Network error while submitting', 'red');
@@ -222,28 +362,46 @@ export default function TransferPage() {
     }
   };
 
+  const openLetter = (transferId: string) => {
+    fetch(apiUrl(`/api/employees/transfer?letterOf=${encodeURIComponent(transferId)}`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (d.letter?.content) setLetterModal({ title: d.letter.title || 'Transfer Letter', content: d.letter.content });
+        else toast('No transfer letter has been generated for this request yet', 'red');
+      })
+      .catch(() => toast('Could not load the transfer letter', 'red'));
+  };
+
   const xferRows: any[] = isPromotion
     ? [
         ['Designation', curDesig, designations],
-        ['Grade / Level', curGrade, GRADES],
+        ['Grade / Level', curGrade, gradeOptions],
         ['Department', curDept, departments],
         ['Branch', curBranch, branches],
         ['Reporting Manager', curMgr, managerOptions],
-        ['Cost Center', curCostCentre, COST_CENTRES],
+        ['Cost Center', curCostCentre, costCentres],
       ]
     : [
-        ['Legal Entity', currentLegalEntity, legalOptions.length ? legalOptions : (companyName ? [companyName] : [])],
+        // BUG_521 — Legal Entity row removed entirely.
         ['Branch', curBranch, branches],
         ['Department', curDept, departments],
         ['Designation', curDesig, designations],
         ['Reporting Manager', curMgr, managerOptions],
-        ['Cost Center', curCostCentre, COST_CENTRES],
+        ['Cost Center', curCostCentre, costCentres],
       ];
+
+  const flowSub = flowReq
+    ? `Request ${flowReq.requestNo} — ${flowReq.status === 'in_progress'
+        ? `pending approval, level ${flowReq.currentLevel}/${flowReq.totalLevels}`
+        : flowReq.status === 'approved' ? 'approved — all levels completed' : flowReq.status}`
+    : (flow?.configured
+        ? 'Configured workflow — levels start when a transfer is submitted'
+        : 'No approval workflow configured — transfers apply directly on submission');
 
   return (
     <div className="content-in">
       <PageHeader icon="transfer" title="Transfer"
-        sub="Move employees between branches, departments, managers or companies — policies and reportees move with them"
+        sub="Move employees between branches, departments or managers — policies and reportees move with them"
         actions={<Btn icon="list" onClick={loadTransfers}>Transfer History</Btn>} />
       <div className="cols-2-1">
         <Card>
@@ -278,11 +436,15 @@ export default function TransferPage() {
                     </div>
                   ))}
                 </div>
+                {fieldErrors.assignments && <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }}>{fieldErrors.assignments}</div>}
               </Section>
 
               <Section title="Promotion Details" sub="Effective date, reason and the salary revision that comes with the promotion">
                 <Grid cols={3}>
-                  <Field label="Effective Date" req><Input type="date" value={effDate} onChange={(e: any) => setEffDate(e.target.value)} /></Field>
+                  <Field label="Effective Date" req>
+                    <Input type="date" min={todayStr()} value={effDate} onChange={(e: any) => setEffDate(e.target.value)} />
+                    {fieldErrors.transferDate && <span className="xs" style={{ color: '#b91c1c', display: 'block', marginTop: 4 }}>{fieldErrors.transferDate}</span>}
+                  </Field>
                   <Field label="Promotion Reason" req>
                     <Select options={PROMO_REASONS} value={pReason} onChange={(e: any) => setPReason(e.target.value)} placeholder="Select reason" />
                   </Field>
@@ -317,7 +479,7 @@ export default function TransferPage() {
               <div className="ffoot">
                 <span className="muted xs">Promotion details are saved to the employee record on submit</span>
                 <div className="row g8">
-                  <Btn onClick={() => { setType('Inter-company'); setNewAssign({}); }}>Cancel</Btn>
+                  <Btn onClick={() => { setType('Inter-branch'); setNewAssign({}); setFieldErrors({}); }}>Cancel</Btn>
                   <Btn variant="primary" icon="check" disabled={submitting} onClick={submit}>{submitting ? 'Applying…' : 'Apply Promotion'}</Btn>
                 </div>
               </div>
@@ -332,12 +494,13 @@ export default function TransferPage() {
                       <span className="lbl">{l}</span>
                       <div className="xf-cur">{c || '—'}</div>
                       <Icon name="right" size={14} />
-                      {l === 'Legal Entity' ? (
-                        <Select
-                          options={opts}
-                          placeholder="Select"
-                          value={newLegalEntity}
-                          onChange={(e: any) => setNewLegalEntity(e.target.value)}
+                      {/* BUG_516/BUG_521 — cost centre falls back to free text
+                          when no cost-centre master is configured (no dummy data). */}
+                      {l === 'Cost Center' && costCentres.length === 0 ? (
+                        <Input
+                          placeholder="Enter cost centre"
+                          value={newAssign[l] || ''}
+                          onChange={(e: any) => setNewAssign({ ...newAssign, [l]: e.target.value })}
                         />
                       ) : (
                         <Select
@@ -350,34 +513,66 @@ export default function TransferPage() {
                     </div>
                   ))}
                 </div>
-                {entityMismatch && (
-                  <div className="warn" style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <Icon name="alert" size={14} /> New Legal Entity must differ from the Current entity for an Inter-company transfer.
-                  </div>
-                )}
+                {fieldErrors.assignments && <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }}>{fieldErrors.assignments}</div>}
+                {fieldErrors.reportingManager && <div className="xs" style={{ color: '#b91c1c', marginTop: 4 }}>{fieldErrors.reportingManager}</div>}
               </Section>
-              <Section title="Leave & Attendance — auto-mapped to new company policy"
-                sub="Picked from the destination entity's policy master. Override only with HR approval."
+              <Section title="Leave & Attendance — auto-mapped"
+                sub="Current mappings come from the employee record; the mapped policy applies from the effective date"
                 right={<Badge tone={selectedEmpOpt ? 'green' : 'gray'}>{selectedEmpOpt ? 'Ready to map' : 'Awaiting selection'}</Badge>}>
                 {!selectedEmp ? (
                   <div className="muted sm empty-note" style={{ padding: 24, textAlign: 'center' }}>
                     <Icon name="info" size={16} style={{ opacity: 0.5, marginBottom: 6 }} />
-                    <div>Select an employee and destination to fetch the policy mapping.</div>
+                    <div>Select an employee to fetch the current and after-transfer policy mapping.</div>
                   </div>
                 ) : (
-                  <div className="muted sm empty-note" style={{ padding: 24, textAlign: 'center' }}>
-                    <Icon name="refresh" size={16} style={{ opacity: 0.5, marginBottom: 6 }} />
-                    <div>Policy mapping will be fetched from the destination entity&rsquo;s policy master on submission.</div>
-                  </div>
+                  <>
+                    {/* BUG_520 — real current + after-transfer policy names. */}
+                    <div className="xfer">
+                      <div className="xf-h"><span /><b>Current policy</b><span /><b>After transfer</b></div>
+                      <div className="xf-r">
+                        <span className="lbl">Leave policy</span>
+                        <div className="xf-cur">{current?.leavePolicyName || 'Not recorded'}</div>
+                        <Icon name="right" size={14} />
+                        <div className="xf-cur">{policiesInfo?.suggestedLeave?.name || 'No leave policy configured'}</div>
+                      </div>
+                      <div className="xf-r">
+                        <span className="lbl">Attendance policy</span>
+                        <div className="xf-cur">{current?.attendancePolicyName || 'Not recorded'}</div>
+                        <Icon name="right" size={14} />
+                        <div className="xf-cur">{policiesInfo?.suggestedAttendance?.name || 'No attendance policy configured'}</div>
+                      </div>
+                    </div>
+                    {(policiesInfo?.leaveNotes || []).length > 0 && (
+                      <div className="muted xs" style={{ marginTop: 10 }}>
+                        {(policiesInfo.leaveNotes as string[]).map((n, i) => <div key={i}>· {n}</div>)}
+                      </div>
+                    )}
+                    <div className="mt16"><Grid cols={3}>
+                      <Field label="Leave policy after transfer" hint="Override only with HR approval">
+                        <Select
+                          options={(policiesInfo?.leave || []).map((p: any) => p.name)}
+                          value={policySel['Leave policy'] || ''}
+                          onChange={(e: any) => setPolicySel({ ...policySel, 'Leave policy': e.target.value })}
+                          placeholder={policiesInfo?.suggestedLeave?.name || 'Auto-mapped'}
+                        />
+                      </Field>
+                      <Field label="Attendance policy after transfer" hint="Override only with HR approval">
+                        <Select
+                          options={(policiesInfo?.attendance || []).map((p: any) => p.name)}
+                          value={policySel['Attendance policy'] || ''}
+                          onChange={(e: any) => setPolicySel({ ...policySel, 'Attendance policy': e.target.value })}
+                          placeholder={policiesInfo?.suggestedAttendance?.name || 'Auto-mapped'}
+                        />
+                      </Field>
+                      <Field label="Leave balance on transfer" req><Select options={['Carry forward (pro-rated)', 'Encash & reset', 'Carry forward as-is']} value={balanceOpt} onChange={(e: any) => setBalanceOpt(e.target.value)} /></Field>
+                      <Field label="Attendance cut-off"><Select options={['Effective date', 'End of payroll month']} value={attCutOff} onChange={(e: any) => setAttCutOff(e.target.value)} /></Field>
+                      <Field label="Pending leave requests"><Select options={['Re-route to new approver', 'Auto-cancel']} value={pendingLeaveOpt} onChange={(e: any) => setPendingLeaveOpt(e.target.value)} /></Field>
+                    </Grid></div>
+                  </>
                 )}
-                <div className="mt16"><Grid cols={3}>
-                  <Field label="Leave balance on transfer" req><Select options={['Carry forward (pro-rated)', 'Encash & reset', 'Carry forward as-is']} defaultValue="Carry forward (pro-rated)" /></Field>
-                  <Field label="Attendance cut-off"><Select options={['Effective date', 'End of payroll month']} defaultValue="Effective date" /></Field>
-                  <Field label="Pending leave requests"><Select options={['Re-route to new approver', 'Auto-cancel']} defaultValue="Re-route to new approver" /></Field>
-                </Grid></div>
               </Section>
               <Section title="Transfer of Reportees" sub={selectedEmp ? `${selName || 'Employee'} has ${reportees.length} direct report${reportees.length === 1 ? '' : 's'} — choose who they report to after the move` : 'Select an employee to see their reportees'}>
-                {reportees.length === 0 ? (
+                {!selectedEmp || reportees.length === 0 ? (
                   <div className="muted sm empty-note" style={{ padding: 24, textAlign: 'center' }}>
                     <Icon name="info" size={16} style={{ opacity: 0.5, marginBottom: 6 }} />
                     <div>{selectedEmp ? 'No direct reports for this employee.' : 'Select an employee above to see their reportees.'}</div>
@@ -387,46 +582,47 @@ export default function TransferPage() {
                     <div className="rp-row muted xs" style={{ fontWeight: 600 }}>
                       <span>Reportee</span><span /><span>New reporting manager</span>
                     </div>
-                    {reportees.map((r: any) => {
-                      const name = `${(r.firstName || '').trim()} ${(r.lastName || '').trim()}`.trim() || '—';
-                      return (
-                        <div key={name} className="rp-row">
-                          <div className="row g10">
-                            <Avatar name={name} size={28} />
-                            <div><b className="sm">{name}</b><div className="muted xs">Currently → {selName}</div></div>
-                          </div>
-                          <Icon name="right" size={14} style={{ color: '#94a39e' }} />
-                          <Select options={[...managers, 'Move with transferring manager']} value={rp[name]} onChange={(e: any) => setRp({ ...rp, [name]: e.target.value })} placeholder="Select" />
+                    {reportees.map((r: any) => (
+                      <div key={r.id} className="rp-row">
+                        <div className="row g10">
+                          <Avatar name={r.name} size={28} />
+                          <div><b className="sm">{r.name}</b><div className="muted xs">Currently → {selName}{r.designation ? ` · ${r.designation}` : ''}</div></div>
                         </div>
-                      );
-                    })}
+                        <Icon name="right" size={14} style={{ color: '#94a39e' }} />
+                        <Select options={[...managerOptions, 'Move with transferring manager']} value={rp[r.name] || ''} onChange={(e: any) => setRp({ ...rp, [r.name]: e.target.value })} placeholder="Select" />
+                      </div>
+                    ))}
+                    <div className="row g24 wrap mt16">
+                      {/* BUG_518 — both options actually reach the API. */}
+                      <Check label="Transfer pending approvals of reportees" on={movePendingApprovals} onChange={setMovePendingApprovals} />
+                      <Check label="Notify reportees by email" on={notifyReporteesEmail} onChange={setNotifyReporteesEmail} />
+                    </div>
                   </>
                 )}
-                <div className="row g24 wrap mt16">
-                  <Check label="Transfer pending approvals of reportees" def />
-                  <Check label="Notify reportees by email" def />
-                </div>
               </Section>
               <Section title="Transfer Details"><Grid cols={3}>
-                <Field label="Effective Date" req><Input type="date" value={effDate} onChange={(e: any) => setEffDate(e.target.value)} /></Field>
+                <Field label="Effective Date" req>
+                  <Input type="date" min={todayStr()} value={effDate} onChange={(e: any) => setEffDate(e.target.value)} />
+                  {fieldErrors.transferDate && <span className="xs" style={{ color: '#b91c1c', display: 'block', marginTop: 4 }}>{fieldErrors.transferDate}</span>}
+                </Field>
                 <Field label="Relocation Required">
                   <Select options={['Yes', 'No']} value={relocationRequired} onChange={(e: any) => setRelocationRequired(e.target.value)} />
                 </Field>
                 <Field label="Relocation Allowance"><Input placeholder="0" disabled={relocationRequired !== 'Yes'} /></Field>
                 <Field label="Reason for Transfer" req><Select options={['Business requirement', 'Employee request', 'Performance', 'Restructuring', 'Promotion']} value={xferReason} onChange={(e: any) => setXferReason(e.target.value)} /></Field>
-                <Field label="Remarks" span={3}><Textarea value={remarks} onChange={(e: any) => setRemarks(e.target.value)} /></Field>
+                <Field label="Remarks" span={2}><Textarea value={remarks} onChange={(e: any) => setRemarks(e.target.value)} /></Field>
               </Grid></Section>
               <Section title="On Approval"><div className="row g24 wrap">
-                <Check label="Generate transfer letter" def />
-                <Check label="Notify old & new manager" def />
-                <Check label="Apply new leave & attendance policy" def />
-                <Check label="Move reportees" def />
+                {/* BUG_519 — all four options are wired to the request. */}
+                <Check label="Generate transfer letter" on={oLetter} onChange={setOLetter} />
+                <Check label="Notify old & new manager" on={oNotifyMgr} onChange={setONotifyMgr} />
+                <Check label="Apply new leave & attendance policy" on={oPolicies} onChange={setOPolicies} />
+                <Check label="Move reportees" on={oMoveReportees} onChange={setOMoveReportees} />
               </div></Section>
               <div className="ffoot">
-                <span className="muted xs">Inter-company transfers require HR Head approval</span>
+                <span className="muted xs">At least one assignment must change — the request runs through the configured approval workflow</span>
                 <div className="row g8">
-                  <Btn>Cancel</Btn>
-                  <Btn>Save as Draft</Btn>
+                  <Btn onClick={() => { setNewAssign({}); setEffDate(''); setRemarks(''); setFieldErrors({}); setRp({}); setPolicySel({}); }}>Cancel</Btn>
                   <Btn variant="primary" icon="check" disabled={submitting} onClick={submit}>{submitting ? 'Submitting…' : 'Submit for Approval'}</Btn>
                 </div>
               </div>
@@ -444,7 +640,9 @@ export default function TransferPage() {
                   <dt>Joined</dt><dd>{selectedEmp?.dateOfJoining ? new Date(selectedEmp.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
                   {isPromotion && <><dt>Grade</dt><dd>{curGrade || '—'}</dd></>}
                   {isPromotion && <><dt>Current CTC</dt><dd>{fmtCtc(curCtc)}</dd></>}
-                  <dt>Leave balance</dt><dd>{selectedEmp.leaveBalance || '—'}</dd>
+                  {/* BUG_517 — leave balance from the employee record ('Not
+                      recorded' when no balance rows exist — never a wrong value). */}
+                  <dt>Leave balance</dt><dd>{current?.leaveBalanceLabel || 'Not recorded'}</dd>
                   <dt>Reportees</dt><dd>{reportees.length}</dd>
                 </dl>
               </div>
@@ -455,18 +653,15 @@ export default function TransferPage() {
               </div>
             )}
           </Card>
-          <Card title="Approval Flow">
+          {/* BUG_522 — the panel renders the CONFIGURED workflow before submit
+              and the live per-level engine status after submit. */}
+          <Card title="Approval Flow" sub={isPromotion ? 'Promotions are applied by HR on submission' : flowSub}>
             <Timeline items={isPromotion ? [
               { t: 'Initiated by HR', s: 'Promotion with transfer', state: 'done' },
               { t: 'Applied to employee record', s: 'Designation, grade & CTC updated', state: 'cur' },
               { t: 'Manager notified', s: pNotifyMgr ? 'Old & new manager' : 'Skipped' },
               { t: 'Promotion letter', s: pLetter ? 'Generated' : 'Skipped' },
-            ] : [
-              { t: 'Initiated by HR', s: 'Pending', state: 'cur' },
-              { t: 'Current Manager', s: 'Pending' },
-              { t: 'Receiving entity HR', s: 'Pending' },
-              { t: 'HR Head', s: 'Final approval' },
-            ]} />
+            ] : flowItems(flowReq, flow?.configured ? flow.tiers : [])} />
           </Card>
           <Card title="Recent Transfers" pad={false}>
             {loading ? (
@@ -484,7 +679,12 @@ export default function TransferPage() {
                     <span className="ic-sq"><Icon name={promo ? 'trend' : 'transfer'} size={14} /></span>
                     <div>
                       <b>{t.employeeName || `${t.employee?.firstName || ''} ${t.employee?.lastName || ''}`}</b>
-                      <span>{sub}{t.status ? ` · ${t.status}` : ''}</span>
+                      {/* BUG_522 — real engine status per request. */}
+                      <span>{sub}{t.statusLabel ? ` · ${t.statusLabel}` : ''}</span>
+                    </div>
+                    <div className="row g8" style={{ marginLeft: 'auto', alignItems: 'center' }}>
+                      <Badge tone={statusTone(t)}>{t.statusLabel || t.status || '—'}</Badge>
+                      {!!t.letterId && <Btn small onClick={() => openLetter(t.id)}>View Letter</Btn>}
                     </div>
                   </div>
                 );
@@ -493,6 +693,15 @@ export default function TransferPage() {
           </Card>
         </div>
       </div>
+      <Modal open={!!letterModal} onClose={() => setLetterModal(null)} title={letterModal?.title || 'Transfer Letter'} w={760}>
+        <div style={{ maxHeight: 520, overflowY: 'auto' }}>
+          <iframe
+            srcDoc={letterModal?.content || ''}
+            title="Transfer letter"
+            style={{ width: '100%', height: 480, border: '1px solid #e3e8e6', borderRadius: 8, background: '#fff' }}
+          />
+        </div>
+      </Modal>
     </div>
   );
 }

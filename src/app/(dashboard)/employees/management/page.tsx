@@ -2,7 +2,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Table, EmpCell, SearchBox, toast, getAuthHeaders, apiUrl, useCompanyOptions,
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Table, EmpCell, SearchBox, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -19,6 +19,26 @@ export default function ManagementListPage() {
   const [branchFilter, setBranchFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState('');
   const { departments, branches } = useCompanyOptions();
+
+  // BUG_537 — Direct Reports drill-down. The cell used to show only initials
+  // plus a count with no way to see WHO actually reports to the manager.
+  // Clicking it now opens a modal fed by GET /api/employees/reportees
+  // (name, Employee ID, designation, branch) — the same generic API the
+  // Transfer module reuses.
+  const [reportsFor, setReportsFor] = useState<any>(null);
+  const [reportsData, setReportsData] = useState<{ reportees: any[]; reportsTo: any; manager?: any } | null>(null);
+  const [reportsLoading, setReportsLoading] = useState(false);
+
+  const openReports = (row: any) => {
+    setReportsFor(row);
+    setReportsData(null);
+    setReportsLoading(true);
+    fetch(apiUrl(`/api/employees/reportees?employeeId=${encodeURIComponent(row.id)}`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => setReportsData({ reportees: d.reportees || [], reportsTo: d.reportsTo || null, manager: d.manager || null }))
+      .catch(() => setReportsData({ reportees: [], reportsTo: null, manager: null }))
+      .finally(() => setReportsLoading(false));
+  };
 
   useEffect(() => {
     fetch(apiUrl('/api/employees?limit=200'), { headers: getAuthHeaders() })
@@ -55,15 +75,20 @@ export default function ManagementListPage() {
     }
     return base.map(e => {
       const reports = current.filter(x => x.reportingManagerId === e.id);
+      const mgrName = e.reportingManager ? fmtName(e.reportingManager) : '';
+      const mgrCode = (e.reportingManager?.employeeId || '').trim();
       return {
         id: e.id,
         name: fmtName(e),
-        _id: e.employeeId || e.employeeCode || e.id || '',
+        // BUG_536 — EmpCell renders the PUBLIC employee ID (TECH-055), never
+        // the internal cuid, so same-name managers stay distinguishable.
+        employeeId: e.employeeId || e.employeeCode || '',
         desig: e.designation?.title || e.designation || '—',
         dept: e.department?.name || e.department || '—',
         level: e.grade || e.level || 'L' + (e.user && mgmtRoles.includes(e.user.role) ? '2' : '3'),
         branch: e.branch?.name || e.branch || '—',
-        mgr: e.reportingManager ? fmtName(e.reportingManager) : '—',
+        // BUG_537 — "Reports To" shows name + Employee ID (was always '—')
+        mgr: mgrName ? `${mgrName}${mgrCode ? ` (${mgrCode})` : ''}` : '—',
         reports: reports.length,
         reportees: reports.slice(0, 4).map(r => fmtName(r)),
       };
@@ -126,11 +151,16 @@ export default function ManagementListPage() {
             { k: 'dept', h: 'Department' },
             { k: 'level', h: 'Level', r: (e: any) => <Badge tone="purple">{e.level}</Badge> },
             { k: 'reports', h: 'Direct Reports', r: (e: any) => (
-              <div className="row g4">
+              <div
+                className="row g4"
+                style={{ cursor: 'pointer' }}
+                title="View direct reports"
+                onClick={(ev: any) => { ev.stopPropagation(); openReports(e); }}
+              >
                 {e.reportees.map((n: string, i: number) => <Avatar key={i} name={n} size={22} />)}
                 <span className="muted xs ml4">{e.reports}</span>
               </div>
-            ) },
+           ) },
             { k: 'span', h: 'Total Span', r: (e: any) => <b>{e.reports}</b> },
             { k: 'mgr', h: 'Reports To' },
             { k: 'branch', h: 'Branch' },
@@ -151,6 +181,48 @@ export default function ManagementListPage() {
           </div>
         </div>
       </Card>
+
+      {/* BUG_537 — Direct Reports modal: who actually reports to this manager */}
+      <Modal
+        open={!!reportsFor}
+        onClose={() => { setReportsFor(null); setReportsData(null); }}
+        title="Direct Reports"
+        sub={reportsFor ? `${reportsFor.name}${reportsFor.employeeId ? ` · ${reportsFor.employeeId}` : ''}` : ''}
+        w={620}
+        footer={
+          <span className="muted xs">
+            {reportsData?.reportsTo
+              ? <>Reports To: <b>{reportsData.reportsTo.name}</b>{reportsData.reportsTo.employeeId ? ` (${reportsData.reportsTo.employeeId})` : ''}</>
+              : 'Reports To: —'}
+          </span>
+        }
+      >
+        {reportsLoading ? (
+          <div className="muted" style={{ padding: 28, textAlign: 'center' }}>
+            <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />
+            Loading direct reports…
+          </div>
+        ) : (reportsData?.reportees.length || 0) === 0 ? (
+          <div className="muted" style={{ padding: 28, textAlign: 'center' }}>
+            No direct reports.
+          </div>
+        ) : (
+          <div style={{ maxHeight: 380, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+            {reportsData!.reportees.map((r: any) => (
+              <div key={r.id} className="row g10" style={{ padding: '9px 6px', borderBottom: '1px solid var(--line-2)', alignItems: 'center' }}>
+                <Avatar name={r.name} size={30} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="strong">{r.name}</div>
+                  <div className="muted xs">
+                    {r.employeeId || '—'} · {r.designation}{r.department && r.department !== '—' ? ` · ${r.department}` : ''}
+                  </div>
+                </div>
+                <span className="muted xs">{r.branch}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

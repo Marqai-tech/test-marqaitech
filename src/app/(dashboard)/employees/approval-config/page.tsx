@@ -1,9 +1,10 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- loosely-typed dashboard page: workflow configs / API payloads are consumed as any (mirrors the sibling employees pages) */
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Badge, Btn, PageHeader, Card, Field, Input, Select, Textarea, Grid,
-  Section, Toggle, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+  Icon, Badge, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
+  Section, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -25,6 +26,23 @@ const APPROVER_TYPES = [
   ['finance', 'Finance'],
 ];
 
+/* Engine option defaults — mirror approvalEngine.ts DEFAULT_OPTIONS so the
+   settings page reloads with the same values the engine falls back to. */
+const DEFAULT_OPTIONS = { skipIfRequester: true, allowDelegation: true, notifyEmail: true, notifyInApp: true, proxyTimeoutHours: 48 };
+
+/** Controlled toggle (emp-ui Toggle keeps its own state — options must be
+    controlled so the saved values reload and the Active toggle actually
+    reaches the POST body). Reuses the same CSS classes. */
+function OptToggle({ on, onChange, label, sub, disabled }: { on: boolean; onChange: (v: boolean) => void; label: string; sub?: string; disabled?: boolean }) {
+  return (
+    <div className="tgl-row" style={disabled ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+      onClick={() => { if (!disabled) onChange(!on); }} role="switch" aria-checked={on} aria-label={label}>
+      <div><div className="tgl-l">{label}</div>{sub && <div className="tgl-s">{sub}</div>}</div>
+      <span className={`tgl ${on ? 'on' : ''}`}><i /></span>
+    </div>
+  );
+}
+
 export default function WorkflowsPage() {
   const router = useRouter();
   const [selType, setSelType] = useState('');
@@ -33,7 +51,16 @@ export default function WorkflowsPage() {
   const [designations, setDesignations] = useState<any[]>([]);
   const { employees } = useEmployeeOptions();
 
+  const loadConfigs = () => {
+    setLoading(true);
+    fetch(apiUrl('/api/employees/workflow-config'), { headers: getAuthHeaders() })
+      .then(r => r.json()).then(d => { setConfigs(d.configs || []); setLoading(false); })
+      .catch(() => setLoading(false));
+  };
+
   useEffect(() => {
+    // Initial mount — `loading` already starts true, so no state is set
+    // synchronously inside the effect (all setStates run in the async chain).
     fetch(apiUrl('/api/employees/workflow-config'), { headers: getAuthHeaders() })
       .then(r => r.json()).then(d => { setConfigs(d.configs || []); setLoading(false); })
       .catch(() => setLoading(false));
@@ -103,7 +130,9 @@ export default function WorkflowsPage() {
           </Card>
 
           {selType && curType ? (
-            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers} initialActive={curConfig?.isActive !== false} designations={designations} employees={employees} />
+            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers}
+              existingOptions={curConfig?.parsedConfig?.options} initialActive={curConfig?.isActive !== false}
+              designations={designations} employees={employees} onSaved={loadConfigs} />
           ) : (
             <Card>
               <div style={{ padding: 60, textAlign: 'center' }}>
@@ -123,10 +152,14 @@ export default function WorkflowsPage() {
   );
 }
 
-function TierEditor({ workflowType, workflowName, existingTiers, initialActive, designations, employees }: any) {
+function TierEditor({ workflowType, workflowName, existingTiers, existingOptions, initialActive, designations, employees, onSaved }: any) {
   const [tiers, setTiers] = useState<any[]>(existingTiers.length > 0 ? existingTiers.map((t: any) => ({ ...t })) : [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }]);
   const [saving, setSaving] = useState(false);
   const [active, setActive] = useState<boolean>(initialActive !== false);
+  // BUG_525 — engine options, initialised from the saved config (falls back to
+  // the engine defaults so first-run saves produce the values the engine uses).
+  const [opts, setOpts] = useState({ ...DEFAULT_OPTIONS, ...(existingOptions || {}) });
+  const setOpt = (k: string, v: any) => setOpts((o: any) => ({ ...o, [k]: v }));
 
   const addTier = () => setTiers([...tiers, { approverType: 'hr_admin', approverName: 'HR Admin' }]);
   const removeTier = (i: number) => setTiers(tiers.filter((_, idx) => idx !== i));
@@ -153,17 +186,30 @@ function TierEditor({ workflowType, workflowName, existingTiers, initialActive, 
     try {
       const res = await fetch(apiUrl('/api/employees/workflow-config'), {
         method: 'POST', headers: getAuthHeaders(),
-        body: JSON.stringify({ workflowType, name: workflowName + ' Approval Workflow', tiers, isActive: active }),
+        // BUG_525/526 — options are persisted next to tiers; isActive drives
+        // whether new requests of this type start an approval chain at all.
+        body: JSON.stringify({ workflowType, name: workflowName + ' Approval Workflow', tiers, isActive: active, options: { ...opts, proxyTimeoutHours: Number(opts.proxyTimeoutHours) > 0 ? Number(opts.proxyTimeoutHours) : DEFAULT_OPTIONS.proxyTimeoutHours } }),
       });
-      const d = await res.json();
-      if (d.error) toast(d.error, 'red'); else toast(`${workflowName} workflow saved`);
+      const d = await res.json().catch(() => ({} as any));
+      if (d.error) toast(d.error, 'red');
+      else if (!res.ok) toast(`Failed to save workflow (HTTP ${res.status})`, 'red');
+      else {
+        toast(`${workflowName} workflow saved`);
+        onSaved?.(); // BUG_526 — reload so the left nav badges + saved options refresh
+      }
     } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
     setSaving(false);
   };
 
   return (
     <Card title={`${workflowName} Approval Workflow`} sub="Configure approval levels — select designation from masters, then pick employee"
-      actions={<Toggle on={active} onChange={setActive} label="Active" />}>
+      actions={<div style={{ width: 190 }}><OptToggle on={active} onChange={setActive} label="Active" sub="New requests start an approval chain" /></div>}>
+      {!active && (
+        <div style={{ marginBottom: 14, background: '#fefce8', border: '1px solid #fde047', borderRadius: 8, padding: '10px 14px', fontSize: 12.5, color: '#854d0e', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <Icon name="alert" size={14} />
+          <span><b>Inactive workflow</b> — new requests for this type will not start an approval chain. Existing in-flight requests keep their saved chain.</span>
+        </div>
+      )}
       <Section title="Approval Levels" right={<Btn small icon="plus" onClick={addTier}>Add Level</Btn>}>
         {tiers.map((t, i) => {
           const filteredEmps = getEmployeesForDesignation(t.designationId || '');
@@ -225,7 +271,7 @@ function TierEditor({ workflowType, workflowName, existingTiers, initialActive, 
                         <Icon name="alert" size={13} /> Alternate Approver — Designation Mismatch
                       </div>
                       <div style={{ fontSize: 11, color: '#7f1d1d' }}>
-                        Employee's designation is "{empDesigName}" but the selected designation is "{t.designationName}". Justification is mandatory.
+                        Employee&apos;s designation is &quot;{empDesigName}&quot; but the selected designation is &quot;{t.designationName}&quot;. Justification is mandatory.
                       </div>
                     </div>
                   )}
@@ -254,10 +300,25 @@ function TierEditor({ workflowType, workflowName, existingTiers, initialActive, 
         })}
       </Section>
 
-      <Section title="Options">
-        <Toggle on label="Skip level if approver is the requester" />
-        <Toggle on label="Allow delegation when approver is on leave" />
-        <Toggle on label="Email + in-app notifications at each level" />
+      {/* BUG_525 — persisted engine options (read back by the approval engine) */}
+      <Section title="Options" sub="Saved with the workflow — the approval engine reads these when running the chain">
+        <OptToggle on={!!opts.skipIfRequester} onChange={(v: boolean) => setOpt('skipIfRequester', v)}
+          label="Skip level if approver is the requester" sub="A level whose only approver is the requester is auto-skipped" />
+        <OptToggle on={!!opts.allowDelegation} onChange={(v: boolean) => setOpt('allowDelegation', v)}
+          label="Allow delegation" sub="Active proxy delegations can act on this workflow's requests" />
+        <OptToggle on={!!opts.notifyEmail} onChange={(v: boolean) => setOpt('notifyEmail', v)}
+          label="Email notifications" sub="Email the current approvers at each level" />
+        <OptToggle on={!!opts.notifyInApp} onChange={(v: boolean) => setOpt('notifyInApp', v)}
+          label="In-app notifications" sub="Notify the current approvers in the notification centre" />
+        <div className="tgl-row">
+          <div>
+            <div className="tgl-l">Proxy timeout (hours)</div>
+            <div className="tgl-s">How long a proxy-routed level waits before escalating</div>
+          </div>
+          <Input type="number" min={1} max={8760} style={{ width: 110, textAlign: 'right' }}
+            value={opts.proxyTimeoutHours}
+            onChange={(e: any) => setOpt('proxyTimeoutHours', e.target.value)} aria-label="Proxy timeout hours" />
+        </div>
       </Section>
 
       <div className="ffoot">

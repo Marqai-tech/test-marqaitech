@@ -479,9 +479,11 @@ export default function ProbationPage() {
                   <div key={c} className="rate-row">
                     <span>{c}</span>
                     <div className="rate">
+                      {/* BUG_538 — ratings FILL UP to the selected value (1..N
+                          highlighted when N is chosen), not only the clicked one. */}
                       {[1, 2, 3, 4, 5].map(n => (
                         <i key={n}
-                          className={ratings[c] === n ? 'on' : ''}
+                          className={(ratings[c] ?? 0) >= n ? 'on' : ''}
                           style={{ cursor: editable ? 'pointer' : 'default', opacity: editable ? 1 : 0.55 }}
                           onClick={() => { if (editable) setRatings(prev => ({ ...prev, [c]: n })); }}>
                           {n}

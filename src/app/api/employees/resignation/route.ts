@@ -272,38 +272,99 @@ export async function GET(request: Request) {
       updatedAt: string;
     }
 
-    const resignations = (rows as unknown as RawRow[]).map((r) => ({
-      id: r.id,
-      employeeId: r.employeeId,
-      employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
-      employeeCode: r.employeeCode || r.empCode || '—',
-      department: r.department || r.deptName || '—',
-      designation: r.designation || r.desgTitle || '—',
-      resignationDate: r.resignationDate,
-      lastWorkingDate: r.lastWorkingDate,
-      reasonCategory: r.reasonCategory || '',
-      detailedReason: r.detailedReason || '',
-      noticePeriodDays: r.noticePeriodDays || 0,
-      isNoticePeriodWaived: r.isNoticePeriodWaived || false,
-      waiverReason: r.waiverReason || '',
-      handoverPlan: r.handoverPlan || '',
-      pendingTasks: r.pendingTasks || '',
-      status: r.status,
-      rejectionReason: r.rejectionReason || null,
-      decisionDate: r.decisionDate || null,
-      surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
-      approvalHistory: parseJsonbArray(r.approvalHistory),
-      exitChecklist: parseExitChecklist(r.exitChecklist),
-      buyoutDays: r.buyoutDays ?? null,
-      earlyRelease: Boolean(r.earlyRelease),
-      withdrawalReason: r.withdrawalReason || null,
-      approvalTiers: parseJsonbArray(r.approvalTiers),
-      personalEmail: r.personalEmail || null,
-      personalPhone: r.personalPhone || null,
-      attachmentName: r.attachmentName || null,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    }));
+    // ─── BUG_533 — Employee Configuration context for the notice projection ───
+    // The Notice Period Tracker must show the notice days that come from the
+    // tenant's Probation & Notice configuration (per employee type + probation
+    // status), not whatever a legacy row happened to store. One batched lookup
+    // keeps this O(1) queries regardless of page size.
+    type NoticeEmp = {
+      id: string;
+      employeeType: string | null;
+      employeeStatus: string | null;
+      isManagement: boolean | null;
+      noticePeriodDays: number | null;
+    };
+    const noticeEmployeeIds = Array.from(
+      new Set((rows as unknown as RawRow[]).map((r) => String(r.employeeId || '')).filter(Boolean)),
+    );
+    const noticeEmployees: NoticeEmp[] = noticeEmployeeIds.length > 0
+      ? await db.employee.findMany({
+          where: { id: { in: noticeEmployeeIds } },
+          select: {
+            id: true,
+            employeeType: true,
+            employeeStatus: true,
+            isManagement: true,
+            noticePeriodDays: true,
+          },
+        }).catch(() => [])
+      : [];
+    const empById = new Map<string, NoticeEmp>(noticeEmployees.map((e) => [e.id, e]));
+
+    const resignations = (rows as unknown as RawRow[]).map((r) => {
+      // BUG_533 — resignation date fallback: legacy rows can store a NULL
+      // resignationDate (the tracker then shows '—'). createdAt is the real
+      // stored request date on the row, so it fills the gap.
+      const resignationDateOut = r.resignationDate || r.createdAt || null;
+
+      // BUG_533 — projected notice period from the Probation & Notice config
+      // (same computation as POST: per-employee override > managersNotice >
+      // noticeInProbation > noticeAfter), used by the tracker to display the
+      // projected LWD for requests that are NOT approved yet.
+      const noticeEmp = empById.get(r.employeeId);
+      const configNoticeDays = computeNoticeDays({
+        employmentType: noticeEmp?.employeeType ?? null,
+        employeeStatus: noticeEmp?.employeeStatus ?? null,
+        isManagement: noticeEmp?.isManagement ?? null,
+        noticePeriodDays: noticeEmp?.noticePeriodDays ?? null,
+        config: pnSection,
+      });
+      const projectedLastWorkingDate = resignationDateOut
+        ? addUtcDays(resignationDateOut, configNoticeDays).toISOString()
+        : null;
+      // The stored last working date is AUTHORITATIVE only once the
+      // resignation is approved; pending rows must show the projection.
+      const storedLwdValid = Boolean(
+        r.lastWorkingDate && !isNaN(new Date(r.lastWorkingDate).getTime()),
+      );
+
+      return {
+        id: r.id,
+        employeeId: r.employeeId,
+        employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
+        employeeCode: r.employeeCode || r.empCode || '—',
+        department: r.department || r.deptName || '—',
+        designation: r.designation || r.desgTitle || '—',
+        resignationDate: resignationDateOut,
+        lastWorkingDate: r.lastWorkingDate,
+        // BUG_533 — projection fields consumed by the Notice Period Tracker
+        configNoticeDays,
+        projectedLastWorkingDate: projectedLastWorkingDate,
+        lwdAuthoritative: r.status === 'approved' && storedLwdValid,
+        reasonCategory: r.reasonCategory || '',
+        detailedReason: r.detailedReason || '',
+        noticePeriodDays: r.noticePeriodDays || 0,
+        isNoticePeriodWaived: r.isNoticePeriodWaived || false,
+        waiverReason: r.waiverReason || '',
+        handoverPlan: r.handoverPlan || '',
+        pendingTasks: r.pendingTasks || '',
+        status: r.status,
+        rejectionReason: r.rejectionReason || null,
+        decisionDate: r.decisionDate || null,
+        surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
+        approvalHistory: parseJsonbArray(r.approvalHistory),
+        exitChecklist: parseExitChecklist(r.exitChecklist),
+        buyoutDays: r.buyoutDays ?? null,
+        earlyRelease: Boolean(r.earlyRelease),
+        withdrawalReason: r.withdrawalReason || null,
+        approvalTiers: parseJsonbArray(r.approvalTiers),
+        personalEmail: r.personalEmail || null,
+        personalPhone: r.personalPhone || null,
+        attachmentName: r.attachmentName || null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      };
+    });
 
     const body: Record<string, unknown> = {
       resignations,

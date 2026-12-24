@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
@@ -56,6 +56,40 @@ function fmtDate(d: any): string {
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+function fmtDateTime(d: any): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+/* BUG_523 — engine request type → display label (mirrors the API's typeLabel). */
+const ENGINE_LABELS: Record<string, string> = {
+  transfer: 'Transfer',
+  update_profile: 'Profile Update',
+  probation_confirmation: 'Probation Confirmation',
+  termination: 'Termination',
+  resignation: 'Resignation',
+  employee_activation: 'Employee Activation',
+};
+
+/* BUG_527 — History tab status chips (engine status → label + badge tone). */
+const HIST_STATUS: Record<string, [string, string]> = {
+  in_progress: ['Pending', 'amber'],
+  approved: ['Approved', 'green'],
+  rejected: ['Rejected', 'red'],
+  cancelled: ['Cancelled', 'gray'],
+};
+
+/* BUG_527 — per-step status label + chip colour. */
+const STEP_STATUS: Record<string, [string, string]> = {
+  pending: ['Awaiting decision', '#16a34a'],
+  waiting: ['Waiting', '#94a3b8'],
+  approved: ['Approved', '#16a34a'],
+  rejected: ['Rejected', '#dc2626'],
+  skipped: ['Skipped', '#f59e0b'],
+};
+
 export default function MyApprovalsPage() {
   const router = useRouter();
   // Assignment-driven access: the consolidated endpoint decides whether the
@@ -69,8 +103,15 @@ export default function MyApprovalsPage() {
   const [selId, setSelId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<any[]>([]);
+  // BUG_527 — History tab state (engine-driven approval history)
+  const [histItems, setHistItems] = useState<any[]>([]);
+  const [histLoading, setHistLoading] = useState(false);
+  const [histLoaded, setHistLoaded] = useState(false);
+  const [histType, setHistType] = useState('All');
+  const [histStatus, setHistStatus] = useState('All');
+  const [histSel, setHistSel] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadInbox = useCallback(() => {
     const h = getAuthHeaders();
     fetch(apiUrl('/api/employees/my-approvals'), { headers: h })
       .then(r => r.json())
@@ -222,10 +263,59 @@ export default function MyApprovalsPage() {
             apiType: 'activation',
           });
         });
+        // ─── Sequential approval engine requests (BUG_523) ────────────
+        // listPendingForApprover returns only requests waiting at their
+        // CURRENT level for me (or for my active proxy) — they are always
+        // actionable now, so curLevel stays 0 ("Assigned to me").
+        (d.engineRequests || []).forEach((q: any) => {
+          const label = q.typeLabel || ENGINE_LABELS[q.requestType] || q.requestType;
+          all.push({
+            id: q.requestNo,
+            type: label,
+            status: q.status === 'in_progress' ? 'Pending' : HIST_STATUS[q.status]?.[0] || q.status,
+            empName: q.subject || label,
+            empId: q.subjectSub || '',
+            empDesig: '—',
+            empDept: `Level ${q.currentLevel} of ${q.totalLevels}`,
+            raisedBy: q.requesterName || '—',
+            raisedOn: fmtDate(q.createdAt),
+            summary: [
+              ['Request', q.requestNo],
+              ['Level', `Level ${q.currentLevel} of ${q.totalLevels}`],
+              ['Type', label],
+              ['Started', fmtDate(q.createdAt)],
+            ],
+            reason: (q.meta && (q.meta.reason || q.meta.label)) || '—',
+            stages: (q.steps || []).map((s: any) => ({
+              // ApprovalDetail prefixes the timeline with "Level N:" itself
+              name: s.approverLabel || 'Approver',
+              approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '', viaProxy: !!s.viaProxy }],
+            })),
+            curLevel: 0,
+            raw: q,
+            apiType: 'engine',
+          });
+        });
         setItems(all);
         setLoading(false);
       })
       .catch(() => { setAccess('restricted'); setLoading(false); });
+  }, []);
+
+  useEffect(() => { loadInbox(); }, [loadInbox]);
+
+  // BUG_527 — engine approval history (REQ-xxx) for the History tab.
+  const loadHistory = useCallback(() => {
+    setHistLoading(true);
+    fetch(apiUrl('/api/employees/approval-requests?view=history&limit=200'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then((d) => {
+        if (d && d.error) { toast(d.error, 'red'); setHistItems([]); }
+        else setHistItems(d.requests || []);
+        setHistLoaded(true);
+        setHistLoading(false);
+      })
+      .catch(() => { setHistLoaded(true); setHistLoading(false); });
   }, []);
 
   const buckets = useMemo(() => {
@@ -257,16 +347,25 @@ export default function MyApprovalsPage() {
   //   termination    → PATCH /api/employees/termination/[id]        {action, rejectionReason}
   //   resignation    → PATCH /api/employees/resignation/[id]        {action, comments}
   //   activation     → PATCH /api/employees/activation/[employeeId] {tier, action, comments}
+  //   engine         → POST  /api/employees/approval-requests        {action:'decide', requestNo, decision, comments}
   // Multi-tier chains: the API returns status 'pending'/'pending_approval' +
   // finalized:false when an intermediate tier approved — the row then moves to
   // "Upcoming" (curLevel++) instead of leaving the queue. Activation returns
   // { ok, activated } instead, so an intermediate approve (activated:false)
-  // advances the row the same way.
+  // advances the row the same way. Engine rows (BUG_523) go through the
+  // sequential approval engine: approve advances to the next level, reject
+  // stops the chain — the inbox is refreshed from the server afterwards.
   const decide = async (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
     const rid = String(item.raw?.id ?? item.id ?? '');
     let url = '';
+    let method: string = 'PATCH';
     let body: Record<string, unknown> = {};
     switch (item.apiType) {
+      case 'engine':
+        url = '/api/employees/approval-requests';
+        method = 'POST';
+        body = { action: 'decide', requestNo: item.raw?.requestNo || item.id, decision: action === 'approve' ? 'approved' : 'rejected', comments };
+        break;
       case 'update-request':
         url = `/api/employees/update-requests/${rid}`;
         body = { action, comments };
@@ -296,9 +395,20 @@ export default function MyApprovalsPage() {
         return;
     }
     if (item.apiType === 'activation' && !item.raw?.employeeId) { toast('Activation request is missing the employee reference', 'red'); return; }
+    if (item.apiType === 'engine' && !item.raw?.requestNo) { toast('Engine request is missing its request number', 'red'); return; }
     try {
-      const res = await fetch(apiUrl(url), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(body) });
+      const res = await fetch(apiUrl(url), { method, headers: getAuthHeaders(), body: JSON.stringify(body) });
       const d = await res.json();
+      if (item.apiType === 'engine') {
+        // Engine decision — the request row is authoritative; reload the inbox
+        // (approved rows advanced or completed, rejected rows left the queue)
+        // and the History tab when it has been opened.
+        if (d.error || d.ok === false) { toast(d.error || 'Decision failed', 'red'); return; }
+        toast(d.message || `${item.id} ${action === 'approve' ? 'approved' : 'rejected'}`, action === 'approve' ? 'green' : 'blue');
+        loadInbox();
+        if (histLoaded) loadHistory();
+        return;
+      }
       if (d.error) { toast(d.error, 'red'); }
       else if (d.status === 'pending' || d.status === 'pending_approval' || d.finalized === false || (item.apiType === 'activation' && action === 'approve' && d.activated === false)) {
         // Intermediate tier approved — the record advances to the next approver
@@ -342,20 +452,27 @@ export default function MyApprovalsPage() {
         <Stat label="Completed" value={buckets['Completed'].length} tone="green" />
         <Stat label="Coming my way" value={buckets['Upcoming'].length} tone="blue" sub="At earlier levels" />
       </div>
-      <Tabs tabs={Object.keys(buckets).map(k => [k, buckets[k as keyof typeof buckets].length])} value={tab} onChange={(t: any) => { setTab(t); setSelId(null); }} />
+      <Tabs tabs={[...Object.keys(buckets).map(k => [k, buckets[k as keyof typeof buckets].length]), ['History', histItems.length]]} value={tab} onChange={(t: any) => { setTab(t); setSelId(null); if (t === 'History' && !histLoaded) loadHistory(); }} />
       {/* Type filter chips */}
-      <div className="tchips" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+      {tab !== 'History' && (<div className="tchips" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
         <span className={`chip ${typeFilter === 'All' ? 'on' : ''}`} style={{ cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12, border: '1px solid #e2e8f0', background: typeFilter === 'All' ? '#16a34a' : '#fff', color: typeFilter === 'All' ? '#fff' : '#475569' }} onClick={() => setTypeFilter('All')}>All types</span>
         {typeCounts.map(([t, n]: any) => (
           <span key={t} style={{ cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12, border: '1px solid #e2e8f0', background: typeFilter === t ? '#16a34a' : '#fff', color: typeFilter === t ? '#fff' : '#475569', opacity: n === 0 ? 0.5 : 1 }} onClick={() => setTypeFilter(t)}>
             {t} <b style={{ marginLeft: 4 }}>{n}</b>
           </span>
         ))}
-      </div>
+      </div>) }
       {loading ? (
         <Card><div className="p4 center muted" style={{ padding: 40, textAlign: 'center' }}>
           <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading approval requests…
         </div></Card>
+      ) : tab === 'History' ? (
+        <HistoryPanel
+          items={histItems} loading={histLoading}
+          typeFilter={histType} onType={setHistType}
+          statusFilter={histStatus} onStatus={setHistStatus}
+          selId={histSel} onSelect={setHistSel}
+          onRefresh={loadHistory} />
       ) : rows.length === 0 ? (
         <Card><div style={{ padding: 60, textAlign: 'center' }}>
           <Icon name="check" size={28} style={{ color: '#16a34a', marginBottom: 8 }} />
@@ -472,6 +589,125 @@ function ApprovalDetail({ item, onApprove, onReject }: any) {
           state: s.approvers.some((a: any) => a.status === 'pending') ? (i === r.curLevel ? 'cur' : '') : (s.approvers.every((a: any) => a.status === 'approved') ? 'done' : ''),
         }))} />
       </Card>
+    </div>
+  );
+}
+
+/* ─── BUG_527 — History tab: every engine approval request (REQ-xxx) with
+       per-step rows. Human-readable labels only — request numbers, employee
+       names and approver labels; never raw database ids or JSON blobs. ─── */
+function HistoryPanel({ items, loading, typeFilter, onType, statusFilter, onStatus, selId, onSelect, onRefresh }: any) {
+  const typeOptions = useMemo(
+    () => ['All', ...Array.from(new Set<string>(items.map((r: any) => String(r.requestType || '')).filter(Boolean)))],
+    [items],
+  );
+  const filtered: any[] = items.filter((r: any) => {
+    if (typeFilter !== 'All' && r.requestType !== typeFilter) return false;
+    if (statusFilter !== 'All' && r.status !== statusFilter) return false;
+    return true;
+  });
+  const sel = filtered.find((r: any) => r.requestNo === selId) || filtered[0];
+  const typeLabel = (r: any) => r.typeLabel || ENGINE_LABELS[r.requestType] || r.requestType || 'Request';
+
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: '380px 1fr', gap: 16 }}>
+      {/* Left: history list */}
+      <Card pad={false}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '10px 12px', borderBottom: '1px solid #f1f5f9', flexWrap: 'wrap' }}>
+          <div className="sel" style={{ flex: 1, minWidth: 130 }}>
+            <select className="inp" style={{ height: 34, fontSize: 12 }} value={typeFilter} onChange={(e: any) => onType(e.target.value)} aria-label="Filter history by request type">
+              {typeOptions.map((t: string) => <option key={t} value={t}>{t === 'All' ? 'All types' : ENGINE_LABELS[t] || t}</option>)}
+            </select>
+            <Icon name="down" size={13} />
+          </div>
+          <div className="sel" style={{ flex: 1, minWidth: 110 }}>
+            <select className="inp" style={{ height: 34, fontSize: 12 }} value={statusFilter} onChange={(e: any) => onStatus(e.target.value)} aria-label="Filter history by status">
+              {['All', 'in_progress', 'approved', 'rejected', 'cancelled'].map(s => <option key={s} value={s}>{s === 'All' ? 'All statuses' : HIST_STATUS[s]?.[0] || s}</option>)}
+            </select>
+            <Icon name="down" size={13} />
+          </div>
+          <Btn small variant="ghost" icon="refresh" onClick={onRefresh} aria-label="Refresh history" />
+        </div>
+        <div style={{ maxHeight: 560, overflowY: 'auto' }}>
+          {loading ? (
+            <div style={{ padding: 36, textAlign: 'center' }} className="muted xs">
+              <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Loading history…
+            </div>
+          ) : filtered.length === 0 ? (
+            <div style={{ padding: 36, textAlign: 'center' }}>
+              <Icon name="list" size={24} style={{ opacity: 0.3, marginBottom: 8 }} />
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>No approval requests</div>
+              <div className="muted xs">Requests started through the configured approval workflows will appear here as REQ-001, REQ-002…</div>
+            </div>
+          ) : filtered.map((r: any) => {
+            const st = HIST_STATUS[r.status] || [r.status, 'gray'];
+            return (
+              <div key={r.requestNo || r.id} onClick={() => onSelect(r.requestNo)} style={{ display: 'flex', gap: 10, padding: '12px 16px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9', background: sel && sel.requestNo === r.requestNo ? '#f0fdf4' : 'transparent', borderLeft: sel && sel.requestNo === r.requestNo ? '3px solid #16a34a' : '3px solid transparent' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                    <b style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.subject || typeLabel(r)}</b>
+                    <span style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'monospace' }}>{r.requestNo}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4 }}>
+                    <Badge tone={TYPE_META[typeLabel(r)]?.tone || 'gray'}>{typeLabel(r)}</Badge>
+                    <Badge tone={st[1]}>{st[0]}</Badge>
+                  </div>
+                  <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                    Level {r.currentLevel} of {r.totalLevels} · started {fmtDate(r.createdAt)}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      {/* Right: per-step detail */}
+      {sel ? (
+        <Card>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 14, flexWrap: 'wrap' }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <h2 style={{ fontSize: 17, margin: 0 }}>{sel.subject || typeLabel(sel)}</h2>
+                <Badge tone={TYPE_META[typeLabel(sel)]?.tone || 'gray'}>{typeLabel(sel)}</Badge>
+                {(() => { const st = HIST_STATUS[sel.status] || [sel.status, 'gray']; return <Badge tone={st[1]}>{st[0]}</Badge>; })()}
+              </div>
+              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 4 }}>
+                {sel.subjectSub ? `${sel.subjectSub} · ` : ''}Requested by {sel.requesterName || '—'} · started {fmtDate(sel.createdAt)}
+              </div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700 }}>{sel.requestNo}</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Level {sel.currentLevel} of {sel.totalLevels}</div>
+            </div>
+          </div>
+
+          <Section title="Approval trail" sub={`${(sel.steps || []).length} level${(sel.steps || []).length !== 1 ? 's' : ''} — decisions in order`}>
+            {(sel.steps || []).map((s: any) => {
+              const st = STEP_STATUS[s.status] || [s.status, '#94a3b8'];
+              return (
+                <div key={s.levelNo} style={{ display: 'flex', gap: 10, padding: '11px 0', borderBottom: '1px solid #f1f5f9', alignItems: 'flex-start' }}>
+                  <span style={{ background: st[1], color: '#fff', borderRadius: 6, padding: '2px 8px', fontSize: 11, fontWeight: 700, flex: 'none' }}>L{s.levelNo}</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{s.approverLabel || 'Approver'}</div>
+                    <div className="muted xs" style={{ marginTop: 2 }}>
+                      {st[0]}
+                      {s.decidedAt ? ` · ${fmtDateTime(s.decidedAt)}` : ''}
+                      {s.decidedByName ? ` · by ${s.decidedByName}` : ''}
+                    </div>
+                    {s.comments && <div className="muted xs" style={{ marginTop: 4, fontStyle: 'italic' }}>{s.comments}</div>}
+                  </div>
+                  {s.viaProxy && <Badge tone="blue">via proxy</Badge>}
+                </div>
+              );
+            })}
+          </Section>
+        </Card>
+      ) : (
+        <Card>
+          <div style={{ padding: 40, textAlign: 'center' }} className="muted xs">Select a request to see its approval trail</div>
+        </Card>
+      )}
     </div>
   );
 }

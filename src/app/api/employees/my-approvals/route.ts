@@ -22,6 +22,8 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { APPROVAL_WORKFLOW_TYPES, loadUserApprovalScopes } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+// BUG_523 — the sequential approval engine feeds the reviewer inbox too.
+import { listPendingForApprover, getRequestByNo, decideApprovalStep, type ApprovalRequestInfo } from '@/lib/approvalEngine';
 
 function corsHeaders() {
   return {
@@ -65,6 +67,75 @@ function decidedByMe(history: unknown, me: string): boolean {
 /** 0-based index of the tier a lifecycle record is currently waiting on. */
 function currentTierOf(history: unknown): number {
   return jsonbArray(history).filter((h) => ['approved', 'approve'].includes(String((h as HistoryEntry)?.action || ''))).length;
+}
+
+/* ─── BUG_523 — engine-driven requests: human-readable subjects ────── */
+
+const ENGINE_TYPE_LABELS: Record<string, string> = {
+  transfer: 'Transfer',
+  update_profile: 'Profile Update',
+  probation_confirmation: 'Probation Confirmation',
+  termination: 'Termination',
+  resignation: 'Resignation',
+  employee_activation: 'Employee Activation',
+};
+
+const UPDATE_REQUEST_REF_TABLES = ['employeeupdaterequest', 'employee_update_request', 'update_request', 'update-request', 'employeeupdaterequests'];
+
+/** Resolve subject labels from the business rows — never raw ids or JSON. */
+async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): Promise<void> {
+  const userIds = new Set<string>();
+  for (const q of requests) if (q.requesterUserId) userIds.add(q.requesterUserId);
+  const byId = new Map<string, string>();
+  if (userIds.size) {
+    try {
+      const users = await db.user.findMany({ where: { id: { in: [...userIds].slice(0, 200) } }, select: { id: true, name: true, email: true } });
+      for (const u of users) byId.set(u.id, u.name || u.email || u.id);
+    } catch { /* names stay unresolved */ }
+  }
+  for (const q of requests) {
+    let subject: string | null = null;
+    let subjectSub: string | null = null;
+    try {
+      const refTable = String(q.refTable || '').toLowerCase();
+      const refId = String(q.refId || '');
+      if (refTable === 'transfer' && refId) {
+        const rows = (await db.$queryRawUnsafe(
+          `SELECT e."firstName", e."lastName", e."employeeId", fd."name" AS "fromDept", td."name" AS "toDept"
+             FROM "Transfer" r
+             LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+             LEFT JOIN "Department" fd ON fd."id" = r."fromDepartmentId"
+             LEFT JOIN "Department" td ON td."id" = r."toDepartmentId"
+            WHERE r."id" = $1 LIMIT 1`, refId,
+        )) as Array<Record<string, unknown>>;
+        if (rows.length) {
+          const r = rows[0] as Record<string, string | null>;
+          const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+          if (name) subject = r.employeeId ? `${name} (${r.employeeId})` : name;
+          subjectSub = [r.fromDept, r.toDept].filter(Boolean).join(' to ') || null;
+        }
+      } else if (UPDATE_REQUEST_REF_TABLES.includes(refTable) && refId) {
+        const row = await db.employeeUpdateRequest?.findUnique({
+          where: { id: refId },
+          select: { employee: { select: { firstName: true, lastName: true, employeeId: true } }, fieldLabel: true },
+        });
+        if (row?.employee) {
+          const name = `${row.employee.firstName || ''} ${row.employee.lastName || ''}`.trim();
+          if (name) subject = row.employee.employeeId ? `${name} (${row.employee.employeeId})` : name;
+          subjectSub = row.fieldLabel || null;
+        }
+      }
+    } catch { /* fall through to meta.label */ }
+    if (!subject) {
+      const metaLabel = q.meta && typeof q.meta === 'object' && (q.meta as Record<string, unknown>).label
+        ? String((q.meta as Record<string, unknown>).label) : null;
+      subject = metaLabel || ENGINE_TYPE_LABELS[q.requestType] || q.requestType;
+    }
+    (q as any).subject = subject;
+    (q as any).subjectSub = subjectSub;
+    (q as any).typeLabel = ENGINE_TYPE_LABELS[q.requestType] || q.requestType;
+    (q as any).requesterName = q.requesterUserId ? (byId.get(q.requesterUserId) || null) : null;
+  }
 }
 
 export async function GET(req: NextRequest) {
@@ -380,9 +451,114 @@ export async function GET(req: NextRequest) {
       } catch { return []; }
     })();
 
+    // ─── Sequential approval engine requests (BUG_523) ───────────────
+    // Requests waiting at their CURRENT level for this user (direct approver
+    // or active proxy). Merged into the payload as `engineRequests`; the page
+    // decides them through POST /api/employees/approval-requests. The existing
+    // scope=inbox behaviour above is untouched.
+    try {
+      if (auth.tenantId) {
+        const enginePending = await listPendingForApprover(db as any, auth.tenantId, me);
+        await enrichEngineRequests(db, enginePending);
+        payload.engineRequests = enginePending;
+      } else {
+        payload.engineRequests = [];
+      }
+    } catch (e) {
+      console.error('my-approvals engine inbox error:', e);
+      payload.engineRequests = [];
+    }
+
     return NextResponse.json(payload, { headers: corsHeaders() });
   } catch (error) {
     console.error('my-approvals GET error:', error);
     return NextResponse.json({ allowed: false, override: false, types: [], error: 'Failed to load approvals' }, { status: 500, headers: corsHeaders() });
+  }
+}
+
+/* ─── POST — decide an engine-driven approval request (BUG_523) ────────
+ * Same contract as POST /api/employees/approval-requests (the canonical route
+ * the page calls): verifies the caller is the current-level approver, an
+ * active proxy of one, or an override admin, then lets the engine advance the
+ * chain (approve → next level or finish; reject → chain stops).
+ */
+const OVERRIDE_ROLES_DECIDE = ['super_admin', 'tenant_admin', 'ceo'];
+
+async function isActiveProxyForDecide(db: any, tenantId: string, principalIds: string[], requestType: string, proxyUserId: string): Promise<boolean> {
+  if (!principalIds.length) return false;
+  try {
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT "requestTypes" FROM "ApprovalProxy"
+        WHERE "tenantId" = $1 AND "active" = true AND "proxyUserId" = $2
+          AND "principalUserId" = ANY($3::text[])
+          AND ("fromDate" IS NULL OR "fromDate" <= NOW())
+          AND ("toDate" IS NULL OR "toDate" >= NOW())`,
+      tenantId, proxyUserId, principalIds,
+    )) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const types = Array.isArray(r.requestTypes) ? (r.requestTypes as string[]) : [];
+      if (types.length && !types.includes(requestType)) continue;
+      return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+export async function POST(req: NextRequest) {
+  const db = await getDb(req);
+  try {
+    const auth = await getAuthInfo(req);
+    if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    if (!auth.tenantId) return NextResponse.json({ error: 'Tenant context missing' }, { status: 400, headers: corsHeaders() });
+
+    const body = await req.json().catch(() => ({} as Record<string, unknown>));
+    if (body.action !== 'decide') {
+      return NextResponse.json({ error: 'Unsupported action — use { action: "decide" }' }, { status: 400, headers: corsHeaders() });
+    }
+    const requestNo = String(body.requestNo || '').trim();
+    if (!requestNo) return NextResponse.json({ error: 'requestNo is required' }, { status: 400, headers: corsHeaders() });
+    const decision = body.decision === 'approved' ? 'approved' as const : body.decision === 'rejected' ? 'rejected' as const : null;
+    if (!decision) return NextResponse.json({ error: 'decision must be "approved" or "rejected"' }, { status: 400, headers: corsHeaders() });
+    const comments = body.comments ? String(body.comments).slice(0, 2000) : null;
+
+    const reqInfo = await getRequestByNo(db as any, auth.tenantId, requestNo);
+    if (!reqInfo) return NextResponse.json({ ok: false, error: `Approval request ${requestNo} not found` }, { status: 404, headers: corsHeaders() });
+    if (reqInfo.status !== 'in_progress') {
+      return NextResponse.json({ ok: false, error: `Request ${requestNo} is already ${reqInfo.status}` }, { status: 409, headers: corsHeaders() });
+    }
+    const step = reqInfo.steps.find((s) => s.levelNo === reqInfo.currentLevel && s.status === 'pending');
+    if (!step) return NextResponse.json({ ok: false, error: `No pending approval level on request ${requestNo}` }, { status: 409, headers: corsHeaders() });
+
+    const isMember = step.approverUserIds.includes(auth.userId);
+    const viaProxy = !isMember && await isActiveProxyForDecide(db, auth.tenantId, step.approverUserIds, reqInfo.requestType, auth.userId);
+    const override = !isMember && !viaProxy && OVERRIDE_ROLES_DECIDE.includes(auth.role);
+    if (!isMember && !viaProxy && !override) {
+      return NextResponse.json({ ok: false, error: 'You are not the approver for the current level of this request' }, { status: 403, headers: corsHeaders() });
+    }
+
+    const result = await decideApprovalStep(db as any, auth.tenantId, {
+      requestNo,
+      approverUserId: auth.userId,
+      decision,
+      comments,
+      viaProxy,
+      override,
+      label: ENGINE_TYPE_LABELS[reqInfo.requestType] || reqInfo.requestType,
+    });
+    if (!result.ok || !result.request) {
+      return NextResponse.json({ ok: false, error: result.error || 'Decision failed' }, { status: 409, headers: corsHeaders() });
+    }
+    const enriched: ApprovalRequestInfo[] = [result.request];
+    await enrichEngineRequests(db, enriched);
+    const r = enriched[0];
+    const message = r.status === 'in_progress'
+      ? `Request ${r.requestNo} approved — moved to level ${r.currentLevel} of ${r.totalLevels}`
+      : r.status === 'rejected'
+        ? `Request ${r.requestNo} rejected — the approval chain stopped`
+        : `Request ${r.requestNo} approved — all levels complete`;
+    return NextResponse.json({ ok: true, request: r, message }, { headers: corsHeaders() });
+  } catch (error) {
+    console.error('my-approvals POST error:', error);
+    return NextResponse.json({ error: 'Failed to record the approval decision' }, { status: 500, headers: corsHeaders() });
   }
 }

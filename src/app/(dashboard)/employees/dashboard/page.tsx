@@ -571,9 +571,14 @@ function Donut({ data, size = 132 }: any) {
 function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, depts, sectionHealth, pipeline, upcoming }: any) {
   const [up, setUp] = useState('probation');
   const [reqs, setReqs] = useState<any[]>(requests);
-  useEffect(() => {
+  // Adjust local copy when the parent's requests prop changes — done at
+  // render time (react.dev "adjusting state when a prop changes" pattern)
+  // instead of an effect to avoid the cascading-render lint error.
+  const [lastRequests, setLastRequests] = useState<any[]>(requests);
+  if (requests !== lastRequests) {
+    setLastRequests(requests);
     setReqs(requests);
-  }, [requests]);
+  }
 
   const act = (r: any, ok: boolean) => {
     setReqs(reqs.filter((x) => x !== r));
@@ -913,11 +918,13 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
 }
 
 // ─── DirectoryTab ──────────────────────────────────────────────────────────
-function DirectoryTab({ openEmp, toast, go, employees }: any) {
+function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
   const [q, setQ] = useState('');
   const [f, setF] = useState('All');
   const [view, setView] = useState('table');
   const [sel, setSel] = useState<any[]>([]);
+  // BUG_534/BUG_535 — bulk password generation now really calls the API
+  const [bulkBusy, setBulkBusy] = useState(false);
   const filters = ['All', 'Active', 'Probation', 'Notice', 'Inactive', 'Incomplete', 'No login'];
 
   function match(e: any, k: string) {
@@ -988,13 +995,47 @@ function DirectoryTab({ openEmp, toast, go, employees }: any) {
           <b>{sel.length} selected</b>
           <span className="grow" />
           <button
-            onClick={() => {
-              toast(`Passwords generated and emailed to ${sel.length} employees`);
-              setSel([]);
+            disabled={bulkBusy}
+            onClick={async () => {
+              // BUG_534/BUG_535 — generate + persist passwords via the
+              // credentials API (this button previously only toasted).
+              const ids = sel
+                .map((sid: any) => employees.find((x: any) => x.id === sid)?._raw?.id || sid)
+                .filter(Boolean);
+              if (ids.length === 0 || bulkBusy) return;
+              setBulkBusy(true);
+              try {
+                const res = await fetch(apiUrl('/api/employees/credentials'), {
+                  method: 'POST',
+                  headers: getAuthHeaders(),
+                  body: JSON.stringify({ mode: 'selected', employeeIds: ids, notifyEmail: true, forceChange: true }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  toast(data?.error || 'Password generation failed', 'red');
+                  return;
+                }
+                const s = data?.summary || {};
+                const failedRows: any[] = (data?.results || []).filter((r: any) => !r.success);
+                const emailFails: any[] = (data?.results || []).filter((r: any) => r.success && r.emailSent === false);
+                toast(`Passwords saved for ${s.succeeded ?? ids.length} employees — credentials emailed for ${s.emailsSent ?? 0}.`);
+                if (failedRows.length > 0) {
+                  toast(`Password save FAILED for ${failedRows.length} employee(s): ${failedRows[0]?.error || 'unknown error'}`, 'red');
+                }
+                if ((s.emailsFailed ?? emailFails.length) > 0) {
+                  toast(`Email FAILED for ${s.emailsFailed ?? emailFails.length} employee(s): ${emailFails[0]?.emailError || 'unknown reason'}`, 'red');
+                }
+                setSel([]);
+                if (onSaved) onSaved();
+              } catch {
+                toast('Network error — passwords were not generated. Please try again.', 'red');
+              } finally {
+                setBulkBusy(false);
+              }
             }}
           >
             <Icon name="key" size={13} />
-            Generate passwords
+            {bulkBusy ? 'Generating…' : 'Generate passwords'}
           </button>
           <button
             onClick={() => {
@@ -1126,15 +1167,72 @@ function DirectoryTab({ openEmp, toast, go, employees }: any) {
 }
 
 // ─── EmployeeDrawer ──────────────────────────────────────────────────────────
-function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
+function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
   const router = useRouter();
   const [pwOpen, setPwOpen] = useState(false);
   const [pwState, setPwState] = useState<any>({});
+  // BUG_534/BUG_535 — real credential-assignment state. The modal used to be
+  // a mock: the "Save & notify" button only showed a toast and NEVER called
+  // the credentials API, so no password was written and login always failed.
+  const [pwBusy, setPwBusy] = useState(false);
+  const [emailNotify, setEmailNotify] = useState(true);
+  const [forceChange, setForceChange] = useState(true);
   if (!emp) return null;
   const names = SECTION_NAMES;
   const req = emp.dna.slice(0, 7).split('').filter((x: string) => x === '1').length;
   const opt = emp.dna.slice(7).split('').filter((x: string) => x === '1').length;
-  const username = emp.name.split(' ')[0].toLowerCase() + '@techcorp.com';
+  // BUG_534 — show the username the employee will actually log in with. The
+  // old value was a fabricated `firstname@techcorp.com`. Login accepts the
+  // employee code OR the official email (per the Username Format setting),
+  // so surface the employee code when one exists, else the official email.
+  const username = emp._raw?.employeeId || emp._raw?.email || emp.id || '';
+
+  // BUG_534/BUG_535 — persist the password via POST /api/employees/credentials
+  // (bcrypt-hashed on the server, written to the correct tenant DB) and report
+  // the REAL email delivery result in the toast:
+  //   email ok    -> "Password saved for <name>. Credentials emailed."
+  //   email failed-> "Password saved — email FAILED: <reason>"
+  const savePassword = async () => {
+    if (!pwState?.valid || pwBusy) return;
+    const dbId = emp._raw?.id || emp.id;
+    setPwBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/credentials'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          mode: 'single',
+          employeeIds: [dbId],
+          password: pwState.mode === 'manual' ? pwState.value : undefined,
+          notifyEmail: emailNotify,
+          forceChange,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(data?.error || 'Failed to save the password. Please try again.', 'red');
+        return;
+      }
+      const r = Array.isArray(data?.results) ? data.results[0] : null;
+      if (!r || r.success === false) {
+        toast(r?.error || data?.error || 'Failed to save the password. Please try again.', 'red');
+        return;
+      }
+      setPwOpen(false);
+      if (onSaved) onSaved();
+      if (emailNotify && r.emailSent) {
+        toast(`Password saved for ${emp.name}. Credentials emailed to ${r.email || username}.`);
+      } else if (emailNotify) {
+        toast(`Password saved — email FAILED: ${r.emailError || 'unknown reason'}`, 'red');
+      } else {
+        toast(`Password saved for ${emp.name}. Log in with ${r.username || username}.`);
+      }
+    } catch {
+      toast('Network error — the password was not saved. Please try again.', 'red');
+    } finally {
+      setPwBusy(false);
+    }
+  };
   return (
     <>
       <div className="drawer-bg" onClick={onClose} />
@@ -1178,7 +1276,7 @@ function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
             </div>
             <div>
               <span>Work email</span>
-              <b>{username}</b>
+              <b>{emp._raw?.email || '—'}</b>
             </div>
           </div>
 
@@ -1261,21 +1359,16 @@ function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
         width={540}
         footer={
           <>
-            <button className="btn" onClick={() => setPwOpen(false)}>
+            <button className="btn" onClick={() => setPwOpen(false)} disabled={pwBusy}>
               Cancel
             </button>
             <button
               className="btn btn-primary"
-              disabled={!pwState.valid}
-              onClick={() => {
-                setPwOpen(false);
-                toast(
-                  `Password ${pwState.mode === 'auto' ? 'generated' : 'set'} for ${emp.name}. Credentials emailed.`,
-                );
-              }}
+              disabled={!pwState.valid || pwBusy}
+              onClick={savePassword}
             >
-              <Icon name="check" size={14} />
-              Save &amp; notify
+              <Icon name={pwBusy ? 'refresh' : 'check'} size={14} />
+              {pwBusy ? 'Saving…' : 'Save & notify'}
             </button>
           </>
         }
@@ -1287,16 +1380,16 @@ function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
         />
         <div style={{ marginTop: 14, borderTop: '1px solid var(--line-2)' }}>
           <Toggle
-            on={true}
-            onChange={() => {}}
+            on={forceChange}
+            onChange={(v: boolean) => setForceChange(v)}
             label="Ask for a new password at first login"
             sub="Recommended"
           />
           <Toggle
-            on={true}
-            onChange={() => {}}
+            on={emailNotify}
+            onChange={(v: boolean) => setEmailNotify(v)}
             label="Email credentials to employee"
-            sub={username}
+            sub={emp._raw?.email || username}
           />
         </div>
       </Modal>
@@ -1305,7 +1398,7 @@ function EmployeeDrawer({ emp, onClose, toast, policy }: any) {
 }
 
 // ─── Dashboard ──────────────────────────────────────────────────────────────
-function Dashboard({ go, toast, policy, employees, requests, editLog }: any) {
+function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }: any) {
   const [tab, setTab] = useState('overview');
   const [emp, setEmp] = useState<any>(null);
 
@@ -1370,9 +1463,9 @@ function Dashboard({ go, toast, policy, employees, requests, editLog }: any) {
           upcoming={upcoming}
         />
       ) : (
-        <DirectoryTab openEmp={setEmp} toast={toast} go={go} employees={employees} />
+        <DirectoryTab openEmp={setEmp} toast={toast} go={go} employees={employees} onSaved={onSaved} />
       )}
-      <EmployeeDrawer emp={emp} onClose={() => setEmp(null)} toast={toast} policy={policy} />
+      <EmployeeDrawer emp={emp} onClose={() => setEmp(null)} toast={toast} policy={policy} onSaved={onSaved} />
     </div>
   );
 }
@@ -1384,6 +1477,9 @@ export default function EmployeeDashboardPage() {
   const [employees, setEmployees] = useState<any[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [editLog, setEditLog] = useState<any[]>([]);
+  // BUG_534 — bumped after credential assignment so the directory re-fetches
+  // and the Login column reflects the new account state immediately.
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -1424,7 +1520,7 @@ export default function EmployeeDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshKey]);
 
   const go = (key: string) => {
     const map: Record<string, string> = {
@@ -1458,6 +1554,7 @@ export default function EmployeeDashboardPage() {
       employees={employees}
       requests={requests}
       editLog={editLog}
+      onSaved={() => setRefreshKey((k: number) => k + 1)}
     />
   );
 }

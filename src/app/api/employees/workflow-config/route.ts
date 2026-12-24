@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- employeeWorkflowConfig is consumed through the loosely-typed tenant db handle, mirroring the sibling employee routes */
 /**
  * Employee Workflow Configuration API — approver chain for:
  *   - update_profile           (employee profile-change requests)
@@ -7,7 +8,17 @@
  *   POST /api/employees/workflow-config        — upsert the active config for a type
  *
  * POST body:
- *   { workflowType, name?, description?, tiers: [{ approverType, approverUserId?, approverName? }], fieldSensitivity? }
+ *   { workflowType, name?, description?, tiers: [{ approverType, approverUserId?, approverName? }],
+ *     fieldSensitivity?, isActive?,
+ *     options?: { skipIfRequester, allowDelegation, notifyEmail, notifyInApp, proxyTimeoutHours } }
+ *
+ * BUG_525 — the options object is persisted inside the config JSON next to
+ * tiers; the approval engine (getActiveWorkflow) reads parsed.options from
+ * the same row, so saved values survive reloads and drive the chain:
+ *   skipIfRequester     — a level whose only approver IS the requester is skipped
+ *   allowDelegation     — ApprovalProxy delegations are honoured while active
+ *   notifyEmail / notifyInApp — per-level notifications
+ *   proxyTimeoutHours   — escalation window for proxy-routed levels
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
@@ -17,6 +28,20 @@ import { APPROVER_TYPE_LABELS, WorkflowTier } from '@/lib/approverResolve';
 
 const VALID_TYPES = ['update_profile', 'probation_confirmation', 'termination', 'resignation', 'transfer', 'employee_activation'];
 const VALID_APPROVER_TYPES = ['reporting_manager', 'hr_admin', 'hr_head', 'tenant_admin', 'ceo', 'specific_user', 'specific_employee', 'finance'];
+
+/** BUG_525 — mirror of the engine's WorkflowOptions defaults (approvalEngine.ts). */
+function normalizeOptions(raw: unknown): {
+  skipIfRequester: boolean; allowDelegation: boolean; notifyEmail: boolean; notifyInApp: boolean; proxyTimeoutHours: number;
+} {
+  const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    skipIfRequester: o.skipIfRequester === undefined ? true : Boolean(o.skipIfRequester),
+    allowDelegation: o.allowDelegation === undefined ? true : Boolean(o.allowDelegation),
+    notifyEmail: o.notifyEmail === undefined ? true : Boolean(o.notifyEmail),
+    notifyInApp: o.notifyInApp === undefined ? true : Boolean(o.notifyInApp),
+    proxyTimeoutHours: Number(o.proxyTimeoutHours) > 0 ? Math.min(8760, Math.round(Number(o.proxyTimeoutHours))) : 48,
+  };
+}
 
 function corsHeaders() {
   return {
@@ -76,6 +101,9 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const { workflowType, name, description, tiers, fieldSensitivity } = body;
+    // BUG_525 — options persist alongside tiers so the engine + settings page
+    // reload with the saved values.
+    const options = normalizeOptions(body.options);
     // BUG_513 — Active/Draft is a real persisted state: isActive=false keeps
     // the row (badge 'Draft') but every start/decision gate treats the type
     // as unconfigured (loadActiveWorkflowTiers filters isActive: true).
@@ -120,7 +148,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: `Tier ${idx + 1}: Employee "${empName}" has designation "${empDesignationName}" which doesn't match the default. "Reason for Selecting Alternate Approver" is mandatory.` }, { status: 400, headers: corsHeaders() });
       }
       cleanTiers.push({
-        approverType,
+        approverType: approverType as WorkflowTier['approverType'],
         approverUserId: approverType === 'specific_user' ? String(t.approverUserId) : null,
         approverName: t?.approverName ? sanitizeMultiLineText(String(t.approverName), 100) : (APPROVER_TYPE_LABELS as Record<string, string>)[approverType] || approverType,
         designationId: tierDesignationId,
@@ -139,18 +167,26 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // BUG_525/526 — the upsert must not discard config keys saved by other
+    // editors (fieldSensitivity on update_profile, actionRules/extension on
+    // probation_confirmation): merge over the existing parsed JSON.
+    const existingBeforeUpsert = await (db as any).employeeWorkflowConfig?.findFirst({
+      where: { tenantId: auth.tenantId, workflowType },
+      orderBy: { updatedAt: 'desc' },
+    });
+    let priorParsed: Record<string, unknown> = {};
+    try { priorParsed = JSON.parse(String(existingBeforeUpsert?.config || '{}')) || {}; } catch { /* fresh */ }
     const configJson = JSON.stringify({
+      ...priorParsed,
       tiers: cleanTiers,
+      options,
       ...(workflowType === 'update_profile' && fieldSensitivity && typeof fieldSensitivity === 'object' ? { fieldSensitivity } : {}),
     });
 
     // Upsert: one config per type per tenant. The lookup must NOT filter on
     // isActive — otherwise a row saved as Draft would be abandoned and a new
     // active row created on every subsequent save.
-    const existing = await (db as any).employeeWorkflowConfig?.findFirst({
-      where: { tenantId: auth.tenantId, workflowType },
-      orderBy: { updatedAt: 'desc' },
-    });
+    const existing = existingBeforeUpsert;
 
     let saved;
     if (existing) {
@@ -176,7 +212,23 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    return NextResponse.json({ config: { ...saved, config: undefined, parsedConfig: { tiers: cleanTiers } }, message: 'Approval workflow saved' }, { headers: corsHeaders() });
+    // BUG_526 — audit trail for every workflow save (levels + active state).
+    try {
+      const finalActive = isActive !== undefined ? Boolean(isActive) : Boolean((existingBeforeUpsert as { isActive?: boolean } | null)?.isActive ?? true);
+      await db.auditLog.create({
+        data: {
+          userId: auth.userId,
+          action: 'WORKFLOW_SAVED',
+          module: 'employees',
+          details: `Workflow ${workflowType} saved — ${cleanTiers.length} levels, active: ${finalActive}`,
+        },
+      });
+    } catch { /* audit is non-critical */ }
+
+    return NextResponse.json({
+      config: { ...saved, config: undefined, parsedConfig: { ...priorParsed, tiers: cleanTiers, options } },
+      message: 'Approval workflow saved',
+    }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Employee workflow config POST error:', error);
     return NextResponse.json({ error: 'Failed to save workflow config' }, { status: 500, headers: corsHeaders() });
