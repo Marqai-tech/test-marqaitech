@@ -177,6 +177,7 @@ export default function ReviewDocumentsPage() {
         title="Review Documents"
         subtitle="Review submitted documents and profile details. Use the filters to see waiting or completed reviews."
         current="documents"
+        image="/preboarding/documents.png"
         done={['invitation']}
         onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
@@ -293,6 +294,8 @@ export default function ReviewDocumentsPage() {
                   </div>
                 ) : !docs.length ? (
                   <div className="flex flex-col items-center gap-3 rounded-lg border border-slate-200 px-8 py-10 text-center">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/preboarding/empty.png" alt="" draggable={false} className="h-24 w-24 select-none object-contain" />
                     <p className="text-sm text-slate-500">No documents yet — candidate has not uploaded anything.</p>
                   </div>
                 ) : (

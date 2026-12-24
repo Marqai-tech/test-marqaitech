@@ -123,6 +123,7 @@ export default function SendInvitationPage() {
         title="Send Invitation"
         subtitle="Invite candidates with accepted offers. Sent invitations are available in the history filter."
         current="invitation"
+        image="/preboarding/invite.png"
         onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}
       />

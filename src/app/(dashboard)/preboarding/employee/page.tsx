@@ -143,6 +143,7 @@ export default function CreateEmployeePage() {
         title="Create Employee"
         subtitle="Create employees after document approval and BGV initiation. Strict BGV settings also require a passed result."
         current="employee"
+        image="/preboarding/employee.png"
         done={['invitation', 'documents', 'bgv']}
         onRefresh={() => { setLoading(true); void load(); }}
         refreshing={loading}

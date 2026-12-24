@@ -1,111 +1,202 @@
 'use client';
 
+/**
+ * PREBOARDING DASHBOARD (Tab 1).
+ *
+ * Row 0: hero strip — colorful welcome with the 3D illustration + journey chips.
+ * Row 1: HR's six KPI cards — Hired · BGV In Process · BGV Passed · BGV Failed ·
+ *        Full Access · Not Full Access (click → jumps to the matching tab).
+ * Row 2: pipeline funnel (clickable → jumps to the matching tab).
+ * Row 3: Needs Your Action — only candidates waiting on HR right now.
+ */
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { FiMail, FiFileText, FiShield, FiUserPlus, FiArrowRight, FiRefreshCw, FiUsers } from 'react-icons/fi';
-import { Avatar, getAuthHeaders, type UnifiedResponse } from '@/components/preboarding/pb-ui';
+import toast from 'react-hot-toast';
+import {
+  FiUserCheck, FiShield, FiShieldOff, FiXCircle, FiUnlock, FiLock,
+  FiFileText, FiAlertTriangle, FiUserPlus, FiArrowRight, FiSettings, FiMail,
+} from 'react-icons/fi';
+import { UnifiedResponse, getAuthHeaders, fmtDate, StepTracker, Avatar, KpiCard, FunnelBar, Card, CardHead, Pill, EmptyState } from '@/components/preboarding/pb-ui';
+
+const CARD_META: Record<string, { label: string; icon: React.ComponentType<{ className?: string }>; tone: string; go: string }> = {
+  hired: { label: 'Hired', icon: FiUserCheck, tone: 'bg-indigo-50 text-indigo-600', go: '/preboarding/employee' },
+  bgvInProcess: { label: 'BGV In Process', icon: FiShield, tone: 'bg-sky-50 text-sky-600', go: '/preboarding/bgv' },
+  bgvPassed: { label: 'BGV Passed', icon: FiShieldOff, tone: 'bg-emerald-50 text-emerald-600', go: '/preboarding/bgv' },
+  bgvFailed: { label: 'BGV Failed', icon: FiXCircle, tone: 'bg-rose-50 text-rose-600', go: '/preboarding/bgv' },
+  fullAccess: { label: 'Full Access', icon: FiUnlock, tone: 'bg-emerald-50 text-emerald-600', go: '/preboarding/employee' },
+  notFullAccess: { label: 'Not Full Access', icon: FiLock, tone: 'bg-amber-50 text-amber-600', go: '/preboarding/employee' },
+};
+
+const FUNNEL: Array<{ count: keyof UnifiedResponse['counts']; label: string; href: string; color: string }> = [
+  { count: 'toInvite', label: 'To Invite', href: '/preboarding/invitation', color: 'bg-slate-400' },
+  { count: 'awaitingCandidate', label: 'Awaiting Candidate', href: '/preboarding/invitation', color: 'bg-sky-500' },
+  { count: 'pendingReview', label: 'Pending Review', href: '/preboarding/documents', color: 'bg-violet-500' },
+  { count: 'bgvToInitiate', label: 'BGV To Initiate', href: '/preboarding/bgv', color: 'bg-amber-500' },
+  { count: 'employeeToCreate', label: 'Employee To Create', href: '/preboarding/employee', color: 'bg-indigo-500' },
+  { count: 'hired', label: 'Hired', href: '/preboarding/employee', color: 'bg-emerald-500' },
+];
 
 export default function PreboardingDashboardPage() {
   const [data, setData] = useState<UnifiedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
   const load = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await fetch('/api/preboarding/brd/unified', { headers: getAuthHeaders() });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load preboarding');
+      if (!res.ok) throw new Error(json.error || 'Failed to load');
       setData(json);
       setError('');
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to load preboarding');
-    } finally { setLoading(false); }
+      const msg = e instanceof Error ? e.message : 'Failed to load preboarding data';
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => { if (active) return load(); });
     return () => { active = false; };
   }, [load]);
 
-  const rows = (data?.rows || []).filter(r => !r.cancelled && !r.didNotJoin);
-  const approved = (r: typeof rows[number]) => r.docsTotal > 0 && r.docsApproved === r.docsTotal;
-  const queues = [
-    { title: 'Ready to invite', detail: 'Accepted offers', count: rows.filter(r => r.source === 'offer' && !r.invitationSent && !r.hired).length, href: '/preboarding/invitation', icon: FiMail, tone: 'bg-emerald-50 text-emerald-700' },
-    { title: 'Documents to review', detail: 'Submitted documents', count: rows.filter(r => r.source === 'preboarding' && !r.hired && r.docOverall === 'in_review').length, href: '/preboarding/documents', icon: FiFileText, tone: 'bg-amber-50 text-amber-700' },
-    { title: 'Ready for BGV', detail: 'Documents approved', count: rows.filter(r => r.source === 'preboarding' && !r.hired && approved(r) && !r.bgvInitiated).length, href: '/preboarding/bgv', icon: FiShield, tone: 'bg-sky-50 text-sky-700' },
-    { title: 'Ready to create', detail: 'BGV initiated', count: rows.filter(r => r.source === 'preboarding' && !r.hired && approved(r) && r.bgvInitiated && !r.bgvFailed && (data?.meta.bgvTiming !== 'strict' || r.bgvPassed)).length, href: '/preboarding/employee', icon: FiUserPlus, tone: 'bg-indigo-50 text-indigo-700' },
-  ];
-  const stages = [
-    { label: 'Awaiting invitation', count: data?.counts.toInvite || 0, color: 'bg-slate-400' },
-    { label: 'Candidate action', count: data?.counts.awaitingCandidate || 0, color: 'bg-sky-500' },
-    { label: 'Document review', count: data?.counts.pendingReview || 0, color: 'bg-amber-500' },
-    { label: 'BGV initiation', count: data?.counts.bgvToInitiate || 0, color: 'bg-indigo-500' },
-    { label: 'Employee creation', count: data?.counts.employeeToCreate || 0, color: 'bg-teal-500' },
-    { label: 'Hired', count: data?.counts.hired || 0, color: 'bg-emerald-600' },
-  ];
-  const total = stages.reduce((sum, s) => sum + s.count, 0);
+  const counts = (data?.counts || {}) as Record<string, number>;
+  const total = data?.total ?? 0;
+
   return (
-    <div className="space-y-5 text-slate-900">
-      <header className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.16em] text-emerald-700">People operations</p>
-            <h1 className="text-[28px] font-bold leading-tight tracking-tight">Preboarding dashboard</h1>
-            <p className="mt-1.5 text-sm text-slate-600">Track new hires and open the queue that needs your attention.</p>
-          </div>
-          <button type="button" onClick={() => { setLoading(true); void load(); }} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-emerald-300">
-            <FiRefreshCw className={loading ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} /> Refresh
-          </button>
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-[28px] font-bold leading-tight tracking-tight text-slate-900">Preboarding Dashboard</h1>
+          <p className="mt-1 text-sm text-slate-500">One simple process: Send Invitation → Review Documents → Initiate BGV → Create Employee</p>
         </div>
-      </header>
-      {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error} <button className="ml-2 font-semibold underline" onClick={load}>Retry</button></div>}
-      <section>
-        <h2 className="mb-3 text-lg font-bold tracking-tight">Work queues</h2>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {queues.map(({ title, detail, count, href, icon: Icon, tone }) => (
-            <Link key={href} href={href} className="group rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-emerald-300 hover:shadow-md">
-              <div className="flex items-start justify-between">
-                <span className={'grid h-10 w-10 place-items-center rounded-xl ' + tone}><Icon className="h-5 w-5" /></span>
-                <FiArrowRight className="h-4 w-4 text-slate-400 group-hover:text-emerald-700" />
-              </div>
-              <div className="mt-4 text-3xl font-bold tracking-tight">{loading ? '…' : count}</div>
-              <div className="mt-1 text-sm font-semibold">{title}</div>
-              <div className="mt-0.5 text-xs text-slate-500">{detail}</div>
-            </Link>
-          ))}
-        </div>
-      </section>
-      <div className="grid items-start gap-4 xl:grid-cols-2">
-        <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h2 className="text-lg font-bold tracking-tight">Candidate journey</h2>
-            <p className="text-xs text-slate-500">Current distribution across preboarding</p>
-          </div>
-          <div className="p-5">
-            <div className="mb-4 flex h-2.5 overflow-hidden rounded-full bg-slate-100">
-              {stages.map(s => <span key={s.label} className={s.color} style={{ width: (total ? s.count / total * 100 : 0) + '%' }} />)}
-            </div>
-            {stages.map(s => <div key={s.label} className="flex items-center gap-3 border-b border-slate-100 py-2.5 last:border-0">
-              <span className={'h-2.5 w-2.5 rounded-full ' + s.color} /><span className="flex-1 text-sm text-slate-600">{s.label}</span><b className="text-sm">{loading ? '…' : s.count}</b>
-            </div>)}
-          </div>
-        </section>
-        <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
-            <div><h2 className="text-lg font-bold tracking-tight">Needs attention</h2><p className="text-xs text-slate-500">Candidates waiting on HR</p></div>
-            <Link href="/preboarding/reports" className="text-xs font-semibold text-emerald-700">Report →</Link>
-          </div>
-          {loading ? <p className="p-5 text-sm text-slate-500">Loading…</p> : !data?.needsAction.length ? (
-            <div className="flex flex-col items-center gap-2 p-8 text-center text-sm text-slate-500"><FiUsers className="h-6 w-6 text-emerald-600" /> No pending HR actions.</div>
-          ) : data.needsAction.map((n, i) => (
-            <div key={n.id + '-' + i} className="flex items-center gap-3 border-b border-slate-100 px-5 py-3 last:border-0">
-              <Avatar name={n.candidateName} />
-              <div className="min-w-0 flex-1"><div className="text-sm font-semibold">{n.candidateName}</div><div className="text-xs text-slate-500">{n.action}</div></div>
-              <Link href={n.tab === 'documents' ? '/preboarding/documents' : n.tab === 'bgv' ? '/preboarding/bgv' : n.tab === 'invitation' ? '/preboarding/invitation' : '/preboarding/employee'} className="rounded-lg bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">Open →</Link>
-            </div>
-          ))}
-        </section>
+        <button
+          onClick={() => { setLoading(true); void load(); }}
+          className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+        >
+          Refresh
+        </button>
       </div>
-      <Link href="/preboarding/settings" className="inline-flex rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600">Preboarding settings →</Link>
+
+      {/* Hero strip — colorful welcome with 3D illustration */}
+      <div className="relative overflow-hidden rounded-xl border border-indigo-100 bg-gradient-to-r from-indigo-50 via-violet-50 to-amber-50 px-6 py-5">
+        <div className="flex items-center justify-between gap-6">
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold tracking-tight text-slate-900">Welcome your new joiners</h2>
+            <p className="mt-1 max-w-xl text-sm leading-relaxed text-slate-600">
+              Every offer-accepted candidate lands here — send their invitation, review documents,
+              run the background check and create their employee login. One simple journey.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-100"><FiMail className="h-3 w-3" /> Invite</span>
+              <FiArrowRight className="h-3 w-3 text-slate-300" />
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-100"><FiFileText className="h-3 w-3" /> Review</span>
+              <FiArrowRight className="h-3 w-3 text-slate-300" />
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-[11px] font-semibold text-sky-700 ring-1 ring-sky-100"><FiShield className="h-3 w-3" /> Verify</span>
+              <FiArrowRight className="h-3 w-3 text-slate-300" />
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-100"><FiUserPlus className="h-3 w-3" /> Onboard</span>
+            </div>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/preboarding/hero.png" alt="HR team welcoming a new joiner" draggable={false} className="hidden h-32 w-auto shrink-0 select-none object-contain drop-shadow-sm sm:block" />
+        </div>
+      </div>
+
+      <StepTracker />
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          {error} <button className="ml-2 font-semibold underline" onClick={() => { void load(); }}>Retry</button>
+        </div>
+      )}
+
+      {/* Row 1 — HR's six KPI cards */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        {Object.entries(CARD_META).map(([key, meta]) => (
+          <KpiCard
+            key={key}
+            label={meta.label}
+            value={loading ? '…' : (counts[key] ?? 0)}
+            icon={meta.icon}
+            tone={meta.tone}
+            onClick={() => window.location.assign(meta.go)}
+          />
+        ))}
+      </div>
+
+      {/* Row 2 — pipeline funnel */}
+      <Card>
+        <CardHead
+          title="Pipeline"
+          sub={`Where all ${total} candidate${total === 1 ? '' : 's'} currently stand — click a step to open its tab`}
+        />
+        <div className="space-y-2.5 px-5 py-4">
+          {loading
+            ? <div className="py-6 text-center text-sm text-slate-400">Loading…</div>
+            : FUNNEL.map(f => (
+              <FunnelBar key={f.label} label={f.label} count={counts[f.count] ?? 0} total={total} href={f.href} color={f.color} />
+            ))}
+        </div>
+      </Card>
+
+      {/* Row 3 — needs your action */}
+      <Card>
+        <CardHead
+          title="Needs Your Action"
+          sub="Only candidates waiting on HR right now"
+          right={<Link href="/preboarding/reports" className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700">Full report <FiArrowRight className="h-3 w-3" /></Link>}
+        />
+        {loading ? (
+          <div className="px-5 py-10 text-center text-sm text-slate-400">Loading…</div>
+        ) : !data?.needsAction?.length ? (
+          <EmptyState icon={FiUserPlus} title="Nothing waiting on HR" text="Every candidate is either with the candidate or completed." />
+        ) : (
+          <ul className="divide-y divide-slate-50">
+            {data.needsAction.map((n, i) => (
+              <li key={`${n.id}-${i}`} className="flex flex-wrap items-center gap-3 px-5 py-3.5 transition hover:bg-slate-50/60">
+                <Avatar name={n.candidateName} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-semibold text-slate-800">
+                    {n.candidateName}
+                    {n.preboardingId && <span className="ml-2 text-[11px] font-normal text-slate-400">{n.preboardingId}</span>}
+                  </div>
+                  <div className="truncate text-xs text-slate-500">{n.action} · {n.detail}</div>
+                </div>
+                <Pill tone="pending_review">{n.tab === 'documents' ? 'Documents' : n.tab === 'bgv' ? 'BGV' : 'Employee'}</Pill>
+                <Link
+                  href={n.tab === 'documents' ? '/preboarding/documents' : n.tab === 'bgv' ? '/preboarding/bgv' : '/preboarding/employee'}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm shadow-indigo-600/20 transition hover:bg-indigo-700"
+                >
+                  Open <FiArrowRight className="h-3 w-3" />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      {/* Quick links */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Link href="/preboarding/reports" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700">
+          <FiFileText className="h-3.5 w-3.5" /> Reports
+        </Link>
+        <Link href="/preboarding/settings" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700">
+          <FiSettings className="h-3.5 w-3.5" /> Settings
+        </Link>
+        <span className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700">
+          <FiAlertTriangle className="h-3.5 w-3.5" /> Full Access = hired + BGV passed
+        </span>
+        {(data?.rows?.length ?? 0) > 0 && (
+          <span className="ml-auto text-[11px] font-medium text-slate-400">
+            {total} candidate{total === 1 ? '' : 's'} · Last updated {fmtDate(new Date().toISOString(), true)}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
