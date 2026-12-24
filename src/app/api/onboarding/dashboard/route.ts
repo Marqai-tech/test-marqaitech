@@ -46,7 +46,11 @@ export async function OPTIONS() {
 }
 
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
-const OPEN = `"status" NOT IN ('completed','waived','skipped')`;
+/** OPEN tasks filter — always table-qualified (`t.`) so it can never be
+ *  ambiguous when the query joins Employee (which also has a `status` column). */
+const OPEN = `t."status" NOT IN ('completed','waived','skipped')`;
+/** Single-table variant (no join / no alias) for queries on OnboardingTask alone. */
+const OPEN_UNQUALIFIED = `"status" NOT IN ('completed','waived','skipped')`;
 
 export async function GET(request: NextRequest) {
   const db = await getDb(request);
@@ -116,7 +120,7 @@ export async function GET(request: NextRequest) {
         GROUP BY e."id"`,
       ...scopeParams,
     ).then((r: any[]) => { for (const row of r) docsOpenByEmp.set(String(row.employeeId), Number(row.docsOpen || 0)); })
-     .catch(() => { /* table may not exist yet — docs simply count as 0 */ });
+     .catch((e: unknown) => { console.error('[onboarding/dashboard] docsOpen failed:', e); return []; });
 
     const onboarded = rows.filter((r) => Number(r.tasksTotal || 0) > 0 || r.pbcId);
 
@@ -170,8 +174,8 @@ export async function GET(request: NextRequest) {
     // ── Task-level aggregates ──
     const [catRows, deptTaskRows, overdueRows, followUpRows] = await Promise.all([
       (db.$queryRawUnsafe(
-        `SELECT "category", COUNT(*)::int AS cnt FROM "OnboardingTask" WHERE ${OPEN} GROUP BY "category"`,
-      ).catch(() => [])) as Promise<any[]>,
+        `SELECT "category", COUNT(*)::int AS cnt FROM "OnboardingTask" WHERE ${OPEN_UNQUALIFIED} GROUP BY "category"`,
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] catRows failed:', e); return []; })) as Promise<any[]>,
       managerEmployeeId
         ? Promise.resolve([])
         : (db.$queryRawUnsafe(
@@ -179,7 +183,7 @@ export async function GET(request: NextRequest) {
                FROM "OnboardingTask" t LEFT JOIN "Employee" e ON e."id" = t."employeeId"
                LEFT JOIN "Department" d ON d."id" = e."departmentId"
               WHERE ${OPEN} GROUP BY 1 ORDER BY cnt DESC LIMIT 6`,
-          ).catch(() => [])) as Promise<any[]>,
+          ).catch((e: unknown) => { console.error('[onboarding/dashboard] pendingByDept failed:', e); return []; })) as Promise<any[]>,
       (db.$queryRawUnsafe(
         `SELECT t."id", t."task", t."category", t."dueDate",
                 (e."firstName" || ' ' || e."lastName") AS "employeeName", e."id" AS "employeeId",
@@ -187,7 +191,7 @@ export async function GET(request: NextRequest) {
            FROM "OnboardingTask" t LEFT JOIN "Employee" e ON e."id" = t."employeeId"
           WHERE t."dueDate" < NOW() AND ${OPEN}
           ORDER BY t."dueDate" ASC LIMIT 8`,
-      ).catch(() => [])) as Promise<any[]>,
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] overdueTasks failed:', e); return []; })) as Promise<any[]>,
       (db.$queryRawUnsafe(
         `SELECT t."id", t."task", t."dueDate", e."id" AS "employeeId",
                 (e."firstName" || ' ' || e."lastName") AS "employeeName"
@@ -195,7 +199,7 @@ export async function GET(request: NextRequest) {
           WHERE t."category" IN ('follow_up','checkin') AND t."dueDate" >= NOW() AND t."dueDate" <= NOW() + INTERVAL '14 days'
             AND ${OPEN}
           ORDER BY t."dueDate" ASC LIMIT 8`,
-      ).catch(() => [])) as Promise<any[]>,
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] followUps failed:', e); return []; })) as Promise<any[]>,
     ]);
 
     const catMap = new Map((catRows as any[]).map((r) => [String(r.category), Number(r.cnt || 0)]));
@@ -224,7 +228,7 @@ export async function GET(request: NextRequest) {
            (SELECT COUNT(*)::int FROM "AssetAssignment" aa JOIN "Employee" e ON e."id" = aa."employeeId"
               WHERE aa."status" = 'assigned' AND aa."acknowledgedAt" IS NOT NULL ${managerEmployeeId ? 'AND e."reportingManagerId" = $1' : ''}) AS "acknowledged"`,
         ...scopeParams,
-      ).catch(() => [])) as any[];
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] assetStatus failed:', e); return []; })) as any[];
       if (aRows[0]) {
         assetStatus = {
           allocated: Number(aRows[0].allocated || 0),
@@ -232,7 +236,7 @@ export async function GET(request: NextRequest) {
           acknowledged: Number(aRows[0].acknowledged || 0),
         };
       }
-    } catch { /* asset tables may not exist yet */ }
+    } catch (e) { console.error('[onboarding/dashboard] assetStatus block failed:', e); }
 
     // ── Policy status (compliance tasks + PolicyAcknowledgment records) ──
     let policyStatus = { acknowledged: 0, pending: 0, rate: 0 };
@@ -244,14 +248,14 @@ export async function GET(request: NextRequest) {
            (SELECT COUNT(*)::int FROM "OnboardingTask" t JOIN "Employee" e ON e."id" = t."employeeId"
               WHERE t."category" = 'compliance' AND ${OPEN} ${managerEmployeeId ? 'AND e."reportingManagerId" = $1' : ''}) AS "pending"`,
         ...scopeParams,
-      ).catch(() => [])) as any[];
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] policyStatus failed:', e); return []; })) as any[];
       if (ackRows[0]) {
         const ack = Number(ackRows[0].acknowledged || 0);
         const pend = Number(ackRows[0].pending || 0);
         const total = ack + pend;
         policyStatus = { acknowledged: ack, pending: pend, rate: total ? Math.round((ack / total) * 100) : 0 };
       }
-    } catch { /* PolicyAcknowledgment may not exist yet */ }
+    } catch (e) { console.error('[onboarding/dashboard] policyStatus block failed:', e); }
 
     // ── Training status (TrainingEnrollment + training tasks) ──
     let trainingStatus = { completed: 0, inProgress: 0, pending: 0, rate: 0 };
@@ -266,7 +270,7 @@ export async function GET(request: NextRequest) {
            (SELECT COUNT(*)::int FROM "OnboardingTask" t JOIN "Employee" e ON e."id" = t."employeeId"
               WHERE t."category" = 'training' AND ${OPEN} ${managerEmployeeId ? 'AND e."reportingManagerId" = $1' : ''}) AS "pending"`,
         ...scopeParams,
-      ).catch(() => [])) as any[];
+      ).catch((e: unknown) => { console.error('[onboarding/dashboard] trainingStatus failed:', e); return []; })) as any[];
       if (tRows[0]) {
         const completed = Number(tRows[0].completed || 0);
         const inProg = Number(tRows[0].inProgress || 0);
@@ -274,7 +278,7 @@ export async function GET(request: NextRequest) {
         const total = completed + inProg + pend;
         trainingStatus = { completed, inProgress: inProg, pending: pend, rate: total ? Math.round((completed / total) * 100) : 0 };
       }
-    } catch { /* training tables may not exist yet */ }
+    } catch (e) { console.error('[onboarding/dashboard] trainingStatus block failed:', e); }
 
     // ── REAL document verification + BGV aggregates (preboarding flow) ──
     // HR sees the tenant-wide verification funnel: candidate uploads → HR review
