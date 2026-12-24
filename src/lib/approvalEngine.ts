@@ -307,7 +307,6 @@ export async function startApprovalRequest(db: DbLike, opts: StartApprovalOpts):
     JSON.stringify(wf.options), opts.meta ? JSON.stringify(opts.meta) : null, now,
   );
 
-  let currentLevel = 1;
   for (const [i, r] of resolved.entries()) {
     const levelNo = i + 1;
     const isRequester = !!opts.requesterUserId && r.userIds.length === 1 && r.userIds[0] === opts.requesterUserId;
@@ -318,23 +317,26 @@ export async function startApprovalRequest(db: DbLike, opts: StartApprovalOpts):
       `${requestId}_s${levelNo}`, requestId, levelNo, r.tier.approverType, r.label,
       JSON.stringify(r.userIds), skip ? 'skipped' : (levelNo === 1 ? 'pending' : 'waiting'), now,
     );
-    if (skip && levelNo >= currentLevel) currentLevel = Math.min(levelNo + 1, total);
   }
 
-  // If every level got skipped the request completes instantly.
-  const finalStatus = currentLevel > total ? 'approved' : 'in_progress';
-  if (finalStatus === 'approved') {
-    await db.$executeRawUnsafe(`UPDATE "ApprovalRequest" SET "status"='approved', "updatedAt"=$2 WHERE "id"=$1`, requestId, new Date());
-  }
-
-  // Notify the first real pending level
-  const firstPending = (await db.$queryRawUnsafe<Record<string, unknown>[]>(
-    `SELECT * FROM "ApprovalStep" WHERE "requestId"=$1 AND "status"='pending' ORDER BY "levelNo" LIMIT 1`, requestId,
-  ))[0];
+  // currentLevel = the FIRST pending level; when every level was skipped
+  // (empty audience / requester-only chain) the request completes instantly
+  // with currentLevel past the last level so status/history read "done".
+  const pendingRows = await db.$queryRawUnsafe<Array<{ levelNo: number }>>(
+    `SELECT "levelNo" FROM "ApprovalStep" WHERE "requestId" = $1 AND "status" = 'pending' ORDER BY "levelNo" LIMIT 1`,
+    requestId,
+  );
+  const firstPending = pendingRows?.[0]?.levelNo;
   if (firstPending) {
-    const ids = Array.isArray(firstPending.approverUserIds) ? (firstPending.approverUserIds as string[]) : [];
-    await notifyUsers(db, ids, `${opts.label || 'Approval'} request ${requestNo} — your approval is required`,
-      `${opts.label || opts.requestType} request ${requestNo} is waiting at level ${firstPending.levelNo}.`, 'approval', wf.options);
+    if (Number(firstPending) !== 1) {
+      await db.$executeRawUnsafe(`UPDATE "ApprovalRequest" SET "currentLevel"=$2 WHERE "id"=$1`, requestId, Number(firstPending));
+    }
+    // Notify the first real pending level
+    await notifyUsers(db, (resolved[firstPending - 1]?.userIds || []),
+      `${opts.label || 'Approval'} request ${requestNo} — your approval is required`,
+      `${opts.label || opts.requestType} request ${requestNo} is waiting at level ${firstPending}.`, 'approval', wf.options);
+  } else {
+    await db.$executeRawUnsafe(`UPDATE "ApprovalRequest" SET "status"='approved', "currentLevel"=$2, "updatedAt"=$3 WHERE "id"=$1`, requestId, total, now);
   }
 
   const created = await loadRequest(db, { id: requestId });

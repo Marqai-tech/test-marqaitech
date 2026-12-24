@@ -1253,6 +1253,49 @@ export async function POST(request: Request) {
         );
       } catch { /* non-critical — the engine tables remain the source of truth */ }
 
+      // Every level was skipped (empty audience / requester-only chain) — the
+      // engine completed the chain instantly: apply the transfer now instead
+      // of parking it in "pending approval" forever.
+      if (engineRequest.status === 'approved') {
+        try {
+          const rows = await db.$queryRawUnsafe(
+            `SELECT t.*, e."firstName", e."lastName", e."email", e."userId" AS "employeeUserId", e."employeeId" AS "employeeCode"
+             FROM "Transfer" t LEFT JOIN "Employee" e ON e."id" = t."employeeId" WHERE t."id" = $1 LIMIT 1`, transferId,
+          ) as Array<Record<string, any>>;
+          const row = rows?.[0];
+          if (row) {
+            await db.$executeRawUnsafe(
+              `UPDATE "Transfer" SET "status" = 'approved', "approvedById" = $2, "approvedAt" = NOW(), "decisionDate" = NOW(), "currentApprovalLevel" = $3 WHERE "id" = $1`,
+              transferId, submittedById, engineRequest.totalLevels,
+            );
+            const ctx: FinalizeCtx = {
+              tenantId, actorId: submittedById, actorRole, transferId,
+              transfer: row,
+              requestNo: engineRequest.requestNo,
+              options: transferOptions,
+              reporteePlan,
+              reporteeOptions,
+              policies,
+            };
+            const res = await finalizeTransfer(db, ctx);
+            await addAudit(db, submittedById, 'TRANSFER_APPLIED_AUTO',
+              `Transfer ${engineRequest.requestNo} auto-completed — every configured approval level was skipped (empty audience / requester-only chain). Applied for ${empName(employee)}.`);
+            return NextResponse.json(
+              {
+                success: true,
+                message: `Transfer applied — every configured approval level was skipped (${engineRequest.requestNo}).`,
+                transfer: { id: transferId, employeeId, employeeName: empName(employee), status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
+                approval: approvalView(engineRequest),
+              },
+              { status: 201, headers: corsHeaders() }
+            );
+          }
+        } catch (autoErr) {
+          console.error('[Transfer POST] auto-complete apply failed:', autoErr);
+          // fall through to the pending response — PATCH recovery can apply later
+        }
+      }
+
       // Email the level-1 approvers (the engine sent the in-app notifications).
       try {
         const lvl1 = engineRequest.steps.find(s => s.levelNo === engineRequest!.currentLevel && s.status === 'pending');
