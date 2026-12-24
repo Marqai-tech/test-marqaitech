@@ -12,6 +12,7 @@ import {
   FiPlus, FiRefreshCw, FiClock, FiGitBranch, FiZap, FiShield, FiCheckCircle,
   FiXCircle, FiEye, FiX, FiArrowRight, FiList, FiCalendar, FiAperture, FiCamera,
 } from 'react-icons/fi';
+import QrLightbox from '@/components/attendance/QrLightbox';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import ModuleTips from '@/components/ModuleTips';
@@ -49,7 +50,7 @@ interface AttRequest {
 interface QrPassRow {
   id: string; purpose: string; subjectRef?: string | null; issuedTo?: string | null;
   requestId?: string | null; visitorName?: string | null; selfieRequired: boolean;
-  maxUses: number; usedCount: number; expiresAt: string; revokedAt?: string | null;
+  maxUses: number; usedCount: number; expiresAt: string | null; revokedAt?: string | null;
   extensionStatus?: string | null; extensionReason?: string | null; extensionMinutes?: number | null;
   entrySelfieAt?: string | null;
   scans?: { id: string; scanRole: string; verdict: string; byName?: string | null; createdAt: string }[];
@@ -409,11 +410,13 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
   const [tokens, setTokens] = useState<Record<string, string>>({});
   const [extReason, setExtReason] = useState<Record<string, string>>({});
   const [extBusy, setExtBusy] = useState(false);
+  const [lightbox, setLightbox] = useState<{ token: string; title: string; subtitle: string; selfie: boolean } | null>(null);
 
   const isHourly = request.requestType === 'HOURLY_PERMISSION';
   const isVisitor = request.requestType === 'GATE_PASS' && String(request.subtype || '') === 'visitor';
   const canGenerate = isAdmin && request.status === 'approved' && (isHourly || isVisitor);
-  const livePasses = passes.filter(p => !p.revokedAt && Date.parse(p.expiresAt) > nowSec * 1000 && p.usedCount < p.maxUses);
+  // null expiresAt = no time limit — live until its punches are used up
+  const livePasses = passes.filter(p => !p.revokedAt && (!p.expiresAt || Date.parse(p.expiresAt) > nowSec * 1000) && p.usedCount < p.maxUses);
   if (!canGenerate && passes.length === 0) return null;
 
   const visitors = Array.isArray(request.payload?.visitors)
@@ -447,12 +450,18 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
     finally { setGenBusy(false); }
   };
 
-  const showQr = async (passId: string) => {
+  const showQr = async (p: QrPassRow) => {
     try {
-      const res = await fetch(`/api/qr-pass/reissue?id=${encodeURIComponent(passId)}`, { headers: getAuthHeaders() });
+      const res = await fetch(`/api/qr-pass/reissue?id=${encodeURIComponent(p.id)}`, { headers: getAuthHeaders() });
       const data = await res.json();
       if (res.ok && data.token) {
-        setTokens(prev => ({ ...prev, [passId]: data.token }));
+        setTokens(prev => ({ ...prev, [p.id]: data.token }));
+        setLightbox({
+          token: data.token,
+          title: p.purpose === 'visitor_pass' ? `Visitor — ${p.visitorName || p.issuedTo || 'pass'}` : (p.issuedTo || 'QR pass'),
+          subtitle: p.expiresAt ? `expires ${new Date(p.expiresAt).toLocaleString()}` : 'no time limit — expires after both punches',
+          selfie: p.selfieRequired,
+        });
         onRefresh();
       } else toast.error(data.error || 'Cannot show this QR');
     } catch { toast.error('Cannot show this QR'); }
@@ -490,6 +499,17 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
 
   return (
     <div className="mt-3 rounded-xl border border-violet-200 bg-violet-50/50 p-3">
+      {lightbox && (
+        <QrLightbox
+          open
+          onClose={() => setLightbox(null)}
+          token={lightbox.token}
+          title={lightbox.title}
+          subtitle={lightbox.subtitle}
+          screen="requests"
+          selfie={lightbox.selfie}
+        />
+      )}
       <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-violet-700 mb-2">
         <FiAperture className="w-3.5 h-3.5" /> QR Pass{isVisitor ? 'es (per visitor)' : ''}
       </span>
@@ -500,7 +520,7 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
           <input
             type="number" min="5" max="720" value={genMinutes}
             onChange={e => setGenMinutes(e.target.value)}
-            placeholder={isVisitor ? 'validity (min) — optional' : 'validity (min) — optional'}
+            placeholder="validity (min) — empty = no time limit"
             className="w-40 px-2.5 py-1.5 rounded-lg border border-violet-200 text-xs font-mono bg-white"
           />
           <button onClick={generate} disabled={genBusy}
@@ -516,19 +536,22 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
 
       {/* Pass cards */}
       {passes.map(p => {
-        const expSec = Math.floor(Date.parse(p.expiresAt) / 1000);
+        const timed = !!p.expiresAt;
+        const expSec = timed ? Math.floor(Date.parse(p.expiresAt as string) / 1000) : 0;
         const left = expSec - nowSec;
-        const dead = !!p.revokedAt || left <= 0;
+        const dead = !!p.revokedAt || (timed && left <= 0);
         const spent = p.usedCount >= p.maxUses;
-        const expiringSoon = !dead && !spent && left <= 10 * 60;
+        const expiringSoon = timed && !dead && !spent && left <= 10 * 60;
         const tok = tokens[p.id];
         return (
           <div key={p.id} className="flex flex-wrap items-center gap-3 py-2 border-t border-violet-100 first:border-t-0">
             <div className="w-12 h-12 rounded-lg bg-white border border-violet-200 grid place-items-center overflow-hidden shrink-0">
-              {dead || spent || !tok
+              {dead || spent
                 ? <FiClock className="w-4 h-4 text-slate-300" />
                 // eslint-disable-next-line @next/next/no-img-element
-                : <img src={`/api/qr-pass/image?t=${encodeURIComponent(tok)}&s=48`} alt="QR" className="w-11 h-11" />}
+                : tok
+                  ? <img src={`/api/qr-pass/image?t=${encodeURIComponent(tok)}&s=48`} alt="QR" className="w-11 h-11 cursor-zoom-in" onClick={() => void showQr(p)} />
+                  : <button aria-label="Show enlarged QR" onClick={() => void showQr(p)} className="text-[9px] font-bold text-violet-600 leading-tight px-1">SHOW<br />QR</button>}
             </div>
             <div className="flex-1 min-w-0">
               <p className="text-xs font-bold text-violet-800">
@@ -536,20 +559,24 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
                 {p.selfieRequired && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200"><FiCamera className="inline w-2.5 h-2.5 -mt-0.5" /> selfie</span>}
               </p>
               <p className="text-[11px] text-slate-500">
-                {p.revokedAt ? 'revoked' : spent ? `fully used (${p.usedCount}/${p.maxUses})` : dead ? 'expired' : `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`}
+                {p.revokedAt ? 'revoked'
+                  : spent ? `expired — both punches used (${p.usedCount}/${p.maxUses})`
+                  : dead ? 'expired'
+                  : timed ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`
+                  : `no time limit · scans ${p.usedCount}/${p.maxUses} · expires after ${isVisitor ? 'entry + exit' : 'OUT + IN'} punches`}
               </p>
             </div>
 
             {/* Show QR (re-issue on view — rotates the token) */}
             {!dead && !spent && (
-              <button onClick={() => void showQr(p.id)}
+              <button onClick={() => void showQr(p)}
                 className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-white text-violet-700 border border-violet-200">
-                <FiAperture className="w-3 h-3" /> {tok ? 'Refresh QR' : 'Show QR'}
+                <FiAperture className="w-3 h-3" /> Show QR
               </button>
             )}
 
             {/* Expiring-soon alert + extension request (employee side) */}
-            {expiringSoon && p.extensionStatus !== 'pending' && (
+            {timed && expiringSoon && p.extensionStatus !== 'pending' && (
               <div className="w-full rounded-lg bg-amber-50 border border-amber-200 p-2">
                 <p className="text-[11px] font-bold text-amber-800"><FiClock className="inline w-3 h-3 -mt-0.5" /> About to expire — need more time?</p>
                 <div className="flex gap-1.5 mt-1.5">

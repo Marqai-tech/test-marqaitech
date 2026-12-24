@@ -101,22 +101,33 @@ export function qrScannerModuleVisible(role: string, enabledModules: Set<string>
 }
 
 /**
- * TTL seconds for an hourly-permission QR: the admin's optional validity
- * wins; otherwise the approved permission window + 15 min grace; otherwise
- * the 4 h default.
+ * TTL seconds for an issued QR (2026-12-24 re-do rule): a QR gets a time
+ * limit ONLY when the issuer typed a validity — there is NO system
+ * default. null = no time limit: the QR stays alive until its punches are
+ * consumed (OUT at the gate + IN on return for permission QRs; entry +
+ * exit for visitor QRs) and then it is dead — it can never be scanned
+ * again.
  */
-export function permissionWindowSeconds(
-  permission: { startTime?: string | null; endTime?: string | null },
-  validityMinutes?: number | null,
-  defaultSeconds = 4 * 3600,
-): number {
-  if (validityMinutes && Number(validityMinutes) > 0) {
-    return Math.min(Number(validityMinutes), 12 * 60) * 60;
-  }
-  const start = permission?.startTime ? Date.parse(String(permission.startTime)) : NaN;
-  const end = permission?.endTime ? Date.parse(String(permission.endTime)) : NaN;
-  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
-    return Math.round((end - start) / 1000) + 15 * 60;
-  }
-  return defaultSeconds;
+export function ttlSecondsFromValidity(validityMinutes: unknown): number | null {
+  const n = Number(validityMinutes);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(Math.round(n), 12 * 60) * 60;
+}
+
+/** True when the pass carries a real time limit (null expiresAt = none). */
+export function passHasTimeLimit(pass: { expiresAt?: string | null }): boolean {
+  if (!pass?.expiresAt) return false;
+  const t = Date.parse(String(pass.expiresAt));
+  return Number.isFinite(t);
+}
+
+/**
+ * Enlarged-QR action buttons per screen: Download + Print are available on
+ * every QR surface; Share is exclusive to the gate pass screen
+ * (2026-12-24 request: other menus get download/print only).
+ */
+export type QrActionScreen = 'gatepass' | 'permission' | 'requests';
+
+export function qrActionOptions(screen: QrActionScreen): { download: boolean; print: boolean; share: boolean } {
+  return { download: true, print: true, share: screen === 'gatepass' };
 }

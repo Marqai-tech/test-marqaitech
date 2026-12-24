@@ -56,6 +56,9 @@ export async function POST(request: Request) {
       if (!me || pass.subjectRef !== me.id) return fail('You can only request extensions for your own passes', 403);
     }
     if (pass.revokedAt) return fail('Pass was revoked — ask HR to issue a new one', 410);
+    if (!pass.expiresAt) {
+      return fail('This pass has no time limit — it stays valid until its punches are used, nothing to extend', 422);
+    }
     if (Date.now() > new Date(pass.expiresAt).getTime()) {
       return fail('This pass already expired — ask HR to issue a new one', 410);
     }
@@ -118,7 +121,9 @@ export async function PATCH(request: Request) {
 
     // approve — extend from NOW by addMinutes (or the requested minutes when the admin didn't override)
     const minutes = body.addMinutes ? addMinutes : (pass.extensionMinutes || addMinutes);
-    const base = Math.max(Date.now(), new Date(pass.expiresAt).getTime());
+    // a pass without a time limit is never extended (the request is rejected
+    // above); treat a null expiresAt defensively as "from now"
+    const base = Math.max(Date.now(), pass.expiresAt ? new Date(pass.expiresAt).getTime() : Date.now());
     const newExpiry = new Date(base + minutes * 60 * 1000);
     await db.qrPass.update({
       where: { id },

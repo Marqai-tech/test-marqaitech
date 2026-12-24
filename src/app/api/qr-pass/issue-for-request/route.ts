@@ -38,7 +38,7 @@ import {
   permissionQrNeedsSelfie,
   visitorSelfieProofEnabled,
 } from '@/lib/qr-pass-policy';
-import { resolveQrSource, visitorsFromGatepass, permissionWindowSeconds, type QrSourceType } from '@/lib/qr-pass-source';
+import { resolveQrSource, visitorsFromGatepass, ttlSecondsFromValidity, type QrSourceType } from '@/lib/qr-pass-source';
 
 export { OPTIONS };
 
@@ -60,7 +60,7 @@ async function notify(db: any, userId: string | null | undefined, tenantId: stri
 }
 
 interface IssuedOut {
-  visitorName: string; token: string; qrSvg: string; expiresAt: string;
+  visitorName: string; token: string; qrSvg: string; expiresAt: string | null;
   selfieRequired: boolean; maxUses: number;
 }
 
@@ -127,10 +127,10 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
   }
 
   const employeeName = `${row.employee.firstName} ${row.employee.lastName}`.trim();
-  const ttlSeconds = permissionWindowSeconds(
-    { startTime: row.startTime?.toISOString?.() ?? row.startTime, endTime: row.endTime?.toISOString?.() ?? row.endTime },
-    validityMinutes,
-  );
+  // 2026-12-24 rule: a time limit ONLY when the admin typed a validity;
+  // otherwise the QR stays alive until OUT + IN punches consume it.
+  const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
+  const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
   const raw = mintToken();
   const pass = await db.qrPass.create({
     data: {
@@ -144,19 +144,19 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
       branchId: row.employee.branchId || null,
       maxUses: 2, // OUT at the gate + IN on return
       usedCount: 0,
-      expiresAt: new Date(Date.now() + ttlSeconds * 1000),
+      expiresAt,
       selfieRequired: permissionQrNeedsSelfie(policy),
       notes: `Hourly permission QR — ${row.hours}h`,
     },
   });
   const svg = await QRCode.toString(buildQrPayload(raw), qrCodeOptions());
   await notify(db, row.employee.userId, tenantId, 'QR pass issued',
-    `Your hourly permission QR is ready — valid until ${new Date(pass.expiresAt).toLocaleString()}` +
+    `Your hourly permission QR is ready — ${expiresAt ? `valid until ${expiresAt.toLocaleString()}` : 'no time limit (expires after your OUT + IN punches)'}` +
     (pass.selfieRequired ? ' (selfie verification required at the gate)' : '') + '.',
     '/attendance/permission');
   return ok({
     purpose: 'short_permission', selfieRequired: pass.selfieRequired,
-    ttlSeconds, maxUses: pass.maxUses, expiresAt: pass.expiresAt.toISOString(),
+    ttlSeconds, maxUses: pass.maxUses, expiresAt: expiresAt ? expiresAt.toISOString() : null,
     token: raw, qrSvg: svg,
   });
 }
@@ -203,7 +203,6 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
   if (visitorList.length > 10) visitorList = visitorList.slice(0, 10);
 
   const selfieProof = visitorSelfieProofEnabled(policy);
-  const defaultSeconds = policy.visitorQrDefaultMinutes * 60;
   const out: IssuedOut[] = [];
 
   for (const v of visitorList) {
@@ -214,14 +213,14 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
       // already issued for this visitor — keep it (revoke to re-issue)
       out.push({
         visitorName: v.name, token: '', qrSvg: '',
-        expiresAt: live.expiresAt.toISOString(),
+        expiresAt: live.expiresAt ? live.expiresAt.toISOString() : null,
         selfieRequired: live.selfieRequired, maxUses: live.maxUses,
       });
       continue;
     }
-    const ttlSeconds = validityMinutes ? Math.min(validityMinutes, 12 * 60) * 60 : defaultSeconds;
+    const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
     const raw = mintToken();
-    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+    const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
     await db.qrPass.create({
       data: {
         tokenHash: hashToken(raw),
@@ -243,11 +242,12 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
     out.push({
       visitorName: v.name, token: raw,
       qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
-      expiresAt: expiresAt.toISOString(), selfieRequired: selfieProof, maxUses: 2,
+      expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: 2,
     });
   }
   await notify(db, row.employee.userId, tenantId, 'Visitor QR passes issued',
     `${out.length} visitor QR pass(es) issued for your gate pass — the visitor QRs appear beside your request.` +
+    (validityMinutes ? '' : ' No time limit — each visitor QR expires after their entry + exit punches.') +
     (selfieProof ? ' Visitors will be asked for a selfie at entry and exit.' : ''),
     '/attendance/gatepass');
   return ok({ purpose: 'visitor_pass', sourceType: 'gatepass', selfieRequired: selfieProof, passes: out });
@@ -295,10 +295,8 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
         message: 'A live QR pass already exists for this request — revoke it first to issue a fresh one.',
       });
     }
-    const ttlSeconds = permissionWindowSeconds(
-      { startTime: String(payload.startTime || ''), endTime: String(payload.endTime || '') },
-      validityMinutes,
-    );
+    const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
+    const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
     const raw = mintToken();
     const pass = await db.qrPass.create({
       data: {
@@ -312,19 +310,19 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
         branchId: reqRow.employee.branchId || null,
         maxUses: 2,
         usedCount: 0,
-        expiresAt: new Date(Date.now() + ttlSeconds * 1000),
+        expiresAt,
         selfieRequired: permissionQrNeedsSelfie(policy),
         notes: `Hourly permission QR — request ${reqRow.id}`,
       },
     });
     const svg = await QRCode.toString(buildQrPayload(raw), qrCodeOptions());
     await notify(db, reqRow.employee.userId, tenantId, 'QR pass issued',
-      `Your hourly permission QR is ready — valid until ${new Date(pass.expiresAt).toLocaleString()}` +
+      `Your hourly permission QR is ready — ${expiresAt ? `valid until ${expiresAt.toLocaleString()}` : 'no time limit (expires after your OUT + IN punches)'}` +
       (pass.selfieRequired ? ' (selfie verification required at the gate)' : '') + '.',
       '/attendance/requests');
     return ok({
       purpose: 'short_permission', selfieRequired: pass.selfieRequired,
-      ttlSeconds, maxUses: pass.maxUses, expiresAt: pass.expiresAt.toISOString(),
+      ttlSeconds, maxUses: pass.maxUses, expiresAt: expiresAt ? expiresAt.toISOString() : null,
       token: raw, qrSvg: svg,
     });
   }
@@ -338,7 +336,6 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
       return fail('This visitor gate pass has no visitors recorded — pass a visitors[] array', 422);
     }
     const selfieProof = visitorSelfieProofEnabled(policy);
-    const defaultSeconds = policy.visitorQrDefaultMinutes * 60;
     const out: IssuedOut[] = [];
     for (const v of visitorList) {
       const live = await db.qrPass.findFirst({
@@ -347,14 +344,14 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
       if (live) {
         out.push({
           visitorName: v.name, token: '', qrSvg: '',
-          expiresAt: live.expiresAt.toISOString(),
+          expiresAt: live.expiresAt ? live.expiresAt.toISOString() : null,
           selfieRequired: live.selfieRequired, maxUses: live.maxUses,
         });
         continue;
       }
-      const ttlSeconds = validityMinutes ? Math.min(validityMinutes, 12 * 60) * 60 : defaultSeconds;
+      const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
       const raw = mintToken();
-      const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+      const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
       await db.qrPass.create({
         data: {
           tokenHash: hashToken(raw),
@@ -376,7 +373,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
       out.push({
         visitorName: v.name, token: raw,
         qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
-        expiresAt: expiresAt.toISOString(), selfieRequired: selfieProof, maxUses: 2,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: 2,
       });
     }
     await notify(db, reqRow.employee.userId, tenantId, 'Visitor QR passes issued',

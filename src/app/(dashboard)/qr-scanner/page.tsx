@@ -197,8 +197,15 @@ export default function QrScannerPage() {
       const onErr: QrcodeErrorCallback = () => { /* per-frame misses */ };
       await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 230, height: 230 } }, onScan, onErr);
       setQrCameraOn(true);
-    } catch (e) {
-      toast.error('Camera unavailable — use manual entry below');
+    } catch (e: unknown) {
+      const name = e instanceof Error ? e.name : '';
+      const msg = name === 'NotAllowedError'
+        ? 'Camera permission denied — allow camera access for this site in the browser (address-bar icon) and try again'
+        : name === 'NotFoundError'
+          ? 'No camera found on this device — connect one or use manual entry below'
+          : 'Camera unavailable — use manual entry below';
+      toast.error(msg);
+      record(`CAMERA START FAILED — ${name || msg}`, false);
       console.error('[qr-scanner] camera start failed', e);
     }
   }, [handleScan]);
@@ -232,6 +239,7 @@ export default function QrScannerPage() {
       </p>
 
       {/* QR camera */}
+      {/* QR camera */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 mb-4">
         <div className="flex items-center justify-between mb-3">
           <span className="flex items-center gap-2 text-sm font-bold text-slate-700">
@@ -249,8 +257,23 @@ export default function QrScannerPage() {
             </button>
           )}
         </div>
-        <div id="qr-scanner-box" className="w-full min-h-52 rounded-xl overflow-hidden bg-slate-900 grid place-items-center">
-          {!qrCameraOn && <p className="text-xs text-slate-400 px-4 py-10 text-center">Camera off — or enter the token manually below.</p>}
+        {/*
+          FIX (2026-12-24 crash): html5-qrcode mounts its own <video> children
+          directly into #qr-scanner-box via the DOM API. React used to render
+          the "Camera off" placeholder <p> inside the SAME div, so the re-render
+          after setQrCameraOn(true) asked React to remove that <p> from a node
+          the library had restructured → "removeChild … not a child" crash.
+          The library container now owns an ISOLATED leaf div; React renders
+          the placeholder OUTSIDE it, so it only ever manages its own nodes.
+        */}
+        <div className="relative w-full min-h-52 rounded-xl overflow-hidden bg-slate-900">
+          {/* library-owned — React never renders children into this node */}
+          <div id="qr-scanner-box" className="w-full" />
+          {!qrCameraOn && (
+            <p className="absolute inset-0 z-10 grid place-items-center text-center bg-slate-900/95 text-xs text-slate-300 px-4 text-center pointer-events-none">
+              Camera off — or enter the token manually below.
+            </p>
+          )}
         </div>
       </div>
 

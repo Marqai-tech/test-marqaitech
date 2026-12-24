@@ -118,6 +118,7 @@ async function main() {
     `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReviewedBy" TEXT`,
     `CREATE INDEX IF NOT EXISTS "QrPass_requestId_idx" ON "QrPass"("requestId")`,
     `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "sourceType" TEXT`,
+    `ALTER TABLE "QrPass" ALTER COLUMN "expiresAt" DROP NOT NULL`,
     `ALTER TABLE "Gatepass" ADD COLUMN IF NOT EXISTS "payload" JSONB`,
 
     // ─── Tenant: new SRS columns (REQ-GL-01/03/06, REQ-SA-02) ───

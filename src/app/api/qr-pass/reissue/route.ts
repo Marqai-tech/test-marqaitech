@@ -42,7 +42,9 @@ export async function GET(request: Request) {
       }
     }
     if (pass.revokedAt) return fail('Pass was revoked — ask HR to issue a new one', 410);
-    if (Date.now() > new Date(pass.expiresAt).getTime() + 5 * 60 * 1000) {
+    // null expiresAt = no time limit — the pass stays re-viewable until its
+    // punches are consumed; only a TIMED pass goes stale after expiry+5 min.
+    if (pass.expiresAt && Date.now() > new Date(pass.expiresAt).getTime() + 5 * 60 * 1000) {
       return fail('Pass expired too long ago — ask HR to issue a new one', 410);
     }
 
@@ -70,9 +72,11 @@ export async function GET(request: Request) {
       token: raw,
       payload: buildQrPayload(raw),
       purpose,
-      ttlSeconds: Math.max(0, Math.round((new Date(pass.expiresAt).getTime() - Date.now()) / 1000)),
+      ttlSeconds: pass.expiresAt
+        ? Math.max(0, Math.round((new Date(pass.expiresAt).getTime() - Date.now()) / 1000))
+        : null,
       maxUses: pass.maxUses,
-      expiresAt: new Date(pass.expiresAt).toISOString(),
+      expiresAt: pass.expiresAt ? new Date(pass.expiresAt).toISOString() : null,
       qrSvg: svg,
     });
   } catch (e: unknown) {

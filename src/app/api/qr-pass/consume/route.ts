@@ -163,10 +163,18 @@ export async function POST(request: Request) {
         ? 'Unknown token'
         : row.revokedAt
           ? `Pass revoked at ${new Date(row.revokedAt).toLocaleString()}`
-          : row.usedCount >= row.maxUses
+          : (row.usedCount ?? 0) >= row.maxUses
             ? `Pass fully used (${row.usedCount}/${row.maxUses} scans) — screenshots are NOT valid`
-            : `Pass expired at ${new Date(row.expiresAt).toLocaleString()}`;
-      const code = row?.usedCount >= row.maxUses ? 'rejected_fully_used' : row?.revokedAt ? 'rejected_revoked' : row ? 'rejected_expired' : 'rejected_unknown';
+            : row.expiresAt
+              ? `Pass expired at ${new Date(row.expiresAt).toLocaleString()}`
+              : 'Pass expired';
+      const code = !row
+        ? 'rejected_unknown'
+        : (row.usedCount ?? 0) >= row.maxUses
+          ? 'rejected_fully_used'
+          : row.revokedAt
+            ? 'rejected_revoked'
+            : 'rejected_expired';
       await logScan(db, prePass.id, 'single', guardUser, null, null, code, body);
       return fail(why, 410);
     }
@@ -293,7 +301,7 @@ function normalizeRow(row: any) {
   return out as {
     id: string; purpose: string; subjectRef: string | null; issuedTo: string | null;
     visitorName?: string | null; branchId: string | null; maxUses: number; usedCount: number;
-    selfieRequired?: boolean; expiresAt: Date; lastUsedAt: Date | null; revokedAt: Date | null;
+    selfieRequired?: boolean; expiresAt: Date | null; lastUsedAt: Date | null; revokedAt: Date | null;
   };
 }
 

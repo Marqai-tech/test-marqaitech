@@ -29,11 +29,11 @@ import {
   mintToken,
   hashToken,
   buildQrPayload,
-  ttlSecondsFor,
   qrCodeOptions,
   TTL_POLICY,
   type QrPurpose,
 } from '@/lib/qr-pass';
+import { ttlSecondsFromValidity } from '@/lib/qr-pass-source';
 
 export { OPTIONS };
 
@@ -62,7 +62,8 @@ export async function GET(request: Request) {
     if (q.extensionPending === '1') where.extensionStatus = 'pending';
     if (q.active === '1') {
       where.revokedAt = null;
-      where.expiresAt = { gt: new Date() };
+      // null expiresAt = no time limit (dies only after its punches)
+      where.OR = [{ expiresAt: null }, { expiresAt: { gt: new Date() } }];
     }
 
     const passes = await db.qrPass.findMany({
@@ -114,14 +115,14 @@ export async function POST(request: Request) {
       issuedTo = issuedTo || (me ? `${me.firstName} ${me.lastName}`.trim() : String(user.email || ''));
     }
 
-    // TTL from the request context per the R&D rules table.
-    const ttlSeconds = ttlSecondsFor(purpose, {
-      durationMinutes: Number(body.durationMinutes) || undefined,
-      slotMinutes: Number(body.slotMinutes) || undefined,
-    });
+    // 2026-12-24 rule: a time limit ONLY when the issuer passed one —
+    // no system default. No duration/slot minutes → no expiry: the pass
+    // dies when its punches are used up.
+    const ttlSeconds = ttlSecondsFromValidity(body.durationMinutes)
+      ?? ttlSecondsFromValidity(body.slotMinutes);
     const maxUses = TTL_POLICY[purpose].maxUses;
     const raw = mintToken();
-    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+    const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
 
     await db.qrPass.create({
       data: {
@@ -146,7 +147,7 @@ export async function POST(request: Request) {
       purpose,
       ttlSeconds,
       maxUses,
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: expiresAt ? expiresAt.toISOString() : null,
       qrSvg: svg,
     });
   } catch (e: unknown) {

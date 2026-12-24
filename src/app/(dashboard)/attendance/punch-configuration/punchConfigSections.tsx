@@ -1191,13 +1191,14 @@ export function QrPolicyCards() {
             </span>
           </span>
         </label>
-        <div className="mt-3">
-          <label className="text-xs font-semibold text-slate-500">Default QR validity when the admin leaves it optional (minutes)</label>
-          <input
-            type="number" min="15" max="720" value={cfg.visitorQrDefaultMinutes || 240}
-            onChange={e => set('visitorQrDefaultMinutes', Math.max(15, Math.min(720, Number(e.target.value) || 240)))}
-            className="mt-1 w-40 px-3 py-2 border border-thb-border rounded-lg text-sm font-mono"
-          />
+        <div className="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-100">
+          <span className="block text-xs font-bold text-thb-text-primary">QR expiry rule</span>
+          <span className="block text-[10.5px] text-thb-text-muted mt-0.5 leading-snug">
+            A QR gets a time limit ONLY when the admin types a validity while issuing it (beside the
+            request). With no validity, the QR never times out — it stays usable until its punches
+            are consumed (first punch = IN, second punch = OUT) and then it is dead and can never be
+            scanned again.
+          </span>
         </div>
       </div>
 

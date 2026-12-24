@@ -11178,7 +11178,10 @@ model QrPass {
   branchId    String?   // branch scope the guard console validates against
   maxUses     Int       @default(1) // gate_pass/visitor_pass/permission = 2 (entry + exit); others 1
   usedCount   Int       @default(0)
-  expiresAt   DateTime
+  // 2026-12-24 rule: a QR gets a time limit ONLY when the issuer typed a
+  // validity — null = no expiry; the pass dies when its punches are used up
+  // (OUT + IN / entry + exit) and can never be scanned again.
+  expiresAt   DateTime?
   lastUsedAt  DateTime?
   revokedAt   DateTime?
   // S1: selfie mandatory on every scan of this pass (anti pass-sharing)

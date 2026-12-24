@@ -10,7 +10,9 @@ import {
   resolveQrSource,
   visitorsFromGatepass,
   qrScannerModuleVisible,
-  permissionWindowSeconds,
+  ttlSecondsFromValidity,
+  passHasTimeLimit,
+  qrActionOptions,
 } from './qr-pass-source.ts';
 
 test('resolveQrSource: exactly one source id resolves to its typed link', () => {
@@ -57,12 +59,24 @@ test('qrScannerModuleVisible: visible for supported roles unless the tenant expl
   assert.equal(qrScannerModuleVisible('employee', new Set(['attendance'])), false);
 });
 
-test('permissionWindowSeconds: admin validity wins; else permission window + 15 min grace; else default', () => {
-  const start = '2026-12-24T12:00:00.000Z';
-  const end = '2026-12-24T14:00:00.000Z';
-  assert.equal(permissionWindowSeconds({ startTime: start, endTime: end }, 30), 30 * 60, 'admin minutes win');
-  assert.equal(permissionWindowSeconds({ startTime: start, endTime: end }), 2 * 3600 + 15 * 60, 'window + grace');
-  assert.equal(permissionWindowSeconds({}, 45), 45 * 60);
-  assert.equal(permissionWindowSeconds({}), 4 * 3600, 'default 4 h');
-  assert.equal(permissionWindowSeconds({ startTime: end, endTime: start }), 4 * 3600, 'inverted window → default');
+test('ttlSecondsFromValidity: a QR gets a time limit ONLY when the admin typed one — never a system default (2026-12-24 re-do)', () => {
+  assert.equal(ttlSecondsFromValidity(30), 30 * 60, 'explicit minutes → 30 min');
+  assert.equal(ttlSecondsFromValidity(45), 45 * 60, 'numeric strings accepted');
+  assert.equal(ttlSecondsFromValidity(null), null, 'absent → no expiry (QR lives until both punches)');
+  assert.equal(ttlSecondsFromValidity(undefined), null);
+  assert.equal(ttlSecondsFromValidity(0), null, 'zero → no expiry');
+  assert.equal(ttlSecondsFromValidity(-5), null, 'negative → no expiry');
+  assert.equal(ttlSecondsFromValidity(99999), 12 * 3600, 'capped at 12 h');
+});
+
+test('passHasTimeLimit: null expiresAt = no time limit — the QR dies only after OUT + IN punches', () => {
+  assert.equal(passHasTimeLimit({ expiresAt: null }), false);
+  assert.equal(passHasTimeLimit({ expiresAt: '2026-12-24T10:00:00.000Z' }), true);
+  assert.equal(passHasTimeLimit({}), false);
+});
+
+test('qrActionOptions: Download + Print everywhere; Share ONLY on the gate pass screen', () => {
+  assert.deepEqual(qrActionOptions('gatepass'), { download: true, print: true, share: true });
+  assert.deepEqual(qrActionOptions('permission'), { download: true, print: true, share: false });
+  assert.deepEqual(qrActionOptions('requests'), { download: true, print: true, share: false });
 });

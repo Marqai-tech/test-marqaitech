@@ -80,7 +80,7 @@ const CARDS: CardDef[] = [
     key: 'qr-policies',
     step: '04',
     title: 'QR Pass Policies',
-    desc: 'Pre-configure the QR workflows: which punch validates an approved hourly permission, mandatory selfie on permission QRs (anti pass-sharing), visitor selfie proof and default QR validity.',
+    desc: 'Pre-configure the QR workflows: which punch validates an approved hourly permission, mandatory selfie on permission QRs (anti pass-sharing) and visitor selfie proof. QR expiry is set per-issue beside each request — no system default.',
     href: '/attendance/punch-configuration/qr-policies',
     image: '/images/punch-config/punch-types.png',
     icon: <FiGrid className="w-5 h-5" />,

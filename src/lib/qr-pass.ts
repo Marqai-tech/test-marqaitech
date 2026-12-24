@@ -93,7 +93,7 @@ export function consumePredicateSql(table = 'QrPass'): string {
      SET "usedCount" = "usedCount" + 1, "lastUsedAt" = NOW()
    WHERE "tokenHash" = $1
      AND "revokedAt" IS NULL
-     AND "expiresAt" > NOW()
+     AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
      AND "usedCount" < "maxUses"
    RETURNING *`;
 }

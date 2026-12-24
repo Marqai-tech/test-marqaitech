@@ -5145,7 +5145,7 @@ module.exports = [
   "branchId" TEXT,
   "maxUses" INTEGER NOT NULL DEFAULT 1,
   "usedCount" INTEGER NOT NULL DEFAULT 0,
-  "expiresAt" TIMESTAMP(3) NOT NULL,
+  "expiresAt" TIMESTAMP(3),
   "lastUsedAt" TIMESTAMP(3),
   "revokedAt" TIMESTAMP(3),
   "selfieRequired" BOOLEAN NOT NULL DEFAULT false,

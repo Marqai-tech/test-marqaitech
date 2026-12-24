@@ -33,7 +33,9 @@ export async function POST(request: Request) {
     const pass = await db.qrPass.findUnique({ where: { tokenHash: hashToken(rawToken) } });
     if (!pass) return fail('Unknown token', 404);
 
-    const expired = Date.now() > new Date(pass.expiresAt).getTime();
+    // null expiresAt = no time limit — the pass only dies when its punches
+    // are used up (OUT + IN / entry + exit).
+    const expired = !!pass.expiresAt && Date.now() > new Date(pass.expiresAt).getTime();
     const spent = pass.usedCount >= pass.maxUses;
     const nextRole = scanRoleFor(pass.purpose, pass.maxUses, Math.min(pass.usedCount + 1, pass.maxUses));
     return ok({
@@ -45,7 +47,7 @@ export async function POST(request: Request) {
       usedCount: pass.usedCount,
       scansLeft: Math.max(0, pass.maxUses - pass.usedCount),
       expiresAt: pass.expiresAt,
-      expiresSoon: !expired && new Date(pass.expiresAt).getTime() - Date.now() <= 10 * 60 * 1000,
+      expiresSoon: !expired && !!pass.expiresAt && new Date(pass.expiresAt).getTime() - Date.now() <= 10 * 60 * 1000,
       expired,
       spent,
       revoked: !!pass.revokedAt,

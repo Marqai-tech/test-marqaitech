@@ -117,13 +117,13 @@ export async function POST(request: Request) {
     // Honor the unified AttendanceWorkflowConfig gate-pass rules: monthly
     // cap (gatePassMaxPerMonth), geofencing/IP whitelist, QR requirement.
     // Skip for visitor/contractor passes (no time-loss rules to enforce).
-    if (isEmployeePass) {
+    if (isEmployeePass && employeeId && empCompanyId) {
       try {
         const { config } = await loadWorkflowConfig(db, empCompanyId, 'GATE_PASS');
         const ctx = await buildRequestContext(db, {
           employeeId, requestType: 'GATE_PASS',
           startDate: requestedAt, endDate: requestedAt,
-          gatePassType: type === 'official' ? 'official' : 'personal',
+          gatePassType: (type as string) === 'official' ? 'official' : 'personal',
           hours: 0,
         });
         // Geofencing / IP restriction
