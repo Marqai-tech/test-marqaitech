@@ -1,11 +1,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
   Icon, Badge, Btn, PageHeader, Card, Field, Input, Select,
   Grid, Section, LockedInput, ProfileAvatar, toast, getAuthHeaders, apiUrl,
-  useCompanyOptionsWithIds, useEmployeeOptions, useRoles,
+  useCompanyOptionsWithIds, useEmployeeOptions, useRoles, useEmployeeMasters,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 // BUG_475 — the shared onboarding document-slot spec + section-data helpers
@@ -157,6 +157,40 @@ function IdSelect({ value, onChange, options, placeholder = 'Select' }: any) {
   );
 }
 
+/* ─── WP-D (Task 4-d) masters wiring helpers ──────────────────────────────
+
+Employment Type: the employment_type master stores HR-facing labels
+('Full-time', 'Part-time', 'Contract', …) while the employee record keeps the
+employeeType enum — the same label set employmentTypeLabel() in
+employee-module-rules.ts targets, inverted (label → enum). */
+const EMPLOYEE_TYPE_ENUM_BY_LABEL: Record<string, string> = {
+  'full-time': 'full_time',
+  permanent: 'permanent',
+  probation: 'probation',
+  contract: 'contract',
+  contractor: 'contract',
+  casual: 'casual',
+  apprentice: 'apprentice',
+  intern: 'intern',
+  trainee: 'trainee',
+  'part-time': 'part_time',
+  consultant: 'consultant',
+};
+function employeeTypeEnumFor(name: string): string {
+  const key = String(name || '').trim().toLowerCase();
+  return EMPLOYEE_TYPE_ENUM_BY_LABEL[key] || 'full_time';
+}
+
+/** Currency master rows carry the ISO code in the name ('Indian Rupee (INR)')
+ *  or the code column — prefer the parenthesised code, then a 3-letter code,
+ *  then the raw name. */
+function currencyCodeFor(item: { name: string; code: string | null }): string {
+  const m = /\(([A-Za-z]{3})\)/.exec(String(item?.name || ''));
+  if (m) return m[1].toUpperCase();
+  if (item?.code && /^[A-Za-z]{3}$/.test(item.code)) return item.code.toUpperCase();
+  return String(item?.name || '').trim().toUpperCase();
+}
+
 export default function EmployeeDetailPage() {
   const params = useParams();
   const router = useRouter();
@@ -175,6 +209,26 @@ export default function EmployeeDetailPage() {
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const { employees: allEmployees } = useEmployeeOptions();
   const { roles } = useRoles();
+
+  // ─── WP-D (Task 4-d) masters wiring — Company Module masters drive the
+  // edit form's dropdowns; each keeps the record's current value selectable
+  // even when it no longer exists in the master. ───
+  const { names: gradeNames } = useEmployeeMasters('grade');
+  const { names: subDeptNames } = useEmployeeMasters('sub_department');
+  const { names: costCenterNames } = useEmployeeMasters('cost_center');
+  const { names: employmentTypeNames } = useEmployeeMasters('employment_type');
+  const { items: currencyItems } = useEmployeeMasters('currency');
+  const { names: bankNames } = useEmployeeMasters('bank');
+  const [plantNames, setPlantNames] = useState<string[]>([]);
+  useEffect(() => {
+    fetch(apiUrl('/api/plants'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list = d.plants || d.data || [];
+        setPlantNames(list.map((p: any) => String(p?.name || '')).filter(Boolean));
+      })
+      .catch(() => { /* plants master optional — free text stays */ });
+  }, []);
 
   const empId = params?.id as string;
 
@@ -352,6 +406,77 @@ export default function EmployeeDetailPage() {
 
   const set = (k: string, v: any) => setEditForm(prev => ({ ...prev, [k]: v }));
 
+  // ─── Masters-driven option lists + PIN auto-fill (WP-D) ───
+  const withCurrent = (names: string[], current: string): string[] => {
+    const list = names.filter(Boolean);
+    if (current && !list.includes(current)) return [current, ...list];
+    return list;
+  };
+
+  const empTypeOptions = useMemo(() => {
+    const opts: { value: string; label: string }[] = [];
+    const seen = new Set<string>();
+    for (const n of employmentTypeNames) {
+      const value = employeeTypeEnumFor(n);
+      if (seen.has(value)) continue;
+      seen.add(value);
+      opts.push({ value, label: n });
+    }
+    // Editing never breaks — the record's current value stays selectable.
+    const cur = String(editForm.employeeType || '');
+    if (cur && !seen.has(cur)) opts.unshift({ value: cur, label: cur.replace(/_/g, ' ') });
+    return opts;
+  }, [employmentTypeNames, editForm.employeeType]);
+
+  const currencyOptions = useMemo(() => {
+    const codes = Array.from(new Set(currencyItems.map(currencyCodeFor).filter(Boolean)));
+    const cur = String(editForm.salaryCurrency || '');
+    if (codes.length) {
+      if (cur && !codes.includes(cur)) codes.unshift(cur);
+      return codes;
+    }
+    // Master still loading / empty → previous hardcoded list
+    const fallback = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD'];
+    if (cur && !fallback.includes(cur)) fallback.unshift(cur);
+    return fallback;
+  }, [currencyItems, editForm.salaryCurrency]);
+
+  // PIN auto-fill (Address block): on a 6-digit PIN call /api/geo/pincode and
+  // fill city/state/country ONLY when the target field is empty or was
+  // previously auto-filled — user-typed values are never overwritten silently
+  // (they stay editable after a fill).
+  const pinFilledRef = useRef<Set<string>>(new Set());
+  const autoFillFromPin = useCallback(async (pin: string, keys: { city: string; state: string; country: string }) => {
+    const digits = String(pin || '').replace(/\D/g, '').slice(0, 6);
+    if (!/^\d{6}$/.test(digits)) return;
+    try {
+      const res = await fetch(apiUrl(`/api/geo/pincode?pin=${digits}`), { headers: getAuthHeaders() });
+      const j = await res.json().catch(() => null);
+      if (!j?.found) return; // not found — keep manual entry untouched
+      setEditForm(prev => {
+        const next = { ...prev };
+        const mark = (k: string, v: unknown) => {
+          if (v === undefined || v === null || String(v).trim() === '') return;
+          const cur = prev[k];
+          const curEmpty = cur === undefined || cur === null || String(cur).trim() === '';
+          if (curEmpty || pinFilledRef.current.has(k)) {
+            next[k] = String(v);
+            pinFilledRef.current.add(k);
+          }
+        };
+        if (j.city) mark(keys.city, j.city);
+        if (j.state) mark(keys.state, j.state);
+        if (j.country) mark(keys.country, j.country);
+        return next;
+      });
+    } catch { /* lookup failed — manual entry stays */ }
+  }, []);
+  const CURRENT_PIN_KEYS = { city: 'currentCity', state: 'currentState', country: 'country' };
+  const PERM_PIN_KEYS = { city: 'city', state: 'state', country: 'country' };
+  const pinFillProps = (keys: { city: string; state: string; country: string }) => ({
+    onBlur: (e: any) => { autoFillFromPin(e.target.value, keys); },
+  });
+
   if (loading) {
     return (
       <div className="content-in" style={{ padding: '40px 0' }}>
@@ -496,7 +621,17 @@ export default function EmployeeDetailPage() {
               <Field label="Official Email"><LockedInput value={emp.email || ''} hint="Set when the record was created" /></Field>
               <Field label="Employment Status"><Select options={['active', 'probation', 'notice_period', 'inactive']} value={editForm.status || ''} onChange={(e: any) => set('status', e.target.value)} /></Field>
               <Field label="Employee Status"><Select options={['confirmed', 'pending_joining', 'probation', 'extended_probation', 'notice_period', 'resigned', 'terminated', 'inactive']} value={editForm.employeeStatus || ''} onChange={(e: any) => set('employeeStatus', e.target.value)} /></Field>
-              <Field label="Employment Type"><Select options={['full_time', 'part_time', 'contract', 'casual', 'apprentice', 'intern', 'trainee', 'consultant']} value={editForm.employeeType || ''} onChange={(e: any) => set('employeeType', e.target.value)} /></Field>
+              <Field label="Employment Type">
+                {/* WP-D — employment_type master labels mapped back to the
+                    employeeType enum (same label set employmentTypeLabel()
+                    targets, inverted); the enum value is still what is saved. */}
+                <div className="sel">
+                  <select className="inp" value={editForm.employeeType || ''} onChange={(e: any) => set('employeeType', e.target.value)}>
+                    {empTypeOptions.length ? empTypeOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>) : <option value="">Select…</option>}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
               <Field label="Date of Joining"><Input type="date" value={editForm.dateOfJoining || ''} onChange={(e: any) => set('dateOfJoining', e.target.value)} /></Field>
               <Field label="Department"><IdSelect value={editForm.departmentId} onChange={(v: string) => set('departmentId', v)} options={deptOpts} /></Field>
               <Field label="Designation"><IdSelect value={editForm.designationId} onChange={(v: string) => set('designationId', v)} options={desigOpts} /></Field>
@@ -512,14 +647,14 @@ export default function EmployeeDetailPage() {
                 </div>
               </Field>
               <Field label="Notice Period (days)"><Input type="number" value={editForm.noticePeriodDays ?? ''} onChange={(e: any) => set('noticePeriodDays', e.target.value)} /></Field>
-              <Field label="Grade / Level"><Input value={editForm.grade || ''} onChange={(e: any) => set('grade', e.target.value)} /></Field>
+              <Field label="Grade / Level"><Select options={withCurrent(gradeNames, String(editForm.grade || ''))} value={editForm.grade || ''} onChange={(e: any) => set('grade', e.target.value)} /></Field>
               <Field label="Skill Level"><Input value={editForm.skill || ''} onChange={(e: any) => set('skill', e.target.value)} /></Field>
-              <Field label="Sub Department"><Input value={editForm.subDept || ''} onChange={(e: any) => set('subDept', e.target.value)} /></Field>
-              <Field label="Plant"><Input value={editForm.plant || ''} onChange={(e: any) => set('plant', e.target.value)} /></Field>
+              <Field label="Sub Department"><Select options={withCurrent(subDeptNames, String(editForm.subDept || ''))} value={editForm.subDept || ''} onChange={(e: any) => set('subDept', e.target.value)} /></Field>
+              <Field label="Plant"><Select options={withCurrent(plantNames, String(editForm.plant || ''))} value={editForm.plant || ''} onChange={(e: any) => set('plant', e.target.value)} /></Field>
               <Field label="Posting At"><Input value={editForm.posting || ''} onChange={(e: any) => set('posting', e.target.value)} /></Field>
-              <Field label="Cost Centre"><Input value={editForm.costCenter || ''} onChange={(e: any) => set('costCenter', e.target.value)} /></Field>
+              <Field label="Cost Centre"><Select options={withCurrent(costCenterNames, String(editForm.costCenter || ''))} value={editForm.costCenter || ''} onChange={(e: any) => set('costCenter', e.target.value)} /></Field>
               <Field label="Salary (CTC)"><Input type="number" value={editForm.salary ?? ''} onChange={(e: any) => set('salary', e.target.value)} /></Field>
-              <Field label="Salary Currency"><Select options={['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD']} value={editForm.salaryCurrency || ''} onChange={(e: any) => set('salaryCurrency', e.target.value)} /></Field>
+              <Field label="Salary Currency"><Select options={currencyOptions} value={editForm.salaryCurrency || ''} onChange={(e: any) => set('salaryCurrency', e.target.value)} /></Field>
             </Grid>
           </Section>
 
@@ -531,11 +666,25 @@ export default function EmployeeDetailPage() {
               <Field label="Current Address" span={2}><Input value={editForm.currentAddress || ''} onChange={(e: any) => set('currentAddress', e.target.value)} /></Field>
               <Field label="City"><Input value={editForm.currentCity || ''} onChange={(e: any) => set('currentCity', e.target.value)} /></Field>
               <Field label="State"><Input value={editForm.currentState || ''} onChange={(e: any) => set('currentState', e.target.value)} /></Field>
-              <Field label="PIN Code"><Input value={editForm.currentZipCode || ''} onChange={(e: any) => set('currentZipCode', e.target.value)} /></Field>
+              <Field label="PIN Code" hint="6 digits — city/state auto-fill from PIN">
+                {/* WP-D — /api/geo/pincode auto-fill on 6 digits / blur; only
+                    fills empty or previously auto-filled fields. */}
+                <Input
+                  value={editForm.currentZipCode || ''}
+                  onChange={(e: any) => { set('currentZipCode', e.target.value); if (/^\d{6}$/.test(e.target.value)) autoFillFromPin(e.target.value, CURRENT_PIN_KEYS); }}
+                  {...pinFillProps(CURRENT_PIN_KEYS)}
+                />
+              </Field>
               <Field label="Permanent Address" span={2}><Input value={editForm.address || ''} onChange={(e: any) => set('address', e.target.value)} /></Field>
               <Field label="Permanent City"><Input value={editForm.city || ''} onChange={(e: any) => set('city', e.target.value)} /></Field>
               <Field label="Permanent State"><Input value={editForm.state || ''} onChange={(e: any) => set('state', e.target.value)} /></Field>
-              <Field label="Permanent PIN Code"><Input value={editForm.zipCode || ''} onChange={(e: any) => set('zipCode', e.target.value)} /></Field>
+              <Field label="Permanent PIN Code" hint="6 digits — city/state auto-fill from PIN">
+                <Input
+                  value={editForm.zipCode || ''}
+                  onChange={(e: any) => { set('zipCode', e.target.value); if (/^\d{6}$/.test(e.target.value)) autoFillFromPin(e.target.value, PERM_PIN_KEYS); }}
+                  {...pinFillProps(PERM_PIN_KEYS)}
+                />
+              </Field>
               <Field label="Country"><Input value={editForm.country || ''} onChange={(e: any) => set('country', e.target.value)} /></Field>
               <Field label="Emergency Contact Name"><Input value={editForm.emergencyContactName || ''} onChange={(e: any) => set('emergencyContactName', e.target.value)} /></Field>
               <Field label="Emergency Contact Phone"><Input value={editForm.emergencyContactPhone || ''} onChange={(e: any) => set('emergencyContactPhone', e.target.value)} /></Field>
@@ -547,7 +696,21 @@ export default function EmployeeDetailPage() {
           <Section title="Bank & Identification">
             <Grid cols={3}>
               <Field label="Account Holder Name"><Input value={editForm.accountHolderName || ''} onChange={(e: any) => set('accountHolderName', e.target.value)} /></Field>
-              <Field label="Bank Name"><Input value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)} /></Field>
+              <Field label="Bank Name">
+                {/* WP-D — bank master dropdown; keeps the current value and
+                    falls back to the free-text input while the master loads. */}
+                {bankNames.length ? (
+                  <div className="sel">
+                    <select className="inp" value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)}>
+                      <option value="">Select bank</option>
+                      {withCurrent(bankNames, String(editForm.bankName || '')).map(b => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                    <Icon name="down" size={14} />
+                  </div>
+                ) : (
+                  <Input value={editForm.bankName || ''} onChange={(e: any) => set('bankName', e.target.value)} />
+                )}
+              </Field>
               <Field label="Account Type"><Select options={['Savings', 'Salary', 'Current']} value={editForm.accountType || ''} onChange={(e: any) => set('accountType', e.target.value)} /></Field>
               <Field label="Account Number"><Input value={editForm.bankAccountNo || ''} onChange={(e: any) => set('bankAccountNo', e.target.value)} /></Field>
               <Field label="IFSC Code"><Input value={editForm.bankIfscCode || ''} onChange={(e: any) => set('bankIfscCode', e.target.value.toUpperCase())} /></Field>

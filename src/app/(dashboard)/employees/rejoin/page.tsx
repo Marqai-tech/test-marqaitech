@@ -3,7 +3,7 @@ import { useState, useEffect } from 'react';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field, Input, Select, Grid,
   Section, LockedInput, Table, SearchBox, toast, getAuthHeaders, apiUrl, useCompanyOptions,
-  useEmployeeOptions,
+  useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -15,6 +15,10 @@ export default function RejoinPage() {
   const [filled, setFilled] = useState(0);
   const { departments, branches, designations } = useCompanyOptions();
   const { managers } = useEmployeeOptions();
+  // WP-D — Employment Type comes from the employment_type master; the old
+  // hardcoded trio stays as the fallback while the master loads / is empty.
+  const { names: employmentTypeNames } = useEmployeeMasters('employment_type');
+  const rejoinEmpTypes = employmentTypeNames.length ? employmentTypeNames : ['Full-time', 'Part-time', 'Contract'];
 
   useEffect(() => {
     fetch(apiUrl('/api/employees/rejoin?limit=50'), { headers: getAuthHeaders() })
@@ -150,7 +154,7 @@ export default function RejoinPage() {
               <Field label="New Employee ID" hint="Auto-generated · old ID not reused"><LockedInput value="" /></Field>
               <Field label="Official Email" hint="Re-activated · not editable"><LockedInput value="" /></Field>
               <Field label="Rejoining Date" req><Input type="date" /></Field>
-              <Field label="Employment Type" req><Select options={['Full-time', 'Part-time', 'Contract']} defaultValue="Full-time" /></Field>
+              <Field label="Employment Type" req><Select options={rejoinEmpTypes} defaultValue="Full-time" /></Field>
               <Field label="Department" req><Select options={departments} /></Field>
               <Field label="Designation" req><Select options={designations} /></Field>
               <Field label="Reporting Manager" req><Select options={managers} /></Field>

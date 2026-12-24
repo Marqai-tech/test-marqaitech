@@ -47,6 +47,8 @@ export async function GET(request: Request) {
         lastName: true,
         email: true,
         personalEmail: true,
+        // BUG_506 — the Personal-step Mobile Number prefills from this column
+        phone: true,
         lifecycleStatus: true,
         employeeStatus: true,
         status: true,
@@ -134,6 +136,8 @@ export async function GET(request: Request) {
         lastName: employee.lastName,
         email: employee.email,
         personalEmail: employee.personalEmail,
+        // BUG_506 — prefill source for the Personal-step Mobile Number
+        phone: employee.phone || null,
         lifecycleStatus: employee.lifecycleStatus || 'pending_joining',
         // ── "Set by HR" rail (design right column) ──
         dateOfJoining: employee.dateOfJoining || null,

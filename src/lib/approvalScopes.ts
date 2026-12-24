@@ -98,6 +98,8 @@ function tierMatchesUser(tier: WorkflowTier, role: string, userId: string, emplo
     case 'reporting_manager':
       return 'manager';
     case 'hr_admin':
+    // hr_head — legacy alias of hr_admin (BUG_513), same role audience.
+    case 'hr_head':
       return HR_TIER_ROLES.includes(role) ? 'static' : null;
     case 'tenant_admin':
     case 'ceo':

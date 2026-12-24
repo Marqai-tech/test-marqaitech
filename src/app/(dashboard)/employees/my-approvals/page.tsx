@@ -44,9 +44,10 @@ const TYPE_META: Record<string, { ic: string; tone: string }> = {
   'Termination': { ic: 'userX', tone: 'red' },
   'Probation Confirmation': { ic: 'userCheck', tone: 'green' },
   'Probation Extension': { ic: 'clock', tone: 'amber' },
+  'Employee Activation': { ic: 'userCheck', tone: 'green' },
   'Profile Update': { ic: 'edit', tone: 'gray' },
 };
-const LIFECYCLE_TYPES = ['Resignation', 'Transfer', 'Termination', 'Probation Confirmation', 'Probation Extension', 'Profile Update'];
+const LIFECYCLE_TYPES = ['Resignation', 'Transfer', 'Termination', 'Probation Confirmation', 'Probation Extension', 'Employee Activation', 'Profile Update'];
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -195,6 +196,32 @@ export default function MyApprovalsPage() {
             apiType: 'resignation',
           });
         });
+        // Employee Activation (BUG_513) — per-tier rows; the PATCH endpoint is
+        // keyed by the EMPLOYEE id and expects { tier, action, comments }.
+        (d.activations || []).forEach((r: any) => {
+          const emp = r.employee || {};
+          const status = r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending';
+          all.push({
+            id: r.id || 'ACT-' + Math.random().toString(36).slice(2, 8),
+            type: 'Employee Activation',
+            status,
+            empName: r.employeeName || `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
+            empId: r.employeeCode || emp.employeeId || '',
+            empDesig: emp.designation?.title || '—',
+            empDept: emp.department?.name || '—',
+            raisedBy: 'Onboarding',
+            raisedOn: fmtDate(r.createdAt),
+            summary: [['Tier', `Level ${r.tier}`], ['Approver', r.approverName || r.approverType || '—'], ['Lifecycle', emp.lifecycleStatus || '—']],
+            reason: 'All onboarding sections verified — activation approval required',
+            stages: (r.chain || [{ tier: r.tier, approverName: r.approverName || 'Approver', status: r.status }]).map((c: any) => ({
+              name: `Level ${c.tier}: ${c.approverName}`,
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+            })),
+            curLevel: status === 'Pending' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            raw: r,
+            apiType: 'activation',
+          });
+        });
         setItems(all);
         setLoading(false);
       })
@@ -229,10 +256,13 @@ export default function MyApprovalsPage() {
   //   transfer       → PATCH /api/employees/transfer                {transferId, action, rejectionReason}
   //   termination    → PATCH /api/employees/termination/[id]        {action, rejectionReason}
   //   resignation    → PATCH /api/employees/resignation/[id]        {action, comments}
+  //   activation     → PATCH /api/employees/activation/[employeeId] {tier, action, comments}
   // Multi-tier chains: the API returns status 'pending'/'pending_approval' +
   // finalized:false when an intermediate tier approved — the row then moves to
-  // "Upcoming" (curLevel++) instead of leaving the queue.
-  const decide = async (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
+  // "Upcoming" (curLevel++) instead of leaving the queue. Activation returns
+  // { ok, activated } instead, so an intermediate approve (activated:false)
+  // advances the row the same way.
+  const decide = async (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
     const rid = String(item.raw?.id ?? item.id ?? '');
     let url = '';
     let body: Record<string, unknown> = {};
@@ -257,15 +287,20 @@ export default function MyApprovalsPage() {
         url = `/api/employees/resignation/${rid}`;
         body = { action, comments };
         break;
+      case 'activation':
+        url = `/api/employees/activation/${item.raw?.employeeId || ''}`;
+        body = { tier: item.raw?.tier, action, comments };
+        break;
       default:
         toast('Unknown request type', 'red');
         return;
     }
+    if (item.apiType === 'activation' && !item.raw?.employeeId) { toast('Activation request is missing the employee reference', 'red'); return; }
     try {
       const res = await fetch(apiUrl(url), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(body) });
       const d = await res.json();
       if (d.error) { toast(d.error, 'red'); }
-      else if (d.status === 'pending' || d.status === 'pending_approval' || d.finalized === false) {
+      else if (d.status === 'pending' || d.status === 'pending_approval' || d.finalized === false || (item.apiType === 'activation' && action === 'approve' && d.activated === false)) {
         // Intermediate tier approved — the record advances to the next approver
         toast(d.message || 'Approved — moved to the next approver', 'blue');
         setItems(prev => prev.map(r => r.id === item.id ? { ...r, curLevel: Math.max(0, Number(r.curLevel ?? 0)) + 1 } : r));
@@ -277,8 +312,8 @@ export default function MyApprovalsPage() {
     } catch (e: unknown) { toast('Failed: ' + (e instanceof Error ? e.message : ''), 'red'); }
   };
 
-  const approve = (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }) => decide(item, 'approve', 'Approved');
-  const reject = (item: { id?: string; apiType?: string; raw?: { id?: string } | null; curLevel?: number }, comments: string) => decide(item, 'reject', comments);
+  const approve = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }) => decide(item, 'approve', 'Approved');
+  const reject = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'reject', comments);
 
   return (
     <div className="content-in">

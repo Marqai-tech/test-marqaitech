@@ -30,7 +30,7 @@ import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import type { ProbationNoticeSection } from '@/lib/employee-module-defaults';
-import { addUtcDays, defaultExitChecklist, parseExitChecklist } from '@/lib/notice-period';
+import { addUtcDays, defaultExitChecklist, parseExitChecklist, parseJsonbArray } from '@/lib/notice-period';
 
 /** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
 type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
@@ -63,6 +63,8 @@ interface ResignationRow {
   personalEmail: string | null;
   personalPhone: string | null;
   attachmentName: string | null;
+  // BUG_513 — snapshot of the configured approval chain this request started with
+  approvalTiers: unknown;
 }
 
 /** UTC-midnight "today" so buyout / early-release date math ignores time-of-day. */
@@ -113,6 +115,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
       `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
       `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
+      // BUG_513 — the tier snapshot must exist before any decision reads it
+      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
     ];
     for (const sql of newColumnStatements) {
       try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
@@ -155,8 +159,23 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     // ─── §11.3 — Load the configurable resignation approval workflow ───
     // (moved above the cancel branch — BUG_486 withdrawal-window gating needs
     // the tier list to detect an already-recorded HR-tier approval)
+    // BUG_513 — the row's tier snapshot (the chain the request actually
+    // started with) wins, then the live config. The silent single-tier
+    // fallback is GONE: an unconfigured workflow 409s on approve/reject below.
     let tiers: { approverType: string; approverUserId?: string; employeeId?: string; employeeName?: string; approverName?: string }[] = [];
-    if (auth?.tenantId) {
+    const snapshotTiers = parseJsonbArray((resignation as unknown as { approvalTiers: unknown }).approvalTiers) as unknown as Array<{ approverType?: string; approverUserId?: string; employeeId?: string; employeeName?: string; approverName?: string }>;
+    if (snapshotTiers.length) {
+      tiers = snapshotTiers
+        .filter((t) => t && t.approverType)
+        .map((t) => ({
+          approverType: String(t.approverType),
+          approverUserId: t.approverUserId,
+          employeeId: t.employeeId,
+          employeeName: t.employeeName,
+          approverName: t.approverName,
+        }));
+    }
+    if (tiers.length === 0 && auth?.tenantId) {
       const config = await db.employeeWorkflowConfig.findFirst({
         where: { tenantId: auth.tenantId, workflowType: 'resignation', isActive: true },
       });
@@ -170,13 +189,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
             employeeName: t.employeeName,
             approverName: t.approverName,
           }));
-        } catch { /* fall through to single-step */ }
+        } catch { /* fall through — unconfigured */ }
       }
-    }
-
-    // If no workflow config exists, default to a single-tier HR approval
-    if (tiers.length === 0) {
-      tiers = [{ approverType: 'hr_admin' }];
     }
 
     // ─── Cancel — enforce the configured withdrawal window (BUG_486) ───
@@ -384,6 +398,11 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     }
 
     // ─── Approve / Reject (contract unchanged — My Approvals depends on it) ───
+    // BUG_513 — honest gate: with no configured chain (row snapshot + config
+    // both empty) the request cannot be decided; ask HR to set the workflow up.
+    if (tiers.length === 0) {
+      return NextResponse.json({ error: 'Resignation workflow is not configured - set it up in Approval Workflow Settings' }, { status: 409 });
+    }
     history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
 
     // Determine the current tier from the approval history (count prior approvals)
@@ -448,7 +467,11 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     // Check if there are more tiers to go
     const isFinalTier = currentTierIndex >= tiers.length - 1;
 
-    if (isFinalTier || isAdmin) {
+    // BUG_513 — the admin finalize bypass is removed: only the CURRENT tier's
+    // resolved approver (checked above) or the super_admin/tenant_admin/ceo
+    // override audience (also checked above, matching gateLifecycleDecision)
+    // may finalize — and only on the final tier.
+    if (isFinalTier) {
       // Final approval
       const status = 'approved';
       await db.$executeRawUnsafe(

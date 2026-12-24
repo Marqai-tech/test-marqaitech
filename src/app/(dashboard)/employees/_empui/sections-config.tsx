@@ -8,7 +8,7 @@
  * (from /api/employee-module/config) and passes `value` + `u` (update key).
  */
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import {
   Ic, Icon, Btn, Card, Field, Input, Select, Grid, Table, Sw, Seg, SRow, SwRow,
@@ -71,6 +71,30 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
   const c = ctx.sections.employee_code as EmployeeCodeSection
   const u = (k: keyof EmployeeCodeSection, v: unknown) => ctx.upd('employee_code', { ...c, [k]: v })
   const departments = ctx.departments
+  // WP-D (Task 4-d) — the series "Applies To" picker is driven by the
+  // employment_type master; EMPLOYMENT_TYPE_OPTIONS stays as the fallback
+  // while the master loads / is empty. "All employees" (the pickSeries
+  // wildcard) is always kept selectable.
+  const [masterEmpTypes, setMasterEmpTypes] = useState<string[]>([])
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/employee-masters?type=employment_type&limit=500', { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled) return
+        const list: Array<{ name?: unknown; status?: unknown }> = d.items || []
+        setMasterEmpTypes(
+          list
+            .filter(x => !!x.name && (!x.status || String(x.status).toLowerCase() === 'active'))
+            .map(x => String(x.name)),
+        )
+      })
+      .catch(() => { /* fallback list stays */ })
+    return () => { cancelled = true }
+  }, [])
+  const appliesToBase: string[] = masterEmpTypes.length
+    ? Array.from(new Set([...masterEmpTypes, 'All employees']))
+    : [...EMPLOYMENT_TYPE_OPTIONS]
   const dcode = deptCodeOf(c.dept, departments)
   // BUG_343: the "Live preview · next code" must continue from the LAST ISSUED
   // number of the active series (Existing Series shows e.g. Last Issued
@@ -285,7 +309,7 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
               still displays and saves. */}
           <Field label="Applies To" req hint="Types without their own series automatically use the Default series; 'All employees' is the fallback for types with no dedicated series">
             <Select
-              options={EMPLOYMENT_TYPE_OPTIONS.includes(sd.appliesTo as (typeof EMPLOYMENT_TYPE_OPTIONS)[number]) ? [...EMPLOYMENT_TYPE_OPTIONS] : [sd.appliesTo, ...EMPLOYMENT_TYPE_OPTIONS]}
+              options={appliesToBase.includes(sd.appliesTo) ? appliesToBase : [sd.appliesTo, ...appliesToBase]}
               value={sd.appliesTo}
               onChange={e => setSd({ ...sd, appliesTo: e.target.value })}
             />

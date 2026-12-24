@@ -11,7 +11,7 @@ const WF_TYPES: [string, string, string, string][] = [
   ['employee_activation', 'Employee Activation', '/employees/onboarding-tracker', 'New employee onboarding → activation approval chain'],
   ['update_profile', 'Profile Update Request', '/employees/update-requests', 'Employee self-service profile change requests'],
   ['probation_confirmation', 'Probation Confirmation', '/employees/probation', 'Probation review → confirm/extend/terminate'],
-  ['transfer', 'Transfer', '/employees/transfer', 'Employee transfer between departments/branches/companies'],
+  ['transfer', 'Transfer', '/employees/transfer', 'Employee transfer between departments/branches'],
   ['termination', 'Termination', '/employees/termination', 'Involuntary separation with compliance checks'],
   ['resignation', 'Resignation', '/employees/resignation', 'Voluntary resignation with exit survey'],
 ];
@@ -95,7 +95,7 @@ export default function WorkflowsPage() {
                 return (
                   <a key={k} className={selType === k ? 'on' : ''} onClick={() => setSelType(k)}>
                     <div><div>{label}</div><small>{tierCount > 0 ? `${tierCount} level${tierCount > 1 ? 's' : ''}` : 'Not configured'}</small></div>
-                    {tierCount === 0 ? <Badge>Draft</Badge> : <Badge tone="green">Active</Badge>}
+                    {tierCount === 0 || cfg?.isActive === false ? <Badge>Draft</Badge> : <Badge tone="green">Active</Badge>}
                   </a>
                 );
               })}
@@ -103,7 +103,7 @@ export default function WorkflowsPage() {
           </Card>
 
           {selType && curType ? (
-            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers} designations={designations} employees={employees} />
+            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers} initialActive={curConfig?.isActive !== false} designations={designations} employees={employees} />
           ) : (
             <Card>
               <div style={{ padding: 60, textAlign: 'center' }}>
@@ -123,10 +123,10 @@ export default function WorkflowsPage() {
   );
 }
 
-function TierEditor({ workflowType, workflowName, existingTiers, designations, employees }: any) {
+function TierEditor({ workflowType, workflowName, existingTiers, initialActive, designations, employees }: any) {
   const [tiers, setTiers] = useState<any[]>(existingTiers.length > 0 ? existingTiers.map((t: any) => ({ ...t })) : [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }]);
   const [saving, setSaving] = useState(false);
-  const [active, setActive] = useState(true);
+  const [active, setActive] = useState<boolean>(initialActive !== false);
 
   const addTier = () => setTiers([...tiers, { approverType: 'hr_admin', approverName: 'HR Admin' }]);
   const removeTier = (i: number) => setTiers(tiers.filter((_, idx) => idx !== i));

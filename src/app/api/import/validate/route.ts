@@ -311,33 +311,46 @@ export async function POST(req: NextRequest) {
         // blank cell is never an import error even when a settings override
         // marks them "required".
         const owner = f.owner || fieldByKey(f.key)?.owner || 'hr';
-        // Employee ID may be left blank — the server auto-generates it from
-        // the Settings series (Add Employee behaviour). Never a mandatory
-        // error; format is still checked when a value IS provided.
-        if (f.key === 'employeeId' && isBlank) continue;
-        if (f.req && !f.cond && isBlank) {
-          if (owner !== 'hr') continue;
-          issues.push({
-            field: f.label, type: 'Mandatory', sev: 'Error', value: v,
-            error: `${f.label} is mandatory`,
-            fix: f.key === 'employeeId'
-              ? 'Leave the column blank to auto-generate from the Employee ID series, or provide the configured format'
-              : `Fill the ${f.label} column`,
-          });
-          continue;
-        }
-        if (f.req && f.cond && !isBlank) { /* provided conditionally — fine */ }
-        if (f.req && f.cond && isBlank && condMet(f, rec)) {
-          if (owner !== 'hr') continue;
-          issues.push({
-            field: f.label, type: 'Conditional', sev: 'Error', value: v,
-            error: `${f.label} is required ${condText(f)}`,
-          });
-          continue;
-        }
-        if (isBlank) continue;
 
-        // format validators
+        if (mode === 'update') {
+          // BUG_507 — UPDATE MODE: a blank cell means "keep the current value",
+          // so no mandatory / conditional-mandatory error is raised for blanks
+          // and only PROVIDED values are format / master-checked below.
+          // Employee ID is not a data field here — it is the match key handled
+          // by the update-matching block below (blank → error, present →
+          // accepted as-is, never run through the series-format regex so
+          // legacy IDs from the export re-import cleanly).
+          if (isBlank || f.key === 'employeeId') continue;
+        } else {
+          // Employee ID may be left blank — the server auto-generates it from
+          // the Settings series (Add Employee behaviour). Never a mandatory
+          // error; format is still checked when a value IS provided.
+          if (f.key === 'employeeId' && isBlank) continue;
+          if (f.req && !f.cond && isBlank) {
+            if (owner !== 'hr') continue;
+            issues.push({
+              field: f.label, type: 'Mandatory', sev: 'Error', value: v,
+              error: `${f.label} is mandatory`,
+              fix: f.key === 'employeeId'
+                ? 'Leave the column blank to auto-generate from the Employee ID series, or provide the configured format'
+                : `Fill the ${f.label} column`,
+            });
+            continue;
+          }
+          if (f.req && f.cond && !isBlank) { /* provided conditionally — fine */ }
+          if (f.req && f.cond && isBlank && condMet(f, rec)) {
+            if (owner !== 'hr') continue;
+            issues.push({
+              field: f.label, type: 'Conditional', sev: 'Error', value: v,
+              error: `${f.label} is required ${condText(f)}`,
+            });
+            continue;
+          }
+          if (isBlank) continue;
+        }
+
+        // format validators (BUG_507 — both modes reach here only with a
+        // provided, non-blank value)
         const fmt = FORMAT[f.type];
         if (fmt) {
           let test = v;
@@ -447,8 +460,10 @@ export async function POST(req: NextRequest) {
         }
       }
       // contract end required for Contract / Intern / Consultant
+      // BUG_507 — in update mode a blank Contract End Date means "keep the
+      // current value", so this conditional error applies to NEW rows only.
       const empType = String(rec.employmentType || rec.employeeType || '').trim();
-      if (/contract|intern|consultant/i.test(empType) && blank(rec.contractEnd) && byKey.get('contractEnd')) {
+      if (mode === 'new' && /contract|intern|consultant/i.test(empType) && blank(rec.contractEnd) && byKey.get('contractEnd')) {
         issues.push({
           field: 'Contract End Date', type: 'Conditional', sev: 'Error', value: '',
           error: 'Contract End Date is required for Contract / Intern / Consultant',

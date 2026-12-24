@@ -8,7 +8,7 @@
  * import history already uses), keyed by the employee's DB id:
  *
  *   category: 'employee'   key: 'employee_creation_prefs:<employee DB id>'
- *   value  : { essLoginAccess, profileCompletionDue, employeeId }
+ *   value  : { essLoginAccess, profileCompletionDue, employeeId, loginEmailChoice }
  *
  * SERVER ONLY (Prisma access).
  */
@@ -34,6 +34,12 @@ export interface EmployeeCreationPrefs {
   /** Label chosen on the form (PROFILE_COMPLETION_DUE_OPTIONS) */
   profileCompletionDue: string;
   employeeId?: string | null;
+  /**
+   * BUG_500 — who receives the login credentials on the Add Employee form:
+   * 'personal' (default) or 'company' (the optional Company Email ID field).
+   * Consumers fall back to 'personal' when missing (older rows).
+   */
+  loginEmailChoice?: 'personal' | 'company' | null;
 }
 
 const CATEGORY = 'employee';

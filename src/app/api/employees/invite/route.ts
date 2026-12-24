@@ -4,19 +4,32 @@ import { hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getDataScope } from '@/lib/roleAccess';
 import { getEmpModuleRules, empDenyReason, generatePolicyPassword, checkPasswordPolicy } from '@/lib/employee-module-rules';
 import { dispatchEmployeeInvitation, tenantDisplayName } from '@/lib/invitation-sender';
-import type { LoginSecuritySection } from '@/lib/employee-module-defaults';
+import type { LoginSecuritySection, LoginCredentialsSection } from '@/lib/employee-module-defaults';
 
 /**
  * POST /api/employees/invite — New Joiners & Invites → "Send Invites"
- * (bug sheet HRMS_BUG_400).
+ * (bug sheet HRMS_BUG_400; BUG_504/501/505 — Employee Settings integration).
  *
  * Per selected joiner this now:
  *   • sends to the LOGIN email — personalEmail when present (logins are created
  *     on the personal email by Add Employee), official email only as fallback;
  *     the old behaviour mailed the OFFICIAL address the joiner cannot log in with;
- *   • ALWAYS carries real credentials: a fresh policy-compliant temporary
- *     password is generated for a new AND an existing account (mustChangePassword
- *     on first login), so a resend is never a "••••••••" placeholder;
+ *   • carries real credentials: a fresh policy-compliant temporary password is
+ *     generated for a new AND an existing account (mustChangePassword on first
+ *     login) — EXCEPT when Login Credentials autoCreate=false, when the email
+ *     goes out link-only and no User account is created or updated;
+ *   • the Username row follows the Login Credentials "Username Format":
+ *     'Employee Code' → the joiner's employee code (the login route accepts the
+ *     Employee ID as a username); otherwise the login email. User accounts
+ *     always keep a REAL email — a code is never written into User.email;
+ *   • "HR sets manually" initial password → a request without body.password is
+ *     rejected with a clear 400 instead of silently auto-generating;
+ *   • "Send Credentials" = a manual / don't-send-automatically variant → a
+ *     request without an explicit send flag (send/sendNow/forceSend: true)
+ *     emails NOBODY and flags each result sendTimingSkipped + settingsNotice;
+ *     an explicit HR action is always honoured;
+ *   • copyToManager → after a real delivery the reporting manager gets a short
+ *     FYI (no password); best-effort, never fails the request;
  *   • goes through the full invitation lifecycle — secure expiring token +
  *     onboarding link, EmployeeInvitation row with an HONEST deliveryStatus,
  *     lifecycle → invitation_sent (when the employee is still invitable),
@@ -24,8 +37,8 @@ import type { LoginSecuritySection } from '@/lib/employee-module-defaults';
  *   • uses the shared invitation template (src/lib/invitation-email.ts).
  *
  * The bulk-selection contract of the New Joiners page is unchanged:
- *   { employeeIds: string[], mode: 'selected' | 'all', generateNewPassword?, password?, customMessage? }
- *   → { message, results[], summary{...}, adminWarning? }
+ *   { employeeIds: string[], mode: 'selected' | 'all', generateNewPassword?, password?, customMessage?, send? }
+ *   → { message, results[], summary{...}, adminWarning?, settingsNotice?, autoCreateNotice? }
  */
 // Vercel serverless function timeout safeguard (see credentials route for details).
 export const maxDuration = 60;
@@ -41,6 +54,11 @@ function corsHeaders() {
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
+}
+
+/** Minimal HTML escaping for the manager copy email body (BUG_505). */
+function escHtml(v: unknown): string {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 /** Generate a strong random password (fallback when no policy is configured) */
@@ -99,12 +117,16 @@ export async function POST(request: Request) {
     // Login & Security password policy; custom passwords are validated;
     // expiry days + sections come from Settings → Invite (BUG_400).
     let inviteLoginSecurity: LoginSecuritySection | undefined;
+    // BUG_505 — the Login Credentials section now drives the runtime behaviour:
+    // initial-password mode, send timing, copy-to-manager, auto-create.
+    let inviteLoginCred: LoginCredentialsSection | undefined;
     let inviteExpiryDays = 7;
     let inviteSections: string[] = [];
     let tempValidity: string | null = null;
     try {
       const rules = await getEmpModuleRules(db, admin.tenantId || null);
       inviteLoginSecurity = rules.loginSecurity;
+      inviteLoginCred = rules.loginCredentials;
       inviteExpiryDays = Number(rules.invite.expiryDays) || 7;
       inviteSections = Array.isArray(rules.invite.sections) ? rules.invite.sections : [];
       tempValidity = rules.loginCredentials.tempValidity || null;
@@ -117,6 +139,42 @@ export async function POST(request: Request) {
     } catch (rulesErr) {
       console.warn('[invite POST] rules check failed (non-fatal):', rulesErr);
     }
+
+    // BUG_505 — "HR sets manually" initial password: never silently auto-generate
+    // a throwaway one. The invite always carries real credentials, so when the
+    // Login Credentials setting says HR provides the password, the request MUST
+    // include one.
+    if (inviteLoginCred?.initialPassword === 'HR sets manually' && !customPassword) {
+      return NextResponse.json(
+        { error: 'Initial password must be provided by HR (Login Credentials setting)' },
+        { status: 400, headers: corsHeaders() },
+      );
+    }
+
+    // BUG_505 — "Send Credentials" timing. When the tenant configured a manual /
+    // don't-send-automatically variant, a request WITHOUT an explicit send flag
+    // does not email anyone (the joiner stays "not invited") and the response
+    // carries a clear per-result flag. An explicit HR action (send: true /
+    // sendNow: true / forceSend: true in the body) is ALWAYS honoured — the
+    // setting never blocks a deliberate send.
+    const explicitSend = body.send === true || body.sendNow === true || body.forceSend === true;
+    const sendWhenLC = String(inviteLoginCred?.sendWhen || '').toLowerCase();
+    const sendTimingManual = sendWhenLC.includes('manual')
+      || sendWhenLC.includes("don't send")
+      || sendWhenLC.includes('do not send');
+    const sendGatedBySettings = sendTimingManual && !explicitSend;
+
+    // BUG_505 — autoCreate=false: the invitation + email still go out (link-only,
+    // no fresh credentials), but NO User account is created or updated here.
+    const autoCreateAccounts = inviteLoginCred ? inviteLoginCred.autoCreate !== false : true;
+
+    // BUG_504 — username format: 'Employee Code' shows the employee's code as the
+    // username (the login route accepts the Employee ID as a username); otherwise
+    // the login email is the username. User accounts ALWAYS keep a real email —
+    // a non-email code is never written into User.email.
+    const usernameFormat = String(inviteLoginCred?.usernameFormat || 'Employee Code');
+    const usernameFor = (empCode: string, loginEmailAddr: string): string =>
+      usernameFormat === 'Employee Code' && empCode ? empCode : loginEmailAddr;
 
     // Build where clause — SAME approach as /api/employees (using getDataScope)
     const scope = getDataScope(admin.role);
@@ -142,7 +200,12 @@ export async function POST(request: Request) {
 
     const employees = await db.employee.findMany({
       where,
-      select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, userId: true, phone: true, lifecycleStatus: true, user: { select: { id: true, role: true } } },
+      select: {
+        id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, userId: true, phone: true, lifecycleStatus: true,
+        user: { select: { id: true, role: true } },
+        // BUG_505 — reporting manager for the copy-to-manager FYI email
+        reportingManager: { select: { email: true, personalEmail: true, firstName: true, lastName: true, employeeId: true } },
+      },
     });
 
     if (employees.length === 0) {
@@ -179,6 +242,14 @@ export async function POST(request: Request) {
       onboardingLink?: string;
       /** Lifecycle moved to invitation_sent */
       lifecycleMoved?: boolean;
+      /** BUG_504 — username shown in the email (employee code or login email) */
+      username?: string;
+      /** BUG_505 — invite NOT emailed: Login Credentials "Send Credentials" is a manual variant */
+      sendTimingSkipped?: boolean;
+      /** BUG_505 — reporting-manager FYI copy delivered */
+      managerCopied?: boolean;
+      /** BUG_505 — no User account created/updated (Login Credentials autoCreate=false) */
+      autoCreateSkipped?: boolean;
     }> = [];
 
     for (const emp of batch) {
@@ -190,6 +261,27 @@ export async function POST(request: Request) {
         results.push({ employeeId: emp.employeeId, name: `${emp.firstName} ${emp.lastName}`, email: '', password: '', success: false, emailSent: false, error: 'No email address on the employee record' });
         continue;
       }
+
+      // BUG_504 — the Username row of the email follows the configured format.
+      const username = usernameFor(emp.employeeId, loginEmail);
+
+      // BUG_505 — send-timing gate: without an explicit send flag, a manual /
+      // don't-send-automatically "Send Credentials" setting skips the email.
+      if (sendGatedBySettings) {
+        results.push({
+          employeeId: emp.employeeId,
+          name: `${emp.firstName} ${emp.lastName}`,
+          email: loginEmail,
+          username,
+          password: '',
+          success: false,
+          emailSent: false,
+          sendTimingSkipped: true,
+          error: `Invitation not sent — Employee Settings send timing ('${String(inviteLoginCred?.sendWhen || 'Manually by HR')}'). Repeat with an explicit send request (send: true) to deliver now.`,
+        });
+        continue;
+      }
+
       try {
         // Resolve the login account by the LOGIN email (linked user first)
         let userAccount = emp.userId ? await db.user.findUnique({ where: { id: emp.userId } }) : null;
@@ -200,33 +292,38 @@ export async function POST(request: Request) {
           if (byEmail) userAccount = byEmail;
         }
 
-        // Fresh temporary password for EVERY invite (new and existing accounts)
-        const pwd = customPassword || (inviteLoginSecurity ? generatePolicyPassword(inviteLoginSecurity) : generateRandomPassword());
-        const hashedPwd = await hashPasswordFast(pwd);
+        // Fresh temporary password for EVERY invite (new and existing accounts) —
+        // BUG_505: skipped entirely when Login Credentials autoCreate=false (the
+        // email goes out link-only; no User account is created or updated).
+        let pwd: string | undefined;
+        if (autoCreateAccounts) {
+          pwd = customPassword || (inviteLoginSecurity ? generatePolicyPassword(inviteLoginSecurity) : generateRandomPassword());
+          const hashedPwd = await hashPasswordFast(pwd);
 
-        if (userAccount) {
-          // Reset password + reactivate; mustChangePassword gates the first
-          // login (BUG_352) — the temp password never sticks.
-          await db.user.update({
-            where: { id: userAccount.id },
-            data: { password: hashedPwd, status: 'active', mustChangePassword: true },
-          });
-          await db.employee.update({ where: { id: emp.id }, data: { userId: userAccount.id } }).catch(() => null);
-        } else {
-          const newUser = await db.user.create({
-            data: {
-              email: loginEmail,
-              password: hashedPwd,
-              name: `${emp.firstName} ${emp.lastName}`,
-              role: emp.user?.role || 'employee',
-              tenantId: admin.tenantId,
-              status: 'active',
-              profileCompleted: false,
-              mustChangePassword: true,
-            },
-          });
-          await db.employee.update({ where: { id: emp.id }, data: { userId: newUser.id } }).catch(() => null);
-          userAccount = newUser;
+          if (userAccount) {
+            // Reset password + reactivate; mustChangePassword gates the first
+            // login (BUG_352) — the temp password never sticks.
+            await db.user.update({
+              where: { id: userAccount.id },
+              data: { password: hashedPwd, status: 'active', mustChangePassword: true },
+            });
+            await db.employee.update({ where: { id: emp.id }, data: { userId: userAccount.id } }).catch(() => null);
+          } else {
+            const newUser = await db.user.create({
+              data: {
+                email: loginEmail,
+                password: hashedPwd,
+                name: `${emp.firstName} ${emp.lastName}`,
+                role: emp.user?.role || 'employee',
+                tenantId: admin.tenantId,
+                status: 'active',
+                profileCompleted: false,
+                mustChangePassword: true,
+              },
+            });
+            await db.employee.update({ where: { id: emp.id }, data: { userId: newUser.id } }).catch(() => null);
+            userAccount = newUser;
+          }
         }
 
         // Full invitation lifecycle: token + onboarding link + shared template
@@ -238,9 +335,9 @@ export async function POST(request: Request) {
           employeeId: emp.employeeId,
           firstName: emp.firstName,
           lastName: emp.lastName,
-          username: loginEmail,
+          username, // BUG_504 — employee code or login email per Username Format
           loginEmail,
-          tempPassword: pwd,
+          tempPassword: pwd || undefined, // autoCreate=false → link-only email
           origin,
           expiryDays: inviteExpiryDays,
           tempValidity,
@@ -263,13 +360,44 @@ export async function POST(request: Request) {
           employeeId: emp.employeeId,
           name: `${emp.firstName} ${emp.lastName}`,
           email: loginEmail,
-          password: pwd,
+          username,
+          password: pwd || '',
           success: true,
           emailSent,
           error: emailError,
+          ...(autoCreateAccounts ? {} : { autoCreateSkipped: true }),
           ...(sent?.onboardingLink ? { onboardingLink: sent.onboardingLink } : {}),
           ...(sent ? { lifecycleMoved: sent.lifecycleMoved } : {}),
         };
+
+        // BUG_505 — copy-to-manager: after a REAL delivery, the reporting
+        // manager (when one is set and has an email) receives a short FYI —
+        // subject 'Invitation sent to <employee name>'. The password is
+        // deliberately NOT included. Best-effort: never fails the request.
+        if (emailSent && inviteLoginCred?.copyToManager === true) {
+          const mgr = emp.reportingManager || null;
+          const mgrEmail = String(mgr?.email || '').trim() || String(mgr?.personalEmail || '').trim();
+          if (mgrEmail) {
+            try {
+              const { sendEmail } = await import('@/lib/email');
+              const empName = `${emp.firstName} ${emp.lastName}`.trim();
+              const mgrName = [mgr?.firstName, mgr?.lastName].filter(Boolean).join(' ') || 'there';
+              const copyHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f8fafc;font-family:'Segoe UI',Tahoma,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;padding:32px 0;"><tr><td align="center">
+<table width="560" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;border:1px solid #e2e8f0;padding:28px;">
+<tr><td>
+<p style="margin:0 0 4px;font-size:18px;color:#0f172a;font-weight:700;">Hi ${escHtml(mgrName)},</p>
+<p style="margin:12px 0;font-size:14px;color:#334155;line-height:1.6;">The HRMS login invitation for <strong>${escHtml(empName)}</strong>${emp.employeeId ? ` (${escHtml(emp.employeeId)})` : ''} was sent to <strong>${escHtml(loginEmail)}</strong>.</p>
+<p style="margin:12px 0;font-size:14px;color:#334155;line-height:1.6;">Username shown in the email: <strong style="font-family:monospace;">${escHtml(username)}</strong><br/>This copy is for your records — the temporary password is deliberately NOT included. The employee changes the password at first login.</p>
+<p style="margin:16px 0 0;font-size:12px;color:#64748b;">Sent by ${escHtml(admin.name)} &middot; ${escHtml(tenantName)} HRMS</p>
+</td></tr></table></td></tr></table></body></html>`;
+              const copy = await sendEmail({ to: mgrEmail, subject: `Invitation sent to ${empName}`, html: copyHtml });
+              if (copy.success && !copy.usedFallbackFrom) resultEntry.managerCopied = true;
+            } catch (copyErr) {
+              console.warn('[invite POST] manager copy email failed (non-fatal):', copyErr);
+            }
+          }
+        }
 
         // If the provider fell back to the Resend sandbox, flag it so the UI
         // can warn the admin that the joiner did NOT receive the email.
@@ -297,6 +425,10 @@ export async function POST(request: Request) {
     const successCount = results.filter(r => r.success).length;
     const emailSentCount = results.filter(r => r.emailSent).length;
     const fallbackCount = results.filter(r => r.usedFallbackFrom).length;
+    // BUG_505 — settings-driven outcomes surfaced in the summary
+    const skippedTimingCount = results.filter(r => r.sendTimingSkipped).length;
+    const autoCreateSkippedCount = results.filter(r => r.autoCreateSkipped).length;
+    const managerCopyCount = results.filter(r => r.managerCopied).length;
 
     // Build a response that includes an admin-level warning if any emails used the sandbox fallback
     const response: Record<string, unknown> = {
@@ -312,12 +444,29 @@ export async function POST(request: Request) {
         /** Number of emails that went through the sandbox fallback — these were
          *  likely NOT delivered to the intended employees. */
         fallbackSent: fallbackCount,
+        /** BUG_505 — invites NOT emailed because Login Credentials "Send
+         *  Credentials" is a manual / don't-send-automatically variant. */
+        skippedSendTiming: skippedTimingCount,
+        /** BUG_505 — invites sent link-only because Login Credentials
+         *  autoCreate=false (no User account created/updated). */
+        autoCreateSkipped: autoCreateSkippedCount,
+        /** BUG_505 — reporting-manager FYI copies actually delivered. */
+        managerCopiesSent: managerCopyCount,
         totalCount,
         processedCount: results.length,
         remainingCount: hasMore ? totalCount - MAX_BATCH_SIZE : 0,
         partial: hasMore,
       },
     };
+
+    // BUG_505 — clear top-level flag so the UI can say "Invitation not sent —
+    // Employee Settings send timing" when the send-timing gate fired.
+    if (skippedTimingCount > 0) {
+      response.settingsNotice = `Invitation not sent — Employee Settings send timing ('${String(inviteLoginCred?.sendWhen || 'Manually by HR')}'). Repeat the request with send: true to deliver now.`;
+    }
+    if (autoCreateSkippedCount > 0) {
+      response.autoCreateNotice = `Login Credentials setting "Auto-create login for every employee" is OFF — ${autoCreateSkippedCount} invitation(s) were sent as link-only emails without creating or updating User accounts.`;
+    }
 
     // If ANY email used the sandbox fallback, add a top-level admin warning
     // so the UI can display a prominent notice to the administrator.

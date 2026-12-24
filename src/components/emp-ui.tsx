@@ -494,3 +494,84 @@ export function useRoles() {
   }, []);
   return { roles, loading };
 }
+
+/* ─── WP-D (Task 4-d) masters wiring — appended hooks, existing exports untouched ─── */
+
+export interface EmployeeMasterItem {
+  id: string;
+  name: string;
+  code: string | null;
+  extra: string | null;
+}
+
+// Hook to load Employee Configuration masters (grade, employment_type,
+// exit_reason, cost_center, sub_department, bank, country, currency, …)
+// from /api/employee-masters?type=X. Returns the raw items plus a plain
+// name list for dropdowns; inactive rows (when a status column is present)
+// are filtered out. `loaded` turns true once the fetch settled (success or
+// failure) so callers can distinguish "still loading" from "empty master".
+export function useEmployeeMasters(type: string) {
+  const [items, setItems] = useState<EmployeeMasterItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl(`/api/employee-masters?type=${encodeURIComponent(type)}&limit=500`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled) return;
+        const list: Array<{ id?: unknown; name?: unknown; code?: unknown; extra?: unknown; status?: unknown }> = d.items || [];
+        setItems(
+          list
+            .filter(x => !!x.name && (!x.status || String(x.status).toLowerCase() === 'active'))
+            .map(x => ({ id: String(x.id ?? ''), name: String(x.name), code: x.code != null ? String(x.code) : null, extra: x.extra != null ? String(x.extra) : null })),
+        );
+      })
+      .catch(() => { if (!cancelled) setItems([]); })
+      .finally(() => { if (!cancelled) setLoaded(true); });
+    return () => { cancelled = true; };
+  }, [type]);
+  const names = items.map(x => x.name);
+  return { items, names, loaded };
+}
+
+/* ─── WP-A (Task 5-a) masters wiring — appended hook, existing exports untouched ─── */
+
+export interface PlantItem {
+  id: string;
+  name: string;
+  code: string | null;
+  city: string | null;
+}
+
+// Hook to load Plants (Company Mapping card on Add Employee) from /api/plants.
+// Mirrors useEmployeeMasters/useVendors: JWT-authed fetch, raw items plus a
+// plain name list for dropdowns. `loaded` turns true once the fetch settled so
+// callers can distinguish "still loading" from "no plants configured".
+export function usePlants() {
+  const [plants, setPlants] = useState<PlantItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl('/api/plants?limit=500'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled) return;
+        const list: Array<Record<string, unknown>> = Array.isArray(d.plants) ? d.plants : (Array.isArray(d.data) ? d.data : []);
+        setPlants(
+          list
+            .map(p => ({
+              id: String(p.id ?? ''),
+              name: String(p.name ?? ''),
+              code: p.code != null ? String(p.code) : null,
+              city: p.city != null ? String(p.city) : null,
+            }))
+            .filter(p => p.id && p.name),
+        );
+      })
+      .catch(() => { if (!cancelled) setPlants([]); })
+      .finally(() => { if (!cancelled) setLoaded(true); });
+    return () => { cancelled = true; };
+  }, []);
+  const names = plants.map(p => p.name);
+  return { plants, names, loaded };
+}

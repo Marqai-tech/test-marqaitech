@@ -363,9 +363,12 @@ export async function PATCH(request: Request) {
       } catch (e) {
         console.warn('[onboarding-tracker] activation workflow gate failed (non-fatal, legacy role path):', e);
       }
-      // Legacy shortcut (no workflow configured) — only for admin/HR
-      if (!activationConfigured && !['admin', 'hr_admin', 'hr_head', 'tenant_admin', 'super_admin'].includes(auth.role)) {
-        return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
+      // BUG_513 — honest gate: when no Employee Activation workflow is
+      // configured (or it is saved as Draft) activation is refused instead of
+      // falling back to the legacy admin/HR role shortcut. super_admin /
+      // tenant_admin / ceo keep the direct-activation bypass above.
+      if (!activationConfigured) {
+        return NextResponse.json({ error: 'Activation workflow is not configured - set it up in Approval Workflow Settings' }, { status: 409, headers: corsHeaders() });
       }
       // BUG_454 — an Active employee must have the mandatory Branch / Work
       // Location and Reporting Manager set (QA: Active rows with '—' manager).

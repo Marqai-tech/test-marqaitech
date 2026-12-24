@@ -350,6 +350,10 @@ export function validateSectionData(
       req('gender', data.gender);
       req('maritalStatus', data.maritalStatus);
       req('nationality', data.nationality);
+      // BUG_506 — Mobile Number moved to Personal (from Address): same
+      // 10-digit Indian mobile rule; uniqueness stays server-side only.
+      req('mobile', data.mobile);
+      if (data.mobile && !isValidMobile(String(data.mobile))) e.mobile = 'Enter a valid 10-digit mobile number';
       // BUG_464 — Aadhaar number + name as on card and PAN + name as on card are mandatory.
       req('aadhaar', data.aadhaar);
       if (data.aadhaar && !/^\d{12}$/.test(String(data.aadhaar).trim())) e.aadhaar = 'Aadhaar must be 12 digits';
@@ -376,8 +380,8 @@ export function validateSectionData(
         req('currState', data.currState);
         req('currCountry', data.currCountry);
       }
-      req('mobile', data.mobile);
-      if (data.mobile && !isValidMobile(String(data.mobile))) e.mobile = 'Enter a valid 10-digit mobile number';
+      // BUG_506 — the Mobile Number moved to the Personal step; the address
+      // step only requires the personal email now.
       req('personalEmail', data.personalEmail);
       if (data.personalEmail && !isEmail(String(data.personalEmail))) e.personalEmail = 'Enter a valid email address';
       break;
@@ -564,6 +568,8 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
         childrenCount: num(data.childrenCount),
         aadhaarNumber: str(data.aadhaar),
         panNumber: str(data.pan),
+        // BUG_506 — the Personal step now owns the mobile number
+        phone: str(data.mobile),
       };
       const bg = str(data.bloodGroupQuick);
       if (bg) patch.bloodGroup = bg;
@@ -578,7 +584,8 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
         state: str(data.permState),
         zipCode: str(data.permPincode),
         country: str(data.permCountry),
-        phone: str(data.mobile),
+        // BUG_506 — phone moved to the Personal write-back (data.mobile no
+        // longer lives on the address step)
         personalEmail: str(data.personalEmail),
       };
     }

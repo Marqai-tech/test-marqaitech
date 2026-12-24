@@ -44,8 +44,6 @@ interface ImportSchema {
   masters?: Record<string, string[]>;
 }
 
-interface CompanyRow { id: string; name: string; code?: string | null; employeeCount?: number; isPrimary?: boolean; }
-
 interface Issue {
   field?: string;
   type?: string;
@@ -54,6 +52,20 @@ interface Issue {
   error: string;
   expected?: string;
   fix?: string;
+}
+
+/** Row-level error entry returned by /api/import/bulk (mirrors JsonIssue). */
+interface BulkIssue {
+  row?: number;
+  employeeId?: string;
+  name?: string;
+  field?: string;
+  value?: string;
+  error: string;
+  expected?: string;
+  fix?: string;
+  type?: string;
+  sev?: string;
 }
 
 interface RowResult {
@@ -85,6 +97,8 @@ interface BulkResponse {
   total: number;
   credentials: CredentialRow[];
   invitations: InvitationRow[];
+  /** Per-row backend errors — matches the validation report entries */
+  errors?: BulkIssue[];
   companyName?: string | null;
   /** BUG_399/402 — Employee Settings → Bulk Operations → Auto invite */
   autoInvite?: boolean;
@@ -240,10 +254,10 @@ export default function BulkImportPage() {
   const [importMode, setImportMode] = useState('Add New Employees');
   const mode: 'new' | 'update' = importMode === 'Update Existing Employees' ? 'update' : 'new';
 
-  // companies (legal entity)
-  const [companies, setCompanies] = useState<CompanyRow[]>([]);
-  const [companiesLoading, setCompaniesLoading] = useState(true);
-  const [companyId, setCompanyId] = useState('');
+  // BUG_512 — no Legal Entity selector: the server imports every row into the
+  // default company (the importing admin's own company, else the tenant's
+  // first). The company name is display-only.
+  const targetCompany = companyName || 'your company';
 
   // schema (cached once)
   const [schema, setSchema] = useState<ImportSchema | null>(null);
@@ -315,26 +329,10 @@ export default function BulkImportPage() {
     ? (validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
     : 0;
 
-  const selectedCompany = companies.find((c) => c.id === companyId) || null;
-  const targetCompany = selectedCompany?.name || companyName || 'the selected legal entity';
-
   // ── Data loaders ──
   // setState happens inside promise callbacks (never synchronously in the
   // effect body) so mount-time loading cannot trigger cascading renders
   // (react-hooks/set-state-in-effect). Event handlers set the spinner flags.
-
-  const loadCompanies = () => fetch(apiUrl('/api/import/companies'), { headers: getAuthHeaders() })
-    .then((r) => r.json())
-    .then((d) => {
-      const list: CompanyRow[] = Array.isArray(d.companies) ? d.companies : [];
-      setCompanies(list);
-      setCompanyId((cur) => cur || d.defaultCompanyId || list[0]?.id || '');
-      setCompaniesLoading(false);
-    })
-    .catch(() => {
-      setCompaniesLoading(false);
-      toast('Could not load legal entities', 'red');
-    });
 
   const loadHistory = () => fetch(apiUrl('/api/import/batch?limit=20'), { headers: getAuthHeaders() })
     .then((r) => r.json())
@@ -367,7 +365,6 @@ export default function BulkImportPage() {
     });
 
   useEffect(() => {
-    loadCompanies();
     loadHistory();
     loadSchema();
   }, []);
@@ -393,11 +390,10 @@ export default function BulkImportPage() {
 
   const refreshAll = () => {
     setRefreshing(true);
-    setCompaniesLoading(true);
     setHistoryLoading(true);
     setSchemaLoading(true);
     setSchema(null);
-    Promise.all([loadCompanies(), loadHistory(), loadSchema()]).then(() => {
+    Promise.all([loadHistory(), loadSchema()]).then(() => {
       setRefreshing(false);
       toast('Refreshed');
     });
@@ -531,7 +527,8 @@ export default function BulkImportPage() {
       const res = await fetch(apiUrl('/api/import/bulk'), {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ mode, fileName: file.name, records, selected, companyId }),
+        // BUG_512 — no companyId: the server resolves the default company.
+        body: JSON.stringify({ mode, fileName: file.name, records, selected }),
       });
       const d = await res.json();
       if (!res.ok) { toast(d.error || 'Import failed', 'red'); return; }
@@ -547,7 +544,7 @@ export default function BulkImportPage() {
   // ── Navigation ──
 
   const canProceed = (s: number): boolean => {
-    if (s === 0) return !!file && !!companyId;
+    if (s === 0) return !!file;
     if (s === 1) return mappedCount > 0 && records.length > 0;
     if (s === 2) return !!validateResult && importableCount > 0;
     return true;
@@ -629,6 +626,19 @@ export default function BulkImportPage() {
         : <Badge tone="red">Failed{c.emailError ? ` — ${trunc(c.emailError, 40)}` : ''}</Badge>) },
   ];
 
+  // BUG_511 — per-row backend errors shown on the failed result screen
+  const resultIssueCols: TblCol<BulkIssue>[] = [
+    { k: 'row', h: 'Row', w: 64, r: (x) => (x.row ? `#${x.row}` : '—') },
+    { k: 'emp', h: 'Employee', w: 180, r: (x) => x.name || x.employeeId || '—' },
+    { k: 'field', h: 'Field', w: 150, r: (x) => x.field || '—' },
+    { k: 'error', h: 'Error', r: (x) => (
+      <div>
+        <div>{x.error}</div>
+        {x.fix ? <span className="muted xs">{trunc(x.fix, 60)}</span> : null}
+      </div>
+    ) },
+  ];
+
   const historyCols: TblCol<BatchRow>[] = [
     { k: 'file', h: 'File', r: (b) => <b>{b.file || '—'}</b> },
     { k: 'type', h: 'Type', w: 90, r: (b) => (b.mode === 'update' ? 'Update' : 'New') },
@@ -652,19 +662,8 @@ export default function BulkImportPage() {
             onChange={(e: React.ChangeEvent<HTMLSelectElement>) => { setImportMode(e.target.value); setValidateResult(null); setBulkResult(null); }}
           />
         </Field>
-        <Field label="Legal Entity" req hint={companiesLoading ? 'Loading companies…' : 'Employees are imported into this company'}>
-          <div className="sel">
-            <select className="inp" value={companyId} onChange={(e) => { setCompanyId(e.target.value); setBulkResult(null); }} aria-label="Legal entity" disabled={companiesLoading}>
-              <option value="" disabled>Select legal entity</option>
-              {companies.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}{c.employeeCount ? ` (${c.employeeCount} employees)` : ''}
-                </option>
-              ))}
-            </select>
-            <Icon name="down" size={14} />
-          </div>
-        </Field>
+        {/* BUG_512 — the Legal Entity selector is removed: every row is imported
+            into the default company resolved on the server. */}
         <Field label="Employee ID" hint="Blank in the file auto-generates the next ID from the Employee ID series in Employee Settings">
           <div className="locked"><Icon name="lock" size={13} /><span>Auto-generate from series</span></div>
         </Field>
@@ -848,46 +847,82 @@ export default function BulkImportPage() {
       );
     }
     const invitesSent = bulkResult.invitesSent ?? bulkResult.invitations.filter((i) => i.status === 'Sent').length;
+    // BUG_511 — honest result screen: a run in which NOTHING was imported is
+    // a FAILED run, never a green 'Import complete'. Failed is exactly
+    // total − success; the error count comes from the backend's per-row
+    // errors array so it matches the validation report entries.
+    const resultFailed = bulkResult.total > 0 && bulkResult.success === 0;
+    const failedCount = bulkResult.total - bulkResult.success;
+    const resultErrorCount = Array.isArray(bulkResult.errors) && bulkResult.errors.length ? bulkResult.errors.length : failedCount;
     return (
       <>
-        <div className="done-state">
-          <span className="big-ic"><Icon name="check" size={28} stroke={2.5} /></span>
-          <h2>Import complete</h2>
-          <p className="muted">
-            Batch {bulkResult.batchId} recorded in Import History — {bulkResult.companyName || targetCompany}.
-          </p>
-        </div>
+        {resultFailed ? (
+          <div className="done-state">
+            <span className="big-ic" style={{ background: '#fef2f2', color: '#dc2626' }}><Icon name="x" size={28} stroke={2.5} /></span>
+            <h2>Import failed</h2>
+            <p className="muted">No records were imported. Fix the validation errors and re-import.</p>
+          </div>
+        ) : (
+          <div className="done-state">
+            <span className="big-ic"><Icon name="check" size={28} stroke={2.5} /></span>
+            <h2>Import complete</h2>
+            <p className="muted">
+              Batch {bulkResult.batchId} recorded in Import History — {bulkResult.companyName || targetCompany}.
+            </p>
+          </div>
+        )}
         <div className="stats4" style={{ marginTop: 8 }}>
           <Stat label="Total Rows" value={bulkResult.total} />
           <Stat label="Created" value={bulkResult.created} tone="green" />
           <Stat label="Updated" value={bulkResult.updated} tone="blue" />
-          <Stat label="Failed" value={bulkResult.failed} tone="red" />
+          <Stat label="Failed" value={failedCount} tone="red" />
         </div>
-        {bulkResult.failed > 0 && (
+        {resultFailed ? (
+          <>
+            <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', fontSize: 12 }}>
+              <b>All {failedCount} row{failedCount === 1 ? '' : 's'} failed</b> — the errors stored on batch {bulkResult.batchId} are listed below.
+            </div>
+            {Array.isArray(bulkResult.errors) && bulkResult.errors.length > 0 && (
+              <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10, marginTop: 12 }}>
+                <Table cols={resultIssueCols} rows={bulkResult.errors} />
+              </div>
+            )}
+          </>
+        ) : bulkResult.failed > 0 && (
           <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', fontSize: 12 }}>
-            <b>{bulkResult.failed} row{bulkResult.failed > 1 ? 's' : ''} failed</b> — fix them in the validation report and re-import; details are stored on batch {bulkResult.batchId}.
+            <b>{resultErrorCount} row{resultErrorCount > 1 ? 's' : ''} failed</b> — fix them in the validation report and re-import; details are stored on batch {bulkResult.batchId}.
           </div>
         )}
-        <div className="mt16">
-          <div className="strong sm" style={{ marginBottom: 8 }}>Employee IDs assigned &amp; invitations</div>
-          {bulkResult.credentials?.length ? (
-            <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
-              <Table cols={credCols} rows={bulkResult.credentials} />
-            </div>
-          ) : (
-            <div className="muted xs empty-note" style={{ padding: 16 }}>
-              No employee account invitations in this batch{mode === 'update' ? ' (update mode — existing accounts are unchanged)' : ''}.
-            </div>
-          )}
-          {/* BUG_399/402 — honest invitation summary: counts only real deliveries */}
-          <div className="muted xs mt16" style={{ marginTop: 8 }}>
-            {bulkResult.autoInvite === false
-              ? 'Invitation emails were not sent — Auto invite is OFF in Employee Settings → Bulk Operations. Login accounts were still created; share the credentials above manually or use New Joiners → Send Invites.'
-              : `Invitations delivered: ${invitesSent} of ${bulkResult.created || 0} created account(s)${bulkResult.invitations?.some((i) => i.status === 'Failed') ? ' — failed sends are listed in Import History with the provider error' : ''}.`}
+        {!resultFailed && (
+          <div className="mt16">
+            <div className="strong sm" style={{ marginBottom: 8 }}>Employee IDs assigned &amp; invitations</div>
+            {bulkResult.credentials?.length ? (
+              <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+                <Table cols={credCols} rows={bulkResult.credentials} />
+              </div>
+            ) : (
+              <div className="muted xs empty-note" style={{ padding: 16 }}>
+                No employee account invitations in this batch{mode === 'update' ? ' (update mode — existing accounts are unchanged)' : ''}.
+              </div>
+            )}
+            {/* BUG_399/402 + BUG_511 — honest invitation summary: counts only
+                real deliveries, is shown only when something was actually
+                imported, and never claims accounts that were not created. */}
+            {(bulkResult.created + bulkResult.updated) > 0 && (
+              <div className="muted xs mt16" style={{ marginTop: 8 }}>
+                {bulkResult.autoInvite === false
+                  ? `Invitation emails were not sent — Auto invite is OFF in Employee Settings → Bulk Operations.${bulkResult.credentials?.length ? ' Share the credentials listed above manually or use New Joiners → Send Invites.' : ''}`
+                  : `Invitations delivered: ${invitesSent} of ${bulkResult.created || 0} created account(s)${bulkResult.invitations?.some((i) => i.status === 'Failed') ? ' — failed sends are listed in Import History with the provider error' : ''}.`}
+              </div>
+            )}
           </div>
-        </div>
+        )}
         <div className="row g8 mt16" style={{ justifyContent: 'center' }}>
-          <Btn variant="primary" icon="users" onClick={() => router.push('/employees')}>View Employees</Btn>
+          {resultFailed ? (
+            <Btn variant="primary" icon="left" onClick={() => setStep(2)}>Back to Validate</Btn>
+          ) : (
+            <Btn variant="primary" icon="users" onClick={() => router.push('/employees')}>View Employees</Btn>
+          )}
         </div>
       </>
     );

@@ -525,9 +525,13 @@ export async function POST(request: Request) {
     // govern every credential creation/reset done here.
     const rulesTenantId: string | null = ((admin as any).tenantId as string) || ((decoded as any).tenantId as string) || null;
     let loginSecurity: import('@/lib/employee-module-defaults').LoginSecuritySection | undefined;
+    // BUG_504 — the Login Credentials "Username Format" decides the username
+    // HR sees in the response (the User account itself always keeps a real email).
+    let loginCredentials: import('@/lib/employee-module-defaults').LoginCredentialsSection | undefined;
     if (rulesTenantId) {
       const rules = await getEmpModuleRules(db as any, rulesTenantId);
       loginSecurity = rules.loginSecurity;
+      loginCredentials = rules.loginCredentials;
       const deny = empDenyReason(rules, String(decoded.role ?? ''), 'Settings', 'Edit');
       if (deny) return NextResponse.json({ error: deny }, { status: 403, headers: corsHeaders() });
       // A custom password must satisfy the configured policy; auto-generated
@@ -540,6 +544,14 @@ export async function POST(request: Request) {
       }
     }
 
+    // BUG_504 — username follows the Login Credentials "Username Format":
+    // 'Employee Code' → the employee code (the login route accepts the Employee
+    // ID as a username, so the account email can stay a real address);
+    // otherwise the account email is the username.
+    const usernameFormat = String(loginCredentials?.usernameFormat || 'Employee Code');
+    const usernameFor = (empCode: string, acctEmail: string): string =>
+      usernameFormat === 'Employee Code' && empCode ? empCode : acctEmail;
+
     // Build where clause — same approach as GET (matching /api/employees)
     const where: Record<string, unknown> = {};
     if (mode !== 'all' && employeeIds) {
@@ -550,6 +562,8 @@ export async function POST(request: Request) {
       employeeId: string;
       name: string;
       email: string;
+      /** BUG_504 — username per the Login Credentials "Username Format" (employee code or account email) */
+      username?: string;
       password: string;
       action: string;
       success: boolean;
@@ -623,6 +637,7 @@ export async function POST(request: Request) {
             employeeId: emp.employeeId,
             name: `${emp.firstName} ${emp.lastName}`,
             email: emp.email,
+            username: usernameFor(emp.employeeId, emp.email),
             password: pwd,
             action: 'password_reset',
             success: true,
@@ -700,6 +715,7 @@ export async function POST(request: Request) {
             employeeId: emp.employeeId,
             name: `${emp.firstName} ${emp.lastName}`,
             email: emp.email,
+            username: usernameFor(emp.employeeId, emp.email),
             password: pwd,
             action: 'account_created',
             success: true,
@@ -749,6 +765,7 @@ export async function POST(request: Request) {
                 employeeId: emp.employeeId,
                 name: `${emp.firstName} ${emp.lastName}`,
                 email: emp.email,
+                username: usernameFor(emp.employeeId, emp.email),
                 password: pwd,
                 action: 'linked_and_reset',
                 success: true,
@@ -758,6 +775,7 @@ export async function POST(request: Request) {
                 employeeId: emp.employeeId,
                 name: `${emp.firstName} ${emp.lastName}`,
                 email: emp.email,
+                username: usernameFor(emp.employeeId, emp.email),
                 password: '',
                 action: 'failed',
                 success: false,
@@ -769,6 +787,7 @@ export async function POST(request: Request) {
               employeeId: emp.employeeId,
               name: `${emp.firstName} ${emp.lastName}`,
               email: emp.email,
+              username: usernameFor(emp.employeeId, emp.email),
               password: '',
               action: 'failed',
               success: false,
@@ -780,6 +799,7 @@ export async function POST(request: Request) {
             employeeId: emp.employeeId,
             name: `${emp.firstName} ${emp.lastName}`,
             email: emp.email,
+            username: usernameFor(emp.employeeId, emp.email),
             password: '',
             action: 'failed',
             success: false,
@@ -801,6 +821,9 @@ export async function POST(request: Request) {
         total: results.length,
         succeeded: successCount,
         failed: failCount,
+        // BUG_504 — the username rule applied to every result (employee code or
+        // account email, per Login Credentials "Username Format")
+        usernameFormat,
         totalCount,        // total employees matched by the query
         processedCount: results.length,  // how many we actually processed
         remainingCount: hasMore ? totalCount - MAX_BATCH_SIZE : 0,

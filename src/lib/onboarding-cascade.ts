@@ -34,6 +34,7 @@ export interface ConvertResult {
 }
 
 import { resolveOnboardingConfig, resolvePreboardingConfig, OnboardingWorkflowConfig } from '@/lib/recruitment-workflow';
+import { nextEmployeeCode } from '@/lib/employee-module-rules';
 
 function pickStr(...vals: unknown[]): string {
   for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim();
@@ -140,7 +141,18 @@ export async function convertCandidateToEmployee(db: Record<string, any>, input:
   if (existingEmp) throw new Error('An employee with this email already exists — the candidate may already be converted.');
 
   // ── 2. Create the Employee ──
-  const employeeCode = `EMP-${Date.now().toString(36).toUpperCase()}`;
+  // BUG_508 — the converted hire gets an ID from the tenant's configured
+  // Employee Code series (the same atomic generator Add Employee and the
+  // bulk import use) instead of the junk `EMP-<timestamp>` code. The legacy
+  // timestamp code remains only as the fallback when no series is configured
+  // or the generator fails.
+  let employeeCode = `EMP-${Date.now().toString(36).toUpperCase()}`;
+  try {
+    const generated = await nextEmployeeCode(db, String(input.tenantId || ''), {
+      employmentType: undefined,
+    });
+    if (generated?.code) employeeCode = generated.code;
+  } catch { /* keep the legacy fallback code */ }
   const employee = await (db as any).employee.create({
     data: {
       employeeId: employeeCode,

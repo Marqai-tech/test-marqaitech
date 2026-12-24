@@ -8,7 +8,10 @@
  *
  * This sweep sends every due invitation (scheduledFor <= now) exactly once:
  *   - sends the same credentials email the immediate path uses
- *     (src/lib/invitation-email.ts)
+ *     (src/lib/invitation-email.ts) — BUG_501: tempValidity, invite sections,
+ *     username format and the real link/expiry come from the tenant settings
+ *     and the invitation row, so a scheduled email is identical to an
+ *     immediate one (no silent nulls / placeholder values)
  *   - marks the invitation sent + wipes the encrypted password column
  *
  * Triggered from:
@@ -49,6 +52,27 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
   const { decryptForInvitation } = await import('@/lib/invitation-crypto');
   const { loadEmployeeCreationPrefs, profileCompletionDueDate } = await import('@/lib/employee-creation-prefs');
 
+  // BUG_504/501 — the scheduled email must be identical to what the immediate
+  // send would produce: the Username row follows the Login Credentials
+  // "Username Format" (employee code vs login email) and tempValidity + invite
+  // sections come from the tenant settings instead of nulls. Loaded once per
+  // sweep — this DB is a single tenant's database. Defaults keep the previous
+  // behaviour when the settings cannot be read.
+  const tenantRow = await (db as any).tenant.findFirst({ select: { id: true, name: true } }).catch(() => null);
+  const tenantName: string = tenantRow?.name || '3Boxes HRMS';
+  let usernameFormat = 'Employee Code'; // DEFAULT_LOGIN_CREDENTIALS.usernameFormat
+  let loginCredTempValidity: string | null = null;
+  let inviteSections: string[] | null = null;
+  let inviteExpiryDaysFallback = 7;
+  try {
+    const { getEmpModuleRules } = await import('@/lib/employee-module-rules');
+    const rules = await getEmpModuleRules(db, tenantRow?.id || null);
+    usernameFormat = String(rules.loginCredentials?.usernameFormat || 'Employee Code');
+    loginCredTempValidity = (rules.loginCredentials as { tempValidity?: string | null } | undefined)?.tempValidity || null;
+    inviteExpiryDaysFallback = Number(rules.invite?.expiryDays) || 7;
+    inviteSections = Array.isArray(rules.invite?.sections) ? rules.invite.sections : null;
+  } catch { /* defaults keep the previous behaviour */ }
+
   for (const inv of due) {
     const emp = inv.employee;
     const to = inv.emailTarget || emp?.personalEmail || emp?.email || '';
@@ -56,21 +80,19 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
       const tempPassword = decryptForInvitation(inv.scheduledPwdEnc);
       if (!tempPassword) throw new Error('Stored invitation password could not be decrypted');
 
-      // Username = the login email of the linked User account (created at
-      // employee creation time alongside the credentials).
+      // BUG_504 — the Username row follows the Login Credentials "Username
+      // Format": 'Employee Code' shows the employee's code (the login route
+      // accepts the Employee ID as a username); otherwise the login email of
+      // the linked User account (created at employee creation time alongside
+      // the credentials).
       let username = '';
-      if (emp?.userId) {
+      if (usernameFormat === 'Employee Code' && emp?.employeeId) {
+        username = emp.employeeId;
+      } else if (emp?.userId) {
         const u = await (db as any).user.findUnique({ where: { id: emp.userId }, select: { email: true } }).catch(() => null);
         username = u?.email || '';
       }
       if (!username) username = to;
-
-      // Tenant name (best effort — branding only)
-      let tenantName = '3Boxes HRMS';
-      try {
-        const t = await (db as any).tenant.findFirst({ select: { name: true } });
-        if (t?.name) tenantName = t.name;
-      } catch { /* non-fatal */ }
 
       // BUG_401 — the HR's "Profile Completion Due" choice (Add Employee) is
       // persisted with the employee; repeat the complete-by date here so the
@@ -87,7 +109,10 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
       const origin = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '';
       const loginUrl = `${origin || ''}/login`;
       const onboardingLink = `${origin || ''}/onboarding-portal?token=${inv.token}`;
-      const days = Math.max(1, Math.ceil((new Date(inv.expiresAt).getTime() - Date.now()) / 86400000));
+      // BUG_501 — honest validity: the invitation's own remaining validity; the
+      // Invite settings expiryDays is the fallback when the row is malformed.
+      const rawDays = Math.ceil((new Date(inv.expiresAt).getTime() - Date.now()) / 86400000);
+      const days = Number.isFinite(rawDays) ? Math.max(1, rawDays) : inviteExpiryDaysFallback;
 
       const html = buildInvitationEmailHtml({
         tenantName,
@@ -99,8 +124,9 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
         onboardingLink,
         loginUrl,
         credentialExpiryDays: days,
-        tempValidity: null,
+        tempValidity: loginCredTempValidity, // BUG_501 — real settings value, never a silent null
         completeBy,
+        sections: inviteSections, // BUG_501 — same sections list as the immediate send
       });
       const subject = INVITATION_EMAIL_SUBJECT(tenantName);
 

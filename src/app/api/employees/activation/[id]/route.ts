@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { processActivationApproval, writeAuditLog, createActivationApprovalChain } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 
 // §9.2 — GET the activation approval chain for an employee
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -91,10 +92,39 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const db = await getDb(request);
     await ensureSchemaSynced();
 
-    // If the approval chain hasn't been created yet, create it now
+    // If the approval chain hasn't been created yet, create it now.
+    // BUG_513 — when the activation workflow is not configured the chain is
+    // NOT auto-created with a silent HR fallback: the decision 409s instead.
     const existing = await db.employeeActivationApproval.findMany({ where: { employeeId } });
     if (existing.length === 0 && auth.tenantId) {
-      await createActivationApprovalChain(db, employeeId, auth.tenantId);
+      const created = await createActivationApprovalChain(db, employeeId, auth.tenantId);
+      if (!created) {
+        return NextResponse.json({ error: 'Activation workflow is not configured - set it up in Approval Workflow Settings' }, { status: 409 });
+      }
+    }
+
+    // BUG_513 — per-tier assignment gate: only the resolved approver of the
+    // CURRENT tier (or the super_admin/tenant_admin/ceo override audience,
+    // matching gateLifecycleDecision in approvalScopes.ts) may act on it.
+    const tierRow = existing.find((a) => a.tier === tier) || null;
+    if (tierRow && tierRow.status === 'pending') {
+      const isOverride = ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role);
+      if (!isOverride) {
+        let inAudience = false;
+        let tierLabel = tierRow.approverName || 'the configured approver';
+        try {
+          const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, {
+            approverType: tierRow.approverType as WorkflowTier['approverType'],
+            approverUserId: tierRow.approverUserId,
+            approverName: tierRow.approverName,
+          }, employeeId);
+          inAudience = (resolved.userIds || []).includes(auth.userId);
+          tierLabel = resolved.label || tierLabel;
+        } catch { /* unresolvable tier → not allowed */ }
+        if (!inAudience) {
+          return NextResponse.json({ error: `Tier ${tier} is awaiting approval from: ${tierLabel}. You are not an approver at this stage.` }, { status: 403 });
+        }
+      }
     }
 
     const result = await processActivationApproval(db, employeeId, tier, action, {

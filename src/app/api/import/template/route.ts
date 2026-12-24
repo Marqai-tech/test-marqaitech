@@ -95,7 +95,6 @@ const TYPE_LABEL: Record<ImportField['type'], string> = {
 // cannot be listed statically). Everything else uses field.example or the
 // first value of the static DEFAULT_MASTERS list.
 const DEMO_LOOKUPS: Record<string, string> = {
-  legalEntities: 'Marq AI Tech Pvt Ltd',
   departments: 'Engineering',
   designations: 'Software Engineer',
 };
@@ -123,7 +122,6 @@ const SAMPLE_ROW_2_KEYS: Record<string, string> = {
   officialEmail: 'aarav.s@marqaitech.com',
   doj: '2027-02-01',
   employmentType: 'Full-time',
-  legalEntity: 'Marq AI Tech Pvt Ltd',
   department: 'Engineering',
   designation: 'Software Engineer',
 };
@@ -151,7 +149,7 @@ function employeesWorkbook(sample: boolean): NextResponse {
     ['Leave Employee ID blank to auto-generate the next ID from the Employee ID series configured in Employee Settings'],
     ['Employee-owned details (DOB, address, bank, ID proofs, experience...) are filled by the employee in onboarding and are intentionally excluded'],
     ['Rows with errors can be downloaded as a validation report and valid rows imported'],
-    ['Lookup columns (Legal Entity, Department, Designation, Reporting Manager...) must match existing records in the system.'],
+    ['Lookup columns (Department, Designation, Reporting Manager...) must match existing records in the system.'],
     [''],
     ['Column', 'Required', 'Type', 'Description', 'Example'],
     ...fields.map((f) => [

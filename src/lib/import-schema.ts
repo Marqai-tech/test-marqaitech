@@ -100,7 +100,8 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('firstName', 'First Name', 'text', 1, null, { aliases: ['fname', 'given name'], example: 'Sneha' }),
     F('middleName', 'Middle Name', 'text', 0),
     F('lastName', 'Last Name', 'text', 1, null, { aliases: ['surname', 'lname', 'family name'], example: 'Reddy' }),
-    F('displayName', 'Alias / Display Name', 'text', 0, null, { aliases: ['display name', 'alias', 'nick name'] }),
+    // BUG_512 — 'Alias / Display Name' removed from the import registry (banned
+    // column: not part of the HR bulk template / export / mapping).
     F('employeeType', 'Employee Type', 'select', 1, 'employeeTypes', { aliases: ['employee category', 'category', 'employment type'] }),
     F('personalEmail', 'Personal Email', 'email', 1, null, { aliases: ['personal mail', 'email personal', 'private email'], example: 'sneha.reddy@gmail.com', desc: 'Invitation & password setup link are sent here.' }),
     // BUG_397 — only fields HR is REQUIRED to enter in Add Employee are
@@ -138,7 +139,9 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('doj', 'Date of Joining', 'date', 1, null, { aliases: ['joining', 'joining date', 'doj', 'start date'], example: '2027-01-05' }),
     F('employmentType', 'Employment Type', 'select', 0, 'employeeTypes', { aliases: ['employment type'] }),
     F('employeeSubtype', 'Employee Subtype', 'select', 0, 'employeeSubtypes'),
-    F('legalEntity', 'Legal Entity', 'select', 1, 'legalEntities', { aliases: ['company', 'entity', 'company name'] }),
+    // BUG_512 — 'Legal Entity' removed from the import registry (banned
+    // column): every imported row lands in the default company resolved on
+    // the server (the importing admin's company, else the tenant's first).
     F('department', 'Department', 'select', 1, 'departments', { aliases: ['dept', 'department name'] }),
     F('subdepartment', 'Subdepartment', 'select', 0, 'subdepartments', { aliases: ['sub department', 'team', 'sub-department'] }),
     F('designation', 'Designation', 'select', 1, 'designations', { aliases: ['role', 'job title', 'position', 'designation title'], desc: 'Must be mapped to the selected Department.' }),
@@ -147,7 +150,9 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('reportingManager', 'Reporting Manager', 'employee', 0, 'employees', { aliases: ['manager', 'reporting to', 'reports to'], example: 'Rohan Kulkarni (MARQ-001)', desc: 'Existing employee — name or Employee ID.' }),
     F('workLocation', 'Work Location / Branch', 'select', 0, 'branches', { aliases: ['location', 'branch', 'office', 'work location'] }),
     F('workMode', 'Work Mode', 'select', 0, 'workModes'),
-    F('employmentStatus', 'Employment Status', 'select', 0, 'employmentStatus', { example: 'Pending Joining' }),
+    // BUG_512 — 'Employment Status' removed from the import registry (banned
+    // column): employee status is derived server-side from Employee
+    // Configuration → Probation & Notice on create.
     F('costCenter', 'Cost Center', 'text', 0),
     F('sourceOfHire', 'Source of Hire', 'text', 0, null, { example: 'Job Portal' }),
   ]),
@@ -433,7 +438,7 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   firstName: { col: 'firstName' },
   middleName: { col: 'middleName' },
   lastName: { col: 'lastName' },
-  displayName: { col: 'displayName' },
+  // BUG_512 — displayName removed from the import registry (banned column).
   personalEmail: { col: 'personalEmail' },
   mobile: { col: 'phone', digitsOnly: true },
   dob: { col: 'dateOfBirth', date: true },
@@ -462,7 +467,8 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   reportingManager: { col: 'reportingManagerId', reference: 'manager' },
   workLocation: { col: 'branchId', reference: 'branch' },
   workMode: { col: 'workMode' },
-  employmentStatus: { col: 'employeeStatus' },
+  // BUG_512 — employmentStatus removed from the import registry (banned
+  // column; the Employee.employeeStatus column is derived server-side).
   costCenter: { col: 'costCenter' },
   sourceOfHire: { col: 'sourceOfHire' },
   noticePeriod: { col: 'noticePeriodDays', number: true },
@@ -552,7 +558,11 @@ export const FORMAT: Record<string, { re: RegExp; exp: string; fix: string; up?:
   passport: { re: /^[A-Z][0-9]{7}$/, exp: '1 letter + 7 digits (N1234567)', fix: 'Enter the passport number as printed', up: true },
   account: { re: /^[0-9]{9,18}$/, exp: '9–18 digits', fix: 'Enter the bank account number without spaces', digits: true },
   mobile: { re: /^(\+91[ -]?)?[0-9]{10}$/, exp: '10-digit mobile (optionally +91)', fix: 'Enter a 10-digit Indian mobile number' },
-  empid: { re: /^[A-Z0-9]{2,10}(-\d{2,6})?$/i, exp: 'Series format from Employee Settings (e.g. MARQ-001)', fix: 'Leave blank to auto-generate from the Employee ID series, or use the configured format' },
+  // BUG_507 — relaxed for legacy IDs: any sane 2–19 character code built from
+  // letters / digits / dot / underscore / dash is accepted for MANUAL ids in
+  // NEW mode (e.g. MARQ-001, RQA001, TECH-078, EMP-MXMXU70J). Blank ids are
+  // auto-generated from the configured series and are never format-checked.
+  empid: { re: /^[A-Z0-9][A-Z0-9._-]{1,18}$/i, exp: '2–19 characters: letters, digits, dot, underscore or dash (e.g. MARQ-001)', fix: 'Leave blank to auto-generate from the Employee ID series, or use the configured format' },
 };
 
 // ─── Date helpers (shared by validate + bulk routes) ────────────────────────

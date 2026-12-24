@@ -5,9 +5,9 @@ import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field,
   Grid, Modal, ProfileAvatar, toast,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
-  useCompanyInfo, useRoles, useLeavePolicies, useCompanies, useShifts,
+  useCompanyInfo, useRoles, useLeavePolicies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
-  useDesignationsByDepartment, apiUrl,
+  useDesignationsByDepartment, useEmployeeMasters, usePlants, apiUrl,
 } from '@/components/emp-ui';
 // Company module parity — Grades derive from designation levels exactly like
 // the Company → Grades page (gradeCode/gradeName from useCompanyData).
@@ -34,11 +34,11 @@ const SUB_TYPES: Record<string, string[]> = {
 // Grades no longer hardcoded — they are derived from the designations the
 // Company module returns (same derivation as Company → Grades: level ≤ 1 →
 // E1 Junior, 2 → E2 Mid, 3 → E3 Senior, ≥ 4 → M1 Manager).
-const COST_CENTRES = ['CC-100 Corporate', 'CC-200 Engineering', 'CC-300 Operations', 'CC-400 Quality', 'CC-500 People & HR'];
+// WP-A masters wiring — Plant, Cost Centre and Contractor come from the
+// tenant's masters (hooks below); the hardcoded dummy lists are removed.
 const EMP_CATEGORIES = ['Staff', 'Management', 'Worker', 'Trainee'];
 const ASSET_OPTS = ['Laptop', 'ID & Access card', 'Mobile', 'SIM card', 'Headset', 'Monitor'];
 const SKILLS = ['Unskilled', 'Semi-skilled', 'Skilled', 'Highly skilled'];
-const CONTRACTORS = ['CTR-001 · Sai Manpower Services', 'CTR-002 · Prime Staffing Pvt Ltd', 'CTR-003 · Shree Labour Contractors'];
 
 // Client-side mirror of employmentTypeLabel() in
 // src/lib/employee-module-rules.ts — the SAME mapping the server uses when it
@@ -62,6 +62,24 @@ function employmentTypeLabel(t?: string | null): string {
   return 'Full-time';
 }
 
+// WP-A masters wiring — the label→value INVERSE of employmentTypeLabel(): the
+// employment_type master stores display names while f.type must keep storing
+// one of the EMPLOYMENT_TYPE_OPTIONS values (the payload contract the server's
+// employmentTypeLabel()/pickSeries understand). Each canonical option maps to
+// its series label ('Permanent', 'Contract', 'Intern'…) — a master name that
+// is not itself canonical resolves through that label back to the canonical
+// option ('Intern' and 'Trainee' share the 'Intern' series label; canonical
+// names are matched by identity first, so 'Trainee' stays 'Trainee').
+const LABEL_TO_EMP_TYPE: Record<string, string> = {};
+for (const t of EMP_TYPES) {
+  const l = employmentTypeLabel(t);
+  if (!LABEL_TO_EMP_TYPE[l]) LABEL_TO_EMP_TYPE[l] = t;
+}
+function empTypeValueFromMaster(name: string): string {
+  if (EMP_TYPES.includes(name)) return name;
+  return LABEL_TO_EMP_TYPE[employmentTypeLabel(name)] || name;
+}
+
 // Heterogeneous form bag (strings, booleans, string arrays) read loosely by this
 // 60-field form — a deliberate `any` record.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -72,21 +90,31 @@ type SeriesInfo = { id?: string; name: string; prefix?: string | null; separator
 type ModuleConfig = { sections?: Record<string, SectionCfg | undefined>; series?: SeriesInfo[]; departments?: { name: string; code?: string | null }[] };
 type NoticeRowInfo = { type?: string; noticeAfter?: number; noticeInProbation?: number; probationMonths?: number };
 type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; invitation: { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; emailError?: string } | null; message: string | null };
+// BUG_503 — one row of the Drafts list (GET /api/employees/drafts).
+type DraftRow = { id: string; name: string; createdBy?: string; createdByName?: string; createdAt?: string; updatedAt?: string };
 // Bug sheet: no dummy/hardcoded defaults for values that come from the
 // company's own configuration modules (policies, shifts, holiday calendars,
 // roles). They start empty and are populated from live configuration; the
 // Notice Period and Confirmation Date follow Settings → Probation & Notice.
 const INIT: FormState = {
-  salutation: '', first: '', middle: '', last: '', suffix: '', alias: '',
-  email: '', mobile: '', doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
-  mgr: '', branch: '', entity: '', plant: '', posting: '', cc: '', category: '',
+  salutation: '', first: '', middle: '', last: '',
+  // BUG_500 — companyEmail is the optional Company Email ID (Basic
+  // Information); loginEmailChoice is the "Send credentials to" radio
+  // ('personal' | 'company'). BUG_495/498 — suffix, alias and the Optional
+  // Details emails are gone from the form.
+  email: '', mobile: '', companyEmail: '', loginEmailChoice: 'personal',
+  doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
+  // BUG_496 — no Company / Legal Entity key: the legal entity comes from the
+  // tenant context and the server resolves the companyId.
+  mgr: '', branch: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
   contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '',
   punch: true, transport: '', bus: false, pickup: '', stay: false, qtr: '', room: '', entry: '', exit: '',
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
-  salaryCalc: true, currency: 'INR — Indian Rupee', payMode: 'Bank Transfer',
-  pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '', salaryEmail: '',
-  workEmail: '',
+  // Payroll Currency — value prefers the master's ISO code ('INR'), falling
+  // back to the display name.
+  salaryCalc: true, currency: 'INR', payMode: 'Bank Transfer',
+  pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '',
   role: '', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
   leave: '', attendance: '', shift: '', holiday: '',
   assets: ['Laptop', 'ID & Access card'],
@@ -97,7 +125,7 @@ const INIT: FormState = {
 // BUG-04/BUG-05: Sub Department, Plant, and Posting At are now OPTIONAL
 // Bug sheet issue 4: Employee Role is mandatory — it must come from the
 // tenant-configured roles (Tenant Management), never a dummy default.
-const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'entity', 'grade', 'skill', 'role'];
+const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'grade', 'skill', 'role'];
 
 // ESS plan: what the employee fills based on type + branch
 // (fallback until Settings > Invite loads — names follow the redesigned
@@ -141,11 +169,15 @@ export default function AddEmployeePage() {
   const router = useRouter();
   const [f, setF] = useState<FormState>(INIT);
   const [tried, setTried] = useState(false);
-  const [showOpt, setShowOpt] = useState(true);
   const [showCfg, setShowCfg] = useState(false);
   const [preview, setPreview] = useState(false);
   const [done, setDone] = useState<DoneState | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // BUG_503 — Save Draft persists to /api/employees/drafts (Setting-table
+  // backed). draftId tracks the draft being edited (null = new draft); the
+  // Drafts panel below lists every saved draft for the tenant.
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<DraftRow[]>([]);
   // BUG-08: dynamic asset list — starts with defaults, can be extended by HR
   const [assetOptions, setAssetOptions] = useState<string[]>(ASSET_OPTS);
   const [newAsset, setNewAsset] = useState('');
@@ -189,7 +221,6 @@ export default function AddEmployeePage() {
   const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const leavePolicies = useLeavePolicies();
-  const companies = useCompanies();
   const shifts = useShifts();
   const holidayCalendars = useHolidayCalendars();
   const attendancePolicies = useAttendancePolicies();
@@ -199,6 +230,94 @@ export default function AddEmployeePage() {
   const { managers, employees: existingEmployees } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
   const { roles, loading: rolesLoading } = useRoles();
+
+  // ─── WP-A masters wiring (endpoint task) — the Employment / Company Mapping
+  // / Payroll dropdowns read the tenant's Employee Configuration masters and
+  // /api/plants; the hardcoded dummy lists (COST_CENTRES, CONTRACTORS,
+  // 'Plant 1 — …', 'INR — Indian Rupee') are removed. ───
+  const employmentTypeMaster = useEmployeeMasters('employment_type');
+  const subTypeMaster = useEmployeeMasters('employee_sub_type');
+  const subDeptMaster = useEmployeeMasters('sub_department');
+  const contractorMaster = useEmployeeMasters('contractor');
+  const costCentreMaster = useEmployeeMasters('cost_center');
+  const currencyMaster = useEmployeeMasters('currency');
+  const { names: plantNames } = usePlants();
+
+  // Employment Type — master names shown as labels; the stored value stays in
+  // the canonical EMPLOYMENT_TYPE_OPTIONS set (payload contract). The current
+  // selection is always appended so existing values/drafts stay visible.
+  const empTypeOptions = useMemo(() => {
+    const names = employmentTypeMaster.names.length ? employmentTypeMaster.names : EMP_TYPES;
+    const opts = names.map(n => ({ value: empTypeValueFromMaster(n), label: n }));
+    if (f.type && !opts.some(o => o.value === f.type)) opts.unshift({ value: f.type, label: f.type });
+    return opts;
+  }, [employmentTypeMaster.names, f.type]);
+
+  // Employee Sub Type — master items whose `extra` matches the selected
+  // employment type label (case-insensitive contains); falls back to the
+  // static SUB_TYPES map when the master is empty or nothing matches.
+  const subTypeOptions = useMemo(() => {
+    let opts: string[] = [];
+    if (subTypeMaster.items.length) {
+      const label = employmentTypeLabel(f.type).toLowerCase();
+      opts = subTypeMaster.items
+        .filter(it => !f.type || (!!it.extra && it.extra.toLowerCase().includes(label)))
+        .map(it => it.name);
+    }
+    if (!opts.length) opts = SUB_TYPES[f.type] || [];
+    if (f.subType && !opts.includes(f.subType)) opts = [f.subType, ...opts];
+    return opts;
+  }, [subTypeMaster.items, f.type, f.subType]);
+
+  // Sub Department — union of the selected department's children
+  // (useSubDepartments) and the sub_department master; the 'General' dummy
+  // fallback is gone, a blank option remains.
+  const subDeptUnion = useMemo(() => {
+    const merged = [...subDeptOptions];
+    for (const n of subDeptMaster.names) if (!merged.includes(n)) merged.push(n);
+    return merged;
+  }, [subDeptOptions, subDeptMaster.names]);
+
+  // Contractor — contractor master first, vendor list as fallback.
+  const contractorOptions = useMemo(() => {
+    const opts = contractorMaster.names.length ? [...contractorMaster.names] : vendors.map(v => v.name);
+    if (f.contractor && !opts.includes(f.contractor)) opts.unshift(f.contractor);
+    return opts;
+  }, [contractorMaster.names, vendors, f.contractor]);
+
+  // Cost Centre — cost_center master (dummy list removed).
+  const costCentreOptions = useMemo(() => {
+    const opts = [...costCentreMaster.names];
+    if (f.cc && !opts.includes(f.cc)) opts.unshift(f.cc);
+    return opts;
+  }, [costCentreMaster.names, f.cc]);
+
+  // Plant — /api/plants (dummy list removed).
+  const plantOptions = useMemo(() => {
+    const opts = [...plantNames];
+    if (f.plant && !opts.includes(f.plant)) opts.unshift(f.plant);
+    return opts;
+  }, [plantNames, f.plant]);
+
+  // Payroll Currency — display the master name, submit the ISO code when the
+  // master provides one (fallback: the name). Existing saved values stay
+  // selectable via the append-current-value rule.
+  const currencyOptions = useMemo(() => {
+    const opts = currencyMaster.items.map(it => ({ value: it.code || it.name, label: it.name }));
+    if (!opts.length) opts.push({ value: 'INR', label: 'INR' });
+    if (f.currency && !opts.some(o => o.value === f.currency)) opts.unshift({ value: f.currency, label: f.currency });
+    return opts;
+  }, [currencyMaster.items, f.currency]);
+
+  // BUG_503 — Drafts list: fetched on mount and after every draft save/
+  // delete/resume-affecting change.
+  const loadDrafts = () => {
+    fetch(apiUrl('/api/employees/drafts'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => setDrafts(Array.isArray(d.drafts) ? d.drafts : []))
+      .catch(() => setDrafts([]));
+  };
+  useEffect(() => { loadDrafts(); }, []);
 
   // ─── Company module parity (Company → Branches / Departments / Designations
   // / Grades): the dropdowns below are fed ONLY by the same APIs those pages
@@ -328,7 +447,10 @@ export default function AddEmployeePage() {
   const missing = RK.filter(k => !String(f[k] || '').trim());
   const bad = (k: string) => tried && !String(f[k] || '').trim();
   const filled = RK.length - missing.length;
-  const valid = !missing.length && emailFmt && !mobileLenErr;
+  // BUG_500 — inline validation: the company email is required when the
+  // credentials go to the company email (blocks submit together with `valid`).
+  const companyEmailMissing = f.loginEmailChoice === 'company' && !String(f.companyEmail || '').trim();
+  const valid = !missing.length && emailFmt && !mobileLenErr && !companyEmailMissing;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -399,7 +521,9 @@ export default function AddEmployeePage() {
     if (f.idMode === 'manual') return f.manualId.trim().toUpperCase();
     const s = matchedSeries;
     if (!s) return ''; // settings not loaded yet → keep the "select inputs" state
-    if (!f.entity || !f.type || (s.includeDepartmentCode && !f.dept)) return '';
+    // BUG_497 — the series is picked by EMPLOYMENT TYPE only (plus the
+    // department code when the series includes it); the Company gate is gone.
+    if (!f.type || (s.includeDepartmentCode && !f.dept)) return '';
     // Continue after the series' last issued number (BUG_343)
     const floor = s.startNumber || 1;
     let seq = (s.lastIssuedNumber != null && s.lastIssuedNumber >= floor) ? s.lastIssuedNumber + 1 : floor;
@@ -419,7 +543,7 @@ export default function AddEmployeePage() {
     let code = parts.join(sep);
     if (s.suffix) code += (code ? sep : '') + s.suffix;
     return code;
-  }, [f.idMode, f.manualId, f.entity, f.type, f.dept, matchedSeries, idDeptCode, idIssuedCodes]);
+  }, [f.idMode, f.manualId, f.type, f.dept, matchedSeries, idDeptCode, idIssuedCodes]);
 
   // Hints: what the series continues from + the last few codes it issued.
   const idFollowHint = useMemo(() => {
@@ -441,7 +565,13 @@ export default function AddEmployeePage() {
     firstName: f.first || 'there',
     lastName: f.last || '',
     employeeId: empId || 'Generated on save',
-    username: f.email || 'personal email',
+    // BUG_500 — the preview mirrors the server username rule:
+    // usernameFormat === 'Employee Code' → the current ID preview (or the
+    // generated-on-send note when manual/blank); otherwise the login email
+    // per the "Send credentials to" choice.
+    username: String(loginCfg?.usernameFormat || '') === 'Employee Code'
+      ? (empId || 'Employee ID (generated on send)')
+      : (f.loginEmailChoice === 'company' ? (String(f.companyEmail || '').trim() || 'company email') : (f.email || 'personal email')),
     tempPassword: '•••••••• (generated on send)',
     onboardingLink: `${origin}/onboarding-portal?token=<secure token>`,
     loginUrl: `${origin}/login`,
@@ -449,25 +579,116 @@ export default function AddEmployeePage() {
     tempValidity: typeof loginCfg?.tempValidity === 'string' ? loginCfg.tempValidity : null,
     completeBy: profileCompletionDueDate(f.dueDays, f.doj)?.label || null,
     sections: inviteSections,
-  }), [companyName, f.first, f.last, f.email, f.dueDays, f.doj, empId, origin, inviteCfg, loginCfg, inviteSections]);
+  }), [companyName, f.first, f.last, f.email, f.companyEmail, f.loginEmailChoice, f.dueDays, f.doj, empId, origin, inviteCfg, loginCfg, inviteSections]);
+
+  // BUG_503 — the serializable draft body: every INIT key (strings, booleans,
+  // string arrays). The profile photo (a separate state, not an INIT key) is
+  // excluded — drafts never carry File/data-URL payloads.
+  const draftPayload = () => {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(INIT)) out[k] = f[k];
+    return out;
+  };
+
+  // BUG_502 — a draft that was saved as a real employee is redundant: clear
+  // the active draft id and DELETE the stored draft (fire-and-forget).
+  const discardActiveDraft = () => {
+    if (!draftId) return;
+    const id = draftId;
+    setDraftId(null);
+    void fetch(apiUrl(`/api/employees/drafts/${id}`), { method: 'DELETE', headers: getAuthHeaders() }).catch(() => {});
+    loadDrafts();
+  };
+
+  // BUG_503 — Resume: merge the stored payload into the form (INIT keys only —
+  // unknown keys from older drafts are dropped), keep the draft id so a later
+  // Save Draft updates the same row, and scroll back to the top.
+  const resumeDraft = async (row: DraftRow) => {
+    try {
+      const res = await fetch(apiUrl(`/api/employees/drafts/${row.id}`), { headers: getAuthHeaders() });
+      const data = await res.json().catch(() => ({}));
+      const payload = data?.draft?.payload as Record<string, unknown> | undefined;
+      if (!res.ok || !payload) {
+        toast(`Could not load draft: ${data.error || res.statusText || 'unknown error'}`, 'red');
+        return;
+      }
+      setF(prev => {
+        const next: FormState = { ...prev };
+        for (const k of Object.keys(INIT)) if (k in payload) next[k] = payload[k];
+        return next;
+      });
+      setDraftId(row.id);
+      setTried(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      toast(`Draft resumed — ${row.name}`, 'blue');
+    } catch (e) {
+      toast(`Could not load draft: ${(e as Error).message}`, 'red');
+    }
+  };
+
+  const deleteDraft = async (id: string) => {
+    try {
+      const res = await fetch(apiUrl(`/api/employees/drafts/${id}`), { method: 'DELETE', headers: getAuthHeaders() });
+      if (!res.ok) {
+        toast('Draft delete failed', 'red');
+        return;
+      }
+      if (draftId === id) setDraftId(null);
+      toast('Draft deleted', 'blue');
+      loadDrafts();
+    } catch {
+      toast('Draft delete failed', 'red');
+    }
+  };
 
   const submit = async (mode: string) => {
-    setTried(true);
-    if (!valid) {
-      toast(missing.length ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending` : 'Enter a valid personal email', 'red');
+    // BUG_503 — Save Draft SKIPS all validation: the draft captures the form
+    // exactly as it stands (mandatory fields may still be missing) and POSTs
+    // to /api/employees/drafts. The old toast-only no-op is gone; the draft id
+    // from the response keeps follow-up saves on the same row.
+    if (mode === 'draft') {
+      setSubmitting(true);
+      try {
+        const res = await fetch(apiUrl('/api/employees/drafts'), {
+          method: 'POST', headers: getAuthHeaders(),
+          body: JSON.stringify({ ...(draftId ? { id: draftId } : {}), payload: draftPayload() }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast(`Draft save failed: ${data.error || res.statusText || 'unknown error'}`, 'red');
+        } else {
+          setDraftId(String(data.id || ''));
+          toast('Draft saved', 'blue');
+          loadDrafts();
+        }
+      } catch (e) {
+        toast(`Draft save failed: ${(e as Error).message}`, 'red');
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
-    if (mode === 'draft') { toast('Saved as draft — no Employee ID generated yet'); return; }
+    setTried(true);
+    if (!valid) {
+      toast(companyEmailMissing
+        ? 'Company email is required when credentials go to the company email'
+        : missing.length
+          ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending`
+          : 'Enter a valid personal email', 'red');
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const officialEmail = f.workEmail || `${f.first.toLowerCase()}.${f.last.toLowerCase()}@${(companyName || 'marqaitech').toLowerCase().replace(/[^a-z]/g, '')}.com`;
-      // BUG-01 fix: Resolve department/designation/branch/company IDs from the selected names
+      // BUG_499 — no fabricated company email: the official email is the
+      // optional Company Email ID when provided, else the personal email
+      // (which is mandatory and server-unique-checked).
+      const officialEmail = String(f.companyEmail || '').trim() || String(f.email || '').trim();
+      // BUG-01 fix: Resolve department/designation/branch IDs from the selected names
       // so the API gets UUIDs directly instead of relying on name resolution.
       const deptObj = deptObjs.find(d => d.name === f.dept);
       const desigObj = desigObjs.find(d => d.title === f.desig);
       const branchObj = branchObjs.find(b => b.name === f.branch);
-      const companyObj = companies.find(c => c.name === f.entity);
       const payload = {
         // DYNAMIC Employee ID assignment (Settings → Employee Code):
         // Auto mode — the SERVER assigns the ID from the series configured for
@@ -483,10 +704,13 @@ export default function AddEmployeePage() {
         firstName: f.first,
         middleName: f.middle,
         lastName: f.last,
-        suffix: f.suffix,
-        alias: f.alias,
+        // BUG_495 — suffix / alias removed from the form and the payload.
         email: officialEmail,
         personalEmail: f.email,
+        // BUG_500 — the credentials-target choice; the optional company email
+        // is sent only when non-empty (the server whitelist may drop it).
+        ...(String(f.companyEmail || '').trim() ? { companyEmail: String(f.companyEmail).trim() } : {}),
+        loginEmailChoice: f.loginEmailChoice === 'company' ? 'company' : 'personal',
         phone: f.mobile,
         dateOfJoining: f.doj,
         employmentType: f.type,
@@ -499,8 +723,8 @@ export default function AddEmployeePage() {
         reportingManager: f.mgr,
         branch: f.branch,
         branchId: branchObj?.id, // BUG-01: send UUID directly
-        company: f.entity,
-        companyId: companyObj?.id, // Send company UUID directly
+        // BUG_496 — Company / Legal Entity removed: the server resolves the
+        // companyId from the tenant scope; nothing is sent here.
         plant: f.plant,
         posting: f.posting,
         costCentre: f.cc,
@@ -548,7 +772,7 @@ export default function AddEmployeePage() {
         edliNumber: f.edli,
         groupMediclaimNo: f.gmc,
         groupPersonalAccidentNo: f.gpa,
-        salaryEmail: f.salaryEmail,
+        // BUG_498 — Optional Details section removed (salaryEmail dropped).
         // Access — the role KEY from the tenant-configured roles (bug sheet
         // issue 4): the backend stores it on the User account as-is.
         role: f.role || undefined,
@@ -574,9 +798,10 @@ export default function AddEmployeePage() {
         // configuration module.
         // Profile photo — saved directly with the new record
         avatar: avatar || null,
-        // Status
-        employeeStatus: 'pending_joining',
-        status: 'active',
+        // BUG_495 — Status is system-controlled: the server defaults
+        // employeeStatus from Settings → Probation & Notice ('probation' /
+        // 'confirmed') and starts lifecycleStatus at 'pending_joining'. The
+        // client sends no status overrides.
       };
       const res = await fetch(apiUrl('/api/employees'), {
         method: 'POST', headers: getAuthHeaders(),
@@ -599,7 +824,10 @@ export default function AddEmployeePage() {
 
       // BUG-20: For 'Save & Add Another', confirm the save before resetting
       if (mode === 'another') {
-        toast(`Employee saved · ${savedEmployeeId}`, 'blue');
+        // BUG_502 — the saved employee makes the active draft redundant:
+        // delete it fire-and-forget, clear the draft id, refresh the list.
+        discardActiveDraft();
+        toast(`Employee saved · ${savedEmployeeId} — now in Employee Management`, 'blue');
         // Reset the form for the next employee
         setF(INIT);
         setTried(false);
@@ -611,6 +839,9 @@ export default function AddEmployeePage() {
         return;
       }
 
+      // BUG_502 — same for the regular create path: a resumed draft that has
+      // now become a real employee is deleted.
+      discardActiveDraft();
       setDone({
         id: savedEmployeeId,
         dbId: savedEmployeeDbId,
@@ -642,10 +873,37 @@ export default function AddEmployeePage() {
 
       {/* Steps banner */}
       <div className="ae-steps">
-        {[['HR creates employee', 'You are here'], ['Employee ID generated', 'Automatic'], ['Invitation sent', 'Personal email'], ['Employee completes profile', 'In ESS'], ['Documents uploaded', 'In ESS'], ['HR verifies', 'Onboarding tracker →'], ['Employee activated', 'HR Head approval']].map(([t, s], i) => (
+        {[['HR creates employee', 'You are here'], ['Employee ID generated', 'Automatic'], ['Invitation sent', 'Personal / company email'], ['Employee completes profile', 'In ESS'], ['Documents uploaded', 'In ESS'], ['HR verifies', 'Onboarding tracker →'], ['Employee activated', 'HR Head approval']].map(([t, s], i) => (
           <div key={t} className={`ae-st ${i === 0 ? 'on' : ''}`}><span>{i + 1}</span><div><b>{t}</b><small>{s}</small></div></div>
         ))}
       </div>
+
+      {/* BUG_503 — Drafts panel: shown when the tenant has saved drafts. Each
+          row can be resumed back into the form or deleted (creator/admin). */}
+      {drafts.length > 0 && (
+        <Card title={<><span className="ae-n o"><Icon name="file" size={12} /></span>Drafts</>}
+          sub={`${drafts.length} saved employee form${drafts.length === 1 ? '' : 's'} — resume or delete. Saving a real employee clears its draft.`}
+          actions={draftId ? <Badge tone="blue">Editing draft {draftId}</Badge> : undefined}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 260, overflowY: 'auto' }}>
+            {drafts.map(d => (
+              <div key={d.id} className="row jb" style={{ border: '1px solid #e5ece8', borderRadius: 10, padding: '10px 12px', alignItems: 'center', gap: 12 }}>
+                <div className="f1" style={{ minWidth: 0 }}>
+                  <b className="sm">{d.name || 'Untitled draft'}</b>
+                  <div className="muted xs" style={{ marginTop: 2 }}>
+                    {d.createdAt ? `Created ${new Date(d.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}` : ''}
+                    {d.createdByName ? ` · by ${d.createdByName}` : ''}
+                    {d.updatedAt && d.updatedAt !== d.createdAt ? ` · updated ${new Date(d.updatedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}` : ''}
+                  </div>
+                </div>
+                <div className="row g8" style={{ flexShrink: 0 }}>
+                  <Btn small variant="ghost" icon="edit" onClick={() => resumeDraft(d)}>Resume</Btn>
+                  <Btn small variant="ghost" icon="trash" onClick={() => deleteDraft(d.id)}>Delete</Btn>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <div className="cols-2-1 ae">
         <div className="stack">
@@ -680,9 +938,9 @@ export default function AddEmployeePage() {
                 <input className={`inp ${bad('last') ? 'err' : ''}`} value={f.last} onChange={ev('last')} placeholder="e.g. Rao" />
                 <Err show={bad('last')}>Last name is required</Err>
               </Field>
-              <Field label="Suffix" hint="Optional · e.g. Jr."><input className="inp" value={f.suffix} onChange={ev('suffix')} maxLength={15} /></Field>
-              <Field label="Alias" hint="Optional · known as"><input className="inp" value={f.alias} onChange={ev('alias')} maxLength={26} /></Field>
-              <Field label="Employee Status" hint="System default"><div className="locked st"><Icon name="clock" size={13} /><span>Pending Joining</span></div></Field>
+              {/* BUG_495 — Suffix, Alias and the Employee Status display are
+                  removed: Employee Status is system-controlled (the server
+                  starts every new record at Pending Joining). */}
               <Field label="Personal Email ID" req span={2}>
                 <input className={`inp ${(bad('email') || (f.email && !emailFmt)) ? 'err' : ''}`} value={f.email} onChange={ev('email')} placeholder="name@gmail.com" />
                 {f.email && !emailFmt && <span className="ferr"><Icon name="alert" size={11} />Enter a valid email format</span>}
@@ -709,6 +967,23 @@ export default function AddEmployeePage() {
                       ? <span className="fok"><Icon name="check" size={11} stroke={3} />Valid 10-digit mobile number</span>
                       : (!f.mobile && <Err show={bad('mobile')}>Mobile number is required for SMS / WhatsApp invites</Err>)}
               </Field>
+              {/* BUG_500 — Send credentials to: Company email / Personal email
+                  (default Personal). The optional Company Email ID input sits
+                  right next to it; it is required (inline error + submit
+                  blocked) when the company choice is selected and left blank. */}
+              <Field label="Send credentials to" hint="Who receives the login username / temp password">
+                <div className="radios">{[['personal', 'Personal email'], ['company', 'Company email']].map(([k, l]) =>
+                  <span key={k} className={`rad ${f.loginEmailChoice === k ? 'on' : ''}`} onClick={() => set('loginEmailChoice')(k)}><i />{l}</span>)}</div>
+              </Field>
+              <Field label="Company Email ID" hint="Optional · used when credentials go to the company email">
+                <input
+                  className={`inp ${companyEmailMissing && tried ? 'err' : ''}`}
+                  value={f.companyEmail}
+                  onChange={ev('companyEmail')}
+                  placeholder="name@company-domain.com"
+                />
+                <Err show={companyEmailMissing && tried}>Company email is required when credentials go to the company email</Err>
+              </Field>
             </Grid>
           </Card>
 
@@ -719,12 +994,20 @@ export default function AddEmployeePage() {
                 <input type="date" className={`inp ${bad('doj') ? 'err' : ''}`} value={f.doj} onChange={ev('doj')} />
                 <Err show={bad('doj')}>Required</Err>
               </Field>
-              <Field label="Employment Type" req>
-                <DD value={f.type} onChange={set('type')} options={EMP_TYPES} err={bad('type')} placeholder="Select type" />
+              <Field label="Employment Type" req hint={employmentTypeMaster.loaded && !employmentTypeMaster.names.length ? 'No employment types configured — add them in Employee Configuration → Masters' : employmentTypeMaster.names.length ? 'From Employee Configuration masters' : undefined}>
+                {/* WP-A masters wiring — master names as labels; the stored
+                    value stays in the canonical EMPLOYMENT_TYPE_OPTIONS set. */}
+                <div className="sel">
+                  <select className={`inp ${bad('type') ? 'err' : ''}`} value={f.type} onChange={ev('type')}>
+                    <option value="" disabled>Select type</option>
+                    {empTypeOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
                 <Err show={bad('type')}>Required</Err>
               </Field>
               <Field label="Employee Sub Type" req hint={f.type ? `Sub types of ${f.type}` : 'Select employment type first'}>
-                <DD value={f.subType} onChange={set('subType')} options={SUB_TYPES[f.type] || []} disabled={!f.type} err={bad('subType')} />
+                <DD value={f.subType} onChange={set('subType')} options={subTypeOptions} disabled={!f.type} err={bad('subType')} />
                 <Err show={bad('subType')}>Required</Err>
               </Field>
               {/* Company module parity — departments come from the same API as
@@ -733,9 +1016,10 @@ export default function AddEmployeePage() {
                 <DD value={f.dept} onChange={set('dept')} options={deptNames} err={bad('dept')} placeholder={deptNames.length ? 'Select department' : 'No departments configured'} />
                 <Err show={bad('dept')}>Required</Err>
               </Field>
-              {/* Sub Department — now loaded from API (child departments) */}
+              {/* Sub Department — union of the department's children and the
+                  sub_department master (no 'General' dummy fallback) */}
               <Field label="Sub Department" hint="Optional · based on department">
-                <DD value={f.subDept} onChange={set('subDept')} options={subDeptOptions.length > 0 ? subDeptOptions : ['General']} disabled={!f.dept} placeholder="Select if applicable" />
+                <DD value={f.subDept} onChange={set('subDept')} options={subDeptUnion} disabled={!f.dept} placeholder="Select if applicable" />
               </Field>
               {/* Company module parity — designations come from the same API as
                   Company → Designations, filtered to the selected department. */}
@@ -767,7 +1051,7 @@ export default function AddEmployeePage() {
             <Grid cols={3}>
               {(f.type === 'Contract' || f.type === 'Casual') && (
                 <Field label="Contractor" req>
-                  <DD value={f.contractor} onChange={set('contractor')} options={vendors.length > 0 ? vendors.map(v => v.name) : CONTRACTORS} err={bad('contractor')} placeholder="Select vendor/contractor" />
+                  <DD value={f.contractor} onChange={set('contractor')} options={contractorOptions} err={bad('contractor')} placeholder="Select vendor/contractor" />
                 </Field>
               )}
               {['Contract', 'Casual', 'Apprentice', 'Consultant'].includes(f.type) && (
@@ -809,16 +1093,14 @@ export default function AddEmployeePage() {
             </Grid>
           </Card>
 
-          {/* 3. Company mapping */}
-          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="HR maps the employee to a company — it drives the Employee ID prefix, payroll entity and statutory registration">
+          {/* 3. Company mapping — BUG_496: Company / Legal Entity removed; the
+              legal entity comes from the tenant context (the server resolves
+              the companyId) and the Employee ID prefix follows the series. */}
+          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="Branch, plant and cost centre drive attendance, payroll and statutory mapping — the legal entity is taken from your company context">
             <Grid cols={3}>
-              {/* BUG-05: Plant is now OPTIONAL */}
-              <Field label="Plant" hint="Optional · defaults to primary plant">
-                <DD value={f.plant} onChange={set('plant')} options={['Plant 1 — Hyderabad (Unit I)', 'Plant 2 — Pune (Unit II)']} placeholder="Select if applicable" />
-              </Field>
-              <Field label="Company / Legal Entity" req hint={!companies.length && !companyName ? 'No companies configured — add them in Company → Companies' : (f.entity ? `ID prefix: ${f.entity.slice(0, 2).toUpperCase()}` : 'No default — HR must select')}>
-                <DD value={f.entity} onChange={set('entity')} options={companies.map(c => c.name)} err={bad('entity')} placeholder={companies.length ? 'Select company' : 'No companies configured'} />
-                <Err show={bad('entity')}>Map the employee to a company</Err>
+              {/* BUG-05: Plant is now OPTIONAL — options from /api/plants */}
+              <Field label="Plant" hint={plantNames.length ? 'Optional · from Company → Plants' : 'Optional · no plants configured'}>
+                <DD value={f.plant} onChange={set('plant')} options={plantOptions} placeholder="Select if applicable" />
               </Field>
               {/* Company module parity — branches come from the same API as
                   Company → Branches; no hardcoded fallback. */}
@@ -826,7 +1108,9 @@ export default function AddEmployeePage() {
                 <DD value={f.branch} onChange={set('branch')} options={branchNames} err={bad('branch')} placeholder={branchNames.length ? 'Select branch' : 'No branches configured'} />
                 <Err show={bad('branch')}>Required</Err>
               </Field>
-              <Field label="Cost Centre" hint="Optional"><DD value={f.cc} onChange={set('cc')} options={COST_CENTRES} placeholder="Select if known" /></Field>
+              <Field label="Cost Centre" hint={costCentreOptions.length ? 'Optional · from Employee Configuration masters' : 'Optional'}>
+                <DD value={f.cc} onChange={set('cc')} options={costCentreOptions} placeholder="Select if known" />
+              </Field>
               {/* BUG-05: Posting At is now OPTIONAL */}
               <Field label="Posting At" hint="Optional · shop / line / office within branch">
                 <input className="inp" value={f.posting} onChange={ev('posting')} maxLength={26} placeholder="e.g. Assembly Line 2" />
@@ -858,7 +1142,7 @@ export default function AddEmployeePage() {
               <div className="idg-wait">
                 <Icon name="info" size={15} />
                 <div><b>ID is generated once these are selected</b>
-                  <div className="idg-need">{[['Company', f.entity], ['Employment type', f.type], ...(matchedSeries?.includeDepartmentCode ? [['Department', f.dept]] : [])].map(([l, v]) =>
+                  <div className="idg-need">{[['Employment type', f.type], ...(matchedSeries?.includeDepartmentCode ? [['Department', f.dept]] : [])].map(([l, v]) =>
                     <span key={l} className={v ? 'ok' : ''}><Icon name={v ? 'check' : 'clock'} size={11} stroke={2.6} />{l}</span>)}</div></div>
               </div>
             ) : f.idMode === 'manual' ? (
@@ -880,16 +1164,9 @@ export default function AddEmployeePage() {
             )}
           </Card>
 
-          {/* Optional */}
-          <Card title={<><span className="ae-n o">+</span>Optional Details</>} sub="Fill only if already available — can be added later"
-            actions={<Btn small variant="ghost" icon={showOpt ? 'down' : 'right'} onClick={() => setShowOpt(!showOpt)}>{showOpt ? 'Hide' : 'Show'}</Btn>}>
-            {showOpt ? <Grid cols={4}>
-              <Field label="Company Email ID" span={2} hint="Leave blank to auto-create firstname.l@marqaitech.com">
-                <input className="inp" value={f.workEmail} onChange={ev('workEmail')} placeholder={f.first ? `${f.first.toLowerCase()}.${(f.last[0] || 'x').toLowerCase()}@marqaitech.com` : 'name@marqaitech.com'} />
-              </Field>
-              <Field label="Salary Email ID" hint="Payslips sent here"><input className="inp" value={f.salaryEmail} onChange={ev('salaryEmail')} placeholder="Defaults to company email" /></Field>
-            </Grid> : <div className="muted xs">Company email and salary email.</div>}
-          </Card>
+          {/* BUG_498 — the whole Optional Details section is removed: the
+              Company Email ID moved into Basic Information (BUG_500) and the
+              Salary Email ID field is gone. */}
 
           {/* 5. Attendance, Transport & Facilities */}
           <Card title={<><span className="ae-n">5</span>Attendance, Transport & Facilities</>} sub="Dependent fields enable only when the parent option is switched on">
@@ -918,7 +1195,16 @@ export default function AddEmployeePage() {
           <Card title={<><span className="ae-n">6</span>Payroll & Company Statutory</>} sub="Company-assigned numbers. PAN, Aadhaar, UAN, bank account are filled by the employee in ESS.">
             <Grid cols={4}>
               <TglF label="Salary Calculate" value={f.salaryCalc} onChange={set('salaryCalc')} on="Include in payroll" off="Excluded" />
-              <Field label="Payroll Currency"><DD value={f.currency} onChange={set('currency')} options={['INR — Indian Rupee', 'AED — UAE Dirham', 'USD — US Dollar']} disabled={!f.salaryCalc} /></Field>
+              <Field label="Payroll Currency" hint={currencyOptions.length ? 'From Employee Configuration masters — the ISO code is saved' : undefined}>
+                {/* WP-A masters wiring — display the master name, submit the
+                    ISO code when the master provides one (fallback: the name). */}
+                <div className="sel">
+                  <select className="inp" value={f.currency} onChange={ev('currency')} disabled={!f.salaryCalc}>
+                    {currencyOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
               <Field label="Payment Mode" hint={f.payMode === 'Bank Transfer' ? 'Employee adds bank details in ESS' : 'Bank section hidden in ESS'}><DD value={f.payMode} onChange={set('payMode')} options={['Bank Transfer', 'Cash', 'Cheque']} disabled={!f.salaryCalc} /></Field>
               <div />
               <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
@@ -1084,7 +1370,6 @@ export default function AddEmployeePage() {
             </div>
             <dl className="mini">
               <dt>Employee ID</dt><dd className="mono">{empId || '—'}</dd>
-              <dt>Company</dt><dd>{f.entity || '—'}</dd>
               <dt>Joining</dt><dd>{f.doj ? new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
               <dt>Type</dt><dd>{f.type || '—'}{f.subType ? ` · ${f.subType}` : ''}</dd>
               <dt>Manager</dt><dd>{mgrName}</dd>
@@ -1169,7 +1454,7 @@ export default function AddEmployeePage() {
               <div className="row g8" style={{ alignItems: 'center' }}>
                 <Icon name={done.invitation.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation.emailSent ? '#16a34a' : '#ef4444' }} />
                 <span className="sm strong">
-                  {done.invitation.emailSent ? 'Invitation email delivered to personal email' : 'Email delivery failed — credentials generated but email not sent'}
+                  {done.invitation.emailSent ? `Invitation email delivered to ${done.email || 'the employee'}` : 'Email delivery failed — credentials generated but email not sent'}
                 </span>
               </div>
               {done.invitation.emailError && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitation.emailError}</div>}

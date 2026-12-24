@@ -376,19 +376,24 @@ export async function allSectionsVerified(prisma: PrismaClient, employeeId: stri
  * Create the activation approval chain for an employee based on the tenant's
  * EmployeeWorkflowConfig (workflowType = 'employee_activation').
  *
- * If no config exists, defaults to a single-tier HR Admin approval.
+ * BUG_513 — no hardcoded fallback: when the tenant has no Active activation
+ * workflow the function returns false and the caller must keep the employee
+ * in its current state and surface the configuration error.
+ *
+ * Returns true when a chain exists (or was created), false when the workflow
+ * is not configured.
  */
 export async function createActivationApprovalChain(
   prisma: PrismaClient,
   employeeId: string,
   tenantId: string
-): Promise<void> {
+): Promise<boolean> {
   // Check for existing chain
   const existing = await prisma.employeeActivationApproval.findMany({
     where: { employeeId },
     take: 1,
   });
-  if (existing.length > 0) return; // already created
+  if (existing.length > 0) return true; // already created
 
   // Load workflow config
   const config = await prisma.employeeWorkflowConfig.findFirst({
@@ -407,13 +412,12 @@ export async function createActivationApprovalChain(
         slaDays: t.slaDays,
       }));
     } catch {
-      // fall through to default
+      // unparseable config — treat as unconfigured
     }
   }
 
-  if (tiers.length === 0) {
-    tiers = [{ approverType: 'hr_admin', slaDays: 2 }];
-  }
+  // BUG_513 — an unconfigured (or empty) workflow creates NO chain.
+  if (tiers.length === 0) return false;
 
   await prisma.employeeActivationApproval.createMany({
     data: tiers.map((t, idx) => ({
@@ -425,6 +429,7 @@ export async function createActivationApprovalChain(
       slaAt: t.slaDays ? new Date(Date.now() + t.slaDays * 24 * 60 * 60 * 1000) : null,
     })),
   });
+  return true;
 }
 
 /**

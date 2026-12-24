@@ -21,6 +21,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { APPROVAL_WORKFLOW_TYPES, loadUserApprovalScopes } from '@/lib/approvalScopes';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 
 function corsHeaders() {
   return {
@@ -38,9 +39,23 @@ const NOT_ADMIN_EDIT = { reason: { not: { startsWith: 'Admin edit via' } } };
 
 type HistoryEntry = { action?: string; userId?: string; actorId?: string; by?: string };
 
+/* BUG_513 — raw-SQL JSONB cells may arrive as strings (driver variance):
+   normalise to an array before any history read. */
+function jsonbArray(v: unknown): unknown[] {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string') {
+    try {
+      const p = JSON.parse(v);
+      return Array.isArray(p) ? p : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function decidedByMe(history: unknown, me: string): boolean {
-  if (!Array.isArray(history)) return false;
-  return history.some((h) => {
+  return jsonbArray(history).some((h) => {
     const e = h as HistoryEntry;
     const acted = ['approved', 'approve', 'rejected', 'reject'].includes(String(e?.action || ''));
     return acted && (e?.userId === me || e?.actorId === me || e?.by === me);
@@ -49,8 +64,7 @@ function decidedByMe(history: unknown, me: string): boolean {
 
 /** 0-based index of the tier a lifecycle record is currently waiting on. */
 function currentTierOf(history: unknown): number {
-  if (!Array.isArray(history)) return 0;
-  return history.filter((h) => ['approved', 'approve'].includes(String((h as HistoryEntry)?.action || ''))).length;
+  return jsonbArray(history).filter((h) => ['approved', 'approve'].includes(String((h as HistoryEntry)?.action || ''))).length;
 }
 
 export async function GET(req: NextRequest) {
@@ -296,6 +310,73 @@ export async function GET(req: NextRequest) {
             };
           })
           .filter(Boolean);
+      } catch { return []; }
+    })();
+
+    // ─── Employee Activation (EmployeeActivationApproval rows, per-tier) ────
+    // BUG_513 — pending tier rows of the employee-activation chain where the
+    // CURRENT tier's resolved audience includes me (or override sees every
+    // pending tier), plus tiers I already decided (Completed tab). The queue
+    // only loads for users assigned to the employee_activation workflow — the
+    // non-approver { allowed: false } semantics above are untouched.
+    payload.activations = await (async () => {
+      if (!isStatic('employee_activation') && !isManager('employee_activation') && !scopes.override) return [];
+      try {
+        const rows = await (db as any).employeeActivationApproval?.findMany({
+          include: {
+            employee: {
+              select: {
+                id: true, firstName: true, lastName: true, employeeId: true, email: true, lifecycleStatus: true,
+                department: { select: { name: true } },
+                designation: { select: { title: true } },
+              },
+            },
+          },
+          orderBy: [{ employeeId: 'asc' }, { tier: 'asc' }],
+          take: 400,
+        }) || [];
+        if (!rows.length) return [];
+        // Group by employee; the CURRENT tier is the lowest tier still pending.
+        const byEmp = new Map<string, any[]>();
+        for (const r of rows) {
+          const list = byEmp.get(r.employeeId) || [];
+          list.push(r);
+          byEmp.set(r.employeeId, list);
+        }
+        const out: any[] = [];
+        for (const [empId, list] of byEmp) {
+          const pend = list.filter((r: any) => r.status === 'pending').sort((a: any, b: any) => a.tier - b.tier);
+          const currentTier = pend.length ? pend[0].tier : null;
+          const chain = [...list]
+            .sort((a: any, b: any) => a.tier - b.tier)
+            .map((r: any) => ({ tier: r.tier, approverName: r.approverName || r.approverType || 'Approver', status: r.status }));
+          for (const r of list) {
+            const isPendingNow = r.status === 'pending' && r.tier === currentTier;
+            const decidedByMeRow = r.status !== 'pending' && r.actorUserId === me;
+            if (!isPendingNow && !decidedByMeRow) continue;
+            if (isPendingNow && !scopes.override) {
+              // I must be in the current tier's resolved audience
+              let inAudience = false;
+              try {
+                const resolved = await resolveTierApprovers(db as unknown as Record<string, unknown>, {
+                  approverType: r.approverType as WorkflowTier['approverType'],
+                  approverUserId: r.approverUserId,
+                  approverName: r.approverName,
+                }, empId);
+                inAudience = (resolved.userIds || []).includes(me);
+              } catch { inAudience = false; }
+              if (!inAudience) continue;
+            }
+            out.push({
+              ...r,
+              employeeName: `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || 'Unknown',
+              employeeCode: r.employee?.employeeId || '—',
+              currentTierIndex: Math.max(0, (currentTier || 1) - 1),
+              chain,
+            });
+          }
+        }
+        return out;
       } catch { return []; }
     })();
 

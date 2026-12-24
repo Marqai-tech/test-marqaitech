@@ -157,7 +157,10 @@ export async function PATCH(request: Request) {
       }
 
       if (action === 'verify_all' && verified.length > 0) {
-        await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
+        const activationError = await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
+        if (activationError) {
+          return NextResponse.json({ error: activationError, code: 'ACTIVATION_WORKFLOW_NOT_CONFIGURED', verified, skipped }, { status: 409 });
+        }
       }
 
       await writeAuditLog(db, {
@@ -206,7 +209,10 @@ export async function PATCH(request: Request) {
 
     // §6.1 — if a section was verified, check if ALL sections are now verified → move to pending_approval
     if (action === 'verify') {
-      await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
+      const activationError = await maybeMoveToApproval(db, employeeId, auth, actor.actorName);
+      if (activationError) {
+        return NextResponse.json({ error: activationError, code: 'ACTIVATION_WORKFLOW_NOT_CONFIGURED' }, { status: 409 });
+      }
     }
 
     await writeAuditLog(db, {
@@ -242,18 +248,26 @@ function skipReason(status: string): string {
   }
 }
 
-/** §6.1 — every employee section verified → create the approval chain + move to pending_approval. */
+/** §6.1 — every employee section verified → create the approval chain + move to pending_approval.
+  * BUG_513 — when the activation workflow is not configured the employee STAYS
+  * in its current state and the caller surfaces the error; returns the error
+  * message or null on success. */
 async function maybeMoveToApproval(
   db: Awaited<ReturnType<typeof getDb>>,
   employeeId: string,
   auth: { userId: string; tenantId: string | null },
   actorName: string | null,
-): Promise<void> {
+): Promise<string | null> {
   const allVerified = await allSectionsVerified(db, employeeId);
-  if (!allVerified) return;
-  // Create the activation approval chain + transition to pending_approval
+  if (!allVerified) return null;
+  // Create the activation approval chain + transition to pending_approval.
+  // BUG_513 — no chain is created when the workflow is unconfigured; the
+  // employee must not move to pending_approval without an approver audience.
   if (auth.tenantId) {
-    await createActivationApprovalChain(db, employeeId, auth.tenantId);
+    const created = await createActivationApprovalChain(db, employeeId, auth.tenantId);
+    if (!created) {
+      return 'Activation workflow is not configured - set it up in Approval Workflow Settings';
+    }
   }
   try {
     await transitionLifecycle(db, employeeId, 'pending_approval', {
@@ -264,6 +278,7 @@ async function maybeMoveToApproval(
   } catch {
     // Non-fatal
   }
+  return null;
 }
 
 type AuthInfo = Awaited<ReturnType<typeof getAuthInfo>>;

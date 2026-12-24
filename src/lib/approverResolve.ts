@@ -13,7 +13,7 @@
  */
 import { getAuthInfo } from '@/lib/companyScope';
 
-export type ApproverType = 'reporting_manager' | 'hr_admin' | 'tenant_admin' | 'ceo' | 'specific_user' | 'specific_employee' | 'finance';
+export type ApproverType = 'reporting_manager' | 'hr_admin' | 'hr_head' | 'tenant_admin' | 'ceo' | 'specific_user' | 'specific_employee' | 'finance';
 
 export interface WorkflowTier {
   approverType: ApproverType;
@@ -75,6 +75,7 @@ export const PROBATION_RULE_SEED = {
 export const APPROVER_TYPE_LABELS: Record<ApproverType, string> = {
   reporting_manager: 'Reporting Manager',
   hr_admin: 'HR Admin',
+  hr_head: 'HR Head',
   tenant_admin: 'MD / Tenant Admin',
   ceo: 'CEO',
   specific_user: 'Specific User',
@@ -172,10 +173,12 @@ export async function resolveTierApprovers(
         const mgr = await db.employee.findUnique({ where: { id: emp.reportingManagerId }, select: { userId: true } });
         if (mgr?.userId) userIds.add(mgr.userId);
       }
-    } else if (tier.approverType === 'hr_admin') {
-      // tenant_admin included: on tenants where the HR lead holds the
-      // tenant_admin role (e.g. MarqAI — hr@gmail.com), HR-tier alerts
-      // must reach them, not only literal hr_admin accounts.
+    } else if (tier.approverType === 'hr_admin' || tier.approverType === 'hr_head') {
+      // hr_head is a legacy alias of hr_admin (BUG_513 — stored configs that
+      // used 'HR Head' kept resolving to an empty audience). Both share the
+      // same role audience; tenant_admin included: on tenants where the HR
+      // lead holds the tenant_admin role (e.g. MarqAI — hr@gmail.com), HR-tier
+      // alerts must reach them, not only literal hr_admin accounts.
       const admins = await db.user.findMany({
         where: { role: { in: ['admin', 'hr_admin', 'company_hr_admin', 'tenant_admin', 'ceo'] }, status: 'active' },
         select: { id: true },

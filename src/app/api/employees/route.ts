@@ -463,31 +463,15 @@ export async function GET(request: Request) {
         };
       }
 
-      // ─── Company scope filter ───
-      // resolveCompanyScope already reads ?companyId= from the URL for admins
-      // and enforces own-company for non-admins. scopeResult.companyId is:
-      //   - A specific ID when an admin selected a company in CompanySwitcher,
-      //     or when a non-admin is scoped to their own company.
-      //   - null when an admin has no company selected (sees all).
-      // FALLBACK: If resolveCompanyScope failed (returned null), use queryCompanyId
-      // from the URL params directly so the company filter still works.
-      const effectiveCompanyIdFilter = scopeResult?.companyId || queryCompanyId;
-      if (effectiveCompanyIdFilter) {
-        // Validate the company exists in THIS database before filtering.
-        // A stale companyId (e.g., persisted in localStorage from another DB,
-        // a deleted company, or a super-admin cross-tenant selection) used to
-        // silently produce an empty list — the classic "employees disappeared"
-        // confusion. If the company doesn't exist here, ignore the filter.
-        const companyExists = await queryDb.company.findUnique({
-          where: { id: effectiveCompanyIdFilter },
-          select: { id: true },
-        }).catch(() => null);
-        if (companyExists) {
-          where.companyId = effectiveCompanyIdFilter;
-        } else {
-          console.warn(`[Employees GET] Ignoring stale/unknown companyId filter: ${effectiveCompanyIdFilter}`);
-        }
-      }
+      // ─── BUG_515 — employee list is ALWAYS tenant-wide ───
+      // The old per-company filter (resolveCompanyScope / ?companyId= with a
+      // stale-company guard) silently hid employees whenever a company was
+      // selected in the switcher or a stale companyId lingered in the URL.
+      // The Employee List no longer carries the Company column or banner, so
+      // the list must return every employee of the tenant — no companyId
+      // where-condition is applied here. Department / status / type filters
+      // above are untouched. (POST still resolves a company for record
+      // creation; resolveCompanyScope keeps its other uses.)
 
       // ─── Tenant scope filter (super_admin only) ───
       // For super_admin with no companyId selected, allow narrowing to a
@@ -901,13 +885,30 @@ export async function POST(request: Request) {
     const resolvedDesignationId = await resolveByName(designationName, body.designationId, 'designation');
     const resolvedBranchId = await resolveByName(branchName, body.branchId, 'branch');
 
-    // Also try to resolve companyId from company name
-    let resolvedCompanyId = body.companyId;
-    if (!resolvedCompanyId && companyName) {
+    // ─── BUG_496 — Company / Legal Entity is no longer an Add Employee field ───
+    // The form no longer sends body.company / body.companyId (the field was
+    // removed — the legal entity comes from the tenant context). Ignore both:
+    // resolve the company from the request scope (CompanySwitcher selection →
+    // resolveCompanyScope, or the caller's own company for non-admins) and
+    // fall back to the first active company of the tenant — the same
+    // "first available company" fallback the auto-created-department path
+    // below uses. EmployeeCompanyMapping below keeps receiving this resolved
+    // company (harmless, other code reads mappings).
+    let resolvedCompanyId: string | undefined;
+    try {
+      const postScope = await resolveCompanyScope(request).catch(() => null);
+      resolvedCompanyId = postScope?.companyId || undefined;
+    } catch { /* fall through to the tenant default */ }
+    if (!resolvedCompanyId) {
       try {
-        const co = await db.company.findFirst({ where: { OR: [{ name: companyName }, { legalName: companyName }] }, select: { id: true } });
-        resolvedCompanyId = co?.id;
-      } catch { /* leave undefined */ }
+        const firstCo = await db.company.findFirst({ where: { status: 'active' }, select: { id: true } });
+        resolvedCompanyId = firstCo?.id;
+      } catch {
+        try {
+          const anyCo = await db.company.findFirst({ select: { id: true } });
+          resolvedCompanyId = anyCo?.id;
+        } catch { /* leave undefined */ }
+      }
     }
 
     // BUG-01 fix: If name resolution failed, try case-insensitive matching,
@@ -1173,6 +1174,12 @@ export async function POST(request: Request) {
       lastName,
       email,
       personalEmail,
+      // BUG_499/500 — the optional Company Email ID field and the "Send
+      // credentials to" radio. The server NEVER fabricates an official email:
+      // when no company email is provided the official column falls back to
+      // the personal email (mandatory + unique-checked below).
+      companyEmail,
+      loginEmailChoice: loginEmailChoiceRaw,
       phone,
       departmentId,
       designationId,
@@ -1225,14 +1232,32 @@ export async function POST(request: Request) {
       salaryStructureId,
     } = body;
 
-    if (!firstName || !lastName || !email || !departmentId || !designationId) {
+    // ─── BUG_499/500 — official + login email resolution ───
+    // providedOfficialEmail: a REAL company-provided email (empty when the
+    // form left the field blank — never fabricated). officialEmail: what the
+    // Employee.email (official) column stores — the provided company email,
+    // else the personal email (which is mandatory and unique-checked below).
+    const providedOfficialEmail = typeof email === 'string' ? email.trim() : '';
+    const providedCompanyEmail = typeof companyEmail === 'string' ? companyEmail.trim() : '';
+    const personalEmailNorm = typeof personalEmail === 'string' ? personalEmail.trim() : '';
+    const officialEmail = providedOfficialEmail || personalEmailNorm;
+    // Login email follows the "Send credentials to" choice — 'company' sends
+    // to the company email (falling back to personal when missing, matching
+    // the client-side inline validation); 'personal' sends to the personal
+    // email (falling back to the company/official one).
+    const loginEmailChoice: 'company' | 'personal' = loginEmailChoiceRaw === 'company' && !!providedCompanyEmail ? 'company' : 'personal';
+    const loginEmail = loginEmailChoice === 'company'
+      ? (providedCompanyEmail || personalEmailNorm)
+      : (personalEmailNorm || providedCompanyEmail || providedOfficialEmail);
+
+    if (!firstName || !lastName || !officialEmail || !departmentId || !designationId) {
       // Build specific list of missing fields for user-friendly error
       // (Employee ID is NOT listed: Auto-mode creates have none yet — it is
       // generated from the series after validation, BUG_432.)
       const missingFields: string[] = [];
       if (!firstName) missingFields.push('First Name');
       if (!lastName) missingFields.push('Last Name');
-      if (!email) missingFields.push('Email');
+      if (!officialEmail) missingFields.push('Email');
       if (!departmentId) missingFields.push('Department');
       if (!designationId) missingFields.push('Designation');
       return NextResponse.json(
@@ -1295,16 +1320,20 @@ export async function POST(request: Request) {
         );
       }
     }
-    if (email && typeof email === 'string') {
+    // BUG_499 — validateOfficialEmail runs ONLY when a real (company-provided)
+    // email was sent; when the official column falls back to the personal
+    // email there is nothing official to validate. The duplicate check stays
+    // for provided values only (the personal fallback is unique-checked above).
+    if (providedOfficialEmail) {
       // Validate email format AND ensure it's an official email (not personal)
-      const emailResult = validateOfficialEmail(email);
+      const emailResult = validateOfficialEmail(providedOfficialEmail);
       if (!emailResult.valid) {
         return NextResponse.json({ error: emailResult.error }, { status: 400, headers: corsHeaders() });
       }
       // BUG_432 — duplicate-email check runs BEFORE the Employee ID is generated
       // (further below), so a rejected create never burns a series number.
       const existingEmail = await db.employee.findFirst({
-        where: { email },
+        where: { email: providedOfficialEmail },
         select: { id: true },
       });
       if (existingEmail) {
@@ -1550,7 +1579,9 @@ export async function POST(request: Request) {
         employeeId,
         firstName,
         lastName,
-        email,
+        // BUG_499 — the official column stores the provided company email, or
+        // falls back to the personal email; no fabricated domain ever lands here.
+        email: officialEmail || null,
         personalEmail: personalEmail || null,
         phone: phone || null,
         departmentId: departmentId,
@@ -1817,6 +1848,9 @@ export async function POST(request: Request) {
           essLoginAccess: body.essLoginAccess !== false,
           profileCompletionDue: String(body.profileCompletionDue || ''),
           employeeId: employee.employeeId,
+          // BUG_500 — the "Send credentials to" choice travels with the prefs
+          // (login/credentials routes read it back via the prefs getter).
+          loginEmailChoice,
         });
       }
 
@@ -2029,8 +2063,17 @@ export async function POST(request: Request) {
           // ─── BUG-09: Generate secure login credentials ───
           // Module-level generateRandomPassword() issues the temporary password.
 
-          // Username = personal email (or official email if no personal email)
-          const username = personalEmail || email || '';
+          // ─── BUG_500 — username decision (shared rule, mirrored by the
+          // invite/credentials routes): Settings → Login Credentials →
+          // usernameFormat === 'Employee Code' → the generated employee ID is
+          // the username (login by Employee ID already works via the auth
+          // employeeId path); otherwise the login email (per the "Send
+          // credentials to" choice). The User.email column MUST stay an email,
+          // so the account is always created with the loginEmail — when the
+          // username is the employee code, login with the code resolves via
+          // employeeId lookup.
+          const usernameFormat = String(empRules?.loginCredentials?.usernameFormat || '');
+          const username = usernameFormat === 'Employee Code' ? employeeId : loginEmail;
           const tempPassword = generateRandomPassword();
           const hashedPwd = await hashPasswordFast(tempPassword);
 
@@ -2055,8 +2098,10 @@ export async function POST(request: Request) {
               if (!tenantRow) userTenantId = null;
             }
 
-            // Check if user already exists with this email
-            const existingUser = await db.user.findUnique({ where: { email: username } });
+            // Check if user already exists with this email — the account is
+            // keyed by the LOGIN email (not the username, which may be the
+            // employee code when usernameFormat = 'Employee Code').
+            const existingUser = await db.user.findUnique({ where: { email: loginEmail } });
             if (existingUser) {
               // Update password + reactivate. BUG_352: a temporary password
               // must be changed at first login before the app is usable.
@@ -2070,7 +2115,10 @@ export async function POST(request: Request) {
               // selection (destructued from body); default to 'employee'.
               const newUser = await db.user.create({
                 data: {
-                  email: username,
+                  // BUG_500 — User.email stays an email (loginEmail). When the
+                  // username is the employee code, the code still logs in via
+                  // the auth employeeId path.
+                  email: loginEmail,
                   password: hashedPwd,
                   name: `${firstName} ${lastName}`,
                   role: role || 'employee',
@@ -2112,7 +2160,9 @@ export async function POST(request: Request) {
             sentById: decodedUserId,
             sentByName: decodedEmail || null,
             expiryDays: credentialExpiryDays,
-            emailTarget: personalEmail || email || undefined,
+            // BUG_500 — the invitation targets the login email (Send
+            // credentials to: Company email / Personal email).
+            emailTarget: loginEmail || undefined,
           });
 
           // Bug sheet issue 6 — mark the invitation according to the exact
@@ -2174,7 +2224,11 @@ export async function POST(request: Request) {
               const origin = new URL(request.url).origin;
               const loginUrl = `${origin}/login`;
               const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
-              const tenantName = companyName || '3Boxes HRMS';
+              const tenantName = companyName
+                || (decodedTenantId
+                  ? (await db.tenant.findUnique({ where: { id: decodedTenantId }, select: { name: true } }).catch(() => null))?.name || ''
+                  : '')
+                || '3Boxes HRMS';
 
               const { buildInvitationEmailHtml, INVITATION_EMAIL_SUBJECT } = await import('@/lib/invitation-email');
               // BUG_401 — the joiner is told by when to complete the profile
@@ -2201,7 +2255,7 @@ export async function POST(request: Request) {
               try {
                 const { sendEmail } = await import('@/lib/email');
                 const result = await sendEmail({
-                  to: personalEmail || email,
+                  to: loginEmail,
                   subject: inviteSubject,
                   html: emailHtml,
                 });
@@ -2228,7 +2282,7 @@ export async function POST(request: Request) {
                   try {
                     const { sendTenantEmail } = await import('@/lib/notification-channels');
                     const alt = await sendTenantEmail(db, decodedTenantId || '', {
-                      to: personalEmail || email,
+                      to: loginEmail,
                       subject: inviteSubject,
                       html: emailHtml,
                     });
@@ -2245,7 +2299,7 @@ export async function POST(request: Request) {
                   try {
                     const { sendTenantEmail } = await import('@/lib/notification-channels');
                     const alt = await sendTenantEmail(db, decodedTenantId || '', {
-                      to: personalEmail || email,
+                      to: loginEmail,
                       subject: inviteSubject,
                       html: emailHtml,
                     });
@@ -2260,7 +2314,7 @@ export async function POST(request: Request) {
                 try {
                   const { sendTenantEmail } = await import('@/lib/notification-channels');
                   const result = await sendTenantEmail(db, decodedTenantId || '', {
-                    to: personalEmail || email,
+                    to: loginEmail,
                     subject: inviteSubject,
                     html: emailHtml,
                   });
@@ -2296,7 +2350,7 @@ export async function POST(request: Request) {
             userId: decodedUserId,
             action: 'EMPLOYEE_INVITATION_SENT',
             module: 'employees',
-            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${personalEmail || email}${emailSent ? ' (email delivered)' : emailError ? ` (email failed: ${emailError})` : ''}`,
+            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${loginEmail}${emailSent ? ' (email delivered)' : emailError ? ` (email failed: ${emailError})` : ''}`,
             targetEmployeeId: employee.id,
             reason: `Expires at ${expiresAt.toISOString()}`,
           });

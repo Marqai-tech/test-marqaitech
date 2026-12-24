@@ -36,8 +36,15 @@ export async function POST(request: Request) {
     // Expiry comes from the Invite screen (Settings → Invite → expiryDays)
     // unless the caller explicitly overrides it.
     const tenantId = (auth as { tenantId?: string }).tenantId || null;
+    // BUG_504/501 — the resend mirrors the original send: the Username row
+    // follows the Login Credentials "Username Format" and the email carries the
+    // same invite sections (and complete-by date) the joiner got at first send.
+    let usernameFormat = 'Employee Code'; // DEFAULT_LOGIN_CREDENTIALS.usernameFormat
+    let inviteSections: string[] | null = null;
     if (tenantId) {
       const rules = await getEmpModuleRules(db, tenantId);
+      usernameFormat = String(rules.loginCredentials?.usernameFormat || 'Employee Code');
+      inviteSections = Array.isArray(rules.invite?.sections) ? rules.invite.sections : null;
       const deny = empDenyReason(rules, String(auth.role ?? ''), 'Employee Profile', 'Create');
       if (deny) return NextResponse.json({ error: deny }, { status: 403 });
     }
@@ -47,11 +54,42 @@ export async function POST(request: Request) {
 
     const employee = await db.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, lifecycleStatus: true },
+      select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, lifecycleStatus: true, dateOfJoining: true },
     });
     if (!employee) {
       return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
     }
+
+    // BUG_504 — the recipient honours the per-employee loginEmailChoice pref
+    // saved by Add Employee ('personal' | 'company'): an explicit emailTarget
+    // from the caller always wins, the saved pref decides next, and the old
+    // personal-first fallback applies when no pref was saved. The prefs getter
+    // is optional-safe — it may not carry the key yet (parallel Add-Employee
+    // rollout), in which case the fallback below stays personal-first.
+    let loginEmailChoice: 'personal' | 'company' | null = null;
+    // BUG_401 parity — "Complete your profile by" repeats on a resend so the
+    // email is identical to the original send / Add-Employee preview.
+    let completeByLabel: string | null = null;
+    try {
+      const { loadEmployeeCreationPrefs, profileCompletionDueDate } = await import('@/lib/employee-creation-prefs');
+      const prefs = await loadEmployeeCreationPrefs(db, employeeId);
+      const choice = (prefs as { loginEmailChoice?: string } | null | undefined)?.loginEmailChoice;
+      loginEmailChoice = choice === 'company' ? 'company' : choice === 'personal' ? 'personal' : null;
+      if (prefs?.profileCompletionDue) {
+        completeByLabel = profileCompletionDueDate(prefs.profileCompletionDue, employee.dateOfJoining)?.label || null;
+      }
+    } catch { /* prefs are optional — fallbacks apply */ }
+    const emailTargetResolved = emailTarget
+      || (loginEmailChoice === 'company'
+        ? (employee.email || employee.personalEmail || '')
+        : (employee.personalEmail || employee.email || ''));
+
+    // BUG_504 — the Username row follows the configured format: 'Employee Code'
+    // shows the joiner's employee code (the login route accepts the Employee ID
+    // as a username); otherwise the login email is the username.
+    const username = usernameFormat === 'Employee Code' && employee.employeeId
+      ? employee.employeeId
+      : emailTargetResolved;
 
     // ─── Invitation lifecycle (BUG_483) ───
     // The lifecycle transition previously ran BEFORE the email was even sent
@@ -66,7 +104,7 @@ export async function POST(request: Request) {
       sentById: auth.userId,
       sentByName: actorName || auth.email || null,
       expiryDays: inviteExpiry,
-      emailTarget: emailTarget || employee.personalEmail || employee.email || undefined,
+      emailTarget: emailTargetResolved || undefined,
     });
 
     // Mark invitation as sent
@@ -81,7 +119,6 @@ export async function POST(request: Request) {
     // existed), so HR's "Resend Invitation" silently delivered nothing. It now
     // actually dispatches the invitation email through the same provider chain
     // as the Add Employee flow and records an honest delivery result.
-    const emailTargetResolved = emailTarget || employee.personalEmail || employee.email || '';
     let emailSent = false;
     let emailError: string | undefined;
     const origin = new URL(request.url).origin;
@@ -103,13 +140,15 @@ export async function POST(request: Request) {
           firstName: employee.firstName,
           lastName: employee.lastName,
           employeeId: employee.employeeId,
-          username: emailTargetResolved,
+          username, // BUG_504 — employee code or login email per Username Format
           // No tempPassword here — the temporary credentials were shared once
           // (Add Employee "Send now") and are never re-emailed. The joiner gets
           // the onboarding link + login URL and can use "Forgot Password".
           onboardingLink,
           loginUrl,
           credentialExpiryDays: inviteExpiry,
+          sections: inviteSections, // BUG_501 — same sections as the original send
+          completeBy: completeByLabel, // BUG_501 — same complete-by as the original send
         });
         const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
 
@@ -147,10 +186,12 @@ export async function POST(request: Request) {
                 firstName: employee.firstName,
                 lastName: employee.lastName,
                 employeeId: employee.employeeId,
-                username: emailTargetResolved,
+                username,
                 onboardingLink,
                 loginUrl,
                 credentialExpiryDays: inviteExpiry,
+                sections: inviteSections,
+                completeBy: completeByLabel,
               }),
             });
             const altSandbox = Boolean(alt.usedFallbackFrom);
@@ -265,6 +306,9 @@ export async function POST(request: Request) {
       expiresAt,
       onboardingLink,
       emailTarget: emailTargetResolved,
+      // BUG_504 — username per the Login Credentials "Username Format" so the
+      // UI can show HR the same username the joiner sees in the email.
+      username,
       emailSent,
       ...(emailError ? { emailError } : {}),
       message: emailSent

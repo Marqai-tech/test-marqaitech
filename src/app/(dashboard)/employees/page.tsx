@@ -143,7 +143,8 @@ interface RowMeta {
   _statusRaw: string;
   _email: string;
   // BUG_452 — extra HR-entered columns for the column selector
-  _company: string;
+  // BUG_515 — the Company / Legal Entity column was removed: the tenant-wide
+  // list always renders every tenant employee regardless of company mappings.
   _grade: string;
   _statusLabel: string;
   _phone: string;
@@ -167,7 +168,7 @@ type ListRow = EmpRow & RowMeta;
 // part of the /api/employees payload, so they cannot be offered here.)
 type ExtraCol = { key: string; label: string; get: (r: ListRow) => string };
 const EXTRA_LIST_COLS: ExtraCol[] = [
-  { key: 'company', label: 'Company / Legal Entity', get: (r) => r._company },
+  // BUG_515 — 'company' removed from the selectable columns
   { key: 'grade', label: 'Grade', get: (r) => r._grade },
   { key: 'workEmail', label: 'Work Email', get: (r) => r._email || '—' },
   { key: 'status', label: 'Status (activation)', get: (r) => r._statusLabel },
@@ -248,15 +249,6 @@ function fmtManager(e: EmpRow): string {
 function fmtEmpType(e: EmpRow): string {
   const t = str(e.employeeType) || str(e.type);
   return EMPLOYEE_TYPE_LABELS[t] || (t ? titleCase(t) : '—');
-}
-
-/** Primary legal-entity name (company relation or the first primary mapping). */
-function fmtCompany(e: EmpRow): string {
-  const fromRel = str(pick(e, 'company', 'name'));
-  if (fromRel) return fromRel;
-  const maps = Array.isArray(e.companyMappings) ? (e.companyMappings as Record<string, unknown>[]) : [];
-  const primary = maps.find((m) => m.isPrimary) || maps[0] || {};
-  return str(pick(primary, 'company', 'name')) || '—';
 }
 
 /**
@@ -436,30 +428,6 @@ export default function EmployeeListPage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  // Company switcher context (same localStorage source the shared apiUrl()
-  // helper uses to append &companyId= to every API call). When a company is
-  // selected, the list API silently narrows to it — new joiners created
-  // without/under another legal entity then "disappear" from this page.
-  const [companyCtxActive, setCompanyCtxActive] = useState(false);
-  const [companyCtxLabel, setCompanyCtxLabel] = useState('');
-  useEffect(() => {
-    // localStorage is client-only; read after mount in a frame callback so no
-    // state is set synchronously inside the effect body.
-    const frame = requestAnimationFrame(() => {
-      try {
-        const st = JSON.parse(localStorage.getItem('tb_company_ctx_v3') || '{}')?.state;
-        if (st?.selectedCompanyId) {
-          setCompanyCtxLabel(st.selectedCompanyName || '');
-          setCompanyCtxActive(true);
-          return;
-        }
-      } catch { /* ignore malformed context */ }
-      setCompanyCtxLabel('');
-      setCompanyCtxActive(false);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
   // Fetch the FULL list by paging through the API. The endpoint caps each
   // response at 100 rows even when a bigger `limit` is requested (a silent
   // cap that made every employee past row 100 disappear from this page —
@@ -514,7 +482,7 @@ export default function EmployeeListPage() {
         _statusRaw: str(e.status).toLowerCase(),
         _email: str(e.email) || str(e.officialEmail),
         // BUG_452 — extra HR-entered columns for the column selector
-        _company: fmtCompany(e),
+        // BUG_515 — company column removed (tenant-wide list)
         _grade: str(e.grade) || '—',
         // BUG_474 — lifecycle-derived, see activationStatusLabel().
         _statusLabel: activationStatusLabel(deriveLifecycle(e)),
@@ -568,7 +536,9 @@ export default function EmployeeListPage() {
   // BUG_452 — column selector (EXTRA_LIST_COLS above). Persisted in localStorage
   // so HR keeps their view between visits.
   const [extraCols, setExtraCols] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem('emp_list_cols') || '["company"]'); } catch { return ['company']; }
+    // BUG_515 — the company column is gone; persisted selections that still
+    // name it are ignored by the filter below (no 'company' key exists).
+    try { return JSON.parse(localStorage.getItem('emp_list_cols') || '[]'); } catch { return []; }
   });
   useEffect(() => { try { localStorage.setItem('emp_list_cols', JSON.stringify(extraCols)); } catch { /* ignore */ } }, [extraCols]);
   const toggleCol = (k: string) => setExtraCols((c) => (c.includes(k) ? c.filter((x) => x !== k) : [...c, k]));
@@ -653,21 +623,8 @@ export default function EmployeeListPage() {
         ))}
       </div>
 
-      {/* Company-context hint — when a company is selected in the switcher the
-          list API silently narrows to that company, which looks like "the new
-          joiner disappeared from the employee list". Surface it so HR can
-          clear the selection instead of hunting for the record. */}
-      {companyCtxActive && (
-        <div className="info-b" style={{ marginBottom: 14 }}>
-          <Icon name="info" size={15} />
-          <div>
-            Showing employees for the selected company context
-            {companyCtxLabel ? <> (<b>{companyCtxLabel}</b>)</> : null}. If a newly approved joiner is
-            missing here, clear the company selection in the top company switcher —
-            joiners created without a legal entity (or under another entity) are hidden by this filter.
-          </div>
-        </div>
-      )}
+      {/* BUG_515 — company-context banner removed: the tenant-wide list always
+          renders every tenant employee regardless of the company switcher. */}
 
       <Card pad={false}>
         {/* Filters toolbar */}

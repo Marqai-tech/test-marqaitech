@@ -28,10 +28,20 @@ async function ensureTransferSchema(db: any) {
     // Promotion with transfer — full promotion payload (grade, CTC, reason,
     // letter/notification flags) stored on the request row.
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "promotionDetails" JSONB`,
+    // BUG_513 — snapshot of the configured approval chain on the row
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
     `CREATE INDEX IF NOT EXISTS "Transfer_employee_pending_idx" ON "Transfer"("employeeId", "status")`,
   ];
   for (const sql of statements) { try { await db.$executeRawUnsafe(sql); } catch { /* older databases are upgraded lazily */ } }
 }
+
+/* BUG_513 — tolerate JSONB cells that arrive as strings (raw driver variance);
+   returns the parsed array or null (mirrors the termination route's pj). */
+const pjT = (v: unknown): unknown[] | null => {
+  if (Array.isArray(v)) return v;
+  if (typeof v !== 'string') return null;
+  try { const p = JSON.parse(v); return Array.isArray(p) ? p : null; } catch { return null; }
+};
 
 async function notifyTransfer(db: any, tenantId: string, userId: string | null, email: string | null, title: string, message: string, link = '/employees/transfer') {
   const withTimeout = <T>(promise: Promise<T>, fallback: T) => Promise.race([
@@ -319,6 +329,18 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'An active transfer request is already pending for this employee.' }, { status: 409, headers: corsHeaders() });
     }
 
+    // ─── BUG_513 — honest workflow gate (no auto-seed): a regular transfer
+    // needs an Active Transfer workflow in Employees > Approval Config.
+    // Promotions are applied by HR on submission and skip the approval chain.
+    const wfTenantId = String(rulesTenantId || '');
+    const wfTiersStart = isPromotion
+      ? []
+      : (wfTenantId ? await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, wfTenantId, 'transfer').catch(() => null) : null);
+    if (!isPromotion && (!wfTiersStart || !wfTiersStart.length)) {
+      return NextResponse.json({ error: 'Transfer workflow is not configured - set it up in Approval Workflow Settings' }, { status: 409, headers: corsHeaders() });
+    }
+    const tierList: WorkflowTier[] = (wfTiersStart || []) as WorkflowTier[];
+
     const transferId = `trf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const submittedById = decoded.userId as string;
     const now = new Date();
@@ -366,6 +388,10 @@ export async function POST(request: Request) {
         pushParam(JSON.stringify([{ action: 'approve', actorId: submittedById, role: String((decoded as any).role || ''), level: 0, decisionDate: now.toISOString(), note: 'Promotion with transfer — applied by HR on submission' }]), true);
         pushParam(JSON.stringify(promotion || {}), true);
       }
+      // BUG_513 — persist the configured approval chain so the PATCH gate and
+      // the records page use the tiers this request actually started with.
+      cols.push('"approvalTiers"');
+      pushParam(JSON.stringify(tierList), true);
       const placeholders = vals.map((_, i) => `$${i + 1}${jsonbParams.has(i + 1) ? '::jsonb' : ''}`).join(', ');
       await db.$executeRawUnsafe(
         `INSERT INTO "Transfer" (${cols.join(', ')}, "createdAt", "updatedAt") VALUES (${placeholders}, NOW(), NOW())`,
@@ -456,14 +482,28 @@ export async function POST(request: Request) {
       // Find HR/Admin users (role: tenant_admin, admin) in the same tenant
       const tenantId = (decoded as any).tenantId;
       if (tenantId) {
-        const adminUsers = await db.user.findMany({
-          where: {
-            tenantId,
-            role: { in: configuredTransfer.approvalRoles },
-            status: 'active',
-          },
-          select: { id: true, email: true },
-        }).catch(() => []);
+        // BUG_513 — notify the resolved tier-1 approvers instead of the
+        // hardcoded role list; the configured approvalRoles remain the
+        // fallback only when the tier resolution is empty.
+        let adminUsers: Array<{ id: string; email: string | null }> = [];
+        if (!isPromotion && tierList.length) {
+          try {
+            const t1 = await resolveTierApprovers(db as unknown as Record<string, unknown>, tierList[0], employeeId);
+            if (t1.userIds.length) {
+              adminUsers = await db.user.findMany({ where: { id: { in: t1.userIds }, status: 'active' }, select: { id: true, email: true } }).catch(() => []);
+            }
+          } catch { /* fall through to the role fallback */ }
+        }
+        if (!adminUsers.length) {
+          adminUsers = await db.user.findMany({
+            where: {
+              tenantId,
+              role: { in: configuredTransfer.approvalRoles },
+              status: 'active',
+            },
+            select: { id: true, email: true },
+          }).catch(() => []);
+        }
 
         const empName = transferRow ? `${transferRow.firstName || ''} ${transferRow.lastName || ''}`.trim() : 'an employee';
         const adminTitle = isPromotion ? 'Promotion Applied' : 'New Transfer Request Submitted';
@@ -607,7 +647,12 @@ export async function PATCH(request: Request) {
     // When HR configured a Transfer workflow, its tiers replace the
     // Employee-Settings role sequence — only the current tier's resolved
     // approver (or super_admin/tenant_admin/ceo) may act on this record.
-    const wfTiers = await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, String((decoded as unknown as { tenantId?: string }).tenantId || ''), 'transfer');
+    // BUG_513 — the row's tier snapshot (the chain the request actually
+    // started with) wins, then the live config, then the legacy role fallback.
+    const snapshotTiers = pjT(transfer.approvalTiers) as WorkflowTier[] | null;
+    const wfTiers = snapshotTiers && snapshotTiers.length
+      ? snapshotTiers
+      : await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, String((decoded as unknown as { tenantId?: string }).tenantId || ''), 'transfer');
     if (wfTiers && wfTiers.length) {
       const tierIdx = Math.min(approvalLevel, wfTiers.length - 1);
       let resolved: { userIds: string[]; label: string } = { userIds: [], label: 'the configured approver' };
@@ -617,7 +662,7 @@ export async function PATCH(request: Request) {
         return NextResponse.json({ error: `This transfer is awaiting approval from: ${resolved.label}. You are not an approver at this stage.` }, { status: 403, headers: corsHeaders() });
       }
       const decisionDateWf = new Date();
-      const historyWf = Array.isArray(transfer.approvalHistory) ? transfer.approvalHistory : [];
+      const historyWf = (pjT(transfer.approvalHistory) || []) as Array<Record<string, unknown>>;
       historyWf.push({ action, actorId, role, level: approvalLevel, tier: tierIdx + 1, decisionDate: decisionDateWf.toISOString(), rejectionReason: rejectionReason || null });
       if (action === 'approve' && approvalLevel < wfTiers.length - 1) {
         await db.$executeRawUnsafe(`UPDATE "Transfer" SET "currentApprovalLevel"=$1, "approvalHistory"=$2::jsonb, "updatedAt"=NOW() WHERE "id"=$3`, approvalLevel + 1, JSON.stringify(historyWf), transferId);
@@ -639,7 +684,7 @@ export async function PATCH(request: Request) {
     }
 
     const decisionDate = new Date();
-    const approvalHistory = Array.isArray(transfer.approvalHistory) ? transfer.approvalHistory : [];
+    const approvalHistory = (pjT(transfer.approvalHistory) || []) as Array<Record<string, unknown>>;
     approvalHistory.push({ action, actorId, role, level: approvalLevel, decisionDate: decisionDate.toISOString(), rejectionReason: rejectionReason || null });
     if (!wfTiers && action === 'approve' && approvalLevel < approvalRoles.length - 1) {
       const nextRole = approvalRoles[approvalLevel + 1];

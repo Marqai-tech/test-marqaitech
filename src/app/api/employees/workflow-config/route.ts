@@ -16,7 +16,7 @@ import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { APPROVER_TYPE_LABELS, WorkflowTier } from '@/lib/approverResolve';
 
 const VALID_TYPES = ['update_profile', 'probation_confirmation', 'termination', 'resignation', 'transfer', 'employee_activation'];
-const VALID_APPROVER_TYPES = ['reporting_manager', 'hr_admin', 'tenant_admin', 'ceo', 'specific_user', 'specific_employee', 'finance'];
+const VALID_APPROVER_TYPES = ['reporting_manager', 'hr_admin', 'hr_head', 'tenant_admin', 'ceo', 'specific_user', 'specific_employee', 'finance'];
 
 function corsHeaders() {
   return {
@@ -76,6 +76,10 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const { workflowType, name, description, tiers, fieldSensitivity } = body;
+    // BUG_513 — Active/Draft is a real persisted state: isActive=false keeps
+    // the row (badge 'Draft') but every start/decision gate treats the type
+    // as unconfigured (loadActiveWorkflowTiers filters isActive: true).
+    const isActive = body.isActive === undefined ? undefined : Boolean(body.isActive);
 
     if (!VALID_TYPES.includes(workflowType)) {
       return NextResponse.json({ error: `workflowType must be one of: ${VALID_TYPES.join(', ')}` }, { status: 400, headers: corsHeaders() });
@@ -140,9 +144,11 @@ export async function POST(req: NextRequest) {
       ...(workflowType === 'update_profile' && fieldSensitivity && typeof fieldSensitivity === 'object' ? { fieldSensitivity } : {}),
     });
 
-    // Upsert: one active config per type per tenant
+    // Upsert: one config per type per tenant. The lookup must NOT filter on
+    // isActive — otherwise a row saved as Draft would be abandoned and a new
+    // active row created on every subsequent save.
     const existing = await (db as any).employeeWorkflowConfig?.findFirst({
-      where: { tenantId: auth.tenantId, workflowType, isActive: true },
+      where: { tenantId: auth.tenantId, workflowType },
       orderBy: { updatedAt: 'desc' },
     });
 
@@ -154,6 +160,7 @@ export async function POST(req: NextRequest) {
           config: configJson,
           name: name ? sanitizeMultiLineText(String(name), 150) : existing.name,
           description: description !== undefined ? sanitizeMultiLineText(String(description || ''), 500) : existing.description,
+          ...(isActive !== undefined ? { isActive } : {}),
         },
       });
     } else {
@@ -161,7 +168,7 @@ export async function POST(req: NextRequest) {
         data: {
           tenantId: auth.tenantId,
           workflowType,
-          isActive: true,
+          isActive: isActive === undefined ? true : isActive,
           name: name ? sanitizeMultiLineText(String(name), 150) : (workflowType === 'update_profile' ? 'Profile Update Approval Workflow' : workflowType === 'employee_activation' ? 'Employee Activation Approval Workflow' : workflowType === 'resignation' ? 'Resignation Approval Workflow' : workflowType === 'probation_confirmation' ? 'Probation Confirmation Approval Workflow' : workflowType === 'termination' ? 'Termination Approval Workflow' : 'Approval Workflow'),
           description: description ? sanitizeMultiLineText(String(description), 500) : null,
           config: configJson,

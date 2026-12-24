@@ -22,7 +22,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuthStore } from '@/store/authStore';
 import {
   Icon, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
-  Section, Timeline, LockedInput, toast, getAuthHeaders, apiUrl, useEmployeeOptions,
+  Section, Timeline, LockedInput, toast, getAuthHeaders, apiUrl, useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -241,6 +241,12 @@ export default function ResignationPage() {
   const [adminResult, setAdminResult] = useState<{ employeeName: string; noticeDays: number; lastWorkingDay: string | null } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { empOptions, employees } = useEmployeeOptions();
+  // WP-D — the "main reason you are leaving" chips come from the exit_reason
+  // master; the hardcoded list stays as the fallback while loading / empty.
+  const { names: exitReasonNames } = useEmployeeMasters('exit_reason');
+  const exitQ = useMemo(() => (
+    exitReasonNames.length ? EXIT_Q.map((q, i) => (i === 0 ? { ...q, opts: exitReasonNames } : q)) : EXIT_Q
+  ), [exitReasonNames]);
   const { user } = useAuthStore();
   const role = user?.role || 'employee';
   const isAdminView = ADMIN_ROLES.includes(role);
@@ -593,7 +599,7 @@ export default function ResignationPage() {
       <Section title="Quick exit survey" sub="5 short questions · takes under a minute · confidential"
         right={<span className="muted xs"><b style={{ color: '#15803d' }}>{done}</b>/5 answered</span>}>
         <div className="bar" style={{ marginBottom: 14 }}><i style={{ width: `${done / 5 * 100}%`, animation: 'none' }} /></div>
-        {EXIT_Q.map((q, k) => (
+        {exitQ.map((q, k) => (
           <ExitQuestion key={k} n={k + 1} item={q} val={ans[k]} set={(v) => setAns({ ...ans, [k]: v })} />
         ))}
       </Section>

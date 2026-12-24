@@ -62,7 +62,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl,
+  Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl, useEmployeeMasters,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import {
@@ -163,6 +163,8 @@ interface PortalEmployee {
   lastName: string;
   email: string;
   personalEmail: string | null;
+  /** BUG_506 — prefills the Personal-step Mobile Number (employee record phone). */
+  phone: string | null;
   lifecycleStatus: string;
   // "Set by HR" rail
   dateOfJoining?: string | null;
@@ -824,6 +826,9 @@ function OnboardingWizard({
         seed.firstName = emp.firstName || '';
         seed.lastName = emp.lastName || '';
         if (!seed.companyEmail) seed.companyEmail = emp.email || '';
+        // BUG_506 — Mobile Number moved to Personal: prefill from the
+        // employee record so the joiner only has to confirm/correct it.
+        if (!seed.mobile) seed.mobile = emp.phone || '';
       }
       if (key === 'address') {
         if (!seed.companyEmail) seed.companyEmail = emp.email || '';
@@ -1309,6 +1314,7 @@ type LabeledField = {
   wide?: boolean;
   lock?: boolean;          // HR-owned → read-only
   placeholder?: string;
+  inputMode?: 'numeric' | 'tel' | 'email'; // BUG_506 — mobile keypad hint
 };
 
 function F({
@@ -1340,6 +1346,7 @@ function F({
           disabled={f.lock}
           placeholder={f.placeholder}
           maxLength={f.type === 'pin' ? 6 : undefined}
+          inputMode={f.inputMode}
         />
       )}
       {err ? <span className="obw-err">{err}</span> : f.hint ? <span className="obw-hint">{f.hint}</span> : null}
@@ -1479,6 +1486,9 @@ function SectionFields({
   experienced?: boolean;
 }) {
   const err = errors;
+  // Masters wiring — nationality options come from the country master
+  // (fallback to the old two-entry list while loading / when empty).
+  const { names: countryNames } = useEmployeeMasters('country');
 
   switch (step.key) {
     // ── 1. Personal — Basic / Additional / Identification (reference design) ──
@@ -1499,9 +1509,13 @@ function SectionFields({
         <F f={{ k: 'maritalStatus', label: 'Marital Status', req: true, type: 'select', options: ['Single', 'Married', 'Divorced', 'Widowed'] }} value={data.maritalStatus} onChange={v => set('maritalStatus', v)} err={err.maritalStatus} />
         <F f={{ k: 'suffix', label: 'Suffix', hint: 'Optional' }} value={data.suffix} onChange={v => set('suffix', v)} />
         <F f={{ k: 'alias', label: 'Alias', hint: 'Optional — name you are known by' }} value={data.alias} onChange={v => set('alias', v)} />
+        {/* BUG_506 — Mobile Number lives on Personal (moved from Address):
+            prefilled from the employee record, validated with the same
+            10-digit rule and written back to Employee.phone. */}
+        <F f={{ k: 'mobile', label: 'Mobile Number', req: true, hint: 'Used for HR communication', inputMode: 'numeric' }} value={data.mobile} onChange={v => set('mobile', v)} err={err.mobile} />
 
         <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Additional Details</div>
-        <F f={{ k: 'nationality', label: 'Nationality', req: true, type: 'select', options: ['Indian', 'Other'] }} value={data.nationality} onChange={v => set('nationality', v)} err={err.nationality} />
+        <F f={{ k: 'nationality', label: 'Nationality', req: true, type: 'select', options: countryNames.length ? countryNames : ['Indian', 'Other'] }} value={data.nationality} onChange={v => set('nationality', v)} err={err.nationality} />
         <F f={{ k: 'placeOfBirth', label: 'Place of Birth', hint: 'City / town' }} value={data.placeOfBirth} onChange={v => set('placeOfBirth', v)} />
         <F f={{ k: 'religion', label: 'Religion', type: 'select', options: ['Hinduism', 'Islam', 'Christianity', 'Sikhism', 'Buddhism', 'Jainism', 'Other', 'Prefer not to say'] }} value={data.religion} onChange={v => set('religion', v)} />
         {/* BUG_356 — these three are optional: no asterisk, no validation */}
@@ -1590,6 +1604,17 @@ function BankFields({ data, set, errors = {}, employeeId }: {
   const answered = data.salaryAccountCreated === 'Yes' || data.salaryAccountCreated === 'No';
   const salaryCreated = data.salaryAccountCreated === 'Yes';
   const req = salaryCreated; // bank fields mandatory only with "Yes"
+  // Masters wiring — Bank Name is a dropdown from the bank master with an
+  // "Other (type manually)" free-text fallback; while the master loads (or is
+  // empty) the plain text input is shown so nothing blocks.
+  const { names: bankNames } = useEmployeeMasters('bank');
+  const savedBank = String(data.bankName ?? '');
+  const knownBank = !!savedBank && bankNames.includes(savedBank);
+  // "Other" chosen this session → reveal the free-text input; a saved value
+  // that no longer matches any master bank also falls back to free text.
+  const [bankOther, setBankOther] = useState(false);
+  const showBankOther = bankNames.length === 0 || bankOther || (!!savedBank && !knownBank);
+  const bankSelectValue = !savedBank || knownBank ? savedBank : 'Other';
 
   return (
     <div className="obw-fgrid">
@@ -1608,7 +1633,27 @@ function BankFields({ data, set, errors = {}, employeeId }: {
       />
       <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Salary Account</div>
       <F f={{ k: 'accountHolderName', label: 'Account Holder Name', req }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} err={errors.accountHolderName} />
-      <F f={{ k: 'bankName', label: 'Bank Name', req }} value={data.bankName} onChange={v => set('bankName', v)} err={errors.bankName} />
+      {showBankOther ? (
+        <F f={{ k: 'bankName', label: 'Bank Name', req, hint: 'Type your bank name' }} value={data.bankName} onChange={v => set('bankName', v)} err={errors.bankName} />
+      ) : (
+        <div className="obw-f">
+          <label>Bank Name{req && <span className="req">*</span>}</label>
+          <div className="obw-sel">
+            <select className={`obw-inp ${errors.bankName ? 'err' : ''}`} value={bankSelectValue} onChange={e => {
+              const v = e.target.value;
+              // "Other" switches to the free-text input; picking a master
+              // bank writes the master name straight into bankName.
+              set('bankName', v === 'Other' ? '' : v);
+              setBankOther(v === 'Other');
+            }}>
+              <option value="" disabled>Select…</option>
+              {bankNames.map(o => <option key={o} value={o}>{o}</option>)}
+              <option value="Other">Other (type manually)</option>
+            </select>
+          </div>
+          {errors.bankName ? <span className="obw-err">{errors.bankName}</span> : <span className="obw-hint">Pick your bank from the list</span>}
+        </div>
+      )}
       <F f={{ k: 'accountType', label: 'Account Type', req, type: 'select', options: ['Savings', 'Current'] }} value={data.accountType} onChange={v => set('accountType', v)} err={errors.accountType} />
       <F f={{ k: 'accountNumber', label: 'Account Number', req, hint: 'Enter account number' }} value={data.accountNumber} onChange={v => set('accountNumber', v.replace(/\s/g, ''))} err={errors.accountNumber} />
       <F f={{ k: 'confirmAccountNumber', label: 'Confirm Account Number', req, hint: 'Re-enter account number' }} value={data.confirmAccountNumber} onChange={v => set('confirmAccountNumber', v.replace(/\s/g, ''))} err={errors.confirmAccountNumber} />
@@ -1633,10 +1678,13 @@ function usePinLookup() {
     if (!/^\d{6}$/.test(digits)) return null;
     setBusyPin(digits);
     try {
-      const res = await fetch(apiUrl(`/api/utils/pincode?pin=${digits}`), { cache: 'no-store' });
+      const res = await fetch(apiUrl(`/api/geo/pincode?pin=${digits}`), { cache: 'no-store' });
       if (!res.ok) return null;
       const j = await res.json();
-      if (j && j.ok) return j;
+      // /api/geo/pincode answers { pin, found, city, taluka, district, state,
+      // country, source }. found:false → keep manual entry (null → the
+      // caller leaves every value untouched, never clears them).
+      if (j && j.found) return j;
       return null;
     } catch {
       return null;
@@ -1732,7 +1780,8 @@ function AddressFields({ data, set, emp, errors = {} }: {
       {!same && CURR.map(f => <F key={f.k} f={f} value={data[f.k]} onChange={v => doSet(f.k, v)} err={errors[f.k]} />)}
 
       <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Contact Details</div>
-      <F f={{ k: 'mobile', label: 'Mobile Number', req: true, hint: 'Used for HR communication' }} value={data.mobile} onChange={v => set('mobile', v)} err={errors.mobile} />
+      {/* BUG_506 — the Mobile Number moved to the Personal step; this block
+          keeps the personal email + the locked company email only. */}
       <F f={{ k: 'personalEmail', label: 'Personal Email ID', req: true, hint: 'Gmail / Yahoo etc.' }} value={data.personalEmail} onChange={v => set('personalEmail', v)} err={errors.personalEmail} />
       <F f={{ k: 'companyEmail', label: 'Company Email', lock: true, wide: true }} value={data.companyEmail || emp.email} onChange={() => {}} />
     </div>

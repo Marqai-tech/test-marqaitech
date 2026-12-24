@@ -270,7 +270,13 @@ export function MapCompanySettings({ ctx }: { ctx: SectionCtx }) {
   const d = ctx.sections.map_company as MapCompanySection
   const u = (k: keyof MapCompanySection, v: any) => ctx.upd('map_company', { ...d, [k]: v })
   const ics: Record<string, string> = { Company: 'building', Plant: 'factory', Branch: 'pin', Department: 'layers', 'Sub Department': 'split', 'Cost Center': 'coins' }
-  const locked = ['Company', 'Department']
+  // BUG_496 — the Company / Legal Entity level is resolved from the tenant
+  // itself (Add Employee no longer asks for it and the server auto-satisfies
+  // the Company map level), so the editor no longer renders a Company row.
+  // The saved payload keeps Company mandatory (1) — the key is still sent so
+  // the PUT shape and the runtime map-level check stay valid.
+  const levelsUi = MAP_LEVELS.filter(k => k !== 'Company')
+  const locked = ['Department']
   const companies = (ctx.sections as any).__companies || []
   const companyCols: Col[] = [
     { k: 'name', h: 'Company', r: (r: any) => <b>{r.name}</b> },
@@ -281,13 +287,13 @@ export function MapCompanySettings({ ctx }: { ctx: SectionCtx }) {
     { k: 'status', h: 'Status', r: (r: any) => <Status s={r.status ? r.status.charAt(0).toUpperCase() + r.status.slice(1) : 'Active'} /> },
   ]
   return <>
-    <Card title="Organisation Mapping" sub="Every employee is mapped down this hierarchy. Click a level to make it mandatory or optional.">
+    <Card title="Organisation Mapping" sub="Every employee is mapped down this hierarchy. Company comes from your tenant — click a level to make it mandatory or optional.">
       <div className="hmap">
-        {MAP_LEVELS.map((k, i) => (
+        {levelsUi.map((k, i) => (
           <React.Fragment key={k}>
             {i > 0 && <span className="harrow" />}
             <div className={`hnode ${d.levels[k] ? 'm' : 'o'} ${locked.includes(k) ? 'lk' : ''}`}
-              onClick={() => !locked.includes(k) && u('levels', { ...d.levels, [k]: d.levels[k] ? 0 : 1 })}>
+              onClick={() => !locked.includes(k) && u('levels', { ...d.levels, Company: 1, [k]: d.levels[k] ? 0 : 1 })}>
               <span className="ic"><Ic name={ics[k]} size={14} /></span>
               <b>{k}</b>
               <span>{locked.includes(k) ? 'Mandatory · locked' : d.levels[k] ? 'Mandatory' : 'Optional'}</span>

@@ -44,7 +44,8 @@ export async function GET(req: NextRequest) {
     if (!decoded) {
       return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
     }
-    const tenantId = decoded.tenantId as string;
+    // (auth is only a gate here — BUG_512 removed the tenant company lookup
+    // this route used to need the tenantId for)
     const db = await getDb(req);
 
     const { searchParams } = new URL(req.url);
@@ -60,11 +61,13 @@ export async function GET(req: NextRequest) {
     // Employee-owned columns (DOB, gender, family, addresses, bank details,
     // PAN, Aadhaar, UPI, emergency contacts, passport…) are intentionally
     // absent — they are filled by the employee in onboarding.
+    // BUG_512 — 'Alias / Display Name' and 'Employment Status' are banned
+    // import columns and are no longer exported either.
     const EXPORT_COLS: Record<string, string> = {
       employeeId: 'Employee ID', salutation: 'Salutation', firstName: 'First Name', middleName: 'Middle Name',
-      lastName: 'Last Name', displayName: 'Alias / Display Name', personalEmail: 'Personal Email',
+      lastName: 'Last Name', personalEmail: 'Personal Email',
       phone: 'Mobile Number', dateOfJoining: 'Date of Joining', employeeType: 'Employee Type',
-      shift: 'Shift', workMode: 'Work Mode', employeeStatus: 'Employment Status', costCenter: 'Cost Center',
+      shift: 'Shift', workMode: 'Work Mode', costCenter: 'Cost Center',
       sourceOfHire: 'Source of Hire', noticePeriodDays: 'Notice Period (days)', email: 'Official Email',
       workPhone: 'Work Phone / Extension', linkedinUrl: 'LinkedIn Profile', salary: 'Annual CTC (INR)',
       variablePayPercentage: 'Variable Pay (%)', taxRegime: 'Tax Regime',
@@ -89,27 +92,9 @@ export async function GET(req: NextRequest) {
       take: 5000,
     });
 
-    // Reference lookups for readable values (Employee.companyId is a plain
-    // column without a relation — resolve the company name through the
-    // primary EmployeeCompanyMapping).
-    const companies = await db.company.findMany({
-      where: { companyGroup: { tenantId } },
-      select: { id: true, name: true },
-    });
-    const companyById = new Map(companies.map((c) => [c.id, c.name]));
-    const mappings = await db.employeeCompanyMapping.findMany({
-      where: { employeeId: { in: employees.map((e) => e.id) }, isPrimary: true },
-      select: { employeeId: true, companyId: true },
-    }).catch(() => []);
-    const companyByEmp = new Map(mappings.map((m) => [m.employeeId, m.companyId]));
-
     const TYPE_OF: Record<string, string> = {
       full_time: 'Full-time', part_time: 'Part-time', contract: 'Contract', intern: 'Intern', consultant: 'Consultant',
       fulltime: 'Full-time', internship: 'Intern',
-    };
-    const STATUS_OF: Record<string, string> = {
-      confirmed: 'Confirmed', probation: 'Probation', pending_joining: 'Pending Joining',
-      pendingjoining: 'Pending Joining', contract: 'Contract', intern: 'Probation',
     };
 
     const rows = employees.map((e: Record<string, unknown>) => {
@@ -119,7 +104,6 @@ export async function GET(req: NextRequest) {
         if (v instanceof Date) out[label] = fmtDate(v);
         else if (v === null || v === undefined) out[label] = '';
         else if (col === 'employeeType') out[label] = TYPE_OF[String(v).toLowerCase()] || String(v);
-        else if (col === 'employeeStatus') out[label] = STATUS_OF[String(v).toLowerCase()] || String(v);
         else out[label] = String(v);
       }
       out['Department'] = (e.department as { name: string } | null)?.name || '';
@@ -127,8 +111,8 @@ export async function GET(req: NextRequest) {
       out['Work Location / Branch'] = (e.branch as { name: string } | null)?.name || '';
       const mgr = e.reportingManager as { firstName: string; lastName: string; employeeId: string } | null;
       out['Reporting Manager'] = mgr ? `${mgr.firstName} ${mgr.lastName} (${mgr.employeeId})` : '';
-      const coId = companyByEmp.get(e.id as string);
-      out['Legal Entity'] = coId ? (companyById.get(coId) || '') : '';
+      // BUG_512 — the 'Legal Entity' column is no longer exported (banned
+      // import column); employees keep their company assignments untouched.
       return out;
     });
 

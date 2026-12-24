@@ -4,7 +4,7 @@ import { useRouter } from 'next/navigation';
 import {
   Icon, Badge, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
   Section, Timeline, Modal, Status, toast, getAuthHeaders, apiUrl,
-  useEmployeeOptions,
+  useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -124,6 +124,12 @@ export default function TerminationPage() {
   const [submitting, setSubmitting] = useState(false);
   const [chainRow, setChainRow] = useState<TerminationRow | null>(null);
   const { empOptions, employees } = useEmployeeOptions();
+  // WP-D — the termination type list comes from the exit_reason master; the
+  // previous hardcoded list stays as the fallback while loading / when empty.
+  const { names: exitReasonNames } = useEmployeeMasters('exit_reason');
+  const TERM_TYPE_OPTIONS = exitReasonNames.length
+    ? exitReasonNames
+    : ['Performance', 'Misconduct', 'Absconding', 'Redundancy / Layoff', 'Probation failure', 'Contract end', 'Policy violation'];
 
   // Form state
   const [selEmpOpt, setSelEmpOpt] = useState('');
@@ -269,7 +275,7 @@ export default function TerminationPage() {
               <div className="sel">
                 <select className="inp" value={termType} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setTermType(e.target.value)}>
                   <option value="" disabled>Select type…</option>
-                  {['Performance', 'Misconduct', 'Absconding', 'Redundancy / Layoff', 'Probation failure', 'Contract end', 'Policy violation'].map(o => <option key={o} value={o}>{o}</option>)}
+                  {TERM_TYPE_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
                 </select>
                 <Icon name="down" size={14} />
               </div>

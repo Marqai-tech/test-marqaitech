@@ -13,6 +13,8 @@ import {
   parseJsonbArray,
   parseExitChecklist,
 } from '@/lib/notice-period';
+import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 
 /** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
 type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
@@ -144,6 +146,8 @@ export async function GET(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
+        // BUG_513 — the workflow tiers the request started with are snapshotted on the row
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -260,6 +264,7 @@ export async function GET(request: Request) {
       buyoutDays: number | null;
       earlyRelease: boolean | null;
       withdrawalReason: string | null;
+      approvalTiers: unknown;
       personalEmail: string | null;
       personalPhone: string | null;
       attachmentName: string | null;
@@ -292,6 +297,7 @@ export async function GET(request: Request) {
       buyoutDays: r.buyoutDays ?? null,
       earlyRelease: Boolean(r.earlyRelease),
       withdrawalReason: r.withdrawalReason || null,
+      approvalTiers: parseJsonbArray(r.approvalTiers),
       personalEmail: r.personalEmail || null,
       personalPhone: r.personalPhone || null,
       attachmentName: r.attachmentName || null,
@@ -306,18 +312,28 @@ export async function GET(request: Request) {
     };
 
     // BUG_484 — the ESS status timeline needs the configured tier names.
+    // BUG_513 — row snapshot first (the chain the request actually started
+    // with), then the live config, then a minimal fallback.
     if (scopeMine) {
       let workflowTiers: string[] = [];
-      try {
-        const cfg = await db.employeeWorkflowConfig.findFirst({
-          where: { tenantId, workflowType: 'resignation', isActive: true },
-        });
-        if (cfg?.config) {
-          const parsed = JSON.parse(cfg.config) as { tiers?: Array<{ approverName?: string; approverType: string }> };
-          workflowTiers = (parsed.tiers || []).map((t) => t.approverName || t.approverType);
-        }
-      } catch { /* fall through to defaults */ }
-      if (!workflowTiers.length) workflowTiers = ['Reporting Manager', 'HR Review'];
+      const snapshot = resignations
+        .map((r) => (Array.isArray(r.approvalTiers) && r.approvalTiers.length ? (r.approvalTiers as Array<{ approverName?: string; approverType?: string }>) : null))
+        .find((t) => Array.isArray(t) && t.length > 0);
+      if (snapshot) {
+        workflowTiers = snapshot.map((t) => t?.approverName || t?.approverType || 'Approver');
+      }
+      if (!workflowTiers.length) {
+        try {
+          const cfg = await db.employeeWorkflowConfig.findFirst({
+            where: { tenantId, workflowType: 'resignation', isActive: true },
+          });
+          if (cfg?.config) {
+            const parsed = JSON.parse(cfg.config) as { tiers?: Array<{ approverName?: string; approverType: string }> };
+            workflowTiers = (parsed.tiers || []).map((t) => t.approverName || t.approverType);
+          }
+        } catch { /* fall through to the minimal fallback */ }
+      }
+      if (!workflowTiers.length) workflowTiers = ['Approver'];
       body.workflowTiers = workflowTiers;
     }
 
@@ -395,6 +411,23 @@ export async function POST(request: Request) {
       );
     }
 
+    // ─── BUG_513 — honest workflow gate (no auto-seed): the resignation
+    // approval chain comes from Employees > Approval Config. When it is not
+    // configured (or saved as Draft) the request cannot start. The configured
+    // tiers are snapshotted onto the row below. employee_resignation_config
+    // keeps governing notice period / rules — only the chain is workflow-driven.
+    const wfTenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
+    const wfTiers = wfTenantId
+      ? await loadActiveWorkflowTiers(db as unknown as Record<string, unknown>, wfTenantId, 'resignation').catch(() => null)
+      : null;
+    if (!wfTiers || !wfTiers.length) {
+      return NextResponse.json(
+        { error: 'Resignation workflow is not configured - set it up in Approval Workflow Settings' },
+        { status: 409, headers: corsHeaders() }
+      );
+    }
+    const tierList: WorkflowTier[] = wfTiers;
+
     // ─── Employee Module rules (Probation & Notice settings — DB-backed) ───
     // Access matrix: "Resignation / Exit" → Create; notice period defaults
     // come from the type-specific rows configured on Probation & Notice.
@@ -466,6 +499,8 @@ export async function POST(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
+        // BUG_513 — snapshot of the configured approval chain on the row
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -496,9 +531,9 @@ export async function POST(request: Request) {
             "resignationDate", "lastWorkingDate", "reasonCategory", "detailedReason",
             "noticePeriodDays", "isNoticePeriodWaived", "waiverReason",
             "handoverPlan", "pendingTasks", "status", "submittedById", "createdAt", "updatedAt",
-            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist")
+            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist", "approvalTiers")
          VALUES
-           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb)`,
+           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb, $22::jsonb)`,
         resignationId,
         employeeId,
         employeeName || null,
@@ -521,6 +556,9 @@ export async function POST(request: Request) {
         body.attachmentName || null,
         // BUG_485: seed the Clearance & Handover checklist on every separation
         JSON.stringify(defaultExitChecklist()),
+        // BUG_513: persist the configured approval chain so decisions and the
+        // ESS timeline use the tiers this request actually started with
+        JSON.stringify(tierList),
       );
     } catch (insertErr) {
       console.error('[Resignation POST] insert failed:', insertErr);
@@ -533,15 +571,30 @@ export async function POST(request: Request) {
     // Send notifications to HR/Admin users + Reporting Manager + Employee
     try {
       if (tenantId) {
-        // 1. Notify HR/Admin users
-        const adminUsers = await db.user.findMany({
-          where: {
-            tenantId,
-            role: { in: lifecycle.approvalRoles },
-            status: 'active',
-          },
-          select: { id: true },
-        }).catch(() => []);
+        // 1. Notify the resolved tier-1 approvers (BUG_513 — the configured
+        // workflow chain, not the hardcoded role list; the approvalRoles from
+        // employee_resignation_config remain the fallback only when the tier
+        // resolution is empty).
+        let adminUsers: Array<{ id: string }> = [];
+        try {
+          const t1 = await resolveTierApprovers(db as unknown as Record<string, unknown>, tierList[0], employeeId);
+          if (t1.userIds.length) {
+            adminUsers = await db.user.findMany({
+              where: { id: { in: t1.userIds }, status: 'active' },
+              select: { id: true },
+            }).catch(() => []);
+          }
+        } catch { /* fall through to the role fallback */ }
+        if (!adminUsers.length) {
+          adminUsers = await db.user.findMany({
+            where: {
+              tenantId,
+              role: { in: lifecycle.approvalRoles },
+              status: 'active',
+            },
+            select: { id: true },
+          }).catch(() => []);
+        }
 
         for (const admin of adminUsers) {
           await createNotification({
