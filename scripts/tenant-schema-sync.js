@@ -296,6 +296,13 @@ async function syncOneDatabase(label, connectionString, models, log) {
 // Additive, idempotent statements that cannot be expressed in the Prisma
 // schema language (partial indexes etc.). Applied to every tenant DB.
 const EXTRA_STATEMENTS = [
+  // ─── QrPass (QR workflows, 2026-12-24 re-do): a QR gets a time limit
+  // ONLY when the issuer typed a validity — expiresAt became nullable in
+  // prisma/schema.prisma, but this sync only ADDs columns, so existing
+  // tenant QrPass tables still carry NOT NULL and a no-expiry pass insert
+  // would fail. Drop the constraint explicitly (idempotent). ───
+  `ALTER TABLE "QrPass" ALTER COLUMN "expiresAt" DROP NOT NULL`,
+
   // One active BGV case per candidate (terminal statuses excluded).
   `CREATE UNIQUE INDEX IF NOT EXISTS "BgvRequest_active_candidateEmail_key"
      ON "BgvRequest" ("candidateEmail")
