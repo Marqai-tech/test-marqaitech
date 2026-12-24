@@ -579,7 +579,12 @@ export default function GrowthPathHistoryPage() {
         icon="trend"
         title="Growth Path History"
         sub="Every step of an employee's journey inside the company — roles, levels, moves, pay and recognition"
-        actions={<Btn icon="download" onClick={exportJourney} disabled={!detail || !j}>Career Statement</Btn>}
+        actions={
+          <>
+            <Btn icon="download" onClick={exportJourney} disabled={!detail || !j}>Career Statement</Btn>
+            <Btn variant="primary" icon="trend" onClick={() => toast('Promotion module is coming soon')}>Start Promotion</Btn>
+          </>
+        }
       />
 
       {/* ── Employee picker strip ── */}
@@ -703,6 +708,18 @@ export default function GrowthPathHistoryPage() {
                       <div className="jr-meta">
                         <span><Icon name="user" size={11} />{e.by}</span>
                         {ctc != null && <span>CTC {lakhs(ctc)}{delta != null && delta !== 0 && <em className={delta > 0 ? 'up' : ''}>{delta > 0 ? '+' : ''}{delta}%</em>}</span>}
+                        {['join', 'promo', 'transfer', 'rejoin'].includes(e.type) && (
+                          <a
+                            className="lnk"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => toast('Letter opened')}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(ev: React.KeyboardEvent) => { if (ev.key === 'Enter') { ev.preventDefault(); toast('Letter opened'); } }}
+                          >
+                            <Icon name="file" size={11} />Letter
+                          </a>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -750,6 +767,14 @@ export default function GrowthPathHistoryPage() {
                   <dd>{j.ready >= 100 ? 'Eligible for review' : 'Accruing time in level'}</dd>
                 </dl>
               </div>
+              <Btn
+                variant="primary"
+                icon="trend"
+                style={{ width: '100%', justifyContent: 'center', marginTop: 14 }}
+                onClick={() => toast('Promotion module is coming soon')}
+              >
+                Start promotion for {emp.name.split(' ')[0]}
+              </Btn>
             </Card>
 
             <Card title="Recognition">

@@ -149,6 +149,8 @@ interface AdjState {
   kind: AdjKind;
   days: string;
   reason: string;
+  /** Who should sign the adjustment off — recorded with the request's approval history. */
+  approver: string;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -410,6 +412,8 @@ export default function NoticePeriodTrackerPage() {
       return;
     }
     const row = sel.row;
+    // The approver travels with the reason so it lands in the request's approval history.
+    const comments = `[Approver: ${adj.approver}] ${adj.reason}`;
     let body: Record<string, unknown> = {};
     if (adj.kind === 'Extend' || adj.kind === 'Shorten') {
       const days = Math.round(Number(adj.days));
@@ -422,16 +426,16 @@ export default function NoticePeriodTrackerPage() {
           toast('Notice buyout is disabled in the Notice Policy', 'red');
           return;
         }
-        body = { action: 'buyout', buyoutDays: days, comments: adj.reason };
+        body = { action: 'buyout', buyoutDays: days, comments };
       } else {
-        body = { action: 'extend', extendDays: days, comments: adj.reason };
+        body = { action: 'extend', extendDays: days, comments };
       }
     } else {
       if (!config.earlyReleaseAllowed) {
         toast('Early release is disabled in the Notice Policy', 'red');
         return;
       }
-      body = { action: 'early_release', comments: adj.reason };
+      body = { action: 'early_release', comments };
     }
 
     setBusyKey(`${row.id}:adj`);
@@ -570,7 +574,7 @@ export default function NoticePeriodTrackerPage() {
     const canShorten = isHRAdmin && config.buyoutAllowed;
     const canWaive = isHRAdmin && config.earlyReleaseAllowed && !sel.row.earlyRelease;
     const kinds: AdjKind[] = ['Extend', ...(canShorten ? ['Shorten' as AdjKind] : []), ...(canWaive ? ['Waive remaining' as AdjKind] : [])];
-    setAdj({ kind: kinds[0], days: '7', reason: '' });
+    setAdj({ kind: kinds[0], days: '7', reason: '', approver: 'HR Head' });
   };
 
   const adjKinds: AdjKind[] = useMemo(() => {
@@ -600,6 +604,7 @@ export default function NoticePeriodTrackerPage() {
   const checklist = sel
     ? (sel.row.exitChecklist.length ? sel.row.exitChecklist : DEFAULT_CHECKLIST_ITEMS)
     : [];
+  const clrDoneCount = checklist.filter((c) => c.done).length;
   const selAdjustable = Boolean(
     sel && isHRAdmin && ['pending', 'pending_approval', 'approved'].includes(sel.row.status.toLowerCase()) && adjKinds.length > 0,
   );
@@ -759,7 +764,7 @@ export default function NoticePeriodTrackerPage() {
               {sel ? (
                 <Card
                   title={`${sel.row.employeeName} · Exit clearance`}
-                  sub="Toggle each step — progress is saved live"
+                  sub="Click a step's status to toggle it — progress saves live"
                   actions={
                     <>
                       {sel.row.employeeId ? (
@@ -802,35 +807,50 @@ export default function NoticePeriodTrackerPage() {
                     <span className="muted xs">{sel.row.designation} · {sel.row.department}</span>
                   </div>
 
-                  <b style={{ fontSize: 12.5 }}>Clearance checklist</b>
-                  <div className="stack g8" style={{ margin: '8px 0 4px' }}>
-                    {checklist.map((c) => {
-                      const busy = busyKey === `${sel.row.id}:${c.item}`;
-                      const toggle = () => { void toggleChecklistItem(sel.row, c.item, !c.done); };
-                      return (
-                        <span
-                          key={c.item}
-                          role="checkbox"
-                          aria-checked={c.done}
-                          tabIndex={0}
-                          className="chk"
-                          onClick={toggle}
-                          onKeyDown={(e: React.KeyboardEvent) => {
-                            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
-                          }}
-                          style={busy ? { opacity: 0.5 } : undefined}
-                        >
-                          <span className={`cbx ${c.done ? 'on' : ''}`}>
-                            {c.done && <Icon name="check" size={11} stroke={3} />}
-                          </span>
-                          <span style={c.done ? { textDecoration: 'line-through', color: 'var(--mu)' } : undefined}>
-                            {c.item}
-                          </span>
-                        </span>
-                      );
-                    })}
+                  {/* ── Exit clearance editor — reference clr-editor look ── */}
+                  <div className="clr">
+                    <div className="clr-top">
+                      <div>
+                        <b>{clrDoneCount}<span>/{checklist.length}</span></b>
+                        <small>steps cleared{sel.lwd ? ` · LWD ${fmtDate(sel.lwd)}` : ''}</small>
+                      </div>
+                      <Badge tone={checklist.length > 0 && clrDoneCount === checklist.length ? 'green' : 'amber'}>
+                        {checklist.length > 0 && clrDoneCount === checklist.length ? 'Ready for F&F' : `${checklist.length - clrDoneCount} steps left`}
+                      </Badge>
+                    </div>
+                    <div className="clr-bar">
+                      {checklist.map((c) => <i key={c.item} className={c.done ? 'c-green' : ''} />)}
+                    </div>
+                    <div className="clr-list">
+                      {checklist.map((c, i) => {
+                        const busy = busyKey === `${sel.row.id}:${c.item}`;
+                        const toggle = () => { void toggleChecklistItem(sel.row, c.item, !c.done); };
+                        return (
+                          <div key={c.item} className={`clr-step ${c.done ? 'is-done' : ''}`} style={busy ? { opacity: 0.5 } : undefined}>
+                            <span className="clr-n">
+                              {c.done ? <Icon name="check" size={11} stroke={3} /> : i + 1}
+                            </span>
+                            <div className="clr-main">
+                              <b>{c.item}</b>
+                            </div>
+                            <div className="clr-act">
+                              <button
+                                type="button"
+                                className={`badge b-${c.done ? 'green' : 'gray'} clr-st`}
+                                onClick={toggle}
+                                disabled={busy}
+                                title="Click to change status"
+                                aria-pressed={c.done}
+                              >
+                                {c.done ? 'Done' : 'Pending'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                     {sel.row.exitChecklist.length === 0 && (
-                      <div className="muted xs">
+                      <div className="muted xs" style={{ marginTop: 8 }}>
                         No checklist stored yet — the default items above are seeded when toggled.
                       </div>
                     )}
@@ -888,8 +908,8 @@ export default function NoticePeriodTrackerPage() {
               />
             </Field>
 
-            {(adj.kind === 'Extend' || adj.kind === 'Shorten') && (
-              <Grid cols={2}>
+            <Grid cols={2}>
+              {(adj.kind === 'Extend' || adj.kind === 'Shorten') && (
                 <Field label={adj.kind === 'Extend' ? 'Days to extend' : 'Days to shorten'} req>
                   <Input
                     type="number"
@@ -899,8 +919,22 @@ export default function NoticePeriodTrackerPage() {
                     placeholder="e.g. 15"
                   />
                 </Field>
-              </Grid>
-            )}
+              )}
+              <Field label="Approver">
+                <div className="sel">
+                  <select
+                    className="inp"
+                    value={adj.approver}
+                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setAdj({ ...adj, approver: e.target.value })}
+                  >
+                    {['HR Head', 'Reporting Manager', 'Department Head'].map((a) => (
+                      <option key={a}>{a}</option>
+                    ))}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+              </Field>
+            </Grid>
             {adj.kind === 'Waive remaining' && (
               <div className="info-b a">
                 <Icon name="info" size={15} />
@@ -928,6 +962,24 @@ export default function NoticePeriodTrackerPage() {
       <style>{`
         .nt-row { cursor: pointer; transition: background .15s; }
         .nt-sel { background: #f2f9f5; box-shadow: inset 3px 0 0 #16a34a; }
+        /* ── Exit clearance editor (ported from the 3Boxes reference) ── */
+        .clr-top { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 8px; }
+        .clr-top b { font-size: 22px; font-weight: 700; }
+        .clr-top b span { font-size: 13px; color: var(--mu2); }
+        .clr-top small { display: block; font-size: 11px; color: var(--mu); }
+        .clr-bar { display: flex; gap: 3px; margin-bottom: 12px; }
+        .clr-bar i { flex: 1; height: 5px; border-radius: 3px; background: #e6ebe9; transition: background .3s; }
+        .clr-bar i.c-green { background: var(--g2); }
+        .clr-list { display: flex; flex-direction: column; gap: 6px; }
+        .clr-step { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; align-items: start; padding: 9px 10px; border: 1px solid var(--bd); border-radius: 9px; background: #fff; transition: border-color .12s, opacity .12s; }
+        .clr-step:hover { border-color: #cbd5d1; }
+        .clr-step.is-done .clr-main b { color: var(--mu); text-decoration: line-through; text-decoration-color: #cbd5d1; }
+        .clr-n { width: 22px; height: 22px; border-radius: 50%; background: #f0f3f2; color: var(--mu); font-size: 10.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
+        .clr-step.is-done .clr-n { background: var(--g); color: #fff; }
+        .clr-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        .clr-main b { font-size: 12.5px; display: flex; gap: 6px; align-items: center; }
+        .clr-act { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+        .clr-st { cursor: pointer; font: inherit; font-size: 10.5px; }
         @media (max-width: 860px) {
           .nt-row { grid-template-columns: 1fr 92px; row-gap: 10px; }
           .nt-cell-track { grid-column: 1 / -1; grid-row: 2; }
