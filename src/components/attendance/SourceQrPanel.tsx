@@ -1,0 +1,246 @@
+'use client';
+
+/**
+ * SourceQrPanel — the QR side of a request, shared by the THREE request
+ * surfaces (owner's scenarios 2026-12-24):
+ *
+ *   /attendance/permission  (sourceType 'hourly_permission', mode 'permission')
+ *   /attendance/gatepass    (sourceType 'gatepass',           mode 'visitor')
+ *   /attendance/requests    (own local panel — kept separate)
+ *
+ *  • Admin, post-approval: Generate QR with an OPTIONAL validity, right
+ *    beside the row (per visitor for visitor gate passes).
+ *  • Employee: the QR appears beside their request — Show QR (rotating
+ *    re-issue), live countdown, "expiring soon" alert (<10 min) and the
+ *    extension request form with a reason; admins approve/reject inline.
+ */
+import { useCallback, useEffect, useState } from 'react';
+import toast from 'react-hot-toast';
+import { FiAperture, FiCamera, FiClock } from 'react-icons/fi';
+
+function getAuthHeaders() {
+  const token = typeof window !== 'undefined'
+    ? sessionStorage.getItem('tb_token') || localStorage.getItem('tb_token')
+    : null;
+  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+}
+
+export interface QrPassLite {
+  id: string;
+  requestId?: string | null;
+  purpose: string;
+  issuedTo?: string | null;
+  visitorName?: string | null;
+  selfieRequired: boolean;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: string;
+  revokedAt?: string | null;
+  extensionStatus?: string | null;
+  extensionReason?: string | null;
+  extensionMinutes?: number | null;
+}
+
+const SOURCE_KEY: Record<string, string> = {
+  hourly_permission: 'permissionId',
+  gatepass: 'gatepassId',
+  attendance_request: 'requestId',
+};
+
+export default function SourceQrPanel({
+  sourceId, sourceType, mode, isAdmin, passes, onRefresh,
+}: {
+  sourceId: string;
+  sourceType: 'hourly_permission' | 'gatepass';
+  mode: 'permission' | 'visitor';
+  isAdmin: boolean;
+  passes: QrPassLite[];
+  onRefresh: () => void;
+}) {
+  const [nowSec, setNowSec] = useState(Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const [genMinutes, setGenMinutes] = useState('');
+  const [genBusy, setGenBusy] = useState(false);
+  const [tokens, setTokens] = useState<Record<string, string>>({});
+  const [extReason, setExtReason] = useState<Record<string, string>>({});
+  const [extBusy, setExtBusy] = useState(false);
+
+  const generate = useCallback(async () => {
+    setGenBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/issue-for-request', {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({
+          [SOURCE_KEY[sourceType]]: sourceId,
+          validityMinutes: genMinutes ? Number(genMinutes) : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(data.exists
+          ? 'A live QR already exists for this request'
+          : mode === 'visitor'
+            ? `Visitor QR passes issued (${(data.passes || []).length})`
+            : 'Hourly permission QR issued — the employee can see it beside their request');
+        onRefresh();
+      } else {
+        toast.error(data.error || 'Could not issue QR');
+      }
+    } catch { toast.error('Could not issue QR'); }
+    finally { setGenBusy(false); }
+  }, [sourceId, sourceType, mode, genMinutes, onRefresh]);
+
+  const showQr = useCallback(async (passId: string) => {
+    try {
+      const res = await fetch(`/api/qr-pass/reissue?id=${encodeURIComponent(passId)}`, { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        setTokens(prev => ({ ...prev, [passId]: data.token }));
+        onRefresh();
+      } else toast.error(data.error || 'Cannot show this QR');
+    } catch { toast.error('Cannot show this QR'); }
+  }, [onRefresh]);
+
+  const requestExtension = useCallback(async (passId: string) => {
+    const reason = (extReason[passId] || '').trim();
+    if (!reason) return toast.error('Add a reason for the extension');
+    setExtBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/extend', {
+        method: 'POST', headers: getAuthHeaders(),
+        body: JSON.stringify({ id: passId, reason }),
+      });
+      const data = await res.json();
+      if (res.ok) { toast.success('Extension requested — an admin will review it'); onRefresh(); }
+      else toast.error(data.error || 'Could not request extension');
+    } catch { toast.error('Could not request extension'); }
+    finally { setExtBusy(false); }
+  }, [extReason, onRefresh]);
+
+  const reviewExtension = useCallback(async (passId: string, action: 'approve' | 'reject', addMinutes?: number) => {
+    setExtBusy(true);
+    try {
+      const res = await fetch('/api/qr-pass/extend', {
+        method: 'PATCH', headers: getAuthHeaders(),
+        body: JSON.stringify({ id: passId, action, ...(addMinutes ? { addMinutes } : {}) }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(action === 'approve' ? `Extended by ${data.addedMinutes} min` : 'Extension rejected');
+        onRefresh();
+      } else toast.error(data.error || 'Review failed');
+    } catch { toast.error('Review failed'); }
+    finally { setExtBusy(false); }
+  }, [onRefresh]);
+
+  if (passes.length === 0 && !isAdmin) return null;
+
+  return (
+    <div className="mt-2 rounded-xl border border-violet-200 bg-violet-50/60 p-3">
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-violet-700">
+          <FiAperture className="w-3.5 h-3.5" /> QR Pass{mode === 'visitor' ? 'es' : ''}
+        </span>
+        {isAdmin && (
+          <span className="flex items-center gap-1.5">
+            <input
+              type="number" min="5" max="720" value={genMinutes}
+              onChange={e => setGenMinutes(e.target.value)}
+              placeholder="validity (min) — optional"
+              className="w-36 px-2 py-1 rounded-lg border border-violet-200 text-[11px] font-mono bg-white"
+            />
+            <button onClick={() => void generate()} disabled={genBusy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-bold disabled:opacity-50">
+              <FiAperture className="w-3 h-3" /> {genBusy ? 'Issuing…' : mode === 'visitor' ? 'Generate visitor QRs' : 'Generate QR'}
+            </button>
+          </span>
+        )}
+      </div>
+
+      {passes.length === 0 && isAdmin && (
+        <p className="text-[11px] text-violet-600/70">
+          {mode === 'visitor'
+            ? 'No visitor QRs yet — issue one QR per visitor (validity optional).'
+            : 'No QR yet — issue one beside this approved permission (validity optional).'}
+        </p>
+      )}
+
+      {passes.map(p => {
+        const expSec = Math.floor(Date.parse(p.expiresAt) / 1000);
+        const left = expSec - nowSec;
+        const dead = !!p.revokedAt || left <= 0;
+        const spent = p.usedCount >= p.maxUses;
+        const expiringSoon = !dead && !spent && left <= 10 * 60;
+        const tok = tokens[p.id];
+        return (
+          <div key={p.id} className="flex flex-wrap items-center gap-2.5 py-1.5 border-t border-violet-100 first:border-t-0">
+            <div className="w-11 h-11 rounded-lg bg-white border border-violet-200 grid place-items-center overflow-hidden shrink-0">
+              {dead || spent || !tok
+                ? <FiClock className="w-4 h-4 text-slate-300" />
+                // eslint-disable-next-line @next/next/no-img-element
+                : <img src={`/api/qr-pass/image?t=${encodeURIComponent(tok)}&s=44`} alt="QR" className="w-10 h-10" />}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-[11px] font-bold text-violet-800 truncate">
+                {p.purpose === 'visitor_pass' ? `Visitor — ${p.visitorName || p.issuedTo || '—'}` : (p.issuedTo || 'Pass')}
+                {p.selfieRequired && (
+                  <span className="ml-1.5 text-[9px] px-1 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200 align-middle">
+                    <FiCamera className="inline w-2.5 h-2.5 -mt-0.5" /> selfie
+                  </span>
+                )}
+              </p>
+              <p className="text-[10px] text-slate-500">
+                {p.revokedAt ? 'revoked'
+                  : spent ? `fully used (${p.usedCount}/${p.maxUses})`
+                  : dead ? 'expired'
+                  : `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`}
+              </p>
+            </div>
+            {!dead && !spent && (
+              <button onClick={() => void showQr(p.id)}
+                className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg bg-white text-violet-700 border border-violet-200">
+                <FiAperture className="w-2.5 h-2.5" /> {tok ? 'Refresh' : 'Show QR'}
+              </button>
+            )}
+
+            {expiringSoon && p.extensionStatus !== 'pending' && (
+              <div className="w-full rounded-lg bg-amber-50 border border-amber-200 p-1.5">
+                <p className="text-[10px] font-bold text-amber-800">
+                  <FiClock className="inline w-2.5 h-2.5 -mt-0.5" /> About to expire — need more time?
+                </p>
+                <div className="flex gap-1.5 mt-1">
+                  <input
+                    value={extReason[p.id] || ''} onChange={e => setExtReason(prev => ({ ...prev, [p.id]: e.target.value }))}
+                    placeholder="Reason for extension…"
+                    className="flex-1 px-2 py-1 rounded-lg border border-amber-200 text-[10px] bg-white"
+                  />
+                  <button onClick={() => void requestExtension(p.id)} disabled={extBusy}
+                    className="px-2 py-1 rounded-lg bg-amber-500 text-white text-[10px] font-bold disabled:opacity-50">Request</button>
+                </div>
+              </div>
+            )}
+            {p.extensionStatus === 'pending' && (
+              <div className="w-full rounded-lg bg-sky-50 border border-sky-200 p-1.5">
+                <p className="text-[10px] font-bold text-sky-800">
+                  Extension requested{p.extensionReason ? ` — “${p.extensionReason}”` : ''}{p.extensionMinutes ? ` (${p.extensionMinutes} min)` : ''}
+                </p>
+                {isAdmin && (
+                  <div className="flex gap-1.5 mt-1">
+                    <button onClick={() => void reviewExtension(p.id, 'approve', genMinutes ? Number(genMinutes) : undefined)} disabled={extBusy}
+                      className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-bold disabled:opacity-50">Approve{genMinutes ? ` +${genMinutes}m` : ' +30m'}</button>
+                    <button onClick={() => void reviewExtension(p.id, 'reject')} disabled={extBusy}
+                      className="px-2 py-1 rounded-lg bg-white border border-rose-200 text-rose-600 text-[10px] font-bold disabled:opacity-50">Reject</button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}

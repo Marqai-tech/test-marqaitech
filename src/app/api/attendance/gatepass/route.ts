@@ -162,12 +162,34 @@ export async function POST(request: Request) {
       }
     }
 
+    // QR workflows (2026-12-24): a visitor gate pass may carry MULTIPLE
+    // visitors (the employee's repeater) — stored in payload.visitors[]. The
+    // legacy single-visitor columns stay filled (first visitor) so every
+    // existing view/QR path keeps working.
+    let payload: Record<string, unknown> | null = null;
+    if (Array.isArray(body.visitors)) {
+      const visitors = (body.visitors as Record<string, unknown>[])
+        .map(v => ({
+          name: String(v?.name || '').trim().slice(0, 120),
+          company: v?.company ? String(v.company).trim().slice(0, 120) : null,
+          phone: v?.phone ? String(v.phone).trim().slice(0, 20) : null,
+        }))
+        .filter(v => v.name);
+      if (visitors.length > 10) {
+        return fail('At most 10 visitors per gate pass request');
+      }
+      if (visitors.length > 0) payload = { visitors };
+    }
+
     const record = await db.gatepass.create({
       data: {
         employeeId,
-        visitorName: (body.visitorName as string) || null,
-        visitorCompany: (body.visitorCompany as string) || null,
-        visitorPhone: (body.visitorPhone as string) || null,
+        visitorName: (body.visitorName as string)
+          || (payload?.visitors ? (payload.visitors as { name: string }[])[0].name : null),
+        visitorCompany: (body.visitorCompany as string)
+          || (payload?.visitors ? ((payload.visitors as { company: string | null }[])[0]?.company ?? null) : null),
+        visitorPhone: (body.visitorPhone as string)
+          || (payload?.visitors ? ((payload.visitors as { phone: string | null }[])[0]?.phone ?? null) : null),
         projectId: (body.projectId as string) || null,
         type,
         requestedAt,
@@ -176,6 +198,7 @@ export async function POST(request: Request) {
         managerApprovedBy,
         managerApprovedAt,
         status: managerStatus === 'approved' ? 'approved' : 'pending',
+        ...(payload ? { payload: payload as object } : {}),
       },
     });
     return ok({ gatepass: record, autoApprovalDecision }, 201);

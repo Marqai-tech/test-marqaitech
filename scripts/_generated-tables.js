@@ -836,6 +836,7 @@ module.exports = [
   "acknowledgedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "acknowledgedById" TEXT,
   "comments" TEXT,
+  "signatureData" TEXT,
   CONSTRAINT "PolicyAcknowledgment_pkey" PRIMARY KEY ("id")
 )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "PolicyAcknowledgment_policyId_employeeId_policyVersion_key" ON "PolicyAcknowledgment"("policyId", "employeeId", "policyVersion")`,
@@ -1262,6 +1263,7 @@ module.exports = [
   "accessToken" TEXT,
   "candidateSignature" TEXT,
   "candidateSignedAt" TIMESTAMP(3),
+  "signatureData" TEXT,
   "declineSurvey" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updatedAt" TIMESTAMP(3) NOT NULL,
@@ -5136,6 +5138,7 @@ module.exports = [
   "purpose" TEXT NOT NULL,
   "subjectRef" TEXT,
   "requestId" TEXT,
+  "sourceType" TEXT,
   "visitorName" TEXT,
   "issuedBy" TEXT,
   "issuedTo" TEXT,

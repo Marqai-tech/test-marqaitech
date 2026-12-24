@@ -358,6 +358,15 @@ export function isNavSectionEnabled(role: string, tenantSlug: string, moduleKey:
     return enabledModules.has('genspark-onboarding') ||
       ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin'].includes(role);
   }
+  // QR SCANNER (gate entry/exit console) shipped after tenants were
+  // provisioned — same fallback: without an explicit override the module
+  // shows for its supported roles (admins + gate security). An explicit
+  // 'qr-scanner' flag always decides, so a tenant can also hand the scanner
+  // to any custom role. Logic TDD-locked in qr-pass-source.test.ts.
+  if (moduleKey === 'qr-scanner') {
+    if (enabledModules && enabledModules.has('qr-scanner')) return true;
+    return ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead', 'manager', 'it_admin', 'security'].includes(role);
+  }
   return enabledModules ? enabledModules.has(moduleKey) : isModuleEnabledForTenant(tenantSlug, moduleKey);
 }
 

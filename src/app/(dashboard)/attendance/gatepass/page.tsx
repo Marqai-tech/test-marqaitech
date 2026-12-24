@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { Fragment, useEffect, useState, useCallback } from 'react';
 import { FiShield, FiPlus, FiRefreshCw, FiCheckCircle, FiXCircle, FiUserCheck, FiUserX, FiEye, FiX } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import ModuleTips from '@/components/ModuleTips';
 import ApproverChainPreview from '@/components/ApproverChainPreview';
+import SourceQrPanel, { type QrPassLite } from '@/components/attendance/SourceQrPanel';
 
 function getAuthHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
@@ -15,6 +16,8 @@ function getAuthHeaders() {
 
 interface Gatepass {
   id: string;
+  employeeId?: string | null;
+  payload?: { visitors?: { name: string; company?: string | null; phone?: string | null }[] } | null;
   type: string;
   reason: string;
   requestedAt: string;
@@ -50,6 +53,24 @@ export default function GatepassPage() {
     visitorCompany: '',
     visitorPhone: '',
   });
+  // S2: multi-visitor repeater — every visitor gets an INDIVIDUAL QR after
+  // approval. Falls back to the single-visitor fields when one row is used.
+  const [visitors, setVisitors] = useState<{ name: string; company: string; phone: string }[]>([{ name: '', company: '', phone: '' }]);
+  const setVisitor = (i: number, k: 'name' | 'company' | 'phone', v: string) =>
+    setVisitors(prev => prev.map((row, idx) => idx === i ? { ...row, [k]: v } : row));
+
+  // QR passes issued for gatepasses (visitor/contractor)
+  const [qrPasses, setQrPasses] = useState<QrPassLite[]>([]);
+  const fetchQrPasses = useCallback(async () => {
+    try {
+      const r = await fetch('/api/qr-pass?sourceType=gatepass', { headers: getAuthHeaders() });
+      const d = await r.json();
+      if (r.ok) setQrPasses(d.passes || []);
+    } catch { /* non-fatal */ }
+  }, []);
+  useEffect(() => { fetchQrPasses(); }, [fetchQrPasses]);
+  const passesFor = useCallback((gatepassId: string) =>
+    qrPasses.filter(p => p.requestId === gatepassId), [qrPasses]);
 
   const fetchItems = useCallback(async () => {
     setLoading(true);
@@ -73,8 +94,10 @@ export default function GatepassPage() {
       toast.error('Type and reason are required');
       return;
     }
-    if ((form.type === 'visitor' || form.type === 'contractor') && !form.visitorName) {
-      toast.error('Visitor name is required for visitor/contractor gatepasses');
+    const isVisitorType = form.type === 'visitor' || form.type === 'contractor';
+    const namedVisitors = isVisitorType ? visitors.filter(v => v.name.trim()) : [];
+    if (isVisitorType && namedVisitors.length === 0) {
+      toast.error('Add at least one visitor name');
       return;
     }
     setSubmitting(true);
@@ -86,9 +109,12 @@ export default function GatepassPage() {
           type: form.type,
           reason: form.reason,
           requestedAt: new Date(form.requestedAt).toISOString(),
-          visitorName: form.visitorName || null,
-          visitorCompany: form.visitorCompany || null,
-          visitorPhone: form.visitorPhone || null,
+          // multi-visitor: repeater rows (each gets an individual QR later)
+          visitors: isVisitorType ? namedVisitors : undefined,
+          // legacy single-visitor fields (kept for backward compatibility)
+          visitorName: (isVisitorType && namedVisitors[0]) ? namedVisitors[0].name : (form.visitorName || null),
+          visitorCompany: (isVisitorType && namedVisitors[0]) ? (namedVisitors[0].company || null) : (form.visitorCompany || null),
+          visitorPhone: (isVisitorType && namedVisitors[0]) ? (namedVisitors[0].phone || null) : (form.visitorPhone || null),
         }),
       });
       const d = await r.json();
@@ -96,6 +122,7 @@ export default function GatepassPage() {
       toast.success('Gatepass requested');
       setShowForm(false);
       setForm({ type: 'early_departure', reason: '', requestedAt: new Date().toISOString().slice(0, 16), visitorName: '', visitorCompany: '', visitorPhone: '' });
+      setVisitors([{ name: '', company: '', phone: '' }]);
       fetchItems();
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Failed');
@@ -163,19 +190,28 @@ export default function GatepassPage() {
             </div>
           </div>
           {(form.type === 'visitor' || form.type === 'contractor') && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Visitor Name <span className="text-red-500 font-bold">*</span></label>
-                <input type="text" value={form.visitorName} onChange={e => setForm({ ...form, visitorName: e.target.value })} className="3boxes-input w-full" />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Company</label>
-                <input type="text" value={form.visitorCompany} onChange={e => setForm({ ...form, visitorCompany: e.target.value })} className="3boxes-input w-full" />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
-                <input type="text" value={form.visitorPhone} onChange={e => setForm({ ...form, visitorPhone: e.target.value })} className="3boxes-input w-full" />
-              </div>
+            <div className="mt-4 space-y-2">
+              <label className="block text-xs font-semibold text-slate-600">Visitors <span className="text-red-500 font-bold">*</span> — each visitor gets an individual QR after approval</label>
+              {visitors.map((v, i) => (
+                <div key={i} className="grid grid-cols-1 sm:grid-cols-[1fr,1fr,auto,auto] gap-2 items-center">
+                  <input type="text" value={v.name} onChange={e => setVisitor(i, 'name', e.target.value)} placeholder={`Visitor ${i + 1} name`} className="3boxes-input w-full" />
+                  <input type="text" value={v.company} onChange={e => setVisitor(i, 'company', e.target.value)} placeholder="Company (optional)" className="3boxes-input w-full" />
+                  <input type="text" value={v.phone} onChange={e => setVisitor(i, 'phone', e.target.value)} placeholder="Phone" className="3boxes-input w-full sm:w-32" />
+                  <div className="flex gap-1">
+                    {visitors.length > 1 && (
+                      <button type="button" onClick={() => setVisitors(prev => prev.filter((_, idx) => idx !== i))} className="p-2 rounded-lg border border-slate-200 text-slate-400 hover:text-red-500" title="Remove visitor">
+                        <FiX className="w-4 h-4" />
+                      </button>
+                    )}
+                    {i === visitors.length - 1 && visitors.length < 10 && (
+                      <button type="button" onClick={() => setVisitors(prev => [...prev, { name: '', company: '', phone: '' }])} className="px-3 py-2 rounded-lg border border-slate-200 text-sm font-bold text-teal-600 hover:bg-teal-50" title="Add another visitor">
+                        <FiPlus className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              <p className="text-[11px] text-slate-400">After the gate pass is approved (manager + security), the admin generates one QR per visitor with an optional time validity — visitors scan it at the gate (selfie proof may be required at entry and exit).</p>
             </div>
           )}
           <div className="mt-4">
@@ -216,7 +252,8 @@ export default function GatepassPage() {
               ) : items.length === 0 ? (
                 <tr><td colSpan={isAdmin ? 10 : 9} className="text-center py-12 text-slate-500">No gatepass requests yet</td></tr>
               ) : items.map(r => (
-                <tr key={r.id} className="hover:bg-slate-50">
+                <Fragment key={r.id}>
+                <tr className="hover:bg-slate-50">
                   <td className="px-4 py-3 text-slate-700 capitalize">{r.type.replace('_', ' ')}</td>
                   <td className="px-4 py-3 text-slate-700">
                     {r.visitorName ? (
@@ -266,6 +303,30 @@ export default function GatepassPage() {
                     </div>
                   </td>
                 </tr>
+                {(() => {
+                  // QR sub-row: visitor/contractor passes that are fully
+                  // approved (or already have QRs issued)
+                  const isVisitorType = r.type === 'visitor' || r.type === 'contractor';
+                  const fullyApproved = (r.managerStatus === 'approved' && r.securityStatus === 'approved')
+                    || r.status === 'approved' || r.status === 'completed';
+                  const hasPasses = qrPasses.some(qp => qp.requestId === r.id);
+                  if (!isVisitorType || (!fullyApproved && !hasPasses)) return null;
+                  return (
+                    <tr className="bg-violet-50/30">
+                      <td colSpan={10} className="px-4 pb-3">
+                        <SourceQrPanel
+                          sourceId={r.id}
+                          sourceType="gatepass"
+                          mode="visitor"
+                          isAdmin={isAdmin && fullyApproved}
+                          passes={passesFor(r.id)}
+                          onRefresh={() => void fetchQrPasses()}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })()}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -342,17 +403,38 @@ export default function GatepassPage() {
                 </div>
               </div>
 
-              {/* Visitor details */}
-              {(viewTarget.visitorName || viewTarget.visitorCompany || viewTarget.visitorPhone) && (
+              {/* Visitor details (multi-visitor payload first, legacy single after) */}
+              {(viewTarget.payload?.visitors?.length ? true : !!(viewTarget.visitorName || viewTarget.visitorCompany || viewTarget.visitorPhone)) && (
                 <div className="p-3 rounded-lg border border-indigo-100 bg-indigo-50/50">
                   <p className="text-[10px] font-semibold text-indigo-500 uppercase tracking-wider mb-2">Visitor / Contractor Details</p>
-                  <div className="grid grid-cols-3 gap-3 text-sm">
-                    <div><span className="text-slate-500">Name:</span> <span className="text-slate-800">{viewTarget.visitorName || '—'}</span></div>
-                    <div><span className="text-slate-500">Company:</span> <span className="text-slate-800">{viewTarget.visitorCompany || '—'}</span></div>
-                    <div><span className="text-slate-500">Phone:</span> <span className="text-slate-800">{viewTarget.visitorPhone || '—'}</span></div>
-                  </div>
+                  {(viewTarget.payload?.visitors?.length ? viewTarget.payload.visitors : [{ name: viewTarget.visitorName || '', company: viewTarget.visitorCompany || null, phone: viewTarget.visitorPhone || null }]).map((v, i) => (
+                    <div key={i} className="grid grid-cols-3 gap-3 text-sm mb-1 last:mb-0">
+                      <div><span className="text-slate-500">Name:</span> <span className="text-slate-800">{v.name || '—'}</span></div>
+                      <div><span className="text-slate-500">Company:</span> <span className="text-slate-800">{v.company || '—'}</span></div>
+                      <div><span className="text-slate-500">Phone:</span> <span className="text-slate-800">{v.phone || '—'}</span></div>
+                    </div>
+                  ))}
                 </div>
               )}
+
+              {/* QR passes — generate (admin) / view + extend (employee) */}
+              {(() => {
+                const isVisitorType = viewTarget.type === 'visitor' || viewTarget.type === 'contractor';
+                const fullyApproved = (viewTarget.managerStatus === 'approved' && viewTarget.securityStatus === 'approved')
+                  || viewTarget.status === 'approved' || viewTarget.status === 'completed';
+                const hasPasses = qrPasses.some(qp => qp.requestId === viewTarget.id);
+                if (!isVisitorType || (!fullyApproved && !hasPasses)) return null;
+                return (
+                  <SourceQrPanel
+                    sourceId={viewTarget.id}
+                    sourceType="gatepass"
+                    mode="visitor"
+                    isAdmin={isAdmin && fullyApproved}
+                    passes={passesFor(viewTarget.id)}
+                    onRefresh={() => void fetchQrPasses()}
+                  />
+                );
+              })()}
 
               {/* Reason */}
               <div>

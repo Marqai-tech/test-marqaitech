@@ -6997,6 +6997,11 @@ model Gatepass {
   reason      String
   status      String   @default("pending") // pending, approved, rejected, completed, cancelled
 
+  // QR workflows (2026-12-24): multi-visitor gate passes — the employees'
+  // visitor repeater stores { visitors: [{name, company, phone}] } here;
+  // the legacy single-visitor columns stay for backward compatibility.
+  payload     Json?
+
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -11165,7 +11170,8 @@ model QrPass {
   tokenHash   String    @unique // SHA-256 hex of the raw token (raw token only lives in the QR image)
   purpose     String    // gate_pass | short_permission | temp_login | visitor_pass
   subjectRef  String?   // employeeId of the requester (who sees/extends the pass)
-  requestId   String?   // AttendanceRequest.id this pass was issued for (hourly permission / visitor gate pass)
+  requestId   String?   // source row id (HourlyPermission / Gatepass / AttendanceRequest)
+  sourceType  String?   // hourly_permission | gatepass | attendance_request — which table requestId points into
   visitorName String?   // visitor_pass: the individual visitor this QR belongs to
   issuedBy    String?   // issuing user id (HR/security/admin)
   issuedTo    String?   // display name of the holder for the guard console

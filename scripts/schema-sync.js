@@ -117,6 +117,8 @@ async function main() {
     `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReviewedAt" TIMESTAMP(3)`,
     `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "extensionReviewedBy" TEXT`,
     `CREATE INDEX IF NOT EXISTS "QrPass_requestId_idx" ON "QrPass"("requestId")`,
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "sourceType" TEXT`,
+    `ALTER TABLE "Gatepass" ADD COLUMN IF NOT EXISTS "payload" JSONB`,
 
     // ─── Tenant: new SRS columns (REQ-GL-01/03/06, REQ-SA-02) ───
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'en'`,

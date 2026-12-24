@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { Fragment, useEffect, useState, useCallback } from 'react';
 import { FiClock, FiPlus, FiRefreshCw, FiZap, FiCheckCircle, FiXCircle, FiInfo, FiEye, FiX, FiEdit2 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import ModuleTips from '@/components/ModuleTips';
 import ApproverChainPreview from '@/components/ApproverChainPreview';
+import SourceQrPanel, { type QrPassLite } from '@/components/attendance/SourceQrPanel';
 
 function getAuthHeaders() {
   const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
@@ -38,6 +39,35 @@ export default function PermissionPage() {
   const [submitting, setSubmitting] = useState(false);
   const [viewTarget, setViewTarget] = useState<Permission | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+
+  // ─── QR passes for hourly permissions (scenario 1) + the tenant's
+  // configured punch-validation channel, shown on the apply form ───
+  const [qrPasses, setQrPasses] = useState<QrPassLite[]>([]);
+  const [permPunchType, setPermPunchType] = useState('web');
+  const [permSelfieMandatory, setPermSelfieMandatory] = useState(false);
+
+  const fetchQrPasses = useCallback(async () => {
+    try {
+      const r = await fetch('/api/qr-pass?sourceType=hourly_permission', { headers: getAuthHeaders() });
+      const d = await r.json();
+      if (r.ok) setQrPasses(d.passes || []);
+    } catch { /* non-fatal */ }
+  }, []);
+  useEffect(() => { fetchQrPasses(); }, [fetchQrPasses]);
+  useEffect(() => {
+    fetch('/api/attendance/punch-config', { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (d?.config) {
+          setPermPunchType(String(d.config.permissionPunchType || 'web'));
+          setPermSelfieMandatory(!!d.config.permissionQrSelfieMandatory);
+        }
+      })
+      .catch(() => null);
+  }, []);
+
+  const passesFor = useCallback((permissionId: string) =>
+    qrPasses.filter(p => p.requestId === permissionId), [qrPasses]);
 
   const today = new Date().toISOString().split('T')[0];
   const [form, setForm] = useState({
@@ -182,6 +212,17 @@ export default function PermissionPage() {
             <label className="block text-xs font-medium text-slate-600 mb-1">Reason <span className="text-red-500 font-bold">*</span></label>
             <input type="text" value={form.reason} onChange={e => setForm({ ...form, reason: e.target.value })} className="3boxes-input w-full" placeholder="e.g. Bank visit, personal errand" />
           </div>
+          <div className="mt-4 p-3 bg-violet-50 border border-violet-100 rounded-lg">
+            <p className="text-xs text-violet-700">
+              <strong>Gate validation:</strong> approved hourly permissions are validated at the gate via{' '}
+              <b className="uppercase">{permPunchType}</b>
+              {permPunchType === 'qr'
+                ? permSelfieMandatory
+                  ? ' — the admin will issue a QR pass beside your approved request (selfie verification mandatory: only you can use it).'
+                  : ' — the admin will issue a QR pass beside your approved request.'
+                : ' punch — no QR pass is issued for this type.'}
+            </p>
+          </div>
           {computedHours > 0 && (
             <div className="mt-4 p-3 bg-green-50 border border-green-100 rounded-lg">
               <p className="text-sm text-green-700 font-medium">
@@ -223,7 +264,8 @@ export default function PermissionPage() {
               ) : items.length === 0 ? (
                 <tr><td colSpan={isAdmin ? 9 : 8} className="text-center py-12 text-slate-500">No permission requests yet</td></tr>
               ) : items.map(r => (
-                <tr key={r.id} className="hover:bg-slate-50">
+                <Fragment key={r.id}>
+                <tr className="hover:bg-slate-50">
                   {isAdmin && <td className="px-4 py-3 text-slate-700">{r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : '—'}</td>}
                   <td className="px-4 py-3 text-slate-700">{fmtDate(r.date)}</td>
                   <td className="px-4 py-3 text-slate-700">{fmtTime(r.startTime)}</td>
@@ -264,6 +306,21 @@ export default function PermissionPage() {
                     </div>
                   </td>
                 </tr>
+                {(r.status === 'approved' || qrPasses.some(qp => qp.requestId === r.id)) && (
+                  <tr className="bg-violet-50/30">
+                    <td colSpan={isAdmin ? 9 : 8} className="px-4 pb-3">
+                      <SourceQrPanel
+                        sourceId={r.id}
+                        sourceType="hourly_permission"
+                        mode="permission"
+                        isAdmin={isAdmin}
+                        passes={passesFor(r.id)}
+                        onRefresh={() => void fetchQrPasses()}
+                      />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -343,6 +400,18 @@ export default function PermissionPage() {
                 <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Reason</p>
                 <p className="text-sm text-slate-700 bg-slate-50 rounded-lg px-3 py-2 border border-slate-100 min-h-[38px]">{viewTarget.reason || '—'}</p>
               </div>
+
+              {/* QR pass — generate (admin) / view + extend (employee) */}
+              {(viewTarget.status === 'approved' || qrPasses.some(qp => qp.requestId === viewTarget.id)) && (
+                <SourceQrPanel
+                  sourceId={viewTarget.id}
+                  sourceType="hourly_permission"
+                  mode="permission"
+                  isAdmin={isAdmin}
+                  passes={passesFor(viewTarget.id)}
+                  onRefresh={() => void fetchQrPasses()}
+                />
+              )}
             </div>
 
             {/* Footer */}

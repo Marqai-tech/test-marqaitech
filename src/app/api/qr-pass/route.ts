@@ -58,6 +58,7 @@ export async function GET(request: Request) {
       where.subjectRef = q.subjectRef;
     }
     if (q.requestId) where.requestId = q.requestId;
+    if (q.sourceType) where.sourceType = q.sourceType;
     if (q.extensionPending === '1') where.extensionStatus = 'pending';
     if (q.active === '1') {
       where.revokedAt = null;
@@ -72,7 +73,7 @@ export async function GET(request: Request) {
         id: true, purpose: true, subjectRef: true, issuedTo: true, branchId: true,
         maxUses: true, usedCount: true, expiresAt: true, lastUsedAt: true,
         revokedAt: true, notes: true, createdAt: true,
-        requestId: true, visitorName: true, selfieRequired: true,
+        requestId: true, sourceType: true, visitorName: true, selfieRequired: true,
         entrySelfieAt: true,
         extensionStatus: true, extensionReason: true, extensionRequestedAt: true, extensionMinutes: true,
         scans: { orderBy: { createdAt: 'desc' }, take: 10, select: { id: true, scanRole: true, verdict: true, byName: true, createdAt: true } },
