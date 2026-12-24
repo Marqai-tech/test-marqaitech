@@ -82,39 +82,42 @@ export async function POST(request: Request) {
     }
     if (isNaN(requestedAt.getTime())) return fail('Invalid requested date/time — provide requestedAt or date + outTime');
 
+    const isEmployeePass = type === 'early_departure' || type === 'late_arrival';
     let employeeId: string | null = null;
     let empCompanyId: string | null = null;
-    if (type === 'early_departure' || type === 'late_arrival') {
-      // Admins (Apply Attendance by HR) may submit on behalf of a selected
-      // employee via body.employeeId. Everyone else is always themselves.
-      // NOTE: findEmployeeByEmail MUST receive the tenant `db` — the legacy
-      // no-db fallback resolved the employee against the platform database,
-      // producing an id that violated Gatepass_employeeId_fkey on create.
-      const onBehalfId = typeof body.employeeId === 'string' ? body.employeeId.trim() : '';
-      if (onBehalfId && isAdminRole(user.role)) {
-        const target = await db.employee.findUnique({
-          where: { id: onBehalfId },
-          select: { id: true, companyId: true },
-        });
-        if (!target) return fail('Selected employee not found', 404);
-        employeeId = target.id;
-        empCompanyId = target.companyId || null;
-      } else {
-        if (onBehalfId && !isAdminRole(user.role)) {
-          return fail('You can only submit gatepass requests for yourself', 403);
-        }
-        const emp = await findEmployeeByEmail(user.email, db);
-        if (!emp) return fail('Employee record not found', 404);
-        employeeId = emp.id;
-        empCompanyId = emp.companyId || null;
+    // ─── Resolve the REQUESTING employee for every pass type ───
+    // QR workflows (2026-12-24): visitor/contractor passes ALSO link the
+    // requesting employee (the host who invites the visitors) — the
+    // per-visitor QR passes are issued to THEM, shown beside their request
+    // and they get the expiry/extension notifications. Previously visitor
+    // passes carried a NULL employeeId, leaving the QR flow with no owner.
+    // NOTE: findEmployeeByEmail MUST receive the tenant `db` — the legacy
+    // no-db fallback resolved the employee against the platform database,
+    // producing an id that violated Gatepass_employeeId_fkey on create.
+    const onBehalfId = typeof body.employeeId === 'string' ? body.employeeId.trim() : '';
+    if (onBehalfId && isAdminRole(user.role)) {
+      const target = await db.employee.findUnique({
+        where: { id: onBehalfId },
+        select: { id: true, companyId: true },
+      });
+      if (!target) return fail('Selected employee not found', 404);
+      employeeId = target.id;
+      empCompanyId = target.companyId || null;
+    } else {
+      if (onBehalfId && !isAdminRole(user.role)) {
+        return fail('You can only submit gatepass requests for yourself', 403);
       }
+      const emp = await findEmployeeByEmail(user.email, db);
+      if (!emp) return fail('Employee record not found', 404);
+      employeeId = emp.id;
+      empCompanyId = emp.companyId || null;
     }
 
     // ─── Unified Rule Engine enforcement ─────────────────────────────
     // Honor the unified AttendanceWorkflowConfig gate-pass rules: monthly
     // cap (gatePassMaxPerMonth), geofencing/IP whitelist, QR requirement.
-    // Skip for visitor/contractor passes (no employee context).
-    if (employeeId) {
+    // Skip for visitor/contractor passes (no time-loss rules to enforce).
+    if (isEmployeePass) {
       try {
         const { config } = await loadWorkflowConfig(db, empCompanyId, 'GATE_PASS');
         const ctx = await buildRequestContext(db, {
@@ -144,7 +147,7 @@ export async function POST(request: Request) {
     let managerApprovedAt: Date | null = null;
     let autoApprovalDecision: { autoApproved: boolean; reason: string; confidence: number } | null = null;
 
-    if (employeeId) {
+    if (employeeId && isEmployeePass) {
       const ctx = await buildContext(employeeId);
       const minutesOffset = typeof body.minutesOffset === 'number'
         ? Number(body.minutesOffset)
@@ -152,7 +155,7 @@ export async function POST(request: Request) {
       const decision = await evaluateGatepassAutoApproval(ctx, {
         type,
         minutesOffset,
-        isVisitor: false,
+        isVisitor: !isEmployeePass,
       });
       autoApprovalDecision = decision;
       if (decision.autoApproved) {
