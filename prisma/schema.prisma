@@ -11140,3 +11140,30 @@ model GOActivityLog {
 
   @@index([createdAt])
 }
+
+// ─── QR Pass engine (gate pass / short permission / temp employee login) ───
+// Free stack: `qrcode` npm (image drawing) + node:crypto randomBytes(32) +
+// SHA-256 hash-on-file (never store the raw token). Expiry and single-use
+// locking are enforced server-side by one atomic guarded UPDATE:
+//   revokedAt IS NULL AND expiresAt > NOW() AND usedCount < maxUses
+// See src/lib/qr-pass.ts (TDD: qr-pass.test.ts) and /api/qr-pass routes.
+model QrPass {
+  id          String    @id @default(cuid())
+  tokenHash   String    @unique // SHA-256 hex of the raw token (raw token only lives in the QR image)
+  purpose     String    // gate_pass | short_permission | temp_login
+  subjectRef  String?   // employeeId / gatepass requestId / permission requestId
+  issuedBy    String?   // issuing user id (HR/security/admin)
+  issuedTo    String?   // display name of the holder for the guard console
+  branchId    String?   // branch scope the guard console validates against
+  maxUses     Int       @default(1) // gate_pass = 2 (OUT + IN); others 1
+  usedCount   Int       @default(0)
+  expiresAt   DateTime
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  notes       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([purpose, expiresAt])
+  @@index([subjectRef])
+}

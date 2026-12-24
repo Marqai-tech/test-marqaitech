@@ -27,6 +27,7 @@ import {
 } from 'react-icons/fi';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
+import Counter from '@/components/ui/counter';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { getToken } from '@/lib/token-storage';
@@ -428,7 +429,59 @@ export default function MyAttendanceDashboardPage() {
               </span>
             </div>
             <div className="text-right">
-              <b className="block font-mono text-xl font-semibold tracking-tight">{now.toLocaleTimeString('en-IN', { hour12: false })}</b>
+              {/* Live clock — react-bits Counter UI (rolling digits, HH:MM:SS) */}
+              <div className="flex items-baseline justify-end gap-0.5 font-mono">
+                <Counter
+                  value={now.getHours()}
+                  minDigits={2}
+                  fontSize={26}
+                  fontWeight={600}
+                  direction="auto"
+                  duration={0.7}
+                  bounce={0.2}
+                  stagger={0.04}
+                  fade={0.3}
+                  gap={0}
+                  decimals={0}
+                  motionBlur
+                  intro={false}
+                  tabular
+                />
+                <span className="text-[26px] font-semibold leading-none opacity-60 select-none" aria-hidden>:</span>
+                <Counter
+                  value={now.getMinutes()}
+                  minDigits={2}
+                  fontSize={26}
+                  fontWeight={600}
+                  direction="auto"
+                  duration={0.7}
+                  bounce={0.2}
+                  stagger={0.04}
+                  fade={0.3}
+                  gap={0}
+                  decimals={0}
+                  motionBlur
+                  intro={false}
+                  tabular
+                />
+                <span className="text-[26px] font-semibold leading-none opacity-60 select-none" aria-hidden>:</span>
+                <Counter
+                  value={now.getSeconds()}
+                  minDigits={2}
+                  fontSize={26}
+                  fontWeight={600}
+                  direction="auto"
+                  duration={0.7}
+                  bounce={0.2}
+                  stagger={0.04}
+                  fade={0.3}
+                  gap={0}
+                  decimals={0}
+                  motionBlur
+                  intro={false}
+                  tabular
+                />
+              </div>
               <span className="text-[11px] text-thb-text-muted">{MDAYS[now.getDay()]}, {today.slice(8)} {MONTHS[+today.slice(5, 7) - 1]}</span>
             </div>
           </div>

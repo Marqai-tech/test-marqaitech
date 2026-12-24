@@ -64,7 +64,13 @@ function fmtTimeHM(d: Date): string {
 
 export default function SelfiePunchPage() {
   const user = useAuthStore(s => s.user);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  // One dedicated ref per <video> stage (wizard + punch console). The old
+  // single shared videoRef made srcObject land on whichever element React
+  // last mounted — after an enrollStatus re-render remounted the nodes, the
+  // live stream ended up attached to a detached <video>, so the camera LED
+  // was on but the visible block stayed black (face not displayed).
+  const wizardVideoRef = useRef<HTMLVideoElement | null>(null);
+  const consoleVideoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
@@ -158,16 +164,46 @@ export default function SelfiePunchPage() {
   useEffect(() => { loadRecent() }, [loadRecent]);
 
   /* ── camera ── */
+  // Attach the live stream to every mounted <video> stage. Safe to call
+  // repeatedly (re-assigning srcObject is a no-op for the same stream) and
+  // after re-renders, so a remounted stage always shows the live picture.
+  const attachStream = useCallback(() => {
+    const stream = streamRef.current;
+    if (!stream) return;
+    for (const ref of [wizardVideoRef, consoleVideoRef]) {
+      const el = ref.current;
+      if (el && el.srcObject !== stream) {
+        el.srcObject = stream;
+        el.play().catch(() => null); // autoplay is muted+playsInline → allowed
+      }
+    }
+  }, []);
+
+  // While the camera is on, re-attach whenever a stage (re)mounts —
+  // covers the enrollStatus-driven re-renders that previously left the
+  // visible stage without a srcObject (the "face not displayed" bug).
+  useEffect(() => { attachStream() }, [attachStream, cameraState, enrollStatus, wizardStep]);
+
   const startCamera = async () => {
     setCameraState('starting');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 } });
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => null);
-      }
       setCameraState('on');
+      // Attach AFTER the state flip so React has mounted the stage that
+      // renders for cameraState === 'on'; the effect above re-attaches any
+      // stage mounted later.
+      attachStream();
+      // Ensure at least one stage has real frames before capture is possible.
+      const el = wizardVideoRef.current || consoleVideoRef.current;
+      if (el) {
+        await new Promise<void>(resolve => {
+          if (el.readyState >= 1) return resolve();
+          const onReady = () => { el.removeEventListener('loadedmetadata', onReady); resolve(); };
+          el.addEventListener('loadedmetadata', onReady, { once: true });
+          window.setTimeout(resolve, 2000); // don't hang forever
+        });
+      }
     } catch (e) {
       const name = (e as DOMException)?.name || '';
       setCameraState(name === 'NotAllowedError' ? 'denied' : 'unavailable');
@@ -176,12 +212,20 @@ export default function SelfiePunchPage() {
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) { streamRef.current.getTracks().forEach(tr => tr.stop()); streamRef.current = null; }
+    for (const ref of [wizardVideoRef, consoleVideoRef]) {
+      const el = ref.current;
+      if (el) el.srcObject = null;
+    }
     setCameraState('idle');
   }, []);
 
   const capture = () => {
-    if (cameraState !== 'on' || !videoRef.current || !canvasRef.current) return null;
-    const video = videoRef.current;
+    if (cameraState !== 'on') return null;
+    // Prefer the stage that actually has live frames (videoWidth > 0) —
+    // guards against capturing a still-empty <video> right after start.
+    const stages = [wizardVideoRef.current, consoleVideoRef.current].filter(Boolean) as HTMLVideoElement[];
+    const video = stages.find(v => v.videoWidth > 0) || stages[0];
+    if (!video || !canvasRef.current) return null;
     const canvas = canvasRef.current;
     canvas.width = video.videoWidth || 640;
     canvas.height = video.videoHeight || 480;
@@ -446,7 +490,7 @@ export default function SelfiePunchPage() {
                   <b className="block text-[13.5px] text-thb-text-primary">{VIEWS[wizardStep].title}</b>
                   <span className="block text-[12px] text-thb-text-muted mt-0.5 mb-2.5">{VIEWS[wizardStep].hint}</span>
                   <div className="relative rounded-2xl overflow-hidden border border-thb-border bg-slate-900 aspect-video grid place-items-center mb-3">
-                    <video ref={videoRef} playsInline muted className={`absolute inset-0 w-full h-full object-cover ${cameraState === 'on' ? '' : 'opacity-0'}`} />
+                    <video ref={wizardVideoRef} playsInline muted className={`absolute inset-0 w-full h-full object-cover ${cameraState === 'on' ? '' : 'opacity-0'}`} />
                     {cameraState !== 'on' && (
                       <div className="text-center px-6 relative z-10">
                         <span className="w-12 h-12 rounded-full grid place-items-center bg-slate-800 mx-auto mb-2.5">
@@ -583,7 +627,7 @@ export default function SelfiePunchPage() {
 
             {/* camera stage */}
             <div className="relative rounded-2xl overflow-hidden border border-thb-border bg-slate-900 aspect-video grid place-items-center">
-              <video ref={videoRef} playsInline muted className={`absolute inset-0 w-full h-full object-cover ${cameraState === 'on' ? '' : 'opacity-0'}`} />
+              <video ref={consoleVideoRef} playsInline muted className={`absolute inset-0 w-full h-full object-cover ${cameraState === 'on' ? '' : 'opacity-0'}`} />
               {captured && <img src={captured} alt="Selfie capture" className="absolute inset-0 w-full h-full object-cover" />}
               {cameraState !== 'on' && !captured && (
                 <div className="text-center px-6 relative z-10">

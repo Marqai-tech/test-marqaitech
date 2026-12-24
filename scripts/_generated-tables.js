@@ -5130,4 +5130,25 @@ module.exports = [
   CONSTRAINT "GOActivityLog_pkey" PRIMARY KEY ("id")
 )`,
   `CREATE INDEX IF NOT EXISTS "GOActivityLog_createdAt_idx" ON "GOActivityLog"("createdAt")`,
+  `CREATE TABLE IF NOT EXISTS "QrPass" (
+  "id" TEXT NOT NULL,
+  "tokenHash" TEXT NOT NULL,
+  "purpose" TEXT NOT NULL,
+  "subjectRef" TEXT,
+  "issuedBy" TEXT,
+  "issuedTo" TEXT,
+  "branchId" TEXT,
+  "maxUses" INTEGER NOT NULL DEFAULT 1,
+  "usedCount" INTEGER NOT NULL DEFAULT 0,
+  "expiresAt" TIMESTAMP(3) NOT NULL,
+  "lastUsedAt" TIMESTAMP(3),
+  "revokedAt" TIMESTAMP(3),
+  "notes" TEXT,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL,
+  CONSTRAINT "QrPass_pkey" PRIMARY KEY ("id")
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "QrPass_tokenHash_key" ON "QrPass"("tokenHash")`,
+  `CREATE INDEX IF NOT EXISTS "QrPass_purpose_expiresAt_idx" ON "QrPass"("purpose", "expiresAt")`,
+  `CREATE INDEX IF NOT EXISTS "QrPass_subjectRef_idx" ON "QrPass"("subjectRef")`,
 ];
