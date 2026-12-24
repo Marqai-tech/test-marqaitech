@@ -18,3 +18,9 @@ node_modules
 public/downloads
 test-shots
 pgdata
+
+# CLI-direct deploys: untracked work that is not wired/committed yet.
+# (git-based deploys never include untracked files; these guard manual ones.)
+src/app/api/collaboration/chat/google-meet
+src/app/preboarding
+src/app/genspark-onboarding
