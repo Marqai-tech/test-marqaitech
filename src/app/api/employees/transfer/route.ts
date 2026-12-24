@@ -871,9 +871,13 @@ export async function GET(request: Request) {
       ) as any[];
     } catch (err) {
       console.error('[Transfer GET] query failed:', err);
+      // Keep the computed ?employeeId=/workflow extras AND surface a short
+      // debug marker so a broken Transfer table never blanks the form data.
       return NextResponse.json({
         transfers: [],
         pagination: { page, limit, total: 0, totalPages: 0 },
+        ...responseExtras,
+        debugError: String((err as Error)?.message || err).slice(0, 220),
       }, { headers: corsHeaders() });
     }
 
