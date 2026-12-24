@@ -822,18 +822,20 @@ export async function GET(request: Request) {
     const params: unknown[] = [];
     if (employeeId) {
       params.push(employeeId);
-      conditions.push(`"employeeId" = $${params.length}`);
+      // Qualified with t. — the query joins Employee (which also has an
+      // "employeeId" column) and Postgres raises 42702 "ambiguous" otherwise.
+      conditions.push(`t."employeeId" = $${params.length}`);
     }
     if (status) {
       params.push(status);
-      conditions.push(`"status" = $${params.length}`);
+      conditions.push(`t."status" = $${params.length}`);
     }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     let total = 0;
     try {
       const countRows = await db.$queryRawUnsafe(
-        `SELECT COUNT(*)::int AS count FROM "Transfer" ${whereClause}`,
+        `SELECT COUNT(*)::int AS count FROM "Transfer" t ${whereClause}`,
         ...params,
       ) as any[];
       total = countRows?.[0]?.count || 0;
