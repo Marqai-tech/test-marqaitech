@@ -45,7 +45,8 @@ const flowItems = (req: any, configuredTiers: any[]) => {
     }));
   }
   if (configuredTiers.length) return configuredTiers.map((t: any) => ({ t: t.label, s: 'Not started' }));
-  return [{ t: 'Direct apply', s: 'No approval workflow configured — transfers apply on submission' }];
+  // BUG_513 — a transfer cannot start without a configured workflow; the API answers 409.
+  return [{ t: 'Not configured', s: 'Configure the Transfer approval workflow in Approval Workflow Settings — transfers cannot be submitted until then' }];
 };
 
 const statusTone = (t: any) => {
@@ -130,13 +131,16 @@ export default function TransferPage() {
 
   const loadTransfers = () => {
     setLoading(true);
-    fetch(apiUrl('/api/employees/transfer?limit=50'), { headers: getAuthHeaders() })
+    fetch(apiUrl('/api/employees/transfer?limit=50&workflow=1'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
         const list = d.transfers || d.data || d.items || [];
         setTransfers(list);
         setLoading(false);
-        // BUG_522 — the panel mirrors the newest request that runs on the engine.
+        // BUG_522 — the panel shows the CONFIGURED workflow levels even before
+        // an employee is selected, and mirrors the newest request that runs on
+        // the engine (live status per level) once a transfer exists.
+        if (d.approvalFlow) setFlow(d.approvalFlow);
         const withApproval = list.find((t: any) => t.approval);
         setFlowReq(withApproval?.approval || null);
       })
@@ -255,6 +259,12 @@ export default function TransferPage() {
 
   const submit = async () => {
     if (!selectedEmp) { toast('Select an employee first', 'red'); return; }
+    // BUG_513 — mirror the server gate: without an Active transfer workflow the
+    // request is refused (409) before anything is inserted.
+    if (!isPromotion && workflowMissing) {
+      toast('Transfer workflow is not configured - set it up in Approval Workflow Settings first', 'red');
+      return;
+    }
     const errs = validateForm();
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
@@ -395,13 +405,20 @@ export default function TransferPage() {
         ['Cost Center', curCostCentre, costCentres],
       ];
 
+  // BUG_513 — the Submit button is disabled (and the footer explains why) when the
+  // API reports that no Active transfer workflow exists; the server enforces it too.
+  const workflowMissing = flow?.configured === false;
+
   const flowSub = flowReq
     ? `Request ${flowReq.requestNo} — ${flowReq.status === 'in_progress'
         ? `pending approval, level ${flowReq.currentLevel}/${flowReq.totalLevels}`
         : flowReq.status === 'approved' ? 'approved — all levels completed' : flowReq.status}`
     : (flow?.configured
         ? 'Configured workflow — levels start when a transfer is submitted'
-        : 'No approval workflow configured — transfers apply directly on submission');
+        : flow
+          // BUG_513 — honest gate: no Active transfer workflow → the API refuses (409).
+          ? 'No Active transfer workflow — set it up in Approval Workflow Settings before submitting'
+          : 'Loading the configured approval workflow…');
 
   return (
     <div className="content-in">
@@ -537,8 +554,10 @@ export default function TransferPage() {
                 {fieldErrors.reportingManager && <div className="xs" style={{ color: '#b91c1c', marginTop: 4 }}>{fieldErrors.reportingManager}</div>}
               </Section>
               <Section title="Leave & Attendance — auto-mapped"
-                sub="Current mappings come from the employee record; the mapped policy applies from the effective date"
-                right={<Badge tone={selectedEmpOpt ? 'green' : 'gray'}>{selectedEmpOpt ? 'Ready to map' : 'Awaiting selection'}</Badge>}>
+                sub={effDate && effDate > todayStr()
+                  ? `Current mappings come from the employee record; the chosen policy, balance rule, attendance cut-off and pending-leave handling apply from the effective date (${effDate})`
+                  : 'Current mappings come from the employee record; the chosen policy, balance rule, attendance cut-off and pending-leave handling apply on approval'}
+                right={<Badge tone={selectedEmpOpt ? 'green' : 'gray'}>{selectedEmpOpt ? (effDate && effDate > todayStr() ? 'Applies from effective date' : 'Ready to map') : 'Awaiting selection'}</Badge>}>
                 {!selectedEmp ? (
                   <div className="muted sm empty-note" style={{ padding: 24, textAlign: 'center' }}>
                     <Icon name="info" size={16} style={{ opacity: 0.5, marginBottom: 6 }} />
@@ -584,9 +603,15 @@ export default function TransferPage() {
                           placeholder={policiesInfo?.suggestedAttendance?.name || 'Auto-mapped'}
                         />
                       </Field>
-                      <Field label="Leave balance on transfer" req><Select options={['Carry forward (pro-rated)', 'Encash & reset', 'Carry forward as-is']} value={balanceOpt} onChange={(e: any) => setBalanceOpt(e.target.value)} /></Field>
-                      <Field label="Attendance cut-off"><Select options={['Effective date', 'End of payroll month']} value={attCutOff} onChange={(e: any) => setAttCutOff(e.target.value)} /></Field>
-                      <Field label="Pending leave requests"><Select options={['Re-route to new approver', 'Auto-cancel']} value={pendingLeaveOpt} onChange={(e: any) => setPendingLeaveOpt(e.target.value)} /></Field>
+                      <Field label="Leave balance on transfer" req hint={balanceOpt === 'Encash & reset' ? 'Remaining days are posted as encashment ledger entries (payout runs through payroll)' : balanceOpt === 'Carry forward as-is' ? 'Balances stay untouched' : 'Available days flagged as carried forward under the new policy'}>
+                        <Select options={['Carry forward (pro-rated)', 'Encash & reset', 'Carry forward as-is']} value={balanceOpt} onChange={(e: any) => setBalanceOpt(e.target.value)} />
+                      </Field>
+                      <Field label="Attendance cut-off" hint={attCutOff === 'End of payroll month' ? 'Attendance counts under the new branch/policy from the 1st of the next month' : 'Attendance counts under the new branch/policy from the effective date'}>
+                        <Select options={['Effective date', 'End of payroll month']} value={attCutOff} onChange={(e: any) => setAttCutOff(e.target.value)} />
+                      </Field>
+                      <Field label="Pending leave requests" hint={pendingLeaveOpt === 'Auto-cancel' ? 'Pending leave requests of the employee are cancelled on approval' : 'Pending leave requests move to the new reporting manager on approval'}>
+                        <Select options={['Re-route to new approver', 'Auto-cancel']} value={pendingLeaveOpt} onChange={(e: any) => setPendingLeaveOpt(e.target.value)} />
+                      </Field>
                     </Grid></div>
                   </>
                 )}
@@ -640,10 +665,14 @@ export default function TransferPage() {
                 <Check label="Move reportees" on={oMoveReportees} onChange={setOMoveReportees} />
               </div></Section>
               <div className="ffoot">
-                <span className="muted xs">At least one assignment must change — the request runs through the configured approval workflow</span>
+                <span className="muted xs" style={workflowMissing ? { color: '#b91c1c' } : undefined}>
+                  {workflowMissing
+                    ? 'No Active transfer workflow — configure it in Approval Workflow Settings to submit transfers'
+                    : 'At least one assignment must change — the request runs through the configured approval workflow'}
+                </span>
                 <div className="row g8">
                   <Btn onClick={() => { setNewAssign({}); setEffDate(''); setRemarks(''); setFieldErrors({}); setRp({}); setPolicySel({}); }}>Cancel</Btn>
-                  <Btn variant="primary" icon="check" disabled={submitting} onClick={submit}>{submitting ? 'Submitting…' : 'Submit for Approval'}</Btn>
+                  <Btn variant="primary" icon="check" disabled={submitting || workflowMissing} onClick={submit}>{submitting ? 'Submitting…' : 'Submit for Approval'}</Btn>
                 </div>
               </div>
             </>
@@ -660,9 +689,18 @@ export default function TransferPage() {
                   <dt>Joined</dt><dd>{selectedEmp?.dateOfJoining ? new Date(selectedEmp.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
                   {isPromotion && <><dt>Grade</dt><dd>{curGrade || '—'}</dd></>}
                   {isPromotion && <><dt>Current CTC</dt><dd>{fmtCtc(curCtc)}</dd></>}
-                  {/* BUG_517 — leave balance from the employee record ('Not
-                      recorded' when no balance rows exist — never a wrong value). */}
-                  <dt>Leave balance</dt><dd>{current?.leaveBalanceLabel || 'Not recorded'}</dd>
+                  {/* BUG_517 — leave balance from the employee record (same
+                      source + rules as /api/leave/balance; 'Not available' when no
+                      balance rows exist — never a wrong value). */}
+                  <dt>Leave balance</dt>
+                  <dd>
+                    {current?.leaveBalanceLabel || 'Not available'}
+                    {Array.isArray(current?.leaveBalanceBreakdown) && current.leaveBalanceBreakdown.length > 0 && (
+                      <span className="muted xs" style={{ display: 'block', marginTop: 2 }}>
+                        {current.leaveBalanceBreakdown.map((b: any) => `${b.type} ${b.remaining}`).join(' · ')}
+                      </span>
+                    )}
+                  </dd>
                   <dt>Reportees</dt><dd>{reportees.length}</dd>
                 </dl>
               </div>
@@ -704,6 +742,8 @@ export default function TransferPage() {
                     </div>
                     <div className="row g8" style={{ marginLeft: 'auto', alignItems: 'center' }}>
                       <Badge tone={statusTone(t)}>{t.statusLabel || t.status || '—'}</Badge>
+                      {/* BUG_520 — policies approved for a future effective date are applied on it */}
+                      {t.policyApplyScheduledFor && <span className="muted xs">policies apply {t.policyApplyScheduledFor}</span>}
                       {!!t.letterId && <Btn small onClick={() => openLetter(t.id)}>View Letter</Btn>}
                     </div>
                   </div>
