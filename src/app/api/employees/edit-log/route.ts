@@ -29,6 +29,7 @@
  */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 
 type DbClient = Awaited<ReturnType<typeof getDb>>;
@@ -578,6 +579,11 @@ export async function GET(request: Request) {
     const days = Number.isFinite(daysParam) && daysParam > 0 ? daysParam : 0;
 
     const db = await getDb(request);
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
     const role = (decoded.role as string) || 'employee';
     const isAdmin = ADMIN_ROLES.includes(role);
 

@@ -17,10 +17,21 @@ import {
   missingRequiredAtCreation,
   missingMapCompanyLevels,
   probationForType,
+  // BUG_505 — the Login & Security password policy produces / validates the
+  // temporary password (auto-generated or HR-entered) on Add Employee.
+  generatePolicyPassword,
+  checkPasswordPolicy,
 } from '@/lib/employee-module-rules';
 // BUG_401 — Add Employee "ESS Login Access" + "Profile Completion Due" are
 // persisted (no JSON column on Employee) and feed the invitation email.
-import { saveEmployeeCreationPrefs, profileCompletionDueDate } from '@/lib/employee-creation-prefs';
+import { saveEmployeeCreationPrefs, profileCompletionDueDate, resolveEmployeeRole } from '@/lib/employee-creation-prefs';
+// BUG_554 — PF Member ID composed from the selected plant's PF sub code.
+import { pfMemberIdParts, composePfMemberId } from '@/lib/employee-id-format';
+// BUG_318 (CTC capture at Add Employee) — the form's Annual CTC (+ default
+// component breakdown) is persisted through the shared compensation lib, which
+// writes the EmployeeCompensation row and keeps the legacy Employee.salary
+// column (read by Transfer / Promotion and the employee list) in sync.
+import { upsertCompensation } from '@/lib/employee-compensation';
 
 function generateRandomPassword(length = 12): string {
   const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -703,6 +714,53 @@ export async function GET(request: Request) {
           for (const e of employeesRaw) { if (gm.get(e.id)) (e as Record<string, unknown>).grade = gm.get(e.id); }
         }
       } catch { /* grade column may not exist yet — harmless */ }
+      // BUG_452 — Skill and Employee Sub Type (Add Employee "Set by HR" fields) are
+      // raw columns too; each is merged on its own so a tenant without the column
+      // never hides the others (the column selector offers them).
+      const listIds = employeesRaw.map((e) => e.id).filter(Boolean);
+      for (const col of ['skill', 'employeeSubType', 'subDept'] as const) {
+        try {
+          if (!listIds.length) continue;
+          const extraRows = await queryDb.$queryRawUnsafe<Array<Record<string, string | null>>>(
+            `SELECT id, "${col}" FROM "Employee" WHERE id = ANY($1::text[])`,
+            listIds,
+          );
+          const em = new Map(extraRows.map((r) => [r.id, r[col]]));
+          for (const e of employeesRaw) {
+            const v = em.get(e.id);
+            if (v !== undefined && v !== null && String(v).trim() && !(e as Record<string, unknown>)[col]) {
+              (e as Record<string, unknown>)[col] = String(v);
+            }
+          }
+        } catch { /* column may not exist yet — harmless */ }
+      }
+      // BUG_477/478 — the ESS dashboard reads the signed-in employee's own row
+      // (?own=1): attach the REAL asset assignments so the "Assets with me"
+      // widget shows issued items (empty array = honest empty state) instead
+      // of demo content.
+      if (searchParams.get('own') === '1' && employeesRaw.length > 0 && employeesRaw.length <= 5) {
+        try {
+          const ownIds = employeesRaw.map((e) => e.id);
+          const assignments = await queryDb.assetAssignment.findMany({
+            where: { employeeId: { in: ownIds }, status: { not: 'returned' } },
+            include: { asset: { select: { id: true, name: true, assetTag: true, category: true } } },
+            orderBy: { assignedDate: 'desc' },
+          });
+          for (const e of employeesRaw) {
+            (e as Record<string, unknown>).assets = assignments
+              .filter((a) => a.employeeId === e.id)
+              .map((a) => ({
+                id: a.id,
+                name: a.asset?.name || 'Asset',
+                assetId: a.asset?.assetTag || null,
+                category: a.asset?.category || null,
+                issuedAt: a.assignedDate ? a.assignedDate.toISOString() : null,
+                status: a.status || 'assigned',
+                issuedByName: a.issuedByName || null,
+              }));
+          }
+        } catch { /* assets optional */ }
+      }
       const employees = await attachListPhotoUrls(queryDb, employeesRaw, request.url, getTokenFromHeaders(request));
       // 2026-12: surface recruiters whose login hasn't been created yet —
       // the Assign-Recruiter dropdown lists them with loginPending: true so
@@ -805,6 +863,38 @@ export async function POST(request: Request) {
       await ensureEmployeeWriteColumns(db);
     } catch (syncErr) {
       console.warn('[Employees POST] schema column ensure failed (non-fatal):', syncErr);
+    }
+    // BUG_547 — Employee Sub Type (Company > Masters > Employee Sub Types) is a
+    // runtime Employee column read by /api/employees/[id] and my-profile; make
+    // sure it exists before the save below (no schema change — same
+    // ADD COLUMN IF NOT EXISTS pattern as the other runtime columns).
+    try {
+      await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "employeeSubType" TEXT`);
+    } catch { /* non-fatal — written through the extra-column map below */ }
+    // My-Profile follow-up (BUG_547 family) — the tenure / contract / probation
+    // / assignment fields HR enters on Add Employee are runtime Employee columns
+    // too (the Prisma model has none of them): contractStartDate,
+    // contractEndDate, traineeEndDate, probationDays, isHOD, employmentCategory,
+    // holidayCalendar, contractor. One catalog read, then only the MISSING
+    // columns are added (same ADD COLUMN IF NOT EXISTS pattern, no schema
+    // change). Without this the raw UPDATE below saved none of them and every
+    // HR-entered value showed "—" on the profile / tracker.
+    try {
+      const wanted = [
+        ['contractStartDate', 'TEXT'], ['contractEndDate', 'TEXT'], ['traineeEndDate', 'TEXT'],
+        ['probationDays', 'INTEGER'], ['isHOD', 'BOOLEAN NOT NULL DEFAULT false'],
+        ['employmentCategory', 'TEXT'], ['holidayCalendar', 'TEXT'], ['contractor', 'TEXT'],
+      ] as const;
+      const present = await db.$queryRawUnsafe(
+        `SELECT "column_name" FROM "information_schema"."columns" WHERE "table_name" = 'Employee' AND "column_name" IN (${wanted.map((_, i) => `$${i + 1}`).join(', ')})`,
+        ...wanted.map(([c]) => c),
+      ) as Array<{ column_name: string }>;
+      const have = new Set((present || []).map(r => r.column_name));
+      for (const [col, ddl] of wanted) {
+        if (!have.has(col)) await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "${col}" ${ddl}`);
+      }
+    } catch (colErr) {
+      console.warn('[Employees POST] runtime column ensure failed (non-fatal):', (colErr as Error)?.message);
     }
 
     // Try auth but allow demo mode
@@ -989,10 +1079,19 @@ export async function POST(request: Request) {
     // Load every rule saved on /employees/configuration + /employees/settings
     // (access matrix, code format, profile fields, probation, map company …)
     // and enforce the ones that gate employee creation.
+    // BUG_432 / BUG_505 — the rules are keyed exactly like the Settings page
+    // saves them (GET/PUT /api/employee-module/config use `decoded.tenantId ||
+    // 'shared'`), and they load even when getDb() routed the request by host /
+    // header (test platform, demo domain, super-admin switcher) and the JWT
+    // carries no tenantId. Previously such creates skipped EVERY DB setting
+    // (series, login credentials, invite, probation) and the Employee ID fell
+    // back to the legacy MARQ generator — the "MARQ-005 belongs to no series"
+    // joiners of the bug report.
+    const rulesTenantId = decodedTenantId || 'shared';
     let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
-    if (isAuthed && decodedTenantId) {
+    if (isAuthed) {
       try {
-        empRules = await getEmpModuleRules(db, decodedTenantId);
+        empRules = await getEmpModuleRules(db, rulesTenantId);
       } catch (rulesErr) {
         console.warn('[Employees POST] employee-module rules load failed:', rulesErr);
       }
@@ -1147,25 +1246,55 @@ export async function POST(request: Request) {
       body.subDept = body.subDepartment;
     }
 
-    // 4) reportingManager (form sends a NAME) → reportingManagerId (schema).
-    //    Resolve the selected manager name to their Employee.id.
-    const reportingManagerName = body.reportingManager;
+    // 4) reportingManager (form sends "Name · EMP-001" or a bare NAME) →
+    //    reportingManagerId (schema). Resolve the selected manager to their
+    //    Employee.id: the employee-code tail of the label first (unique, never
+    //    ambiguous for duplicate names), then the first/last name fallback.
+    // BUG_465 — Reporting Manager is MANDATORY: the Add Employee form used to
+    //   offer its own placeholder ("Select from employee list") as a selectable
+    //   option when the manager list came up empty, which counted as "filled" and
+    //   created the employee with no manager. A placeholder value is rejected
+    //   here with a field-level 400 the form shows inline. Only requests that carry
+    //   the new Add Employee form's signature (auto ID mode / Send Invitation
+    //   radio) are held to the rule — other callers keep the old optional behaviour.
+    const reportingManagerName = typeof body.reportingManager === 'string' ? body.reportingManager.trim() : '';
+    const PLACEHOLDER_MANAGER = /^(select( from| a)?( the)? ?employee list|select manager|-+|none|null)$/i;
+    const isAddEmployeeRequest = body.employeeIdAuto === true || body.sendInvitation !== undefined;
+    if (isAddEmployeeRequest && (!reportingManagerName || PLACEHOLDER_MANAGER.test(reportingManagerName))) {
+      return NextResponse.json(
+        { error: 'Reporting Manager is required — select the employee this joiner reports to', code: 'REPORTING_MANAGER_REQUIRED', field: 'reportingManager' },
+        { status: 400, headers: corsHeaders() }
+      );
+    }
     if (reportingManagerName && !body.reportingManagerId) {
       try {
-        const mgrName = String(reportingManagerName).split(' · ')[0].trim();
-        const [mgrFirst, ...mgrRest] = mgrName.split(' ');
-        const mgrLast = mgrRest.join(' ').trim();
-        const mgr = await db.employee.findFirst({
-          where: {
-            OR: [
-              ...(mgrFirst && mgrLast ? [{ firstName: mgrFirst, lastName: mgrLast }] : []),
-              ...(mgrFirst && !mgrLast ? [{ firstName: mgrFirst }] : []),
-            ],
-          },
-          select: { id: true },
-        });
+        const [labelName, labelTail] = reportingManagerName.split(' · ').map((s: string) => s.trim());
+        const codeTail = labelTail && /^[A-Za-z0-9-_/]{2,20}$/.test(labelTail) ? labelTail : '';
+        let mgr: { id: string } | null = null;
+        if (codeTail) {
+          mgr = await db.employee.findFirst({ where: { employeeId: codeTail }, select: { id: true } });
+        }
+        if (!mgr && labelName) {
+          const [mgrFirst, ...mgrRest] = labelName.split(' ');
+          const mgrLast = mgrRest.join(' ').trim();
+          mgr = await db.employee.findFirst({
+            where: {
+              OR: [
+                ...(mgrFirst && mgrLast ? [{ firstName: mgrFirst, lastName: mgrLast }] : []),
+                ...(mgrFirst && !mgrLast ? [{ firstName: mgrFirst }] : []),
+                ...(mgrFirst && !mgrLast ? [{ lastName: mgrFirst }] : []),
+              ],
+            },
+            select: { id: true },
+          });
+        }
         if (mgr) {
           body.reportingManagerId = mgr.id;
+        } else if (isAddEmployeeRequest) {
+          return NextResponse.json(
+            { error: `Reporting manager "${reportingManagerName}" was not found — pick an employee from the list`, code: 'REPORTING_MANAGER_NOT_FOUND', field: 'reportingManager' },
+            { status: 400, headers: corsHeaders() }
+          );
         }
       } catch { /* non-fatal */ }
     }
@@ -1289,19 +1418,38 @@ export async function POST(request: Request) {
     }
 
     // ─── Server-side validation ───
+    // BUG_456 — Mobile number: MANDATORY, exactly 10 digits and unique in the
+    // tenant (enforced here, not only on the form). A stored number is compared
+    // on digits (+91 / 91 / leading-0 variants included) so a duplicate can't
+    // slip through in a different format.
+    if (isAddEmployeeRequest && !String(phone || '').replace(/\D/g, '')) {
+      return NextResponse.json(
+        { error: 'Mobile number is required (10 digits)', code: 'MOBILE_REQUIRED', field: 'phone' },
+        { status: 400, headers: corsHeaders() }
+      );
+    }
     if (phone && typeof phone === 'string') {
       const phoneResult = validatePhone(phone);
       if (!phoneResult.valid) {
-        return NextResponse.json({ error: phoneResult.error }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: phoneResult.error, code: 'MOBILE_INVALID', field: 'phone' }, { status: 400, headers: corsHeaders() });
       }
-      // BUG_456 — compare on digits only (the Add page now stores digits only)
-      // and use the unified "Mobile number already exists" wording.
       const phoneDigits = phone.replace(/\D/g, '');
+      const localDigits = phoneDigits.length === 12 && phoneDigits.startsWith('91') ? phoneDigits.slice(2)
+        : phoneDigits.length === 11 && phoneDigits.startsWith('0') ? phoneDigits.slice(1)
+          : phoneDigits;
+      const variants = Array.from(new Set([phone, phoneDigits, `+91${localDigits}`, `91${localDigits}`, `0${localDigits}`, localDigits].filter(Boolean)));
       const matchingPhone = await db.employee.findFirst({
-        where: { OR: [{ phone }, { phone: { in: [phoneDigits, `+91${phoneDigits}`, `91${phoneDigits}`] } }] },
+        where: { phone: { in: variants } },
         select: { id: true },
       }).catch(() => null);
-      if (matchingPhone) return NextResponse.json({ error: 'Mobile number already exists', code: 'MOBILE_EXISTS' }, { status: 409, headers: corsHeaders() });
+      // Digits-only compare against every stored number (covers +91 / spaces /
+      // dashes formats the variants above may not enumerate).
+      if (!matchingPhone && localDigits) {
+        const allPhones = await db.employee.findMany({ where: { phone: { not: null } }, select: { id: true, phone: true }, take: 5000 }).catch(() => []);
+        const dup = (allPhones as Array<{ id: string; phone: string | null }>).find(e => String(e.phone || '').replace(/\D/g, '').replace(/^(91|0)(?=\d{10}$)/, '') === localDigits);
+        if (dup) return NextResponse.json({ error: 'Mobile number already exists', code: 'MOBILE_EXISTS', field: 'phone' }, { status: 409, headers: corsHeaders() });
+      }
+      if (matchingPhone) return NextResponse.json({ error: 'Mobile number already exists', code: 'MOBILE_EXISTS', field: 'phone' }, { status: 409, headers: corsHeaders() });
     }
     // BUG_428 — duplicate joiners: the invite goes to personalEmail, but it
     // was never checked, so the same person could be added twice (QA saw
@@ -1384,6 +1532,43 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: bankResult.error }, { status: 400, headers: corsHeaders() });
       }
     }
+    // BUG_554 — PF Number is generated from the selected PLANT's PF sub code
+    // (Company → Plants → PF Sub Code) when HR did not type one: the EPFO
+    // Member ID <region>/<establishment>/<member no> continues after the
+    // numbers already issued for that plant. No plant / no usable sub code →
+    // nothing is fabricated (the Add Employee form only offers the field while
+    // the tenant has plants with a PF sub code).
+    if (!body.pfNumber && body.plant && body.pfApplicable !== false) {
+      try {
+        const plantRows = await db.$queryRawUnsafe(
+          `SELECT "pfSubCode" FROM "Plant" WHERE "name" = $1 LIMIT 1`,
+          String(body.plant),
+        ) as Array<{ pfSubCode: string | null }>;
+        const subCode = plantRows?.[0]?.pfSubCode || null;
+        const parts = pfMemberIdParts(subCode);
+        if (parts && subCode) {
+          const prefix = `${parts.region}/${parts.establishment}/`;
+          let maxMember = 0;
+          try {
+            const issued = await db.$queryRawUnsafe(
+              `SELECT "pfNumber" FROM "Employee" WHERE "pfNumber" LIKE $1`,
+              `${prefix}%`,
+            ) as Array<{ pfNumber: string | null }>;
+            for (const r of issued || []) {
+              const n = parseInt(String(r.pfNumber || '').slice(prefix.length).replace(/\D/g, ''), 10);
+              if (Number.isFinite(n) && n > maxMember) maxMember = n;
+            }
+          } catch { /* pfNumber column may not exist yet — member no restarts at 1 */ }
+          const composed = composePfMemberId(subCode, maxMember + 1);
+          if (composed) {
+            body.pfNumber = composed;
+            console.log(`[Employees POST] PF Number composed from plant "${body.plant}" sub code ${subCode}: ${composed}`);
+          }
+        }
+      } catch (pfErr) {
+        console.warn('[Employees POST] PF number generation skipped:', (pfErr as Error)?.message);
+      }
+    }
     if (body.pfUAN) { const result = validateUAN(String(body.pfUAN)); if (!result.valid) return NextResponse.json({ error: result.error || 'Invalid UAN.' }, { status: 400, headers: corsHeaders() }); }
     if (body.pfNumber) { const result = validatePFNumber(String(body.pfNumber)); if (!result.valid) return NextResponse.json({ error: result.error || 'Invalid Member ID.' }, { status: 400, headers: corsHeaders() }); }
     if (body.pfNomineeName) { const result = validateNomineeName(String(body.pfNomineeName)); if (!result.valid) return NextResponse.json({ error: result.error }, { status: 400, headers: corsHeaders() }); }
@@ -1394,11 +1579,48 @@ export async function POST(request: Request) {
     // after them means a rejected create never burns a running number. The
     // generator itself allocates atomically (compare-and-set on the series
     // counter), so parallel HRs can never be handed the same code.
+    // BUG_497 / BUG_433 — the typed (manual) ID is honoured only while
+    // Settings → Employee Code → "Allow manual override" is ON; otherwise the
+    // form only offers Auto mode and the server refuses a typed ID.
+    if (isAddEmployeeRequest && body.employeeIdAuto !== true && providedEmployeeId && empRules && empRules.employeeCode && empRules.employeeCode.manual === false) {
+      return NextResponse.json(
+        { error: 'Manual employee IDs are disabled — Employee Settings → Employee Code has "Allow manual override" OFF', code: 'MANUAL_ID_DISABLED', field: 'employeeId' },
+        { status: 400, headers: corsHeaders() }
+      );
+    }
     let resolvedEmployeeId = providedEmployeeId;
     if (body.employeeIdAuto === true) resolvedEmployeeId = undefined;
+    // BUG_466 — the running number is consumed by the create below. When a
+    // later gate rejects the create (duplicate ID / strength limit / DB error)
+    // the allocated number is RELEASED with a compare-and-set on the series row
+    // (only when nobody issued a newer code in the meantime), so the counter
+    // never shows a gap for an employee that does not exist and the Add
+    // Employee preview (same generator, read-only) stays in sync.
+    let allocatedSeries: { id: string; seq: number; code: string } | null = null;
+    const releaseAllocatedSeriesNumber = async (): Promise<void> => {
+      if (!allocatedSeries) return;
+      const { id, seq, code } = allocatedSeries;
+      allocatedSeries = null;
+      try {
+        await db.employeeCodeSeries.updateMany({
+          where: { id, lastIssuedNumber: seq, lastIssuedCode: code },
+          data: { lastIssuedNumber: Math.max(0, seq - 1), lastIssuedCode: null },
+        });
+      } catch { /* best-effort release */ }
+    };
     if (!resolvedEmployeeId) {
-      // 4) Employee Code settings — generate from the active series
-      if (empRules && decodedTenantId) {
+      // 4) Employee Code settings — generate from the active series.
+      // BUG_432 / BUG_466 — the series are AUTHORITATIVE: when the tenant has
+      // any EmployeeCodeSeries rows the code comes from nextEmployeeCode (atomic
+      // allocation, same pickSeries the Add Employee preview uses) or the create
+      // fails with a clear error. It never silently switches to the legacy MARQ
+      // generator — that fallback produced the "MARQ-005 belongs to no series"
+      // joiners. The legacy generator only runs for tenants without series.
+      let seriesCount = 0;
+      try {
+        seriesCount = await db.employeeCodeSeries.count({ where: { tenantId: rulesTenantId } });
+      } catch { seriesCount = 0; }
+      if (seriesCount > 0) {
         try {
           // The series composer uses the department CODE (e.g. "SD"), not its name.
           let deptCode: string | null = null;
@@ -1406,15 +1628,23 @@ export async function POST(request: Request) {
             const dep = await db.department.findUnique({ where: { id: finalDepartmentId }, select: { code: true, name: true } }).catch(() => null);
             deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
           }
-          const gen = await nextEmployeeCode(db, decodedTenantId, {
+          const gen = await nextEmployeeCode(db, rulesTenantId, {
             employmentType: body.employeeType || body.employmentType || null,
             departmentCode: deptCode,
             manualId: body.employeeCodeManual || null,
           });
-          if (gen?.code) {
-            resolvedEmployeeId = gen.code;
-            console.log(`[Employees POST] code from series "${gen.seriesName}": ${gen.code}`);
+          if (!gen?.code) {
+            return NextResponse.json(
+              { error: 'Employee ID could not be generated from the configured series — check Employee Settings → Employee Code (series counters)', code: 'EMPLOYEE_ID_SERIES_EXHAUSTED', field: 'employeeId' },
+              { status: 400, headers: corsHeaders() }
+            );
           }
+          resolvedEmployeeId = gen.code;
+          const seqMatch = gen.code.match(/(\d+)\s*$/);
+          if (gen.seriesId && seqMatch) {
+            allocatedSeries = { id: gen.seriesId, seq: parseInt(seqMatch[1], 10), code: gen.code };
+          }
+          console.log(`[Employees POST] code from series "${gen.seriesName}": ${gen.code}`);
         } catch (codeErr) {
           return NextResponse.json(
             { error: (codeErr as Error)?.message || 'Employee code generation failed' },
@@ -1424,6 +1654,9 @@ export async function POST(request: Request) {
       }
     }
     if (!resolvedEmployeeId) {
+      // 5) No series configured at all — legacy §4.2 generator (its own format
+      // setting), then the last-resort sequential code. Only reached by tenants
+      // that never opened Employee Settings (the page seeds the series).
       try {
         const { generateEmployeeId } = await import('@/lib/employee-id-format');
         resolvedEmployeeId = await generateEmployeeId(db, {
@@ -1459,10 +1692,10 @@ export async function POST(request: Request) {
     // preview kept showing an already-issued code as "next". Whenever the
     // resolved code belongs to one of the tenant's series, advance that
     // series' pointer so it never falls behind the codes actually issued.
-    if (decodedTenantId) {
+    if (rulesTenantId) {
       try {
         const seriesRows = await db.employeeCodeSeries.findMany({
-          where: { tenantId: decodedTenantId },
+          where: { tenantId: rulesTenantId },
         }).catch(() => []);
         for (const s of seriesRows || []) {
           if (!s?.prefix || !String(employeeId).startsWith(s.prefix)) continue;
@@ -1490,6 +1723,8 @@ export async function POST(request: Request) {
         where: { employeeId },
       });
       if (existingEmployee) {
+        // BUG_466 — nothing was created: hand the allocated running number back.
+        await releaseAllocatedSeriesNumber();
         return NextResponse.json(
           { error: 'Employee ID already exists' },
           { status: 409, headers: corsHeaders() }
@@ -1545,6 +1780,7 @@ export async function POST(request: Request) {
               where: { companyId: effectiveCompanyId, status: 'active' },
             });
             if (countInCompany >= grp.maxEmployees) {
+              await releaseAllocatedSeriesNumber(); // BUG_466 — no employee, no consumed number
               return NextResponse.json(
                 {
                   error: `Employee strength barrier reached. Company "${company.name}" already has ${countInCompany} active employee(s); the group "${grp.name}" caps each company at ${grp.maxEmployees}. Ask the super admin to raise the limit.`,
@@ -1571,6 +1807,7 @@ export async function POST(request: Request) {
               },
             });
             if (countInGroup >= grp.maxEmployees) {
+              await releaseAllocatedSeriesNumber(); // BUG_466 — no employee, no consumed number
               return NextResponse.json(
                 {
                   error: `Employee strength barrier reached. Group company "${grp.name}" already has ${countInGroup} active employee(s) across all its companies; the cap is ${grp.maxEmployees}. Ask the super admin to raise the limit.`,
@@ -1706,6 +1943,10 @@ export async function POST(request: Request) {
         }
       }
 
+      // The Employee row now holds the allocated code — the number is consumed by
+      // a real employee, so it is never released by the error paths below.
+      allocatedSeries = null;
+
       try {
         const extraSets: string[] = [];
         const extraParams: unknown[] = [];
@@ -1794,6 +2035,24 @@ export async function POST(request: Request) {
           ['skill', body.skill],
           ['plant', body.plant],
           ['posting', body.posting],
+          // BUG_547 — Employee Sub Type from Company > Masters > Employee Sub
+          // Types (the active sub types of the selected Employee Type). Runtime
+          // column ensured above; read back by /api/employees/[id] + my-profile.
+          ['employeeSubType', body.employeeSubType],
+          // My-Profile follow-up — the other HR-entered Add Employee fields the
+          // form sends but the POST dropped: contract tenure, trainee end,
+          // probation period (days), HOD flag, employment category, holiday
+          // calendar and contractor. Runtime columns ensured at the top of the
+          // handler; `false` for isHOD is a real value (not skipped) so the
+          // flag is cleared explicitly.
+          ['contractStartDate', body.contractStartDate],
+          ['contractEndDate', body.contractEndDate],
+          ['traineeEndDate', body.traineeEndDate],
+          ['probationDays', body.probationDays],
+          ['isHOD', typeof body.isHOD === 'boolean' ? body.isHOD : undefined],
+          ['employmentCategory', body.employmentCategory],
+          ['holidayCalendar', body.holidayCalendar],
+          ['contractor', body.contractor],
         ];
         for (const [col, val] of extraMap) {
           if (val !== undefined && val !== '') {
@@ -1825,6 +2084,47 @@ export async function POST(request: Request) {
         }
       } catch (rowsErr) {
         console.warn('[Employees POST] experience/skill/dependent/achievement rows update failed:', rowsErr);
+      }
+
+      // ─── BUG_318 (CTC capture at Add Employee) — persist the Annual CTC the
+      // form now captures (HR's report: CTC was nowhere capturable, so the
+      // Transfer page showed ₹0). BEST-EFFORT: a compensation failure must
+      // never fail the employee creation — log it and surface a warning in the
+      // response instead. upsertCompensation writes the EmployeeCompensation
+      // row (source 'add_employee', effective from the joining date, with the
+      // form's ctcComponents breakdown when sent) and keeps the legacy
+      // Employee.salary column in sync — the column the Transfer / Promotion
+      // pages and the employee list actually read.
+      let compensationWarning: string | null = null;
+      const addEmployeeCtc = Number(body.ctc);
+      if (Number.isFinite(addEmployeeCtc) && addEmployeeCtc > 0) {
+        try {
+          const compRow = await upsertCompensation(db as unknown as Parameters<typeof upsertCompensation>[0], {
+            employeeId: employee.id,
+            ctc: addEmployeeCtc,
+            components: body.ctcComponents ?? undefined,
+            effectiveFrom: body.dateOfJoining || null,
+            source: 'add_employee',
+            createdById: decodedUserId,
+          });
+          // Future DOJ: the lib syncs Employee.salary only when the new row
+          // starts today or earlier (that is when it closes a previous row).
+          // A joiner whose DOJ is still ahead must show the real CTC on
+          // Transfer / Promotion right away too, so sync the column here as
+          // well (best-effort — the compensation row stays authoritative).
+          const effFrom = compRow?.effectiveFrom ? new Date(compRow.effectiveFrom as string | Date) : null;
+          if (effFrom && !isNaN(effFrom.getTime()) && effFrom.getTime() > Date.now()) {
+            try {
+              await db.employee.update({
+                where: { id: employee.id },
+                data: { salary: addEmployeeCtc, salaryCurrency: 'INR' },
+              });
+            } catch { /* salary column may not exist on a legacy tenant — non-fatal */ }
+          }
+        } catch (compErr) {
+          compensationWarning = `Employee saved, but the Annual CTC could not be recorded: ${(compErr as Error)?.message || 'unknown error'}`;
+          console.warn('[Employees POST] BUG_318 compensation upsert failed (non-fatal):', compErr);
+        }
       }
 
       if (isAuthed && decodedUserId) {
@@ -1868,6 +2168,9 @@ export async function POST(request: Request) {
           // BUG_500 — the "Send credentials to" choice travels with the prefs
           // (login/credentials routes read it back via the prefs getter).
           loginEmailChoice,
+          // BUG_550 — the Employee Role chosen on the form (Company > Masters >
+          // Roles name); credentials / invite flows resolve it to an RBAC key.
+          roleName: typeof role === 'string' ? role.trim() : null,
         });
       }
 
@@ -1971,6 +2274,11 @@ export async function POST(request: Request) {
           } else if (willBeProbation && pnRow && Number(pnRow.probationMonths) > 0) {
             endDate = new Date(dateOfJoining);
             endDate.setMonth(endDate.getMonth() + Number(pnRow.probationMonths));
+          } else if (Number(body.probationDays) > 0) {
+            // HR-entered "Probation Period" on Add Employee (days) — the review
+            // ends exactly then instead of falling back to the generic default.
+            endDate = new Date(dateOfJoining);
+            endDate.setDate(endDate.getDate() + Number(body.probationDays));
           } else {
             endDate = new Date(dateOfJoining);
             endDate.setMonth(endDate.getMonth() + Number(onboardingConfig.defaultProbationMonths));
@@ -2070,100 +2378,177 @@ export async function POST(request: Request) {
         tempValidityHours && tempValidityHours > 0
           ? Math.max(1, Math.min(inviteExpiryDays, Math.ceil(tempValidityHours / 24)))
           : inviteExpiryDays;
-      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string } | null = null;
+      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string; status?: 'sent' | 'failed' | 'scheduled' | 'not_sent'; failed?: boolean } | null = null;
       let invitationError: string | null = null;
-      if ((sendInvitation === 'now' || sendInvitation === 'schedule') && isAuthed && decodedUserId) {
+      // BUG_505 — the username follows Settings → Login Credentials → Username
+      // Format (shared by the invite and the auto-create paths below):
+      // 'Employee Code' → the generated employee ID (login by Employee ID works
+      // via the auth employeeId path); otherwise the login email per the "Send
+      // credentials to" choice. User.email always stays a real address.
+      const usernameFormat = String(empRules?.loginCredentials?.usernameFormat || '');
+      const username = usernameFormat === 'Employee Code' ? employeeId : loginEmail;
+      // BUG_505 — the temporary password follows Settings → Login Credentials
+      // at run time: "HR sets manually" REQUIRES the password HR typed on the
+      // form (validated against the Login & Security policy); "Auto-generate"
+      // issues a policy-compliant random one. The old path always generated a
+      // throwaway password regardless of the setting. `strict` (Send now /
+      // Schedule) throws when HR typed nothing in manual mode; the auto-create
+      // path passes `strict: false` and simply skips when no password is given.
+      const loginCredCfg = empRules?.loginCredentials || null;
+      const hrManualMode = String(loginCredCfg?.initialPassword || '').toLowerCase().includes('manual');
+      const typedPassword = typeof body.password === 'string' ? body.password : '';
+      const { hashPasswordFast } = await import('@/lib/auth');
+      // BUG_505 — "Ask for a new password at first login" (forceChange) from settings.
+      const mustChangePassword = !loginCredCfg || loginCredCfg.forceChange !== false;
+      let strictPassword = sendInvitation === 'now' || sendInvitation === 'schedule';
+      const issueTempPassword = async (strict: boolean): Promise<string | null> => {
+        if (hrManualMode && !typedPassword) {
+          if (strict) {
+            throw new Error('Initial password must be entered by HR (Login Credentials setting "HR sets manually") — the employee record was saved, but no invitation was sent.');
+          }
+          return null;
+        }
+        if (typedPassword && empRules) {
+          const pwdErr = checkPasswordPolicy(empRules.loginSecurity, typedPassword);
+          if (pwdErr) {
+            throw new Error(`Initial password rejected: ${pwdErr} — the employee record was saved, but no invitation was sent.`);
+          }
+        }
+        return typedPassword || (empRules ? generatePolicyPassword(empRules.loginSecurity) : generateRandomPassword());
+      };
+
+      // ─── Create or update User account (BUG_550 role → RBAC key) ───
+      // FIX (login bug): `auth` was referenced here but NEVER declared →
+      // ReferenceError at runtime → caught as "non-fatal" → the User account
+      // was never created → the employee could NEVER log in with the
+      // credentials shown to HR. Use the decoded JWT values instead.
+      const ensureLoginAccount = async (hashedPwd: string): Promise<{ userAccount: { id: string } | null; userCreateError: string | null }> => {
+        let userAccount: { id: string } | null = null;
+        let userCreateError: string | null = null;
+        try {
+          // Resolve a tenantId that EXISTS in this DB. The User.tenantId FK
+          // references the Tenant table in the SAME database — passing the
+          // JWT tenantId blindly can violate the FK when the value belongs
+          // to the platform DB. Verify first, fall back to null (nullable).
+          let userTenantId: string | null = decodedTenantId || null;
+          if (userTenantId) {
+            const tenantRow = await db.tenant.findUnique({
+              where: { id: userTenantId },
+              select: { id: true },
+            }).catch(() => null);
+            if (!tenantRow) userTenantId = null;
+          }
+
+          // Check if user already exists with this email — the account is
+          // keyed by the LOGIN email (not the username, which may be the
+          // employee code when usernameFormat = 'Employee Code').
+          // BUG_550 — the form's "Employee Role" is a Company > Masters > Roles
+          // name / RBAC key; resolveEmployeeRole maps it to the RBAC Role key
+          // that controls access (Tenant Admin → tenant_admin, HR Admin →
+          // hr_admin, Manager, Employee …; an unmapped master name gets its own
+          // RBAC Role row).
+          const roleResolution = await resolveEmployeeRole(
+            db as unknown as Parameters<typeof resolveEmployeeRole>[0],
+            role,
+            userTenantId || decodedTenantId || null,
+          );
+          // Login lowercases whatever the user types, so the account MUST live
+          // under the lowercase address or an email login with the credentials
+          // HR sees fails with "Invalid email" (BUG_504/534 family). The emails
+          // themselves keep the original casing of the address.
+          const accountEmail = loginEmail.toLowerCase();
+          const existingUser = await db.user.findUnique({ where: { email: accountEmail } });
+          if (existingUser) {
+            // Update password + reactivate. BUG_352: a temporary password
+            // must be changed at first login before the app is usable
+            // (BUG_505: "Ask for a new password at first login" setting).
+            await db.user.update({
+              where: { id: existingUser.id },
+              data: {
+                password: hashedPwd,
+                status: 'active',
+                mustChangePassword,
+                ...(role ? { role: roleResolution.key } : {}),
+              },
+            });
+            userAccount = existingUser;
+          } else {
+            // Create new user — role comes from the form's "Employee Role"
+            // selection (resolved to an RBAC key); default to 'employee'.
+            const newUser = await db.user.create({
+              data: {
+                // BUG_500 — User.email stays an email (loginEmail). When the
+                // username is the employee code, the code still logs in via
+                // the auth employeeId path.
+                email: accountEmail,
+                password: hashedPwd,
+                name: `${firstName} ${lastName}`,
+                role: role ? roleResolution.key : 'employee',
+                tenantId: userTenantId,
+                status: 'active',
+                // BUG_340: the employee has not filled their ESS details yet —
+                // gate the first login to /complete-profile so they see the
+                // sections to fill (personal, address, bank, documents …).
+                // /api/profile/complete flips it back to true on submit.
+                profileCompleted: false,
+                // BUG_352: the password below is a temporary one — force a
+                // change at first login before the joiner can use the app
+                // (BUG_505 forceChange setting).
+                mustChangePassword,
+              },
+            });
+            userAccount = newUser;
+          }
+          // BUG_550 — RBAC assignment for the exact resolved role (so the
+          // Tenant Management → RBAC matrices apply to this account). Best-effort.
+          if (userAccount && roleResolution.roleId) {
+            try {
+              // findFirst + create instead of a compound-unique upsert: the
+              // compound key carries a nullable companyId, which the typed
+              // unique input cannot express as null.
+              const alreadyAssigned = await db.userRoleAssignment.findFirst({
+                where: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null },
+                select: { id: true },
+              });
+              if (!alreadyAssigned) {
+                await db.userRoleAssignment.create({
+                  data: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null, assignedBy: decodedUserId || null },
+                });
+              }
+            } catch { /* assignment is best-effort */ }
+          }
+          // Link user to employee
+          if (userAccount) {
+            await db.employee.update({
+              where: { id: employee.id },
+              data: { userId: userAccount.id },
+            }).catch(() => { /* non-fatal */ });
+          }
+        } catch (userErr) {
+          console.error('[Employees POST] Failed to create user account:', userErr);
+          userCreateError = (userErr as Error)?.message || 'User account creation failed';
+        }
+        return { userAccount, userCreateError };
+      };
+
+      // BUG_401 — "ESS Login Access" OFF on the form: no login account and no
+      // invitation are created at all (the radios are moot until HR enables it
+      // again); the response says so instead of pretending to send.
+      const essLoginAccess = body.essLoginAccess !== false;
+      if (strictPassword && isAuthed && decodedUserId && !essLoginAccess) {
+        invitationError = 'ESS Login Access is disabled for this employee — no login account or invitation was created. Enable it on the form (or in Directory → Login Credentials) to invite the joiner.';
+        strictPassword = false;
+      }
+      if (strictPassword && isAuthed && decodedUserId) {
         try {
           const { createInvitation, transitionLifecycle, writeAuditLog } = await import('@/lib/employee-lifecycle');
-          const { hashPasswordFast } = await import('@/lib/auth');
 
           // ─── BUG-09: Generate secure login credentials ───
           // Module-level generateRandomPassword() issues the temporary password.
-
-          // ─── BUG_500 — username decision (shared rule, mirrored by the
-          // invite/credentials routes): Settings → Login Credentials →
-          // usernameFormat === 'Employee Code' → the generated employee ID is
-          // the username (login by Employee ID already works via the auth
-          // employeeId path); otherwise the login email (per the "Send
-          // credentials to" choice). The User.email column MUST stay an email,
-          // so the account is always created with the loginEmail — when the
-          // username is the employee code, login with the code resolves via
-          // employeeId lookup.
-          const usernameFormat = String(empRules?.loginCredentials?.usernameFormat || '');
-          const username = usernameFormat === 'Employee Code' ? employeeId : loginEmail;
-          const tempPassword = generateRandomPassword();
+          const tempPassword = (await issueTempPassword(true)) as string;
           const hashedPwd = await hashPasswordFast(tempPassword);
 
-          // ─── Create or update User account ───
-          // FIX (login bug): `auth` was referenced here but NEVER declared →
-          // ReferenceError at runtime → caught as "non-fatal" → the User account
-          // was never created → the employee could NEVER log in with the
-          // credentials shown to HR. Use the decoded JWT values instead.
-          let userAccount: { id: string } | null = null;
-          let userCreateError: string | null = null;
-          try {
-            // Resolve a tenantId that EXISTS in this DB. The User.tenantId FK
-            // references the Tenant table in the SAME database — passing the
-            // JWT tenantId blindly can violate the FK when the value belongs
-            // to the platform DB. Verify first, fall back to null (nullable).
-            let userTenantId: string | null = decodedTenantId || null;
-            if (userTenantId) {
-              const tenantRow = await db.tenant.findUnique({
-                where: { id: userTenantId },
-                select: { id: true },
-              }).catch(() => null);
-              if (!tenantRow) userTenantId = null;
-            }
-
-            // Check if user already exists with this email — the account is
-            // keyed by the LOGIN email (not the username, which may be the
-            // employee code when usernameFormat = 'Employee Code').
-            const existingUser = await db.user.findUnique({ where: { email: loginEmail } });
-            if (existingUser) {
-              // Update password + reactivate. BUG_352: a temporary password
-              // must be changed at first login before the app is usable.
-              await db.user.update({
-                where: { id: existingUser.id },
-                data: { password: hashedPwd, status: 'active', mustChangePassword: true },
-              });
-              userAccount = existingUser;
-            } else {
-              // Create new user — role comes from the form's "Employee Role"
-              // selection (destructued from body); default to 'employee'.
-              const newUser = await db.user.create({
-                data: {
-                  // BUG_500 — User.email stays an email (loginEmail). When the
-                  // username is the employee code, the code still logs in via
-                  // the auth employeeId path.
-                  email: loginEmail,
-                  password: hashedPwd,
-                  name: `${firstName} ${lastName}`,
-                  role: role || 'employee',
-                  tenantId: userTenantId,
-                  status: 'active',
-                  // BUG_340: the employee has not filled their ESS details yet —
-                  // gate the first login to /complete-profile so they see the
-                  // sections to fill (personal, address, bank, documents …).
-                  // /api/profile/complete flips it back to true on submit.
-                  profileCompleted: false,
-                  // BUG_352: the password below is a temporary one — force a
-                  // change at first login before the joiner can use the app.
-                  mustChangePassword: true,
-                },
-              });
-              userAccount = newUser;
-            }
-            // Link user to employee
-            if (userAccount) {
-              await db.employee.update({
-                where: { id: employee.id },
-                data: { userId: userAccount.id },
-              }).catch(() => { /* non-fatal */ });
-            }
-          } catch (userErr) {
-            console.error('[Employees POST] Failed to create user account:', userErr);
-            userCreateError = (userErr as Error)?.message || 'User account creation failed';
-          }
+          const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd);
 
           // If the User account could not be created, DO NOT pretend the
           // credentials work. Fail the invitation with a clear reason so HR
@@ -2182,61 +2567,70 @@ export async function POST(request: Request) {
             emailTarget: loginEmail || undefined,
           });
 
-          // Bug sheet issue 6 — mark the invitation according to the exact
-          // radio the HR selected:
-          //   'now'      → sent immediately (email goes out below)
+          // Bug sheet issue 6 — the HR radio decides what happens to the invitation:
+          //   'now'      → the email goes out right here; the invitation, employee
+          //                and lifecycle status follow the REAL delivery result
+          //                (BUG_483: a failed send is "Invite failed", never "Sent")
           //   'schedule' → queued with scheduledFor + encrypted temp password;
           //                /api/cron/scheduled-invitations emails it on the
           //                chosen date, then wipes the password column
-          //   'later'    → pending only; nothing is emailed
-          if (sendInvitation === 'schedule' && scheduledAtDate) {
+          //   'later'    → nothing is created (the block is not entered)
+          const scheduled = sendInvitation === 'schedule' && !!scheduledAtDate;
+          if (scheduled) {
             const { encryptForInvitation } = await import('@/lib/invitation-crypto');
             // The onboarding link must still be alive AFTER the scheduled send:
             // expiry = scheduled date + the configured credential window.
-            const schedExpires = new Date(scheduledAtDate.getTime() + credentialExpiryDays * 86400000);
+            const schedExpires = new Date((scheduledAtDate as Date).getTime() + credentialExpiryDays * 86400000);
             await db.employeeInvitation.update({
               where: { token },
               data: {
                 status: 'pending',
                 sentAt: null,
                 deliveryStatus: null,
-                scheduledFor: scheduledAtDate,
+                scheduledFor: scheduledAtDate as Date,
                 scheduledPwdEnc: encryptForInvitation(tempPassword),
                 expiresAt: schedExpires > expiresAt ? schedExpires : expiresAt,
               },
             });
-          } else {
-            const invStatus = sendInvitation === 'now' ? 'sent' : 'pending';
-            const sentAt = sendInvitation === 'now' ? new Date() : null;
-            await db.employeeInvitation.update({
-              where: { token },
-              data: { status: invStatus, sentAt, deliveryStatus: sendInvitation === 'now' ? 'queued' : null },
+            // A queued invitation counts as invited: the scheduler mails it on
+            // the chosen date and reports its own delivery result then.
+            await db.employee.update({
+              where: { id: employee.id },
+              data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date(), credentialsInvitedBy: decodedUserId },
+            }).catch(() => { /* non-fatal */ });
+            try {
+              await transitionLifecycle(db, employee.id, 'invitation_sent', {
+                actorUserId: decodedUserId,
+                actorName: decodedEmail || null,
+                reason: 'Invitation scheduled on employee creation',
+              });
+            } catch { /* non-fatal — employee might already be in invitation_sent */ }
+            await writeAuditLog(db, {
+              userId: decodedUserId,
+              action: 'EMPLOYEE_INVITATION_SCHEDULED',
+              module: 'employees',
+              details: `Invitation scheduled to ${loginEmail} for ${(scheduledAtDate as Date).toISOString()} — the email goes out on that date`,
+              targetEmployeeId: employee.id,
+              reason: `Expires at ${expiresAt.toISOString()}`,
             });
           }
 
-          // Update employee credentialsStatus
-          await db.employee.update({
-            where: { id: employee.id },
-            data: {
-              credentialsStatus: 'invited',
-              credentialsInvitedAt: new Date(),
-              credentialsInvitedBy: decodedUserId,
-            },
-          }).catch(() => { /* non-fatal */ });
-
-          // Transition lifecycle to invitation_sent
-          try {
-            await transitionLifecycle(db, employee.id, 'invitation_sent', {
-              actorUserId: decodedUserId,
-              actorName: decodedEmail || null,
-              reason: sendInvitation === 'now' ? 'Onboarding invitation sent on employee creation' : 'Invitation scheduled on employee creation',
-            });
-          } catch { /* non-fatal — employee might already be in invitation_sent */ }
-
-          // ─── BUG-10: Send the actual invitation email ───
+          // ─── BUG-10 / BUG_483: send the invitation email ("Send now") ───
+          // The OLD flow marked the invitation 'sent', moved the lifecycle to
+          // invitation_sent and wrote an "Invitation sent" audit row BEFORE the
+          // provider was even called, so a dead Resend key still showed
+          // "Invitation Sent" on the joiner. Now nothing is marked sent until the
+          // provider confirms a real (non-sandbox) hand-off; a failed send parks
+          // the invitation at 'failed' / the employee at 'invite_failed', keeps the
+          // lifecycle where it is, alerts HR in-app and leaves Resend available.
           let emailSent = false;
           let emailError: string | undefined;
+          let inviteFailed = false;
           if (sendInvitation === 'now') {
+            await db.employeeInvitation.update({
+              where: { token },
+              data: { status: 'pending', sentAt: null, deliveryStatus: 'queued' },
+            }).catch(() => { /* non-fatal */ });
             try {
               const origin = new URL(request.url).origin;
               const loginUrl = `${origin}/login`;
@@ -2268,109 +2662,121 @@ export async function POST(request: Request) {
               });
               const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
 
-              // Try to send via the email service
-              try {
-                const { sendEmail } = await import('@/lib/email');
-                const result = await sendEmail({
-                  to: loginEmail,
-                  subject: inviteSubject,
-                  html: emailHtml,
-                });
-                // EMAIL DELIVERY HONESTY FIX (user bug report: "adding a new
-                // employee does not send the email"). sendEmail reports
-                // success:true when the Resend SANDBOX sender accepted the
-                // message — but the sandbox (onboarding@resend.dev) can only
-                // deliver to the Resend account owner's mailbox, so the
-                // employee NEVER receives it. usedFallbackFrom flags exactly
-                // that case. Treat it as a delivery failure for HR purposes:
-                // the red banner + guidance shows instead of a false
-                // "Invitation email delivered".
-                const sandboxFallback = Boolean(result.usedFallbackFrom);
-                emailSent = result.success && !sandboxFallback;
-                if (!result.success) {
-                  // Surface the REAL provider error so HR can act on it
-                  // (e.g. "verify your Resend domain", "invalid API key").
-                  emailError = result.error || 'Email service failed to deliver';
-                  if (result.sandboxWarning) {
-                    emailError += ' — ' + result.sandboxWarning;
-                  }
-                  console.warn('[Employees POST] sendEmail failed:', emailError);
-                  // Fallback: try the tenant-branded channel as a second attempt
-                  try {
-                    const { sendTenantEmail } = await import('@/lib/notification-channels');
-                    const alt = await sendTenantEmail(db, decodedTenantId || '', {
-                      to: loginEmail,
-                      subject: inviteSubject,
-                      html: emailHtml,
-                    });
-                    if (alt.success && !alt.usedFallbackFrom) {
-                      emailSent = true;
-                      emailError = undefined;
-                    }
-                  } catch { /* keep the primary error */ }
-                } else if (sandboxFallback) {
-                  emailError = result.sandboxWarning
-                    || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
-                  console.warn('[Employees POST] sendEmail reached the Resend sandbox only:', emailError);
-                  // Fallback: try the tenant-branded channel as a second attempt
-                  try {
-                    const { sendTenantEmail } = await import('@/lib/notification-channels');
-                    const alt = await sendTenantEmail(db, decodedTenantId || '', {
-                      to: loginEmail,
-                      subject: inviteSubject,
-                      html: emailHtml,
-                    });
-                    if (alt.success && !alt.usedFallbackFrom) {
-                      emailSent = true;
-                      emailError = undefined;
-                    }
-                  } catch { /* keep the sandbox warning */ }
-                }
-              } catch (emailSvcErr) {
-                console.warn('[Employees POST] sendEmail threw, trying sendTenantEmail:', emailSvcErr);
-                try {
-                  const { sendTenantEmail } = await import('@/lib/notification-channels');
-                  const result = await sendTenantEmail(db, decodedTenantId || '', {
-                    to: loginEmail,
-                    subject: inviteSubject,
-                    html: emailHtml,
-                  });
-                  const sandboxFallback = Boolean(result.usedFallbackFrom);
-                  emailSent = result.success && !sandboxFallback;
-                  if (!result.success) {
-                    emailError = result.error || 'Email delivery failed';
-                  } else if (sandboxFallback) {
-                    emailError = result.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
-                  }
-                } catch (altErr) {
-                  console.error('[Employees POST] All email methods failed:', altErr);
-                  emailError = 'Email delivery failed — credentials generated but email not sent. Check RESEND_API_KEY / verify the sending domain in Resend.';
-                }
-              }
+              // Same provider chain as every other invite path (Resend → tenant
+              // SMTP fallback, Resend SANDBOX "success" counted as a failure).
+              const { sendInvitationEmail, sendManagerInviteCopy } = await import('@/lib/invitation-sender');
+              const delivery = await sendInvitationEmail(
+                db as unknown as Parameters<typeof sendInvitationEmail>[0],
+                decodedTenantId || '',
+                { to: loginEmail, subject: inviteSubject, html: emailHtml },
+              );
+              emailSent = delivery.emailSent;
+              emailError = delivery.emailError;
 
-              // Update invitation delivery status
-              await db.employeeInvitation.update({
-                where: { token },
-                data: {
-                  deliveryStatus: emailSent ? 'delivered' : 'failed',
-                  deliveryError: emailError || null,
-                },
-              }).catch(() => { /* non-fatal */ });
+              // BUG_505 — "Send a copy to the reporting manager": after a REAL
+              // delivery the manager gets a short FYI (no password). Best-effort.
+              if (emailSent && empRules?.loginCredentials?.copyToManager === true) {
+                try {
+                  const withMgr = await db.employee.findUnique({
+                    where: { id: employee.id },
+                    select: { reportingManager: { select: { email: true, personalEmail: true, firstName: true, lastName: true } } },
+                  }).catch(() => null);
+                  if (withMgr?.reportingManager) {
+                    await sendManagerInviteCopy({
+                      manager: withMgr.reportingManager,
+                      employee: { employeeId: employee.employeeId, firstName, lastName },
+                      loginEmail,
+                      username,
+                      tenantName,
+                      sentByName: decodedEmail || null,
+                    });
+                  }
+                } catch { /* best-effort copy */ }
+              }
             } catch (emailErr) {
               console.error('[Employees POST] Email sending failed:', emailErr);
-              emailError = 'Email sending failed';
+              emailError = emailErr instanceof Error ? emailErr.message : 'Email sending failed';
+            }
+            inviteFailed = !emailSent;
+
+            if (emailSent) {
+              // Real delivery → invitation sent, credentials invited, lifecycle advanced.
+              await db.employeeInvitation.update({
+                where: { token },
+                data: { status: 'sent', sentAt: new Date(), deliveryStatus: 'delivered', deliveryError: null },
+              }).catch(() => { /* non-fatal */ });
+              await db.employee.update({
+                where: { id: employee.id },
+                data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date(), credentialsInvitedBy: decodedUserId },
+              }).catch(() => { /* non-fatal */ });
+              try {
+                await transitionLifecycle(db, employee.id, 'invitation_sent', {
+                  actorUserId: decodedUserId,
+                  actorName: decodedEmail || null,
+                  reason: 'Onboarding invitation sent on employee creation',
+                });
+              } catch { /* non-fatal — employee might already be in invitation_sent */ }
+              await writeAuditLog(db, {
+                userId: decodedUserId,
+                action: 'EMPLOYEE_INVITATION_SENT',
+                module: 'employees',
+                details: `Invitation sent to ${loginEmail} (email delivered)`,
+                targetEmployeeId: employee.id,
+                reason: `Expires at ${expiresAt.toISOString()}`,
+              });
+            } else {
+              // BUG_483 — honest failure path (same as dispatchEmployeeInvitation /
+              // /api/employees/invitations): invite failed, HR alerted, Resend available.
+              const prevEmp = await db.employee.findUnique({
+                where: { id: employee.id },
+                select: { credentialsStatus: true },
+              }).catch(() => null);
+              await db.employeeInvitation.update({
+                where: { token },
+                data: { status: 'failed', deliveryStatus: 'failed', deliveryError: emailError || null },
+              }).catch(() => { /* non-fatal */ });
+              await db.employee.update({
+                where: { id: employee.id },
+                data: { credentialsStatus: 'invite_failed' },
+              }).catch(() => { /* non-fatal */ });
+              await writeAuditLog(db, {
+                userId: decodedUserId,
+                action: 'EMPLOYEE_INVITATION_FAILED',
+                module: 'employees',
+                details: `Invite FAILED for ${loginEmail} — status "Invite failed" (NOT sent)${emailError ? `: ${emailError}` : ''}`,
+                targetEmployeeId: employee.id,
+                fieldName: 'credentialsStatus',
+                oldValue: prevEmp?.credentialsStatus || null,
+                newValue: 'invite_failed',
+                reason: emailError || 'Email delivery failed',
+              });
+              // HR alert (in-app bell) — every active HR/admin account of the tenant.
+              try {
+                if (decodedTenantId) {
+                  const { createNotification } = await import('@/lib/notifications');
+                  const hrUsers = await db.user.findMany({
+                    where: { role: { in: ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin', 'company_hr_admin'] }, status: 'active' },
+                    select: { id: true },
+                    take: 50,
+                  });
+                  const empName = `${firstName || ''} ${lastName || ''}`.trim() || loginEmail;
+                  for (const hrUser of hrUsers) {
+                    await createNotification({
+                      tenantId: String(decodedTenantId),
+                      userId: hrUser.id,
+                      title: 'Invitation email failed',
+                      message: `The invitation email to ${empName} (${loginEmail}) could NOT be delivered${emailError ? `: ${emailError}` : ''}. Fix the sending domain / tenant SMTP, then use Resend on the employee record or New Joiners & Invites.`,
+                      type: 'error',
+                      category: 'alert',
+                      link: '/employees/joiners',
+                    });
+                  }
+                }
+              } catch (notifyErr) {
+                console.warn('[Employees POST] invite-failed HR alert failed (non-fatal):', notifyErr instanceof Error ? notifyErr.message : notifyErr);
+              }
             }
           }
-
-          // Audit log
-          await writeAuditLog(db, {
-            userId: decodedUserId,
-            action: 'EMPLOYEE_INVITATION_SENT',
-            module: 'employees',
-            details: `Invitation ${sendInvitation === 'now' ? 'sent' : 'scheduled'} to ${loginEmail}${emailSent ? ' (email delivered)' : emailError ? ` (email failed: ${emailError})` : ''}`,
-            targetEmployeeId: employee.id,
-            reason: `Expires at ${expiresAt.toISOString()}`,
-          });
 
           const origin = new URL(request.url).origin;
           invitationResult = {
@@ -2381,10 +2787,48 @@ export async function POST(request: Request) {
             password: tempPassword,
             emailSent,
             emailError,
+            // BUG_483 — honest outcome for the UI: 'sent' | 'failed' | 'scheduled'
+            status: inviteFailed ? 'failed' : emailSent ? 'sent' : 'scheduled',
+            failed: inviteFailed,
           };
         } catch (invErr) {
           console.error('[Employees POST] Failed to send invitation:', invErr);
           invitationError = (invErr as Error)?.message || 'Invitation / credential generation failed';
+        }
+      }
+
+      // ─── BUG_505 — "Auto-create login for every employee" (Settings → Login
+      // Credentials). With "Don't send yet" the login account is still created
+      // when the setting is ON (default): no email, no invitation token — HR
+      // shares the credentials shown on the confirmation or sends the invite
+      // later from New Joiners. OFF → nothing is created here (the invite /
+      // credentials flows create it on request). The password follows the
+      // Initial Password setting (HR-typed, else policy random); "HR sets
+      // manually" without a typed password skips the account with a notice.
+      if (sendInvitation === 'later' && isAuthed && decodedUserId && essLoginAccess && empRules && empRules.loginCredentials.autoCreate !== false) {
+        try {
+          const tempPassword = await issueTempPassword(false);
+          if (tempPassword) {
+            const hashedPwd = await hashPasswordFast(tempPassword);
+            const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd);
+            if (userAccount) {
+              invitationResult = {
+                username,
+                password: tempPassword,
+                emailSent: false,
+                // honest outcome: account created, NO email sent
+                status: 'not_sent',
+                failed: false,
+              };
+            } else {
+              invitationError = `Login account could not be created: ${userCreateError || 'unknown error'}`;
+            }
+          } else {
+            invitationError = 'Login account not created — Employee Settings has Initial password = "HR sets manually" and no temporary password was typed.';
+          }
+        } catch (autoErr) {
+          console.error('[Employees POST] auto-create login failed:', autoErr);
+          invitationError = (autoErr as Error)?.message || 'Login account creation failed';
         }
       }
 
@@ -2404,28 +2848,46 @@ export async function POST(request: Request) {
           employee,
           employeeId: employee.employeeId, // BUG-15/16: explicitly include employeeId for the frontend
           employeeDbId: employee.id, // internal DB ID
+          // BUG_318 (CTC capture at Add Employee) — present only when the
+          // best-effort compensation save failed; employee creation itself
+          // always succeeds at this point.
+          ...(compensationWarning ? { compensationWarning } : {}),
           ...(invitationResult ? {
             invitation: invitationResult,
+            // BUG_483 — the message names the real outcome: a failed provider
+            // call is "Invite failed", never "invitation sent".
             message: sendInvitation === 'now'
               ? (invitationResult.emailSent
                 ? 'Employee created and invitation email sent'
-                : invitationResult.emailError
-                ? 'Employee created — email delivery failed (credentials generated, use Resend or copy the onboarding link)'
-                : 'Employee created and invitation sent')
+                : invitationResult.failed
+                  ? `Employee created — invite FAILED${invitationResult.emailError ? `: ${invitationResult.emailError}` : ''} (credentials generated — use Resend or copy the onboarding link)`
+                  : invitationResult.emailError
+                    ? 'Employee created — email delivery failed (credentials generated, use Resend or copy the onboarding link)'
+                    : 'Employee created and invitation sent')
               : sendInvitation === 'schedule'
               ? `Employee created, invitation scheduled for ${scheduledAtDate ? scheduledAtDate.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'the selected date'}`
-              : 'Employee created',
+              // BUG_505 — auto-created login (no email): say so explicitly
+              : invitationResult.status === 'not_sent'
+                ? `Employee created — login account created (Employee Settings: auto-create login); no invitation sent`
+                : 'Employee created',
+            invitationError: invitationError || undefined,
           } : {
             message: invitationError
               ? `Employee record saved — but: ${invitationError}`
               : 'Employee created',
             invitationError: invitationError || undefined,
+            // BUG_483 — an invitation that could not be generated (e.g. the
+            // "HR sets manually" password missing) is surfaced as a failure too.
+            invitationFailed: !!invitationError,
           }),
         },
         { status: 201, headers: corsHeaders() }
       );
     } catch (dbError) {
       console.error('[Employees POST] DB create employee failed:', JSON.stringify(dbError, Object.getOwnPropertyNames(dbError)));
+      // BUG_466 — the record was not created: hand the allocated series number
+      // back (compare-and-set) so the counter has no gap.
+      await releaseAllocatedSeriesNumber();
 
       // ─── Return DETAILED error so the actual cause is visible ───
       // Previously this returned a generic "Failed to create employee" which

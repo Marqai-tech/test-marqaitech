@@ -12,6 +12,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import { applyEmployeeFieldChange, FIELD_SENSITIVITY, attachUpdateRequestReviewer } from '@/lib/employee-update-request';
@@ -39,6 +40,11 @@ export async function GET(req: NextRequest) {
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const url = new URL(req.url);
     const scope = url.searchParams.get('scope') || 'mine';
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
     // BUG_414 — 'hrhead' can see the inbox too (canEditEmployeeRecords
     // includes it; the scope check forgot it).
     const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);
@@ -47,7 +53,10 @@ export async function GET(req: NextRequest) {
     // employee update requests. Older rows created by
     // `PUT /api/employees/[id]` carry the raw-API reason text and are hidden
     // from every list scope (they are not the employee's own requests).
-    const NOT_ADMIN_EDIT = { reason: { not: { startsWith: 'Admin edit via' } } };
+    // BUG_407 — a plain `NOT LIKE` drops every row whose reason is NULL (SQL
+    // three-valued logic), which emptied the employee's list ("No update
+    // requests") although requests existed — NULL reasons must stay visible.
+    const NOT_ADMIN_EDIT = { OR: [{ reason: null }, { reason: { not: { startsWith: 'Admin edit via' } } }] };
 
     let where: Record<string, unknown> = {};
     // Optional client-side filters (edit-log page dropdowns)
@@ -96,7 +105,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ requests: hydrated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Employee update requests GET error:', error);
-    return NextResponse.json({ requests: [] }, { headers: corsHeaders() });
+    // BUG_407 — a failed load must not look like "no requests": answer 500 so
+    // the pages keep the list they already have instead of clearing it.
+    return NextResponse.json({ error: 'Could not load update requests' }, { status: 500, headers: corsHeaders() });
   }
 }
 

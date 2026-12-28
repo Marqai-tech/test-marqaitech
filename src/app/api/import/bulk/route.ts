@@ -2,11 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
-import { getEmpModuleRules, bulkImportGuard, probationForType, nextEmployeeCode, type CodeGenResult } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, bulkImportGuard, bulkOpConfig, probationForType, nextEmployeeCode, generatePolicyPassword, type CodeGenResult } from '@/lib/employee-module-rules';
 import { generateEmployeeId } from '@/lib/employee-id-format';
 import { dispatchEmployeeInvitation } from '@/lib/invitation-sender';
 import {
   FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
+  normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
+  autoCodesEnabled, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
   type ImportField,
 } from '@/lib/import-schema';
 import { recordBatch, nextBatchId, readBatches } from '../batch/route';
@@ -33,23 +35,31 @@ export async function OPTIONS() {
 //
 //   { mode: 'new'|'update', companyId, fileName,
 //     records: [{ employeeId, firstName, … }],   // keys = field registry keys
-//     selected: [rowNumber, …] }                 // rows HR ticked in Validate
+//     selected: [rowNumber, …],                  // rows HR ticked in Validate
+//     sendInvitations?: boolean }                // BUG_402 — the Import-step
+//                                                 // choice ("…and send
+//                                                 // invitations" / "…only")
 //
 // New mode mirrors Add Employee exactly:
 //   • Employee ID auto-generated from the Employee ID series (Settings →
-//     Employee Code) when the cell is blank — never duplicated
+//     Employee Code) when the cell is blank OR says "Auto" (BUG_395/396) —
+//     never duplicated, shown concretely in `imported` and the credentials
 //   • Notice Period + probation/confirmation stamped from Employee
 //     Configuration → Probation & Notice for the employment type
 //   • employeeStatus (probation / confirmed) derived the same way
-//   • User account + company mapping + role assignment; the invitation email
-//     goes out ONLY when Employee Settings → Bulk Operations → Auto invite is
-//     ON (BUG_399/402), through the shared invitation template with a token
-//     onboarding link + EmployeeInvitation row + invitation_sent transition
+//   • Official email optional — the personal email is the login fallback
+//     (BUG_397 / BUG_499 parity)
+//   • User account + company mapping + role assignment (Employee Role column,
+//     BUG_390); the invitation email follows the HR's "send invitations"
+//     choice — else Settings → Bulk Operations → Auto invite (BUG_399/402) —
+//     through the shared invitation template with a token onboarding link +
+//     EmployeeInvitation row + invitation_sent transition
 //   • Bulk Operations guard (enabled / maxRows / fileTypes) applied here too
 //
-// Update mode: employees are matched by Employee ID; only the fields the HR
-// changed (validated old → new in the Validate step) are written; sensitive
-// fields are recorded in the batch for the approval flow.
+// Update mode (BUG_507/509): employees are matched by Employee ID (the real
+// code on record), an existing record IS the row to update, and only the
+// fields the HR changed are written and audit-logged with the batch id.
+// Sensitive fields are recorded in the batch for the approval flow.
 // ═════════════════════════════════════════════════════════════════════════════
 
 type JsonDb = Awaited<ReturnType<typeof getDb>>;
@@ -89,7 +99,9 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'No rows selected for import' }, { status: 400, headers: corsHeaders() });
     }
 
-    // ── Employee Module rules (probation + employee-code settings) ──
+    // ── Employee Module rules (BUG_399 — the SAME Employee Settings Add
+    // Employee reads: employee-code series, probation & notice, bulk operations
+    // limits, invitation / login-credential options) ──
     let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
     try {
       empRules = await getEmpModuleRules(db, tenantId);
@@ -99,20 +111,50 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
 
     // ── BUG_399/402 — Bulk Operations settings apply to the JSON flow too ──
     // Enabled toggle, per-op row limit and allowed file types are enforced
-    // exactly like the legacy multipart path below.
-    if (empRules) {
+    // exactly like the legacy multipart path below — against the operation the
+    // HR runs: Add New → the "Import" card, Update Existing → the "Update"
+    // card (each has its own enabled / max rows). "Validate all rows before
+    // committing" is surfaced by the UI as a warning on partial imports
+    // (BUG_398 — valid rows stay importable; the error report lists the rest).
+    const bulkOps = empRules?.bulkOperations || null;
+    const autoCodes = autoCodesEnabled(bulkOps);
+    if (bulkOps) {
       const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase();
-      const guardErr = bulkImportGuard(empRules.bulkOperations, records.length, ext || '.xlsx');
-      if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+      if (mode === 'update') {
+        const op = bulkOpConfig(bulkOps, 'update');
+        if (!op || !op.enabled) {
+          return NextResponse.json({ error: 'Bulk update is disabled in Employee Settings → Bulk Operations' }, { status: 400, headers: corsHeaders() });
+        }
+        if (op.maxRows > 0 && records.length > op.maxRows) {
+          return NextResponse.json({ error: `Bulk update is limited to ${op.maxRows} rows per file (Bulk Operations settings) — the file has ${records.length}` }, { status: 400, headers: corsHeaders() });
+        }
+        const allowedTypes = String(bulkOps.fileTypes || '.xlsx, .csv').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+        if (allowedTypes.length && !allowedTypes.some((t) => (ext || '.xlsx').endsWith(t))) {
+          return NextResponse.json({ error: `File type not allowed. Allowed types: ${bulkOps.fileTypes}` }, { status: 400, headers: corsHeaders() });
+        }
+      } else {
+        const guardErr = bulkImportGuard(bulkOps, records.length, ext || '.xlsx');
+        if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+      }
     }
-    // Invitations go out ONLY when Settings → Bulk Operations → "Auto invite"
-    // is ON. When OFF the login accounts are still created (credentials are
-    // returned to the importing admin) but no email is sent and no
-    // invitation row / lifecycle transition is produced.
-    const autoInvite = !!empRules?.bulkOperations?.autoInvite;
+    // ── BUG_402 — invitations follow the HR's explicit choice on the Import
+    // step ("Create employee records and send invitations" / "…only"), falling
+    // back to Settings → Bulk Operations → Auto invite when the page did not
+    // send a choice. Add Employee parity (bug sheet issue 6): an explicit
+    // "send invitations" is always honoured; the settings supply the options
+    // (expiry days, sections, temp-password validity, username format,
+    // auto-create accounts) that shape every invitation.
+    const settingsAutoInvite = !!empRules?.bulkOperations?.autoInvite;
+    const explicitInvite = typeof body.sendInvitations === 'boolean' ? body.sendInvitations : null;
+    const wantInvite = explicitInvite !== null ? explicitInvite : settingsAutoInvite;
     const inviteExpiryDays = Number(empRules?.invite.expiryDays) || 7;
     const tempValidity: string | null = empRules?.loginCredentials.tempValidity || null;
     const inviteSections: string[] = Array.isArray(empRules?.invite.sections) ? empRules.invite.sections : [];
+    // BUG_505 parity — Login Credentials: autoCreate=false → no User account is
+    // created (the invitation goes out link-only); usernameFormat decides
+    // whether the email shows the Employee Code or the login email.
+    const autoCreateAccounts = empRules?.loginCredentials ? empRules.loginCredentials.autoCreate !== false : true;
+    const usernameFormat = String(empRules?.loginCredentials?.usernameFormat || 'Employee Code');
 
     // ── Company Master + resolved target company ──
     const companyMaster: MasterCompany[] = await db.company.findMany({
@@ -133,18 +175,28 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     }
 
     // ── Reference data ──
-    const [departments, designations, branches, employees] = await Promise.all([
-      db.department.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
+    const [departments, designations, branches, employees, leavePolicies, attendancePolicies, roles] = await Promise.all([
+      db.department.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true, code: true } }),
       db.designation.findMany({
         where: { department: { company: { companyGroup: { tenantId } } }, status: 'active' },
         select: { id: true, title: true, departmentId: true },
       }),
       db.branch.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { id: true, name: true, companyId: true } }),
       db.employee.findMany({ select: { id: true, employeeId: true, firstName: true, lastName: true, email: true, phone: true }, take: 10000 }),
+      db.leavePolicyRule.findMany({ where: { company: { companyGroup: { tenantId } } }, select: { id: true, name: true } }).catch(() => [] as { id: string; name: string }[]),
+      db.attendancePolicyConfig.findMany({ where: { company: { companyGroup: { tenantId } } }, select: { id: true, name: true } }).catch(() => [] as { id: string; name: string }[]),
+      // BUG_390/402 — Tenant Management roles for the "Employee Role" column
+      db.role.findMany({
+        where: { OR: [{ tenantId }, { tenantId: null }], status: 'active' },
+        select: { id: true, key: true, name: true },
+        take: 300,
+      }).catch(() => [] as { id: string; key: string; name: string }[]),
     ]);
     const deptList = departments.map((d) => ({ id: d.id, name: d.name }));
     const desigList = designations.map((d) => ({ id: d.id, name: d.title }));
     const branchList = branches.map((b) => ({ id: b.id, name: b.name }));
+    const leavePolicyList = leavePolicies.map((p) => ({ id: p.id, name: p.name }));
+    const attendancePolicyList = attendancePolicies.map((p) => ({ id: p.id, name: p.name }));
     const empList = employees.map((e) => ({ id: e.id, name: `${e.firstName} ${e.lastName}`, employeeId: e.employeeId }));
     // BUG_456 — mobile uniqueness (digits only) for the rows being imported
     const existingPhones = new Set(employees.map((e) => String(e.phone || '').replace(/\D/g, '')).filter(Boolean));
@@ -158,13 +210,79 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       const contains = list.filter((x) => normFull(x.name).includes(q) || q.includes(normFull(x.name)));
       return contains.length === 1 ? contains[0].id : null;
     };
+    // BUG_507 — "Name (EMP-ID)" as the export writes it (IDs may contain dot /
+    // underscore / dash), a bare Employee ID, or a unique full name
     const resolveManager = (raw: string): string | null => {
       const s = String(raw).trim();
-      const idm = s.match(/\(([A-Za-z0-9-]+)\)\s*$/) || s.match(/^([A-Za-z0-9]+-[A-Za-z0-9]+)$/);
-      if (idm) return empList.find((e) => e.employeeId === idm[1])?.id ?? null;
+      const idm = s.match(/\(([A-Za-z0-9._-]+)\)\s*$/);
+      const byId = idm
+        ? empList.find((e) => e.employeeId.toLowerCase() === idm[1].toLowerCase())
+        : empList.find((e) => e.employeeId.toLowerCase() === s.toLowerCase());
+      if (byId) return byId.id;
+      if (idm) return null;
       const hits = empList.filter((e) => normFull(e.name) === normFull(s));
       return hits.length === 1 ? hits[0].id : null;
     };
+    // BUG_390/402 — "Employee Role" cell → the tenant role KEY for the new login
+    // account (matched by exact key or exact name among the tenant's active
+    // roles; super_admin is never granted from a file; blank / unknown = the
+    // plain self-service 'employee' role — never an escalation by accident).
+    const resolveRoleKey = (raw: string): string => {
+      const s = String(raw || '').trim();
+      if (!s) return 'employee';
+      const q = normFull(s);
+      const hit = roles.find((r) => normFull(r.key) === q || normFull(r.name) === q);
+      if (!hit || hit.key === 'super_admin') return 'employee';
+      return hit.key;
+    };
+    /** Column values shared by both modes (direct Employee columns only). */
+    const directColumnsOf = (rec: Record<string, string>): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const [key, map] of Object.entries(FIELD_TO_DB)) {
+        if (!map.col || map.reference || map.raw) continue;
+        const raw = rec[key];
+        if (raw === undefined || raw === null) continue;
+        let v = String(raw).trim();
+        if (v === '') continue;
+        if (map.date) {
+          const d = parseImportDate(v);
+          if (d && d !== 'bad') out[map.col] = d;
+          continue;
+        }
+        if (map.digitsOnly) v = v.replace(/\D/g, '');
+        if (map.upper) v = v.toUpperCase();
+        if (map.number) {
+          const n = Number(v);
+          if (!Number.isNaN(n)) out[map.col] = n;
+          continue;
+        }
+        out[map.col] = v;
+      }
+      return out;
+    };
+    /** BUG_390/509 — raw (non-Prisma) Employee columns: grade / subDept / skill. */
+    const rawColumnsOf = (rec: Record<string, string>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const [key, map] of Object.entries(FIELD_TO_DB)) {
+        if (!map.raw) continue;
+        const v = String(rec[key] ?? '').trim();
+        if (v) out[map.raw] = v;
+      }
+      return out;
+    };
+    /** Best-effort raw-SQL write (the columns may not exist on older DBs). */
+    const writeRawColumns = async (employeeDbId: string, cols: Record<string, string>): Promise<void> => {
+      const keys = Object.keys(cols);
+      if (!keys.length) return;
+      try {
+        const sets = keys.map((k, i) => `"${k}" = $${i + 1}`);
+        await db.$executeRawUnsafe(`UPDATE "Employee" SET ${sets.join(', ')} WHERE "id" = $${keys.length + 1}`, ...keys.map((k) => cols[k]), employeeDbId);
+      } catch (rawErr) {
+        console.warn('[bulk-import] raw profile columns update failed (non-fatal):', rawErr);
+      }
+    };
+    const RAW_KEY_OF: Record<string, string> = {};
+    for (const [key, m] of Object.entries(FIELD_TO_DB)) if (m.raw) RAW_KEY_OF[m.raw] = key;
 
     // Field registry (labels → section) for change tracking
     const flatFields = baseFields() as (ImportField & { section: string })[];
@@ -176,10 +294,26 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       leavePolicyId: true, attendancePolicyId: true, salary: true, noticePeriodDays: true,
       dateOfJoining: true, dateOfBirth: true, employeeStatus: true, employeeType: true,
     } as const;
+    // Full record read for update-mode rows (current values for the diff)
+    const UPDATE_SELECT = {
+      ...EMP_SELECT, salutation: true, middleName: true, displayName: true, personalEmail: true, phone: true,
+      gender: true, bloodGroup: true, maritalStatus: true, marriageAnniversary: true, nationality: true,
+      religion: true, fatherName: true, motherName: true, spouseName: true, childrenCount: true,
+      physicallyChallenged: true, languagesKnown: true, address: true, city: true, state: true, zipCode: true,
+      country: true, shift: true, workMode: true, costCenter: true, sourceOfHire: true, workPhone: true,
+      linkedinUrl: true, variablePayPercentage: true, taxRegime: true, accountHolderName: true, bankName: true,
+      accountType: true, bankAccountNo: true, bankIfscCode: true, upiId: true, emergencyContactName: true,
+      emergencyContactRelation: true, emergencyContactPhone: true, passportNumber: true, passportExpiry: true,
+      panNumber: true, aadhaarNumber: true, department: { select: { name: true } },
+      designation: { select: { title: true } }, branch: { select: { name: true } },
+      reportingManager: { select: { firstName: true, lastName: true, employeeId: true } },
+    } as never;
 
-    let success = 0, created = 0, updated = 0, failed = 0, invitationsSent = 0;
+    let success = 0, created = 0, updated = 0, failed = 0, unchanged = 0, invitationsSent = 0;
     const errors: JsonIssue[] = [];
     const changes: { emp: string; name: string; section: string; field: string; old: string; nu: string; state: string }[] = [];
+    // BUG_396/510 — one entry per processed row with the concrete Employee ID
+    const imported: { row: number; employeeId: string; name: string; action: 'created' | 'updated' | 'unchanged' }[] = [];
     const credentials: Array<{ row: number; employeeId: string; name: string; email: string; role: string; password: string; emailSent: boolean; emailError?: string }> = [];
     const invitations: Array<{ id: string; name: string; email: string; status: string; sentAt?: string | null; reason?: string }> = [];
 
@@ -219,7 +353,13 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           newValue: args.newValue ?? null,
           requestId: batchId,
         };
-        void safeAuditLog(db, payload).catch(() => { /* audit is best-effort */ });
+        // The db argument is narrowed to the structural type safeAuditLog
+        // declares (PrismaClient's generic `create` signature is not
+        // assignable to it under strict mode); audit-safe.ts stays untouched.
+        void safeAuditLog(
+          db as unknown as { auditLog: { create: (args: { data: Record<string, unknown> }) => Promise<unknown> } },
+          payload,
+        ).catch(() => { /* audit is best-effort */ });
       } catch (auditErr) {
         console.warn('[bulk-import] audit row failed (non-fatal):', auditErr);
       }
@@ -236,7 +376,33 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       if (e?.code === 'P2002' || /unique constraint/i.test(msg)) {
         return 'Duplicate record — an employee with the same Employee ID, email or mobile number already exists';
       }
+      // Prisma "Argument `departmentId` is missing" (a row that skipped validation) → plain HR text
+      if (/argument .*?(missing|required)|missing required/i.test(msg)) {
+        return 'Required master data is missing for this row — Department, Designation, Branch / Work Location and Date of Joining must be filled for a new employee';
+      }
       return msg;
+    };
+
+    // ── Add Employee parity ("Keep the code-series pointer in sync"): when a
+    // typed / legacy code belongs to one of the tenant's series, advance that
+    // series' lastIssuedNumber so Employee Settings never shows an
+    // already-issued code as "next". Best-effort, never fatal.
+    const syncSeriesPointer = async (code: string): Promise<void> => {
+      try {
+        const rows = await db.employeeCodeSeries.findMany({ where: { tenantId } }).catch(() => [] as { id: string; prefix: string | null; separator: string | null; lastIssuedNumber: number | null }[]);
+        for (const s of rows || []) {
+          if (!s?.prefix || !code.startsWith(s.prefix)) continue;
+          const sep = s.separator || '-';
+          const rest = code.slice(s.prefix.length);
+          if (sep && !rest.startsWith(sep)) continue;
+          const m = rest.match(/(\d+)\s*$/);
+          if (!m) continue;
+          const num = parseInt(m[1], 10);
+          if (Number.isFinite(num) && num > (s.lastIssuedNumber ?? 0)) {
+            await db.employeeCodeSeries.update({ where: { id: s.id }, data: { lastIssuedNumber: num, lastIssuedCode: code } }).catch(() => null);
+          }
+        }
+      } catch { /* pointer sync is best-effort */ }
     };
 
     // ── BUG_399/402 — invitation for a freshly created login account ──
@@ -244,25 +410,25 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     // invite is counted ONLY when a provider really delivered it.
     const inviteNewAccount = async (args: {
       row: number; employeeId: string; employeeDbId: string | null; name: string;
-      email: string; password: string; role: string; personalEmail?: string | null;
+      firstName: string; lastName: string; loginEmail: string; password?: string | null; role: string;
     }) => {
-      if (!autoInvite) {
-        credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.email, role: args.role, password: args.password, emailSent: false, emailError: 'Not sent — Auto invite is OFF in Employee Settings → Bulk Operations' });
+      if (!wantInvite) {
+        if (args.password) credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.loginEmail, role: args.role, password: args.password, emailSent: false, emailError: explicitInvite === false ? 'Not sent — "Create employee records only" was selected for this import' : 'Not sent — Auto invite is OFF in Employee Settings → Bulk Operations' });
         return;
       }
-      credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.email, role: args.role, password: args.password, emailSent: false });
+      if (args.password) credentials.push({ row: args.row, employeeId: args.employeeId, name: args.name, email: args.loginEmail, role: args.role, password: args.password, emailSent: false });
       if (!args.employeeDbId) return;
-      const [first = '', ...rest] = args.name.split(' ');
+      const username = usernameFormat === 'Employee Code' && args.employeeId ? args.employeeId : args.loginEmail;
       const sent = await dispatchEmployeeInvitation({
         db,
         tenantId,
         employeeDbId: args.employeeDbId,
         employeeId: args.employeeId,
-        firstName: first,
-        lastName: rest.join(' '),
-        username: args.email,
-        loginEmail: args.personalEmail || args.email,
-        tempPassword: args.password,
+        firstName: args.firstName,
+        lastName: args.lastName,
+        username,
+        loginEmail: args.loginEmail,
+        tempPassword: args.password || null, // autoCreate=false → link-only invitation
         origin: new URL(req.url).origin,
         expiryDays: inviteExpiryDays,
         tempValidity,
@@ -273,13 +439,22 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       });
       if (sent?.emailSent) {
         invitationsSent++;
-        credentials[credentials.length - 1].emailSent = true;
-        invitations.push({ id: args.employeeId, name: args.name, email: args.personalEmail || args.email, status: 'Sent', sentAt: new Date().toISOString() });
+        if (credentials.length && credentials[credentials.length - 1].employeeId === args.employeeId) credentials[credentials.length - 1].emailSent = true;
+        invitations.push({ id: args.employeeId, name: args.name, email: args.loginEmail, status: 'Sent', sentAt: new Date().toISOString() });
       } else {
         const reason = sent?.emailError || 'Invitation could not be created — credentials returned to the importer';
-        credentials[credentials.length - 1].emailError = reason;
-        invitations.push({ id: args.employeeId, name: args.name, email: args.personalEmail || args.email, status: 'Failed', sentAt: null, reason });
+        if (credentials.length && credentials[credentials.length - 1].employeeId === args.employeeId) credentials[credentials.length - 1].emailError = reason;
+        invitations.push({ id: args.employeeId, name: args.name, email: args.loginEmail, status: 'Failed', sentAt: null, reason });
       }
+    };
+
+    // Employee accounts are created with a temporary password that follows
+    // the Login & Security policy when the settings are available.
+    const policyPassword = (): string => {
+      try {
+        if (empRules?.loginSecurity) return generatePolicyPassword(empRules.loginSecurity);
+      } catch { /* fall through */ }
+      return Math.random().toString(36).slice(-7) + Math.random().toString(36).slice(-3).toUpperCase() + '!1A';
     };
 
     for (let i = 0; i < records.length; i++) {
@@ -287,6 +462,27 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       const rowIndex = Number(rec.__row || i + 1);
       const nameStr = `${rec.firstName || ''} ${rec.lastName || ''}`.trim() || `Row ${rowIndex}`;
       try {
+        // ── Update mode (BUG_507): the record is loaded FIRST — a reference
+        // whose file value equals the record's current readable value is
+        // UNCHANGED and must not be re-resolved against the active masters
+        // (the record may sit on an inactive / legacy master that the export
+        // still names, and the file must upload without errors). ──
+        const existing = mode === 'update'
+          ? await db.employee.findUnique({ where: { employeeId: normalizeEmployeeIdCell(rec.employeeId) }, select: UPDATE_SELECT }).catch(() => null)
+          : null;
+        const cur = existing as unknown as Record<string, unknown> | null;
+        const sameText = (a: unknown, b: unknown) => normFull(String(a ?? '')) === normFull(String(b ?? ''));
+        const currentManagerText = () => {
+          const rm = cur?.reportingManager as { firstName?: string; lastName?: string; employeeId?: string } | null | undefined;
+          return rm ? `${rm.firstName || ''} ${rm.lastName || ''} (${rm.employeeId || ''})`.trim() : '';
+        };
+        const unchangedRef = (key: 'department' | 'designation' | 'workLocation' | 'reportingManager'): boolean => {
+          if (!cur) return false;
+          if (key === 'department') return sameText((cur.department as { name?: string } | null | undefined)?.name, rec.department);
+          if (key === 'designation') return sameText((cur.designation as { title?: string } | null | undefined)?.title, rec.designation);
+          if (key === 'workLocation') return sameText((cur.branch as { name?: string } | null | undefined)?.name, rec.workLocation);
+          return sameText(currentManagerText(), rec.reportingManager);
+        };
         // ── Resolve references from the row ──
         // BUG_512 — the 'Legal Entity' column is gone from the import
         // registry: every row imports into the default company resolved
@@ -305,27 +501,49 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         }
         const branchId = rec.workLocation ? normMatch(branchList, rec.workLocation) : null;
         const managerId = rec.reportingManager ? resolveManager(rec.reportingManager) : null;
-        if (rec.reportingManager && !managerId) {
-          errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Reporting Manager', value: rec.reportingManager, error: `Reporting manager "${rec.reportingManager}" not found`, type: 'Invalid value', sev: 'Error' });
+        const leavePolicyId = rec.leavePolicy ? normMatch(leavePolicyList, rec.leavePolicy) : null;
+        const attendancePolicyId = rec.attendancePolicy ? normMatch(attendancePolicyList, rec.attendancePolicy) : null;
+        // BUG_510/511 — an unresolved reference FAILS the row with one clear
+        // message (it used to be pushed as an extra error while the row still
+        // imported, which inflated the error count past the row count).
+        if (rec.reportingManager && !managerId && !unchangedRef('reportingManager')) {
+          throw new Error(`Reporting manager "${rec.reportingManager}" not found — use "Name (Employee ID)" from the downloaded existing-employee file`);
         }
         // BUG_510 — Employee.departmentId / designationId are NOT NULL, so an
         // unresolved reference must FAIL the row with a clear message — never
         // a raw Prisma FK error from the create/update below.
-        if (rec.department && !departmentId) {
+        if (rec.department && !departmentId && !unchangedRef('department')) {
           throw new Error(`Department "${rec.department}" not found in the Company module`);
         }
-        if (rec.designation && !designationId) {
+        if (rec.designation && !designationId && !unchangedRef('designation')) {
           throw new Error(`Designation "${rec.designation}" not found in the Company module`);
         }
+        if (rec.workLocation && !branchId && !unchangedRef('workLocation')) {
+          throw new Error(`Branch / Work Location "${rec.workLocation}" not found in the Company module`);
+        }
+        if (rec.leavePolicy && !leavePolicyId) {
+          throw new Error(`Leave Policy "${rec.leavePolicy}" not found`);
+        }
+        if (rec.attendancePolicy && !attendancePolicyId) {
+          throw new Error(`Attendance Policy "${rec.attendancePolicy}" not found`);
+        }
 
+        // BUG_397/499 parity — the company (official) email is OPTIONAL like
+        // Add Employee's "Company Email ID": the Employee.email column and the
+        // login fall back to the personal email when it is blank.
         const officialEmail = String(rec.officialEmail || '').trim();
+        const personalEmail = String(rec.personalEmail || '').trim();
+        const officialColumn = officialEmail || personalEmail;
+        // BUG_400 parity — the LOGIN account is keyed by the personal email
+        // first (official as fallback), exactly like New Joiners → Send Invites.
+        const loginEmail = personalEmail || officialEmail;
         const dateOfJoining = parseImportDate(rec.doj);
         // BUG_507 — mandatory hard throws apply to NEW mode only. In update
         // mode the Employee ID is the match key and a blank cell means "keep
         // the current value" (mirrors the mode-aware validate step), so a
         // sparse row must not fail on fields the file does not carry.
         if (mode === 'new') {
-          if (!officialEmail) throw new Error('Official Email is mandatory');
+          if (!personalEmail) throw new Error('Personal Email is mandatory');
           if (!rec.firstName || !rec.lastName) throw new Error('First Name and Last Name are mandatory');
           if (!dateOfJoining || dateOfJoining === 'bad') throw new Error('Date of Joining is mandatory and must be a valid date');
         } else {
@@ -334,45 +552,24 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         }
 
         // ── Direct column values (verified Employee columns only) ──
-        const empData: Record<string, unknown> = {};
-        for (const [key, map] of Object.entries(FIELD_TO_DB)) {
-          if (!map.col || map.reference) continue;
-          const raw = rec[key];
-          if (raw === undefined || raw === null) continue;
-          let v = String(raw).trim();
-          if (v === '') continue;
-          if (map.date) {
-            const d = parseImportDate(v);
-            if (d && d !== 'bad') empData[map.col] = d;
-            continue;
-          }
-          if (map.digitsOnly) v = v.replace(/\D/g, '');
-          if (map.upper) v = v.toUpperCase();
-          if (map.number) {
-            const n = Number(v);
-            if (!Number.isNaN(n)) empData[map.col] = n;
-            continue;
-          }
-          empData[map.col] = v;
-        }
+        const empData: Record<string, unknown> = directColumnsOf(rec);
 
         // IDs resolved from names — written after the loop above so they win
         if (departmentId) empData.departmentId = departmentId;
         if (designationId) empData.designationId = designationId;
         if (branchId) empData.branchId = branchId;
         if (managerId) empData.reportingManagerId = managerId;
+        if (leavePolicyId) empData.leavePolicyId = leavePolicyId;
+        if (attendancePolicyId) empData.attendancePolicyId = attendancePolicyId;
         if (companyId) empData.companyId = companyId;
         empData.dateOfJoining = dateOfJoining instanceof Date ? dateOfJoining : new Date();
-        if (officialEmail) empData.email = officialEmail;
+        if (officialColumn) empData.email = officialColumn;
+        if (rec.personalEmail) empData.personalEmail = personalEmail;
         if (rec.firstName) empData.firstName = rec.firstName.trim();
         if (rec.lastName) empData.lastName = rec.lastName.trim();
         // Employment type normalised to the DB vocabulary
-        const TYPE_NORM: Record<string, string> = {
-          'full-time': 'full_time', fulltime: 'full_time', 'part-time': 'part_time', parttime: 'part_time',
-          contract: 'contract', intern: 'intern', consultant: 'consultant', temporary: 'temporary',
-        };
         const empTypeRaw = rec.employmentType || rec.employeeType || '';
-        const empTypeKey = TYPE_NORM[String(empTypeRaw).toLowerCase()] || String(empTypeRaw).toLowerCase().replace(/\s+/g, '_');
+        const empTypeKey = employeeTypeToDb(empTypeRaw);
         if (empTypeRaw) empData.employeeType = empTypeKey;
 
         // BUG_512 — 'Employment Status' is a banned import column and is no
@@ -404,6 +601,9 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         if (willBeProbation) empData.employeeStatus = 'probation';
         else empData.employeeStatus = 'confirmed';
 
+        const roleKey = resolveRoleKey(rec.employeeRole);
+        const rawCols = rawColumnsOf(rec);
+
         // ── Mode-specific write ──
         if (mode === 'new') {
           // BUG_456 — mobile number must be unique (digits only): inside this
@@ -415,26 +615,38 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
             seenPhonesInBatch.add(mobileDigits);
           }
 
-          // Employee ID: use the provided one, else auto-generate from the
+          // Employee ID: the provided one, else auto-generated from the
           // Settings series (config-driven, exactly like Add Employee).
-          let employeeId = String(rec.employeeId || '').trim();
+          // BUG_395/396 — "Auto" / "Automatic" / "System generated" counts as
+          // blank: the series assigns the next code, never the literal text.
+          // BUG_399 — blank cells auto-generate only while Bulk Operations →
+          // "Auto-generate employee codes for blank rows" is ON; a TYPED id is
+          // kept as typed (uniqueness-checked) — Employee Code's "Allow manual
+          // override" is reported as a warning by the Validate step (BUG_395),
+          // never a blocker here.
+          let employeeId = normalizeEmployeeIdCell(rec.employeeId);
+          if (!employeeId && !autoCodes) throw new Error(`${AUTO_CODES_OFF_ERROR}. ${AUTO_CODES_OFF_FIX}`);
+          // The series composer inserts the department CODE (e.g. "SD") when the
+          // series has "Include Department Code" ON — the same value Add Employee passes.
+          let deptCode: string | null = null;
+          if (departmentId) {
+            const dep = departments.find((d) => d.id === departmentId);
+            deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+          }
+          let gen: CodeGenResult | null = null;
           if (employeeId) {
             const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
             if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
+            // typed / legacy code that belongs to a series → keep its pointer in sync
+            await syncSeriesPointer(employeeId);
           } else {
             // BUG_395/396 + BUG_432 — generate from the configured Employee Code
             // series (same engine as Add Employee). The old path called the
             // legacy MARQ generator whose settings key is never written, so
             // imported joiners got MARQ-00X codes outside any configured series.
-            let deptCode: string | null = null;
-            if (departmentId) {
-              const dep = await db.department.findUnique({ where: { id: departmentId }, select: { code: true, name: true } }).catch(() => null);
-              deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
-            }
-            let gen: CodeGenResult | null = null;
             try {
               gen = await nextEmployeeCode(db, tenantId, {
-                employmentType: empTypeKey || (empData.employeeType as string | undefined) || null,
+                employmentType: empTypeKey || null,
                 departmentCode: deptCode,
               });
             } catch { /* fall through to the legacy generator */ }
@@ -449,12 +661,20 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           empData.employeeId = employeeId;
           empData.status = 'active';
 
+          // Login account options (BUG_399/401/402 — Add Employee / Send Invite parity):
+          // personal-email login, Employee Role column, policy temp password,
+          // must-change at first login, tenant-verified tenantId.
+          const account = autoCreateAccounts
+            ? { loginEmail, role: roleKey, tempPassword: policyPassword(), mustChangePassword: true }
+            : null;
           const res = await upsertEmployee(
             { db, tenantId, defaultCompanyId: companyId as string, companyMaster, origin: new URL(req.url).origin },
             { ...empData, employeeId },
+            account,
           );
           if (res.created) created++; else updated++;
           success++;
+          imported.push({ row: rowIndex, employeeId, name: nameStr, action: res.created ? 'created' : 'updated' });
           if (res.created) {
             // BUG_509 — one 'Employee Created' audit row per new hire (Edit Log),
             // linked to this batch via requestId. Best-effort, never fatal.
@@ -466,16 +686,19 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
               newValue: employeeId,
             });
           }
+          if (res.employeeDbId) await writeRawColumns(res.employeeDbId, rawCols);
           // BUG_399/402 — the welcome mail is no longer an unconditional inline
-          // email: it follows Bulk Operations → Auto invite, goes through the
-          // shared invitation template with a token onboarding link, creates the
-          // EmployeeInvitation row + lifecycle transition, and only counts when
-          // delivery really succeeded.
-          if (res.created && res.credentials) {
+          // email: it follows the HR's "send invitations" choice (or Bulk
+          // Operations → Auto invite), goes through the shared invitation
+          // template with a token onboarding link, creates the EmployeeInvitation
+          // row + lifecycle transition, and only counts when delivery really
+          // succeeded.
+          if (res.created) {
+            const [first = '', ...rest] = nameStr.split(' ');
             await inviteNewAccount({
               row: rowIndex, employeeId, employeeDbId: res.employeeDbId, name: nameStr,
-              email: res.credentials.email, password: res.credentials.password, role: res.credentials.role,
-              personalEmail: String(rec.personalEmail || '').trim() || null,
+              firstName: rec.firstName?.trim() || first, lastName: rec.lastName?.trim() || rest.join(' '),
+              loginEmail, password: res.credentials?.password || null, role: res.credentials?.role || roleKey,
             });
           }
 
@@ -538,26 +761,23 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
             }
           }
         } else {
-          // ── UPDATE mode — match by Employee ID, write changed fields only ──
-          const employeeId = String(rec.employeeId || '').trim();
-          if (!employeeId) throw new Error('Employee ID is required in update mode');
-          const existing = await db.employee.findUnique({
-            where: { employeeId },
-            select: { ...EMP_SELECT, salutation: true, middleName: true, displayName: true, personalEmail: true, phone: true,
-              gender: true, bloodGroup: true, maritalStatus: true, marriageAnniversary: true, nationality: true,
-              religion: true, fatherName: true, motherName: true, spouseName: true, childrenCount: true,
-              physicallyChallenged: true, languagesKnown: true, address: true, city: true, state: true, zipCode: true,
-              country: true, shift: true, workMode: true, costCenter: true, sourceOfHire: true, workPhone: true,
-              linkedinUrl: true, variablePayPercentage: true, taxRegime: true, accountHolderName: true, bankName: true,
-              accountType: true, bankAccountNo: true, bankIfscCode: true, upiId: true, emergencyContactName: true,
-              emergencyContactRelation: true, emergencyContactPhone: true, passportNumber: true, passportExpiry: true,
-              panNumber: true, aadhaarNumber: true, department: { select: { name: true } },
-              designation: { select: { title: true } }, branch: { select: { name: true } },
-              reportingManager: { select: { firstName: true, lastName: true, employeeId: true } } } as never,
-          });
+          // ── UPDATE mode (BUG_507/509) — match by Employee ID, write CHANGED
+          // fields only. The Employee ID on the file is the real code from the
+          // export (whatever series issued it) — never format-checked.
+          const employeeId = normalizeEmployeeIdCell(rec.employeeId);
+          if (!employeeId) throw new Error('Employee ID is required in update mode — it identifies the record to update');
+          // (the record was loaded at the top of the row — BUG_507)
           if (!existing) throw new Error(`Employee "${employeeId}" not found in HRMS`);
           const ex = existing as unknown as Record<string, unknown>;
           const exDbId = (existing as unknown as { id: string }).id;
+          // current raw columns (grade / sub department / skill)
+          let exRaw: Record<string, string> = {};
+          try {
+            const rawRows = await db.$queryRawUnsafe<Array<{ id: string; grade: string | null; subDept: string | null; skill: string | null }>>(
+              `SELECT id, "grade", "subDept", "skill" FROM "Employee" WHERE id = $1`, exDbId,
+            );
+            if (rawRows?.[0]) exRaw = { grade: rawRows[0].grade || '', subDept: rawRows[0].subDept || '', skill: rawRows[0].skill || '' };
+          } catch { /* raw columns may not exist — diff as blank */ }
 
           // BUG_509 — remember where this row's change entries start so the
           // audit rows below are written ONLY for the changes this row really
@@ -566,6 +786,13 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           const data: Record<string, unknown> = {};
           for (const [key, map] of Object.entries(FIELD_TO_DB)) {
             if (!map.col || key === 'employeeId') continue;
+            // BUG_507/509 — reference columns (departmentId / designationId /
+            // branchId / reportingManagerId / policy ids) hold ids, never
+            // text: they are resolved from names below. The old loop wrote the
+            // raw sheet text into them when the value had not changed, so every
+            // unchanged exported row failed with a foreign-key error and NO
+            // employee was ever updated.
+            if (map.reference) continue;
             const raw = rec[key];
             if (raw === undefined || String(raw).trim() === '') continue; // blanks keep current value
             let v = String(raw).trim();
@@ -593,18 +820,32 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
               }
               continue;
             }
+            // BUG_507 — the export writes the dropdown label ("Full-time") while
+            // the column stores the DB value ("full_time"): compare + save like for like
+            const isEmpType = key === 'employeeType';
+            if (isEmpType) v = employeeTypeToDb(v);
             const oldStr = ex[map.col] == null ? '' : String(ex[map.col]);
             if (normFull(oldStr) !== normFull(v)) {
               data[map.col] = v;
               const f = fieldBy.get(key);
-              changes.push({ emp: employeeId, name: nameStr, section: f?.section || '', field: f?.label || key, old: oldStr, nu: v, state: 'Applied' });
+              changes.push({ emp: employeeId, name: nameStr, section: f?.section || '', field: f?.label || key, old: isEmpType ? employeeTypeToLabel(oldStr) : oldStr, nu: isEmpType ? employeeTypeToLabel(v) : v, state: 'Applied' });
             }
           }
-          // References resolved from names
+          // BUG_509 — raw columns (grade / sub department / skill): blank keeps the value
+          for (const rawCol of Object.keys(rawCols)) {
+            const v = rawCols[rawCol];
+            if (normFull(exRaw[rawCol] ?? '') !== normFull(v)) {
+              const f = fieldBy.get(RAW_KEY_OF[rawCol] || '');
+              changes.push({ emp: employeeId, name: nameStr, section: f?.section || 'Employment Information', field: f?.label || rawCol, old: exRaw[rawCol] ?? '', nu: v, state: 'Applied' });
+            } else {
+              delete rawCols[rawCol];
+            }
+          }
+          // References resolved from names (only real changes are written)
           const refChanges: [string, string, string, unknown, string][] = [
             ['departmentId', 'Department', 'Employment Information', (ex.department as { name?: string } | null)?.name, rec.department],
             ['designationId', 'Designation', 'Employment Information', (ex.designation as { title?: string } | null)?.title, rec.designation],
-            ['branchId', 'Work Location / Branch', 'Employment Information', (ex.branch as { name?: string } | null)?.name, rec.workLocation],
+            ['branchId', 'Branch / Work Location', 'Employment Information', (ex.branch as { name?: string } | null)?.name, rec.workLocation],
           ];
           for (const [idKey, label, section, oldName, newName] of refChanges) {
             const newId = idKey === 'departmentId' ? departmentId : idKey === 'designationId' ? designationId : branchId;
@@ -616,7 +857,18 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           if (managerId && ex.reportingManagerId !== managerId) {
             const rm = ex.reportingManager as { firstName?: string; lastName?: string } | null;
             data.reportingManagerId = managerId;
-            changes.push({ emp: employeeId, name: nameStr, section: 'Employment Information', field: 'Reporting Manager', old: `${rm?.firstName || ''} ${rm?.lastName || ''}`.trim(), nu: rec.reportingManager, state: 'Applied' });
+            changes.push({ emp: employeeId, name: nameStr, section: 'Employment Information', field: 'Reporting Manager', old: `${rm?.firstName || ''} ${rm?.lastName || ''}`.trim(), nu: String(rec.reportingManager || ''), state: 'Applied' });
+          }
+          // policy assignments (ids resolved from names above)
+          const policyChanges: [string, string, string | null, string | undefined][] = [
+            ['leavePolicyId', 'Leave Policy', leavePolicyId, rec.leavePolicy],
+            ['attendancePolicyId', 'Attendance Policy', attendancePolicyId, rec.attendancePolicy],
+          ];
+          for (const [idKey, label, newId, newName] of policyChanges) {
+            if (newId && ex[idKey] !== newId) {
+              data[idKey] = newId;
+              changes.push({ emp: employeeId, name: nameStr, section: 'Policies & Assignments', field: label, old: '', nu: String(newName || ''), state: 'Applied' });
+            }
           }
           // BUG_512 — the file no longer carries company data ('Legal Entity'
           // column removed), so an update never reassigns the employee's
@@ -626,6 +878,10 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
             // Fix: `data` used to sit INSIDE `where` (typo), so Prisma rejected
             // every update-mode row and no import ever changed an employee.
             await db.employee.update({ where: { id: exDbId }, data: data as Parameters<typeof db.employee.update>[0]['data'] });
+          }
+          if (Object.keys(rawCols).length) await writeRawColumns(exDbId, rawCols);
+          if (changes.length > changeStart) {
+            updated++;
             // BUG_509 — one structured audit row per applied field change
             // (section/field/old/new), linked to this batch via requestId.
             // safeAuditLog is FK-safe and best-effort — one failing audit row
@@ -639,22 +895,26 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
                 newValue: ch.nu,
               });
             }
+          } else {
+            // BUG_507 — an exported file re-uploaded unchanged: nothing to write,
+            // the row is reported as unchanged (not a failure)
+            unchanged++;
           }
-          updated++;
           success++;
+          imported.push({ row: rowIndex, employeeId, name: nameStr, action: changes.length > changeStart ? 'updated' : 'unchanged' });
         }
       } catch (rowErr: unknown) {
         failed++;
         // BUG_510 — raw Prisma failures are mapped to row-level messages HR
         // can act on (unresolved department / designation / duplicates).
-        errors.push({ row: rowIndex, employeeId: rec.employeeId, name: nameStr, field: 'Record', value: '', error: friendlyRowError(rowErr), fix: 'Correct and re-upload this row', type: 'Backend', sev: 'Error' });
+        errors.push({ row: rowIndex, employeeId: normalizeEmployeeIdCell(rec.employeeId), name: nameStr, field: 'Record', value: '', error: friendlyRowError(rowErr), fix: 'Correct and re-upload this row', type: 'Backend', sev: 'Error' });
       }
     }
 
     // ── Batch history record ──
     // BUG_510 — recorded for EVERY run (including success === 0 → 'Failed'),
-    // with the mode passed through. The batch id was generated before the row
-    // loop so the BUG_509 audit rows could reference it.
+    // with the mode passed through (BUG_511 — Type column). The batch id was
+    // generated before the row loop so the BUG_509 audit rows could reference it.
     // Resolve the importing admin's name for the "Uploaded By" column
     let importedBy = 'HR Admin';
     try {
@@ -665,8 +925,8 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     const status = success === 0 ? 'Failed' : failed ? 'Completed with errors' : 'Completed';
     const batch = {
       id: batchId, file: fileName, mode, by: importedBy, at: new Date().toISOString(),
-      total: records.length, success, failed, updated: mode === 'update' ? updated : 0, created,
-      skipped: 0, warnings: 0, duplicates: 0, invites: invitationsSent, status,
+      total: records.length, success, failed, updated, created,
+      skipped: unchanged, warnings: 0, duplicates: 0, invites: invitationsSent, status,
       errors: errors.slice(0, 500), changes: changes.slice(0, 500), invitations: invitations.slice(0, 500),
     };
     try {
@@ -682,18 +942,22 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         success,
         created,
         updated,
+        unchanged,
         failed,
         total: records.length,
         errors,
+        imported,
         credentials,
         invitations,
         changes,
         companyId,
         companyName: companyMaster.find((c) => c.id === companyId)?.name || null,
         // BUG_399/402 — tells the UI whether invitations were allowed to go
-        // out (Employee Settings → Bulk Operations → Auto invite) and how many
-        // were really delivered (never counted on a sandbox / failed send).
-        autoInvite,
+        // out (the HR's Import-step choice, else Employee Settings → Bulk
+        // Operations → Auto invite) and how many were really delivered
+        // (never counted on a sandbox / failed send).
+        autoInvite: wantInvite,
+        inviteSource: explicitInvite !== null ? 'request' : 'settings',
         invitesSent: invitationsSent,
       },
       { headers: corsHeaders() }
@@ -1243,9 +1507,30 @@ async function processSalaryStructureRow(
 // Upsert helpers keep re-imports safe: an existing record (matched by the
 // same natural keys the review step uses) is UPDATED instead of duplicated.
 
+/**
+ * Login-account options for the redesigned JSON flow (BUG_399/401/402 —
+ * Add Employee / New Joiners → Send Invites parity):
+ *   • loginEmail       — the account is keyed by the personal email first
+ *                        (official as fallback), like /api/employees/invite
+ *   • role             — tenant role KEY resolved from the "Employee Role"
+ *                        column (plain 'employee' when blank / unknown)
+ *   • tempPassword     — generated by the caller (Login & Security policy)
+ *   • mustChangePassword — the password is temporary → forced change at the
+ *                        first login (BUG_352), like the invite routes
+ * When `account` is omitted (legacy multipart flow) the account is created
+ * under the row's official email with a random password, as before.
+ */
+interface AccountOptions {
+  loginEmail: string;
+  role: string;
+  tempPassword: string;
+  mustChangePassword: boolean;
+}
+
 async function upsertEmployee(
   ctx: ImportCtx,
   data: Record<string, unknown>,
+  account?: AccountOptions | null,
 ): Promise<{ created: boolean; employeeDbId: string | null; credentials?: Omit<ImportCredentials, 'row'> }> {
   const db = ctx.db;
   const employeeId = data.employeeId as string;
@@ -1253,7 +1538,11 @@ async function upsertEmployee(
 
   const cleanedData = { ...data };
   delete cleanedData.role;
-  const empRole = (data.role as string) || 'employee';
+  // JSON flow: account === null means "do not create a login" (BUG_505
+  // autoCreate=false); `undefined` is the legacy flow.
+  const skipAccount = account === null;
+  const acct: AccountOptions | undefined = account || undefined;
+  const empRole = acct?.role || (data.role as string) || 'employee';
 
   let emp;
   let created: boolean;
@@ -1271,18 +1560,22 @@ async function upsertEmployee(
   // ── Link / update the User login account (non-critical on failure) ──
   // BUG_399/402 — this function only CREATES the account and returns the fresh
   // credentials; the invitation email itself is sent by the callers (JSON and
-  // multipart paths) through the shared invitation lifecycle, gated by the
-  // Bulk Operations → Auto invite setting.
+  // multipart paths) through the shared invitation lifecycle, following the
+  // HR's "send invitations" choice / Bulk Operations → Auto invite.
   let credentials: Omit<ImportCredentials, 'row'> | undefined;
+  if (skipAccount) {
+    return { created, employeeDbId: (emp as { id?: string } | undefined)?.id || null, credentials };
+  }
   try {
-    const empEmail = data.email as string;
-    const existingUser = await db.user.findUnique({ where: { email: empEmail } });
+    const empEmail = (acct?.loginEmail || data.email || '') as string;
 
     // ── Role resolution (FIX: the old code wrote the raw sheet text into
     // User.role and matched a Role by NAME across the whole DB, so a "Role"
     // cell like "Admin" handed the new login full admin permissions).
-    // Now: normalize ("HR Admin" → hr_admin) and match by exact ROLE KEY only,
-    // scoped to this tenant — anything else stays a plain self-service
+    // Now: the JSON flow passes an already-resolved tenant role KEY (exact key
+    // or exact name match among the tenant's active roles, super_admin never
+    // granted); the legacy flow normalizes ("HR Admin" → hr_admin) and matches
+    // by exact ROLE KEY only — anything else stays a plain self-service
     // 'employee', which the Employees → Settings access rules then govern.
     const wantedKey = empRole.trim().toLowerCase().replace(/\s+/g, '_');
     const roleRecord = await db.role.findFirst({
@@ -1294,6 +1587,7 @@ async function upsertEmployee(
     const resolvedRoleKey = roleRecord?.key || 'employee';
 
     let userIdForEmployee: string;
+    const existingUser = empEmail ? await db.user.findUnique({ where: { email: empEmail } }) : null;
     if (existingUser) {
       // Existing login account: NEVER escalate its role from a sheet cell —
       // role changes belong to the Roles & Permissions UI. No new password is
@@ -1304,21 +1598,29 @@ async function upsertEmployee(
       // New login account: starts with profileCompleted=false so the FIRST
       // login lands on the "Complete your profile" screen instead of the
       // full HRMS. After completion, access follows the role-based rules
-      // stored in EmployeeModuleSetting (Employees → Settings).
-      const randomPassword =
-        Math.random().toString(36).slice(-7) +
-        Math.random().toString(36).slice(-3).toUpperCase() +
-        '!1A';
+      // stored in EmployeeModuleSetting (Employees → Settings). BUG_352 —
+      // a temporary password must be changed at the first login.
+      const randomPassword = acct?.tempPassword
+        || Math.random().toString(36).slice(-7) + Math.random().toString(36).slice(-3).toUpperCase() + '!1A';
       const hashedPwd = await hashPassword(randomPassword);
+      // The User.tenantId FK references the Tenant table in THIS database —
+      // verify the JWT tenant exists here before writing it (Add Employee
+      // does the same), else the account create fails and no login is made.
+      let userTenantId: string | null = ctx.tenantId || null;
+      if (userTenantId) {
+        const tenantRow = await db.tenant.findUnique({ where: { id: userTenantId }, select: { id: true } }).catch(() => null);
+        if (!tenantRow) userTenantId = null;
+      }
       const newUser = await db.user.create({
         data: {
           email: empEmail,
           name: `${data.firstName as string} ${data.lastName as string}`,
           role: resolvedRoleKey,
-          tenantId: ctx.tenantId,
+          tenantId: userTenantId,
           password: hashedPwd,
           status: 'active',
           profileCompleted: false,
+          ...(acct?.mustChangePassword ? { mustChangePassword: true } : {}),
         },
       });
       userIdForEmployee = newUser.id;

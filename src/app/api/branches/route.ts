@@ -4,6 +4,7 @@ import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { validateEmail, validatePhone } from '@/lib/validators';
 import { isServerLiveSite } from '@/lib/tenant-filter';
+import type { PrismaClient } from '@/generated/prisma/client';
 
 function corsHeaders() {
   return {
@@ -15,6 +16,37 @@ function corsHeaders() {
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
+}
+
+/**
+ * BUG_545 — data DB for a request. getDb() is the canonical router for tenant
+ * users; a Super Admin must carry the SELECTED tenant (?tenantId=, or the
+ * company whose tenant is implied by ?companyId=) so writes land in the same
+ * tenant database the list reads — previously POST/PUT/DELETE ignored it.
+ */
+async function resolveScopedDb(req: NextRequest, role: string): Promise<PrismaClient> {
+  const base = await getDb(req);
+  if (role !== 'super_admin') return base;
+  const url = new URL(req.url);
+  const tenantId = url.searchParams.get('tenantId');
+  const queryCompanyId = url.searchParams.get('companyId');
+  let db = base;
+  if (tenantId) {
+    const tenant = await getPlatformDb().tenant.findUnique({ where: { id: tenantId }, select: { slug: true } });
+    if (tenant?.slug) db = await getDbForTenant(tenant.slug);
+  } else if (queryCompanyId) {
+    let company = await db.company.findUnique({ where: { id: queryCompanyId }, select: { companyGroupId: true } }).catch(() => null);
+    if (!company) company = await getPlatformDb().company.findUnique({ where: { id: queryCompanyId }, select: { companyGroupId: true } }).catch(() => null);
+    if (company?.companyGroupId) {
+      let group = await db.companyGroup.findUnique({ where: { id: company.companyGroupId }, select: { tenantId: true } }).catch(() => null);
+      if (!group) group = await getPlatformDb().companyGroup.findUnique({ where: { id: company.companyGroupId }, select: { tenantId: true } }).catch(() => null);
+      if (group?.tenantId) {
+        const tenant = await getPlatformDb().tenant.findUnique({ where: { id: group.tenantId }, select: { slug: true } });
+        if (tenant?.slug) db = await getDbForTenant(tenant.slug);
+      }
+    }
+  }
+  return db;
 }
 
 export async function GET(req: NextRequest) {
@@ -153,13 +185,14 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const db = await getDb(req);
   try {
     // ─── Auth + company scoping for mutations ───
     const authInfo = await getAuthInfo(req);
     if (!authInfo) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, authInfo.role);
 
     // Only admins can create branches
     if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(authInfo.role)) {
@@ -270,12 +303,13 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const db = await getDb(req);
   try {
     const authInfo = await getAuthInfo(req);
     if (!authInfo) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, authInfo.role);
 
     // Only admins can update branches
     if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(authInfo.role)) {
@@ -362,12 +396,13 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const db = await getDb(req);
   try {
     const authInfo = await getAuthInfo(req);
     if (!authInfo) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, authInfo.role);
 
     // Only admins can delete branches
     if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(authInfo.role)) {

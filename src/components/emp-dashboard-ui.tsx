@@ -85,8 +85,21 @@ export function Avatar({ name, size = 32, ring }: any) {
 const SS: Record<string, [string, string]> = { Active: ['#15803d', '#dcfce7'], Probation: ['#b45309', '#fef3c7'], Notice: ['#c2410c', '#ffedd5'], Inactive: ['#475569', '#f1f5f9'], Locked: ['#b91c1c', '#fee2e2'], Expired: ['#a16207', '#fef9c3'], None: ['#64748b', '#f1f5f9'] };
 export function Pill({ label, tone }: any) { const [c, bg] = SS[tone || label] || ['#334155', '#f1f5f9']; return <span className="pill" style={{ color: c, background: bg }}><i style={{ background: c }} />{label}</span>; }
 export const SECTION_NAMES = ['Overview', 'Personal', 'Address', 'Employment', 'Bank', 'Emergency', 'Health', 'Statutory', 'Overseas', 'Experience', 'Documents', 'Policies', 'Company Mapping'];
+// BUG_376/439 — Health and Statutory were removed from onboarding, so they must
+// not be drawn in the profile-strength bar. The `dna` string stays positional
+// (index-based) so callers keep working; the removed slots are simply skipped
+// and the required/optional caption counts only the sections that remain
+// (6 required: Overview, Personal, Address, Employment, Bank, Emergency;
+//  5 optional: Overseas, Experience, Documents, Policies, Company Mapping).
+export const REMOVED_DNA_SECTIONS = ['Health', 'Statutory'];
+const DNA_REQUIRED_COUNT = SECTION_NAMES.filter((n, i) => i < 7 && !REMOVED_DNA_SECTIONS.includes(n)).length;
+const DNA_OPTIONAL_COUNT = SECTION_NAMES.filter((n, i) => i >= 7 && !REMOVED_DNA_SECTIONS.includes(n)).length;
+const DNA_OPTIONAL_START = SECTION_NAMES.findIndex((n, i) => i >= 7 && !REMOVED_DNA_SECTIONS.includes(n));
 export function ProfileDNA({ dna, big }: any) {
-  return <div className={'dna' + (big ? ' big' : '')} title={`${dna.slice(0, 7).split('').filter((x: string) => x === '1').length}/7 required · ${dna.slice(7).split('').filter((x: string) => x === '1').length}/6 optional`}>{dna.split('').map((b: string, i: number) => <span key={i} className={(i < 7 ? 'req' : 'opt') + (b === '1' ? ' on' : '') + (i === 7 ? ' gap' : '')} title={SECTION_NAMES[i]} />)}</div>;
+  const str = (dna || '').padEnd(SECTION_NAMES.length, '0');
+  const reqDone = str.split('').filter((x: string, i: number) => i < 7 && x === '1' && !REMOVED_DNA_SECTIONS.includes(SECTION_NAMES[i])).length;
+  const optDone = str.split('').filter((x: string, i: number) => i >= 7 && x === '1' && !REMOVED_DNA_SECTIONS.includes(SECTION_NAMES[i])).length;
+  return <div className={'dna' + (big ? ' big' : '')} title={`${reqDone}/${DNA_REQUIRED_COUNT} required · ${optDone}/${DNA_OPTIONAL_COUNT} optional`}>{str.split('').map((b: string, i: number) => REMOVED_DNA_SECTIONS.includes(SECTION_NAMES[i]) ? null : <span key={i} className={(i < 7 ? 'req' : 'opt') + (b === '1' ? ' on' : '') + (i === DNA_OPTIONAL_START ? ' gap' : '')} title={SECTION_NAMES[i]} />)}</div>;
 }
 export function Field({ label, req, hint, children, span }: any) { return <label className="field" style={span ? { gridColumn: `span ${span}` } : null}><span className="flabel">{label}{req && <b>*</b>}</span>{children}{hint && <span className="fhint">{hint}</span>}</label>; }
 export function Input(props: any) { return <input className="inp" {...props} />; }

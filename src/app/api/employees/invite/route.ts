@@ -5,6 +5,9 @@ import { getDataScope } from '@/lib/roleAccess';
 import { getEmpModuleRules, empDenyReason, generatePolicyPassword, checkPasswordPolicy } from '@/lib/employee-module-rules';
 import { dispatchEmployeeInvitation, tenantDisplayName } from '@/lib/invitation-sender';
 import type { LoginSecuritySection, LoginCredentialsSection } from '@/lib/employee-module-defaults';
+// BUG_500/501 — per-employee "Send credentials to" + "Profile Completion Due"
+// saved by Add Employee drive the recipient and the complete-by line here.
+import { loadEmployeeCreationPrefs, profileCompletionDueDate } from '@/lib/employee-creation-prefs';
 
 /**
  * POST /api/employees/invite — New Joiners & Invites → "Send Invites"
@@ -201,7 +204,7 @@ export async function POST(request: Request) {
     const employees = await db.employee.findMany({
       where,
       select: {
-        id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, userId: true, phone: true, lifecycleStatus: true,
+        id: true, employeeId: true, firstName: true, lastName: true, email: true, personalEmail: true, userId: true, phone: true, lifecycleStatus: true, dateOfJoining: true,
         user: { select: { id: true, role: true } },
         // BUG_505 — reporting manager for the copy-to-manager FYI email
         reportingManager: { select: { email: true, personalEmail: true, firstName: true, lastName: true, employeeId: true } },
@@ -253,10 +256,22 @@ export async function POST(request: Request) {
     }> = [];
 
     for (const emp of batch) {
-      // BUG_400 — the LOGIN email (personal email first; official as fallback) is
-      // both the account name and the recipient. The joiners page lists the
-      // same address, so what HR sees is where the invite goes.
-      const loginEmail = String(emp.personalEmail || '').trim() || String(emp.email || '').trim();
+      // BUG_400 — the LOGIN email is both the account name and the recipient.
+      // BUG_500 — it follows the per-employee "Send credentials to" choice saved
+      // by Add Employee: 'company' → the official (company) address first, else
+      // the personal address first; official as fallback. The joiners page
+      // lists the same address, so what HR sees is where the invite goes.
+      let loginChoice: 'personal' | 'company' = 'personal';
+      let profileCompletionDue: string | null = null;
+      try {
+        const prefs = await loadEmployeeCreationPrefs(db as unknown as Parameters<typeof loadEmployeeCreationPrefs>[0], emp.id);
+        const choice = (prefs as { loginEmailChoice?: string | null } | null | undefined)?.loginEmailChoice;
+        loginChoice = choice === 'company' ? 'company' : 'personal';
+        profileCompletionDue = (prefs as { profileCompletionDue?: string | null } | null | undefined)?.profileCompletionDue || null;
+      } catch { /* prefs optional */ }
+      const officialAddr = String(emp.email || '').trim();
+      const personalAddr = String(emp.personalEmail || '').trim();
+      const loginEmail = (loginChoice === 'company' ? (officialAddr || personalAddr) : (personalAddr || officialAddr)).toLowerCase();
       if (!loginEmail) {
         results.push({ employeeId: emp.employeeId, name: `${emp.firstName} ${emp.lastName}`, email: '', password: '', success: false, emailSent: false, error: 'No email address on the employee record' });
         continue;
@@ -295,6 +310,10 @@ export async function POST(request: Request) {
         // Fresh temporary password for EVERY invite (new and existing accounts) —
         // BUG_505: skipped entirely when Login Credentials autoCreate=false (the
         // email goes out link-only; no User account is created or updated).
+        // BUG_505 — "Ask for a new password at first login" (forceChange) from
+        // the Login Credentials setting (the temporary password never sticks
+        // unless the tenant explicitly turned the prompt off).
+        const forceChange = inviteLoginCred ? inviteLoginCred.forceChange !== false : true;
         let pwd: string | undefined;
         if (autoCreateAccounts) {
           pwd = customPassword || (inviteLoginSecurity ? generatePolicyPassword(inviteLoginSecurity) : generateRandomPassword());
@@ -305,24 +324,49 @@ export async function POST(request: Request) {
             // login (BUG_352) — the temp password never sticks.
             await db.user.update({
               where: { id: userAccount.id },
-              data: { password: hashedPwd, status: 'active', mustChangePassword: true },
+              data: { password: hashedPwd, status: 'active', mustChangePassword: forceChange },
             });
             await db.employee.update({ where: { id: emp.id }, data: { userId: userAccount.id } }).catch(() => null);
           } else {
+            // BUG_550 — a NEW account inherits the Employee Role chosen on Add
+            // Employee (Company > Masters > Roles name → RBAC key through
+            // resolveEmployeeRole); 'employee' when none was recorded.
+            let intendedKey = 'employee';
+            let intendedRoleName = '';
+            try {
+              const { loadEmployeeCreationPrefs, resolveEmployeeRole } = await import('@/lib/employee-creation-prefs');
+              const prefs = await loadEmployeeCreationPrefs(db as unknown as Parameters<typeof loadEmployeeCreationPrefs>[0], emp.id);
+              intendedRoleName = String((prefs as { roleName?: string | null } | null)?.roleName || '').trim();
+              if (intendedRoleName) {
+                intendedKey = (await resolveEmployeeRole(db as unknown as Parameters<typeof resolveEmployeeRole>[0], intendedRoleName, admin.tenantId || null)).key;
+              }
+            } catch { /* prefs optional */ }
             const newUser = await db.user.create({
               data: {
                 email: loginEmail,
                 password: hashedPwd,
                 name: `${emp.firstName} ${emp.lastName}`,
-                role: emp.user?.role || 'employee',
+                role: emp.user?.role || intendedKey,
                 tenantId: admin.tenantId,
                 status: 'active',
                 profileCompleted: false,
-                mustChangePassword: true,
+                mustChangePassword: forceChange,
               },
             });
             await db.employee.update({ where: { id: emp.id }, data: { userId: newUser.id } }).catch(() => null);
             userAccount = newUser;
+            // BUG_550 — RBAC assignment for the exact resolved role (best-effort).
+            if (intendedRoleName) {
+              try {
+                const { resolveEmployeeRole } = await import('@/lib/employee-creation-prefs');
+                await resolveEmployeeRole(
+                  db as unknown as Parameters<typeof resolveEmployeeRole>[0],
+                  intendedRoleName,
+                  admin.tenantId || null,
+                  { assignUserId: newUser.id, assignedBy: admin.id },
+                );
+              } catch { /* assignment is best-effort */ }
+            }
           }
         }
 
@@ -342,6 +386,12 @@ export async function POST(request: Request) {
           expiryDays: inviteExpiryDays,
           tempValidity,
           sections: inviteSections,
+          // BUG_501 — the "Complete your profile by" date from Add Employee's
+          // Profile Completion Due repeats on the invite, exactly like the
+          // preview and the immediate send.
+          completeBy: profileCompletionDue && emp.dateOfJoining
+            ? (profileCompletionDueDate(profileCompletionDue, emp.dateOfJoining)?.label || null)
+            : null,
           sentById: admin.id,
           sentByName: admin.name,
           reason: 'Invitation sent from New Joiners & Invites',

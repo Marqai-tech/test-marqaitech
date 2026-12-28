@@ -1,0 +1,183 @@
+/**
+ * ESS Access Gate — HRMS_BUG_303 (QA v11: "Access before activation")
+ *
+ * Until HR verifies the profile and the activation approval chain completes
+ * (employees.lifecycleStatus = 'active'), an employee must NOT be able to use
+ * the self-service modules: every module page, menu entry and module API is
+ * locked. Only the onboarding status (portal), notifications and logout stay
+ * reachable — per the "Backend and DB (Lifecycle)" sheet row 1:
+ *   "Middleware on every module API: allow only if employees.lifecycle_status
+ *    = ACTIVE. Allow-list: GET /onboarding/status, /notifications,
+ *    /auth/logout. Return 403 {code: NOT_ACTIVATED}."
+ *
+ * This module is the single source of truth for that gate. It is deliberately
+ * DEPENDENCY-FREE (no Prisma, no bcrypt, no next/server at runtime):
+ *   - the two type-only imports are erased at build time, so the file is safe
+ *     to import from the Edge middleware, from API routes (Node) and from
+ *     client components alike;
+ *   - assertEssActivated receives the db handle as a parameter (routes already
+ *     have it from `import { db } from '@/lib/db'` or
+ *     `resolveAuthenticatedUser(request)`), so nothing here opens a connection.
+ *
+ * Enforcement layers:
+ *   1. API routes — call `assertEssActivated(db, userId, role)` FIRST and
+ *      return `NextResponse.json(gate.body, { status: gate.status })` when
+ *      `!gate.ok`. (Employee-module routes adopt this incrementally — see the
+ *      v11-ess agent report for the exact list.)
+ *   2. Middleware — path-pattern allow-list (`isEssAllowedApiPath`) plus a
+ *      JWT-claim check (`ls` claim): when the login token carries the
+ *      lifecycle status and it is not 'active', non-allow-listed dashboard API
+ *      calls are rejected 403 at the edge without touching the DB.
+ *   3. Dashboard shell — the layout + Sidebar hide every nav entry except
+ *      Onboarding Status / Notifications and redirect non-allow-listed routes
+ *      to /onboarding-portal.
+ */
+
+import type { PrismaClient } from '@/generated/prisma/client';
+import type { LifecycleStatus } from '@/lib/employee-lifecycle';
+
+// ─── 403 payload (exact shape required by the bug sheet) ────────────────
+export const ESS_NOT_ACTIVATED_BODY = {
+  error: 'Account not activated',
+  code: 'NOT_ACTIVATED',
+} as const;
+
+// ─── Pure status helpers ────────────────────────────────────────────────
+
+/**
+ * True only when the lifecycle status unlocks ESS. Every other status
+ * (invitation_sent, profile_in_progress, submitted_for_verification,
+ * verification_in_progress, needs_correction, resubmitted, pending_approval,
+ * draft, pending_joining, exited) keeps ESS locked — HRMS_BUG_303.
+ */
+export function isEssActivated(lifecycleStatus?: string | LifecycleStatus | null): boolean {
+  return String(lifecycleStatus || '').toLowerCase() === 'active';
+}
+
+/**
+ * Legacy fallback shared with the onboarding portal gate: employees created
+ * before the lifecycleStatus column existed carry lifecycleStatus = null but
+ * employees.status = 'active' (or the legacy 'confirmed' employeeStatus set
+ * when lifecycle transitions run). They must NOT be locked out by the gate.
+ */
+export function isLegacyEssActive(
+  status?: string | null,
+  employeeStatus?: string | null
+): boolean {
+  return status === 'active' || employeeStatus === 'confirmed';
+}
+
+// ─── Page allow-list (dashboard shell: layout redirect + sidebar nav) ───
+// EXPECTED per bug: "every module and menu must be disabled/hidden except the
+// onboarding status page, notifications and logout". Logout is an action on
+// the shell (always rendered), so the page allow-list carries only the two
+// routes.
+export const ESS_ALLOWED_PAGE_PREFIXES = [
+  '/onboarding-portal',
+  '/notifications',
+] as const;
+
+export function isEssAllowedPath(pathname?: string | null): boolean {
+  const path = (pathname || '').split('?')[0].replace(/\/+$/, '') || '/';
+  return ESS_ALLOWED_PAGE_PREFIXES.some(
+    (p) => path === p || path.startsWith(`${p}/`)
+  );
+}
+
+// ─── API allow-list (middleware + route guards) ─────────────────────────
+// Lifecycle sheet row 1: allow-list = GET /onboarding/status, /notifications,
+// /auth/logout (+ the identity endpoints the shell needs: /auth/me,
+// /me/context). The onboarding-portal endpoints (status GET + section
+// save/submit POST) MUST stay reachable with ANY method — the joiner fills
+// and submits their profile BEFORE activation, that is the whole point of
+// the portal. GET /api/employees/settings-config feeds the portal-access-type
+// check used by the onboarding gate.
+const ESS_ALLOWED_API_RULES: { prefix: string; methods?: string[] }[] = [
+  { prefix: '/api/employees/onboarding-portal' },                 // status + wizard (any method)
+  { prefix: '/api/employees/settings-config', methods: ['GET'] }, // portalAccessType for the gate
+  { prefix: '/api/notifications', methods: ['GET', 'PATCH'] },    // feed + mark-read only
+  { prefix: '/api/auth/logout' },                                 // always allowed
+  { prefix: '/api/auth/me' },                                     // shell identity refresh
+  { prefix: '/api/me/context' },                                  // header context dropdown
+];
+
+/**
+ * True when the API path is on the ESS allow-list (usable BEFORE activation).
+ * Edge-safe: pure path/method matching, no DB, no env lookups.
+ */
+export function isEssAllowedApiPath(pathname: string, method?: string): boolean {
+  const path = (pathname || '').split('?')[0];
+  const m = (method || 'GET').toUpperCase();
+  return ESS_ALLOWED_API_RULES.some((rule) => {
+    if (!(path === rule.prefix || path.startsWith(`${rule.prefix}/`))) return false;
+    if (rule.methods && !rule.methods.includes(m)) return false;
+    return true;
+  });
+}
+
+// ─── Server guard for API routes ────────────────────────────────────────
+
+export type EssGateResult =
+  | { ok: true; employeeId: string | null }
+  | {
+      ok: false;
+      status: 403;
+      body: typeof ESS_NOT_ACTIVATED_BODY;
+      lifecycleStatus: string;
+    };
+
+/**
+ * HRMS_BUG_303 — first guard every employee-facing module API must call.
+ *
+ * Looks up the caller's Employee row by userId and returns `{ ok: true }`
+ * only when lifecycleStatus is 'active' (or the legacy status fallback, or
+ * the user has NO employee record at all — admins/super admins/managers and
+ * other non-employee roles pass untouched).
+ *
+ * Usage in a route (db from '@/lib/db' or resolveAuthenticatedUser):
+ *
+ *   const gate = await assertEssActivated(db, user.id, user.role);
+ *   if (!gate.ok) return NextResponse.json(gate.body, { status: gate.status });
+ */
+export async function assertEssActivated(
+  db: Pick<PrismaClient, 'employee'>,
+  userId: string,
+  role?: string | null
+): Promise<EssGateResult> {
+  // Non-employee roles are not subject to the onboarding gate. When the
+  // caller doesn't know the role we still resolve via the Employee row below
+  // (admins usually have no Employee record; HR staff that DO have one are
+  // activated employees in practice).
+  const r = String(role || '').toLowerCase();
+  if (r && !['employee', 'finance', 'candidate', 'job_seeker'].includes(r)) {
+    return { ok: true, employeeId: null };
+  }
+
+  const employee = await db.employee.findFirst({
+    where: { userId },
+    select: { id: true, lifecycleStatus: true, status: true, employeeStatus: true },
+  });
+
+  // No employee record → admin/manager/service account — pass.
+  if (!employee) return { ok: true, employeeId: null };
+
+  const ls = String(employee.lifecycleStatus || '').toLowerCase();
+  if (isEssActivated(ls)) return { ok: true, employeeId: employee.id };
+
+  // Legacy rows (lifecycleStatus empty) fall back to the employee status.
+  if (!ls && isLegacyEssActive(employee.status, employee.employeeStatus)) {
+    return { ok: true, employeeId: employee.id };
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    body: ESS_NOT_ACTIVATED_BODY,
+    lifecycleStatus: ls,
+  };
+}
+
+// ─── Client data source ─────────────────────────────────────────────────
+// Same endpoint the onboarding-portal EssAccessGate uses (GET returns the
+// authenticated employee's lifecycleStatus without requiring activation).
+export const ESS_STATUS_ENDPOINT = '/api/employees/onboarding-portal/submit';

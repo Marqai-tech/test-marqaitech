@@ -16,6 +16,19 @@
  */
 import { isBgvCleared } from '@/lib/bgv-access';
 
+/* ─── HRMS_BUG_317 — promotion-side designation filter ───
+ * The Promotion screen lists HIGHER designations only and the Transfer screen
+ * lateral ones only. The single implementation lives in transfer-policies.ts
+ * (filterDesignationsForMove); it is re-exported here so both employee-move
+ * screens import their move rule from their own lib. */
+export {
+  filterDesignationsForMove,
+  designationSeniorityScore,
+  isMoveEligibleEmployee,
+  type MoveDesignation,
+  type MoveKind,
+} from '@/lib/transfer-policies';
+
 export interface PromotionResult {
   promoted: boolean;
   reason: string;

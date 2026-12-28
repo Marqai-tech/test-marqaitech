@@ -14,16 +14,30 @@
  *   • Probation / Transfer / Termination / Resignation — pending records of
  *     the types I am assigned to (+ my direct reports when the chain has a
  *     reporting_manager tier) and the records I decided (Completed tab)
+ *   • Engine requests — requests waiting at their CURRENT level for me
+ *     (sequential approval engine, BUG_523) or moved to me as proxy (BUG_524)
+ *
+ * BUG_523 — sequential visibility: a pending lifecycle record is "assigned to
+ * me" ONLY when the record's CURRENT tier resolves to me (or I am an override
+ * admin acting outside the chain). A later-level approver sees the record in
+ * "Upcoming" until the earlier levels approve; a record I already decided
+ * leaves my queues until it completes. Transfers driven by the approval engine
+ * are shown once (engine row), never duplicated by the legacy queue.
  *
  * Every type the caller receives in `types` is exactly the set they may act on.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
-import { APPROVAL_WORKFLOW_TYPES, loadUserApprovalScopes } from '@/lib/approvalScopes';
+import { APPROVAL_WORKFLOW_TYPES, loadActiveWorkflowTiers, loadUserApprovalScopes } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { getEmpModuleRules } from '@/lib/employee-module-rules';
 // BUG_523 — the sequential approval engine feeds the reviewer inbox too.
-import { listPendingForApprover, getRequestByNo, decideApprovalStep, type ApprovalRequestInfo } from '@/lib/approvalEngine';
+import {
+  listPendingForApprover, openRequestsByRef, getRequestByNo, decideApprovalStep, refRequestNos, activeProxiesFor,
+  APPROVAL_REQUEST_LABELS, type ApprovalRequestInfo,
+} from '@/lib/approvalEngine';
 
 function corsHeaders() {
   return {
@@ -56,6 +70,14 @@ function jsonbArray(v: unknown): unknown[] {
   return [];
 }
 
+/** Workflow tier snapshot cells (approvalTiers) → tiers. */
+function parseTiers(v: unknown): WorkflowTier[] {
+  let val: unknown = v;
+  if (typeof val === 'string') { try { val = JSON.parse(val); } catch { val = null; } }
+  if (Array.isArray(val)) return (val as WorkflowTier[]).filter((t) => t && t.approverType);
+  return [];
+}
+
 function decidedByMe(history: unknown, me: string): boolean {
   return jsonbArray(history).some((h) => {
     const e = h as HistoryEntry;
@@ -71,21 +93,17 @@ function currentTierOf(history: unknown): number {
 
 /* ─── BUG_523 — engine-driven requests: human-readable subjects ────── */
 
-const ENGINE_TYPE_LABELS: Record<string, string> = {
-  transfer: 'Transfer',
-  update_profile: 'Profile Update',
-  probation_confirmation: 'Probation Confirmation',
-  termination: 'Termination',
-  resignation: 'Resignation',
-  employee_activation: 'Employee Activation',
-};
+const ENGINE_TYPE_LABELS = APPROVAL_REQUEST_LABELS;
 
 const UPDATE_REQUEST_REF_TABLES = ['employeeupdaterequest', 'employee_update_request', 'update_request', 'update-request', 'employeeupdaterequests'];
 
 /** Resolve subject labels from the business rows — never raw ids or JSON. */
 async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): Promise<void> {
   const userIds = new Set<string>();
-  for (const q of requests) if (q.requesterUserId) userIds.add(q.requesterUserId);
+  for (const q of requests) {
+    if (q.requesterUserId) userIds.add(q.requesterUserId);
+    for (const s of q.steps || []) if (s.decidedBy) userIds.add(s.decidedBy);
+  }
   const byId = new Map<string, string>();
   if (userIds.size) {
     try {
@@ -135,7 +153,62 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
     (q as any).subjectSub = subjectSub;
     (q as any).typeLabel = ENGINE_TYPE_LABELS[q.requestType] || q.requestType;
     (q as any).requesterName = q.requesterUserId ? (byId.get(q.requesterUserId) || null) : null;
+    for (const s of q.steps || []) {
+      (s as any).decidedByName = s.decidedBy ? (byId.get(s.decidedBy) || null) : null;
+    }
   }
+}
+
+/* ─── BUG_523 — level-aware bucketing of the legacy lifecycle queues ────
+   Only the CURRENT tier decides whose queue a pending record belongs to. */
+
+type Bucket = 'mine' | 'upcoming' | 'hide';
+
+function bucketFor(opts: { audienceNow: string[]; laterAudiences: string[][]; acted: boolean; override: boolean; alreadyShown: boolean; me: string }): Bucket {
+  if (opts.alreadyShown) return 'hide'; // engine inbox already lists this request
+  if (opts.audienceNow.includes(opts.me)) return 'mine';
+  if (!opts.override) return opts.acted ? 'hide' : 'upcoming';
+  // Override admins: a later-level approver waits for their level; pure
+  // admins (not in the chain at all) keep the override view of every queue.
+  if (opts.laterAudiences.some((a) => a.includes(opts.me))) return 'upcoming';
+  return 'mine';
+}
+
+const resolveCache = new Map<string, Promise<string[]>>();
+async function tierAudience(db: any, tier: WorkflowTier | undefined, employeeId: string | null): Promise<string[]> {
+  if (!tier || !tier.approverType) return [];
+  const perEmployee = tier.approverType === 'reporting_manager';
+  const key = `${tier.approverType}|${tier.approverUserId || ''}|${tier.employeeId || ''}|${perEmployee ? employeeId || '' : ''}`;
+  let p = resolveCache.get(key);
+  if (!p) {
+    p = resolveTierApprovers(db as Record<string, any>, {
+      approverType: tier.approverType as WorkflowTier['approverType'],
+      approverUserId: tier.approverUserId,
+      approverName: tier.approverName,
+      employeeId: tier.employeeId,
+    }, perEmployee ? employeeId || '' : '').then((r) => r.userIds).catch(() => [] as string[]);
+    resolveCache.set(key, p);
+  }
+  return p;
+}
+
+const activeTiersCache = new Map<string, Promise<WorkflowTier[]>>();
+async function activeTiers(db: any, tenantId: string | null, type: string): Promise<WorkflowTier[]> {
+  let p = activeTiersCache.get(type);
+  if (!p) {
+    p = loadActiveWorkflowTiers(db as unknown as Parameters<typeof loadActiveWorkflowTiers>[0], tenantId, type).then((t) => t || []).catch(() => [] as WorkflowTier[]);
+    activeTiersCache.set(type, p);
+  }
+  return p;
+}
+
+/** Human-readable chain for the Approval chain panel (current level marked). */
+function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = []): Array<{ tier: number; approverName: string; status: string }> {
+  return tiers.map((t, i) => ({
+    tier: i + 1,
+    approverName: t.approverName || t.employeeName || t.approverType,
+    status: decided[i] || (i < idx0 ? 'approved' : i === idx0 ? 'pending' : 'waiting'),
+  }));
 }
 
 export async function GET(req: NextRequest) {
@@ -143,8 +216,13 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await getAuthInfo(req);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
 
-    const scopes = await loadUserApprovalScopes(db, {
+    const scopes = await loadUserApprovalScopes(
+      db as unknown as Parameters<typeof loadUserApprovalScopes>[0], {
       userId: auth.userId,
       role: auth.role,
       tenantId: auth.tenantId,
@@ -160,8 +238,10 @@ export async function GET(req: NextRequest) {
 
     const me = auth.userId;
     const myEmpId = scopes.employeeId;
+    const tenantId = auth.tenantId || '';
     const isStatic = (t: string) => scopes.staticTypes.includes(t);
     const isManager = (t: string) => scopes.managerTypes.includes(t);
+    const PENDING_STATUSES = ['pending', 'pending_approval'];
 
     const payload: Record<string, unknown> = {
       allowed: true,
@@ -169,6 +249,29 @@ export async function GET(req: NextRequest) {
       scopes: { staticTypes: scopes.staticTypes, managerTypes: scopes.managerTypes, employeeId: myEmpId },
       types: types.map(({ type, label, apiType }) => ({ type, label, apiType })),
     };
+
+    // ─── Sequential approval engine (BUG_523/524) ───────────────────────
+    // Requests waiting at their CURRENT level for this user (direct approver
+    // or proxy the level was moved to) are merged into `engineRequests`; the
+    // page decides them through POST /api/employees/approval-requests. The
+    // open transfer requests are reused below so the legacy transfer queue
+    // buckets by the engine's current level and never duplicates a row.
+    let enginePending: ApprovalRequestInfo[] = [];
+    const openTransfers = new Map<string, ApprovalRequestInfo>();
+    try {
+      enginePending = await listPendingForApprover(db as any, tenantId, me);
+      for (const q of (await openRequestsByRef(db as any, tenantId, 'transfer')).values()) openTransfers.set(q.refId, q);
+    } catch (e) {
+      console.error('my-approvals engine inbox error:', e);
+    }
+    const engineShownRefIds = new Set(enginePending.map((q) => `${q.refTable}:${q.refId}`));
+    await enrichEngineRequests(db, enginePending);
+    for (const q of enginePending) {
+      // BUG_524 — flag inbox rows I only receive as the (escalated) proxy of the current level
+      const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
+      (q as any).viaProxyInbox = !!cur && !cur.approverUserIds.includes(me) && cur.proxyUserIds.includes(me);
+    }
+    payload.engineRequests = enginePending;
 
     // ─── Profile Update requests (approval steps bound at creation) ─────────
     try {
@@ -189,8 +292,8 @@ export async function GET(req: NextRequest) {
           select: { updateRequestId: true, status: true },
           take: 400,
         }) || [];
-        const pendingIds = [...new Set(mySteps.filter((s: { status: string }) => s.status === 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
-        const decidedIds = [...new Set(mySteps.filter((s: { status: string }) => s.status !== 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
+        const pendingIds = [...new Set<string>(mySteps.filter((s: { status: string }) => s.status === 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
+        const decidedIds = [...new Set<string>(mySteps.filter((s: { status: string }) => s.status !== 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
         const include = {
           employee: { select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, department: { select: { name: true } } } },
           approvalSteps: { orderBy: { tier: 'asc' } as const },
@@ -210,7 +313,8 @@ export async function GET(req: NextRequest) {
             return pend.length > 0 && pend[0].approverUserId === me;
           });
       }
-      payload.updateRequests = requests;
+      // BUG_527 — readable REQ-nnn reference for every profile-update request.
+      payload.updateRequests = await withRequestNos(requests, 'update_request');
     } catch {
       payload.updateRequests = [];
     }
@@ -234,23 +338,72 @@ export async function GET(req: NextRequest) {
       return `(r."status" IN (${doneStatuses}) AND ${historyCol}::text LIKE '%${me}%')`;
     }
 
+    /** Attach the readable REQ-nnn number (BUG_527) to legacy rows. */
+    async function withRequestNos<T extends { id: string; requestNo?: string | null }>(rows: T[], refTable: string): Promise<T[]> {
+      const missing = rows.filter((r) => !r.requestNo).map((r) => String(r.id));
+      const nos = await refRequestNos(db as any, tenantId, refTable, missing);
+      return rows.map((r) => ({ ...r, requestNo: r.requestNo || nos.get(String(r.id)) || null }));
+    }
+
     // Termination
     payload.terminations = await (async () => {
       if (!isStatic('termination') && !isManager('termination') && !scopes.override) return [];
       try {
-        const sql = `SELECT r.*, ${nameCols} FROM "Termination" r ${empJoin}
+        const sql = `SELECT r.*, ${nameCols}, d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName"
+          FROM "Termination" r ${empJoin}
+          LEFT JOIN "Department" d ON d."id" = e."departmentId"
+          LEFT JOIN "Designation" des ON des."id" = e."designationId"
+          LEFT JOIN "User" su ON su."id" = r."submittedById"
           WHERE ${queueCondition('termination', `'pending'`)}
              OR ${completedCondition(`'approved','rejected','completed','processing'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
-        return rows
-          .map((r) => ({
+        const out: any[] = [];
+        for (const r of rows) {
+          const pending = r.status === 'pending';
+          if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
+          const idx0 = currentTierOf(r.approvalHistory);
+          /* BUG_311 — a PENDING request follows the CURRENT configured chain
+             (the decide gate resolves against it), so the panel shows every
+             level of the live workflow instead of a stale 1-tier snapshot. */
+          const snapshotTiers = parseTiers(r.approvalTiers);
+          let tiers = snapshotTiers;
+          if (pending) {
+            const cfgTiers = await activeTiers(db, auth.tenantId, 'termination');
+            tiers = cfgTiers.length >= snapshotTiers.length ? cfgTiers : snapshotTiers;
+          }
+          const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
+          let bucket: Bucket = 'mine';
+          if (pending && tiers.length) {
+            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
+            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
+          }
+          if (bucket === 'hide') continue;
+          /* BUG_311 — per-level chain status: recorded approvals + the rejection
+             level (waiting / pending / approved / rejected), not just the count */
+          const histEntries = jsonbArray(r.approvalHistory) as HistoryEntry[];
+          const decidedStatuses: string[] = tiers.map((_, i) => {
+            const hit = histEntries.find((h) => ['approved', 'approve'].includes(String(h?.action || '')) && (Number((h as Record<string, unknown>)?.tier) === i || Number((h as Record<string, unknown>)?.tier) === i + 1));
+            return hit ? 'approved' : '';
+          });
+          if (String(r.status) === 'rejected' && tiers.length) decidedStatuses[Math.min(idx0, tiers.length - 1)] = 'rejected';
+          out.push({
             ...r,
             employeeName: `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
             employeeCode: r.empCode || '—',
-            currentTierIndex: currentTierOf(r.approvalHistory),
-          }))
-          .filter((r) => scopes.override || r.status === 'pending' || decidedByMe(r.approvalHistory, me));
+            // BUG_311 — department / designation / raised-by name for the detail panel
+            department: r.deptName || '—',
+            designation: r.desgTitle || '—',
+            submittedBy: r.submittedByName || null,
+            currentTierIndex: tierIdx,
+            chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses) : undefined,
+            // BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn ref
+            requestNo: r.requestNo || null,
+            _bucket: bucket,
+          });
+        }
+        return await withRequestNos(out, 'termination');
       } catch { return []; }
     })();
 
@@ -258,19 +411,59 @@ export async function GET(req: NextRequest) {
     payload.resignations = await (async () => {
       if (!isStatic('resignation') && !isManager('resignation') && !scopes.override) return [];
       try {
-        const sql = `SELECT r.*, ${nameCols} FROM "Resignation" r ${empJoin}
+        const sql = `SELECT r.*, ${nameCols}, d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName"
+          FROM "Resignation" r ${empJoin}
+          LEFT JOIN "Department" d ON d."id" = e."departmentId"
+          LEFT JOIN "Designation" des ON des."id" = e."designationId"
+          LEFT JOIN "User" su ON su."id" = r."submittedById"
           WHERE ${queueCondition('resignation', `'pending','pending_approval'`)}
              OR ${completedCondition(`'approved','rejected','cancelled'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
-        return rows
-          .map((r) => ({
+        const out: any[] = [];
+        for (const r of rows) {
+          const pending = PENDING_STATUSES.includes(String(r.status));
+          if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
+          const idx0 = currentTierOf(r.approvalHistory);
+          /* BUG_311 — pending resignations follow the live configured chain too */
+          const resSnapshot = parseTiers(r.approvalTiers);
+          let tiers = resSnapshot;
+          if (pending) {
+            const cfgTiers = await activeTiers(db, auth.tenantId, 'resignation');
+            tiers = cfgTiers.length >= resSnapshot.length ? cfgTiers : resSnapshot;
+          }
+          const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
+          let bucket: Bucket = 'mine';
+          if (pending && tiers.length) {
+            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
+            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
+          }
+          if (bucket === 'hide') continue;
+          /* BUG_311 — per-level chain status (waiting / pending / approved / rejected);
+             resignation history entries use action 'approve' / 'reject' with actorId */
+          const resHist = jsonbArray(r.approvalHistory) as HistoryEntry[];
+          const resDecided: string[] = tiers.map((_, i) => {
+            const hit = resHist.find((h) => ['approved', 'approve'].includes(String(h?.action || '')) && (Number((h as Record<string, unknown>)?.tier) === i || Number((h as Record<string, unknown>)?.tier) === i + 1));
+            return hit ? 'approved' : '';
+          });
+          if (String(r.status) === 'rejected' && tiers.length) resDecided[Math.min(idx0, tiers.length - 1)] = 'rejected';
+          out.push({
             ...r,
             employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
             employeeCode: r.employeeCode || r.empCode || '—',
-            currentTierIndex: currentTierOf(r.approvalHistory),
-          }))
-          .filter((r) => scopes.override || r.status === 'pending' || r.status === 'pending_approval' || decidedByMe(r.approvalHistory, me));
+            // BUG_311 — department / designation / raised-by name for the detail panel
+            department: r.deptName || r.department || '—',
+            designation: r.desgTitle || r.designation || '—',
+            submittedBy: r.submittedByName || null,
+            currentTierIndex: tierIdx,
+            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided) : undefined,
+            // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
+            requestNo: r.requestNo || null,
+            _bucket: bucket,
+          });
+        }
+        return await withRequestNos(out, 'resignation');
       } catch { return []; }
     })();
 
@@ -291,17 +484,39 @@ export async function GET(req: NextRequest) {
              OR ${completedCondition(`'approved','rejected','completed'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
-        return rows
-          .map((r) => ({
+        const out: any[] = [];
+        for (const r of rows) {
+          const pending = r.status === 'pending';
+          if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
+          const engine = pending ? openTransfers.get(String(r.id)) : undefined;
+          const idx0 = engine ? engine.currentLevel - 1 : currentTierOf(r.approvalHistory);
+          const tiers = engine
+            ? engine.steps.map((s) => ({ approverType: s.approverType as WorkflowTier['approverType'], approverName: s.approverLabel } as WorkflowTier))
+            : (parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : (pending ? await activeTiers(db, auth.tenantId, 'transfer') : []));
+          const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
+          let bucket: Bucket = 'mine';
+          if (pending && tiers.length) {
+            const current = engine?.steps.find((s) => s.levelNo === engine.currentLevel);
+            const audienceNow = current ? current.approverUserIds : await tierAudience(db, tiers[tierIdx], r.employeeId);
+            const later = engine ? engine.steps.filter((s) => s.levelNo > engine.currentLevel).map((s) => s.approverUserIds) : await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: !!engine && engineShownRefIds.has(`transfer:${r.id}`), me });
+          }
+          if (bucket === 'hide') continue;
+          const decidedStatuses = engine ? engine.steps.map((s) => s.status === 'waiting' ? '' : s.status) : [];
+          out.push({
             ...r,
             employeeName: `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
             employeeCode: r.empCode || '—',
             currentDepartment: r.fromDepartmentName || '—',
             newDepartment: r.toDepartmentName || '—',
             newDesignation: r.toDesignationTitle || '—',
-            currentTierIndex: currentTierOf(r.approvalHistory),
-          }))
-          .filter((r) => scopes.override || r.status === 'pending' || decidedByMe(r.approvalHistory, me));
+            currentTierIndex: tierIdx,
+            chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses) : undefined,
+            requestNo: engine?.requestNo || r.requestNo || null,
+            _bucket: bucket,
+          });
+        }
+        return await withRequestNos(out, 'transfer');
       } catch { return []; }
     })();
 
@@ -331,56 +546,86 @@ export async function GET(req: NextRequest) {
           WHERE ${whereParts.join(' AND ')}
           ORDER BY pr."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
-        return rows
-          .map((r) => {
-            let probationData: any = {};
-            try { if (r.comments && String(r.comments).startsWith('{')) probationData = JSON.parse(r.comments); } catch { /* plain comment */ }
-            const employeeName = `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown';
-            const employeeCode = r.empCode || '—';
-            let endDate: string | null = null;
-            const startDateStr = probationData.probationStartDate || null;
-            if (startDateStr && probationData.probationPeriod) {
-              try {
-                const start = new Date(startDateStr);
-                const end = new Date(start);
-                end.setMonth(end.getMonth() + Number(probationData.probationPeriod) + Number(probationData.extensionPeriod || 0));
-                endDate = end.toISOString();
-              } catch { /* invalid date */ }
-            }
-            const tierDecisions = Array.isArray(probationData.tierDecisions) ? probationData.tierDecisions : [];
-            const acted = tierDecisions.some((d: { by?: string }) => d?.by === me);
-            const pendingStatuses = ['pending', 'in_progress'];
-            if (!scopes.override && !pendingStatuses.includes(String(r.status)) && !acted) return null;
-            return {
-              id: r.id,
-              employeeId: r.employeeId,
-              employee: {
-                id: r.employeeId,
-                firstName: r.empFirstName || '',
-                lastName: r.empLastName || '',
-                employeeId: employeeCode,
-              },
-              employeeName,
-              employeeCode,
-              startDate: startDateStr,
-              endDate,
-              probationPeriod: Number(probationData.probationPeriod) || 0,
-              probationStartDate: probationData.probationStartDate || null,
-              extensionPeriod: probationData.extensionPeriod || 0,
-              reviewComments: probationData.reviewComments || '',
-              notes: probationData.reviewComments || '',
-              recommendation: probationData.decision || '',
-              workflowStage: probationData.workflowStage || 'hr_review',
-              department: r.deptName || '—',
-              designation: r.desgTitle || '—',
-              status: r.status,
-              reviewDate: r.reviewDate,
-              createdAt: r.createdAt,
-              updatedAt: r.updatedAt,
-              currentTierIndex: Number(probationData.tierIndex) || tierDecisions.length || 0,
-            };
-          })
-          .filter(Boolean);
+        // Effective chain: the Probation & Notice "Confirmation approval by"
+        // preset wins over the persisted tiers (mirrors probation/[id]).
+        let effTiers: WorkflowTier[] = await activeTiers(db, auth.tenantId, 'probation_confirmation');
+        try {
+          const rules = await getEmpModuleRules(db as any, auth.tenantId);
+          const confirmBy = String(rules?.probationNotice?.confirmBy || '').trim();
+          const presets: Record<string, WorkflowTier[]> = {
+            'Manager + HR': [
+              { approverType: 'reporting_manager', approverName: 'Reporting Manager' },
+              { approverType: 'hr_admin', approverName: 'HR Admin' },
+            ],
+            'Manager': [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }],
+            'HR': [{ approverType: 'hr_admin', approverName: 'HR Admin' }],
+          };
+          if (presets[confirmBy]) effTiers = presets[confirmBy];
+        } catch { /* config tiers stay */ }
+        const out: any[] = [];
+        for (const r of rows) {
+          let probationData: any = {};
+          try { if (r.comments && String(r.comments).startsWith('{')) probationData = JSON.parse(r.comments); } catch { /* plain comment */ }
+          const employeeName = `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown';
+          const employeeCode = r.empCode || '—';
+          let endDate: string | null = null;
+          const startDateStr = probationData.probationStartDate || null;
+          if (startDateStr && probationData.probationPeriod) {
+            try {
+              const start = new Date(startDateStr);
+              const end = new Date(start);
+              end.setMonth(end.getMonth() + Number(probationData.probationPeriod) + Number(probationData.extensionPeriod || 0));
+              endDate = end.toISOString();
+            } catch { /* invalid date */ }
+          }
+          const tierDecisions: any[] = Array.isArray(probationData.tierDecisions) ? probationData.tierDecisions : [];
+          const acted = tierDecisions.some((d: { by?: string }) => d?.by === me);
+          const pendingStatuses = ['pending', 'in_progress'];
+          if (!scopes.override && !pendingStatuses.includes(String(r.status)) && !acted) continue;
+          const stage = String(probationData.workflowStage || 'hr_review');
+          const tierIdx1 = Number(probationData.tierIndex) || (stage === 'hr_review' ? 1 : stage === 'md_review' ? 2 : tierDecisions.length + 1);
+          const idx0 = Math.max(0, Math.min(tierIdx1, Math.max(1, effTiers.length)) - 1);
+          const pending = pendingStatuses.includes(String(r.status));
+          let bucket: Bucket = 'mine';
+          if (pending && effTiers.length) {
+            const audienceNow = await tierAudience(db, effTiers[Math.min(idx0, effTiers.length - 1)], r.employeeId);
+            const later = await Promise.all(effTiers.slice(idx0 + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            bucket = bucketFor({ audienceNow, laterAudiences: later, acted, override: scopes.override, alreadyShown: false, me });
+          }
+          if (bucket === 'hide') continue;
+          out.push({
+            id: r.id,
+            employeeId: r.employeeId,
+            employee: {
+              id: r.employeeId,
+              firstName: r.empFirstName || '',
+              lastName: r.empLastName || '',
+              employeeId: employeeCode,
+            },
+            employeeName,
+            employeeCode,
+            startDate: startDateStr,
+            endDate,
+            probationPeriod: Number(probationData.probationPeriod) || 0,
+            probationStartDate: probationData.probationStartDate || null,
+            extensionPeriod: probationData.extensionPeriod || 0,
+            reviewComments: probationData.reviewComments || '',
+            notes: probationData.reviewComments || '',
+            recommendation: probationData.decision || '',
+            workflowStage: probationData.workflowStage || 'hr_review',
+            department: r.deptName || '—',
+            designation: r.desgTitle || '—',
+            status: r.status,
+            reviewDate: r.reviewDate,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+            currentTierIndex: Math.min(idx0, Math.max(0, effTiers.length - 1)),
+            chain: effTiers.length ? buildChain(effTiers, idx0, tierDecisions.map((d: any) => d?.action || 'approved')) : undefined,
+            requestNo: null as string | null,
+            _bucket: bucket,
+          });
+        }
+        return await withRequestNos(out, 'probation');
       } catch { return []; }
     })();
 
@@ -447,27 +692,10 @@ export async function GET(req: NextRequest) {
             });
           }
         }
-        return out;
+        const nos = await refRequestNos(db as any, tenantId, 'employee_activation', [...new Set(out.map((r: any) => String(r.employeeId)))]);
+        return out.map((r: any) => ({ ...r, requestNo: nos.get(String(r.employeeId)) || null }));
       } catch { return []; }
     })();
-
-    // ─── Sequential approval engine requests (BUG_523) ───────────────
-    // Requests waiting at their CURRENT level for this user (direct approver
-    // or active proxy). Merged into the payload as `engineRequests`; the page
-    // decides them through POST /api/employees/approval-requests. The existing
-    // scope=inbox behaviour above is untouched.
-    try {
-      if (auth.tenantId) {
-        const enginePending = await listPendingForApprover(db as any, auth.tenantId, me);
-        await enrichEngineRequests(db, enginePending);
-        payload.engineRequests = enginePending;
-      } else {
-        payload.engineRequests = [];
-      }
-    } catch (e) {
-      console.error('my-approvals engine inbox error:', e);
-      payload.engineRequests = [];
-    }
 
     return NextResponse.json(payload, { headers: corsHeaders() });
   } catch (error) {
@@ -479,30 +707,11 @@ export async function GET(req: NextRequest) {
 /* ─── POST — decide an engine-driven approval request (BUG_523) ────────
  * Same contract as POST /api/employees/approval-requests (the canonical route
  * the page calls): verifies the caller is the current-level approver, an
- * active proxy of one, or an override admin, then lets the engine advance the
- * chain (approve → next level or finish; reject → chain stops).
+ * active proxy of one (while the workflow allows delegation), or an override
+ * admin, then lets the engine advance the chain (approve → next level or
+ * finish; reject → chain stops).
  */
 const OVERRIDE_ROLES_DECIDE = ['super_admin', 'tenant_admin', 'ceo'];
-
-async function isActiveProxyForDecide(db: any, tenantId: string, principalIds: string[], requestType: string, proxyUserId: string): Promise<boolean> {
-  if (!principalIds.length) return false;
-  try {
-    const rows = (await db.$queryRawUnsafe(
-      `SELECT "requestTypes" FROM "ApprovalProxy"
-        WHERE "tenantId" = $1 AND "active" = true AND "proxyUserId" = $2
-          AND "principalUserId" = ANY($3::text[])
-          AND ("fromDate" IS NULL OR "fromDate" <= NOW())
-          AND ("toDate" IS NULL OR "toDate" >= NOW())`,
-      tenantId, proxyUserId, principalIds,
-    )) as Array<Record<string, unknown>>;
-    for (const r of rows) {
-      const types = Array.isArray(r.requestTypes) ? (r.requestTypes as string[]) : [];
-      if (types.length && !types.includes(requestType)) continue;
-      return true;
-    }
-    return false;
-  } catch { return false; }
-}
 
 export async function POST(req: NextRequest) {
   const db = await getDb(req);
@@ -530,7 +739,9 @@ export async function POST(req: NextRequest) {
     if (!step) return NextResponse.json({ ok: false, error: `No pending approval level on request ${requestNo}` }, { status: 409, headers: corsHeaders() });
 
     const isMember = step.approverUserIds.includes(auth.userId);
-    const viaProxy = !isMember && await isActiveProxyForDecide(db, auth.tenantId, step.approverUserIds, reqInfo.requestType, auth.userId);
+    // BUG_524/525 — proxies act only while the workflow allows delegation.
+    const viaProxy = !isMember && reqInfo.options.allowDelegation !== false
+      && (await activeProxiesFor(db as any, auth.tenantId, step.approverUserIds, reqInfo.requestType)).includes(auth.userId);
     const override = !isMember && !viaProxy && OVERRIDE_ROLES_DECIDE.includes(auth.role);
     if (!isMember && !viaProxy && !override) {
       return NextResponse.json({ ok: false, error: 'You are not the approver for the current level of this request' }, { status: 403, headers: corsHeaders() });
@@ -548,9 +759,11 @@ export async function POST(req: NextRequest) {
     if (!result.ok || !result.request) {
       return NextResponse.json({ ok: false, error: result.error || 'Decision failed' }, { status: 409, headers: corsHeaders() });
     }
-    const enriched: ApprovalRequestInfo[] = [result.request];
-    await enrichEngineRequests(db, enriched);
-    const r = enriched[0];
+    /* BUG_312 — lean decide path: the row update + status are committed by the
+       engine above; the response only needs the raw request shape (status,
+       currentLevel, totalLevels, requestNo). The per-request enrichment
+       (subject / name lookups) is skipped here — the inbox reloads anyway. */
+    const r = result.request;
     const message = r.status === 'in_progress'
       ? `Request ${r.requestNo} approved — moved to level ${r.currentLevel} of ${r.totalLevels}`
       : r.status === 'rejected'

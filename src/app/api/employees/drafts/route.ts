@@ -139,7 +139,15 @@ export async function POST(request: Request) {
     }
     const requestedId = body && typeof body.id === 'string' ? body.id.trim() : '';
     const now = new Date().toISOString();
-    const createdByName = auth.name || auth.email || '';
+    // BUG_503 — the Drafts list shows WHO saved a draft. The JWT rarely carries
+    // a display name, so fall back to the acting user's account name / email.
+    let createdByName = auth.name || auth.email || '';
+    if (!createdByName && auth.userId) {
+      try {
+        const acct = await db.user.findUnique({ where: { id: auth.userId }, select: { name: true, email: true } });
+        createdByName = String(acct?.name || acct?.email || '');
+      } catch { /* creator label optional */ }
+    }
 
     if (requestedId) {
       // Update the existing draft (also bumps updatedAt).

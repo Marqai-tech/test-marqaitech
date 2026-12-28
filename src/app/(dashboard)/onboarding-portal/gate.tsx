@@ -52,6 +52,8 @@ import {
   Icon, Btn, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
+// BUG_303: single source of truth for "which lifecycle status unlocks ESS".
+import { isEssActivated, ESS_STATUS_ENDPOINT } from '@/lib/ess-gate';
 import '../employees/emp-styles.css';
 
 type GateStatus =
@@ -61,9 +63,10 @@ type GateStatus =
   | 'skipped_admin'          // admin role bypassed
   | 'error';                 // network / 401 — treat as inactive
 
-// Lifecycle statuses that count as "not yet active" and should block ESS access.
-// Anything other than `active` (and not `exited`) blocks.
-const ACTIVE_STATUSES = new Set(['active']);
+// BUG_303: the "active" test lives in src/lib/ess-gate.ts now (isEssActivated)
+// so the page gate, the dashboard shell and the API guards all agree: ONLY
+// lifecycleStatus === 'active' unlocks ESS. (The old local ACTIVE_STATUSES
+// set is gone — same semantics, shared implementation.)
 
 const LIFECYCLE_LABELS: Record<string, string> = {
   draft: 'Draft',
@@ -116,7 +119,7 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
 
     (async () => {
       try {
-        const res = await fetch(apiUrl('/api/employees/onboarding-portal/submit'), {
+        const res = await fetch(apiUrl(ESS_STATUS_ENDPOINT), {
           headers: getAuthHeaders(),
           cache: 'no-store',
         });
@@ -193,7 +196,7 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
           }
         } catch { /* use default */ }
 
-        if (ACTIVE_STATUSES.has(ls)) {
+        if (isEssActivated(ls)) {
           setStatus('active');
         } else if (portalAccessType === 'immediate' && ls !== 'draft' && ls !== 'pending_joining' && ls !== 'exited') {
           // Immediate access mode — allow after invitation is sent
@@ -382,9 +385,15 @@ function ActivationTimeline({ currentKey }: { currentKey: string }) {
       {steps.map((s, i) => {
         const done = effectiveIdx >= 0 && i < effectiveIdx;
         const cur = effectiveIdx === i;
+        // BUG_301 — Submitted / Activated are completed-ish states and read
+        // green; only the waiting state (approval chain) stays amber, so the
+        // timeline matches the portal's status colour map.
+        const curColor = cur && (s.key === 'submitted_for_verification' || s.key === 'active')
+          ? 'var(--ok, #15803d)'
+          : undefined;
         return (
           <div key={s.key} className={`${done ? 'done' : ''} ${cur ? 'cur' : ''}`}>
-            <span>{done ? <Icon name="check" size={12} stroke={3} /> : i + 1}</span>
+            <span style={curColor ? { color: curColor, borderColor: curColor } : undefined}>{done ? <Icon name="check" size={12} stroke={3} /> : i + 1}</span>
             <b>{s.label}</b>
           </div>
         );
@@ -399,7 +408,9 @@ function nextStepFor(key: string): string {
     case 'invitation_sent':
       return 'Open the invitation email and click the secure link to start your profile.';
     case 'profile_in_progress':
-      return 'Finish the 13 profile sections and submit for HR verification.';
+      // BUG_361-365 — the wizard has 8 joiner sections + Review (not "13"), so
+      // the count is deliberately not quoted here.
+      return 'Finish your profile sections in the onboarding portal and submit them for HR verification.';
     case 'submitted_for_verification':
     case 'verification_in_progress':
       return 'HR is verifying each section. You\'ll get a notification if anything needs correction.';

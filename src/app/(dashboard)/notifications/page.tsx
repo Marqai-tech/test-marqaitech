@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   FiBell,
   FiCheck,
@@ -108,6 +109,8 @@ const notificationsWorkflowSteps = [
 export default function NotificationsPage() {
   const { user } = useAuthStore();
   void user;
+  // BUG_313 — notifications with a link open the linked page on click
+  const router = useRouter();
 
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
@@ -311,7 +314,12 @@ export default function NotificationsPage() {
           filteredNotifications.map(n => (
             <div
               key={n.id}
-              onClick={() => !n.isRead && handleMarkRead(n.id)}
+              onClick={() => {
+                // BUG_313 — mark read AND open the linked detail page
+                // (e.g. a Termination notice links to /employees/termination)
+                if (!n.isRead) handleMarkRead(n.id);
+                if (n.link) router.push(n.link);
+              }}
               className={`thb-card border-l-4 ${getBorderColor(n.type)} transition-all cursor-pointer hover:shadow-md ${!n.isRead ? 'bg-green-50/40 border-l-4' : 'bg-white'}`}
             >
               <div className="p-4">

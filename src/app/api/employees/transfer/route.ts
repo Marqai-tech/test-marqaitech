@@ -15,7 +15,11 @@ import {
   type ApprovalRequestInfo,
 } from '@/lib/approvalEngine';
 import { ensureLetterSchema } from '@/lib/hr-letters';
+import { assignEmployeePolicies, applyLeaveBalanceRuleOnTransfer, attendanceCutOffDate, reroutePendingLeaveApprovals } from '@/lib/transfer-policies';
+import { normalizeLeaveBalances } from '@/lib/leave-balance-rules';
 import { renderTemplate, wrapWithLetterhead, type LetterheadLike } from '@/lib/hr-letters-catalog';
+// BUG_310 — readable running request numbers (TRF-001) for every transfer row.
+import { nextRequestNumber } from '@/lib/request-numbering';
 
 function corsHeaders() {
   return {
@@ -48,6 +52,12 @@ async function ensureTransferSchema(db: any) {
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "letterHtml" TEXT`,
     // BUG_516 — the new cost centre picked on the form (applied on approval).
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "costCenter" TEXT`,
+    // BUG_520 — policy/balance application deferred to a future effective
+    // date (applied by the next list load once the date is due).
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "pendingPolicyApply" JSONB`,
+    // BUG_519 — claim guard so the engine-completed side effects run exactly
+    // once even when two clients load the list concurrently.
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "finalizeClaimedAt" TIMESTAMP(3)`,
     `CREATE INDEX IF NOT EXISTS "Transfer_employee_pending_idx" ON "Transfer"("employeeId", "status")`,
   ];
   for (const sql of statements) { try { await db.$executeRawUnsafe(sql); } catch { /* older databases are upgraded lazily */ } }
@@ -86,7 +96,8 @@ async function notifyTransfer(db: any, tenantId: string, userId: string | null, 
  *  (names only — no raw ids) per the bug sheet. */
 async function addAudit(db: any, userId: string | null, action: string, details: string) {
   try {
-    await db.auditLog.create({ data: { userId: userId || null, action, module: 'employees', details } });
+    // 'system' is a sentinel for engine-completed runs — never a real user id (FK).
+    await db.auditLog.create({ data: { userId: userId && userId !== 'system' ? userId : null, action, module: 'employees', details } });
   } catch { /* non-critical */ }
 }
 
@@ -238,6 +249,13 @@ function todayStr(): string {
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
 }
 
+/** yyyy-mm-dd of a Date/value in the server's local calendar. */
+function localDateStr(v: unknown): string {
+  const d = new Date(v as string | number | Date);
+  if (isNaN(d.getTime())) return todayStr();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function validateEffectiveDate(transferDate: unknown): string | null {
   const s = String(transferDate || '').slice(0, 10);
   if (!s) return 'Effective date is required.';
@@ -328,59 +346,127 @@ async function moveReporteesNow(db: any, ctx: FinalizeCtx): Promise<string[]> {
         console.error('[Transfer finalize] reportee move failed:', e2);
       }
     }
-    // Transfer pending approvals of reportees (BUG_518 option)
+    // Transfer pending approvals of reportees (BUG_518 option): the reportee's
+    // pending leave approvals move to whoever their CURRENT tier resolves to now
+    // (the new reporting manager) through the leave workflow's own resolver,
+    // and pending approval-engine steps whose audience was the transferring
+    // manager are re-pointed to the new manager.
     if (ctx.reporteeOptions.movePendingApprovals) {
       const newMgrUserId = maps.empUserId.get(String(r.newManagerId)) || null;
+      const moved = await reroutePendingLeaveApprovals(db, {
+        employeeId: r.reporteeId, tenantId: ctx.tenantId,
+        onlyIfApproverWasUserId: oldApproverUserId, reason: 'reportee manager changed on transfer',
+      });
+      for (const line of moved) lines.push(`${line} — ${nm(maps.emp, r.reporteeId)} → ${nm(maps.emp, r.newManagerId)}`);
       if (oldApproverUserId && newMgrUserId && oldApproverUserId !== newMgrUserId) {
         try {
+          // Approval-engine steps (profile update / activation etc.) still waiting on
+          // the transferring manager for THIS reportee → the new manager acts.
           const res = await db.$executeRawUnsafe(
-            `UPDATE "LeaveRequest" SET "currentApproverId" = $1, "updatedAt" = NOW()
-             WHERE "employeeId" = $2 AND "status" = 'pending' AND "currentApproverId" = $3`,
-            newMgrUserId, r.reporteeId, oldApproverUserId,
+            `UPDATE "ApprovalStep" s SET "approverUserIds" = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN v #>> '{}' = $1 THEN to_jsonb($2::text) ELSE v END ORDER BY ord), '[]'::jsonb)
+                 FROM jsonb_array_elements(s."approverUserIds"::jsonb) WITH ORDINALITY AS t(v, ord)
+               )
+             FROM "ApprovalRequest" q
+             WHERE q."id" = s."requestId" AND q."requesterEmployeeId" = $3
+               AND s."status" = 'pending' AND s."approverUserIds"::jsonb @> to_jsonb($1::text)`,
+            oldApproverUserId, newMgrUserId, r.reporteeId,
           );
-          if (res && Number(res) > 0) lines.push(`${Number(res)} pending approval(s) of ${nm(maps.emp, r.reporteeId)} re-routed to ${nm(maps.emp, r.newManagerId)}`);
-        } catch { /* pending approvals stay with the old approver */ }
+          if (res && Number(res) > 0) lines.push(`${Number(res)} pending approval step(s) of ${nm(maps.emp, r.reporteeId)} re-routed to ${nm(maps.emp, r.newManagerId)}`);
+        } catch (e) {
+          console.warn('[Transfer finalize] approval-step re-route skipped (engine tables optional):', e instanceof Error ? e.message : e);
+        }
       }
     }
   }
   return lines;
 }
 
-/** BUG_519 — assign the chosen leave/attendance policies to the employee the
- *  way the app already stores them (Employee.leavePolicyId/attendancePolicyId
- *  — see /api/employees/[id]/policies). */
-async function assignPoliciesNow(db: any, ctx: FinalizeCtx): Promise<{ leave: string | null; attendance: string | null }> {
+/**
+ * BUG_519/BUG_520 — "Apply new leave & attendance policy": assigns the chosen
+ * policies exactly the way /api/employees/[id]/policies stores them (shared
+ * helper src/lib/transfer-policies: mapped ids + multi-policy column + Leave
+ * Setup policy-card sync), applies the "Leave balance on transfer" rule when
+ * the leave policy actually changes, records the attendance cut-off and
+ * re-routes / cancels the employee's pending leave requests. Returns readable
+ * audit lines (empty when nothing was to be applied).
+ */
+async function assignPoliciesNow(db: any, ctx: FinalizeCtx, emp?: { leavePolicyId?: string | null; attendancePolicyId?: string | null } | null): Promise<string[]> {
   const empId = ctx.transfer.employeeId;
   const leaveId = ctx.policies.leavePolicyId || null;
   const attId = ctx.policies.attendancePolicyId || null;
-  if (!leaveId && !attId) return { leave: null, attendance: null };
-  try {
-    await db.employee.update({ where: { id: empId }, data: { ...(leaveId ? { leavePolicyId: leaveId } : {}), ...(attId ? { attendancePolicyId: attId } : {}) } });
-  } catch {
-    try {
-      const sets: string[] = [];
-      const params: unknown[] = [];
-      let p = 1;
-      if (leaveId) { sets.push(`"leavePolicyId" = $${p++}`); params.push(leaveId); }
-      if (attId) { sets.push(`"attendancePolicyId" = $${p++}`); params.push(attId); }
-      if (sets.length) {
-        params.push(empId);
-        await db.$executeRawUnsafe(`UPDATE "Employee" SET ${sets.join(', ')}, "updatedAt" = NOW() WHERE "id" = $${p}`, ...params);
-      }
-    } catch (e) {
-      console.error('[Transfer finalize] policy assignment failed:', e);
-      return { leave: null, attendance: null };
-    }
+  const lines: string[] = [];
+  if (leaveId || attId) {
+    const applied = await assignEmployeePolicies(db, empId, { leavePolicyId: leaveId, attendancePolicyId: attId });
+    const [leaveName, attName] = await Promise.all([policyTitleFor(db, leaveId), policyTitleFor(db, attId)]);
+    lines.push(`Leave policy: ${leaveName || 'unchanged'}`);
+    lines.push(`Attendance policy: ${attName || 'unchanged'}`);
+    if (applied.ruleCardsAdded.length) lines.push(`${applied.ruleCardsAdded.length} Leave Setup policy card(s) now include the employee`);
+    if (applied.ruleCardsRemoved.length) lines.push(`${applied.ruleCardsRemoved.length} earlier policy card assignment(s) released`);
   }
-  const [leaveName, attName] = await Promise.all([policyTitleFor(db, leaveId), policyTitleFor(db, attId)]);
-  return { leave: leaveName, attendance: attName };
+  // Attendance cut-off (BUG_520) — from when attendance counts under the new branch/policy.
+  const cutOff = attendanceCutOffDate(ctx.policies.attendanceCutOff, ctx.transfer.transferDate || null);
+  lines.push(`Attendance cut-off: ${cutOff.label} (${cutOff.date})`);
+  // Leave balance rule (BUG_520) — only meaningful when the leave policy changes.
+  const previousLeave = emp?.leavePolicyId ? String(emp.leavePolicyId) : null;
+  const leaveChanged = !!leaveId && leaveId !== previousLeave;
+  if (leaveChanged) {
+    const balanceLines = await applyLeaveBalanceRuleOnTransfer(db, {
+      employeeId: empId, rule: ctx.policies.balanceOnTransfer || 'Carry forward (pro-rated)',
+      actorId: ctx.actorId, transferId: ctx.transferId,
+    });
+    lines.push(`Leave balance on transfer (${ctx.policies.balanceOnTransfer || 'Carry forward (pro-rated)'}): ${balanceLines.join('; ')}`);
+  }
+  // Pending leave requests of the transferring employee: re-route or cancel (BUG_520).
+  // Re-routing goes through the leave workflow's tier resolver, so a tier that
+  // resolves to the (new) reporting manager moves while an HR / specific-user
+  // tier keeps its audience.
+  const handling = String(ctx.policies.pendingLeaveHandling || '');
+  if (handling === 'Re-route to new approver') {
+    const moved = await reroutePendingLeaveApprovals(db, {
+      employeeId: empId, tenantId: ctx.tenantId, reason: 'employee transferred',
+    });
+    lines.push(...moved);
+    if (!moved.length) lines.push('Pending leave requests stay with their current approver (no reporting-manager tier pending)');
+  } else if (handling === 'Auto-cancel') {
+    try {
+      const res = await db.$executeRawUnsafe(
+        `UPDATE "LeaveRequest" SET "status" = 'cancelled', "cancellationReason" = $1, "updatedAt" = NOW() WHERE "employeeId" = $2 AND "status" = 'pending'`,
+        'Cancelled automatically — employee transferred', empId,
+      );
+      lines.push(`Pending leave requests auto-cancelled (${Number(res) || 0} request(s))`);
+    } catch { /* best-effort */ }
+  }
+  return lines;
+}
+
+/** Plain-text version of the letter for the PDF (BUG_519). */
+function transferLetterPlainText(merged: Record<string, unknown>): string {
+  return [
+    'TRANSFER LETTER',
+    `Date: ${merged.date || ''}`,
+    '',
+    `Dear ${merged.employeeName || 'Employee'},`,
+    '',
+    `You are hereby transferred from ${merged.currentBranch || '—'} to ${merged.newBranch || '—'} in the capacity of ${merged.newDesignation || '—'} (from your current role of ${merged.currentDesignation || '—'}), effective ${merged.effectiveDate || '—'}.`,
+    '',
+    `Your department changes from ${merged.currentDepartment || '—'} to ${merged.newDepartment || '—'} and you will report to ${merged.newReportingManager || '—'} from the effective date.`,
+    '',
+    'All other terms and conditions of your employment remain unchanged. Please report to the new location on or before the effective date.',
+    '',
+    `Sincerely,`,
+    `${merged.signatoryName || 'Human Resources'}${merged.signatoryTitle ? `, ${merged.signatoryTitle}` : ''}`,
+    `Company: ${merged.companyName || ''}`,
+  ].join('\n');
 }
 
 /** BUG_519 — build the transfer letter HTML with the shared letter engine
- *  (renderTemplate + wrapWithLetterhead) and persist a Letter row
- *  (sourceModule 'employees', sourceId = transferId) — the same pipeline as
- *  POST /api/hr-letters/letters. Returns the letter id + html. */
-async function generateTransferLetterDoc(db: any, ctx: FinalizeCtx, letterData: Record<string, string>): Promise<{ id: string | null; html: string | null; title: string | null }> {
+ *  (renderTemplate + wrapWithLetterhead), persist a Letter row (sourceModule
+ *  'employees', sourceId = transferId — the same pipeline as POST
+ *  /api/hr-letters/letters) AND store the PDF as an employee document with a
+ *  version row (EmployeeDocumentVersion v1) so it is listed in the
+ *  employee's Documents. Returns the letter id + html + document id. */
+async function generateTransferLetterDoc(db: any, ctx: FinalizeCtx, letterData: Record<string, string>): Promise<{ id: string | null; html: string | null; title: string | null; documentId: string | null }> {
   try {
     await ensureLetterSchema(db);
     // company + letterhead for the letterhead wrap
@@ -417,10 +503,54 @@ async function generateTransferLetterDoc(db: any, ctx: FinalizeCtx, letterData: 
       JSON.stringify(data), ctx.actorId,
     );
     await db.$executeRawUnsafe(`UPDATE "Transfer" SET "letterId" = $1, "letterHtml" = $2, "updatedAt" = NOW() WHERE "id" = $3`, id, content, ctx.transferId);
-    return { id, html: content, title };
+
+    // PDF copy stored in the employee's Documents (v1) — best-effort.
+    let documentId: string | null = null;
+    try {
+      const { jsPDF } = await import('jspdf');
+      const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(11);
+      pdf.text(pdf.splitTextToSize(transferLetterPlainText(merged), 490), 52, 70);
+      // jsPDF emits "data:application/pdf;filename=...;base64,…" — keep the
+      // strict data-URL shape the documents API validates.
+      const fileUrl = String(pdf.output('datauristring')).replace(/;filename=[^;]+/i, '');
+      const fileName = `Transfer Letter - ${letterData.effectiveDate || todayStr()}.pdf`;
+      const doc = await db.document.create({
+        data: {
+          employeeId: ctx.transfer.employeeId,
+          name: fileName,
+          type: 'transfer_letter',
+          category: 'lifecycle',
+          fileUrl,
+          status: 'active',
+          description: `Transfer letter generated on approval (${ctx.requestNo || 'direct'}). ${letterData.currentDepartment || ''} → ${letterData.newDepartment || ''}; ${letterData.currentBranch || ''} → ${letterData.newBranch || ''}; effective ${letterData.effectiveDate || ''}.`,
+          uploadedById: (ctx.actorId && ctx.actorId !== 'system' ? ctx.actorId : null),
+        },
+      });
+      documentId = doc?.id || null;
+      if (documentId) {
+        try {
+          await db.employeeDocumentVersion.create({
+            data: {
+              documentId, employeeId: ctx.transfer.employeeId, versionNumber: 1,
+              fileName, fileUrl, mimeType: 'application/pdf',
+              fileSize: Math.floor((fileUrl.split(',')[1]?.length || 0) * 3 / 4),
+              uploadedById: (ctx.actorId && ctx.actorId !== 'system' ? ctx.actorId : null), uploadedByName: 'HRMS — Transfer approval', status: 'active',
+              remarks: 'Generated automatically on final approval of the transfer request',
+            },
+          });
+        } catch (verErr) {
+          console.warn('[Transfer finalize] document version row skipped:', verErr instanceof Error ? verErr.message : verErr);
+        }
+      }
+    } catch (pdfErr) {
+      console.warn('[Transfer finalize] letter PDF copy failed (non-fatal):', pdfErr instanceof Error ? pdfErr.message : pdfErr);
+    }
+    return { id, html: content, title, documentId };
   } catch (e) {
     console.error('[Transfer finalize] letter generation failed (non-fatal):', e);
-    return { id: null, html: null, title: null };
+    return { id: null, html: null, title: null, documentId: null };
   }
 }
 
@@ -483,9 +613,9 @@ async function sendFinalNotifications(db: any, ctx: FinalizeCtx, who: {
 
 /** Full finalize: apply assignment, move reportees, assign policies, generate
  *  the letter, notify everyone, sync the Transfer row and write an audit row
- *  for EVERY action. Used by the engine's final-approval path and the
- *  no-workflow direct-apply fallback. */
-async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUpdateOk: boolean; letterId: string | null; notifications: Array<Record<string, unknown>> }> {
+ *  for EVERY action. Used by the engine's final-approval path (PATCH decide,
+ *  the auto-completed chain and the My Approvals self-heal). */
+async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUpdateOk: boolean; letterId: string | null; letterDocumentId: string | null; notifications: Array<Record<string, unknown>> }> {
   const t = ctx.transfer;
   // Pre-update names (old manager BEFORE the employee record changes)
   const emp = await db.employee.findUnique({
@@ -509,7 +639,9 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
   if (t.reportingManagerId && String(t.reportingManagerId) !== String(oldManagerId || '')) changes.push(`Reporting Manager ${nm(maps.emp, oldManagerId)} to ${nm(maps.emp, t.reportingManagerId)}`);
   if (t.costCenter && String(t.costCenter) !== String(emp?.costCenter || '')) changes.push(`Cost Centre to ${t.costCenter}`);
   const summary = changes.length ? changes.join('; ') : 'Assignment updated';
-  const effDate = t.transferDate ? new Date(t.transferDate).toISOString().slice(0, 10) : todayStr();
+  // Local calendar date (toISOString would shift a local-midnight date a day
+  // in positive UTC offsets such as IST).
+  const effDate = t.transferDate ? localDateStr(t.transferDate) : todayStr();
   const reqTag = ctx.requestNo ? ` (request ${ctx.requestNo})` : '';
 
   // 1. Employee record update
@@ -542,39 +674,34 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
     if (moved.length) await addAudit(db, ctx.actorId, 'TRANSFER_REPORTEES_MOVED', `Reportees of ${employeeName} re-assigned: ${moved.join('; ')}.${reqTag}`);
   }
 
-  // 4. Leave & attendance policy assignment (BUG_519)
+  // 4. Leave & attendance policy assignment (BUG_519) — from the EFFECTIVE date:
+  //    approved today → applied now; approved for a future date → stored on the
+  //    row and applied by the next transfer-list load once the date is due.
+  const empPolicies = await db.employee.findUnique({ where: { id: t.employeeId }, select: { leavePolicyId: true, attendancePolicyId: true } }).catch(() => null);
   if (ctx.options.applyPolicies) {
-    const assigned = await assignPoliciesNow(db, ctx);
-    if (assigned.leave || assigned.attendance) {
-      await addAudit(db, ctx.actorId, 'TRANSFER_POLICIES_ASSIGNED',
-        `Policies mapped for ${employeeName} after transfer — Leave: ${assigned.leave || 'unchanged'}, Attendance: ${assigned.attendance || 'unchanged'}. Balance handling: ${ctx.policies.balanceOnTransfer || 'carry forward (pro-rated)'}; attendance cut-off: ${ctx.policies.attendanceCutOff || 'effective date'}.${reqTag}`);
-    }
-    // Pending leave requests of the transferring employee: re-route or cancel
-    const handling = String(ctx.policies.pendingLeaveHandling || '');
-    const oldMgrUserId = maps.empUserId.get(String(oldManagerId)) || null;
-    const newMgrUserId = maps.empUserId.get(String(t.reportingManagerId || '')) || null;
-    if (handling === 'Re-route to new approver' && oldMgrUserId && newMgrUserId && oldMgrUserId !== newMgrUserId) {
+    const isFutureDated = effDate > todayStr();
+    if (isFutureDated) {
       try {
         await db.$executeRawUnsafe(
-          `UPDATE "LeaveRequest" SET "currentApproverId" = $1, "updatedAt" = NOW() WHERE "employeeId" = $2 AND "status" = 'pending' AND "currentApproverId" = $3`,
-          newMgrUserId, t.employeeId, oldMgrUserId,
+          `UPDATE "Transfer" SET "pendingPolicyApply" = $1::jsonb, "updatedAt" = NOW() WHERE "id" = $2`,
+          JSON.stringify({ policies: ctx.policies, actorId: ctx.actorId, actorRole: ctx.actorRole, requestNo: ctx.requestNo || null, scheduledFor: effDate }), ctx.transferId,
         );
-        await addAudit(db, ctx.actorId, 'TRANSFER_PENDING_LEAVE_REROUTED', `Pending leave requests of ${employeeName} re-routed to the new reporting manager.`);
-      } catch { /* best-effort */ }
-    } else if (handling === 'Auto-cancel') {
-      try {
-        await db.$executeRawUnsafe(
-          `UPDATE "LeaveRequest" SET "status" = 'cancelled', "cancellationReason" = $1, "updatedAt" = NOW() WHERE "employeeId" = $2 AND "status" = 'pending'`,
-          'Cancelled automatically — employee transferred', t.employeeId,
-        );
-        await addAudit(db, ctx.actorId, 'TRANSFER_PENDING_LEAVE_CANCELLED', `Pending leave requests of ${employeeName} cancelled on transfer.`);
-      } catch { /* best-effort */ }
+      } catch (e) { console.warn('[Transfer finalize] deferred policy apply could not be stored:', e); }
+      await addAudit(db, ctx.actorId, 'TRANSFER_POLICIES_SCHEDULED',
+        `Policies for ${employeeName} after transfer — Leave: ${ctx.policies.leavePolicyId ? 'new policy' : 'unchanged'}, Attendance: ${ctx.policies.attendancePolicyId ? 'new policy' : 'unchanged'} — will be applied from the effective date ${effDate} (balance handling: ${ctx.policies.balanceOnTransfer || 'carry forward (pro-rated)'}; attendance cut-off: ${ctx.policies.attendanceCutOff || 'effective date'}; pending leave: ${ctx.policies.pendingLeaveHandling || 're-route to new approver'}).${reqTag}`);
+    } else {
+      const applied = await assignPoliciesNow(db, ctx, empPolicies);
+      if (applied.length) {
+        await addAudit(db, ctx.actorId, 'TRANSFER_POLICIES_ASSIGNED',
+          `Policies applied for ${employeeName} after transfer effective ${effDate}: ${applied.join(' · ')}.${reqTag}`);
+      }
     }
   }
 
   // 5. Transfer letter (BUG_519)
   let letterId: string | null = null;
   let letterTitle: string | null = null;
+  let letterDocumentId: string | null = null;
   if (ctx.options.generateLetter) {
     const letter = await generateTransferLetterDoc(db, ctx, {
       employeeName, employeeEmail: emp?.email || '', employeeCode,
@@ -589,7 +716,8 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
     });
     letterId = letter.id;
     letterTitle = letter.title;
-    if (letter.id) await addAudit(db, ctx.actorId, 'TRANSFER_LETTER_GENERATED', `Transfer letter "${letter.title}" generated for ${employeeName}.`);
+    letterDocumentId = letter.documentId || null;
+    if (letter.id) await addAudit(db, ctx.actorId, 'TRANSFER_LETTER_GENERATED', `Transfer letter "${letter.title}" generated for ${employeeName}${letterDocumentId ? ' and stored in the employee Documents (PDF v1)' : ''}.`);
     else await addAudit(db, ctx.actorId, 'TRANSFER_LETTER_FAILED', `Transfer letter for ${employeeName} could not be generated (logged server-side).`);
   }
 
@@ -628,9 +756,9 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
     console.error('[Transfer finalize] Transfer row update failed:', e);
   }
   await addAudit(db, ctx.actorId, 'TRANSFER_APPROVED',
-    `Transfer approved for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''}: ${summary}. Effective ${effDate}.${letterId ? ' Transfer letter generated.' : ''}${reqTag}`);
+    `Transfer approved for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''}: ${summary}. Effective ${effDate}.${letterId ? ' Transfer letter generated.' : ''}${employeeUpdateOk ? '' : ' WARNING: employee record not updated.'}${reqTag}`);
 
-  return { employeeUpdateOk, letterId, notifications };
+  return { employeeUpdateOk, letterId, letterDocumentId, notifications };
 }
 
 export async function OPTIONS() {
@@ -697,6 +825,8 @@ export async function GET(request: Request) {
         `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "letterId" TEXT`,
         `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "letterHtml" TEXT`,
         `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "costCenter" TEXT`,
+        `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "pendingPolicyApply" JSONB`,
+        `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "finalizeClaimedAt" TIMESTAMP(3)`,
       ];
       for (const sql of syncStatements) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
@@ -711,7 +841,7 @@ export async function GET(request: Request) {
     if (employeeId) {
       try {
         const curRows = await db.$queryRawUnsafe(
-          `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."costCenter", e."departmentId", e."designationId", e."branchId", e."reportingManagerId", e."leavePolicyId", e."attendancePolicyId", e."companyId",
+          `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."costCenter", e."departmentId", e."designationId", e."branchId", e."reportingManagerId", e."leavePolicyId", e."attendancePolicyId", e."companyId", e."employeeStatus",
                   d."name" AS "departmentName", ds."title" AS "designationTitle", b."name" AS "branchName",
                   m."firstName" AS "mgrFirst", m."lastName" AS "mgrLast"
            FROM "Employee" e
@@ -723,15 +853,25 @@ export async function GET(request: Request) {
         ) as Array<Record<string, any>>;
         const cur = curRows?.[0] || null;
 
-        // Leave balance — latest year present in LeaveBalance (BUG_517).
-        let leaveBalanceLabel = 'Not recorded';
+        // Leave balance (BUG_517) — the same source + display rules as
+        // /api/leave/balance (current-year LeaveBalance rows normalized through
+        // lib/leave-balance-rules: gender-appropriate types, probation zeroing).
+        let leaveBalanceLabel = 'Not available';
+        let leaveBalanceBreakdown: Array<{ type: string; remaining: number }> = [];
         try {
-          const lb = await db.$queryRawUnsafe(
-            `SELECT SUM("remaining")::float AS "rem" FROM "LeaveBalance" WHERE "employeeId" = $1 AND "year" = (SELECT MAX("year") FROM "LeaveBalance" WHERE "employeeId" = $1)`,
-            employeeId,
-          ) as Array<{ rem: number | null }>;
-          if (lb?.[0]?.rem != null) leaveBalanceLabel = `${Number(lb[0].rem)} days`;
-        } catch { /* stays 'Not recorded' */ }
+          const year = new Date().getFullYear();
+          const balances = await db.leaveBalance.findMany({
+            where: { employeeId, year },
+            include: { leaveType: { select: { id: true, name: true, code: true, probationRestricted: true } } },
+          });
+          const onProbation = String(cur?.employeeStatus || '').toLowerCase() === 'probation';
+          const normalized = normalizeLeaveBalances(balances as any[], { probation: onProbation });
+          const total = normalized.reduce((sum, b) => sum + (Number((b as any).remaining) || 0), 0);
+          leaveBalanceBreakdown = normalized.map(b => ({ type: (b as any).leaveType?.name || (b as any).leaveType?.code || 'Leave', remaining: Number((b as any).remaining) || 0 }));
+          leaveBalanceLabel = onProbation
+            ? 'Probation — leave restricted until confirmation'
+            : normalized.length ? `${total} day${total === 1 ? '' : 's'}` : 'Not available';
+        } catch { /* stays 'Not available' */ }
 
         // Policy names — mapped on the employee record (BUG_520 current side).
         const [leavePolicyName, attendancePolicyName] = await Promise.all([
@@ -765,6 +905,7 @@ export async function GET(request: Request) {
           reportingManager: cur?.mgrFirst ? `${String(cur.mgrFirst).trim()} ${String(cur.mgrLast || '').trim()}`.trim() : '—',
           costCenter: cur?.costCenter || '',
           leaveBalanceLabel,
+          leaveBalanceBreakdown,
           leavePolicyName: leavePolicyName || 'Not recorded',
           attendancePolicyName: attendancePolicyName || 'Not recorded',
         };
@@ -816,6 +957,41 @@ export async function GET(request: Request) {
             : { configured: false, tiers: [], options: null };
       } catch { responseExtras.approvalFlow = { configured: false, tiers: [], options: null }; }
     }
+
+    /* ─── BUG_316 — active employees only for the Select Employee picker ───
+       status active + joined (DOJ <= today) + NO pending/approved (or
+       processing) Termination and NO pending/approved/notice-period
+       Resignation (NOT EXISTS — separated staff never appear as movable
+       people). The page falls back to a client-side filter of the same rule. */
+    try {
+      const eligRows = await db.$queryRawUnsafe(
+        `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."dateOfJoining", e."salary", e."employeeStatus",
+                d."name" AS "department", des."title" AS "designation", des."level" AS "designationLevel", b."name" AS "branch"
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" des ON des."id" = e."designationId"
+         LEFT JOIN "Branch" b ON b."id" = e."branchId"
+         WHERE e."status" = 'active'
+           AND (e."dateOfJoining" IS NULL OR e."dateOfJoining" <= NOW())
+           AND (e."employeeStatus" IS NULL OR e."employeeStatus" NOT IN ('terminated','resigned','exited','relieved'))
+           AND NOT EXISTS (SELECT 1 FROM "Termination" t WHERE t."employeeId" = e."id" AND t."status" IN ('pending','approved','processing'))
+           AND NOT EXISTS (SELECT 1 FROM "Resignation" r WHERE r."employeeId" = e."id" AND r."status" IN ('pending','pending_approval','notice_period','approved'))
+         ORDER BY e."firstName" ASC, e."lastName" ASC
+         LIMIT 500`,
+      ) as Array<Record<string, unknown>>;
+      responseExtras.eligibleEmployees = (eligRows || []).map((e) => ({
+        id: e.id,
+        code: e.code || '',
+        name: `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim(),
+        designation: e.designation || '',
+        designationLevel: e.designationLevel ?? null,
+        department: e.department || '',
+        branch: e.branch || '',
+        salary: e.salary != null ? Number(e.salary) : null,
+        dateOfJoining: e.dateOfJoining,
+        employeeStatus: e.employeeStatus || '',
+      }));
+    } catch { responseExtras.eligibleEmployees = []; }
 
     /* ─── Recent transfers list (+ engine approval status, BUG_522) ─── */
     const conditions: string[] = [];
@@ -890,10 +1066,123 @@ export async function GET(request: Request) {
       engineByRef = new Map(reqs.map(r => [r.refId, r]));
     } catch { /* engine tables may not exist yet — rows fall back to their own status */ }
 
+    /* ─── BUG_519/522 — self-heal for requests decided from My Approvals.
+       The approval ENGINE completes the request there (POST
+       /api/employees/approval-requests), but the module side effects live in
+       THIS route: employee record, reportees, policies, transfer letter and the
+       employee / old manager / new manager notifications. Every engine-APPROVED
+       request whose Transfer row is still pending is finalized here — once
+       (claim on finalizeClaimedAt), by the last approver as actor. Engine-
+       REJECTED requests are mirrored to the row and the employee is told.
+       Deferred policy application (future effective date at approval time) is
+       applied once the date is due. ─── */
+    let healed = false;
+    const actorRoleOf = async (userId: string | null | undefined): Promise<string> => {
+      if (!userId) return 'system';
+      try { return String((await db.user.findUnique({ where: { id: userId }, select: { role: true } }))?.role || 'system'); } catch { return 'system'; }
+    };
+    for (const r of rows) {
+      try {
+        const req = engineByRef.get(r.id) || null;
+        if (req && req.status === 'approved' && String(r.status || '') === 'pending') {
+          const claimed = await db.$executeRawUnsafe(
+            `UPDATE "Transfer" SET "finalizeClaimedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $1 AND "finalizeClaimedAt" IS NULL`, r.id,
+          ).catch(() => 0);
+          if (Number(claimed) === 1) {
+            const finalStep = [...req.steps].filter(st => st.status === 'approved').sort((a, b) => b.levelNo - a.levelNo)[0];
+            const actorId = finalStep?.decidedBy || req.requesterUserId || String((decoded as any).userId || '') || null;
+            const ctx: FinalizeCtx = {
+              tenantId, actorId: actorId || 'system', actorRole: await actorRoleOf(actorId), transferId: r.id,
+              transfer: r, requestNo: req.requestNo,
+              options: metaOptions(req.meta), reporteePlan: metaReporteePlan(req.meta),
+              reporteeOptions: metaReporteeOptions(req.meta), policies: metaPolicies(req.meta),
+            };
+            await finalizeTransfer(db, ctx);
+            r.status = 'approved';
+            await addAudit(db, actorId, 'TRANSFER_ENGINE_APPROVAL_APPLIED',
+              `Approval request ${req.requestNo} was completed from My Approvals — transfer side effects (employee record, reportees, policies, letter, notifications) applied for ${r.employeeFirstName || ''} ${r.employeeLastName || ''}.`.replace(/\s+/g, ' '));
+            healed = true;
+          }
+        } else if (req && req.status === 'rejected' && String(r.status || '') === 'pending') {
+          const rejectedStep = [...req.steps].filter(st => st.status === 'rejected').sort((a, b) => b.levelNo - a.levelNo)[0];
+          const actorId = rejectedStep?.decidedBy || null;
+          const reason = rejectedStep?.comments || 'Rejected by the approver';
+          const decisionDate = rejectedStep?.decidedAt ? new Date(rejectedStep.decidedAt) : new Date();
+          const history = (pjT(r.approvalHistory) || []) as Array<Record<string, unknown>>;
+          history.push({ action: 'reject', actorId, role: await actorRoleOf(actorId), level: req.currentLevel, requestNo: req.requestNo, decisionDate: decisionDate.toISOString(), rejectionReason: reason });
+          await db.$executeRawUnsafe(
+            `UPDATE "Transfer" SET "status"='rejected', "rejectionReason"=$1, "approvedById"=$2, "approverId"=$2, "approvedAt"=$3, "decisionDate"=$3, "currentApprovalLevel"=$4, "approvalHistory"=$5::jsonb, "updatedAt"=NOW() WHERE "id"=$6`,
+            reason, actorId, decisionDate, req.currentLevel, JSON.stringify(history), r.id,
+          );
+          const employeeName = `${r.employeeFirstName || ''} ${r.employeeLastName || ''}`.trim() || 'the employee';
+          await addAudit(db, actorId, 'TRANSFER_ENGINE_REJECTION_APPLIED',
+            `Approval request ${req.requestNo} was rejected from My Approvals at level ${req.currentLevel}/${req.totalLevels} — transfer of ${employeeName} rejected. Reason: ${reason}`);
+          const empMaps = await idNameMaps(db, { employees: [r.employeeId] });
+          const empUserId = empMaps.empUserId.get(String(r.employeeId)) || null;
+          const empEmail = empMaps.empEmail.get(String(r.employeeId)) || null;
+          if (empUserId || empEmail) {
+            await notifyTransfer(db, tenantId, empUserId, empEmail, 'Transfer Request Rejected',
+              `Your transfer request (${req.requestNo}) has been rejected at approval level ${req.currentLevel}. Reason: ${reason}`);
+          }
+          r.status = 'rejected'; r.rejectionReason = reason; r.decisionDate = decisionDate;
+          healed = true;
+        }
+        // Deferred policy application (future effective date) now due
+        if (String(r.status || '') === 'approved' && r.pendingPolicyApply && localDateStr(r.transferDate) <= todayStr()) {
+          const pending = (typeof r.pendingPolicyApply === 'string' ? JSON.parse(r.pendingPolicyApply) : r.pendingPolicyApply) as { policies?: FinalizeCtx['policies']; actorId?: string; actorRole?: string; requestNo?: string | null } | null;
+          const actorId = pending?.actorId || String((decoded as any).userId || '') || null;
+          const empPol = await db.employee.findUnique({ where: { id: r.employeeId }, select: { leavePolicyId: true, attendancePolicyId: true } }).catch(() => null);
+          const ctx: FinalizeCtx = {
+            tenantId, actorId: actorId || 'system', actorRole: pending?.actorRole || await actorRoleOf(actorId), transferId: r.id, transfer: r,
+            requestNo: pending?.requestNo || r.requestNo || null,
+            options: { generateLetter: false, notifyOldNewManager: false, applyPolicies: true, moveReportees: false },
+            reporteePlan: [], reporteeOptions: { movePendingApprovals: false, notifyReportees: false },
+            policies: { ...(pending?.policies || {}) },
+          };
+          const applied = await assignPoliciesNow(db, ctx, empPol);
+          await db.$executeRawUnsafe(`UPDATE "Transfer" SET "pendingPolicyApply" = NULL, "updatedAt" = NOW() WHERE "id" = $1`, r.id);
+          await addAudit(db, actorId, 'TRANSFER_POLICIES_APPLIED_FROM_EFFECTIVE_DATE',
+            `Deferred policy application for ${r.employeeFirstName || ''} ${r.employeeLastName || ''} executed on the effective date ${localDateStr(r.transferDate)}: ${applied.join(' · ')}.`);
+          r.pendingPolicyApply = null;
+          healed = true;
+        }
+      } catch (healErr) {
+        console.warn('[Transfer GET] self-heal skipped for', r.id, ':', healErr instanceof Error ? healErr.message : healErr);
+      }
+    }
+    if (healed) {
+      // Refresh the healed rows so the response reflects the final state.
+      try {
+        const fresh = await db.$queryRawUnsafe(
+          `SELECT "id","status","rejectionReason","decisionDate","approvedAt","letterId","pendingPolicyApply" FROM "Transfer" WHERE "id" = ANY($1::text[])`,
+          rows.map((x: any) => x.id),
+        ) as Array<Record<string, any>>;
+        for (const f of fresh) {
+          const row = rows.find((x: any) => x.id === f.id);
+          if (row) Object.assign(row, f);
+        }
+      } catch { /* non-critical */ }
+    }
+
+    /* ─── BUG_310 — backfill readable TRF-xxx request numbers lazily: rows
+       created before the numbering rollout (requestNo NULL) draw the next
+       number on the first list load. Engine-routed rows keep their REQ-xxx
+       engine number — the engine request is always resolved by refId, never
+       by this column, so the snapshot below never collides with it. ─── */
+    try {
+      const missing = rows.filter((r: any) => !r.requestNo).slice(0, 25);
+      for (const r of missing) {
+        const no = await nextRequestNumber(db, tenantId, 'transfer');
+        await db.$executeRawUnsafe(`UPDATE "Transfer" SET "requestNo" = $1, "updatedAt" = NOW() WHERE "id" = $2 AND "requestNo" IS NULL`, no, r.id).catch(() => undefined);
+        r.requestNo = r.requestNo || no;
+      }
+    } catch { /* numbering is cosmetic — never block the list */ }
+
     const transfers = rows.map((r: any) => {
       const req = engineByRef.get(r.id) || null;
       return {
         id: r.id,
+        requestNo: r.requestNo || null, // BUG_310 — TRF-001 shown in the pages/lists
         employeeId: r.employeeId,
         employeeName: `${r.employeeFirstName || ''} ${r.employeeLastName || ''}`.trim() || 'Unknown',
         employeeCode: r.employeeCode || '—',
@@ -916,6 +1205,8 @@ export async function GET(request: Request) {
         rejectionReason: r.rejectionReason || null,
         promotionDetails: r.promotionDetails || null,
         letterId: r.letterId || null,
+        // BUG_520 — policies approved for a future effective date are applied on it
+        policyApplyScheduledFor: r.pendingPolicyApply ? localDateStr(r.transferDate) : null,
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
       };
@@ -939,9 +1230,9 @@ export async function GET(request: Request) {
  *
  * BUG_516 — validates that at least ONE assignment changed and the effective
  * date is today or later (per-field 400). BUG_522 — the request is routed
- * through the shared approval engine (startApprovalRequest); when no transfer
- * workflow is configured the tenant falls back to the previous direct-apply
- * behavior (row approved + side effects + audit).
+ * through the shared approval engine (startApprovalRequest). BUG_513 — with no
+ * Active transfer workflow the request is refused with a clear 409 BEFORE any
+ * row is inserted (no direct apply).
  */
 export async function POST(request: Request) {
   const db = await getDb(request);
@@ -1005,9 +1296,28 @@ export async function POST(request: Request) {
     // what the client claims (that mismatch produced the wrong "Current" data).
     const employee = await db.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, firstName: true, lastName: true, email: true, userId: true, employeeId: true, departmentId: true, designationId: true, branchId: true, reportingManagerId: true, costCenter: true },
+      // BUG_316 — status columns are read so separated staff are refused below.
+      select: { id: true, firstName: true, lastName: true, email: true, userId: true, employeeId: true, departmentId: true, designationId: true, branchId: true, reportingManagerId: true, costCenter: true, status: true, employeeStatus: true },
     });
     if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404, headers: corsHeaders() });
+
+    // ─── BUG_316 — terminated / resigned / exiting employees cannot be moved ───
+    const empStatus = String((employee as any).employeeStatus || (employee as any).status || '').toLowerCase();
+    if (['terminated', 'resigned', 'exited', 'relieved', 'inactive'].includes(empStatus)) {
+      return NextResponse.json({ error: 'This employee has left the company or is separated — transfers and promotions are blocked' }, { status: 400, headers: corsHeaders() });
+    }
+    try {
+      const sepRows = await db.$queryRawUnsafe(
+        `SELECT
+           (SELECT 1 FROM "Termination" t WHERE t."employeeId" = $1 AND t."status" IN ('pending','approved','processing') LIMIT 1) AS has_term,
+           (SELECT 1 FROM "Resignation" r WHERE r."employeeId" = $1 AND r."status" IN ('pending','pending_approval','notice_period','approved') LIMIT 1) AS has_resig`,
+        employeeId,
+      ) as Array<{ has_term?: unknown; has_resig?: unknown }>;
+      if (sepRows?.[0]?.has_term || sepRows?.[0]?.has_resig) {
+        return NextResponse.json({ error: 'A termination or resignation is already in progress for this employee — transfers and promotions are blocked' }, { status: 400, headers: corsHeaders() });
+      }
+    } catch { /* separation tables may not exist on a legacy tenant */ }
+
 
     // ─── BUG_516 — validation with per-field messages ───
     const fieldErrors: Record<string, string> = {};
@@ -1045,6 +1355,25 @@ export async function POST(request: Request) {
       );
     }
 
+    // ─── BUG_513 — honest workflow gate (no direct apply): a transfer must be
+    // configured (and Active) in Approval Workflow Settings before a request
+    // can start. The check runs BEFORE the Transfer row is inserted so no
+    // pending row is left behind to block the employee (same contract as
+    // termination / resignation / activation). Promotions keep their own
+    // HR-applied flow.
+    const tenantId = String(rulesTenantId || '');
+    if (!isPromotion) {
+      const transferWorkflow = await getActiveWorkflow(db, tenantId, 'transfer').catch(() => null);
+      if (!transferWorkflow) {
+        await addAudit(db, (decoded.userId as string) || null, 'TRANSFER_BLOCKED_NO_WORKFLOW',
+          `Transfer for ${empName(employee)} was not started: no Active transfer workflow is configured (Approval Workflow Settings).`);
+        return NextResponse.json(
+          { error: 'Transfer workflow is not configured - set it up in Approval Workflow Settings (Employees > Approval Workflow Settings > Transfer) before submitting a transfer', code: 'WORKFLOW_NOT_CONFIGURED' },
+          { status: 409, headers: corsHeaders() }
+        );
+      }
+    }
+
     // ─── Inline schema-sync for Transfer table ───
     await ensureTransferSchema(db);
 
@@ -1055,7 +1384,6 @@ export async function POST(request: Request) {
 
     const transferId = `trf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const submittedById = decoded.userId as string;
-    const tenantId = String(rulesTenantId || '');
     const now = new Date();
     const actorRole = String((decoded as any).role || '');
 
@@ -1105,12 +1433,16 @@ export async function POST(request: Request) {
 
     // Insert the transfer record — promotions are stored as 'approved'
     // (applied by HR on submit); everything else starts 'pending'.
+    // BUG_310 — every row gets a readable running number (TRF-001, TRF-002…)
+    // drawn from the per-tenant RequestSequence at creation time.
+    let trfRequestNo = '';
+    try { trfRequestNo = await nextRequestNumber(db, tenantId, 'transfer'); } catch { trfRequestNo = ''; }
     try {
       const cols: string[] = [
         '"id"', '"employeeId"', '"fromDepartmentId"', '"toDepartmentId"',
         '"fromDesignationId"', '"toDesignationId"', '"fromBranchId"', '"toBranchId"',
         '"transferDate"', '"transferType"', '"reason"', '"reportingManagerId"',
-        '"comments"', '"status"', '"submittedById"', '"costCenter"',
+        '"comments"', '"status"', '"submittedById"', '"costCenter"', '"requestNo"',
       ];
       const vals: unknown[] = [
         transferId,
@@ -1129,6 +1461,7 @@ export async function POST(request: Request) {
         isPromotion ? 'approved' : 'pending',
         submittedById,
         costCenter ? String(costCenter).trim() : null,
+        trfRequestNo || null,
       ];
       // JSONB columns need an explicit Postgres cast when the parameter is a
       // plain JSON string (the PATCH endpoint uses the same $N::jsonb trick).
@@ -1214,6 +1547,25 @@ export async function POST(request: Request) {
             console.warn('[Transfer POST] grade update skipped:', gradeErr);
           }
         }
+        // BUG_318 — the revised CTC is recorded as a real compensation row
+        // (EmployeeCompensation, source 'transfer') so the CTC history and the
+        // Promotion / Transfer screens show the real value, not ₹0.
+        const revisedCtcForComp = parseFloat(promotion?.revisedCtc);
+        if (promotion?.applyCtc !== false && promotion?.salaryRevision === 'Yes' && Number.isFinite(revisedCtcForComp) && revisedCtcForComp > 0) {
+          try {
+            const { upsertCompensation } = await import('@/lib/employee-compensation');
+            await upsertCompensation(db as unknown as Parameters<typeof upsertCompensation>[0], {
+              employeeId,
+              ctc: revisedCtcForComp,
+              effectiveFrom: transferDate ? new Date(String(transferDate).slice(0, 10) + 'T00:00:00') : new Date(),
+              source: 'transfer',
+              note: `Promotion with transfer${trfRequestNo ? ` ${trfRequestNo}` : ''}`,
+              createdById: submittedById,
+            });
+          } catch (compErr) {
+            console.warn('[Transfer POST] compensation row skipped:', compErr instanceof Error ? compErr.message : compErr);
+          }
+        }
       } catch (empErr) {
         console.error('[Transfer POST] Promotion employee update failed:', empErr);
       }
@@ -1242,14 +1594,38 @@ export async function POST(request: Request) {
       }
     }
 
+    // BUG_513 — the gate above guarantees a configured workflow, so a null
+    // here means the workflow was deactivated between the check and the start
+    // (or the engine could not persist the request). Never apply directly:
+    // remove the row that was just inserted and answer with the same 409.
+    if (!isPromotion && !engineRequest) {
+      try {
+        // The row was created milliseconds ago in THIS request and the engine
+        // never picked it up (approvalTiers is only written by the engine path)
+        // — BUG_310: requestNo is now set at insert, so the old
+        // `"requestNo" IS NULL` guard no longer identifies unstarted rows.
+        await db.$executeRawUnsafe(`DELETE FROM "Transfer" WHERE "id" = $1 AND "status" = 'pending' AND "approvalTiers" IS NULL`, transferId);
+      } catch (e) {
+        console.error('[Transfer POST] could not remove the unstarted transfer row:', e);
+      }
+      await addAudit(db, submittedById, 'TRANSFER_BLOCKED_NO_WORKFLOW',
+        `Transfer for ${empName(employee)} was not started: the approval engine could not start the request (workflow deactivated or engine unavailable).`);
+      return NextResponse.json(
+        { error: 'Transfer workflow is not configured - set it up in Approval Workflow Settings (Employees > Approval Workflow Settings > Transfer) before submitting a transfer', code: 'WORKFLOW_NOT_CONFIGURED' },
+        { status: 409, headers: corsHeaders() }
+      );
+    }
+
     if (engineRequest) {
-      // Persist the engine request number + tier snapshot on the row (the
-      // snapshot keeps PATCH gates working if the config changes later).
+      // Persist the tier snapshot on the row (the snapshot keeps PATCH gates
+      // working if the config changes later). BUG_310 — the readable TRF-xxx
+      // number drawn at insert stays in "requestNo"; the engine's own REQ-xxx
+      // number keeps living in the engine tables and is resolved by refId.
       try {
         const wf = await getActiveWorkflow(db, tenantId, 'transfer');
         await db.$executeRawUnsafe(
-          `UPDATE "Transfer" SET "requestNo" = $1, "currentApprovalLevel" = 0, "approvalTiers" = $2::jsonb, "updatedAt" = NOW() WHERE "id" = $3`,
-          engineRequest.requestNo, JSON.stringify(wf?.tiers || []), transferId,
+          `UPDATE "Transfer" SET "currentApprovalLevel" = 0, "approvalTiers" = $1::jsonb, "updatedAt" = NOW() WHERE "id" = $2`,
+          JSON.stringify(wf?.tiers || []), transferId,
         );
       } catch { /* non-critical — the engine tables remain the source of truth */ }
 
@@ -1284,7 +1660,12 @@ export async function POST(request: Request) {
               {
                 success: true,
                 message: `Transfer applied — every configured approval level was skipped (${engineRequest.requestNo}).`,
-                transfer: { id: transferId, employeeId, employeeName: empName(employee), status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
+                transfer: {
+            id: transferId,
+            requestNo: trfRequestNo || null, // BUG_310
+            employeeId,
+            employeeName: empName(employee),
+            status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
                 approval: approvalView(engineRequest),
               },
               { status: 201, headers: corsHeaders() }
@@ -1327,6 +1708,7 @@ export async function POST(request: Request) {
           message: `Transfer request submitted. Pending approval — level ${engineRequest.currentLevel}/${engineRequest.totalLevels} (${engineRequest.requestNo}).`,
           transfer: {
             id: transferId,
+            requestNo: trfRequestNo || null, // BUG_310
             employeeId,
             employeeName: empDisplayName,
             employeeCode: empCode,
@@ -1343,39 +1725,6 @@ export async function POST(request: Request) {
         },
         { status: 201, headers: corsHeaders() }
       );
-    }
-
-    /* ─── Fallback — no active transfer workflow configured ───
-       Direct apply (previous behavior): mark approved + run the side effects. */
-    if (!isPromotion) {
-      const rows = await db.$queryRawUnsafe(
-        `SELECT t.*, e."firstName", e."lastName", e."email", e."userId" AS "employeeUserId", e."employeeId" AS "employeeCode"
-         FROM "Transfer" t LEFT JOIN "Employee" e ON e."id" = t."employeeId" WHERE t."id" = $1 LIMIT 1`, transferId,
-      ) as Array<Record<string, any>>;
-      const row = rows?.[0];
-      if (row) {
-        const ctx: FinalizeCtx = {
-          tenantId, actorId: submittedById, actorRole, transferId,
-          transfer: row,
-          requestNo: null,
-          options: transferOptions,
-          reporteePlan,
-          reporteeOptions,
-          policies,
-        };
-        const res = await finalizeTransfer(db, ctx);
-        await addAudit(db, submittedById, 'TRANSFER_APPLIED_DIRECT',
-          `No approval workflow is configured for transfers — request applied directly for ${empName(employee)}.`);
-        return NextResponse.json(
-          {
-            success: true,
-            message: 'Transfer applied directly — no approval workflow is configured for this tenant.',
-            transfer: { id: transferId, employeeId, employeeName: empName(employee), status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
-            approval: null,
-          },
-          { status: 201, headers: corsHeaders() }
-        );
-      }
     }
 
     /* ─── Promotion response (legacy shape) ─── */
@@ -1397,6 +1746,7 @@ export async function POST(request: Request) {
           : 'Promotion recorded, but the employee record could not be updated. Please edit the employee manually or retry.',
         transfer: {
           id: transferId,
+          requestNo: trfRequestNo || null, // BUG_310
           employeeId,
           employeeName: transferRow ? `${transferRow.firstName || ''} ${transferRow.lastName || ''}`.trim() : '',
           employeeCode: transferRow?.employeeCode || '',
@@ -1457,6 +1807,14 @@ export async function PATCH(request: Request) {
         // Sync the row to engine truth (a row can be left pending if a crash
         // interrupted an earlier finalize) and answer honestly.
         if (engineReq.status === 'approved' && transfer.status !== 'approved') {
+          // Claim the finalize so a concurrent list load (which also applies
+          // engine-approved requests) cannot run the side effects twice.
+          const claimed = await db.$executeRawUnsafe(
+            `UPDATE "Transfer" SET "finalizeClaimedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $1 AND "finalizeClaimedAt" IS NULL`, transferId,
+          ).catch(() => 1);
+          if (Number(claimed) !== 1) {
+            return NextResponse.json({ success: true, status: 'approved', transferId, requestNo: engineReq.requestNo, decisionDate, message: 'Transfer already approved — side effects were applied by another request.' }, { headers: corsHeaders() });
+          }
           const ctx: FinalizeCtx = {
             tenantId, actorId, actorRole: role, transferId,
             transfer, requestNo: engineReq.requestNo,
@@ -1466,7 +1824,7 @@ export async function PATCH(request: Request) {
             policies: metaPolicies(engineReq.meta),
           };
           const res = await finalizeTransfer(db, ctx);
-          return NextResponse.json({ success: true, status: 'approved', transferId, requestNo: engineReq.requestNo, employeeUpdateOk: res.employeeUpdateOk, decisionDate, message: 'Transfer approved — side effects applied.' }, { headers: corsHeaders() });
+          return NextResponse.json({ success: true, status: 'approved', transferId, requestNo: engineReq.requestNo, employeeUpdateOk: res.employeeUpdateOk, letterId: res.letterId, decisionDate, message: 'Transfer approved — employee record, reportees, policies, letter and notifications applied.' }, { headers: corsHeaders() });
         }
         return NextResponse.json({ error: `Transfer request is already ${engineReq.status}.` }, { status: 409, headers: corsHeaders() });
       }

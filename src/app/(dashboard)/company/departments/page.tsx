@@ -17,7 +17,16 @@ import { CoIcon } from '@/components/company/co-icons';
 import { CoPageH, CoStatus, CoMic, CoField, CoDrawer, CoModal, CoSearchIn } from '@/components/company/co-ui';
 
 export default function DepartmentsPage() {
-  const { companies, departments, loading, isAdmin, fetchDepartments, selectedCompanyId } = useCompanyData();
+  const { companies, departments, loading, isAdmin, fetchDepartments, selectedCompanyId, selectedTenantId, isSuperAdmin } = useCompanyData();
+  // BUG_545 — Super Admin writes carry the selected tenant so the API routes
+  // POST/PUT/DELETE to the tenant database the list reads.
+  const writeQuery = (sep: '?' | '&') => {
+    const p = new URLSearchParams();
+    if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+    if (selectedCompanyId) p.set('companyId', selectedCompanyId);
+    const qs = p.toString();
+    return qs ? `${sep}${qs}` : '';
+  };
 
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -70,8 +79,7 @@ export default function DepartmentsPage() {
     try {
       const body: Record<string, unknown> = { ...form };
       if (editingId) body.id = editingId;
-      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/departments${cidParam}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body) });
+      await apiFetch(`/api/departments${writeQuery('?')}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body) });
       toast.success(`Department ${editingId ? 'updated' : 'created'} successfully`);
       handleCancelForm();
       fetchDepartments();
@@ -82,8 +90,7 @@ export default function DepartmentsPage() {
   const handleDelete = async () => {
     setDeleting(true);
     try {
-      const cidParam = selectedCompanyId ? `&companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/departments?id=${deleteConfirmId}${cidParam}`, { method: 'DELETE' });
+      await apiFetch(`/api/departments?id=${deleteConfirmId}${writeQuery('&')}`, { method: 'DELETE' });
       toast.success('Deleted successfully');
       fetchDepartments();
     } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Delete failed'); }

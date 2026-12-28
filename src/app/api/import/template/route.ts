@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
-import { DEFAULT_MASTERS, hrFields, type ImportField } from '@/lib/import-schema';
+import { getDb } from '@/lib/tenant-db';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import {
+  buildImportSchema, hrSectionsOf, type ImportSchemaBundle, type ImportField,
+} from '@/lib/import-schema';
 
 function corsHeaders() {
   return {
@@ -17,15 +21,28 @@ export async function OPTIONS() {
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/import/template?module=employees[&sample=1]
 //
-// Employees module (BUG_390–399): the workbook is generated from the shared
-// field registry and contains ONLY HR-owned fields (the fields HR enters in
-// Add Employee). Employee-owned details (DOB, gender, addresses, bank details,
-// passport, experience & education, documents, PAN/Aadhaar…) are filled by the
-// employee in onboarding and are intentionally excluded.
+// Employees module (BUG_390–399): the workbook is generated from the SAME
+// settings-aware registry as /api/import/schema (buildImportSchema) and
+// contains ONLY HR-owned fields — the fields HR enters in Add Employee
+// (Employee ID, names, emails, DOJ, employment type / sub type, department,
+// sub department, designation, grade, skill, reporting manager, branch, cost
+// centre, employee role, tenure / probation / contract, attendance policy,
+// payment mode, assets, leave policy). Employee-owned details (DOB, gender,
+// addresses, bank details, passport, experience & education, documents,
+// PAN/Aadhaar…) are filled by the employee in onboarding and are excluded,
+// as are the removed columns (Suffix / Alias, Employee Status, Company / Legal
+// Entity — BUG_512) and fields Add Employee no longer carries (work phone,
+// LinkedIn, CTC, pay group, biometric ID… — BUG_390).
 //
-//   Sheet 1 "Employee Import Template" — HR field headers + 2 sample rows
-//     (row 1 leaves Employee ID blank to demonstrate auto-generation from the
-//      Employee Settings series; row 2 is a partial row with an explicit ID)
+// BUG_399 — Employee Settings drive the workbook: a field hidden or not
+// staged "At Creation (HR)" in Field Configuration is dropped, "Required"
+// follows the at-creation mandatory flag, and the Dropdown Values sheet lists
+// the LIVE masters (departments, designations, branches, grades, sub
+// departments, employment types / sub types, roles, shifts, policies).
+//
+//   Sheet 1 "Employee Import Template" — HR field headers (+ 2 sample rows for
+//     ?sample=1: BUG_391 — a complete valid joiner with Employee ID blank, so
+//     the Employee Settings series assigns the code, and a second partial row)
 //   Sheet 2 "Instructions"             — Column | Required | Type | Description | Example
 //   Sheet 3 "Dropdown Values"          — allowed values for every dropdown column
 //
@@ -83,7 +100,7 @@ const MODULE_TEMPLATES: Record<string, TemplateColumn[]> = {
 
 const VALID_MODULES = [...Object.keys(MODULE_TEMPLATES), 'employees'];
 
-// ── Employees workbook helpers (registry-driven, HR-owned fields only) ──────
+// ── Employees workbook helpers (settings-aware registry, HR-owned fields only) ──
 
 const TYPE_LABEL: Record<ImportField['type'], string> = {
   text: 'Text', select: 'Dropdown', date: 'Date', number: 'Number', email: 'Email',
@@ -92,64 +109,153 @@ const TYPE_LABEL: Record<ImportField['type'], string> = {
 };
 
 // Demo values for the few lookup columns whose masters live in the DB (they
-// cannot be listed statically). Everything else uses field.example or the
-// first value of the static DEFAULT_MASTERS list.
+// cannot be listed statically): the fallback when the request has no token or
+// the tenant has no such record yet.
 const DEMO_LOOKUPS: Record<string, string> = {
   departments: 'Engineering',
   designations: 'Software Engineer',
+  branches: 'Head Office',
 };
 
-/** Row 1 — filled with valid values; Employee ID blank (auto-generated). */
-function sampleRow1(fields: ImportField[]): string[] {
-  return fields.map((f) => {
-    if (f.key === 'employeeId') return ''; // demonstrate auto-generation from the Employee ID series
-    if (f.example) return f.example;
-    if (f.type === 'select' && f.src) {
-      const staticList = DEFAULT_MASTERS[f.src];
-      if (staticList?.length) return staticList[0];
-      if (DEMO_LOOKUPS[f.src]) return DEMO_LOOKUPS[f.src];
-    }
-    return '';
-  });
+interface LiveLookups {
+  department?: string;
+  designation?: string;
+  branch?: string;
+  manager?: string;
+  subType?: string;
+  grade?: string;
 }
 
-/** Row 2 — partial row with an explicit Employee ID. */
-const SAMPLE_ROW_2_KEYS: Record<string, string> = {
-  employeeId: 'MARQ-001',
-  firstName: 'Aarav',
-  lastName: 'Sharma',
-  personalEmail: 'aarav.sharma@gmail.com',
-  officialEmail: 'aarav.s@marqaitech.com',
-  doj: '2027-02-01',
-  employmentType: 'Full-time',
-  department: 'Engineering',
-  designation: 'Software Engineer',
-};
+type TemplateDb = Awaited<ReturnType<typeof getDb>>;
 
-function sampleRow2(fields: ImportField[]): string[] {
-  return fields.map((f) => SAMPLE_ROW_2_KEYS[f.key] || '');
+/**
+ * BUG_391 — the sample rows' lookup columns must be VALID in the tenant, so
+ * the workbook reads the first live Department / Designation / Branch /
+ * employee (reporting manager) / sub type / grade for the caller's tenant.
+ * Best-effort: without a token, or on any DB failure, the static DEMO_LOOKUPS
+ * are used.
+ */
+async function liveLookups(db: TemplateDb, tenantId: string): Promise<LiveLookups> {
+  const out: LiveLookups = {};
+  try {
+    const TENANT_COMPANY = { company: { companyGroup: { tenantId } } };
+    const dept = await db.department.findFirst({ where: { ...TENANT_COMPANY, status: 'active' }, select: { id: true, name: true }, orderBy: { name: 'asc' } }).catch(() => null);
+    const [desig, branch, mgr, subType, grade] = await Promise.all([
+      // the designation must sit UNDER the chosen department, else the sample
+      // row would fail the Designation → Department relationship check
+      db.designation.findFirst({
+        where: { ...TENANT_COMPANY, status: 'active', ...(dept?.id ? { departmentId: dept.id } : {}) },
+        select: { title: true }, orderBy: { title: 'asc' },
+      }).catch(() => null),
+      db.branch.findFirst({ where: { ...TENANT_COMPANY, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' } }).catch(() => null),
+      db.employee.findFirst({ select: { firstName: true, lastName: true, employeeId: true }, orderBy: { firstName: 'asc' } }).catch(() => null),
+      db.employeeMasterItem.findFirst({ where: { type: 'employee_sub_type', status: 'active' }, select: { name: true }, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }).catch(() => null),
+      db.employeeMasterItem.findFirst({ where: { type: 'grade', status: 'active' }, select: { name: true }, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }).catch(() => null),
+    ]);
+    if (dept?.name) out.department = dept.name;
+    if (desig?.title) out.designation = desig.title;
+    if (branch?.name) out.branch = branch.name;
+    if (mgr) out.manager = `${mgr.firstName} ${mgr.lastName} (${mgr.employeeId})`;
+    if (subType?.name) out.subType = subType.name;
+    if (grade?.name) out.grade = grade.name;
+  } catch {
+    /* static demo values stand */
+  }
+  return out;
 }
 
-function employeesWorkbook(sample: boolean): NextResponse {
-  const fields = hrFields(); // HR-owned fields only (BUG_390–399)
+/** Employee-owned / non-Add-Employee columns the template no longer carries — listed once in the Instructions sheet (BUG_390/393/512). */
+const EXCLUDED_NOTE = 'Employee-owned details (DOB, gender, addresses, family, bank details, PAN / Aadhaar / UAN / ESI, passport, emergency contact, previous company, education, documents) are filled by the employee in onboarding and are intentionally excluded. Removed columns (Suffix, Alias, Employee Status, Company / Legal Entity, UPI, Nominees, Statutory, Health, Driving Licence, Domicile) and fields Add Employee no longer carries (work phone, LinkedIn, work mode, source of hire, CTC / pay group, biometric ID, transport, weekly off) are not import columns either.';
+
+/**
+ * Row 1 (BUG_391) — a complete, valid new joiner with the Employee ID blank
+ * (auto-generated from the Employee Settings series — BUG_395/396). Only HR
+ * fields are filled; employee-owned details are left for onboarding.
+ */
+function sampleRow1(fields: ImportField[], live: LiveLookups): string[] {
+  const values: Record<string, string> = {
+    salutation: 'Ms.',
+    firstName: 'Sneha',
+    lastName: 'Reddy',
+    employeeType: 'Full-time',
+    personalEmail: 'sneha.reddy@gmail.com',
+    mobile: '9876543210',
+    officialEmail: 'sneha.r@marqaitech.com',
+    doj: '2027-01-05',
+    employeeSubtype: live.subType || 'Permanent',
+    department: live.department || DEMO_LOOKUPS.departments,
+    designation: live.designation || DEMO_LOOKUPS.designations,
+    // Grade is optional — only filled when the tenant really has a grade master
+    grade: live.grade || '',
+    reportingManager: live.manager || 'Rohan Kulkarni (MARQ-001)',
+    workLocation: live.branch || DEMO_LOOKUPS.branches,
+  };
+  return fields.map((f) => (f.key === 'employeeId' ? '' : values[f.key] ?? ''));
+}
+
+/**
+ * Row 2 (BUG_391) — a second valid joiner with the Employee ID blank as well
+ * (a typed sample ID could collide with a real employee; the Instructions
+ * sheet explains manual IDs).
+ */
+function sampleRow2(fields: ImportField[], live: LiveLookups): string[] {
+  const values: Record<string, string> = {
+    salutation: 'Mr.',
+    firstName: 'Aarav',
+    lastName: 'Sharma',
+    employeeType: 'Full-time',
+    personalEmail: 'aarav.sharma@gmail.com',
+    mobile: '9876501234',
+    doj: '2027-02-01',
+    employeeSubtype: live.subType || 'Permanent',
+    department: live.department || DEMO_LOOKUPS.departments,
+    designation: live.designation || DEMO_LOOKUPS.designations,
+    reportingManager: live.manager || 'Rohan Kulkarni (MARQ-001)',
+    workLocation: live.branch || DEMO_LOOKUPS.branches,
+  };
+  return fields.map((f) => (f.key === 'employeeId' ? '' : values[f.key] ?? ''));
+}
+
+function employeesWorkbook(sample: boolean, live: LiveLookups, bundle: ImportSchemaBundle): NextResponse {
+  // HR-owned fields of the settings-aware registry (BUG_390–399): the same
+  // columns the Map Fields step offers and the export writes.
+  const fields = hrSectionsOf(bundle.sections).flatMap((s) => s.fields);
 
   // ── Sheet 1: Employee Import Template ──
+  // BUG_391 — the sample file carries the two complete example rows; the plain
+  // template ships the header row only (nothing to delete before filling).
   const headers = fields.map((f) => (f.req ? `${f.label} *` : f.label));
-  const ws1 = xlsx.utils.aoa_to_sheet([headers, sampleRow1(fields), sampleRow2(fields)]);
+  const ws1 = sample
+    ? xlsx.utils.aoa_to_sheet([headers, sampleRow1(fields, live), sampleRow2(fields, live)])
+    : xlsx.utils.aoa_to_sheet([headers]);
   ws1['!cols'] = fields.map((f) => ({ wch: Math.max(f.label.length + 4, 14) }));
   const wb = xlsx.utils.book_new();
   xlsx.utils.book_append_sheet(wb, ws1, 'Employee Import Template');
 
   // ── Sheet 2: Instructions ──
+  // BUG_395/399 — the Employee ID rule follows Employee Settings: the series
+  // assigns the code for blank cells while "Auto-generate employee codes for
+  // blank rows" is ON; a typed ID must be allowed by the series (Allow manual
+  // override) and follow a sane code format.
+  const idRule = bundle.settings.autoCodes
+    ? 'Employee ID: leave it blank (or type Auto) to auto-generate the next ID from the Employee ID series in Employee Settings (Employee Code).'
+    : 'Employee ID: REQUIRED in every row — "Auto-generate employee codes for blank rows" is OFF in Employee Settings → Bulk Operations.';
+  const manualRule = bundle.settings.manualIds
+    ? ' A typed ID is accepted when the series allows manual override (Employee Settings → Employee Code) and follows the configured format.'
+    : ' Employee Settings → Employee Code has "Allow manual override" OFF — leave the cell blank (typed IDs are reported with a warning).';
+  const partialRule = bundle.settings.validateFirst
+    ? 'Employee Settings → Bulk Operations → "Validate all rows before committing" is ON: fix every row before importing. Rows with errors can be downloaded as a validation report; the valid rows can still be imported as a partial import.'
+    : 'Rows with errors can be downloaded as a validation report and the valid rows imported (partial import).';
   const instr: unknown[][] = [
     ['EMPLOYEE BULK IMPORT — INSTRUCTIONS'],
     [''],
-    ['Required columns must have a value in every row.'],
-    ['Dates: YYYY-MM-DD'],
-    ['Leave Employee ID blank to auto-generate the next ID from the Employee ID series configured in Employee Settings'],
-    ['Employee-owned details (DOB, address, bank, ID proofs, experience...) are filled by the employee in onboarding and are intentionally excluded'],
-    ['Rows with errors can be downloaded as a validation report and valid rows imported'],
-    ['Lookup columns (Department, Designation, Reporting Manager...) must match existing records in the system.'],
+    ['Columns marked * are required in every row (Add New Employees). Blank cells keep the current value in Update Existing Employees.'],
+    ['Dates: DD-MM-YYYY or YYYY-MM-DD'],
+    [`${idRule}${manualRule} Employee ID is required for Update Existing Employees — employees are matched by it.`],
+    [EXCLUDED_NOTE],
+    ['Company Email ID is optional — the personal email is used as the login when it is blank.'],
+    [partialRule],
+    ['Lookup columns (Employment Type, Employee Sub Type, Department, Sub Department, Designation, Grade, Shift, Reporting Manager, Branch / Work Location, Employee Role, policies) must match existing records in the system — see the Dropdown Values sheet.'],
     [''],
     ['Column', 'Required', 'Type', 'Description', 'Example'],
     ...fields.map((f) => [
@@ -164,15 +270,17 @@ function employeesWorkbook(sample: boolean): NextResponse {
   ws2['!cols'] = [{ wch: 28 }, { wch: 10 }, { wch: 16 }, { wch: 70 }, { wch: 30 }];
   xlsx.utils.book_append_sheet(wb, ws2, 'Instructions');
 
-  // ── Sheet 3: Dropdown Values ──
+  // ── Sheet 3: Dropdown Values (BUG_399 — live masters of THIS tenant) ──
   const ddRows: unknown[][] = [['Field', 'Allowed Values']];
   for (const f of fields) {
-    if (f.type === 'select' && f.src && DEFAULT_MASTERS[f.src]?.length) {
-      ddRows.push([f.label, DEFAULT_MASTERS[f.src].join(', ')]);
-    }
+    if (f.type !== 'select' || !f.src) continue;
+    if (f.src === 'banks') continue; // retired from the HR template (bank details are employee-owned)
+    const opts = bundle.masters[f.src] || [];
+    ddRows.push([f.label, opts.length ? opts.join(', ') : '(none configured yet — add them in Company / Employee Configuration)']);
   }
+  ddRows.push(['Reporting Manager', 'Any existing employee — "Name (Employee ID)", a bare Employee ID or a unique full name']);
   const ws3 = xlsx.utils.aoa_to_sheet(ddRows);
-  ws3['!cols'] = [{ wch: 28 }, { wch: 90 }];
+  ws3['!cols'] = [{ wch: 28 }, { wch: 120 }];
   xlsx.utils.book_append_sheet(wb, ws3, 'Dropdown Values');
 
   const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
@@ -201,7 +309,23 @@ export async function GET(req: NextRequest) {
     }
 
     if (templateModule === 'employees') {
-      return employeesWorkbook(searchParams.get('sample') === '1');
+      const wantSample = searchParams.get('sample') === '1';
+      // BUG_390/399 — the SAME settings-aware registry as Map Fields / validation
+      // (tenant Employee Settings: required + visible at creation, live masters).
+      // Without a token the base registry + static masters stand.
+      let bundle: ImportSchemaBundle = await buildImportSchema(null, null);
+      let live: LiveLookups = {};
+      try {
+        const token = getTokenFromHeaders(req);
+        const tenantId = token ? (await verifyToken(token))?.tenantId as string | undefined : undefined;
+        if (tenantId) {
+          const db = await getDb(req);
+          bundle = await buildImportSchema(db, tenantId);
+          // BUG_391 — only the sample needs the live lookup values
+          live = wantSample ? await liveLookups(db, tenantId) : {};
+        }
+      } catch { /* base registry + demo values stand */ }
+      return employeesWorkbook(wantSample, live, bundle);
     }
 
     const columns = MODULE_TEMPLATES[templateModule];

@@ -27,8 +27,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ toke
         lastName: true,
         email: true,
         personalEmail: true,
+        // Designation's display column is `title` (not `name`) — the invalid
+        // select made Prisma reject the whole query, so the token lookup
+        // answered 400 for every valid invitation link.
         department: { select: { name: true } },
-        designation: { select: { name: true } },
+        designation: { select: { title: true } },
         lifecycleStatus: true,
       },
     });
@@ -48,7 +51,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ toke
         email: employee.email,
         personalEmail: employee.personalEmail,
         department: employee.department?.name || null,
-        designation: employee.designation?.name || null,
+        designation: employee.designation?.title || null,
         lifecycleStatus: employee.lifecycleStatus || 'pending_joining',
       },
     });

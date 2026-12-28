@@ -3,6 +3,8 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { resolveProbationTiers } from '@/lib/probation-workflow';
 
 function corsHeaders() {
   return {
@@ -70,6 +72,21 @@ async function syncPerformanceReviewTable(db: { $executeRawUnsafe: (sql: string)
  *   ?status=<status>  — filter by status (pending, in_progress, completed)
  *   ?page=<n>         — pagination (default 1)
  *   ?limit=<n>        — page size (default 20)
+ *   ?alerts=1         — run the reminder / overdue / escalation alerts after
+ *                       the response (BUG_489; same rules as the cron endpoint)
+ *
+ * BUG_488 — only employees who have JOINED (dateOfJoining <= today) are
+ * listed, whatever their lifecycle/onboarding state. Employees whose status
+ * is still "probation" but who have NO review row yet (archived / imported /
+ * never auto-created) are synthesised from the Employee record so they appear
+ * in "All on Probation" and can be evaluated — nobody on probation is
+ * invisible to the tracker.
+ *
+ * BUG_494 — the response carries the Probation & Notice configuration that
+ * drives the page (reminder window, extension limits, confirmation chain,
+ * date mode, review form, auto letter, escalation) plus per-row chain/stage
+ * information so the UI can show "Awaiting <tier> (n of m)" and gate the
+ * Confirm / Extend actions for the CURRENT tier's approvers.
  */
 export async function GET(request: Request) {
   const db = await getDb(request);
@@ -86,17 +103,20 @@ export async function GET(request: Request) {
     const limit = parseInt(searchParams.get('limit') || '20');
     const employeeId = searchParams.get('employeeId');
     const status = searchParams.get('status');
+    const tenantId = String((decoded as any).tenantId ?? '') || null;
 
     // ─── Inline schema-sync for PerformanceReview table ───
     // Ensures the table + ALL model columns exist (fixes P2022 on tenant DBs
     // that haven't been synced, and upgrades legacy table shapes).
     await syncPerformanceReviewTable(db);
 
-    const where: Record<string, unknown> = {
-      reviewCycle: 'Probation',
-    };
-    if (employeeId) where.employeeId = employeeId;
-    if (status) where.status = status;
+    // ─── BUG_494 — configuration that drives the tracker ───
+    const { loadProbationNoticeSettings, describeProbationChain, countProbationExtensions } = await import('@/lib/probation-workflow');
+    const { loadWorkflowConfig } = await import('@/lib/approverResolve');
+    const pnSettings = await loadProbationNoticeSettings(db as any, tenantId);
+    const wfConfig = await loadWorkflowConfig(db as Record<string, any>, request, 'probation_confirmation').catch(() => null);
+    const tiers = resolveProbationTiers(pnSettings?.confirmBy, wfConfig?.tiers || null);
+    const chainLabel = describeProbationChain(tiers);
 
     // ─── Use raw SQL for maximum compatibility across tenant DBs ───
     // Previously this used db.performanceReview.findMany() which can fail
@@ -116,10 +136,13 @@ export async function GET(request: Request) {
         params.push(status);
         conditions.push(`pr."status" = $${params.length}`);
       }
-      // BUG_488 — exclude employees who have not actually joined yet: no
-      // joining date, a future joining date, or a lifecycleStatus still in
-      // pre-joining states. They must not appear in the probation tracker.
-      conditions.push(`(e."id" IS NOT NULL AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW() AND (e."lifecycleStatus" IS NULL OR e."lifecycleStatus" NOT IN ('pending_joining')))`,);
+      // BUG_488 — only employees who have JOINED (joining date on or before
+      // today) are listed. The joining date is the business rule; the
+      // onboarding lifecycle state is NOT used here because every Add Employee
+      // record starts at 'pending_joining' and stays there until HR completes
+      // the onboarding chain — that must not hide joined employees from the
+      // tracker.
+      conditions.push(`(e."id" IS NOT NULL AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW())`);
       const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
       // Count total (same join as the fetch — the joined-only condition
@@ -147,10 +170,13 @@ export async function GET(request: Request) {
            e."avatar" AS "empAvatar",
            e."employeeStatus" AS "empStatus",
            e."employeeType" AS "empType",
+           e."reportingManagerId" AS "empReportingManagerId",
+           mgr."userId" AS "mgrUserId",
            d."name" AS "deptName",
            des."title" AS "desgTitle"
          FROM "PerformanceReview" pr
          LEFT JOIN "Employee" e ON e."id" = pr."employeeId"
+         LEFT JOIN "Employee" mgr ON mgr."id" = e."reportingManagerId"
          LEFT JOIN "Department" d ON d."id" = e."departmentId"
          LEFT JOIN "Designation" des ON des."id" = e."designationId"
          ${whereClause}
@@ -165,6 +191,7 @@ export async function GET(request: Request) {
       return NextResponse.json({
         probations: [],
         pagination: { page, limit, total: 0, totalPages: 0 },
+        config: configPayload(pnSettings, chainLabel, tiers.length),
         _debug: { error: errObj.message, code: errObj.code },
       }, { headers: corsHeaders() });
     }
@@ -203,6 +230,39 @@ export async function GET(request: Request) {
         } catch { /* invalid date */ }
       }
 
+      // ─── BUG_490/494 — current approval tier of this review ───
+      const st = String(review.status || 'pending').toLowerCase();
+      const active = ['pending', 'in_progress'].includes(st);
+      const stage = String(probationData.workflowStage || 'hr_review');
+      const stageDone = stage === 'completed';
+      // BUG_490 — a review finalized as an EXTENSION (status in_progress, stage
+      // completed) is re-openable: it acts at TIER 1 of the chain again, so the
+      // UI gates Confirm/Extend on the first tier's approvers, not on the tier
+      // that finalized the earlier cycle.
+      const reopened = active && stageDone && String(probationData.decision || '').toLowerCase() === 'extend';
+      const tierIndex = Math.min(Math.max(1, Number(probationData.tierIndex) || (stage === 'hr_review' ? 1 : stage.startsWith('tier_') ? Number(stage.slice(5)) || 1 : 1)), Math.max(1, tiers.length));
+      const currentTier = tiers[tierIndex - 1] || null;
+      const stageLabel = !active
+        ? 'Completed'
+        : reopened
+          ? `Extended — open for re-evaluation${tiers.length ? ` (${tiers[0]?.approverName || 'approver'} evaluates first)` : ''}`
+          : tiers.length > 1
+            ? `Awaiting ${currentTier?.approverName || currentTier?.approverType || 'approver'} (tier ${tierIndex} of ${tiers.length})`
+            : `Awaiting ${currentTier?.approverName || 'approver'}`;
+      // Resolved audience of the tier that acts NEXT (for the client's canAct
+      // gate): the current tier of an open review, or tier 1 of a fresh
+      // re-evaluation when the previous review is finalized but the employee is
+      // still on probation. The server PATCH gate stays authoritative.
+      const actTierIdx = active && !reopened ? tierIndex : 1;
+      const actTier = tiers[actTierIdx - 1] || null;
+      const currentTierUserIds: string[] = [];
+      if (actTier) {
+        if (actTier.approverType === 'reporting_manager') { if (review.mgrUserId) currentTierUserIds.push(String(review.mgrUserId)); }
+        else if (actTier.approverType === 'specific_user' && actTier.approverUserId) currentTierUserIds.push(String(actTier.approverUserId));
+        // role-based tiers (hr_admin / tenant_admin / ceo / finance / specific_employee)
+        // are judged client-side by role; the server PATCH gate stays authoritative.
+      }
+
       return {
         id: review.id,
         employeeId: review.employeeId,
@@ -231,6 +291,9 @@ export async function GET(request: Request) {
         // Probation-specific fields (stored in comments JSON)
         probationStartDate: probationData.probationStartDate || null,
         extensionPeriod: probationData.extensionPeriod || 0,
+        // BUG_494 — extensions used so far vs. the configured maximum
+        extensionCount: countProbationExtensions(probationData),
+        maxExtensions: Math.max(0, parseInt(String(pnSettings?.maxExtensions ?? '1'), 10) || 0),
         performanceRating: probationData.performanceRating || review.overallRating || 0,
         reviewComments: probationData.reviewComments || '',
         kpiStatus: probationData.kpiStatus || 'pending',
@@ -242,7 +305,18 @@ export async function GET(request: Request) {
         statusHistory: Array.isArray(probationData.statusHistory) ? probationData.statusHistory : [],
         notificationHistory: Array.isArray(probationData.notificationHistory) ? probationData.notificationHistory : [],
         // Workflow fields
-        workflowStage: probationData.workflowStage || 'hr_review',
+        workflowStage: stage,
+        tierIndex,
+        tierTotal: tiers.length,
+        tierDecisions: Array.isArray(probationData.tierDecisions) ? probationData.tierDecisions : [],
+        stageLabel,
+        currentTierUserIds,
+        currentTierType: actTier?.approverType || null,
+        currentTierLabel: actTier?.approverName || actTier?.approverType || null,
+        escalatedAt: probationData.escalatedAt || null,
+        escalationLabel: probationData.escalatedTo || null,
+        escalatedTo: probationData.escalatedTo || null,
+        lastAlertType: probationData.lastAlertType || null,
         hrDecision: probationData.hrDecision || null,
         hrComments: probationData.hrComments || '',
         hrActionDate: probationData.hrActionDate || null,
@@ -261,10 +335,104 @@ export async function GET(request: Request) {
       };
     });
 
-    return NextResponse.json(
-      { probations, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } },
+    // ─── BUG_488 — employees on probation WITHOUT a review row (archived, imported
+    // through a path that does not auto-create, or created before the
+    // auto-create existed) are synthesised from the Employee record so they are
+    // listed in "All on Probation" and can be evaluated from the tracker. ───
+    let synthesised: any[] = [];
+    if (page === 1 && !status) {
+      try {
+        const cfgMonths = Number(pnSettings?.months) || 6;
+        const rows = await db.$queryRawUnsafe(
+          `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."avatar", e."dateOfJoining",
+                  e."employeeStatus", e."employeeType", e."reportingManagerId", mgr."userId" AS "mgrUserId",
+                  d."name" AS "deptName", des."title" AS "desgTitle"
+           FROM "Employee" e
+           LEFT JOIN "Employee" mgr ON mgr."id" = e."reportingManagerId"
+           LEFT JOIN "Department" d ON d."id" = e."departmentId"
+           LEFT JOIN "Designation" des ON des."id" = e."designationId"
+           WHERE e."employeeStatus" = 'probation'
+             AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW()
+             AND e."status" NOT IN ('terminated', 'resigned')
+             AND NOT EXISTS (SELECT 1 FROM "PerformanceReview" pr WHERE pr."employeeId" = e."id" AND pr."reviewCycle" = 'Probation')
+             ${employeeId ? `AND e."id" = $1` : ''}
+           ORDER BY e."dateOfJoining" ASC LIMIT 100`,
+          ...(employeeId ? [employeeId] : []),
+        ) as any[];
+        synthesised = rows.map(e => {
+          const joiningIso = e.dateOfJoining ? new Date(e.dateOfJoining).toISOString() : null;
+          const end = joiningIso ? new Date(joiningIso) : null;
+          if (end) end.setMonth(end.getMonth() + cfgMonths);
+          const employee = {
+            id: e.id, firstName: e.firstName || '', lastName: e.lastName || '', employeeId: e.employeeId || '',
+            avatar: e.avatar || null, department: { name: e.deptName || '—' }, designation: { title: e.desgTitle || '—' },
+          };
+          const currentTierUserIds = tiers[0]?.approverType === 'reporting_manager' && e.mgrUserId ? [String(e.mgrUserId)] : [];
+          return {
+            id: null,
+            synthetic: true,
+            employeeId: e.id,
+            employee,
+            employeeName: `${e.firstName || ''} ${e.lastName || ''}`.trim() || 'Unknown',
+            employeeCode: e.employeeId || '—',
+            startDate: joiningIso,
+            endDate: end ? end.toISOString() : null,
+            probationPeriod: cfgMonths,
+            employeeStatus: e.employeeStatus || 'probation',
+            employeeType: e.employeeType || null,
+            dateOfJoining: joiningIso,
+            ratings: [], strengths: null, improvements: null,
+            probationStartDate: joiningIso, extensionPeriod: 0, extensionCount: 0,
+            maxExtensions: Math.max(0, parseInt(String(pnSettings?.maxExtensions ?? '1'), 10) || 0),
+            performanceRating: 0, reviewComments: '', kpiStatus: 'pending', decision: 'pending',
+            effectiveDate: null, confirmationLetter: null, payrollEligible: false, payrollEligibilityDate: null,
+            statusHistory: [], notificationHistory: [], tierDecisions: [],
+            workflowStage: 'not_started', tierIndex: 1, tierTotal: tiers.length,
+            stageLabel: tiers.length ? `Not started — ${tiers[0]?.approverName || 'approver'} evaluates first` : 'Not started',
+            currentTierUserIds,
+            currentTierType: tiers[0]?.approverType || null,
+            currentTierLabel: tiers[0]?.approverName || null,
+            escalatedAt: null, escalatedTo: null, lastAlertType: null,
+            autoCreated: false, department: e.deptName || '—', designation: e.desgTitle || '—',
+            status: 'not_started', reviewDate: null, createdAt: e.dateOfJoining || null, updatedAt: null,
+          };
+        });
+      } catch (synthErr) {
+        console.warn('[Probation GET] probation-without-review synthesis skipped:', synthErr instanceof Error ? synthErr.message : synthErr);
+      }
+    }
+
+    const response = NextResponse.json(
+      {
+        probations: [...probations, ...synthesised],
+        pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+        config: configPayload(pnSettings, chainLabel, tiers.length),
+      },
       { headers: corsHeaders() }
     );
+
+    // ─── BUG_489/494 — reminder / overdue / escalation alerts run after the
+    // response (the cron endpoint may not be scheduled for this tenant). ───
+    if (searchParams.get('alerts') === '1' && tenantId) {
+      try {
+        // `after` is exported from next/server (Next ≥ 15.1); the import is
+        // dynamic so older runtimes fall back to the bounded inline run below.
+        const { after } = await import('next/server');
+        if (typeof after !== 'function') throw new Error('after() unavailable');
+        after(async () => {
+          const { runProbationAlerts } = await import('@/lib/probation-notify');
+          await runProbationAlerts(db as any, tenantId, { request });
+        });
+      } catch {
+        // `after` unavailable (older runtime) — run inline but bounded.
+        const { runProbationAlerts } = await import('@/lib/probation-notify');
+        await Promise.race([
+          runProbationAlerts(db as any, tenantId, { request, limit: 25 }),
+          new Promise(resolve => setTimeout(resolve, 4000)),
+        ]);
+      }
+    }
+    return response;
   } catch (error) {
     console.error('Get probations error:', error);
     return NextResponse.json(
@@ -272,6 +440,24 @@ export async function GET(request: Request) {
       { status: 500, headers: corsHeaders() }
     );
   }
+}
+
+/** BUG_494 — the configuration block the probation page applies. */
+function configPayload(pn: any, chainLabel: string, tierCount: number) {
+  return {
+    months: Number(pn?.months) || 6,
+    reviewReminder: Math.max(1, Number(pn?.reviewReminder) || 15),
+    extDuration: String(pn?.extDuration || '3 months'),
+    maxExtensions: String(pn?.maxExtensions ?? '1'),
+    confirmBy: String(pn?.confirmBy || ''),
+    confirmationMode: String(pn?.confirmationMode || 'auto'),
+    reviewFormRequired: pn?.reviewFormRequired !== false,
+    autoLetter: pn?.autoLetter !== false,
+    noAction: String(pn?.noAction || 'Escalate to HR head'),
+    probEnabled: pn?.probEnabled !== false,
+    approvalChain: chainLabel || 'Not configured',
+    tierCount,
+  };
 }
 
 /**
@@ -329,8 +515,15 @@ export async function POST(request: Request) {
       select: { id: true, status: true, createdAt: true },
     }).catch(() => null);
     if (existingReview) {
+      // BUG_490 — the existing review is handed back so the caller can open it
+      // (the tracker then PATCHes it through the workflow instead of creating
+      // a duplicate); HR/Admin can archive a stuck one via DELETE.
       return NextResponse.json(
-        { error: `An active probation review already exists for this employee (status: ${existingReview.status}, created: ${new Date(existingReview.createdAt).toLocaleDateString()}). Please resolve or archive the existing review before submitting a new one.` },
+        {
+          error: `An active probation review already exists for this employee (status: ${existingReview.status}, created: ${new Date(existingReview.createdAt).toLocaleDateString()}). Open the existing review to act on it — or archive it first if it is stuck.`,
+          existingReviewId: existingReview.id,
+          existingStatus: existingReview.status,
+        },
         { status: 409, headers: corsHeaders() }
       );
     }
@@ -350,7 +543,7 @@ export async function POST(request: Request) {
         { status: 400, headers: corsHeaders() }
       );
     }
-    const { validateEffectiveDate, appendProbationHistory, sanitizeProbationRatings, averageProbationRating, PROBATION_RATING_CRITERIA } = await import('@/lib/probation-workflow');
+    const { validateEffectiveDate, appendProbationHistory, sanitizeProbationRatings, averageProbationRating, PROBATION_RATING_CRITERIA, loadProbationNoticeSettings } = await import('@/lib/probation-workflow');
     const effectiveDateError = validateEffectiveDate(effectiveDate, employee.dateOfJoining);
     if (effectiveDateError) {
       return NextResponse.json({ error: effectiveDateError }, { status: 400, headers: corsHeaders() });
@@ -361,9 +554,11 @@ export async function POST(request: Request) {
     // Notice settings mark the review form mandatory, every criterion must be
     // rated before the review can be submitted.
     const ratingList = sanitizeProbationRatings(ratings);
-    const empRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
-    const pnCfg = empRules?.probationNotice || null;
-    if (pnCfg?.reviewFormRequired) {
+    // BUG_494 — the same merged Probation & Notice settings the [id] PATCH route
+    // enforces (defaults included), so a review can never be created without
+    // the mandatory ratings and then fail its own tier-1 auto-advance.
+    const pnCfg = await loadProbationNoticeSettings(db, String((decoded as any).tenantId ?? '') || null);
+    if (pnCfg?.reviewFormRequired !== false) {
       const missingCriteria = PROBATION_RATING_CRITERIA.filter((c) => !ratingList.some((r) => r.criterion === c));
       if (missingCriteria.length) {
         return NextResponse.json(
@@ -721,10 +916,77 @@ export async function POST(request: Request) {
       console.warn('[Probation POST] notification dispatch failed (non-critical):', notifyErr);
     }
 
+    // ─── BUG_490/494 — the new review is a PENDING review at tier 1 of the
+    // configured confirmation chain ("Confirmation approval by": Manager + HR
+    // etc.). When the submitting user is allowed to act at that tier (the
+    // reporting manager, an HR-tier approver, or an override admin), the same
+    // evaluation is recorded as the tier-1 decision right away through the
+    // PATCH workflow — so a single "Submit Decision" advances the chain (and
+    // a one-tier chain completes the confirmation) instead of parking the
+    // review until a second click on "Resolve". A submitter who is not a
+    // tier-1 approver (e.g. HR when the Reporting Manager evaluates first) gets
+    // the normal "waiting for <tier>" outcome. ───
+    let advanced: { message: string | null; probation: Record<string, unknown> | null } | null = null;
+    let waitLabel = '';
+    let confirmByLabel = '';
+    try {
+      const rulesNow = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
+      let chain = resolveProbationTiers(rulesNow?.probationNotice?.confirmBy, null);
+      if (!chain.length) {
+        // No preset — the persisted approval-config tiers apply (or the seeded default).
+        const { ensureWorkflowConfig } = await import('@/lib/approverResolve');
+        const wf = await ensureWorkflowConfig(db as Record<string, any>, request, 'probation_confirmation').catch(() => null);
+        chain = (wf?.tiers || []).map(t => ({ approverType: t.approverType, approverName: t.approverName }));
+      }
+      const chainNow = chain.length ? chain : null;
+      confirmByLabel = String(rulesNow?.probationNotice?.confirmBy || '');
+      const tierAction = decision === 'confirm' ? 'approve' : decision === 'extend' ? 'extend' : decision === 'terminate' ? 'reject' : null;
+      const roleNow = String(decoded.role || '').toLowerCase();
+      let canActTier1 = chainNow && tierAction ? ['super_admin', 'tenant_admin', 'ceo'].includes(roleNow) : false;
+      if (chainNow && !canActTier1) {
+        const t1 = chainNow[0];
+        if (t1?.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(roleNow)) canActTier1 = true;
+        else {
+          const resolved1 = await resolveTierApprovers(db as Record<string, any>, t1 as WorkflowTier, employeeId).catch(() => null);
+          if (resolved1?.userIds?.includes(String(decoded.userId))) canActTier1 = true;
+        }
+      }
+      if (chainNow && tierAction && canActTier1) {
+        const patchBody = {
+          action: tierAction,
+          comments: cleanReviewComments || undefined,
+          effectiveDate: effectiveDate || undefined,
+          ratings: ratingList.length ? ratingList : undefined,
+          strengths: strengthsText || undefined,
+          improvements: improvementsText || undefined,
+          ...(tierAction === 'extend' ? { extensionPeriod: Number(extensionPeriod) || undefined } : {}),
+        };
+        const { PATCH } = await import('./[id]/route');
+        const patchReq = new Request(request.url, { method: 'PATCH', headers: request.headers, body: JSON.stringify(patchBody) });
+        const patchRes = await PATCH(patchReq, { params: Promise.resolve({ id: (review as any).id }) });
+        if (!patchRes) throw new Error('probation [id] PATCH returned no response');
+        const patchData: any = await patchRes.json().catch(() => ({}));
+        if (patchRes.ok) {
+          advanced = { message: patchData?.message || null, probation: patchData?.probation || null };
+        } else {
+          waitLabel = String(patchData?.error || '').match(/waiting for approval from:\s*(.+?)\./i)?.[1] || '';
+        }
+      } else if (chainNow) {
+        waitLabel = chainNow[0]?.approverName || 'the first approver';
+      }
+    } catch (advErr) {
+      console.warn('[Probation POST] tier-1 auto-advance skipped:', advErr instanceof Error ? advErr.message : advErr);
+    }
+    const finalStatus = String((advanced?.probation as any)?.status || (review as any).status);
+    const finalMessage = advanced
+      ? String(advanced.message || 'Decision recorded through the approval chain.')
+      : waitLabel
+        ? `Probation review submitted — waiting for ${waitLabel}${confirmByLabel ? ` (Confirmation approval by: ${confirmByLabel})` : ''}. They act on it from My Approvals or this tracker.`
+        : 'Probation review submitted successfully. It has been sent to HR/Admin for approval.';
     return NextResponse.json(
       {
         success: true,
-        message: 'Probation review submitted successfully. It has been sent to HR/Admin for approval.',
+        message: finalMessage,
         probation: {
           id: (review as any).id,
           employeeId,
@@ -740,7 +1002,10 @@ export async function POST(request: Request) {
           decision: decision || 'pending',
           effectiveDate,
           confirmationLetter,
-          status: (review as any).status,
+          status: finalStatus,
+          workflowStage: (advanced as any)?.probation?.workflowStage || 'hr_review',
+          tierIndex: (advanced as any)?.probation?.tierIndex || 1,
+          waitingFor: waitLabel || null,
           createdAt: (review as any).createdAt,
         },
       },

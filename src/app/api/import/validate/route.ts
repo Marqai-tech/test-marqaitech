@@ -3,10 +3,13 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import {
   baseFields, FORMAT, parseImportDate, condMet, condText, fieldByKey,
-  FIELD_TO_DB, type ImportField,
+  FIELD_TO_DB, normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
+  autoCodesEnabled, manualEmployeeIdNotice, MANUAL_ID_FIX, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
+  DEMO_SHIFTS, DEFAULT_MASTERS,
+  type ImportField,
 } from '@/lib/import-schema';
 import {
-  pickSeries, composeCode, nextSeqFor, highestIssuedNumberFor, type SeriesRow,
+  pickSeries, composeCode, nextSeqFor, highestIssuedNumberFor, getEmpModuleRules, type SeriesRow,
 } from '@/lib/employee-module-rules';
 
 function corsHeaders() {
@@ -41,7 +44,18 @@ export async function OPTIONS() {
 //     — new mode: existing DB records are duplicates;
 //       update mode: the DB record is required and diffed old → new
 //   • Employee ID preview (BUG_396): a blank ID in new mode returns the code
-//     the series will assign, WITHOUT consuming the running number
+//     the series will assign, WITHOUT consuming the running number. BUG_395 —
+//     "Auto" / "Automatic" / "System generated" in the cell counts as blank.
+//   • BUG_399 — Employee Settings drive the Employee ID rules: Bulk Operations
+//     → "Auto-generate employee codes for blank rows" OFF makes a blank cell an
+//     error; a typed ID outside Employee Code's "Allow manual override" is a
+//     WARNING (only a malformed ID is an error — BUG_395). Dropdowns are checked
+//     against the live Employee Configuration masters / Attendance shifts / roles.
+//   • Update mode (BUG_507): rows match by Employee ID (any existing ID —
+//     legacy codes included), an existing record is the row to UPDATE, and a
+//     value that is unchanged against the record skips every check, so a file
+//     exported from the system re-uploads without errors and only the columns
+//     HR really changed are validated.
 //
 // Response: per-row results + summary counters the Validate step renders.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -90,13 +104,18 @@ interface DbRefs {
 
 function resolveEmployeeRef(val: string, refs: DbRefs): { id?: string; err?: string } {
   const s = String(val).trim();
-  const idm = s.match(/\(([A-Za-z0-9-]+)\)\s*$/) || s.match(/^([A-Za-z0-9]+-[A-Za-z0-9]+)$/);
+  // BUG_507 — "Name (EMP-ID)" as the export writes it; IDs may contain
+  // dot / underscore / dash (legacy and series formats alike)
+  const idm = s.match(/\(([A-Za-z0-9._-]+)\)\s*$/);
   if (idm) {
     const id = idm[1];
-    const hit = refs.employees.find((e) => e.employeeId === id);
+    const hit = refs.employees.find((e) => e.employeeId.toLowerCase() === id.toLowerCase());
     if (hit) return { id: hit.id };
     return { err: `Employee "${s}" not found` };
   }
+  // a bare Employee ID (exact, case-insensitive) wins over a same-name match
+  const byId = refs.employees.find((e) => e.employeeId.toLowerCase() === s.toLowerCase());
+  if (byId) return { id: byId.id };
   const hits = refs.employees.filter((e) => normFull(`${e.firstName} ${e.lastName}`) === normFull(s));
   if (hits.length === 1) return { id: hits[0].id };
   if (hits.length > 1) return { err: `"${s}" matches ${hits.length} employees — use Employee ID` };
@@ -136,6 +155,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: `File has ${records.length} rows — maximum is 5,000 per import` }, { status: 400, headers: corsHeaders() });
     }
 
+    // ── BUG_399 — Employee Settings the validation acts on ──
+    // Bulk Operations → "Auto-generate employee codes for blank rows" decides
+    // whether a blank Employee ID cell is auto-filled (BUG_395) or required.
+    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    try {
+      empRules = await getEmpModuleRules(db, tenantId);
+    } catch { /* settings optional — defaults (auto codes ON) stand */ }
+    const autoCodes = autoCodesEnabled(empRules?.bulkOperations);
+
     // ── Fields to validate: schema overrides when sent, base registry otherwise ──
     const flatFields: (ImportField & { section: string })[] = schemaSections.length
       ? schemaSections.flatMap((s) => s.fields.map((f) => ({ ...f, section: s.title })))
@@ -149,7 +177,7 @@ export async function POST(req: NextRequest) {
       db.department.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true, code: true } }),
       db.designation.findMany({
         where: { department: { company: TENANT_COMPANY }, status: 'active' },
-        select: { id: true, title: true, departmentId: true, department: { select: { name: true } } },
+        select: { id: true, title: true, level: true, departmentId: true, department: { select: { name: true } } },
       }),
       db.branch.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true } }),
       db.employee.findMany({
@@ -179,17 +207,54 @@ export async function POST(req: NextRequest) {
       attendancePolicies: refs.attendancePolicies,
     };
 
+    // ── BUG_399 — live Employee Configuration masters (employment types,
+    // employee sub types, sub departments, grades), Attendance → Shifts and the
+    // Tenant Management roles back the "static" dropdowns, so a row is checked
+    // against exactly what Add Employee offers even when the client sent an
+    // older / no masters map (the client list is merged in, never the only
+    // source). ──
+    const configNames = async (type: string): Promise<string[]> => {
+      try {
+        const rows = await db.employeeMasterItem.findMany({
+          where: { type, status: 'active' },
+          select: { name: true },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          take: 500,
+        });
+        return [...new Set(rows.map((r) => r.name).filter(Boolean))];
+      } catch { return []; }
+    };
+    const [liveEmpTypes, liveSubTypes, liveSubDepts, liveGrades, liveShifts, liveRoles] = await Promise.all([
+      configNames('employment_type'), configNames('employee_sub_type'), configNames('sub_department'), configNames('grade'),
+      db.shift.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' }, take: 300 }).then((r) => r.map((s) => s.name)).catch(() => [] as string[]),
+      db.role.findMany({ where: { OR: [{ tenantId }, { tenantId: null }], status: 'active' }, select: { key: true, name: true }, take: 300 }).then((r) => [...r.map((x) => x.name), ...r.map((x) => x.key)]).catch(() => [] as string[]),
+    ]);
+    // Grades page derives the grade master from designation levels — mirror it.
+    const gradeCodeOf = (level: number): string => (level <= 1 ? 'E1' : level === 2 ? 'E2' : level === 3 ? 'E3' : level >= 4 ? 'M1' : `L${level}`);
+    const LIVE_STATIC: Record<string, string[]> = {
+      employeeTypes: liveEmpTypes,
+      employeeSubtypes: liveSubTypes,
+      subdepartments: [...new Set([...designations.map((d) => d.department?.name).filter(Boolean) as string[], ...liveSubDepts])],
+      grades: [...new Set([...designations.map((d) => gradeCodeOf(Number(d.level) || 1)), ...liveGrades])].sort(),
+      shifts: liveShifts.length ? liveShifts : [...DEMO_SHIFTS],
+      employeeRoles: liveRoles,
+    };
+    const clientMasters: Record<string, string[]> = body.masters && typeof body.masters === 'object' ? body.masters : {};
+    const staticOptions = (src: string): string[] => [...new Set([...(DEFAULT_MASTERS[src] || []), ...(LIVE_STATIC[src] || []), ...(clientMasters[src] || [])].map((s) => String(s || '').trim()).filter(Boolean))];
+
     // ── Existing employees for duplicate detection / update diffing ──
     // BUG_428/456 — the lookup covers Employee ID, BOTH emails and the mobile
     // number so in-file and DB duplicates of any of them are reported here.
-    const rowIds = records.map((r) => String(r.employeeId || '').trim()).filter(Boolean);
+    // BUG_395 — "Auto" in the Employee ID cell means the same as blank (the
+    // series assigns the code), so it never takes part in the ID lookups.
+    const rowIds = records.map((r) => normalizeEmployeeIdCell(r.employeeId)).filter(Boolean);
     const rowEmails = records.map((r) => String(r.officialEmail || '').trim()).filter(Boolean);
     const rowPersonalEmails = records.map((r) => String(r.personalEmail || '').trim()).filter(Boolean);
     const rowPhones = records.map((r) => String(r.mobile || '').replace(/\D/g, '')).filter(Boolean);
     const existing = await db.employee.findMany({
       where: {
         OR: [
-          ...(rowIds.length ? [{ employeeId: { in: rowIds.slice(0, 1000) } }] : []),
+          ...(rowIds.length ? [{ employeeId: { in: rowIds.slice(0, 5000) } }] : []),
           ...(rowEmails.length ? [{ email: { in: rowEmails.slice(0, 1000) } }] : []),
           ...(rowPersonalEmails.length ? [{ personalEmail: { in: rowPersonalEmails.slice(0, 1000) } }] : []),
           ...(rowPhones.length ? [{ phone: { in: rowPhones.slice(0, 1000) } }] : []),
@@ -207,7 +272,7 @@ export async function POST(req: NextRequest) {
         accountHolderName: true, bankName: true, accountType: true, bankAccountNo: true, bankIfscCode: true,
         upiId: true, emergencyContactName: true, emergencyContactRelation: true, emergencyContactPhone: true,
         passportNumber: true, passportExpiry: true, panNumber: true, aadhaarNumber: true,
-        departmentId: true, designationId: true, branchId: true, reportingManagerId: true, leavePolicyId: true,
+        departmentId: true, designationId: true, branchId: true, reportingManagerId: true, leavePolicyId: true, attendancePolicyId: true,
         department: { select: { name: true } },
         designation: { select: { title: true } },
         branch: { select: { name: true } },
@@ -218,6 +283,20 @@ export async function POST(req: NextRequest) {
     const existingByEmail = new Map(existing.map((e) => [e.email?.toLowerCase(), e] as [string | undefined, (typeof existing)[number]]));
     const existingByPersonalEmail = new Map(existing.map((e) => [e.personalEmail?.toLowerCase(), e] as [string | undefined, (typeof existing)[number]]).filter(([k]) => !!k) as [string, (typeof existing)[number]][]);
     const existingByPhone = new Map(existing.map((e) => [String(e.phone || '').replace(/\D/g, ''), e] as [string, (typeof existing)[number]]).filter(([k]) => !!k));
+    // BUG_509 — raw (non-Prisma) Employee columns for the update-mode diff
+    // (grade / sub department / skill — the columns Add Employee writes with
+    // raw SQL). Missing columns simply diff as blank.
+    type RawEmp = { id: string; grade: string | null; subDept: string | null; skill: string | null };
+    const rawById = new Map<string, RawEmp>();
+    if (mode === 'update' && existing.length) {
+      try {
+        const rawRows = await db.$queryRawUnsafe<RawEmp[]>(
+          `SELECT id, "grade", "subDept", "skill" FROM "Employee" WHERE id = ANY($1::text[])`,
+          existing.map((e) => e.id),
+        );
+        for (const r of rawRows || []) rawById.set(r.id, r);
+      } catch { /* raw columns may not exist yet — treated as blank */ }
+    }
     // BUG_428 — same-name (first + last, case-insensitive) index built from the
     // employee directory already loaded for the reporting-manager lookups
     const existingByName = new Map<string, { id: string; employeeId: string; firstName: string; lastName: string }[]>();
@@ -271,11 +350,19 @@ export async function POST(req: NextRequest) {
     const mgrById = new Map(refs.employees.map((e) => [e.id, `${e.firstName} ${e.lastName} (${e.employeeId})`]));
     const policyById = new Map(refs.leavePolicies.map((p) => [p.id, p.name]));
     const attById = new Map(refs.attendancePolicies.map((p) => [p.id, p.name]));
+    // Readable current values for the update-mode diff / unchanged check. The
+    // relation objects on the loaded record win over the ACTIVE master maps, so
+    // an employee sitting on an inactive / legacy master still compares as
+    // unchanged when the exported file names it (BUG_507).
     const DB_VALUE_OF: Record<string, (e: Record<string, unknown>) => string> = {
-      department: (e) => deptById.get(e.departmentId as string) || '',
-      designation: (e) => desigById.get(e.designationId as string) || '',
-      branch: (e) => branchById.get(e.branchId as string) || '',
-      manager: (e) => mgrById.get(e.reportingManagerId as string) || '',
+      department: (e) => (e.department as { name?: string } | null | undefined)?.name || deptById.get(e.departmentId as string) || '',
+      designation: (e) => (e.designation as { title?: string } | null | undefined)?.title || desigById.get(e.designationId as string) || '',
+      branch: (e) => (e.branch as { name?: string } | null | undefined)?.name || branchById.get(e.branchId as string) || '',
+      manager: (e) => {
+        const rm = e.reportingManager as { firstName?: string; lastName?: string; employeeId?: string } | null | undefined;
+        if (rm) return `${rm.firstName || ''} ${rm.lastName || ''} (${rm.employeeId || ''})`.trim();
+        return mgrById.get(e.reportingManagerId as string) || '';
+      },
       leavePolicy: (e) => policyById.get(e.leavePolicyId as string) || '',
       attendancePolicy: (e) => attById.get(e.attendancePolicyId as string) || '',
     };
@@ -300,6 +387,56 @@ export async function POST(req: NextRequest) {
       const changes: RowResult['changes'] = [];
       const nameStr = `${rec.firstName || ''} ${rec.lastName || ''}`.trim() || `Row ${row}`;
 
+      // BUG_395 — "Auto" / "Automatic" / "System generated" in the Employee ID
+      // cell means exactly the same as blank: the Settings series assigns the
+      // next code (new mode). Only a real typed ID is format-checked.
+      const empIdRaw = normalizeEmployeeIdCell(rec.employeeId);
+      // BUG_507 — update mode matches by Employee ID; the record is known BEFORE
+      // the field loop so values that are UNCHANGED against the DB record skip
+      // every check (a file exported from the system re-uploads without errors;
+      // only the columns HR really changed are validated).
+      const updHit = mode === 'update' ? (existingById.get(empIdRaw) || null) : null;
+      const updRaw = updHit ? (rawById.get(updHit.id) || null) : null;
+      const sameAsDb = (key: string, v: string): boolean => {
+        if (!updHit) return false;
+        const map = FIELD_TO_DB[key];
+        if (!map) return false;
+        const ex = updHit as unknown as Record<string, unknown>;
+        if (map.reference && DB_VALUE_OF[map.reference]) {
+          const oldReadable = DB_VALUE_OF[map.reference](ex);
+          // the exported text itself (e.g. "Name (EMP-ID)") equal to the current
+          // readable value — unchanged even when that master is inactive today
+          if (normFull(oldReadable) === normFull(v)) return true;
+          let newVal = v;
+          const refMap = REF_LISTS[map.reference];
+          if (refMap) {
+            const hit = matchRef(refMap, v);
+            if (!hit) return false;
+            newVal = hit.name;
+          } else if (map.reference === 'manager') {
+            const ref = resolveEmployeeRef(v, refs);
+            if (!ref.id) return false;
+            newVal = mgrById.get(ref.id) || v;
+          }
+          return normFull(oldReadable) === normFull(newVal);
+        }
+        if (map.raw) return normFull(String(updRaw?.[map.raw] ?? '')) === normFull(v);
+        if (!map.col) return false;
+        const oldVal = ex[map.col];
+        if (map.date) {
+          const dNew = parseImportDate(v);
+          const dOld = oldVal ? new Date(oldVal as string | Date) : null;
+          return !!(dNew instanceof Date && dOld
+            && dNew.getUTCFullYear() === dOld.getFullYear() && dNew.getUTCMonth() === dOld.getMonth() && dNew.getUTCDate() === dOld.getDate());
+        }
+        let nv = v;
+        if (map.digitsOnly) nv = nv.replace(/\D/g, '');
+        if (map.upper) nv = nv.toUpperCase();
+        if (map.number) return Number(oldVal ?? NaN) === Number(nv);
+        if (key === 'employeeType') return normFull(String(oldVal ?? '')) === normFull(employeeTypeToDb(nv));
+        return normFull(oldVal == null ? '' : String(oldVal)) === normFull(nv);
+      };
+
       // ── Mandatory + format + conditional checks ──
       for (const f of flatFields) {
         const v = String(rec[f.key] ?? '').trim();
@@ -315,17 +452,19 @@ export async function POST(req: NextRequest) {
         if (mode === 'update') {
           // BUG_507 — UPDATE MODE: a blank cell means "keep the current value",
           // so no mandatory / conditional-mandatory error is raised for blanks
-          // and only PROVIDED values are format / master-checked below.
+          // and only PROVIDED, CHANGED values are format / master-checked below.
           // Employee ID is not a data field here — it is the match key handled
           // by the update-matching block below (blank → error, present →
           // accepted as-is, never run through the series-format regex so
           // legacy IDs from the export re-import cleanly).
           if (isBlank || f.key === 'employeeId') continue;
+          if (sameAsDb(f.key, v)) continue;
         } else {
-          // Employee ID may be left blank — the server auto-generates it from
-          // the Settings series (Add Employee behaviour). Never a mandatory
-          // error; format is still checked when a value IS provided.
-          if (f.key === 'employeeId' && isBlank) continue;
+          // Employee ID may be left blank (or "Auto", BUG_395) — the server
+          // auto-generates it from the Settings series (Add Employee
+          // behaviour). Never a mandatory error; the format is checked only
+          // when a real ID is typed (BUG_507 — relaxed for legacy formats).
+          if (f.key === 'employeeId' && !empIdRaw) continue;
           if (f.req && !f.cond && isBlank) {
             if (owner !== 'hr') continue;
             issues.push({
@@ -412,8 +551,9 @@ export async function POST(req: NextRequest) {
               });
             }
           } else {
-            // static master — fuzzy match against the list sent by the schema
-            const opts = (body.masters?.[f.src] || []) as string[];
+            // static / configuration master — live Employee Configuration names
+            // + the list sent by the schema (BUG_399)
+            const opts = staticOptions(f.src);
             if (opts.length) {
               const hit = opts.find((o) => normFull(o) === normFull(v));
               if (!hit) {
@@ -440,6 +580,22 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // ── BUG_395/399 — Employee ID policy from Employee Settings (new mode) ──
+      // A blank cell auto-generates only while Bulk Operations → "Auto-generate
+      // employee codes for blank rows" is ON (an error when OFF). A TYPED id is
+      // only an ERROR when malformed (format check in the loop above); when
+      // Employee Code does not allow manual IDs it is reported as a WARNING so
+      // HR sees the setting without losing the row.
+      if (mode === 'new') {
+        const idTypeKey = employeeTypeToDb(String(rec.employmentType || rec.employeeType || '')) || null;
+        if (!empIdRaw) {
+          if (!autoCodes) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Error', value: String(rec.employeeId || ''), error: AUTO_CODES_OFF_ERROR, fix: AUTO_CODES_OFF_FIX });
+        } else if (FORMAT.empid.re.test(empIdRaw)) {
+          const notice = manualEmployeeIdNotice(empRules?.employeeCode?.manual !== false, pickSeries(seriesRows, idTypeKey), empIdRaw);
+          if (notice) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Warning', value: empIdRaw, error: notice, fix: MANUAL_ID_FIX });
+        }
+      }
+
       // ── Employment Information relationships ──
       const deptVal = String(rec.department || '').trim();
       const desigVal = String(rec.designation || '').trim();
@@ -448,8 +604,15 @@ export async function POST(req: NextRequest) {
         const dept = matchRef(MASTER_OF.departments, deptVal);
         resolvedDeptId = dept?.id || null;
       }
-      if (desigVal && resolvedDeptId) {
-        const desig = refs.designations.find((d) => normFull(d.title) === normFull(desigVal));
+      // BUG_507 — in update mode the relationship is checked only when the
+      // Department or the Designation really changed; the pair the employee
+      // already has (whatever the master data says today) re-uploads unchanged.
+      const desigChanged = mode === 'new' || !sameAsDb('designation', desigVal) || !sameAsDb('department', deptVal);
+      if (desigVal && resolvedDeptId && desigChanged) {
+        // prefer the designation under the chosen department (the same title may
+        // exist under several departments)
+        const desig = refs.designations.find((d) => d.departmentId === resolvedDeptId && normFull(d.title) === normFull(desigVal))
+          || refs.designations.find((d) => normFull(d.title) === normFull(desigVal));
         if (desig && desig.departmentId !== resolvedDeptId) {
           issues.push({
             field: 'Designation', type: 'Relationship', sev: 'Error', value: desigVal,
@@ -471,7 +634,7 @@ export async function POST(req: NextRequest) {
       }
 
       // ── Duplicates / update matching ──
-      const empIdRaw = String(rec.employeeId || '').trim();
+      // (empIdRaw was normalised above — "Auto" counts as blank, BUG_395)
       const officialEmail = String(rec.officialEmail || '').trim().toLowerCase();
       const personalEmail = String(rec.personalEmail || '').trim().toLowerCase();
       // BUG_456 — mobile is compared on digits only (same normalisation as the
@@ -579,14 +742,26 @@ export async function POST(req: NextRequest) {
       // ── Update mode: compute old → new changes ──
       if (mode === 'update' && dbHit) {
         const ex = dbHit as unknown as Record<string, unknown>;
+        const rawRow = rawById.get(String(ex.id)) || null;
         for (const [key, map] of Object.entries(FIELD_TO_DB)) {
-          if (!map.col) continue;
+          if (!map.col && !map.raw) continue;
           const f = byKey.get(key);
           if (!f) continue;
           const rawVal = String(rec[key] ?? '').trim();
           const mapped = key === 'employeeId' ? false : true; // never "change" the identifier itself
           if (!mapped) continue;
           let newVal = rawVal;
+          // BUG_509 — raw columns (grade / sub department / skill): blank keeps
+          // the current value, a new value is diffed like any direct column
+          if (map.raw) {
+            if (!newVal && !clearBlanks) continue;
+            const oldRaw = String(rawRow?.[map.raw] ?? '');
+            if (normFull(oldRaw) !== normFull(newVal)) {
+              changes.push({ key, label: f.label, section: f.section || '', old: oldRaw, nu: newVal === '' ? '(cleared)' : newVal, sensitive: SENSITIVE_KEYS.has(key) });
+            }
+            continue;
+          }
+          if (!map.col) continue;
           if (map.reference && DB_VALUE_OF[map.reference]) {
             // reference fields compare against the readable DB value
             if (!newVal) continue;
@@ -630,8 +805,11 @@ export async function POST(req: NextRequest) {
           }
           const oldStr = oldVal == null ? '' : String(oldVal);
           if (newVal === '' && !clearBlanks) continue;
-          if (normFull(oldStr) !== normFull(newVal)) {
-            changes.push({ key, label: f.label, section: f.section || '', old: oldStr, nu: newVal === '' ? '(cleared)' : newVal, sensitive: SENSITIVE_KEYS.has(key) });
+          // BUG_507 — the export writes the dropdown label ("Full-time") while
+          // the column stores the DB value ("full_time"): compare like for like
+          const compareNew = key === 'employeeType' ? employeeTypeToDb(newVal) : newVal;
+          if (normFull(oldStr) !== normFull(compareNew)) {
+            changes.push({ key, label: f.label, section: f.section || '', old: key === 'employeeType' ? employeeTypeToLabel(oldStr) : oldStr, nu: newVal === '' ? '(cleared)' : newVal, sensitive: SENSITIVE_KEYS.has(key) });
           }
         }
         if (!changes.length) sum.unchanged++;

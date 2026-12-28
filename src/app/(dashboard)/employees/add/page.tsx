@@ -5,7 +5,7 @@ import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field,
   Grid, Modal, ProfileAvatar, toast, LockedInput,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
-  useCompanyInfo, useRoles, useLeavePolicies, useShifts,
+  useCompanyInfo, useLeavePolicies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
   useDesignationsByDepartment, useEmployeeMasters, usePlants, apiUrl,
 } from '@/components/emp-ui';
@@ -19,7 +19,15 @@ import '../emp-styles.css';
 import { EMPLOYMENT_TYPE_OPTIONS, seriesAppliesToAll, seriesAppliesToTypes } from '@/lib/employee-module-rules';
 // BUG_401 — the preview modal renders the SAME model the server emails.
 import { buildInvitationEmailPreview } from '@/lib/invitation-email';
+// BUG_554 — PF Member ID preview from the selected plant's PF sub code (pure
+// helpers shared with POST /api/employees, which issues the real number).
+import { composePfMemberId } from '@/lib/employee-id-format';
 import { profileCompletionDueDate, PROFILE_COMPLETION_DUE_OPTIONS } from '@/lib/employee-creation-prefs';
+// BUG_318 (CTC capture at Add Employee) — the Annual CTC breakdown is derived
+// with the shared compensation lib's default structure (Basic / HRA /
+// Employer PF / Special allowance) so the form and the compensation API agree,
+// and ₹ formatting matches the rest of the product (Transfer / Promotion).
+import { defaultComponentsFromCtc, formatInrCtc } from '@/lib/employee-compensation';
 // Company Mapping — the Company field is AUTO-BOUND to the header
 // CompanySwitcher (companyContextStore hydrated from /api/me/context): it
 // mirrors whatever the switcher currently shows, and the shown company is
@@ -29,15 +37,10 @@ import { useCompanyContextStore } from '@/store/companyContextStore';
 import { useAuthStore } from '@/store/authStore';
 
 // ─── Constants ───
-// BUG-19: Added 'Probation' employment type
 const EMP_TYPES: string[] = EMPLOYMENT_TYPE_OPTIONS.filter(t => t !== 'All employees');
-const SUB_TYPES: Record<string, string[]> = {
-  Permanent: ['Employee', 'Worker'],
-  Probation: ['Employee', 'Worker'], // BUG-19: Probation sub-types
-  'Part-time': ['Employee', 'Worker'],
-  Contract: ['Employee', 'Apprentice', 'Worker', 'Trainee'], Casual: ['Worker'], Apprentice: ['Apprentice'],
-  Trainee: ['Graduate Trainee', 'Diploma Trainee', 'ITI Trainee'], Intern: ['Intern'], Consultant: ['Consultant'],
-};
+// BUG_547 — the old hard-coded SUB_TYPES map is gone: Employee Sub Type comes
+// from the Company > Masters > Employee Sub Types master (filtered by the
+// selected Employee Type) — see subTypeOptions below.
 // Grades no longer hardcoded — they are derived from the designations the
 // Company module returns (same derivation as Company → Grades: level ≤ 1 →
 // E1 Junior, 2 → E2 Mid, 3 → E3 Senior, ≥ 4 → M1 Manager).
@@ -96,7 +99,7 @@ type SectionCfg = Record<string, unknown>;
 type SeriesInfo = { id?: string; name: string; prefix?: string | null; separator?: string | null; digits?: number | null; suffix?: string | null; startNumber?: number | null; lastIssuedNumber?: number | null; lastIssuedCode?: string | null; includeDepartmentCode?: boolean | null; appliesTo?: string | null; isActive?: boolean | null };
 type ModuleConfig = { sections?: Record<string, SectionCfg | undefined>; series?: SeriesInfo[]; departments?: { name: string; code?: string | null }[] };
 type NoticeRowInfo = { type?: string; noticeAfter?: number; noticeInProbation?: number; probationMonths?: number };
-type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; invitation: { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; emailError?: string } | null; message: string | null };
+type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; invitation: { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; emailError?: string; status?: string } | null; message: string | null; invitationFailed?: boolean; invitationError?: string };
 // BUG_503 — one row of the Drafts list (GET /api/employees/drafts).
 type DraftRow = { id: string; name: string; createdBy?: string; createdByName?: string; createdAt?: string; updatedAt?: string };
 // Bug sheet: no dummy/hardcoded defaults for values that come from the
@@ -117,6 +120,12 @@ const INIT: FormState = {
   // switcher context at save time and sent as payload.companyId.
   mgr: '', branch: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
+  // BUG_318 (CTC capture at Add Employee) — the Annual CTC (₹ / year) entered
+  // in the Employment Information card (optional but recommended). Sent as
+  // `ctc` (+ `ctcComponents`) and persisted through upsertCompensation
+  // (source 'add_employee') right after the employee row is created. Being an
+  // INIT key it flows into Save Draft payloads and back on Resume.
+  ctc: '',
   contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '',
   punch: true, transport: '', bus: false, pickup: '', stay: false, qtr: '', room: '', entry: '', exit: '',
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
@@ -125,6 +134,9 @@ const INIT: FormState = {
   salaryCalc: true, currency: 'INR', payMode: 'Bank Transfer',
   pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '',
   role: '', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
+  // BUG_505 — typed only when Settings → Login Credentials → Initial password is
+  // "HR sets manually" (then it is mandatory for Send now / Schedule).
+  tempPassword: '',
   leave: '', attendance: '', shift: '', holiday: '',
   assets: ['Laptop', 'ID & Access card'],
   idMode: 'auto', manualId: '', idReason: '',
@@ -132,9 +144,10 @@ const INIT: FormState = {
 };
 
 // BUG-04/BUG-05: Sub Department, Plant, and Posting At are now OPTIONAL
-// Bug sheet issue 4: Employee Role is mandatory — it must come from the
-// tenant-configured roles (Tenant Management), never a dummy default.
-const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'grade', 'skill', 'role'];
+// Bug sheet issue 4: Employee Role is mandatory — it comes from the
+// tenant-configured roles (Company > Masters > Roles), never a dummy default.
+// BUG_456 — Mobile number is mandatory (10 digits, unique in the tenant).
+const REQ_KEYS = ['salutation', 'first', 'last', 'email', 'mobile', 'doj', 'type', 'subType', 'dept', 'desig', 'mgr', 'branch', 'grade', 'skill', 'role'];
 
 // ESS plan: what the employee fills based on type + branch
 // (fallback until Settings > Invite loads — names follow the redesigned
@@ -182,6 +195,8 @@ export default function AddEmployeePage() {
   const [preview, setPreview] = useState(false);
   const [done, setDone] = useState<DoneState | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // BUG_483/400 — the success modal's Resend (New Joiners invite flow) guard
+  const [resending, setResending] = useState(false);
   // BUG_503 — Save Draft persists to /api/employees/drafts (Setting-table
   // backed). draftId tracks the draft being edited (null = new draft); the
   // Drafts panel below lists every saved draft for the tenant.
@@ -227,6 +242,24 @@ export default function AddEmployeePage() {
     setF(s => (s.idMode === 'manual' ? { ...s, idMode: 'auto' } : s));
   }
 
+  // BUG_505 — Settings → Invite → "Invite mode" is read at run time: 'Auto'
+  // keeps the default "Send now"; 'Manual' / 'Off' default the Send Invitation
+  // radio to "Don't send yet" (HR can still pick Send now — an explicit choice
+  // always wins). Applied once when the settings resolve, never after HR
+  // touched the radio or resumed a draft.
+  const [inviteTouched, setInviteTouched] = useState(false);
+  const [inviteModeSeen, setInviteModeSeen] = useState<string | null>(null);
+  const inviteMode = inviteCfg ? String(inviteCfg.mode || 'Auto') : null;
+  if (inviteMode && inviteModeSeen !== inviteMode) {
+    setInviteModeSeen(inviteMode);
+    if (inviteMode !== 'Auto' && !inviteTouched && f.invite === 'now') setF(s => (s.invite === 'now' ? { ...s, invite: 'later' } : s));
+  }
+  // BUG_505 — "Auto-create login for every employee" (Settings → Login
+  // Credentials): when ON (default) the POST creates the login account even for
+  // "Don't send yet" (no email); when OFF nothing is created until an invite or
+  // a password assignment is made.
+  const autoCreateLogin = loginCfg ? (loginCfg as Record<string, unknown>).autoCreate !== false : true;
+
   const { departments: deptNames, branches: branchNames, designations: desigNames } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const leavePolicies = useLeavePolicies();
@@ -236,9 +269,103 @@ export default function AddEmployeePage() {
   const vendors = useVendors();
   const subDeptOptions = useSubDepartments(f.dept, deptObjs);
   const desigOptions = useDesignationsByDepartment(f.dept, deptObjs, desigObjs);
-  const { managers, employees: existingEmployees } = useEmployeeOptions();
+  const { employees: existingEmployees } = useEmployeeOptions();
   const { companyName } = useCompanyInfo();
-  const { roles, loading: rolesLoading } = useRoles();
+
+  // ─── BUG_465 — Reporting Manager candidates ───
+  // The old hook derived "managers" from the first page (100 rows) of the
+  // employee list and only from management designees, so the dropdown could come
+  // up empty — its placeholder was then offered as a selectable option and counted
+  // as "filled". The list now comes from a dedicated read endpoint (every current
+  // employee, "Name · EMP-001" labels the POST resolves by code) and the field is
+  // validated as empty until a REAL manager is picked.
+  type ManagerOption = { id: string; employeeId: string; label: string; name: string; department?: string; designation?: string };
+  const [managerOptions, setManagerOptions] = useState<ManagerOption[]>([]);
+  const [managersLoaded, setManagersLoaded] = useState(false);
+  // Bumped after a successful save so a freshly created joiner shows up as a
+  // candidate for the next "Save & Add Another".
+  const [managerRefreshKey, setManagerRefreshKey] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl('/api/employees/settings-config?managers=1'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { if (!cancelled) setManagerOptions(Array.isArray(d?.managers) ? d.managers : []); })
+      .catch(() => { if (!cancelled) setManagerOptions([]); })
+      .finally(() => { if (!cancelled) setManagersLoaded(true); });
+    return () => { cancelled = true; };
+  }, [managerRefreshKey]);
+  // BUG_465 — the placeholder text is never a value: a stale draft carrying it
+  // is treated as empty.
+  const mgrValue = f.mgr === 'Select from employee list' ? '' : f.mgr;
+  const mgrOptions = useMemo(() => {
+    const opts = managerOptions.map(m => m.label);
+    if (mgrValue && !opts.includes(mgrValue)) opts.unshift(mgrValue);
+    return opts;
+  }, [managerOptions, mgrValue]);
+
+  // ─── BUG_550 — Employee Role from the tenant's RBAC roles ───
+  // Company > Masters > Roles is backed by the RBAC Role table; the dropdown
+  // lists its ACTIVE roles through GET /api/rbac/roles?activeOnly=1 (never the
+  // seeded system-role list of the old hook). The chosen role KEY is what the
+  // POST saves on the employee's prefs and resolves onto the User account
+  // (resolveEmployeeRole step 1 = exact key), so the selection really controls
+  // access. super_admin is never handed out from Add Employee.
+  type RoleOption = { key: string; name: string; description?: string | null };
+  const [roleOptions, setRoleOptions] = useState<RoleOption[]>([]);
+  const [rolesLoading, setRolesLoading] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setRolesLoading(true);
+    fetch(apiUrl('/api/rbac/roles?activeOnly=1'), { headers: getAuthHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (cancelled) return;
+        const raw: Array<Record<string, unknown>> = Array.isArray(d?.items) ? d.items : Array.isArray(d?.roles) ? d.roles : [];
+        const list = raw
+          .filter(r => !!r && !!r.key && !!r.name)
+          .filter(r => r.status == null || r.isActive === true || String(r.status).toLowerCase() === 'active')
+          .filter(r => String(r.key).toLowerCase() !== 'super_admin');
+        setRoleOptions(list.map(r => ({ key: String(r.key), name: String(r.name), description: r.description == null ? null : String(r.description) })));
+      })
+      .catch(() => { if (!cancelled) setRoleOptions([]); })
+      .finally(() => { if (!cancelled) setRolesLoading(false); });
+    return () => { cancelled = true; };
+  }, []);
+  // The current value stays selectable when it is not among the loaded roles
+  // (older drafts saved a role NAME) so it remains visible and still resolves
+  // server-side by name.
+  const roleSelectOptions = useMemo(() => {
+    const opts = roleOptions.map(r => ({ value: r.key, label: r.name }));
+    if (f.role && !opts.some(o => o.value === f.role)) opts.unshift({ value: f.role, label: f.role });
+    return opts;
+  }, [roleOptions, f.role]);
+
+  // ─── BUG_548 — "Enable sub departments" (Company > Settings) ───
+  // When the setting is OFF the Sub Department field is not offered at all.
+  const [subDeptsEnabled, setSubDeptsEnabled] = useState(true);
+  useEffect(() => {
+    fetch(apiUrl('/api/company-settings'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { if (d?.settings && d.settings.enableSubDepartments === false) setSubDeptsEnabled(false); })
+      .catch(() => { /* default stays enabled */ });
+  }, []);
+
+  // ─── BUG_554 — plants (Company > Plants) drive the PF Number field ───
+  // PF Number is generated from the plant's PF sub code, so the field only
+  // appears when the tenant has plants; the sub code of the selected plant is
+  // what the number is built from.
+  const [plantPfSubCode, setPlantPfSubCode] = useState<Record<string, string | null>>({});
+  useEffect(() => {
+    fetch(apiUrl('/api/plants?limit=500'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        const list: Array<Record<string, unknown>> = Array.isArray(d?.plants) ? d.plants : [];
+        const map: Record<string, string | null> = {};
+        for (const p of list) if (p.name) map[String(p.name)] = p.pfSubCode != null ? String(p.pfSubCode) : null;
+        setPlantPfSubCode(map);
+      })
+      .catch(() => { /* hint only */ });
+  }, []);
 
   // ─── Company Mapping — AUTO-BOUND to the header CompanySwitcher ───
   // The field mirrors EXACTLY what the switcher button renders
@@ -267,7 +394,36 @@ export default function AddEmployeePage() {
   // /api/plants; the hardcoded dummy lists (COST_CENTRES, CONTRACTORS,
   // 'Plant 1 — …', 'INR — Indian Rupee') are removed. ───
   const employmentTypeMaster = useEmployeeMasters('employment_type');
-  const subTypeMaster = useEmployeeMasters('employee_sub_type');
+  // BUG_547 — Employee Sub Types are read directly from the Company master
+  // (/api/employee-masters?type=employee-sub-types) so the parent Employee
+  // Type is picked from BOTH shapes the API carries: the master page writes
+  // `extra` ("Employee Type Name" column), the typed API exposes
+  // `employeeType`. Only ACTIVE rows are offered. The shared hook drops both
+  // fields, hence the local read.
+  type SubTypeItem = { id: string; name: string; code: string | null; parent: string | null };
+  const [subTypeMaster, setSubTypeMaster] = useState<{ items: SubTypeItem[]; loaded: boolean }>({ items: [], loaded: false });
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl('/api/employee-masters?type=employee-sub-types&limit=500'), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled) return;
+        const list: Array<Record<string, unknown>> = Array.isArray(d?.items) ? d.items : [];
+        setSubTypeMaster({
+          loaded: true,
+          items: list
+            .filter(x => !!x?.name && (x.status == null || String(x.status).toLowerCase() === 'active'))
+            .map(x => ({
+              id: String(x.id ?? ''),
+              name: String(x.name),
+              code: x.code != null ? String(x.code) : null,
+              parent: String(x.employeeType ?? x.extra ?? '').trim() || null,
+            })),
+        });
+      })
+      .catch(() => { if (!cancelled) setSubTypeMaster({ items: [], loaded: true }); });
+    return () => { cancelled = true; };
+  }, []);
   const subDeptMaster = useEmployeeMasters('sub_department');
   const contractorMaster = useEmployeeMasters('contractor');
   const costCentreMaster = useEmployeeMasters('cost_center');
@@ -284,30 +440,51 @@ export default function AddEmployeePage() {
     return opts;
   }, [employmentTypeMaster.names, f.type]);
 
-  // Employee Sub Type — master items whose `extra` matches the selected
-  // employment type label (case-insensitive contains); falls back to the
-  // static SUB_TYPES map when the master is empty or nothing matches.
+  // ─── BUG_547 — Employee Sub Type from the Company master ───
+  // Lists the ACTIVE sub types (EmployeeMasterItem type 'employee_sub_type') whose
+  // parent Employee Type (stored in `extra` — the "Employee Type Name" column on
+  // Company > Masters > Employee Sub Types) matches the type selected above. The
+  // match is tried against the displayed master name, the canonical value and the
+  // series label so every spelling of a type resolves. No hard-coded fallback:
+  // when nothing matches the hint says so and HR adds sub types in the master.
+  const selectedTypeLabel = useMemo(
+    () => empTypeOptions.find(o => o.value === f.type)?.label || f.type,
+    [empTypeOptions, f.type],
+  );
   const subTypeOptions = useMemo(() => {
-    let opts: string[] = [];
-    if (subTypeMaster.items.length) {
-      const label = employmentTypeLabel(f.type).toLowerCase();
-      opts = subTypeMaster.items
-        .filter(it => !f.type || (!!it.extra && it.extra.toLowerCase().includes(label)))
-        .map(it => it.name);
-    }
-    if (!opts.length) opts = SUB_TYPES[f.type] || [];
-    if (f.subType && !opts.includes(f.subType)) opts = [f.subType, ...opts];
+    const norm = (v: string) => v.toLowerCase().replace(/[\s_-]+/g, '');
+    // The parent may be stored as the Employee Type NAME, CODE or ID — accept all.
+    const parentRefs = employmentTypeMaster.items
+      .filter(it => it.name === selectedTypeLabel)
+      .flatMap(it => [it.name, it.code || '', it.id || '']);
+    const wanted = Array.from(new Set([selectedTypeLabel, f.type, employmentTypeLabel(f.type), ...parentRefs].map(norm).filter(Boolean)));
+    const opts = subTypeMaster.items
+      .filter(it => !!f.type && !!it.parent && wanted.includes(norm(it.parent)))
+      .map(it => it.name);
+    // Only the current selection stays selectable across a type change when it
+    // is one of the master's names (never a value from outside the master).
+    if (f.subType && !opts.includes(f.subType) && subTypeMaster.items.some(it => it.name === f.subType)) opts.unshift(f.subType);
     return opts;
-  }, [subTypeMaster.items, f.type, f.subType]);
+  }, [subTypeMaster.items, employmentTypeMaster.items, selectedTypeLabel, f.type, f.subType]);
 
-  // Sub Department — union of the selected department's children
-  // (useSubDepartments) and the sub_department master; the 'General' dummy
-  // fallback is gone, a blank option remains.
+  // ─── BUG_548 — Sub Department for the selected department ───
+  // All ACTIVE sub departments of the selected department: the department's
+  // child departments (parentDepartmentId) plus the sub_department master rows
+  // whose "Department Name" (extra) is the selected department. The old union
+  // listed every master row regardless of department and padded a 'General'
+  // dummy — neither happens now. The chosen value is saved by the POST API
+  // (body.subDepartment → Employee.subDept).
   const subDeptUnion = useMemo(() => {
-    const merged = [...subDeptOptions];
-    for (const n of subDeptMaster.names) if (!merged.includes(n)) merged.push(n);
+    const masterForDept = subDeptMaster.items
+      .filter(it => !!f.dept && !!it.extra && it.extra.trim().toLowerCase() === f.dept.trim().toLowerCase())
+      .map(it => it.name);
+    const children = subDeptOptions.filter(n => n !== 'General' || masterForDept.includes('General'));
+    const merged = Array.from(new Set([...children, ...masterForDept]));
     return merged;
-  }, [subDeptOptions, subDeptMaster.names]);
+  }, [subDeptOptions, subDeptMaster.items, f.dept]);
+  // A sub department belongs to exactly one department, so changing the
+  // department clears the pick (set('dept') below) and the DD only ever offers
+  // this department's own sub departments.
 
   // Contractor — contractor master first, vendor list as fallback.
   const contractorOptions = useMemo(() => {
@@ -449,16 +626,38 @@ export default function AddEmployeePage() {
   const esiHasNonDigits = esiRaw.length > 0 && esiDigits.length !== esiRaw.length;
   const esiInvalid = esiTooLong || esiHasNonDigits;
 
+  // ─── BUG_318 (CTC capture at Add Employee) — Annual CTC parsing/validation.
+  // Optional but recommended: QA's report is that CTC was NOWHERE capturable,
+  // so the Transfer / Promotion pages showed ₹0. Employee Configuration →
+  // Profile Fields has no CTC/Salary entry that could mandate it, so — like
+  // the other unsettable-at-creation optional fields — it never joins the
+  // mandatory counter; an INVALID non-empty entry (not a positive number)
+  // blocks the save with an inline error. Commas / ₹ pasted in are tolerated.
+  // The breakdown is the auto-derived default structure from the shared lib
+  // (defaultComponentsFromCtc), so it always sums to the total — exactly what
+  // the compensation API validates.
+  const [showCtcBreak, setShowCtcBreak] = useState(false);
+  const ctcRaw = String(f.ctc || '').trim();
+  const ctcNum = Number(ctcRaw.replace(/[\s,₹]/g, ''));
+  const ctcInvalid = ctcRaw !== '' && (!Number.isFinite(ctcNum) || ctcNum <= 0);
+  const ctcComponents = useMemo(
+    () => (Number.isFinite(ctcNum) && ctcNum > 0 ? defaultComponentsFromCtc(ctcNum) : null),
+    [ctcNum],
+  );
+
   // BUG_456 — inline server-side error (duplicate mobile number / same-name
   // employee). Shown next to the field it concerns, not only as a toast.
   const [apiError, setApiError] = useState<string | null>(null);
   const set = (k: string) => (v: unknown) => {
     // any edit clears the inline server error
     if (apiError) setApiError(null);
+    // BUG_505 — an explicit Send Invitation pick must never be overridden by
+    // the Invite-mode default applied when the settings resolve.
+    if (k === 'invite') setInviteTouched(true);
     setF(s => ({
       ...s,
       [k]: v,
-      ...(k === 'dept' ? { desig: '' } : {}), // BUG-04: don't clear subDept, just reset designation
+      ...(k === 'dept' ? { desig: '', subDept: '' } : {}), // BUG-04/548: sub departments belong to one department — reset with it
       ...(k === 'type' ? { subType: '', contractor: '', contractStart: '', contractEnd: '' } : {}),
     }));
   };
@@ -470,18 +669,28 @@ export default function AddEmployeePage() {
   // "Mobile number already exists" / same-name duplicate responses.
   const mobileDigits = String(f.mobile || '').replace(/\D/g, '');
   const mobileLenErr = mobileDigits.length > 0 && mobileDigits.length !== 10;
+  // BUG_456 — the mobile number is MANDATORY (always, not only for SMS invites):
+  // 10 digits, unique in the tenant (the POST API enforces the same rule).
+  const mobileMissing = mobileDigits.length === 0;
   const mobileApiError = apiError && /mobile|phone/i.test(apiError) ? apiError : null;
-  const mobileInvalid = mobileLenErr || !!mobileApiError;
-  // BUG_346: mobile becomes mandatory when SMS / WhatsApp delivery is enabled
-  // in Settings > Login Credentials.
-  const RK = useMemo(() => (mobileInviteOn ? [...REQ_KEYS, 'mobile'] : REQ_KEYS), [mobileInviteOn]);
-  const missing = RK.filter(k => !String(f[k] || '').trim());
-  const bad = (k: string) => tried && !String(f[k] || '').trim();
+  const mobileInvalid = mobileMissing || mobileLenErr || !!mobileApiError;
+  // BUG_465 — "mgr" is validated through mgrValue so the placeholder text can
+  // never satisfy the mandatory counter; every other key is read from the form.
+  const reqValue = (k: string) => (k === 'mgr' ? mgrValue : String(f[k] || '')).trim();
+  const RK = REQ_KEYS;
+  const missing = RK.filter(k => !reqValue(k));
+  const bad = (k: string) => tried && !reqValue(k);
   const filled = RK.length - missing.length;
   // BUG_500 — inline validation: the company email is required when the
   // credentials go to the company email (blocks submit together with `valid`).
   const companyEmailMissing = f.loginEmailChoice === 'company' && !String(f.companyEmail || '').trim();
-  const valid = !missing.length && emailFmt && !mobileLenErr && !companyEmailMissing;
+  // BUG_505 — Settings → Login Credentials → Initial password "HR sets manually":
+  // HR must type the temporary password before Send now / Schedule can proceed.
+  const hrManualPassword = String(loginCfg?.initialPassword || '').toLowerCase().includes('manual');
+  const tempPasswordRequired = hrManualPassword && f.invite !== 'later';
+  const tempPasswordMissing = tempPasswordRequired && !String(f.tempPassword || '').trim();
+  // BUG_318 — an invalid (non-positive / non-numeric) Annual CTC blocks the save.
+  const valid = !missing.length && emailFmt && !mobileLenErr && !mobileMissing && !companyEmailMissing && !tempPasswordMissing && !ctcInvalid;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -493,7 +702,7 @@ export default function AddEmployeePage() {
   const essNotRequested = inviteCfg
     ? ['Personal', 'Address', 'Bank', 'Emergency', 'Health', 'Family', 'Nominees', 'Statutory', 'Overseas', 'Experience', 'Documents'].filter(s => !inviteSections.includes(s))
     : [];
-  const mgrName = f.mgr ? f.mgr.split(' · ')[0] : '—';
+  const mgrName = mgrValue ? mgrValue.split(' · ')[0] : '—';
   const name = `${f.first || 'First'} ${f.last || 'Last'}`;
 
   // ─── Employee ID preview — acts EXACTLY like the settings-defined series ───
@@ -576,17 +785,59 @@ export default function AddEmployeePage() {
     return code;
   }, [f.idMode, f.manualId, f.type, f.dept, matchedSeries, idDeptCode, idIssuedCodes]);
 
-  // Hints: what the series continues from + the last few codes it issued.
+  // ─── BUG_466 / BUG_435 / BUG_497 — the preview IS the server's generator ───
+  // GET /api/employee-module/series/preview (read-only peekEmployeeCode) picks the
+  // series for the selected Employment Type exactly like POST /api/employees does
+  // at save time and continues past the highest code ANY existing employee holds.
+  // The client-side estimate above only saw the first page of the employee list,
+  // so it promised TECH-003 while the server assigned TECH-078. It now serves
+  // only as a fallback while the server answer loads.
+  const deptObjForPreview = deptObjs.find(d => d.name === f.dept);
+  const [serverPreview, setServerPreview] = useState<{ code: string; seriesName: string | null; lastIssuedCodes?: string[] } | null>(null);
+  const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+  // Hints: what the series continues from + the last few codes it issued
+  // (the server answer lists the newest issued codes of the matched series).
   const idFollowHint = useMemo(() => {
+    if (serverPreview?.lastIssuedCodes?.length) return `Following: ${serverPreview.lastIssuedCodes.slice(-3).join(', ')}`;
     if (idIssuedCodes.length) return `Following: ${idIssuedCodes.slice(-3).join(', ')}`;
     if (matchedSeries?.lastIssuedCode) return `Continues after the last issued code (${matchedSeries.lastIssuedCode})`;
     return '';
-  }, [idIssuedCodes, matchedSeries]);
+  }, [serverPreview, idIssuedCodes, matchedSeries]);
+  const previewReady = !!f.type && (!matchedSeries?.includeDepartmentCode || !!deptObjForPreview);
+  useEffect(() => {
+    if (f.idMode !== 'auto' || !cfgLoaded || !matchedSeries || !previewReady) { setServerPreview(null); return; }
+    let cancelled = false;
+    const qs = new URLSearchParams({ employmentType: f.type, ...(deptObjForPreview?.id ? { departmentId: deptObjForPreview.id } : {}) });
+    fetch(apiUrl(`/api/employee-module/series/preview?${qs.toString()}`), { headers: getAuthHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (cancelled) return;
+        if (d && typeof d.code === 'string' && d.code) setServerPreview({ code: d.code, seriesName: d.seriesName || null, lastIssuedCodes: Array.isArray(d.lastIssuedCodes) ? d.lastIssuedCodes : [] });
+        else setServerPreview(null);
+      })
+      .catch(() => { if (!cancelled) setServerPreview(null); });
+    return () => { cancelled = true; };
+  }, [f.idMode, cfgLoaded, matchedSeries, previewReady, f.type, deptObjForPreview?.id, previewRefreshKey]);
+  // What the card / rail / email preview show: the server's answer in Auto mode,
+  // the client estimate while it loads, the typed ID in Manual mode.
+  const shownEmpId = f.idMode === 'manual' ? empId : (serverPreview?.code || empId);
 
   // App origin for the previewed links. Empty during SSR; the preview modal that
   // shows the links is closed on the server, so there is no hydration mismatch.
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
+  // BUG_501 — the preview's link validity mirrors the server rule: at most the
+  // temporary-password window (Settings → Login Credentials), else the Invite
+  // expiry days.
+  const previewValidityHours = (() => {
+    const m = String(loginCfg?.tempValidity || '').match(/(\d+)\s*(hour|day)/i);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    return m[2].toLowerCase() === 'day' ? n * 24 : n;
+  })();
+  const previewExpiryDays = previewValidityHours && previewValidityHours > 0
+    ? Math.max(1, Math.min(Number(inviteCfg?.expiryDays) || 7, Math.ceil(previewValidityHours / 24)))
+    : (Number(inviteCfg?.expiryDays) || 7);
   // BUG_401 — the invitation preview is the REAL template data: the same
   // model builder the server uses for the email (subject, greeting, intro,
   // credential rows, complete-by date from "Profile Completion Due", sections
@@ -595,22 +846,22 @@ export default function AddEmployeePage() {
     tenantName: companyName || '3Boxes HRMS',
     firstName: f.first || 'there',
     lastName: f.last || '',
-    employeeId: empId || 'Generated on save',
+    employeeId: shownEmpId || 'Generated on save', // BUG_466 — the server-previewed ID
     // BUG_500 — the preview mirrors the server username rule:
     // usernameFormat === 'Employee Code' → the current ID preview (or the
     // generated-on-send note when manual/blank); otherwise the login email
     // per the "Send credentials to" choice.
     username: String(loginCfg?.usernameFormat || '') === 'Employee Code'
-      ? (empId || 'Employee ID (generated on send)')
+      ? (shownEmpId || 'Employee ID (generated on send)')
       : (f.loginEmailChoice === 'company' ? (String(f.companyEmail || '').trim() || 'company email') : (f.email || 'personal email')),
     tempPassword: '•••••••• (generated on send)',
     onboardingLink: `${origin}/onboarding-portal?token=<secure token>`,
     loginUrl: `${origin}/login`,
-    credentialExpiryDays: Number(inviteCfg?.expiryDays) || 7,
+    credentialExpiryDays: previewExpiryDays, // BUG_501 — same rule as the server
     tempValidity: typeof loginCfg?.tempValidity === 'string' ? loginCfg.tempValidity : null,
     completeBy: profileCompletionDueDate(f.dueDays, f.doj)?.label || null,
     sections: inviteSections,
-  }), [companyName, f.first, f.last, f.email, f.companyEmail, f.loginEmailChoice, f.dueDays, f.doj, empId, origin, inviteCfg, loginCfg, inviteSections]);
+  }), [companyName, f.first, f.last, f.email, f.companyEmail, f.loginEmailChoice, f.dueDays, f.doj, shownEmpId, origin, inviteCfg, loginCfg, inviteSections, previewExpiryDays]);
 
   // BUG_503 — the serializable draft body: every INIT key (strings, booleans,
   // string arrays). The profile photo (a separate state, not an INIT key) is
@@ -650,6 +901,7 @@ export default function AddEmployeePage() {
       });
       setDraftId(row.id);
       setTried(false);
+      setInviteTouched(true); // the draft's own invitation choice is kept
       window.scrollTo({ top: 0, behavior: 'smooth' });
       toast(`Draft resumed — ${row.name}`, 'blue');
     } catch (e) {
@@ -701,11 +953,20 @@ export default function AddEmployeePage() {
     }
     setTried(true);
     if (!valid) {
-      toast(companyEmailMissing
-        ? 'Company email is required when credentials go to the company email'
-        : missing.length
-          ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending`
-          : 'Enter a valid personal email', 'red');
+      // BUG_465/456 — name the blocker so HR knows exactly what to fix.
+      const mgrMissing = missing.includes('mgr');
+      const mobileBad = missing.includes('mobile') || mobileLenErr || mobileMissing;
+      toast(tempPasswordMissing
+        ? 'Enter the temporary password (Settings → Login Credentials: HR sets manually)'
+        : companyEmailMissing
+          ? 'Company email is required when credentials go to the company email'
+          : mgrMissing && missing.length === 1
+            ? 'Reporting Manager is required'
+            : mobileBad
+              ? 'Mobile number must be exactly 10 digits'
+              : missing.length
+                ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending${mgrMissing ? ' (Reporting Manager not selected)' : ''}`
+                : 'Enter a valid personal email', 'red');
       return;
     }
 
@@ -748,10 +1009,12 @@ export default function AddEmployeePage() {
         employeeSubType: f.subType,
         department: f.dept,
         departmentId: deptObj?.id, // BUG-01: send UUID directly
-        subDepartment: f.subDept,
+        // BUG_548 — saved on the employee (Employee.subDept) by the POST API; omitted when
+        // Company > Settings → "Enable sub departments" is OFF.
+        subDepartment: subDeptsEnabled ? f.subDept : undefined,
         designation: f.desig,
         designationId: desigObj?.id, // BUG-01: send UUID directly
-        reportingManager: f.mgr,
+        reportingManager: mgrValue, // BUG_465 — never the placeholder text
         branch: f.branch,
         branchId: branchObj?.id, // BUG-01: send UUID directly
         // Company Mapping — AUTO-BOUND to the company switcher: when a
@@ -768,6 +1031,15 @@ export default function AddEmployeePage() {
         grade: f.grade,
         skill: f.skill,
         isHOD: f.hod,
+        // BUG_318 (CTC capture at Add Employee) — the Annual CTC + its default
+        // component breakdown. The POST handler persists them through
+        // upsertCompensation (source 'add_employee') after the employee row is
+        // created, keeping the legacy Employee.salary column (which Transfer /
+        // Promotion and the employee list read) in sync. Omitted entirely when
+        // HR left the field empty.
+        ...(Number.isFinite(ctcNum) && ctcNum > 0
+          ? { ctc: ctcNum, ctcComponents: ctcComponents ?? undefined }
+          : {}),
         // Bug sheet issue 1 — Notice Period from Employee Configuration
         // (Settings → Probation & Notice), per employment type.
         noticePeriodDays: noticeRowForType ? Number(noticeRowForType.noticeAfter) || undefined : undefined,
@@ -814,6 +1086,8 @@ export default function AddEmployeePage() {
         role: f.role || undefined,
         essLoginAccess: f.login,
         sendInvitation: f.invite,
+        // BUG_505 — typed password for Settings → Login Credentials → "HR sets manually"
+        ...(String(f.tempPassword || '').trim() ? { password: String(f.tempPassword).trim() } : {}),
         inviteDate: f.inviteDate,
         profileCompletionDue: f.dueDays,
         // Policies — the ID is sent so the policy is really assigned to the
@@ -858,17 +1132,30 @@ export default function AddEmployeePage() {
       const savedEmployeeId = data.employeeId || data.employee?.employeeId || empId;
       const savedEmployeeDbId = data.employeeDbId || data.employee?.id || null;
 
+      // BUG_318 (CTC capture at Add Employee) — the CTC save is best-effort on
+      // the server: when it failed the response carries a warning so HR knows
+      // why Transfer / Promotion may still show the old (₹0) value.
+      if (data.compensationWarning) toast(data.compensationWarning, 'red');
+
       // BUG-20: For 'Save & Add Another', confirm the save before resetting
       if (mode === 'another') {
         // BUG_502 — the saved employee makes the active draft redundant:
         // delete it fire-and-forget, clear the draft id, refresh the list.
         discardActiveDraft();
         toast(`Employee saved · ${savedEmployeeId} — now in Employee Management`, 'blue');
-        // Reset the form for the next employee
+        // Reset the form for the next employee (only after the successful save — BUG_502)
         setF(INIT);
         setTried(false);
         setDone(null);
         setAvatar(null);
+        // BUG_505 — the reset form re-reads the Invite-mode default (the
+        // render-time adjustment runs again for the fresh radio state).
+        setInviteTouched(false);
+        setInviteModeSeen(null);
+        // BUG_466/465 — the series counter moved and the new joiner is now a
+        // manager candidate: refresh the server preview + manager list.
+        setPreviewRefreshKey(k => k + 1);
+        setManagerRefreshKey(k => k + 1);
         setSubmitting(false);
         // Show a brief confirmation that the previous employee was saved
         setTimeout(() => toast('Ready for next employee', 'blue'), 500);
@@ -878,6 +1165,9 @@ export default function AddEmployeePage() {
       // BUG_502 — same for the regular create path: a resumed draft that has
       // now become a real employee is deleted.
       discardActiveDraft();
+      // BUG_466/465 — same refresh on the regular create path.
+      setPreviewRefreshKey(k => k + 1);
+      setManagerRefreshKey(k => k + 1);
       setDone({
         id: savedEmployeeId,
         dbId: savedEmployeeDbId,
@@ -887,8 +1177,12 @@ export default function AddEmployeePage() {
         doj: f.doj,
         invitation: data.invitation || null,
         message: data.message || null,
+        // BUG_483 — a failed invitation (provider error or one the server could
+        // not generate) is shown as a failure, never as "Invitation sent".
+        invitationFailed: !!data.invitationFailed || (data.invitation ? !data.invitation.emailSent && !!data.invitation.failed : false),
+        invitationError: data.invitationError || data.invitation?.emailError || null,
       });
-      toast(data.message || `Employee created · ${savedEmployeeId}`);
+      toast(data.message || `Employee created · ${savedEmployeeId}`, data.invitationFailed || data.invitation?.failed ? 'red' : 'green');
     } catch (e) {
       toast(`Error: ${(e as Error).message || 'Failed to create employee'}`, 'red');
     } finally {
@@ -896,7 +1190,11 @@ export default function AddEmployeePage() {
     }
   };
 
-  const reset = () => { setF(INIT); setTried(false); setDone(null); setAvatar(null); };
+  const reset = () => {
+    setF(INIT); setTried(false); setDone(null); setAvatar(null);
+    // BUG_505 — fresh form → the Invite-mode default applies again.
+    setInviteTouched(false); setInviteModeSeen(null);
+  };
 
   return (
     <div className="content-in">
@@ -983,10 +1281,11 @@ export default function AddEmployeePage() {
                 {f.email && emailFmt && <span className="fok"><Icon name="check" size={11} stroke={3} />Valid · invitation will be sent here</span>}
                 {!f.email && <Err show={bad('email')}>Personal email is required to send the invite</Err>}
               </Field>
-              <Field label="Mobile Number" req={mobileInviteOn} hint={smsInviteOn ? 'Optional · SMS invite' : mobileInviteOn ? 'Required · WhatsApp invite' : 'Optional'}>
+              <Field label="Mobile Number" req hint={smsInviteOn ? 'Required · 10 digits · SMS invite' : mobileInviteOn ? 'Required · 10 digits · WhatsApp invite' : 'Required · 10 digits · unique in the company'}>
                 {/* BUG_456 — digits only (non-digits stripped as typed), max 10;
-                    inline error when the number is not exactly 10 digits or the
-                    server rejected it as a duplicate. */}
+                    inline error when the number is missing or not exactly 10
+                    digits, and for the server's duplicate rejection ("Mobile
+                    number already exists"). Mandatory — counts in the counter. */}
                 <input
                   className={`inp ${mobileInvalid ? 'err' : ''}`}
                   value={f.mobile}
@@ -1001,7 +1300,7 @@ export default function AddEmployeePage() {
                     ? <span className="ferr"><Icon name="alert" size={11} />{`Mobile number must be 10 digits (${mobileDigits.length} entered)`}</span>
                     : mobileDigits.length === 10
                       ? <span className="fok"><Icon name="check" size={11} stroke={3} />Valid 10-digit mobile number</span>
-                      : (!f.mobile && <Err show={bad('mobile')}>Mobile number is required for SMS / WhatsApp invites</Err>)}
+                      : <Err show={tried}>Mobile number is required (10 digits)</Err>}
               </Field>
               {/* BUG_500 — Send credentials to: Company email / Personal email
                   (default Personal). The optional Company Email ID input sits
@@ -1042,8 +1341,22 @@ export default function AddEmployeePage() {
                 </div>
                 <Err show={bad('type')}>Required</Err>
               </Field>
-              <Field label="Employee Sub Type" req hint={f.type ? `Sub types of ${f.type}` : 'Select employment type first'}>
-                <DD value={f.subType} onChange={set('subType')} options={subTypeOptions} disabled={!f.type} err={bad('subType')} />
+              {/* BUG_547 — Employee Sub Type lists the ACTIVE sub types of the
+                  selected Employee Type from Company > Masters > Employee Sub
+                  Types (parent type stored on each master row). Saved with the
+                  employee (Employee.employeeSubType) by the POST API. */}
+              <Field label="Employee Sub Type" req hint={!f.type ? 'Select employment type first' : subTypeMaster.loaded && !subTypeOptions.length ? `No active sub types under ${selectedTypeLabel} — add them in Company > Masters > Employee Sub Types` : `Active sub types of ${selectedTypeLabel} (Company > Masters > Employee Sub Types)`}>
+                <DD
+                  value={f.subType}
+                  onChange={set('subType')}
+                  options={subTypeOptions}
+                  disabled={!f.type || !subTypeOptions.length}
+                  err={bad('subType')}
+                  placeholder={!f.type ? 'Select employment type first' : subTypeOptions.length ? 'Select sub type' : `No sub types for ${selectedTypeLabel}`}
+                />
+                {f.type && subTypeMaster.loaded && !subTypeOptions.length && (
+                  <span className="ferr"><Icon name="alert" size={11} />Add an active sub type for {selectedTypeLabel} in Company &gt; Masters &gt; Employee Sub Types</span>
+                )}
                 <Err show={bad('subType')}>Required</Err>
               </Field>
               {/* Company module parity — departments come from the same API as
@@ -1052,11 +1365,22 @@ export default function AddEmployeePage() {
                 <DD value={f.dept} onChange={set('dept')} options={deptNames} err={bad('dept')} placeholder={deptNames.length ? 'Select department' : 'No departments configured'} />
                 <Err show={bad('dept')}>Required</Err>
               </Field>
-              {/* Sub Department — union of the department's children and the
-                  sub_department master (no 'General' dummy fallback) */}
-              <Field label="Sub Department" hint="Optional · based on department">
-                <DD value={f.subDept} onChange={set('subDept')} options={subDeptUnion} disabled={!f.dept} placeholder="Select if applicable" />
-              </Field>
+              {/* BUG_548 — Sub Department: ALL active sub departments of the
+                  selected department (child departments + the sub_department
+                  master rows for that department), offered only while Company >
+                  Settings → "Enable sub departments" is ON. The chosen one is
+                  saved on the employee (Employee.subDept) by the POST API. */}
+              {subDeptsEnabled && (
+                <Field label="Sub Department" hint={!f.dept ? 'Optional · select a department first' : subDeptUnion.length ? `${subDeptUnion.length} sub department${subDeptUnion.length === 1 ? '' : 's'} of ${f.dept}` : `No sub departments for ${f.dept} — add them in Company > Masters > Sub Departments`}>
+                  <DD
+                    value={f.subDept}
+                    onChange={set('subDept')}
+                    options={subDeptUnion}
+                    disabled={!f.dept || !subDeptUnion.length}
+                    placeholder={!f.dept ? 'Select department first' : subDeptUnion.length ? 'Select if applicable' : 'No sub departments configured'}
+                  />
+                </Field>
+              )}
               {/* Company module parity — designations come from the same API as
                   Company → Designations, filtered to the selected department. */}
               <Field label="Designation" req hint={!desigNames.length ? 'No designations configured — add them in Company → Designations' : (f.dept ? `Showing roles in ${f.dept}` : 'Select a department first')}>
@@ -1075,9 +1399,59 @@ export default function AddEmployeePage() {
                 <Err show={bad('skill')}>Required</Err>
               </Field>
               <TglF label="Head of Department (HOD)" value={f.hod} onChange={set('hod')} on="Yes — HOD" off="No" />
-              <Field label="Reporting Manager" req span={3}>
-                <DD value={f.mgr} onChange={set('mgr')} options={managers.length ? managers : ['Select from employee list']} err={bad('mgr')} placeholder="Search or select manager" />
-                <Err show={bad('mgr')}>Required for reporting hierarchy</Err>
+              {/* BUG_318 (CTC capture at Add Employee) — the Annual CTC is
+                  captured at creation (optional but recommended — until now it
+                  was nowhere capturable, so Transfer / Promotion showed ₹0).
+                  The expander shows the auto-derived breakdown (Basic / HRA /
+                  Employer PF / Special allowance) that is sent with the
+                  payload; it always sums to the total. Editing later happens
+                  via the employee's Compensation (PUT /api/employees/{id}/compensation). */}
+              <Field
+                label="Annual CTC (₹ / year)"
+                span={3}
+                hint={ctcInvalid
+                  ? undefined
+                  : ctcNum > 0
+                    ? `${formatInrCtc(ctcNum)} per year · breakdown derived automatically — editable later via the employee's Compensation`
+                    : 'Recommended — drives Transfer / Promotion and the employee list. Leave empty only when the CTC is not decided yet.'}
+              >
+                <div className="row g8" style={{ alignItems: 'center' }}>
+                  <input
+                    className={`inp ${ctcInvalid ? 'err' : ''}`}
+                    style={{ maxWidth: 240 }}
+                    value={f.ctc}
+                    onChange={ev('ctc')}
+                    inputMode="numeric"
+                    placeholder="e.g. 600000 (₹ / year)"
+                  />
+                  {ctcNum > 0 && (
+                    <Btn small variant="ghost" icon={showCtcBreak ? 'down' : 'right'} onClick={() => setShowCtcBreak(!showCtcBreak)}>
+                      {showCtcBreak ? 'Hide breakdown' : 'View breakdown'}
+                    </Btn>
+                  )}
+                </div>
+                {ctcInvalid && <span className="ferr"><Icon name="alert" size={11} />Enter a positive number — annual cost to company in ₹ (e.g. 600000 for ₹6,00,000)</span>}
+                {ctcNum > 0 && showCtcBreak && ctcComponents && (
+                  <div className="cfg-sum" style={{ marginTop: 8 }}>
+                    {ctcComponents.map(c => <span key={c.component}><em>{c.component}</em>{formatInrCtc(c.annual)} · {formatInrCtc(c.monthly || 0)}/mo</span>)}
+                  </div>
+                )}
+              </Field>
+              {/* BUG_465 — Reporting Manager is mandatory: every current employee
+                  is a candidate (dedicated read endpoint, no page limit). The
+                  placeholder is NEVER a selectable value, so the mandatory
+                  counter and the Create button both require a real pick — an
+                  empty field shows the inline error and the POST API rejects it. */}
+              <Field label="Reporting Manager" req span={3} hint={managersLoaded && !mgrOptions.length ? 'No employees yet — create the manager first, then this joiner' : `${mgrOptions.length} employee${mgrOptions.length === 1 ? '' : 's'} to report to · required`}>
+                <DD
+                  value={mgrValue}
+                  onChange={set('mgr')}
+                  options={mgrOptions}
+                  disabled={!mgrOptions.length}
+                  err={bad('mgr') || (!!tried && !mgrValue)}
+                  placeholder={managersLoaded ? (mgrOptions.length ? 'Search or select manager' : 'No employees to report to') : 'Loading employees…'}
+                />
+                <Err show={bad('mgr') || (!!tried && !mgrValue)}>Reporting Manager is required — the joiner must report to an employee</Err>
               </Field>
             </Grid>
           </Card>
@@ -1188,16 +1562,18 @@ export default function AddEmployeePage() {
               </div>
             ) : f.idMode === 'manual' ? (
               <Grid cols={3}>
-                <Field label="Employee ID" req span={2} hint={empId ? `Suggested from series: ${empId}` : 'Must follow a configured series format'}>
-                  <input className="inp mono" value={f.manualId} onChange={ev('manualId')} placeholder={empId || 'e.g. MQ-SD-0054'} />
+                <Field label="Employee ID" req span={2} hint={shownEmpId ? `Suggested from series: ${shownEmpId}` : 'Must follow a configured series format'}>
+                  <input className="inp mono" value={f.manualId} onChange={ev('manualId')} placeholder={shownEmpId || 'e.g. MQ-SD-0054'} />
                 </Field>
                 <Field label="Reason" hint="Logged in edit log"><DD value={f.idReason} onChange={set('idReason')} options={['Rejoining employee', 'Migrated from old HRMS', 'Client-mandated ID', 'Other']} placeholder="Select reason" /></Field>
               </Grid>
             ) : (
               <div className="idg">
                 <div className="idg-out">
-                  <span className="muted xs">Will be assigned on save{idFollowHint ? ` · ${idFollowHint}` : ''}</span>
-                  <b className="mono">{empId}</b>
+                  {/* BUG_466 — the ID below is the SERVER's preview (same generator
+                      as the save): it is the ID that will be assigned. */}
+                  <span className="muted xs">Will be assigned on save{idFollowHint ? ` · ${idFollowHint}` : ''}{empId && previewReady && cfgLoaded && !serverPreview && f.idMode === 'auto' ? ' · confirming with the series…' : ''}</span>
+                  <b className="mono">{shownEmpId}</b>
                 </div>
               </div>
             )}
@@ -1249,7 +1625,20 @@ export default function AddEmployeePage() {
               <Field label="Payment Mode" hint={f.payMode === 'Bank Transfer' ? 'Employee adds bank details in ESS' : 'Bank section hidden in ESS'}><DD value={f.payMode} onChange={set('payMode')} options={['Bank Transfer', 'Cash', 'Cheque']} disabled={!f.salaryCalc} /></Field>
               <div />
               <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
-              <Field label="PF Number" hint="Generated from plant PF sub code"><div className="locked"><Icon name="lock" size={13} /><span>{f.plant ? `TS/HYD/0045821/000/####` : 'Select plant'}</span></div></Field>
+              {/* BUG_554 — PF Number is issued from the PLANT's PF sub code (Company
+                  → Plants): the field exists only while the tenant has plants and
+                  PF applies, and nothing is fabricated — no plants / no usable
+                  sub code → no field. The preview shows the EPFO Member ID prefix
+                  the server completes with the next free member number on save. */}
+              {plantNames.length > 0 && f.pfOn && (
+                <Field label="PF Number" hint="Issued on save from the plant's PF sub code (Company → Plants)">
+                  <div className="locked"><Icon name="lock" size={13} /><span>{
+                    !f.plant ? 'Select plant — the number follows its PF sub code'
+                      : plantPfSubCode[f.plant] == null ? 'Plant has no PF sub code — set it in Company → Plants'
+                        : (composePfMemberId(plantPfSubCode[f.plant]) || 'Plant PF sub code is not a usable EPFO code (e.g. APHYD1234567000)') + ' next free member no.'
+                  }</span></div>
+                </Field>
+              )}
               <TglF label="ESI Applicable" value={f.esiOn} onChange={set('esiOn')} on="Yes" hint="Gross ≤ ₹21,000" />
               {/* Bug sheet issue 8 — ESI Number accepts digits only, never more
                   than 17, with a validation message when exceeded. */}
@@ -1283,32 +1672,35 @@ export default function AddEmployeePage() {
               Configuration is removed (bug sheet issues 3 + 5) */}
           <Card title={<><span className="ae-n">7</span>Access & Invitation</>} sub="Login and welcome email to the personal email ID">
             <Grid cols={3}>
-              <Field label="Employee Role" req hint="Roles configured in Tenant Management">
+              {/* BUG_550 — the Employee Role dropdown lists the tenant's ACTIVE
+                  roles from Company > Masters > Roles (RBAC Role table, via
+                  GET /api/rbac/roles?activeOnly=1), not the seeded system-role
+                  registry. The chosen role KEY is saved with the employee and
+                  written on the User account, so it really controls access. */}
+              <Field label="Employee Role" req hint="Active roles from Company > Masters > Roles">
                 <div className="sel">
                   <select className={`inp ${bad('role') ? 'err' : ''}`} value={f.role} onChange={ev('role')}>
-                    <option value="" disabled>{rolesLoading ? 'Loading roles…' : 'Select role'}</option>
-                    {/* Bug sheet issue 4 — only the roles configured under
-                        Tenant Management (RBAC Role table) are listed. */}
-                    {roles.map((r: { key: string; label?: string; name?: string }) => <option key={r.key} value={r.key}>{r.label || r.name}</option>)}
+                    <option value="" disabled>{rolesLoading ? 'Loading roles…' : roleSelectOptions.length ? 'Select role' : 'No roles configured'}</option>
+                    {roleSelectOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                   </select>
                   <Icon name="down" size={14} />
                 </div>
-                {!rolesLoading && roles.length === 0 && (
-                  <span className="ferr"><Icon name="alert" size={11} />No roles configured yet — create them in Tenant Management (RBAC Roles), then they appear here.</span>
+                {!rolesLoading && !roleSelectOptions.length && (
+                  <span className="ferr"><Icon name="alert" size={11} />No roles configured yet — create them in Company &gt; Masters &gt; Roles, then they appear here.</span>
                 )}
                 <Err show={bad('role')}>Required</Err>
               </Field>
               <Field label="Profile Completion Due" hint="Complete-by date goes into the invitation email; reminders sent until submitted">
                 <DD value={f.dueDays} onChange={set('dueDays')} options={[...PROFILE_COMPLETION_DUE_OPTIONS]} />
               </Field>
-              <Field label="ESS Login Access">
+              <Field label="ESS Login Access" hint={!autoCreateLogin ? 'Employee Settings → Login Credentials: "Auto-create login for every employee" is OFF — the login is created only when you send an invite or assign a password' : autoCreateLogin && loginCfg ? 'Login account created on save (Employee Settings: auto-create login ON); credentials are emailed only when an invitation is sent' : undefined}>
                 <div className="tgl-inline" onClick={() => set('login')(!f.login)}><span className={`tgl ${f.login ? 'on' : ''}`}><i /></span>{f.login ? 'Enabled on creation' : 'Disabled'}</div>
               </Field>
               {/* Bug sheet issue 6 — the invitation follows the selected radio
                   exactly: "Send now" sends immediately; "Schedule" sends on the
                   chosen date (server sweeps due invitations); "Don't send yet"
                   sends nothing. No automatic immediate send. */}
-              <Field label="Send Invitation" span={2} hint={f.invite === 'now' ? 'Email goes out immediately on save' : f.invite === 'schedule' ? 'Email goes out on the selected date' : 'No invitation email will be sent'}>
+              <Field label="Send Invitation" span={2} hint={!f.login ? 'ESS Login Access is disabled — no login account or invitation is created until it is enabled above' : f.invite === 'now' ? 'Email goes out immediately on save' : f.invite === 'schedule' ? 'Email goes out on the selected date' : autoCreateLogin ? 'No invitation email; the login account is still created (Employee Settings: auto-create login)' : 'No invitation email or login account will be created'}>
                 <div className="radios">{[['now', 'Send now'], ['schedule', 'Schedule'], ['later', "Don't send yet"]].map(([k, l]) =>
                   <span key={k} className={`rad ${f.invite === k ? 'on' : ''}`} onClick={() => set('invite')(k)}><i />{l}</span>)}</div>
               </Field>
@@ -1317,6 +1709,25 @@ export default function AddEmployeePage() {
                   <input type="datetime-local" className="inp" value={f.inviteDate} onChange={ev('inviteDate')} />
                 </Field>
                 : <Field label="Invitation Email"><Btn icon="eye" onClick={() => setPreview(true)}>Preview email</Btn></Field>}
+              {/* BUG_505 — Settings → Login Credentials → Initial password = "HR
+                  sets manually": HR types the temporary password here and it goes
+                  into the invitation email (validated against the Login &
+                  Security policy server-side). Required for Send now / Schedule;
+                  with "Don't send yet" it is offered while auto-create login is
+                  ON (the account is created from it) and optional otherwise. */}
+              {hrManualPassword && (f.invite !== 'later' || autoCreateLogin) && (
+                <Field label="Temporary Password" req={f.invite !== 'later'} span={3} hint={f.invite === 'later' ? 'Optional now — with auto-create login ON the account is created from this password; leave empty to skip the account' : 'HR sets the initial password (Settings → Login Credentials) · must satisfy the Login & Security password policy'}>
+                  <input
+                    className={`inp ${tempPasswordMissing && tried ? 'err' : ''}`}
+                    type="text"
+                    autoComplete="new-password"
+                    value={f.tempPassword}
+                    onChange={ev('tempPassword')}
+                    placeholder="Initial password for the joiner"
+                  />
+                  <Err show={tempPasswordMissing}>Temporary password is required — Employee Settings has Initial password = HR sets manually</Err>
+                </Field>
+              )}
             </Grid>
           </Card>
 
@@ -1410,7 +1821,7 @@ export default function AddEmployeePage() {
               <div className="f1"><b>{name}</b><span>{f.desig || 'Designation'} · {f.dept || 'Department'}</span></div>
             </div>
             <dl className="mini">
-              <dt>Employee ID</dt><dd className="mono">{empId || '—'}</dd>
+              <dt>Employee ID</dt><dd className="mono">{shownEmpId || '—'}</dd>
               <dt>Joining</dt><dd>{f.doj ? new Date(f.doj).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
               <dt>Type</dt><dd>{f.type || '—'}{f.subType ? ` · ${f.subType}` : ''}</dd>
               <dt>Manager</dt><dd>{mgrName}</dd>
@@ -1474,39 +1885,65 @@ export default function AddEmployeePage() {
       <Modal open={!!done} onClose={() => setDone(null)} w={620} title="Employee created" sub={done && `${done.name} · ${done.id}`}
         footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
         {done && <div className="send-prog">
-          {[['Employee record created', 'userCheck', `Status: Pending Joining`], ['Employee ID generated', 'idcard', done.id], [f.invite === 'later' ? 'Invitation not sent' : 'Invitation sent', 'send', done.email], ['ESS profile assigned', 'list', `${essCardRows.filter(([, r]) => r === 'Required').length} sections required`]].map(([l, ic, s], i) =>
-            <div key={l} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name="check" size={14} stroke={2.6} style={{ color: '#16a34a' }} /></div>)}
+          {(() => {
+            // BUG_483 - the invitation step names the REAL outcome: a provider
+            // failure reads "Invite failed" (never "Invitation sent"), a queued
+            // send reads "Invitation scheduled".
+            const inviteFailedNow = !!done.invitationFailed || done.invitation?.status === 'failed';
+            const inviteLabel = f.invite === 'later'
+              ? 'Invitation not sent'
+              : inviteFailedNow
+                ? 'Invite failed - email not delivered'
+                : f.invite === 'schedule' || done.invitation?.status === 'scheduled'
+                  ? 'Invitation scheduled'
+                  : 'Invitation sent';
+            const inviteSub = inviteFailedNow
+              ? (done.invitationError || done.invitation?.emailError || 'Fix the email provider (Resend / SMTP), then Resend below')
+              : done.email;
+            return [['Employee record created', 'userCheck', 'Status: Pending Joining', false], ['Employee ID generated', 'idcard', done.id, false], [inviteLabel, 'send', inviteSub, inviteFailedNow], ['ESS profile assigned', 'list', `${essCardRows.filter(([, r]) => r === 'Required').length} sections required`, false]].map(([l, ic, s, bad], i) =>
+              <div key={String(l)} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name={bad ? 'alert' : 'check'} size={14} stroke={2.6} style={{ color: bad ? '#ef4444' : '#16a34a' }} /></div>);
+          })()}
 
-          {/* BUG-09: Show generated credentials */}
+          {/* BUG-09: Show generated credentials. BUG_505 — with "Don't send
+              yet" the account is still auto-created (Employee Settings), so the
+              credentials are shown for HR to share securely. */}
           {done.invitation?.username && done.invitation?.password && (
             <div style={{ marginTop: 16, padding: '14px 16px', background: '#f0fdf4', border: '1px solid #10b981', borderRadius: 8 }}>
-              <div className="strong sm" style={{ marginBottom: 10, color: '#065f46' }}>Login Credentials Generated</div>
+              <div className="strong sm" style={{ marginBottom: 10, color: '#065f46' }}>{f.invite === 'later' ? 'Login account created — no email sent' : 'Login Credentials Generated'}</div>
               <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: 13 }}>
                 <span className="muted">Username:</span><span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{done.invitation.username}</span>
                 <span className="muted">Password:</span><span style={{ fontFamily: 'monospace', fontWeight: 700, background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' }}>{done.invitation.password}</span>
               </div>
-              <div className="muted xs" style={{ marginTop: 8 }}>⚠️ Share these securely with the employee. They will be prompted to change the password on first login.</div>
+              <div className="muted xs" style={{ marginTop: 8 }}>Share these securely with the employee. They will be prompted to change the password on first login.</div>
             </div>
           )}
 
           {/* BUG-10/17: Show email delivery status + resend option */}
-          {done.invitation && (
-            <div style={{ marginTop: 8, padding: '10px 14px', background: done.invitation.emailSent ? '#f0fdf4' : '#fef2f2', border: `1px solid ${done.invitation.emailSent ? '#10b981' : '#ef4444'}`, borderRadius: 8 }}>
+          {((done.invitation || done.invitationFailed) && f.invite !== 'later') && (
+            <div style={{ marginTop: 8, padding: '10px 14px', background: done.invitation?.emailSent ? '#f0fdf4' : '#fef2f2', border: `1px solid ${done.invitation?.emailSent ? '#10b981' : '#ef4444'}`, borderRadius: 8 }}>
               <div className="row g8" style={{ alignItems: 'center' }}>
-                <Icon name={done.invitation.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation.emailSent ? '#16a34a' : '#ef4444' }} />
+                <Icon name={done.invitation?.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation?.emailSent ? '#16a34a' : '#ef4444' }} />
                 <span className="sm strong">
-                  {done.invitation.emailSent ? `Invitation email delivered to ${done.email || 'the employee'}` : 'Email delivery failed — credentials generated but email not sent'}
+                  {/* BUG_483 - honest status: "Invite failed" with the reason, never "delivered" */}
+                  {done.invitation?.emailSent
+                    ? (done.invitation.status === 'scheduled' ? 'Invitation scheduled - the email goes out on the chosen date' : `Invitation email delivered to ${done.email || 'the employee'}`)
+                    : 'Invite failed - the email was NOT delivered (use Resend below or share the onboarding link)'}
                 </span>
               </div>
-              {done.invitation.emailError && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitation.emailError}</div>}
-              {!done.invitation.emailSent && done.dbId && (
+              {(done.invitationError || done.invitation?.emailError) && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitationError || done.invitation?.emailError}</div>}
+              {!done.invitation?.emailSent && done.dbId && (
                 <div style={{ marginTop: 8 }}>
-                  <Btn small icon="send" onClick={async () => {
+                  {/* BUG_400/483 — Resend goes through the New Joiners invite flow
+                      (POST /api/employees/invite, explicit send): it re-issues the
+                      temporary password and emails the SAME template with real
+                      credentials, and reports the real delivery result. */}
+                  <Btn small icon="send" disabled={!!resending} onClick={async () => {
+                    setResending(true);
                     try {
-                      const res = await fetch(apiUrl('/api/employees/invitations'), {
+                      const res = await fetch(apiUrl('/api/employees/invite'), {
                         method: 'POST',
                         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ employeeId: done.dbId, resend: true }),
+                        body: JSON.stringify({ employeeId: done.dbId, employeeIds: [done.dbId], mode: 'selected', send: true }),
                       });
                       const data = await res.json().catch(() => ({}));
                       // EMAIL DELIVERY HONESTY: the resend endpoint now really
@@ -1514,13 +1951,19 @@ export default function AddEmployeePage() {
                       // never claim success when the joiner got nothing.
                       if (res.ok && data.emailSent) {
                         toast(`Invitation email delivered to ${data.emailTarget || 'the employee'}`, 'blue');
+                      } else if (res.ok && Number(data.summary?.emailsSent) > 0) {
+                        toast(`Invitation email delivered — fresh login credentials sent to ${done.email || 'the employee'}`, 'green');
+                        setDone(d => (d ? { ...d, invitationFailed: false, invitationError: undefined, invitation: { ...(d.invitation || {}), emailSent: true, failed: false, status: 'sent' } } : d));
                       } else if (res.ok) {
-                        toast(`Resend did NOT deliver: ${data.emailError || data.message || 'unknown reason'}`, 'red');
+                        const firstErr = (data.results || []).find((r: { error?: string }) => r.error)?.error;
+                        toast(`Resend did NOT deliver: ${firstErr || data.error || data.settingsNotice || data.message || 'unknown reason'}`, 'red');
                       } else {
-                        toast(`Resend failed: ${data.error || data.message || 'Unknown error'}`, 'red');
+                        toast(`Resend failed: ${data.error || res.statusText || 'Unknown error'}`, 'red');
                       }
                     } catch (e) {
                       toast(`Resend failed: ${(e as Error).message}`, 'red');
+                    } finally {
+                      setResending(false);
                     }
                   }}>Resend Invitation Email</Btn>
                 </div>

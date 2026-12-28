@@ -43,17 +43,42 @@ export default function GenericMasterPage() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleteName, setDeleteName] = useState('');
   const [deleting, setDeleting] = useState(false);
+  // BUG_546 — Next ID comes from the API (highest existing suffix + 1 in the
+  // Company Settings format); the old `items.length + 1` collided whenever the
+  // list was filtered and "saved" rows silently duplicated / lost their ID.
+  const [nextCode, setNextCode] = useState('');
+  // BUG_546/547 — the Employee Type drop-down of the Sub Type drawer was
+  // empty (dropOptions never handled `employee_type`), so the mandatory parent
+  // could not be picked and nothing was ever saved.
+  const [typeOptions, setTypeOptions] = useState<string[]>([]);
+  const [currencyOptions, setCurrencyOptions] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState('');
 
   const load = useCallback(async () => {
     if (!config) return;
     setLoading(true);
+    setLoadError('');
     try {
       const p = new URLSearchParams([['type', config.apiType]]);
+      // BUG_552 — the Employee Types page also lists legacy 'Probation' rows so
+      // an admin can see / deactivate them; the API hides them from dropdowns.
+      if (config.apiType === 'employment_type') p.set('includeStatusTypes', '1');
       if (selectedCompanyId) p.set('companyId', selectedCompanyId);
+      // BUG_545 — Super Admin carries the selected tenant on every call so the
+      // request routes to that tenant's database (same rows the Tenant Admin sees).
       if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
-      const res = await apiFetch<{ items: MasterItemRecord[] }>(`/api/employee-masters?${p}`);
-      setItems(res.items || []);
-    } catch {
+      // Guard against a hung request leaving the table on "Loading…" forever.
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 25000);
+      try {
+        const res = await apiFetch<{ items: MasterItemRecord[]; nextCode?: string | null }>(`/api/employee-masters?${p}`, { signal: ctl.signal });
+        setItems(res.items || []);
+        if (res.nextCode) setNextCode(res.nextCode);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : `Failed to load ${config.title.toLowerCase()}`);
       toast.error(`Failed to load ${config.title.toLowerCase()}`);
     } finally {
       setLoading(false);
@@ -68,7 +93,23 @@ export default function GenericMasterPage() {
     if (!config) return;
     if (config.fields.some((x) => x.dropFrom === 'department')) fetchDepartments();
     if (config.fields.some((x) => x.dropFrom === 'designation')) fetchDesignations();
-  }, [config, fetchDepartments, fetchDesignations]);
+    // BUG_546/547 — Employee Type + Currency drop-downs come from the masters.
+    const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
+    const h = { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+    const tq = isSuperAdmin && selectedTenantId ? `&tenantId=${encodeURIComponent(selectedTenantId)}` : '';
+    if (config.fields.some((x) => x.dropFrom === 'employee_type')) {
+      fetch(`/api/employee-masters?type=employment_type&activeOnly=1${tq}`, { headers: h })
+        .then((r) => r.json())
+        .then((d) => setTypeOptions(((d.items || []) as Array<{ name: string }>).filter((x) => !!x.name).map((x) => String(x.name))))
+        .catch(() => {});
+    }
+    if (config.fields.some((x) => x.dropFrom === 'currency')) {
+      fetch(`/api/employee-masters?type=currency&activeOnly=1${tq}`, { headers: h })
+        .then((r) => r.json())
+        .then((d) => setCurrencyOptions(((d.items || []) as Array<{ name: string }>).filter((x) => !!x.name).map((x) => String(x.name))))
+        .catch(() => {});
+    }
+  }, [config, fetchDepartments, fetchDesignations, isSuperAdmin, selectedTenantId]);
 
   if (!config) {
     return (
@@ -81,7 +122,8 @@ export default function GenericMasterPage() {
     );
   }
 
-  const nextId = `${config.prefix}-${String(items.length + 1).padStart(3, '0')}`;
+  // BUG_546 — server-issued Next ID (fallback to the old length+1 only until the first load resolves)
+  const nextId = nextCode || `${config.prefix}-${String(items.length + 1).padStart(3, '0')}`;
   const ql = q.toLowerCase();
   const fItems = items.filter((it) => [it.name, it.code, it.extra, it.section].filter(Boolean).join(' ').toLowerCase().includes(ql));
 
@@ -89,6 +131,8 @@ export default function GenericMasterPage() {
     if (field.dropFrom === 'department') return departments.map((d) => d.name);
     if (field.dropFrom === 'designation') return designations.map((d) => d.title);
     if (field.dropFrom === 'level') return ['L1', 'L2', 'L3', 'L4', 'L5'];
+    if (field.dropFrom === 'employee_type') return typeOptions;
+    if (field.dropFrom === 'currency') return currencyOptions;
     return [];
   };
 
@@ -112,6 +156,15 @@ export default function GenericMasterPage() {
 
   const missing = config.fields.filter((x) => x.mandatory && x.type !== 'auto' && !v[x.label]);
 
+  // BUG_545 — Super Admin writes must carry the selected tenant (query param)
+  // so getDb() routes POST/PUT/DELETE to the same tenant DB the list reads.
+  const writeUrl = (base: string, extra: Record<string, string> = {}) => {
+    const p = new URLSearchParams(extra);
+    if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+    const qs = p.toString();
+    return qs ? `${base}?${qs}` : base;
+  };
+
   const submit = async () => {
     setTouched(true);
     if (missing.length) return;
@@ -126,12 +179,15 @@ export default function GenericMasterPage() {
       }
       payload.type = config.apiType;
       if (selectedCompanyId) payload.companyId = selectedCompanyId;
+      // BUG_547 — parent Employee Type also sent as employeeType (API stores the type name in `extra`)
+      const parentField = config.fields.find((f) => f.dropFrom === 'employee_type');
+      if (parentField && v[parentField.label]) payload.employeeType = v[parentField.label];
       if (editingId) {
-        await apiFetch('/api/employee-masters', { method: 'PUT', body: JSON.stringify({ id: editingId, ...payload }) });
+        await apiFetch(writeUrl('/api/employee-masters'), { method: 'PUT', body: JSON.stringify({ id: editingId, ...payload }) });
         toast.success(`${config.one} updated`);
       } else {
-        await apiFetch('/api/employee-masters', { method: 'POST', body: JSON.stringify(payload) });
-        toast.success(`${config.one} created · ${nextId}`);
+        const res = await apiFetch<{ code?: string }>(writeUrl('/api/employee-masters'), { method: 'POST', body: JSON.stringify(payload) });
+        toast.success(`${config.one} created · ${res.code || nextId}`);
       }
       setOpen(false);
       load();
@@ -146,7 +202,7 @@ export default function GenericMasterPage() {
     if (!deleteId) return;
     setDeleting(true);
     try {
-      await apiFetch(`/api/employee-masters?id=${deleteId}`, { method: 'DELETE' });
+      await apiFetch(writeUrl('/api/employee-masters', { id: deleteId }), { method: 'DELETE' });
       toast.success(`${config.one} removed`);
       load();
     } catch (err) {
@@ -177,7 +233,15 @@ export default function GenericMasterPage() {
               {loading ? (
                 <tr><td colSpan={config.columns.length + 3} className="co-empty">Loading…</td></tr>
               ) : fItems.length === 0 ? (
-                <tr><td colSpan={config.columns.length + 3} className="co-empty">No records yet — create the first {config.one.toLowerCase()}.</td></tr>
+                <tr><td colSpan={config.columns.length + 3} className="co-empty">
+                  {/* BUG_546 — a failed / hung load no longer leaves an endless loader */}
+                  {loadError ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center' }}>
+                      <span>Could not load {config.title.toLowerCase()}: {loadError}</span>
+                      <button className="btn" onClick={() => load()}>Retry</button>
+                    </div>
+                  ) : `No records yet — create the first ${config.one.toLowerCase()}.`}
+                </td></tr>
               ) : fItems.map((it) => (
                 <tr key={it.id}>
                   {config.columns.map((c, ci) => {
@@ -192,7 +256,14 @@ export default function GenericMasterPage() {
                       </td>
                     );
                   })}
-                  <td><CoStatus s={it.status === 'inactive' ? 'Inactive' : 'Active'} /></td>
+                  <td>
+                    {/* BUG_552 — a legacy 'Probation' employment type is flagged as a STATUS */}
+                    {(it as unknown as Record<string, unknown>).isStatus ? (
+                      <span title="Probation is an employee status, not an employment type — hidden from Add Employee"><CoStatus s="Status" /></span>
+                    ) : (
+                      <CoStatus s={it.status === 'inactive' ? 'Inactive' : 'Active'} />
+                    )}
+                  </td>
                   <td style={{ fontSize: 12.5 }}>{typeof it.count === 'number' ? it.count : '—'}</td>
                   <td>
                     <div className="co-acts">

@@ -1,6 +1,18 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
+import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
+import {
+  DATA_SCOPES,
+  ROLE_SCOPE_MODULE_KEY,
+  moduleActionsToPermissions,
+  readRoleDataScope,
+  requireRbacAdmin,
+  roleUsageCounts,
+  toDataScope,
+  writeRoleDataScope,
+} from '../_lib/require-permission';
+import { isSharedDb, keyFromName } from '../_lib/tenant-scope';
 
 // Ensure this route is always dynamically rendered (never cached)
 export const dynamic = 'force-dynamic';
@@ -18,23 +30,28 @@ export async function OPTIONS() {
 }
 
 // GET /api/rbac/roles - List roles
+// BUG_549 — every role carries `used` (real number of users: UserRoleAssignment
+// rows + users whose legacy User.role key matches) and `dataScope`.
 export async function GET(request: Request) {
   const t0 = Date.now();
   try {
-    const { user, db: dataDb } = await resolveAuthenticatedUser(request);
+    const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
       return NextResponse.json(
         { error: 'User not found' },
         { status: 404, headers: corsHeaders() }
       );
     }
-    const db = dataDb;
+    const db = await getDb(request);
+    const shared = isSharedDb(db);
+    const isSuper = user.role === 'super_admin';
 
     const { searchParams } = new URL(request.url);
     const rawTenantId = searchParams.get('tenantId');
     const rawCompanyId = searchParams.get('companyId');
     const search = searchParams.get('search');
     const includePermissions = searchParams.get('includePermissions') === '1';
+    const activeOnly = searchParams.get('activeOnly') === '1';
 
     // Treat empty string same as null (no filter)
     const tenantId = rawTenantId && rawTenantId.trim() !== '' ? rawTenantId : null;
@@ -43,36 +60,23 @@ export async function GET(request: Request) {
     // Build where clause based on user role using AND to combine conditions properly
     const andConditions: Record<string, unknown>[] = [];
 
-    // Tenant filter
-    if (user.role === 'super_admin') {
-      // Super admin can see all roles, optionally filter by tenantId
-      if (tenantId) {
-        andConditions.push({
-          OR: [
-            { tenantId },
-            { tenantId: null }, // Include global roles
-          ],
-        });
+    // Tenant filter — only needed on the shared platform DB (a dedicated
+    // tenant DB already isolates the rows; filtering by the JWT tenantId there
+    // hid the tenant's own roles from QA / legacy accounts whose JWT points
+    // at another tenant — BUG_545).
+    if (shared) {
+      if (isSuper) {
+        if (tenantId) {
+          andConditions.push({ OR: [{ tenantId }, { tenantId: null }] });
+        }
+      } else {
+        andConditions.push({ OR: [{ tenantId: user.tenantId }, { tenantId: null }] });
       }
-      // If no tenantId filter, super_admin sees ALL roles (no condition added)
-    } else {
-      // Tenant admin and below can only see roles for their tenant
-      andConditions.push({
-        OR: [
-          { tenantId: user.tenantId },
-          { tenantId: null }, // Include global roles
-        ],
-      });
     }
 
     // Company filter (combined with AND, not overwriting tenant filter)
     if (companyId) {
-      andConditions.push({
-        OR: [
-          { companyId },
-          { companyId: null }, // Include tenant-level (non-company-specific) roles
-        ],
-      });
+      andConditions.push({ OR: [{ companyId }, { companyId: null }] });
     }
 
     // Search filter
@@ -85,6 +89,8 @@ export async function GET(request: Request) {
         ],
       });
     }
+
+    if (activeOnly) andConditions.push({ status: 'active' });
 
     const where: Record<string, unknown> = andConditions.length > 0
       ? { AND: andConditions }
@@ -113,6 +119,8 @@ export async function GET(request: Request) {
         company: {
           select: { id: true, name: true, code: true },
         },
+        // BUG_549 — role-level data scope (RoleModuleAccessSettings '_default')
+        accessSettings: { where: { moduleKey: ROLE_SCOPE_MODULE_KEY }, take: 1, select: { recordScope: true } },
         _count: {
           select: {
             userRoles: true,
@@ -154,6 +162,9 @@ export async function GET(request: Request) {
       return true;
     });
 
+    // BUG_549 — "Used" = real number of users (assignments + legacy role keys)
+    const usage = await roleUsageCounts(db, crossScopeDeduped, shared ? user.tenantId : null, isSuper);
+
     const formattedRoles = crossScopeDeduped.map((role) => ({
       id: role.id,
       name: role.name,
@@ -166,7 +177,7 @@ export async function GET(request: Request) {
       status: role.status,
       createdBy: role.createdBy,
       permissions: includePermissions && 'permissions' in role
-        ? (role.permissions as Array<{
+        ? (role.permissions as unknown as Array<{
             id: string;
             granted: boolean;
             permission: { id: string; action: string; module: { id: string; key: string; name: string; category: string } | null } | null;
@@ -190,6 +201,11 @@ export async function GET(request: Request) {
       tenant: role.tenant || null,
       company: role.company || null,
       _count: { userRoles: role._count.userRoles, permissions: role._count.permissions },
+      userCount: (usage[role.id]?.used ?? role._count.userRoles),
+      used: (usage[role.id]?.used ?? role._count.userRoles),
+      legacyUserCount: usage[role.id]?.legacy ?? 0,
+      permissionCount: role._count.permissions,
+      dataScope: toDataScope((role.accessSettings as Array<{ recordScope: string | null }> | undefined)?.[0]?.recordScope) || null,
       createdAt: role.createdAt,
       updatedAt: role.updatedAt,
     }));
@@ -217,7 +233,7 @@ export async function GET(request: Request) {
     const dedupedRoles = [...byScope.values()];
 
     return NextResponse.json(
-      { roles: dedupedRoles, total: dedupedRoles.length },
+      { roles: dedupedRoles, total: dedupedRoles.length, dataScopes: DATA_SCOPES },
       {
         headers: {
           ...corsHeaders(),
@@ -243,28 +259,38 @@ export async function GET(request: Request) {
   }
 }
 
-// POST /api/rbac/roles - Create a new role
+/**
+ * POST /api/rbac/roles - Create a role (BUG_549 / BUG_550)
+ * Body: { name, key?, description?, tenantId?, companyId?, level?, status?,
+ *         dataScope?: 'own'|'team'|'department'|'branch'|'all',
+ *         permissions?: [{ permissionId, granted }],
+ *         moduleActions?: { [moduleKey]: ['view','edit', …] } }
+ * The key is derived from the name when omitted; the role is saved for the
+ * caller's tenant (Super Admin: the selected ?tenantId= / body.tenantId) so it
+ * appears in the Company masters list and in the Add Employee role dropdown
+ * immediately (both read GET /api/rbac/roles).
+ */
 export async function POST(request: Request) {
-  const db = await getDb(request);
   try {
-    const { user, db: dataDb } = await resolveAuthenticatedUser(request);
+    const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
       return NextResponse.json(
         { error: 'User not found' },
         { status: 404, headers: corsHeaders() }
       );
     }
+    const db = await getDb(request);
 
-    // Only super_admin and tenant_admin can create roles
-    if (user.role !== 'super_admin' && (user.role !== 'tenant_admin' && user.role !== 'ceo')) {
-      return NextResponse.json(
-        { error: 'Insufficient permissions to create roles' },
-        { status: 403, headers: corsHeaders() }
-      );
-    }
+    // BUG_551 — deny by default unless the role matrix allows role management
+    const deny = await requireRbacAdmin(db, user, { request, corsHeaders: corsHeaders() });
+    if (deny) return deny;
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
 
     const body = await request.json();
-    const { name, key, description, tenantId, companyId, level } = body;
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : keyFromName(name);
 
     if (!name || !key) {
       return NextResponse.json(
@@ -276,23 +302,25 @@ export async function POST(request: Request) {
     // Validate key format (alphanumeric and underscores only)
     if (!/^[a-z][a-z0-9_]*$/.test(key)) {
       return NextResponse.json(
-        { error: 'Role key must start with lowercase letter and contain only lowercase letters, numbers, and underscores' },
+        { error: 'Role key must start with a lowercase letter and contain only lowercase letters, numbers, and underscores' },
         { status: 400, headers: corsHeaders() }
       );
     }
 
+    const queryTenantId = new URL(request.url).searchParams.get('tenantId');
+
     // Determine the tenantId for the new role
-    // Treat empty string same as null
-    let roleTenantId: string | null = (tenantId && tenantId.trim() !== '') ? tenantId : null;
+    const bodyTenantId = typeof body.tenantId === 'string' && body.tenantId.trim() !== '' ? body.tenantId : null;
+    let roleTenantId: string | null = bodyTenantId || (queryTenantId || null);
 
     if (user.role === 'super_admin') {
-      // Super admin can create roles for any tenant (roleTenantId already set above)
+      // Super admin creates for the selected tenant (query/body) or globally
     } else {
       // Tenant admin can only create roles for their own tenant
       roleTenantId = user.tenantId;
 
       // Verify they're not trying to create for a different tenant
-      if (tenantId && tenantId !== user.tenantId) {
+      if (bodyTenantId && bodyTenantId !== user.tenantId) {
         return NextResponse.json(
           { error: 'Cannot create roles for a different tenant' },
           { status: 403, headers: corsHeaders() }
@@ -300,12 +328,14 @@ export async function POST(request: Request) {
       }
     }
 
+    const companyId = typeof body.companyId === 'string' && body.companyId ? body.companyId : null;
+
     // Check if role key already exists for this tenant/company combination
     const existingRole = await db.role.findFirst({
       where: {
         key,
         tenantId: roleTenantId,
-        companyId: companyId || null,
+        companyId,
       },
     });
 
@@ -316,16 +346,17 @@ export async function POST(request: Request) {
       );
     }
 
+    const parsedLevel = body.level != null && body.level !== '' ? Number(body.level) : 5;
     const role = await db.role.create({
       data: {
         name,
         key,
-        description: description || null,
+        description: body.description || null,
         tenantId: roleTenantId,
-        companyId: companyId || null,
-        level: level ?? 5,
+        companyId,
+        level: Number.isFinite(parsedLevel) ? parsedLevel : 5,
         isSystem: false,
-        status: 'active',
+        status: body.status || 'active',
         createdBy: user.id,
       },
       include: {
@@ -337,6 +368,29 @@ export async function POST(request: Request) {
         },
       },
     });
+
+    // BUG_549 — data scope + permission matrix saved with the role
+    const scopeIn: unknown = body.dataScope;
+    const dataScope = (typeof scopeIn === 'string' && (DATA_SCOPES as readonly string[]).includes(scopeIn) ? (scopeIn as (typeof DATA_SCOPES)[number]) : null);
+    if (dataScope) await writeRoleDataScope(db, role.id, dataScope, user.id);
+
+    let permissionRows: Array<{ permissionId: string; granted: boolean }> = [];
+    if (Array.isArray(body.permissions)) {
+      permissionRows = body.permissions
+        .filter((p: { permissionId?: unknown; granted?: unknown }) => p && typeof p.permissionId === 'string')
+        .map((p: { permissionId: string; granted?: boolean }) => ({ permissionId: p.permissionId, granted: p.granted !== false }));
+    } else if (body.moduleActions && typeof body.moduleActions === 'object') {
+      permissionRows = await moduleActionsToPermissions(db, body.moduleActions as Record<string, string[]>);
+    }
+    if (permissionRows.length > 0) {
+      const ids = permissionRows.map((p) => p.permissionId);
+      const valid = await db.permission.findMany({ where: { id: { in: ids } }, select: { id: true } });
+      const validIds = new Set(valid.map((p) => p.id));
+      const rows = permissionRows.filter((p) => validIds.has(p.permissionId));
+      if (rows.length) {
+        await db.rolePermission.createMany({ data: rows.map((p) => ({ roleId: role.id, permissionId: p.permissionId, granted: p.granted })), skipDuplicates: true });
+      }
+    }
 
     return NextResponse.json(
       {
@@ -351,8 +405,10 @@ export async function POST(request: Request) {
           companyId: role.companyId,
           status: role.status,
           createdBy: role.createdBy,
-          userCount: role._count.userRoles,
-          permissionCount: role._count.permissions,
+          userCount: 0,
+          used: 0,
+          permissionCount: permissionRows.length,
+          dataScope: dataScope || (await readRoleDataScope(db, role.id)),
           createdAt: role.createdAt,
           updatedAt: role.updatedAt,
         },

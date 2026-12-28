@@ -89,22 +89,29 @@ function mergeDeep(base: Record<string, unknown>, patch: Record<string, unknown>
   return out;
 }
 
+/**
+ * Settings are stored per tenant (EmployeeModuleSetting.tenantId). Tenant users
+ * are keyed by their own tenant; a Super Admin carries the SELECTED tenant via
+ * ?tenantId= (BUG_545 — "Super admin actions must carry the selected tenant"),
+ * falling back to the canonical getDb() router (test platform / demo rules).
+ */
 async function resolveTenantDb(req: NextRequest) {
   const token = getTokenFromHeaders(req);
-  if (!token) return { db: null, decoded: null };
+  if (!token) return { db: null, decoded: null, tenantId: '' };
   const decoded = await verifyToken(token);
-  if (!decoded) return { db: null, decoded: null };
-  const tenantId = (decoded.tenantId as string) || '';
+  if (!decoded) return { db: null, decoded: null, tenantId: '' };
+  const role = (decoded.role as string) || '';
+  const queryTenantId = new URL(req.url).searchParams.get('tenantId') || '';
+  const tenantId = role === 'super_admin' ? (queryTenantId || (decoded.tenantId as string) || '') : ((decoded.tenantId as string) || '');
   const db = tenantId ? await getDbForTenantById(tenantId) : await getDb(req);
-  return { db, decoded };
+  return { db, decoded, tenantId };
 }
 
 // GET /api/company-settings
 export async function GET(req: NextRequest) {
   try {
-    const { db, decoded } = await resolveTenantDb(req);
+    const { db, decoded, tenantId } = await resolveTenantDb(req);
     if (!db || !decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
-    const tenantId = (decoded.tenantId as string) || '';
 
     let value: Record<string, unknown> | null = null;
     try {
@@ -120,7 +127,7 @@ export async function GET(req: NextRequest) {
     }
 
     return NextResponse.json(
-      { settings: value ? mergeDeep(DEFAULT_SETTINGS, value) : DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS },
+      { settings: value ? mergeDeep(DEFAULT_SETTINGS, value) : DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, tenantId },
       { headers: corsHeaders() }
     );
   } catch (error: unknown) {
@@ -135,14 +142,13 @@ export async function PUT(req: NextRequest) {
     const block = await checkTenantStatusOrBlock(req, corsHeaders);
     if (block) return block;
 
-    const { db, decoded } = await resolveTenantDb(req);
+    const { db, decoded, tenantId } = await resolveTenantDb(req);
     if (!db || !decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const role = (decoded.role as string) || 'employee';
     if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(role)) {
       return NextResponse.json({ error: 'Only admins can save company settings' }, { status: 403, headers: corsHeaders() });
     }
-    const tenantId = (decoded.tenantId as string) || '';
-    if (!tenantId) return NextResponse.json({ error: 'Tenant context missing' }, { status: 400, headers: corsHeaders() });
+    if (!tenantId) return NextResponse.json({ error: 'Tenant context missing — select a tenant first' }, { status: 400, headers: corsHeaders() });
 
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== 'object') {

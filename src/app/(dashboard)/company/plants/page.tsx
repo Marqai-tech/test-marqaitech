@@ -69,7 +69,10 @@ export default function PlantsPage() {
   const router = useRouter();
   const { user } = useAuthStore();
   const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(user?.role || '');
-  const { companies, plants, loading, fetchPlants } = useCompanyData({ modules: ['companies', 'plants'] });
+  const isSuperAdmin = (user?.role || 'employee').toLowerCase() === 'super_admin';
+  const { companies, plants, loading, fetchPlants, selectedTenantId } = useCompanyData({ modules: ['companies', 'plants'] });
+  // BUG_545 — Super Admin writes carry the selected tenant
+  const tq = isSuperAdmin && selectedTenantId ? `?tenantId=${encodeURIComponent(selectedTenantId)}` : '';
 
   const [q, setQ] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -181,11 +184,12 @@ export default function PlantsPage() {
         establishmentDate: form.establishmentDate || null,
         pfDate: form.pfDate || null,
       };
+      if (isSuperAdmin && selectedTenantId) body.tenantId = selectedTenantId;
       if (editingId) {
-        await apiFetch('/api/plants', { method: 'PUT', body: JSON.stringify({ id: editingId, ...body }) });
+        await apiFetch(`/api/plants${tq}`, { method: 'PUT', body: JSON.stringify({ id: editingId, ...body }) });
         toast.success(`${form.name} updated`);
       } else {
-        await apiFetch('/api/plants', { method: 'POST', body: JSON.stringify(body) });
+        await apiFetch(`/api/plants${tq}`, { method: 'POST', body: JSON.stringify(body) });
         toast.success(`${form.name} saved`);
       }
       setShowForm(false);
@@ -201,7 +205,7 @@ export default function PlantsPage() {
     if (!deleteId) return;
     setDeleting(true);
     try {
-      await apiFetch(`/api/plants?id=${deleteId}`, { method: 'DELETE' });
+      await apiFetch(`/api/plants?id=${deleteId}${tq ? `&tenantId=${encodeURIComponent(String(selectedTenantId))}` : ''}`, { method: 'DELETE' });
       toast.success('Plant deleted');
       fetchPlants();
     } catch (err) {

@@ -12,7 +12,14 @@ const WF_TYPES: [string, string, string, string][] = [
   ['employee_activation', 'Employee Activation', '/employees/onboarding-tracker', 'New employee onboarding → activation approval chain'],
   ['update_profile', 'Profile Update Request', '/employees/update-requests', 'Employee self-service profile change requests'],
   ['probation_confirmation', 'Probation Confirmation', '/employees/probation', 'Probation review → confirm/extend/terminate'],
+  // BUG_514 — one company per tenant: the description no longer mentions "companies"
   ['transfer', 'Transfer', '/employees/transfer', 'Employee transfer between departments/branches'],
+  // HRMS_BUG_320 — Promotion was missing from the request-type list, so no
+  // Promotion approval workflow could ever be configured. The list in
+  // employee-module-rules.ts is not editable here, so the extended type is
+  // declared locally (the workflow-config API whitelist and the promotion
+  // route read the same 'promotion' workflowType).
+  ['promotion', 'Promotion', '/employees/promotion', 'Employee promotion with designation / CTC revision — routes through the configured chain like Transfer'],
   ['termination', 'Termination', '/employees/termination', 'Involuntary separation with compliance checks'],
   ['resignation', 'Resignation', '/employees/resignation', 'Voluntary resignation with exit survey'],
 ];
@@ -130,7 +137,7 @@ export default function WorkflowsPage() {
           </Card>
 
           {selType && curType ? (
-            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} existingTiers={curTiers}
+            <TierEditor key={selType} workflowType={selType} workflowName={curType[1]} description={curType[3]} existingTiers={curTiers}
               existingOptions={curConfig?.parsedConfig?.options} initialActive={curConfig?.isActive !== false}
               designations={designations} employees={employees} onSaved={loadConfigs} />
           ) : (
@@ -152,7 +159,7 @@ export default function WorkflowsPage() {
   );
 }
 
-function TierEditor({ workflowType, workflowName, existingTiers, existingOptions, initialActive, designations, employees, onSaved }: any) {
+function TierEditor({ workflowType, workflowName, description, existingTiers, existingOptions, initialActive, designations, employees, onSaved }: any) {
   const [tiers, setTiers] = useState<any[]>(existingTiers.length > 0 ? existingTiers.map((t: any) => ({ ...t })) : [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }]);
   const [saving, setSaving] = useState(false);
   const [active, setActive] = useState<boolean>(initialActive !== false);
@@ -172,29 +179,40 @@ function TierEditor({ workflowType, workflowName, existingTiers, existingOptions
   };
 
   const save = async () => {
+    // BUG_526 — validate every level before saving: no empty level, and a
+    // specific employee needs a designation + employee (mirrors the API).
+    if (!tiers.length) { toast('Add at least one approval level', 'red'); return; }
     for (let i = 0; i < tiers.length; i++) {
       const t = tiers[i];
-      if (t.approverType === 'specific_employee' && t.employeeId && t.designationId) {
+      const level = `Level ${i + 1}`;
+      if (!t.approverType) { toast(`${level}: select an approver for this level`, 'red'); return; }
+      if (t.approverType === 'specific_employee') {
+        if (!t.designationId) { toast(`${level}: select a designation for the specific employee`, 'red'); return; }
+        if (!t.employeeId) { toast(`${level}: select the employee who approves at this level`, 'red'); return; }
         const emp = employees.find((e: any) => e.id === t.employeeId);
         const empDesigId = emp?.designationId;
         if (empDesigId && t.designationId !== empDesigId && !t.alternateApproverReason?.trim()) {
-          toast(`Level ${i + 1}: Reason for alternate approver is mandatory`, 'red'); return;
+          toast(`${level}: Reason for alternate approver is mandatory`, 'red'); return;
         }
       }
     }
+    const timeout = Number(opts.proxyTimeoutHours);
+    if (!(timeout > 0)) { toast('Proxy timeout must be a positive number of hours', 'red'); return; }
     setSaving(true);
     try {
       const res = await fetch(apiUrl('/api/employees/workflow-config'), {
         method: 'POST', headers: getAuthHeaders(),
-        // BUG_525/526 — options are persisted next to tiers; isActive drives
-        // whether new requests of this type start an approval chain at all.
-        body: JSON.stringify({ workflowType, name: workflowName + ' Approval Workflow', tiers, isActive: active, options: { ...opts, proxyTimeoutHours: Number(opts.proxyTimeoutHours) > 0 ? Number(opts.proxyTimeoutHours) : DEFAULT_OPTIONS.proxyTimeoutHours } }),
+        // BUG_525/526 — levels, options and the Active state are persisted in
+        // one save; isActive drives whether new requests of this type start an
+        // approval chain at all.
+        body: JSON.stringify({ workflowType, name: workflowName + ' Approval Workflow', description, tiers, isActive: active, options: { ...opts, proxyTimeoutHours: timeout } }),
       });
       const d = await res.json().catch(() => ({} as any));
+      // success or the REAL error from the API (validation / transaction failure)
       if (d.error) toast(d.error, 'red');
       else if (!res.ok) toast(`Failed to save workflow (HTTP ${res.status})`, 'red');
       else {
-        toast(`${workflowName} workflow saved`);
+        toast(d.message || `${workflowName} workflow saved`);
         onSaved?.(); // BUG_526 — reload so the left nav badges + saved options refresh
       }
     } catch (e: any) { toast('Failed: ' + (e.message || ''), 'red'); }
@@ -310,12 +328,13 @@ function TierEditor({ workflowType, workflowName, existingTiers, existingOptions
           label="Email notifications" sub="Email the current approvers at each level" />
         <OptToggle on={!!opts.notifyInApp} onChange={(v: boolean) => setOpt('notifyInApp', v)}
           label="In-app notifications" sub="Notify the current approvers in the notification centre" />
+        {/* BUG_524 — the proxy timeout drives the engine's proxy escalation */}
         <div className="tgl-row">
           <div>
             <div className="tgl-l">Proxy timeout (hours)</div>
-            <div className="tgl-s">How long a proxy-routed level waits before escalating</div>
+            <div className="tgl-s">A pending level moves to the proxy after this long without a decision, or when the approver is on leave (decimals allowed, e.g. 0.25 = 15 minutes)</div>
           </div>
-          <Input type="number" min={1} max={8760} style={{ width: 110, textAlign: 'right' }}
+          <Input type="number" min={0.1} max={8760} step={0.25} style={{ width: 110, textAlign: 'right' }}
             value={opts.proxyTimeoutHours}
             onChange={(e: any) => setOpt('proxyTimeoutHours', e.target.value)} aria-label="Proxy timeout hours" />
         </div>

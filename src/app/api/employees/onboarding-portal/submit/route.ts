@@ -118,14 +118,15 @@ export async function POST(request: Request) {
       }
     }
 
-    // Self-heal (joiners stuck before the section-submit fix + BUG_431/462):
-    // a joiner whose sections were all submitted while the lifecycle was still
-    // invitation_sent / pending_joining could never complete this final step
-    // ("Invalid lifecycle transition") — walk through profile_in_progress first.
+    // BUG_462 — lifecycle recovery. invitation_sent → submitted_for_verification
+    // (and pending_joining → …) are now legal edges in employee-lifecycle.ts, so
+    // a joiner who never passed through profile_in_progress submits directly in
+    // one history row. The walk below stays as a safety net for a joiner stuck
+    // before those edges existed, and for a legacy row with no status at all.
     // After a correction round the lifecycle is needs_correction / resubmitted;
-    // those now go straight to submitted_for_verification (new edges in
-    // ALLOWED_TRANSITIONS). Anything else that cannot reach it is a real
-    // dead-end and gets a clear message instead of a 500.
+    // those go straight to submitted_for_verification (BUG_431/462). Anything
+    // else that cannot reach it is a real dead-end and gets a clear message
+    // instead of a 500.
     const current = (employee.lifecycleStatus as LifecycleStatus | null) || null;
     const actor = { actorUserId: auth.userId, actorName: `${employee.firstName} ${employee.lastName}` };
     // Already submitted for verification → the transition below is a no-op.
@@ -323,11 +324,15 @@ export async function GET(request: Request) {
     const active = lifecycleStatus === 'active';
     const canAccessEss = active;
 
-    let sections: Array<{ sectionKey: string; status: string; remarks: string | null }> = [];
+    // BUG_302 — include sectionName + submittedAt so the submitted-status page
+    // can render every section with its NAME and its submitted date/time even
+    // when the full sections GET is unavailable. Additive keys only — the gate
+    // (EssAccessGate) reads lifecycleStatus and is unaffected.
+    let sections: Array<{ sectionKey: string; sectionName: string; status: string; remarks: string | null; submittedAt: Date | null }> = [];
     try {
       sections = await db.employeeProfileSection.findMany({
         where: { employeeId: employee.id },
-        select: { sectionKey: true, status: true, remarks: true },
+        select: { sectionKey: true, sectionName: true, status: true, remarks: true, submittedAt: true },
       });
     } catch {
       // EmployeeProfileSection table might not exist — non-fatal
@@ -350,7 +355,7 @@ export async function GET(request: Request) {
       employee,
       active,
       canAccessEss,
-      sections: sections.map((s) => ({ sectionKey: s.sectionKey, status: s.status, remarks: s.remarks })),
+      sections: sections.map((s) => ({ sectionKey: s.sectionKey, sectionName: s.sectionName, status: s.status, remarks: s.remarks, submittedAt: s.submittedAt })),
       enabledSections,
       lifecycleStatus,
     });

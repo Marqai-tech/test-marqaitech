@@ -416,12 +416,12 @@ export async function POST(request: Request) {
     // key presence/notifications/calls by the chat identity (Employee.id).
     // Extra JWT claims are ignored by every existing verifyToken consumer,
     // so this is backwards-compatible.
-    let linkedEmp: { id?: string; credentialsInvitedAt?: Date | null; credentialsStatus?: string | null } | null = null;
+    let linkedEmp: { id?: string; credentialsInvitedAt?: Date | null; credentialsStatus?: string | null; lifecycleStatus?: string | null } | null = null;
     if (user.role !== 'super_admin') {
       try {
         linkedEmp = await db.employee.findFirst({
           where: { userId: user.id },
-          select: { id: true, credentialsInvitedAt: true, credentialsStatus: true },
+          select: { id: true, credentialsInvitedAt: true, credentialsStatus: true, lifecycleStatus: true },
         });
         if (linkedEmp?.credentialsStatus === 'invited' && linkedEmp.credentialsInvitedAt) {
           const invitedAt = new Date(linkedEmp.credentialsInvitedAt).getTime();
@@ -674,6 +674,10 @@ export async function POST(request: Request) {
         role: user.role,
         tenantId: user.tenantId,
         employeeId: linkedEmp?.id,
+        // BUG_303 — the lifecycle status rides the token so the Edge middleware
+        // can 403 non-allow-listed dashboard API calls for unactivated employees
+        // without a DB round trip ('ls' claim; empty for admins/staff).
+        ls: linkedEmp?.lifecycleStatus || '',
       },
       persistSession ? REMEMBER_TOKEN_TTL : SESSION_TOKEN_TTL,
     );

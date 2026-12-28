@@ -4,6 +4,7 @@ import { getCompanyFilter, getAuthInfo } from '@/lib/companyScope';
 import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { isServerLiveSite } from '@/lib/tenant-filter';
+import type { PrismaClient } from '@/generated/prisma/client';
 
 function corsHeaders() {
   return {
@@ -15,6 +16,51 @@ function corsHeaders() {
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
+}
+
+/**
+ * BUG_545 — data DB for a request. getDb() is the canonical router for tenant
+ * users; a Super Admin must carry the SELECTED tenant (?tenantId=, or the
+ * company whose tenant is implied by ?companyId=) so writes land in the same
+ * tenant database the list reads — previously POST/PUT/DELETE ignored it.
+ */
+async function resolveScopedDb(req: NextRequest, role: string): Promise<PrismaClient> {
+  const base = await getDb(req);
+  if (role !== 'super_admin') return base;
+  const url = new URL(req.url);
+  const tenantId = url.searchParams.get('tenantId');
+  const queryCompanyId = url.searchParams.get('companyId');
+  let db = base;
+  if (tenantId) {
+    const tenant = await getPlatformDb().tenant.findUnique({
+      where: { id: tenantId },
+      select: { slug: true },
+    });
+    if (tenant?.slug) db = await getDbForTenant(tenant.slug);
+  } else if (queryCompanyId) {
+    let company = await db.company.findUnique({ where: { id: queryCompanyId }, select: { companyGroupId: true } }).catch(() => null);
+    if (!company) company = await getPlatformDb().company.findUnique({ where: { id: queryCompanyId }, select: { companyGroupId: true } }).catch(() => null);
+    if (company?.companyGroupId) {
+      let group = await db.companyGroup.findUnique({ where: { id: company.companyGroupId }, select: { tenantId: true } }).catch(() => null);
+      if (!group) group = await getPlatformDb().companyGroup.findUnique({ where: { id: company.companyGroupId }, select: { tenantId: true } }).catch(() => null);
+      if (group?.tenantId) {
+        const tenant = await getPlatformDb().tenant.findUnique({ where: { id: group.tenantId }, select: { slug: true } });
+        if (tenant?.slug) db = await getDbForTenant(tenant.slug);
+      }
+    }
+  }
+  return db;
+}
+
+/**
+ * Tenant ownership check for writes. On the shared platform DB the record's
+ * tenant must match the caller's; on a dedicated tenant DB the database is the
+ * boundary (JWT tenantIds of legacy / QA accounts may differ).
+ */
+function belongsToCallerTenant(recordTenantId: string | null | undefined, callerTenantId: string | null, role: string, db: unknown): boolean {
+  if (role === 'super_admin') return true;
+  if (db !== getPlatformDb()) return true;
+  return !recordTenantId || recordTenantId === callerTenantId;
 }
 
 export async function GET(req: NextRequest) {
@@ -159,7 +205,6 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const db = await getDb(req);
   try {
     // ─── Tenant status guard: block writes for suspended/inactive tenants ───
     const tenantBlock = await checkTenantStatusOrBlock(req, corsHeaders);
@@ -169,6 +214,12 @@ export async function POST(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    // Only admins create / edit / delete organisation masters
+    if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(auth.role)) {
+      return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403, headers: corsHeaders() });
+    }
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, auth.role);
 
     const body = await req.json();
     const { name, code, companyId, branchId, headId, parentDepartmentId, status } = body;
@@ -188,6 +239,18 @@ export async function POST(req: NextRequest) {
 
     if (!resolvedCompanyId) {
       return NextResponse.json({ error: 'companyId is required' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // Company must exist and belong to the caller's tenant
+    const company = await db.company.findUnique({
+      where: { id: resolvedCompanyId },
+      select: { id: true, companyGroup: { select: { tenantId: true } } },
+    });
+    if (!company) {
+      return NextResponse.json({ error: 'Company not found in the selected tenant. Refresh the company switcher.' }, { status: 404, headers: corsHeaders() });
+    }
+    if (!belongsToCallerTenant(company.companyGroup?.tenantId, auth.tenantId, auth.role, db)) {
+      return NextResponse.json({ error: 'Company does not belong to your tenant' }, { status: 403, headers: corsHeaders() });
     }
 
     const department = await db.department.create({
@@ -214,12 +277,18 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const db = await getDb(req);
   try {
     const auth = await getAuthInfo(req);
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(auth.role)) {
+      return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403, headers: corsHeaders() });
+    }
+    const tenantBlock = await checkTenantStatusOrBlock(req, corsHeaders);
+    if (tenantBlock) return tenantBlock;
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, auth.role);
 
     const body = await req.json();
     const { id, ...updateData } = body;
@@ -228,16 +297,24 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({ error: 'Department ID is required' }, { status: 400, headers: corsHeaders() });
     }
 
-    const existing = await db.department.findUnique({ where: { id } });
+    const existing = await db.department.findUnique({
+      where: { id },
+      include: { company: { select: { companyGroup: { select: { tenantId: true } } } } },
+    });
     if (!existing) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404, headers: corsHeaders() });
     }
 
-    // Non-admin users can only update departments in their own company
+    // Tenant ownership (shared DB) + company switcher scope for non-admins
+    if (!belongsToCallerTenant(existing.company?.companyGroup?.tenantId, auth.tenantId, auth.role, db)) {
+      return NextResponse.json({ error: 'Forbidden: cannot modify department outside your tenant' }, { status: 403, headers: corsHeaders() });
+    }
     const companyFilter = await getCompanyFilter(req);
-    if (companyFilter && 'companyId' in companyFilter && existing.companyId !== companyFilter.companyId) {
+    if (companyFilter && 'companyId' in companyFilter && auth.role !== 'super_admin' && existing.companyId !== companyFilter.companyId) {
       return NextResponse.json({ error: 'Forbidden: cannot modify department outside your company' }, { status: 403, headers: corsHeaders() });
     }
+    // companyId cannot be re-pointed through the generic update
+    delete (updateData as Record<string, unknown>).companyId;
 
     const department = await db.department.update({
       where: { id },
@@ -256,12 +333,18 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const db = await getDb(req);
   try {
     const auth = await getAuthInfo(req);
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     }
+    if (!['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(auth.role)) {
+      return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403, headers: corsHeaders() });
+    }
+    const tenantBlock = await checkTenantStatusOrBlock(req, corsHeaders);
+    if (tenantBlock) return tenantBlock;
+    // BUG_545 — Super Admin writes carry the selected tenant
+    const db = await resolveScopedDb(req, auth.role);
 
     const { searchParams } = new URL(req.url);
     const id = searchParams.get('id');
@@ -270,15 +353,27 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: 'Department ID is required' }, { status: 400, headers: corsHeaders() });
     }
 
-    const existing = await db.department.findUnique({ where: { id } });
+    const existing = await db.department.findUnique({
+      where: { id },
+      include: { company: { select: { companyGroup: { select: { tenantId: true } } } }, _count: { select: { employees: true, designations: true } } },
+    });
     if (!existing) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404, headers: corsHeaders() });
     }
 
+    if (!belongsToCallerTenant(existing.company?.companyGroup?.tenantId, auth.tenantId, auth.role, db)) {
+      return NextResponse.json({ error: 'Forbidden: cannot delete department outside your tenant' }, { status: 403, headers: corsHeaders() });
+    }
     // Non-admin users can only delete departments in their own company
     const companyFilter = await getCompanyFilter(req);
-    if (companyFilter && 'companyId' in companyFilter && existing.companyId !== companyFilter.companyId) {
+    if (companyFilter && 'companyId' in companyFilter && auth.role !== 'super_admin' && existing.companyId !== companyFilter.companyId) {
       return NextResponse.json({ error: 'Forbidden: cannot delete department outside your company' }, { status: 403, headers: corsHeaders() });
+    }
+    if ((existing._count?.employees || 0) > 0 || (existing._count?.designations || 0) > 0) {
+      return NextResponse.json(
+        { error: `Cannot delete "${existing.name}": it has ${existing._count.employees} employee(s) and ${existing._count.designations} designation(s). Move them first.`, code: 'IN_USE' },
+        { status: 409, headers: corsHeaders() },
+      );
     }
 
     await db.department.delete({ where: { id } });

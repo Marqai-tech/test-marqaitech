@@ -3,7 +3,7 @@ import { useState, useEffect, useMemo, useCallback, type ChangeEvent, type Synth
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, SearchBox, toast,
-  getAuthHeaders, apiUrl, useCompanyOptions,
+  getAuthHeaders, apiUrl, useCompanyOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import './emp-styles.css';
 import { useEmpAccess } from './_empui/use-emp-access';
@@ -93,6 +93,10 @@ const TAB_DEFS: TabDef[] = [
   { key: 'active', label: 'Active Employees', statuses: ['active'] },
 ];
 
+// BUG_454 — Employment Type labels come from the Company employee-types master
+// (useEmployeeMasters('employment_type')) where possible; this static map is the
+// fallback for enums the master does not list. 'Probation' is a STATUS
+// (employeeStatus), never an employment type, so it is not offered as a type.
 const EMPLOYEE_TYPES: { value: string; label: string }[] = [
   { value: 'full_time', label: 'Full-time' },
   { value: 'part_time', label: 'Part-time' },
@@ -101,10 +105,9 @@ const EMPLOYEE_TYPES: { value: string; label: string }[] = [
   { value: 'consultant', label: 'Consultant' },
   { value: 'intern', label: 'Intern' },
   { value: 'trainee', label: 'Trainee' },
-  // BUG_454 — values Add Employee stores (Permanent / Probation / Casual /
-  // Apprentice) normalize to the same display labels instead of raw text.
+  // values Add Employee stores (Permanent / Casual / Apprentice) normalize to
+  // the same display labels instead of raw text.
   { value: 'permanent', label: 'Permanent' },
-  { value: 'probation', label: 'Probation' },
   { value: 'casual', label: 'Casual' },
   { value: 'apprentice', label: 'Apprentice' },
 ];
@@ -112,6 +115,14 @@ const EMPLOYEE_TYPES: { value: string; label: string }[] = [
 const EMPLOYEE_TYPE_LABELS: Record<string, string> = Object.fromEntries(
   EMPLOYEE_TYPES.map((t) => [t.value, t.label]),
 );
+
+// BUG_454 — master label ('Full-time') → Employee.employeeType enum, the same
+// inversion the HR detail editor uses; unknown master rows fall back to the raw value.
+const EMPLOYEE_TYPE_ENUM_BY_LABEL: Record<string, string> = {
+  'full-time': 'full_time', permanent: 'permanent', contract: 'contract', contractor: 'contract',
+  casual: 'casual', apprentice: 'apprentice', intern: 'intern', trainee: 'trainee',
+  'part-time': 'part_time', consultant: 'consultant',
+};
 
 const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'active', label: 'Active' },
@@ -155,21 +166,28 @@ interface RowMeta {
   _sourceOfHire: string;
   _experience: string;
   _languages: string;
+  // BUG_452 — remaining "Set by HR" fields (Salutation / Sub Type / Skill)
+  _salutation: string;
+  _subType: string;
+  _skill: string;
+  // BUG_454 — an Active row missing the mandatory Branch / Reporting Manager
+  _missingMandatory: string | null;
 }
 
 type ListRow = EmpRow & RowMeta;
 
 // BUG_452 — column selector: every HR-entered field the list API returns can
-// be shown as a list column (added to Company / Grade / Work Email / Status:
-// Phone, Work Mode, Gender, Cost Center, Shift, Source of Hire, Experience,
-// Languages). DOJ / Branch / Reporting Manager / Employee Type are already
-// fixed columns of the table. The selection persists in localStorage so HR
-// keeps their view between visits. (Skill / Sub Type / Personal Email are not
-// part of the /api/employees payload, so they cannot be offered here.)
+// be shown as a list column (Grade, Salutation, Sub Type, Skill, Work Email,
+// Status, Phone, Work Mode, Gender, Cost Center, Shift, Source of Hire,
+// Experience, Languages). DOJ / Branch / Reporting Manager / Employment Type
+// are already fixed columns of the table. The selection persists in localStorage
+// so HR keeps their view between visits. (Company / Legal Entity is removed per BUG_515.)
 type ExtraCol = { key: string; label: string; get: (r: ListRow) => string };
 const EXTRA_LIST_COLS: ExtraCol[] = [
-  // BUG_515 — 'company' removed from the selectable columns
   { key: 'grade', label: 'Grade', get: (r) => r._grade },
+  { key: 'salutation', label: 'Salutation', get: (r) => r._salutation },
+  { key: 'subType', label: 'Employee Sub Type', get: (r) => r._subType },
+  { key: 'skill', label: 'Skill', get: (r) => r._skill },
   { key: 'workEmail', label: 'Work Email', get: (r) => r._email || '—' },
   { key: 'status', label: 'Status (activation)', get: (r) => r._statusLabel },
   { key: 'phone', label: 'Mobile / Phone', get: (r) => r._phone },
@@ -246,9 +264,10 @@ function fmtManager(e: EmpRow): string {
   const mgr = m as Record<string, unknown>;
   return `${str(mgr.firstName)} ${str(mgr.lastName)}`.trim() || str(mgr.name) || '—';
 }
-function fmtEmpType(e: EmpRow): string {
-  const t = str(e.employeeType) || str(e.type);
-  return EMPLOYEE_TYPE_LABELS[t] || (t ? titleCase(t) : '—');
+
+/** BUG_454 — label for a stored employeeType enum: the Company employee-types master label first, then the static map, then pretty text. */
+function typeLabel(raw: string, masterLabelByEnum: Record<string, string>): string {
+  return masterLabelByEnum[raw] || EMPLOYEE_TYPE_LABELS[raw] || (raw ? titleCase(raw) : '—');
 }
 
 /**
@@ -426,7 +445,20 @@ export default function EmployeeListPage() {
   const [branchFilter, setBranchFilter] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  // BUG_452 — filters for the remaining HR-entered list fields
+  const [gradeFilter, setGradeFilter] = useState('');
+  const [subTypeFilter, setSubTypeFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  // BUG_454 — employment-type labels follow the Company employee-types master
+  const { names: employmentTypeNames } = useEmployeeMasters('employment_type');
+  const masterLabelByEnum = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const n of employmentTypeNames) {
+      const e = EMPLOYEE_TYPE_ENUM_BY_LABEL[String(n).trim().toLowerCase()];
+      if (e && !m[e]) m[e] = n;
+    }
+    return m;
+  }, [employmentTypeNames]);
 
   // Fetch the FULL list by paging through the API. The endpoint caps each
   // response at 100 rows even when a bigger `limit` is requested (a silent
@@ -467,35 +499,49 @@ export default function EmployeeListPage() {
   // Normalise + derive lifecycle status once per fetch.
   const rows = useMemo<ListRow[]>(
     () =>
-      raw.map((e) => ({
-        ...e,
-        _name: fmtName(e),
-        _empId: fmtEmpId(e),
-        _dept: fmtDept(e),
-        _desig: fmtDesig(e),
-        _branch: fmtBranch(e),
-        _mgr: fmtManager(e),
-        _type: fmtEmpType(e),
-        _doj: fmtDate(e.dateOfJoining || e.doj || e.joiningDate),
-        _lifecycle: deriveLifecycle(e),
-        _typeRaw: str(e.employeeType) || str(e.type),
-        _statusRaw: str(e.status).toLowerCase(),
-        _email: str(e.email) || str(e.officialEmail),
-        // BUG_452 — extra HR-entered columns for the column selector
-        // BUG_515 — company column removed (tenant-wide list)
-        _grade: str(e.grade) || '—',
-        // BUG_474 — lifecycle-derived, see activationStatusLabel().
-        _statusLabel: activationStatusLabel(deriveLifecycle(e)),
-        _phone: str(e.phone) || str(e.alternatePhone) || '—',
-        _workMode: titleCase(str(e.workMode)) || '—',
-        _gender: str(e.gender) || '—',
-        _costCenter: str(e.costCenter) || '—',
-        _shift: str(e.shift) || '—',
-        _sourceOfHire: titleCase(str(e.sourceOfHire)) || '—',
-        _experience: typeof e.experienceYears === 'number' ? String(e.experienceYears) : '—',
-        _languages: str(e.languagesKnown) || '—',
-      })),
-    [raw],
+      raw.map((e) => {
+        const lifecycle = deriveLifecycle(e);
+        const branch = fmtBranch(e);
+        const manager = fmtManager(e);
+        return {
+          ...e,
+          _name: fmtName(e),
+          _empId: fmtEmpId(e),
+          _dept: fmtDept(e),
+          _desig: fmtDesig(e),
+          _branch: branch,
+          _mgr: manager,
+          // BUG_454 — master-driven label for the stored employeeType enum
+          _type: typeLabel(str(e.employeeType) || str(e.type), masterLabelByEnum),
+          _doj: fmtDate(e.dateOfJoining || e.doj || e.joiningDate),
+          _lifecycle: lifecycle,
+          _typeRaw: str(e.employeeType) || str(e.type),
+          _statusRaw: str(e.status).toLowerCase(),
+          _email: str(e.email) || str(e.officialEmail),
+          // BUG_452 — extra HR-entered columns for the column selector
+          // BUG_515 — company column removed (tenant-wide list)
+          _grade: str(e.grade) || '—',
+          // BUG_474 — lifecycle-derived, see activationStatusLabel().
+          _statusLabel: activationStatusLabel(lifecycle),
+          _phone: str(e.phone) || str(e.alternatePhone) || '—',
+          _workMode: titleCase(str(e.workMode)) || '—',
+          _gender: str(e.gender) || '—',
+          _costCenter: str(e.costCenter) || '—',
+          _shift: str(e.shift) || '—',
+          _sourceOfHire: titleCase(str(e.sourceOfHire)) || '—',
+          _experience: typeof e.experienceYears === 'number' ? String(e.experienceYears) : '—',
+          _languages: str(e.languagesKnown) || '—',
+          _salutation: str(e.salutation) || '—',
+          _subType: str(e.employeeSubType) || str(e.subType) || '—',
+          _skill: str(e.skill) || '—',
+          // BUG_454 — an Active employee must have the mandatory Branch / Work
+          // Location and Reporting Manager (same rule the activation guard applies)
+          _missingMandatory: lifecycle === 'active'
+            ? ([branch === '—' ? 'Branch / Work Location' : null, manager === '—' ? 'Reporting Manager' : null].filter(Boolean) as string[]).join(' and ') || null
+            : null,
+        };
+      }),
+    [raw, masterLabelByEnum],
   );
 
   // Per-tab counts drive the tab pill numbers.
@@ -528,8 +574,25 @@ export default function EmployeeListPage() {
     return Array.from(s).sort();
   }, [rows]);
   const typeOptions = useMemo(() => {
+    // BUG_454 — the filter offers the Company employee-types master values (as
+    // employeeType enums); rows carrying a legacy value outside the master stay
+    // selectable too.
+    const master = employmentTypeNames
+      .map((n) => EMPLOYEE_TYPE_ENUM_BY_LABEL[String(n).trim().toLowerCase()] || n)
+      .filter(Boolean);
+    const fromRows = new Set<string>();
+    rows.forEach((r) => { if (r._typeRaw) fromRows.add(r._typeRaw); });
+    return Array.from(new Set([...master, ...Array.from(fromRows).sort()]));
+  }, [rows, employmentTypeNames]);
+  // BUG_452 — Grade / Sub Type filters over the values present in the list
+  const gradeOptions = useMemo(() => {
     const s = new Set<string>();
-    rows.forEach((r) => { if (r._typeRaw) s.add(r._typeRaw); });
+    rows.forEach((r) => { if (r._grade !== '—') s.add(r._grade); });
+    return Array.from(s).sort();
+  }, [rows]);
+  const subTypeOptions = useMemo(() => {
+    const s = new Set<string>();
+    rows.forEach((r) => { if (r._subType !== '—') s.add(r._subType); });
     return Array.from(s).sort();
   }, [rows]);
 
@@ -559,15 +622,17 @@ export default function EmployeeListPage() {
     if (branchFilter) r = r.filter((e) => e._branch === branchFilter);
     if (typeFilter) r = r.filter((e) => e._typeRaw === typeFilter);
     if (statusFilter) r = r.filter((e) => e._statusRaw === statusFilter);
+    if (gradeFilter) r = r.filter((e) => e._grade === gradeFilter);
+    if (subTypeFilter) r = r.filter((e) => e._subType === subTypeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
       r = r.filter(
         (e) =>
-          `${e._name} ${e._empId} ${e._email} ${e._desig}`.toLowerCase().includes(q),
+          `${e._name} ${e._empId} ${e._email} ${e._desig} ${e._branch} ${e._grade} ${e._subType} ${e._skill}`.toLowerCase().includes(q),
       );
     }
     return r;
-  }, [rows, tab, deptFilter, desigFilter, branchFilter, typeFilter, statusFilter, search]);
+  }, [rows, tab, deptFilter, desigFilter, branchFilter, typeFilter, statusFilter, gradeFilter, subTypeFilter, search]);
 
   const toggleExpand = useCallback((id: string) => {
     setExpandedId((cur) => (cur === id ? null : id));
@@ -579,8 +644,12 @@ export default function EmployeeListPage() {
     setBranchFilter('');
     setTypeFilter('');
     setStatusFilter('');
+    setGradeFilter('');
+    setSubTypeFilter('');
   };
-  const anyFilter = deptFilter || desigFilter || branchFilter || typeFilter || statusFilter;
+  const anyFilter = deptFilter || desigFilter || branchFilter || typeFilter || statusFilter || gradeFilter || subTypeFilter;
+  // BUG_454 — Active rows missing the mandatory Branch / Reporting Manager
+  const flaggedCount = useMemo(() => rows.filter((r) => r._lifecycle === 'active' && r._missingMandatory).length, [rows]);
 
   return (
     <div className="content-in">
@@ -625,6 +694,16 @@ export default function EmployeeListPage() {
 
       {/* BUG_515 — company-context banner removed: the tenant-wide list always
           renders every tenant employee regardless of the company switcher. */}
+      {/* BUG_454 — Active employees must have the mandatory Branch / Reporting Manager */}
+      {flaggedCount > 0 && (
+        <div className="info-b" style={{ marginBottom: 12 }}>
+          <Icon name="alert" size={15} />
+          <div>
+            <b>{flaggedCount} active employee{flaggedCount !== 1 ? 's are' : ' is'} missing the mandatory Branch / Work Location or Reporting Manager</b>
+            {' '}— marked with a warning in the list; open <b>Edit</b> on the record to set them (activation is blocked until they are set).
+          </div>
+        </div>
+      )}
 
       <Card pad={false}>
         {/* Filters toolbar */}
@@ -653,12 +732,13 @@ export default function EmployeeListPage() {
             onChange={setBranchFilter}
             options={branchOptions.length ? branchOptions : branches}
           />
+          {/* BUG_454 — "Employment Type" from the Company employee-types master; Probation is a status, not a type */}
           <FilterSelect
-            label="Employee Category"
+            label="Employment Type"
             value={typeFilter}
             onChange={setTypeFilter}
             options={typeOptions}
-            labelMap={(v) => EMPLOYEE_TYPE_LABELS[v] || v}
+            labelMap={(v) => typeLabel(v, masterLabelByEnum)}
           />
           <FilterSelect
             label="Status"
@@ -667,6 +747,9 @@ export default function EmployeeListPage() {
             options={STATUS_OPTIONS.map((s) => s.value)}
             labelMap={(v) => STATUS_OPTIONS.find((s) => s.value === v)?.label || v}
           />
+          {/* BUG_452 — Grade / Sub Type filters */}
+          <FilterSelect label="Grade" value={gradeFilter} onChange={setGradeFilter} options={gradeOptions} />
+          <FilterSelect label="Sub Type" value={subTypeFilter} onChange={setSubTypeFilter} options={subTypeOptions} />
           {anyFilter && (
             <Btn small variant="ghost" icon="x" onClick={clearFilters}>
               Clear
@@ -719,7 +802,7 @@ export default function EmployeeListPage() {
                   {visibleCols.map((c) => (
                     <th key={c.key}>{c.label}</th>
                   ))}
-                  <th>Emp Type</th>
+                  <th>Employment Type</th>
                   <th>Joined</th>
                   <th>Lifecycle</th>
                   <th style={{ width: 110, textAlign: 'right' }}>Actions</th>
@@ -823,7 +906,15 @@ function RowPair({
               <Avatar name={e._name} size={32} photo={str(e.avatar) || undefined} />
             </PresenceDot>
             <div style={{ minWidth: 0 }}>
-              <div className="strong">{e._name}</div>
+              <div className="strong">
+                {e._name}
+                {/* BUG_454 — Active employee missing the mandatory Branch / Reporting Manager */}
+                {e._missingMandatory && (
+                  <span title={`Active employee missing ${e._missingMandatory} — set it from Edit Employee`} style={{ marginLeft: 6, color: '#d97706', cursor: 'help' }}>
+                    <Icon name="alert" size={13} />
+                  </span>
+                )}
+              </div>
               <div className="muted xs" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {e._email || '—'}
               </div>

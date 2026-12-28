@@ -86,12 +86,79 @@ export async function attachUpdateRequestReviewer(
 export const SELF_SERVICE_LOCKED_FIELDS = new Set(['firstName', 'lastName']);
 
 /**
- * BUG_382 — Suffix / Alias / Place of Birth have no Employee column; they are
- * stored inside the onboarding Personal section JSON. Approved requests for
- * these field names are written back into that section (see PATCH
- * /api/employees/update-requests/[id] apply step).
+ * BUG_382/413 — onboarding fields that have NO Employee column: they are
+ * stored inside an EmployeeProfileSection JSON block (section key → JSON key).
+ * Approved requests for these field names are merged back into that section
+ * (see PATCH /api/employees/update-requests/[id] apply step →
+ * writeSectionJsonValue). `key` is the JSON key inside the section data.
  */
-export const PERSONAL_SECTION_JSON_FIELDS = ['suffix', 'alias', 'placeOfBirth'] as const;
+export const SECTION_JSON_FIELDS: Record<string, { section: string; key: string }> = {
+  // Personal section — Additional Details
+  suffix:      { section: 'personal', key: 'suffix' },
+  alias:       { section: 'personal', key: 'alias' },
+  placeOfBirth: { section: 'personal', key: 'placeOfBirth' },
+  // BUG_381/382 — Identification details captured on the onboarding Personal
+  // step (Name as on Aadhaar / Name as on PAN / Voter ID) are requestable
+  // exactly like the other onboarding fields instead of "include in remarks".
+  aadhaarName: { section: 'personal', key: 'aadhaarName' },
+  panName:     { section: 'personal', key: 'panName' },
+  voterId:     { section: 'personal', key: 'voterId' },
+  // Overseas section — visa / work permit details
+  visaType:          { section: 'overseas', key: 'visaType' },
+  workPermitDetails: { section: 'overseas', key: 'workPermitDetails' },
+  // Bank section — branch of the salary account
+  bankBranch: { section: 'bank', key: 'branch' },
+};
+/** Field names that live in the onboarding Personal section JSON. */
+export const PERSONAL_SECTION_JSON_FIELDS: readonly string[] = Object.entries(SECTION_JSON_FIELDS)
+  .filter(([, v]) => v.section === 'personal')
+  .map(([k]) => k);
+export function isSectionJsonField(fieldName: string): boolean {
+  return fieldName in SECTION_JSON_FIELDS;
+}
+
+/**
+ * BUG_382/385/413 — requestable fields the engine knows about that are NOT in
+ * @/lib/employee-config's default rules (which also live in every tenant's
+ * saved `employee_field_rules` setting): the section-JSON fields above plus
+ * Grade (a raw Employee column HR sets in Add Employee, requestable through a
+ * dropdown derived from the designation levels). Served from here so the
+ * Update Request form and the engine stay in step without touching tenant data.
+ */
+export const EXTRA_REQUESTABLE_FIELD_RULES: Record<string, { sensitivity: FieldSensitivity; category: string; label: string }> = {
+  aadhaarName:        { sensitivity: 'high', category: 'kyc',        label: 'Name as on Aadhaar' },
+  panName:            { sensitivity: 'high', category: 'kyc',        label: 'Name as on PAN' },
+  voterId:            { sensitivity: 'high', category: 'kyc',        label: 'Voter ID' },
+  visaType:           { sensitivity: 'high', category: 'kyc',        label: 'Visa / Work Permit Type' },
+  workPermitDetails:  { sensitivity: 'high', category: 'kyc',        label: 'Work Permit Details' },
+  bankBranch:         { sensitivity: 'high', category: 'financial',   label: 'Bank Branch' },
+  grade:              { sensitivity: 'high', category: 'employment',  label: 'Grade' },
+};
+
+/**
+ * BUG_379/380/448 — Health and Statutory were removed from onboarding, so
+ * they are not part of the Update Request form either. A direct API call
+ * with one of these field names is refused with a clear reason (label shown).
+ */
+export const REMOVED_REQUEST_FIELDS: Record<string, string> = {
+  bloodGroup: 'Blood Group',
+  pfNumber: 'PF Number', pfUAN: 'PF UAN',
+  pfNomineeName: 'PF Nominee Name', pfNomineeRelation: 'PF Nominee Relationship', pfNomineePercentage: 'PF Nominee Share',
+  esiNumber: 'ESI Number', esiDispensary: 'ESI Dispensary', esiNomineeName: 'ESI Nominee Name', esiNomineeRelation: 'ESI Nominee Relationship',
+  professionalTaxNumber: 'Professional Tax Number', lwfNumber: 'LWF Number',
+};
+export const REMOVED_SECTION_REQUESTS: Record<string, string> = { health: 'Health' };
+
+/**
+ * BUG_305 — fields NEITHER Add Employee nor the onboarding portal ever
+ * captures. The New Request form does not offer them (the client owns the
+ * field lists); this map makes a direct API call fail with the same clear
+ * refusal so a legacy caller cannot sneak them back in.
+ */
+export const NEVER_CAPTURED_REQUEST_FIELDS: Record<string, string> = {
+  alternatePhone: 'Alternate Phone',
+  spouseName: 'Spouse Name',
+};
 
 export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; category: string; label: string }> = {
   // Contact (low-risk — direct update)
@@ -140,13 +207,15 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   accountType:         { sensitivity: 'high', category: 'financial',  label: 'Account Type' },
   // Bug-sheet BUG_382/386 — remaining onboarding Personal / Contact / KYC columns
   middleName:          { sensitivity: 'high', category: 'personal',   label: 'Middle Name' },
-  spouseName:          { sensitivity: 'high', category: 'personal',   label: 'Spouse Name' },
   fatherName:          { sensitivity: 'high', category: 'personal',   label: 'Father / Husband Name' },
   motherName:          { sensitivity: 'high', category: 'personal',   label: 'Mother Name' },
   childrenCount:       { sensitivity: 'high', category: 'personal',   label: 'No. of Children' },
   religion:            { sensitivity: 'high', category: 'personal',   label: 'Religion' },
   bloodGroup:          { sensitivity: 'high', category: 'personal',   label: 'Blood Group' },
-  alternatePhone:      { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
+  // BUG_305 — spouseName / alternatePhone removed: neither Add Employee nor
+  // the onboarding portal ever captures them (the portal stores an alternate
+  // phone only inside an emergency-contact row), so they are not requestable.
+  // They are refused explicitly in applyEmployeeFieldChange (NEVER_CAPTURED_REQUEST_FIELDS).
   // (emergencyContactRelation / currentAddress / currentCity / currentState /
   // currentZipCode / currentCountry are defined in the Contact block above —
   // duplicate object keys are a TS1117 error and the later labels were dead.)
@@ -179,6 +248,14 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   status:              { sensitivity: 'restricted', category: 'system', label: 'Employee Status' },
   // BUG_385 — master-data field requestable through a company-masters dropdown
   companyId:           { sensitivity: 'high', category: 'employment', label: 'Company / Legal Entity' },
+  grade:               { sensitivity: 'high', category: 'employment', label: 'Grade' },
+  // BUG_382/413 — onboarding fields stored in a profile-section JSON block
+  aadhaarName:         { sensitivity: 'high', category: 'kyc',        label: 'Name as on Aadhaar' },
+  panName:             { sensitivity: 'high', category: 'kyc',        label: 'Name as on PAN' },
+  voterId:             { sensitivity: 'high', category: 'kyc',        label: 'Voter ID' },
+  visaType:            { sensitivity: 'high', category: 'kyc',        label: 'Visa / Work Permit Type' },
+  workPermitDetails:   { sensitivity: 'high', category: 'kyc',        label: 'Work Permit Details' },
+  bankBranch:          { sensitivity: 'high', category: 'financial',  label: 'Bank Branch' },
 };
 
 /**
@@ -289,7 +366,7 @@ type EngineDb = RawSqlDb & {
     findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
     update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
-  employeeProfileSection: { findFirst: (args: Record<string, unknown>) => Promise<{ data?: string | null } | null> };
+  employeeProfileSection: { findFirst: (args: Record<string, unknown>) => Promise<{ id?: string; data?: string | null } | null> };
   employeeUpdateRequest: {
     create: (args: Record<string, unknown>) => Promise<{ id: string; oldValue?: string | null; newValue?: string }>;
     update: (args: Record<string, unknown>) => Promise<{ id: string; oldValue?: string | null; newValue?: string }>;
@@ -320,11 +397,11 @@ function asStoredString(value: unknown): string {
   return value === undefined || value === null ? '' : String(value);
 }
 
-/** Current Personal-section JSON of an employee (suffix / alias / placeOfBirth live here). */
-async function readPersonalSectionJson(db: Record<string, unknown>, employeeId: string): Promise<Record<string, unknown>> {
+/** Current JSON of the profile section that stores a section-JSON field (suffix / voterId / visaType / bank branch…). */
+async function readSectionJson(db: Record<string, unknown>, employeeId: string, sectionKey: string): Promise<Record<string, unknown>> {
   let row: { data?: string | null } | null = null;
   try {
-    row = await engineDb(db).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'personal' }, select: { data: true } });
+    row = await engineDb(db).employeeProfileSection.findFirst({ where: { employeeId, sectionKey }, select: { data: true } });
   } catch {
     return {};
   }
@@ -338,6 +415,56 @@ async function readPersonalSectionJson(db: Record<string, unknown>, employeeId: 
 }
 
 /**
+ * BUG_382/413 — write an APPROVED section-JSON field (a field with no
+ * Employee column) back into the onboarding profile-section row, creating the
+ * row when it does not exist yet. An empty value clears the key.
+ */
+export async function writeSectionJsonValue(
+  db: Record<string, unknown>,
+  employeeId: string,
+  fieldName: string,
+  value: unknown,
+): Promise<void> {
+  const meta = SECTION_JSON_FIELDS[fieldName];
+  if (!meta) throw new Error(`${fieldName} is not a profile-section field`);
+  const sectionKey = meta.section;
+  const row = await engineDb(db).employeeProfileSection.findFirst({ where: { employeeId, sectionKey }, select: { id: true, data: true } });
+  let data: Record<string, unknown> = {};
+  try { data = row?.data ? (typeof row.data === 'string' ? JSON.parse(row.data) : row.data) : {}; } catch { data = {}; }
+  data = { ...data, [meta.key]: value };
+  const json = JSON.stringify(data);
+  if (row?.id) {
+    await (db as any).employeeProfileSection.update({ where: { id: row.id }, data: { data: json } });
+    return;
+  }
+  await (db as any).employeeProfileSection.create({
+    data: {
+      employeeId,
+      sectionKey,
+      sectionName: sectionKey.charAt(0).toUpperCase() + sectionKey.slice(1),
+      status: 'in_progress',
+      data: json,
+    },
+  });
+}
+
+/**
+ * BUG_306 — the onboarding Bank section stores the employee-entered salary
+ * account under these JSON keys. When the matching Employee column is empty
+ * (a joiner onboarded before the bank write-back existed, or a tenant where
+ * the write-back did not run), the current-value reader falls back to the
+ * section JSON so "Value on record" shows what the employee actually entered
+ * instead of "Not provided". Mirrors hydrateEmployeeFromSections' bank case.
+ */
+const BANK_SECTION_COLUMN_FALLBACK: Record<string, string> = {
+  accountHolderName: 'accountHolderName',
+  bankName: 'bankName',
+  accountType: 'accountType',
+  bankAccountNo: 'accountNumber',
+  bankIfscCode: 'ifsc',
+};
+
+/**
  * Read the value currently on record for a requestable field. Returns
  * `found: false` only when the employee row itself does not exist.
  */
@@ -347,11 +474,12 @@ export async function readEmployeeColumnValue(
   fieldName: string,
 ): Promise<{ found: boolean; value: string }> {
   try {
-    if ((PERSONAL_SECTION_JSON_FIELDS as readonly string[]).includes(fieldName)) {
+    const sectionMeta = SECTION_JSON_FIELDS[fieldName];
+    if (sectionMeta) {
       const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { id: true } });
       if (!emp) return { found: false, value: '' };
-      const data = await readPersonalSectionJson(db, employeeId);
-      return { found: true, value: asStoredString(data[fieldName]) };
+      const data = await readSectionJson(db, employeeId, sectionMeta.section);
+      return { found: true, value: asStoredString(data[sectionMeta.key]) };
     }
     if (isRawProfileColumn(fieldName)) {
       try {
@@ -370,7 +498,15 @@ export async function readEmployeeColumnValue(
     }
     const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { [fieldName]: true } });
     if (!emp) return { found: false, value: '' };
-    return { found: true, value: asStoredString(emp[fieldName]) };
+    const value = asStoredString(emp[fieldName]);
+    if (value !== '' || !BANK_SECTION_COLUMN_FALLBACK[fieldName]) {
+      return { found: true, value };
+    }
+    // BUG_306 — empty bank column: fall back to what the employee entered in
+    // the onboarding Bank section (the write-back copies it to the Employee
+    // columns on submit, so this only matters for older / partially-migrated rows).
+    const bankData = await readSectionJson(db, employeeId, 'bank');
+    return { found: true, value: asStoredString(bankData[BANK_SECTION_COLUMN_FALLBACK[fieldName]]) };
   } catch {
     return { found: false, value: '' };
   }
@@ -389,6 +525,11 @@ export async function writeEmployeeColumnValue(
 ): Promise<void> {
   if (isProfilePhotoField(fieldName)) {
     throw new Error('Profile photo requests are applied through applyApprovedProfilePhoto()');
+  }
+  if (isSectionJsonField(fieldName)) {
+    // BUG_382/413 — no Employee column: merge into the onboarding section JSON.
+    await writeSectionJsonValue(db, employeeId, fieldName, value);
+    return;
   }
   if (isRawProfileColumn(fieldName)) {
     await ensureEmployeeProfileColumns(db as unknown as PrismaClient);
@@ -470,6 +611,23 @@ export async function applyEmployeeFieldChange(
 ): Promise<FieldChangeResult> {
   const { auth, employeeId, fieldName } = opts;
 
+  // BUG_379/380/448 — Health and Statutory were removed from onboarding, so
+  // they are not part of the Update Request form either. Refuse them with a
+  // clear reason instead of silently creating a request nobody can review.
+  const removedSection = REMOVED_SECTION_REQUESTS[fieldName];
+  if (removedSection) {
+    return { ok: false, status: 400, applied: false, error: `The ${removedSection} section is no longer part of the profile form (it was removed from onboarding). Contact HR if a ${removedSection.toLowerCase()} detail on record needs a correction.` };
+  }
+  const removedField = REMOVED_REQUEST_FIELDS[fieldName];
+  if (removedField) {
+    return { ok: false, status: 400, applied: false, error: `${removedField} is no longer part of the profile form (the Health / Statutory section was removed from onboarding). Contact HR if the value on record needs a correction.` };
+  }
+  // BUG_305 — fields nobody ever captures (Alternate Phone, Spouse Name).
+  const neverCaptured = NEVER_CAPTURED_REQUEST_FIELDS[fieldName];
+  if (neverCaptured) {
+    return { ok: false, status: 400, applied: false, error: `${neverCaptured} is not captured by Add Employee or the onboarding profile, so it cannot be requested here. Contact HR if the value on record needs a correction.` };
+  }
+
   // Task 158 — SECTION requests (Experience / Achievements / Documents /
   // Verification / Health) carry a JSON payload instead of a single column
   // value. They always route through the HR approval chain — never applied
@@ -504,7 +662,10 @@ export async function applyEmployeeFieldChange(
   // Saved tenant settings are the authority. The default is persisted only
   // for first-time tenants so all subsequent requests read configuration.
   const fieldRules = await loadEmployeeFieldRules(db, opts.req || new Request('http://local/'));
-  const fieldConfig = fieldRules[fieldName];
+  // BUG_382/385/413 — onboarding fields missing from the tenant's saved rules
+  // (Aadhaar/PAN names, Voter ID, visa, bank branch, Grade) resolve from the
+  // engine's own rule table so a request never fails as "Unknown field".
+  const fieldConfig = fieldRules[fieldName] ?? EXTRA_REQUESTABLE_FIELD_RULES[fieldName];
   if (!fieldConfig) return { ok: false, status: 400, error: `Unknown field: ${fieldName}`, applied: false };
   if (SELF_SERVICE_LOCKED_FIELDS.has(fieldName)) {
     return { ok: false, status: 403, error: `${fieldConfig.label} is locked for self-service — contact HR/Admin to change it.`, applied: false };

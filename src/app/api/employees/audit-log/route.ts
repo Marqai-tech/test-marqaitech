@@ -18,6 +18,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 
 function corsHeaders() {
@@ -104,6 +105,11 @@ export async function GET(req: NextRequest) {
 
     const url = new URL(req.url);
     const limit = Math.min(Number(url.searchParams.get('limit') || 200) || 200, 500);
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
     const section = url.searchParams.get('section') || '';
     const employeeFilter = url.searchParams.get('employeeId') || '';
     const userFilter = url.searchParams.get('userId') || '';

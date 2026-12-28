@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle, raw SQL rows and lifecycle JSON payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
@@ -9,12 +10,40 @@ import type { ProbationNoticeSection } from '@/lib/employee-module-defaults';
 import {
   computeNoticeDays,
   addUtcDays,
-  defaultExitChecklist,
+  buildExitChecklistFromConfig,
+  checklistHasOwners,
+  clearanceStatusOf,
+  normalizeExitAutoActions,
   parseJsonbArray,
+  parseJsonObject,
+  parseExitAutoRunLog,
   parseExitChecklist,
+  EXIT_AUTO_ACTIONS_KEY,
+  EXIT_AUTO_ACTIONS_DEFAULT,
+  RESIGNATION_SYNC_STATEMENTS,
+  type ConfigChecklistStep,
+  type ExitAutoActions,
 } from '@/lib/notice-period';
 import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+/* BUG_310 — readable running request numbers per tenant (RES-001 …); NUMBERING ONLY */
+import { nextRequestNumber } from '@/lib/request-numbering';
+
+/**
+ * BUG_310 — lazily give legacy resignation rows a readable RES-nnn: every row
+ * with a NULL requestNo draws the next number, oldest first, so the running
+ * numbers follow submission order. The column is additive (runtime DDL).
+ */
+async function backfillResignationRequestNos(db: { $executeRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown>; $queryRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown> }, tenantId: string): Promise<void> {
+  try {
+    await db.$executeRawUnsafe(`ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`);
+    const missing = (await db.$queryRawUnsafe(`SELECT "id" FROM "Resignation" WHERE "requestNo" IS NULL ORDER BY "createdAt" ASC LIMIT 200`) as Array<{ id: string }>) || [];
+    for (const row of missing) {
+      const requestNo = await nextRequestNumber(db, tenantId || null, 'resignation');
+      await db.$executeRawUnsafe(`UPDATE "Resignation" SET "requestNo"=$1 WHERE "id"=$2 AND "requestNo" IS NULL`, requestNo, String(row.id));
+    }
+  } catch { /* numbering stays unassigned — the UI falls back to the record id */ }
+}
 
 /** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
 type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
@@ -23,6 +52,15 @@ type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
 const LIST_PRIVILEGED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
 /** Roles allowed to file a resignation on behalf of another employee. */
 const RESIGNATION_ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+
+/** Resignation statuses the tracker and the pages render (BUG_540). */
+const KNOWN_RESIGNATION_STATUSES = ['pending', 'pending_approval', 'approved', 'notice_period', 'rejected', 'cancelled', 'withdrawn', 'completed'];
+
+/** Per-tenant exit automation policy (BUG_541 / BUG_544). */
+async function loadExitAutoActions(db: Record<string, unknown>, request: Request): Promise<ExitAutoActions> {
+  const stored = await loadEmployeeSetting<Partial<ExitAutoActions>>(db, request, EXIT_AUTO_ACTIONS_KEY, { ...EXIT_AUTO_ACTIONS_DEFAULT });
+  return normalizeExitAutoActions(stored);
+}
 
 function corsHeaders() {
   return {
@@ -66,19 +104,33 @@ export async function GET(request: Request) {
 
     const role = String(decoded.role ?? '');
     const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
 
     // ─── Employee Module rules — Probation & Notice config (BUG_486) ───
+    // BUG_542 — the Onboarding & Separation steps are needed as well: they
+    // build the clearance checklist (owners + due dates) for every separation.
     let pnSection: ProbationNoticeSection | null = null;
+    let separationSteps: ConfigChecklistStep[] | null = null;
     try {
       const rules = await getEmpModuleRules(db as unknown as EmpRulesDb, tenantId || null);
       pnSection = rules.probationNotice;
+      separationSteps = rules.onboardingSeparation?.separation ?? null;
     } catch (rulesErr) {
       console.warn('[Resignation GET] employee-module rules load failed (non-fatal):', rulesErr);
     }
     const buyoutAllowed = pnSection ? pnSection.buyout !== false : true;
     const earlyReleaseAllowed = pnSection ? pnSection.earlyRelease !== false : true;
+    // BUG_544 — notice-period start policy (per tenant, see Auto-actions card)
+    const exitAuto = await loadExitAutoActions(db as unknown as Record<string, unknown>, request).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT }));
 
     const { searchParams } = new URL(request.url);
+    // BUG_540 — the Notice Period Tracker asks for tracker=1: only complete
+    // resignation applications with a linked employee and a known status.
+    const trackerOnly = searchParams.get('tracker') === '1';
 
     // ─── ?preview=1 — server-side notice computation for the caller ───
     if (searchParams.get('preview') === '1') {
@@ -106,13 +158,15 @@ export async function GET(request: Request) {
       }
       const emp = await db.employee.findUnique({
         where: { id: targetEmployeeId },
-        select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true },
+        select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true },
       }).catch(() => null);
+      // BUG_543 — same computation as POST (type + probation window + management)
       const noticeDays = computeNoticeDays({
         employmentType: emp?.employeeType,
         employeeStatus: emp?.employeeStatus,
         isManagement: emp?.isManagement,
         noticePeriodDays: emp?.noticePeriodDays,
+        dateOfJoining: emp?.dateOfJoining,
         config: pnSection,
       });
       const lastWorkingDay = addUtcDays(parsedDate, noticeDays);
@@ -141,13 +195,10 @@ export async function GET(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalPhone" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "attachmentName" TEXT`,
-        // BUG_486 — notice buyout / early release / exit checklist / withdrawal reason
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
-        // BUG_513 — the workflow tiers the request started with are snapshotted on the row
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
+        /* BUG_310 — readable display number (RES-nnn); the cuid-style id stays the DB key */
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`,
+        // BUG_486 / BUG_513 / BUG_541 / BUG_542 — additive columns (shared list)
+        ...RESIGNATION_SYNC_STATEMENTS,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -155,6 +206,9 @@ export async function GET(request: Request) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
       }
     } catch { /* non-fatal */ }
+
+    // BUG_310 — legacy rows get their RES-nnn on first list/tracker read (oldest first)
+    await backfillResignationRequestNos(db, tenantId);
 
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '20');
@@ -173,7 +227,8 @@ export async function GET(request: Request) {
         const emptyBody: Record<string, unknown> = {
           resignations: [],
           pagination: { page, limit, total: 0, totalPages: 0 },
-          config: { buyoutAllowed, earlyReleaseAllowed, withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval' },
+          config: { buyoutAllowed, earlyReleaseAllowed, withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval', noticeStarts: exitAuto.noticeStarts },
+          exitAutoActions: exitAuto,
         };
         if (scopeMine) emptyBody.workflowTiers = [];
         return NextResponse.json(emptyBody, { headers: corsHeaders() });
@@ -193,12 +248,21 @@ export async function GET(request: Request) {
       params.push(status);
       conditions.push(`r."status" = $${params.length}`);
     }
+    // BUG_540 — tracker rows must belong to a real employee and carry a
+    // status the tracker renders; orphaned / malformed rows are excluded
+    // here AND by the INNER JOIN below (no more 'Unknown' rows).
+    if (trackerOnly) {
+      conditions.push(`r."employeeId" IS NOT NULL AND r."employeeId" <> ''`);
+      conditions.push(`r."status" IN (${KNOWN_RESIGNATION_STATUSES.map((s) => `'${s}'`).join(',')})`);
+    }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     let total = 0;
     try {
       const countRows = await db.$queryRawUnsafe(
-        `SELECT COUNT(*)::int AS count FROM "Resignation" r ${whereClause}`,
+        trackerOnly
+          ? `SELECT COUNT(*)::int AS count FROM "Resignation" r JOIN "Employee" e ON e."id" = r."employeeId" ${whereClause}`
+          : `SELECT COUNT(*)::int AS count FROM "Resignation" r ${whereClause}`,
         ...params,
       ) as Array<{ count: number }>;
       total = countRows?.[0]?.count || 0;
@@ -218,7 +282,7 @@ export async function GET(request: Request) {
            d."name" AS "deptName",
            des."title" AS "desgTitle"
          FROM "Resignation" r
-         LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+         ${trackerOnly ? 'JOIN' : 'LEFT JOIN'} "Employee" e ON e."id" = r."employeeId"
          LEFT JOIN "Department" d ON d."id" = e."departmentId"
          LEFT JOIN "Designation" des ON des."id" = e."designationId"
          ${whereClause}
@@ -264,10 +328,15 @@ export async function GET(request: Request) {
       buyoutDays: number | null;
       earlyRelease: boolean | null;
       withdrawalReason: string | null;
+      approvedAt: string | null;
+      clearanceStatus: string | null;
+      autoActions: unknown;
+      autoRun: unknown;
       approvalTiers: unknown;
       personalEmail: string | null;
       personalPhone: string | null;
       attachmentName: string | null;
+      requestNo: string | null;
       createdAt: string;
       updatedAt: string;
     }
@@ -283,6 +352,7 @@ export async function GET(request: Request) {
       employeeStatus: string | null;
       isManagement: boolean | null;
       noticePeriodDays: number | null;
+      dateOfJoining: string | null;
     };
     const noticeEmployeeIds = Array.from(
       new Set((rows as unknown as RawRow[]).map((r) => String(r.employeeId || '')).filter(Boolean)),
@@ -296,6 +366,7 @@ export async function GET(request: Request) {
             employeeStatus: true,
             isManagement: true,
             noticePeriodDays: true,
+            dateOfJoining: true,
           },
         }).catch(() => [])
       : [];
@@ -311,12 +382,15 @@ export async function GET(request: Request) {
       // (same computation as POST: per-employee override > managersNotice >
       // noticeInProbation > noticeAfter), used by the tracker to display the
       // projected LWD for requests that are NOT approved yet.
+      // BUG_543 — the probation window is also detected from the joining date
+      // + configured probation months, not only from the stored status.
       const noticeEmp = empById.get(r.employeeId);
       const configNoticeDays = computeNoticeDays({
         employmentType: noticeEmp?.employeeType ?? null,
         employeeStatus: noticeEmp?.employeeStatus ?? null,
         isManagement: noticeEmp?.isManagement ?? null,
         noticePeriodDays: noticeEmp?.noticePeriodDays ?? null,
+        dateOfJoining: noticeEmp?.dateOfJoining ?? null,
         config: pnSection,
       });
       const projectedLastWorkingDate = resignationDateOut
@@ -335,13 +409,38 @@ export async function GET(request: Request) {
       const noticeAdjusted =
         Boolean(r.buyoutDays) || approvalHistoryOut.some((h) => h?.action === 'extend');
 
+      // BUG_542 — effective clearance checklist: the live Employee
+      // Configuration > Onboarding & Separation steps (owners + due dates)
+      // wrapped over the stored steps. Legacy rows that still carry the five
+      // owner-less defaults get the config projection here (done flags kept
+      // through the legacy-name aliases); the stored JSONB is upgraded on the
+      // first checklist PATCH.
+      const storedChecklist = parseExitChecklist(r.exitChecklist);
+      const lwdForSteps = r.status === 'approved' && storedLwdValid
+        ? r.lastWorkingDate
+        : (projectedLastWorkingDate || r.lastWorkingDate);
+      let exitChecklistOut = storedChecklist;
+      if (!checklistHasOwners(storedChecklist)) {
+        const rebuilt = buildExitChecklistFromConfig(
+          separationSteps,
+          { resignationDate: resignationDateOut, lastWorkingDate: lwdForSteps, approvalDate: r.approvedAt },
+          storedChecklist,
+        );
+        if (checklistHasOwners(rebuilt)) exitChecklistOut = rebuilt;
+      }
+      const clearanceStatus = clearanceStatusOf(exitChecklistOut);
+
+      // BUG_540 — the employee's OWN current details (live Employee row)
+      // win over the snapshot stored on the request at submission time.
+      const liveName = `${r.empFirstName || ''} ${r.empLastName || ''}`.trim();
+
       return {
         id: r.id,
         employeeId: r.employeeId,
-        employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
-        employeeCode: r.employeeCode || r.empCode || '—',
-        department: r.department || r.deptName || '—',
-        designation: r.designation || r.desgTitle || '—',
+        employeeName: liveName || r.employeeName || 'Unknown',
+        employeeCode: r.empCode || r.employeeCode || '—',
+        department: r.deptName || r.department || '—',
+        designation: r.desgTitle || r.designation || '—',
         resignationDate: resignationDateOut,
         lastWorkingDate: r.lastWorkingDate,
         // BUG_533 — projection fields consumed by the Notice Period Tracker
@@ -349,6 +448,8 @@ export async function GET(request: Request) {
         noticeAdjusted,
         projectedLastWorkingDate: projectedLastWorkingDate,
         lwdAuthoritative: r.status === 'approved' && storedLwdValid,
+        // BUG_544 — approval timestamp + start policy for the progress math
+        approvedAt: r.approvedAt || null,
         reasonCategory: r.reasonCategory || '',
         detailedReason: r.detailedReason || '',
         noticePeriodDays: r.noticePeriodDays || 0,
@@ -361,14 +462,21 @@ export async function GET(request: Request) {
         decisionDate: r.decisionDate || null,
         surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
         approvalHistory: approvalHistoryOut,
-        exitChecklist: parseExitChecklist(r.exitChecklist),
+        // BUG_542 — config-driven steps with owners + due dates
+        exitChecklist: exitChecklistOut,
+        clearanceStatus,
         buyoutDays: r.buyoutDays ?? null,
         earlyRelease: Boolean(r.earlyRelease),
         withdrawalReason: r.withdrawalReason || null,
         approvalTiers: parseJsonbArray(r.approvalTiers),
+        // BUG_541 — per-exit override of the tenant auto-actions (+ run log)
+        autoActionsOverride: parseJsonObject(r.autoActions),
+        autoRun: parseExitAutoRunLog(r.autoRun),
         personalEmail: r.personalEmail || null,
         personalPhone: r.personalPhone || null,
         attachmentName: r.attachmentName || null,
+        // BUG_310 — readable RES-nnn reference (the cuid id stays the DB key)
+        requestNo: r.requestNo || null,
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
       };
@@ -377,7 +485,14 @@ export async function GET(request: Request) {
     const body: Record<string, unknown> = {
       resignations,
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-      config: { buyoutAllowed, earlyReleaseAllowed, withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval' },
+      // BUG_544 — noticeStarts policy travels with the config
+      config: {
+        buyoutAllowed,
+        earlyReleaseAllowed,
+        withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval',
+        noticeStarts: exitAuto.noticeStarts,
+      },
+      exitAutoActions: exitAuto,
     };
 
     // BUG_484 — the ESS status timeline needs the configured tier names.
@@ -443,6 +558,11 @@ export async function POST(request: Request) {
       enabled: true, defaultNoticePeriodDays: 60, approvalRoles: ['tenant_admin', 'ceo', 'admin'], notifyReportingManager: true,
     });
     if (!lifecycle.enabled) return NextResponse.json({ error: 'Resignation requests are disabled in Employee Settings' }, { status: 409, headers: corsHeaders() });
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot apply for resignation (HR creating exits passes — admins have
+    // no unactivated employee record).
+    const essGatePost = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
+    if (!essGatePost.ok) return NextResponse.json(essGatePost.body, { status: essGatePost.status, headers: corsHeaders() });
     let { employeeId, lastWorkingDate } = body;
     const {
       employeeName,
@@ -508,7 +628,18 @@ export async function POST(request: Request) {
       const resTenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
       if (resTenantId) {
         resRules = await getEmpModuleRules(db as unknown as EmpRulesDb, resTenantId);
-        const resDeny = empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
+        // BUG_484 — applying for one's OWN resignation is self-service ("My
+        // Resignation"); it must not depend on the HR "Create Resignation"
+        // matrix cell, which governs creating exits for other employees.
+        let ownId: string | null = null;
+        if (decoded.userId) {
+          try {
+            const ownRows = await db.$queryRawUnsafe(`SELECT id FROM "Employee" WHERE "userId" = $1 LIMIT 1`, decoded.userId) as Array<{ id: string }>;
+            ownId = ownRows?.[0]?.id || null;
+          } catch { /* ignore */ }
+        }
+        const isOwnRecord = Boolean(ownId && employeeId && String(ownId) === String(employeeId));
+        const resDeny = isOwnRecord ? null : empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
         if (resDeny) return NextResponse.json({ error: resDeny }, { status: 403, headers: corsHeaders() });
       }
     } catch (resRulesErr) {
@@ -518,16 +649,31 @@ export async function POST(request: Request) {
     // Employee context for the config-driven notice computation
     const resEmp = await db.employee.findUnique({
       where: { id: employeeId },
-      select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true },
+      select: {
+        employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true,
+        employeeId: true, firstName: true, lastName: true,
+        department: { select: { name: true } }, designation: { select: { title: true } },
+      },
     }).catch(() => null);
+    // BUG_540 — the client (self-service "My Resignation") does not send the
+    // employee's name / code / department / designation; snapshot them from the
+    // employee record so the row is never anonymous in the tracker.
+    const snapName = employeeName || `${resEmp?.firstName || ''} ${resEmp?.lastName || ''}`.trim() || null;
+    const snapCode = employeeCode || resEmp?.employeeId || null;
+    const snapDept = department || resEmp?.department?.name || null;
+    const snapDesig = designation || resEmp?.designation?.title || null;
     // Config is authoritative; an explicit per-employee override
     // (Employee.noticePeriodDays) wins only when actually set on the record.
     // A noticePeriodDays value sent from the client is ignored.
+    // BUG_543 — the probation window is detected from the stored status OR the
+    // joining date + configured probation months, so noticeInProbation applies
+    // even when the status cell was never flipped to 'probation'.
     const computedNoticeDays = computeNoticeDays({
       employmentType: resEmp?.employeeType,
       employeeStatus: resEmp?.employeeStatus,
       isManagement: resEmp?.isManagement,
       noticePeriodDays: resEmp?.noticePeriodDays,
+      dateOfJoining: resEmp?.dateOfJoining,
       config: resRules?.probationNotice ?? null,
     });
     const buyoutAllowed = resRules?.probationNotice ? resRules.probationNotice.buyout !== false : true;
@@ -537,6 +683,13 @@ export async function POST(request: Request) {
     // period (LWD = resignationDate + noticeDays) instead of storing null.
     if (!lastWorkingDate && resignationDate) {
       lastWorkingDate = addUtcDays(String(resignationDate), computedNoticeDays).toISOString();
+    }
+    // BUG_543 — the client LWD must match the policy: when a date was sent
+    // that is earlier than resignation + notice days (without an approved
+    // buyout / early release) the computed one is authoritative.
+    if (lastWorkingDate && resignationDate) {
+      const policyLwd = addUtcDays(String(resignationDate), computedNoticeDays).toISOString();
+      if (new Date(lastWorkingDate).getTime() < new Date(policyLwd).getTime()) lastWorkingDate = policyLwd;
     }
 
     // ─── Task 65: Server-side Last Working Date validation ───
@@ -563,13 +716,18 @@ export async function POST(request: Request) {
     try {
       const syncStatements = [
         `CREATE TABLE IF NOT EXISTS "Resignation" ("id" TEXT NOT NULL, "employeeId" TEXT NOT NULL, "employeeName" TEXT, "employeeCode" TEXT, "department" TEXT, "designation" TEXT, "resignationDate" TIMESTAMP(3), "lastWorkingDate" TIMESTAMP(3), "reasonCategory" TEXT, "detailedReason" TEXT, "noticePeriodDays" INTEGER, "isNoticePeriodWaived" BOOLEAN NOT NULL DEFAULT false, "waiverReason" TEXT, "handoverPlan" TEXT, "pendingTasks" TEXT, "status" TEXT NOT NULL DEFAULT 'pending', "submittedById" TEXT, "approvedById" TEXT, "approvedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT NOW(), CONSTRAINT "Resignation_pkey" PRIMARY KEY ("id"))`,
-        // BUG_486 — notice buyout / early release / exit checklist / withdrawal reason
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
-        // BUG_513 — snapshot of the configured approval chain on the row
-        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "rejectionReason" TEXT`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "decisionDate" TIMESTAMP(3)`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalHistory" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "notificationHistory" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "surveyAnswers" JSONB`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalPhone" TEXT`,
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "attachmentName" TEXT`,
+        /* BUG_310 — readable display number (RES-nnn); the cuid-style id stays the DB key */
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`,
+        // BUG_486 / BUG_513 / BUG_541 / BUG_542 — additive columns (shared list)
+        ...RESIGNATION_SYNC_STATEMENTS,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
         `CREATE INDEX IF NOT EXISTS "Resignation_status_idx" ON "Resignation"("status")`,
       ];
@@ -579,13 +737,24 @@ export async function POST(request: Request) {
     } catch { /* non-fatal */ }
 
     const resignationId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    /* BUG_310 — readable running number for the new resignation (RES-nnn) */
+    const resignationRequestNo = await nextRequestNumber(db, String((decoded as { tenantId?: string }).tenantId ?? '') || null, 'resignation');
     const submittedById = decoded.userId as string;
     // Function-scope bindings — the notification blocks below reference these
     // from sibling scopes (previously they were block-scoped inside the first
     // notification try-block, which threw at runtime and silently skipped the
     // multi-channel dispatch + the employee confirmation notification).
     const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
-    const empName = employeeName || 'an employee';
+    const empName = snapName || 'an employee';
+    // BUG_542 — the clearance checklist is seeded from Employee Configuration >
+    // Onboarding & Separation (enabled separation steps with owners and due
+    // dates computed off the resignation date / projected LWD). The five
+    // legacy defaults are the fallback when nothing is configured.
+    const seededChecklist = buildExitChecklistFromConfig(
+      resRules?.onboardingSeparation?.separation ?? null,
+      { resignationDate: resignationDate || null, lastWorkingDate: lastWorkingDate || null },
+      null,
+    );
 
     // Insert the resignation record
     const activeRows = await db.$queryRawUnsafe(
@@ -596,19 +765,20 @@ export async function POST(request: Request) {
     try {
       await db.$executeRawUnsafe(
         `INSERT INTO "Resignation"
-           ("id", "employeeId", "employeeName", "employeeCode", "department", "designation",
+           ("id", "requestNo", "employeeId", "employeeName", "employeeCode", "department", "designation",
             "resignationDate", "lastWorkingDate", "reasonCategory", "detailedReason",
             "noticePeriodDays", "isNoticePeriodWaived", "waiverReason",
             "handoverPlan", "pendingTasks", "status", "submittedById", "createdAt", "updatedAt",
-            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist", "approvalTiers")
+            "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist", "approvalTiers", "clearanceStatus")
          VALUES
-           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb, $22::jsonb)`,
+           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'pending', $17, NOW(), NOW(), $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, 'pending')`,
         resignationId,
+        resignationRequestNo,
         employeeId,
-        employeeName || null,
-        employeeCode || null,
-        department || null,
-        designation || null,
+        snapName,
+        snapCode,
+        snapDept,
+        snapDesig,
         resignationDate ? new Date(resignationDate) : null,
         lastWorkingDate ? new Date(lastWorkingDate) : null,
         reasonCategory || null,
@@ -623,8 +793,9 @@ export async function POST(request: Request) {
         body.personalEmail || null,
         body.personalPhone || null,
         body.attachmentName || null,
-        // BUG_485: seed the Clearance & Handover checklist on every separation
-        JSON.stringify(defaultExitChecklist()),
+        // BUG_485 / BUG_542: seed the Clearance & Handover checklist from the
+        // configured separation steps (owners + due dates)
+        JSON.stringify(seededChecklist),
         // BUG_513: persist the configured approval chain so decisions and the
         // ESS timeline use the tiers this request actually started with
         JSON.stringify(tierList),
@@ -742,7 +913,7 @@ export async function POST(request: Request) {
           userId: submittedById,
           action: 'CREATE_RESIGNATION_REQUEST',
           module: 'employees',
-          details: `Created resignation request for employee ${employeeName || employeeId}. Last working date: ${lastWorkingDate || 'TBD'}`,
+          details: `Created resignation request for employee ${snapName || employeeId}. Last working date: ${lastWorkingDate || 'TBD'}`,
         },
       });
     } catch { /* non-critical */ }
@@ -770,8 +941,8 @@ export async function POST(request: Request) {
         resignation: {
           id: resignationId,
           employeeId,
-          employeeName: employeeName || '',
-          employeeCode: employeeCode || '',
+          employeeName: snapName || '',
+          employeeCode: snapCode || '',
           resignationDate,
           lastWorkingDate: lastWorkingDate || null,
           // BUG_486 — server-computed notice period + policy flags in the response

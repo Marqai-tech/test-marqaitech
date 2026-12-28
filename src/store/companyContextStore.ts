@@ -513,7 +513,10 @@ export const useCompanyContextStore = create<CompanyContextState>()(
           // Most specific: a single company
           if (s.selectedCompanyId) {
             const c = s.availableCompanies.find((x) => x.id === s.selectedCompanyId);
-            return c?.name || 'Unknown company';
+            // BUG_555 — a persisted selection that is no longer in the loaded
+            // list must not surface as "Unknown company" in headers; fall
+            // through to the group / tenant label instead.
+            if (c) return c.name;
           }
           // Next: a group company ("all companies in this group")
           if (s.selectedGroupId) {

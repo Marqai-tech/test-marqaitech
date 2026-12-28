@@ -25,6 +25,11 @@
  *    lists which sections are incomplete.
  *  • BUG_378 — everything submitted by the employee in onboarding (personal,
  *    experience, education, documents, emergency, family) appears here.
+ *  • BUG_442 — skeleton loader while /api/my-profile resolves.
+ *  • BUG_476 — Documents tab is the required-slot checklist (exact X/Y count,
+ *    every upload with its version; no Driving Licence).
+ *  • BUG_477 — Assets tab lists the real AssetAssignment rows (empty state
+ *    when none).
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
@@ -33,6 +38,8 @@ import {
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
+// BUG_476 — the shared required-document slot spec (no Driving Licence).
+import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
 import './portal-me-styles.css';
 import './portal-styles.css';
 
@@ -42,6 +49,27 @@ const PF_TABS = [
   'Family & Dependents', 'Bank', 'Education', 'Experience', 'Overseas',
   'Documents', 'Policies & Assignments', 'Assets',
 ];
+
+// BUG_373 — payload of GET /api/employees/[id]/policies (read-only here)
+interface PoliciesApiPayload {
+  employee?: { leavePolicyIds?: string | null };
+  options?: { leavePolicies?: { id: string; title?: string; name?: string }[] };
+  attendanceRules?: { resolved?: { name?: string } | null; source?: string | null } | null;
+  mapped?: {
+    leavePolicy?: { id: string; title?: string } | null;
+    attendancePolicy?: { id: string; title?: string } | null;
+    travelPolicy?: { id: string; title?: string } | null;
+    salaryStructure?: { id: string; name?: string } | null;
+  };
+}
+
+/** BUG_476 — a required slot is satisfied by a document of its type (or the legacy single 'aadhaar' for both sides). */
+function slotHasUpload(slot: DocumentSlot, documents: { type: string; status: string }[]): boolean {
+  const types = new Set(documents.filter((d) => d.status !== 'requested' && d.status !== 'archived').map((d) => String(d.type || '').toLowerCase()));
+  const t = slot.type.toLowerCase();
+  if (t === 'aadhaar_front' || t === 'aadhaar_back') return types.has(t) || types.has('aadhaar');
+  return types.has(t) || types.has(slot.key.toLowerCase());
+}
 
 function FV({ f, span }: any) {
   const [label, value, kind, extra] = f;
@@ -82,14 +110,18 @@ function PS({ icon, title, sub, onEdit, locked, cols = 2, fields, children }: an
 
 const dash = '—';
 
-// BUG_492 — shape of the probation outcome payload returned by /api/my-profile
+// BUG_492 / BUG_370 — shape of the probation payload returned by /api/my-profile:
+// a finalized review carries the outcome + ratings; a pending review carries
+// only the probation window (start / period / end or confirmation date).
 interface ProbationOutcomePayload {
   status: string;
-  outcome: string;
+  outcome: string | null;
   effectiveDate: string | null;
   probationStart: string | null;
   probationEnd: string | null;
   probationPeriod: number;
+  extensionPeriod?: number;
+  plannedConfirmationDate?: string | null;
   ratings: { criterion: string; score: number }[];
   averageScore: number;
   strengths: string | null;
@@ -160,6 +192,10 @@ export default function MyProfilePage() {
   const [loading, setLoading] = useState(true);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [pendingPreview, setPendingPreview] = useState<string | null>(null);
+  // BUG_373 — Policies & Assignments tab: the HR mapping endpoint (same call the
+  // Policies & Assignments page uses) — scope-resolved attendance rules + mapped
+  // policy documents; merged with the rule lookups /api/my-profile already did.
+  const [policiesApi, setPoliciesApi] = useState<PoliciesApiPayload | null>(null);
   const { user } = useAuthStore();
   const userRole = (user?.role || '').toLowerCase();
   const canApprove = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'ceo'].includes(userRole);
@@ -174,6 +210,18 @@ export default function MyProfilePage() {
   }, []);
 
   useEffect(() => { loadMe(); }, [loadMe]);
+
+  // BUG_373 — policies follow the record id; loaded once the profile record is known.
+  const meId = data?.employee?.id as string | undefined;
+  useEffect(() => {
+    if (!meId) return;
+    let cancelled = false;
+    fetch(apiUrl(`/api/employees/${meId}/policies`), { headers: getAuthHeaders(), cache: 'no-store' })
+      .then(r => r.json())
+      .then(d => { if (!cancelled) setPoliciesApi(d?.data || d || null); })
+      .catch(() => { if (!cancelled) setPoliciesApi(null); });
+    return () => { cancelled = true; };
+  }, [meId]);
 
   // ─── Profile photo: uploads park in avatarPending (HR approval flow).
   const uploadPhoto = async (dataUrl: string) => {
@@ -260,6 +308,7 @@ export default function MyProfilePage() {
   const familySec = secData('family') as any;
   const overseasSec = secData('overseas') as any;
   const experienceSec = secData('experience') as any;
+  const bankSec = secData('bank') as any;
 
   const name = `${me.firstName || ''} ${me.lastName || ''}`.trim() || 'Employee';
   const desig = me.designation?.title || me.designation || dash;
@@ -272,6 +321,9 @@ export default function MyProfilePage() {
   const doj = fmtD(me.dateOfJoining);
   const status = me.status === 'active' ? 'Active' : me.status || 'Active';
   const documents = Array.isArray(data.documents) ? data.documents : [];
+  const documentsSummary = data.documentsSummary || null;
+  const dependents = Array.isArray(data.dependents) ? data.dependents : [];
+  const assets = Array.isArray(data.assets) ? data.assets : [];
   const strength = data.profileStrength;
 
   const setEdit = (what: string) => {
@@ -327,7 +379,7 @@ export default function MyProfilePage() {
 
       <div className="pf-tab" key={tab} style={{ marginTop: tab === 'Overview' ? 18 : 0 }}>
         {tab === 'Overview' && (
-          <OverviewTab me={me} name={name} desig={desig} dept={dept} doj={doj} strength={strength} setEdit={setEdit} setTab={setTab} />
+          <OverviewTab me={me} desig={desig} dept={dept} branch={branch} doj={doj} strength={strength} setEdit={setEdit} setTab={setTab} />
         )}
         {tab === 'Personal' && (
           <PersonalTab me={me} personalSec={personalSec} setEdit={setEdit} />
@@ -345,15 +397,15 @@ export default function MyProfilePage() {
           <EmergencyTab me={me} emergencySec={emergencySec} setEdit={setEdit} />
         )}
         {tab === 'Family & Dependents' && (
-          <FamilyTab familySec={familySec} setEdit={setEdit} />
+          <FamilyTab familySec={familySec} dependents={dependents} setEdit={setEdit} />
         )}
         {tab === 'Bank' && <BankTab me={me} bankSec={secData('bank')} setEdit={setEdit} />}
         {tab === 'Education' && <EducationTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Experience' && <ExperienceTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
-        {tab === 'Documents' && <DocumentsTab documents={documents} />}
-        {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} />}
-        {tab === 'Assets' && <AssetsTab />}
+        {tab === 'Documents' && <DocumentsTab documents={documents} summary={documentsSummary} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} />}
+        {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} api={policiesApi} />}
+        {tab === 'Assets' && <AssetsTab assets={assets} />}
       </div>
     </div>
     </EssAccessGate>
@@ -425,8 +477,17 @@ function ProfileAvatarWidget({ name, photo, uploading, onUpload, onRemove }: any
 
 // ═════════════════════════════════ Tabs ═══════════════════════════════════
 
-function OverviewTab({ me, desig, dept, doj, strength, setEdit, setTab }: any) {
+// BUG_377 — strength section key → tab (the "Fix" button jumps to the tab that owns the section)
+const STRENGTH_KEY_TAB: Record<string, string> = {
+  personal: 'Personal', job: 'Job & Employment', contact: 'Contact & Address', emergency: 'Emergency',
+  family: 'Family & Dependents', bank: 'Bank', education: 'Education', experience: 'Experience',
+  overseas: 'Overseas', documents: 'Documents',
+};
+
+function OverviewTab({ me, desig, dept, branch, doj, strength, setEdit, setTab }: any) {
   const incomplete = Array.isArray(strength?.sections) ? strength.sections.filter((s: any) => !s.complete) : [];
+  const company = me.company?.name
+    || (Array.isArray(me.companyMappings) && me.companyMappings.length ? (me.companyMappings.find((m: { isPrimary?: boolean }) => m.isPrimary) || me.companyMappings[0])?.company?.name : null);
   return (
     <div className="pf-grid">
       <div className="pf-col">
@@ -443,11 +504,17 @@ function OverviewTab({ me, desig, dept, doj, strength, setEdit, setTab }: any) {
           </div>
         </div>
         <div className="pf-2">
-          <PS icon="briefcase" title="Work" locked cols={1} fields={[
+          {/* BUG_368/453 — every HR-entered job field, read-only */}
+          <PS icon="briefcase" title="Work" locked fields={[
+            ['Company / Legal Entity', company || dash, 'lock'],
             ['Department', dept, 'lock'],
+            ['Designation', desig, 'lock'],
             ['Reporting manager', me.reportingManager ? `${me.reportingManager.firstName} ${me.reportingManager.lastName}`.trim() : dash, 'lock'],
             ['Work location', me.branch?.name || dash, 'lock'],
-            ['Employee type', empTypeLabel(me.employeeType), 'lock'],
+            ['Employment type', empTypeLabel(me.employeeType), 'lock'],
+            ['Employment status', empStatusLabel(me.employeeStatus), 'lock'],
+            ['Grade', me.grade || dash, 'lock'],
+            ['Employee Sub Type', me.employeeSubType || dash, 'lock'],
           ]} />
           <PS icon="phone" title="Reach me" onEdit={() => setEdit('Contact details')} cols={1} fields={[
             ['Work email', me.email || dash, 'lock'], ['Mobile', me.phone || dash], ['Personal email', me.personalEmail || dash],
@@ -485,7 +552,7 @@ function OverviewTab({ me, desig, dept, doj, strength, setEdit, setTab }: any) {
                       <b style={{ fontSize: 12.5 }}>{s.label}</b>
                       {s.missing?.length ? <div className="muted xs">Missing: {s.missing.join(', ')}</div> : null}
                     </div>
-                    <Btn small variant="ghost" icon="right" onClick={() => setTab(s.key === 'job' ? 'Job & Employment' : s.key === 'contact' ? 'Contact & Address' : s.key === 'bank' ? 'Bank' : s.key === 'emergency' ? 'Emergency' : s.key === 'documents' ? 'Documents' : s.key === 'experience' ? 'Experience' : s.key === 'education' ? 'Education' : s.key.charAt(0).toUpperCase() + s.key.slice(1))}>Fix</Btn>
+                    <Btn small variant="ghost" icon="right" onClick={() => setTab(STRENGTH_KEY_TAB[s.key] || 'Personal')}>Fix</Btn>
                   </div>
                 ))}
               </div>
@@ -501,34 +568,39 @@ function PersonalTab({ me, personalSec, setEdit }: any) {
   const aadhaar = me.aadhaarNumber || personalSec?.aadhaar || '';
   const pan = me.panNumber || personalSec?.pan || '';
   const dashify = (v: any) => (v === undefined || v === null || String(v).trim() === '' ? dash : v);
+  // BUG_378 — Personal Details extras live only in the onboarding Personal section JSON
+  const hasExtra = ['suffix', 'alias', 'placeOfBirth'].some((k) => String(personalSec?.[k] ?? '').trim() !== '');
   return (
     <div className="pf-2">
       <div className="pf-col">
         <PS icon="user" title="Basic details" onEdit={() => setEdit('Personal details')} fields={[
-          ['Full name', `${me.firstName || ''} ${me.middleName || personalSec?.middleName || ''} ${me.lastName || ''}`.replace(/\s+/g, ' ').trim() || dash, 'hr'],
+          ['Full name', `${me.salutation ? me.salutation + ' ' : ''}${me.firstName || ''} ${me.middleName || personalSec?.middleName || ''} ${me.lastName || ''}`.replace(/\s+/g, ' ').trim() || dash, 'hr'],
           ['Salutation', dashify(me.salutation || personalSec?.salutation)],
           ['Date of birth', fmtD(me.dateOfBirth), 'hr'],
           ['Gender', dashify(me.gender || personalSec?.gender), 'hr'],
           ['Marital status', dashify(me.maritalStatus || personalSec?.maritalStatus), 'hr'],
           ['Nationality', dashify(me.nationality || personalSec?.nationality), 'hr'],
           ['Religion', dashify(me.religion || personalSec?.religion)],
-          // BUG_378 — fall back to the onboarding Personal section when the column is empty
-          ['Blood group', dashify(me.bloodGroup || personalSec?.bloodGroup)],
+          // BUG_376 — Blood Group (Health) was removed from onboarding and is not shown
         ]} />
         <PS icon="users" title="Additional details" onEdit={() => setEdit('Personal details')} fields={[
           ['Father / Husband name', dashify(me.fatherName || personalSec?.fatherName)],
           ['Mother name', dashify(me.motherName || personalSec?.motherName)],
           ['No. of children', dashify(me.childrenCount ?? personalSec?.childrenCount)],
           ['Spouse name', dashify(me.spouseName)],
+          ...(hasExtra ? [
+            ['Suffix', dashify(personalSec?.suffix)],
+            ['Alias', dashify(personalSec?.alias)],
+            ['Place of birth', dashify(personalSec?.placeOfBirth)],
+          ] : []),
         ]} />
       </div>
       <div className="pf-col">
         <PS icon="idcard" title="Identity" sub="Masked for your privacy" onEdit={() => setEdit('Identity documents')} fields={[
-          ['Aadhaar number', aadhaar || dash, 'hr', { mask: maskAadhaar(aadhaar) || dash, mono: true }],
-          ['PAN', pan || dash, 'hr', { mask: maskPan(pan) || dash, mono: true }],
-          ['Passport', me.passportNumber || dash, 'hr', { mono: true }],
+          ['Aadhaar number', aadhaar || dash, 'hr', { mask: maskAadhaar(aadhaar) || dash, mono: true, sub: personalSec?.aadhaarName ? `Name as on Aadhaar: ${personalSec.aadhaarName}` : undefined }],
+          ['PAN', pan || dash, 'hr', { mask: maskPan(pan) || dash, mono: true, sub: personalSec?.panName ? `Name as on PAN: ${personalSec.panName}` : undefined }],
+          ['Passport', me.passportNumber || personalSec?.passportNumber || dash, 'hr', { mono: true }],
         ]} />
-        <div className="info-b"><Icon name="info" size={15} /><div>Removed fields (Domicile, Driving Licence, Height/Weight, Nominees, Statutory) are no longer part of your profile.</div></div>
       </div>
     </div>
   );
@@ -536,6 +608,11 @@ function PersonalTab({ me, personalSec, setEdit }: any) {
 
 function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, reports, approvers, probation }: any) {
   const isProbation = String(me.employeeStatus || '').toLowerCase() === 'probation';
+  // BUG_370 — probation window HR set (review row, any status): start, period, end / confirmation date
+  const probPending = probation && !probation.outcome && (probation.probationStart || probation.probationPeriod);
+  const probStart = probation?.probationStart || me.dateOfJoining;
+  const probEndIso: string | null = probation?.probationEnd || (probation?.plannedConfirmationDate ?? null);
+  const probMonths = Number(probation?.probationPeriod) || 0;
   return (
     <div className="pf-grid">
       <div className="pf-col">
@@ -545,8 +622,9 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
           ['Date of joining', doj, 'lock'],
           ['Designation', desig, 'lock'],
           ['Department', dept, 'lock'],
+          ['Sub department', me.subDept || dash, 'lock'],
           ['Employment type', empTypeLabel(me.employeeType), 'lock'],
-          ['Employee status', empStatusLabel(me.employeeStatus), 'lock'],
+          ['Employment status', empStatusLabel(me.employeeStatus), 'lock'],
           ['Work mode', me.workMode ? me.workMode.charAt(0).toUpperCase() + me.workMode.slice(1) : dash, 'lock'],
           ['Status', me.status === 'active' ? 'Active' : me.status, 'lock'],
           ['Work location', branch, 'lock'],
@@ -562,11 +640,14 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
         <PS icon="clock" title="Tenure, Probation & Contract" locked fields={[
           ['Tenure', tenureFrom(me.dateOfJoining), 'lock'],
           ['Probation', isProbation ? 'In probation' : me.employeeStatus ? empStatusLabel(me.employeeStatus) : dash, 'lock'],
+          ['Probation period', probMonths ? `${probMonths} month${probMonths !== 1 ? 's' : ''}${Number(probation?.extensionPeriod) ? ` + ${probation.extensionPeriod} month${Number(probation.extensionPeriod) !== 1 ? 's' : ''} extension` : ''}` : dash, 'lock'],
+          ['Probation start date', probPending ? fmtD(probStart) : dash, 'lock'],
+          ['Probation end / confirmation date', probPending ? fmtD(probEndIso) : dash, 'lock'],
           ['Contract type', empTypeLabel(me.employeeType), 'lock'],
           ['Source of hire', me.sourceOfHire || dash, 'lock'],
         ]}>
-          {/* BUG_492 — finalized probation outcome with the evaluation ratings */}
-          {probation && (
+          {/* BUG_492 — finalized probation outcome with the evaluation ratings (a pending review exposes dates only, BUG_370) */}
+          {probation?.outcome && (
             <div style={{ marginTop: 10, border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'grid', gap: 8 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <b style={{ fontSize: 13 }}>Probation outcome</b>
@@ -629,6 +710,14 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
         {/* BUG_372 — reporting manager chain + approver configuration, as set by HR */}
         <PS icon="shield" title="Reporting & Approvers" locked sub="Set by HR — drives approvals and escalation">
           <div style={{ display: 'grid', gap: 8 }}>
+            {/* Solid-line manager — the primary approver of leave / attendance / profile requests */}
+            <div style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div>
+                <b style={{ fontSize: 13 }}>{mgr}</b>
+                <div className="muted xs">Reporting manager · {[me.reportingManager?.designation?.title, me.reportingManager?.employeeId].filter(Boolean).join(' · ') || 'direct manager on record'}</div>
+              </div>
+              <Badge tone="green">Primary approver</Badge>
+            </div>
             {Array.isArray(dotted) && dotted.length > 0 && dotted.map((d: any, i: number) => (
               <div key={`dm-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px' }}>
                 <b style={{ fontSize: 13 }}>{d.name}</b>
@@ -638,16 +727,16 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
               </div>
             ))}
             {Array.isArray(approvers) && approvers.length > 0 && approvers.map((a: any, i: number) => (
-              <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <b style={{ fontSize: 13 }}>Approval tier {i + 1}</b>
-                <div className="muted xs">{a.approverName || '—'} · {String(a.approverType || '').replace(/_/g, ' ')}</div>
+              <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <b style={{ fontSize: 13 }}>Approval tier {i + 1} · {a.approverLabel || String(a.approverType || '').replace(/_/g, ' ')}</b>
+                <div className="muted xs">{a.resolvedName || a.approverName || '—'}</div>
               </div>
             ))}
             {Array.isArray(reports) && reports.length > 0 && (
-              <div className="muted xs"><b>Direct reports:</b> {reports.map((r: any) => r.name).filter(Boolean).join(', ')}</div>
+              <div className="muted xs"><b>Direct reports:</b> {reports.map((r: any) => r.name || `${r.firstName || ''} ${r.lastName || ''}`.trim()).filter(Boolean).join(', ')}</div>
             )}
             {!(Array.isArray(dotted) && dotted.length) && !(Array.isArray(approvers) && approvers.length) && !(Array.isArray(reports) && reports.length) && (
-              <div className="info-b" style={{ marginTop: 4 }}><Icon name="info" size={15} /><div>No approver chain configured yet — requests currently go straight to HR.</div></div>
+              <div className="info-b" style={{ marginTop: 4 }}><Icon name="info" size={15} /><div>{mgr === dash ? 'No reporting manager or approver chain assigned yet — requests currently go straight to HR.' : 'No further approver tiers configured — profile update requests go to your reporting manager, then HR.'}</div></div>
             )}
           </div>
         </PS>
@@ -658,14 +747,16 @@ function JobTab({ me, desig, dept, empId, doj, mgr, branch, mappings, dotted, re
 }
 
 function ContactTab({ me, addressSec, setEdit }: any) {
-  const permAddr = addressSec?.permAddress1
-    ? [addressSec.permAddress1, addressSec.permAddress2, addressSec.permAddress3, addressSec.permCity, addressSec.permState, addressSec.permPincode, addressSec.permCountry].filter(Boolean).join(', ')
-    : null;
-  const currAddr = addressSec?.sameAsPermanent !== false && addressSec?.permAddress1
-    ? permAddr
-    : addressSec?.currAddress1
-      ? [addressSec.currAddress1, addressSec.currAddress2, addressSec.currCity, addressSec.currState, addressSec.currPincode, addressSec.currCountry].filter(Boolean).join(', ')
-      : null;
+  // BUG_378/475 — permanent and current address are separate rows. Sources:
+  // the Employee columns (permanent = address/city/…, current = currentAddress/…
+  // raw columns written by onboarding) and the onboarding Address section JSON.
+  const join = (...parts: unknown[]) => parts.map((p) => String(p ?? '').trim()).filter(Boolean).join(', ') || null;
+  const permAddr = me.address
+    || join(addressSec?.permAddress1, addressSec?.permAddress2, addressSec?.permAddress3);
+  const currAddr = me.currentAddress
+    || (addressSec?.sameAsPermanent === false
+      ? join(addressSec?.currAddress1, addressSec?.currAddress2, addressSec?.currAddress3)
+      : (addressSec?.sameAsPermanent !== false && addressSec?.permAddress1 ? permAddr : null));
   return (
     <div className="pf-col">
       <div className="pf-2">
@@ -679,10 +770,11 @@ function ContactTab({ me, addressSec, setEdit }: any) {
         ]} />
         {/* BUG_378 — address filled in onboarding appears here */}
         <PS icon="building" title="Address" onEdit={() => setEdit('Current address')} cols={1} fields={[
-          ['Present address', currAddr || me.address || dash, null, { span: true }],
-          ['Permanent address', permAddr || me.address || dash, null, { span: true }],
-          ['City', me.city || addressSec?.permCity || dash],
-          ['PIN code', me.zipCode || addressSec?.permPincode || dash],
+          ['Present address', currAddr || dash, null, { span: true }],
+          ['Present city / state / PIN', join(me.currentCity || addressSec?.currCity, me.currentState || addressSec?.currState, me.currentZipCode || addressSec?.currPincode) || dash, null, { span: true }],
+          ['Permanent address', permAddr || dash, null, { span: true }],
+          ['Permanent city / state / PIN', join(me.city || addressSec?.permCity, me.state || addressSec?.permState, me.zipCode || addressSec?.permPincode) || dash, null, { span: true }],
+          ['Country', me.country || addressSec?.permCountry || dash],
         ]} />
       </div>
     </div>
@@ -719,22 +811,26 @@ function EmergencyTab({ me, emergencySec, setEdit }: any) {
   );
 }
 
-function FamilyTab({ familySec, setEdit }: any) {
-  // BUG_375 — dependents only; no "Nominee 50%" / "Insured" badges anywhere
-  const dependents: any[] = Array.isArray(familySec?.dependents) ? familySec.dependents.filter((d: any) => Object.values(d).some((v: any) => String(v ?? '').trim() !== '')) : [];
+function FamilyTab({ familySec, dependents, setEdit }: any) {
+  // BUG_375 — dependents only; no "Nominee 50%" / "Insured" badges anywhere.
+  // BUG_475 — every dependant: Dependent table rows (HR / write-back) merged with the
+  // onboarding family section JSON by the API; the section JSON alone is the fallback.
+  const rows: any[] = Array.isArray(dependents) && dependents.length
+    ? dependents
+    : (Array.isArray(familySec?.dependents) ? familySec.dependents.filter((d: any) => Object.values(d).some((v: any) => String(v ?? '').trim() !== '')) : []);
   return (
     <div className="ps">
       <div className="ps-h"><div><h3><span className="ic"><Icon name="users" size={14} /></span>Family & dependents</h3></div><Btn small icon="plus" onClick={() => setEdit('Family / dependents')}>Add dependent</Btn></div>
       <div className="ps-b">
-        {dependents.length === 0 ? (
+        {rows.length === 0 ? (
           <div className="info-b"><Icon name="info" size={15} /><div>No dependents recorded. You can add them here via a change request or in onboarding.</div></div>
         ) : (
           <div style={{ display: 'grid', gap: 8 }}>
-            {dependents.map((d: any, i: number) => (
+            {rows.map((d: any, i: number) => (
               <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div>
                   <b style={{ fontSize: 13 }}>{d.name || dash}</b>
-                  <div className="muted xs">{[d.relation, d.gender, d.occupation].filter(Boolean).join(' · ')}</div>
+                  <div className="muted xs">{[d.relation || d.relationship, d.gender, d.occupation].filter(Boolean).join(' · ')}</div>
                   {d.illness ? <div className="muted xs">Major illness: {d.illness}</div> : null}
                 </div>
                 <span className="muted xs">{d.dob ? fmtD(d.dob) : ''}</span>
@@ -856,49 +952,136 @@ function OverseasTab({ me, overseasSec, setEdit }: any) {
   );
 }
 
-function DocumentsTab({ documents }: { documents: any[] }) {
-  // BUG_378 — real uploaded documents (no fake static cards)
-  const CATS: [string, string][] = [['identification', 'Identity'], ['onboarding', 'Onboarding'], ['qualifications', 'Qualifications'], ['financial', 'Financial'], ['lifecycle', 'Lifecycle'], ['other', 'Other']];
+/** BUG_476 — the uploaded rows backing a required slot (same matching as slotHasUpload). */
+function slotDocs(slot: DocumentSlot, documents: any[]): any[] {
+  return documents.filter((d) => {
+    if (!d || d.status === 'requested' || d.status === 'archived') return false;
+    const t = String(d.type || '').toLowerCase();
+    const st = slot.type.toLowerCase();
+    if (st === 'aadhaar_front' || st === 'aadhaar_back') return t === st || t === 'aadhaar';
+    return t === st || t === slot.key.toLowerCase();
+  });
+}
+
+function DocumentsTab({ documents, summary, experienced, salaryAccountNotCreated }: {
+  documents: any[]; summary: { required: number; uploaded: number; missing: string[] } | null;
+  experienced: boolean; salaryAccountNotCreated: boolean;
+}) {
+  // BUG_378 — real uploaded documents (no fake static cards).
+  // BUG_476 — the tab is the REQUIRED checklist (shared onboarding slot spec —
+  // no Driving Licence): "X of Y required uploaded" is exact and every upload
+  // shows its version. Anything HR has requested back is listed separately.
+  const slots = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryAccountNotCreated });
+  const uploadedCount = slots.filter((s) => slotHasUpload(s, documents)).length;
+  const requestedByHr = documents.filter((d) => d.status === 'requested');
+  const toneOf = (s: string) => (s === 'verified' ? 'green' : s === 'needs_correction' ? 'red' : 'blue');
+  const statusLabel = (s: string) => (s === 'active' ? 'Submitted' : String(s || '').replace(/_/g, ' '));
   return (
     <div className="ps">
+      <div className="ps-h">
+        <div>
+          <h3><span className="ic"><Icon name="file" size={14} /></span>Required documents</h3>
+          <p>{slots.length
+            ? `${uploadedCount} of ${slots.length} required document${slots.length !== 1 ? 's' : ''} uploaded`
+            : 'No required documents for your profile yet'}</p>
+        </div>
+        <Badge tone={uploadedCount >= slots.length && slots.length > 0 ? 'green' : 'amber'}>
+          {summary ? `${summary.uploaded}/${summary.required}` : `${uploadedCount}/${slots.length}`}
+        </Badge>
+      </div>
       <div className="ps-b" style={{ padding: 18 }}>
-        {documents.length === 0 ? (
-          <div className="info-b"><Icon name="upload" size={15} /><div>No documents uploaded yet. Upload them from the onboarding portal or ask HR for help.</div></div>
+        {slots.length === 0 ? (
+          <div className="info-b"><Icon name="info" size={15} /><div>No document is required for your profile yet. Anything HR requests appears here.</div></div>
         ) : (
-          CATS.map(([cat, label]) => {
-            const rows = documents.filter((d) => (d.category || 'other') === cat);
-            if (!rows.length) return null;
-            return (
-              <div key={cat} style={{ marginBottom: 16 }}>
-                <div className="dcat">{label}</div>
-                <div className="dcards">
-                  {rows.map((d) => (
-                    <div className="dcard" key={d.id}>
-                      <div className="dcard-t">
-                        <span className="dthumb pdf">DOC</span>
-                        <div><b>{d.name}</b><span>Uploaded {fmtD(d.uploadedAt)}</span></div>
+          <div style={{ display: 'grid', gap: 8 }}>
+            {slots.map((slot) => {
+              const rows = slotDocs(slot, documents);
+              return (
+                <div key={slot.key} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <b style={{ fontSize: 13 }}>{slot.label}</b>
+                    <div className="muted xs">{slot.note}</div>
+                    {rows.map((d) => (
+                      <div key={d.id} className="row g8" style={{ marginTop: 6, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' }}>
+                        <span className="dthumb pdf" style={{ width: 26, height: 26, fontSize: 9 }}>DOC</span>
+                        <span>{d.name}</span>
+                        <Badge tone="blue">v{d.currentVersion ?? d.versions?.[0]?.versionNumber ?? 1}</Badge>
+                        <span className="muted xs">Uploaded {fmtD(d.uploadedAt)}</span>
+                        <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
+                        {Array.isArray(d.versions) && d.versions.length > 1 && (
+                          <span className="muted xs">versions: {d.versions.map((v: any) => `v${v.versionNumber}${v.status === 'superseded' ? ' (superseded)' : ''}`).join(', ')}</span>
+                        )}
                       </div>
-                      <div className="dcard-f">
-                        <Badge tone={(d.status === 'active' || d.status === 'verified') ? 'green' : 'amber'}>{d.status === 'active' ? 'Submitted' : d.status}</Badge>
-                      </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                  {rows.length === 0
+                    ? <Badge tone="red">Not uploaded</Badge>
+                    : rows.some((d) => d.status === 'needs_correction')
+                      ? <Badge tone="red">HR asked for a re-upload</Badge>
+                      : rows.some((d) => d.status === 'verified')
+                        ? <Badge tone="green">Verified</Badge>
+                        : <Badge tone="blue">Submitted</Badge>}
                 </div>
-              </div>
-            );
-          })
+              );
+            })}
+          </div>
+        )}
+        {requestedByHr.length > 0 && (
+          <div style={{ marginTop: 16 }}>
+            <div className="dcat">Requested by HR</div>
+            <div style={{ display: 'grid', gap: 8 }}>
+              {requestedByHr.map((d) => (
+                <div key={d.id} style={{ border: '1px solid #f3e8c8', background: '#fdf7e7', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 13 }}>{d.name}</b>
+                    {d.description ? <div className="muted xs">{d.description}</div> : null}
+                  </div>
+                  <Badge tone="amber">Upload requested</Badge>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </div>
     </div>
   );
 }
 
-function PoliciesTab({ policies, me }: any) {
-  // BUG_373 — policies & assignments HR assigned to the employee
+function PoliciesTab({ policies, me, api }: any) {
+  // BUG_373 — policies & assignments HR assigned to the employee. Two sources are
+  // merged: /api/my-profile resolves the rule ids Add Employee stores
+  // (LeavePolicyRule / AttendancePolicyRule, Policy documents); the
+  // /api/employees/[id]/policies call adds the scope-resolved attendance rule and
+  // the mapped policy documents / salary structure.
+  const leaveNames: string[] = (Array.isArray(policies?.leave) ? policies.leave : [])
+    .map((p: any) => p?.name).filter(Boolean);
+  const fromApi = (p: any, nameKeys: string[]) => (p ? (p.name || nameKeys.map((k) => p[k]).find(Boolean)) : null);
+  const docLeave = fromApi(api?.mapped?.leavePolicy, ['title']);
+  if (docLeave && !leaveNames.includes(docLeave)) leaveNames.push(docLeave);
+  // Multi-select leave policies stored on the runtime leavePolicyIds column
+  try {
+    const raw = api?.employee?.leavePolicyIds;
+    const ids: string[] = typeof raw === 'string' ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
+    for (const id of ids) {
+      const opt = (api?.options?.leavePolicies || []).find((p: { id: string; title?: string; name?: string }) => p.id === id);
+      const nm = opt?.title || opt?.name;
+      if (nm && !leaveNames.includes(nm)) leaveNames.push(nm);
+    }
+  } catch { /* not JSON — ignore */ }
+
+  const resolvedAttendance = api?.attendanceRules?.resolved?.name || null;
+  const attendanceRule = policies?.attendance?.name || resolvedAttendance || fromApi(api?.mapped?.attendancePolicy, ['title']);
+  const attendanceSub = policies?.attendance?.kind
+    || (resolvedAttendance ? (api?.attendanceRules?.source ? `Resolved from attendance policy scope (${String(api.attendanceRules.source).replace(/_/g, ' ')})` : 'Resolved from attendance policy scope') : null)
+    || (api?.mapped?.attendancePolicy ? 'Assigned by HR' : null);
+  const travel = policies?.travel?.name || fromApi(api?.mapped?.travelPolicy, ['title']);
+  const salary = policies?.salaryStructure?.name || fromApi(api?.mapped?.salaryStructure, ['name']);
+
   const rows: [string, string, string][] = [
-    ['Leave policy', policies?.leave?.name || dash, policies?.leave ? 'Assigned by HR' : 'No policy assigned'],
-    ['Attendance / shift policy', policies?.attendance?.name || dash, policies?.attendance ? 'Assigned by HR' : 'No policy assigned'],
-    ['Salary structure', policies?.salaryStructure?.name || dash, policies?.salaryStructure ? 'Assigned by HR' : 'No structure assigned'],
+    ['Leave policy', leaveNames.length ? leaveNames.join(', ') : dash, leaveNames.length ? 'Assigned by HR' : 'No policy assigned'],
+    ['Attendance / shift policy', attendanceRule || dash, attendanceSub || 'No policy assigned'],
+    ['Travel policy', travel || dash, travel ? 'Assigned by HR' : 'No policy assigned'],
+    ['Salary structure', salary || dash, salary ? 'Assigned by HR' : 'No structure assigned'],
     ['Shift', me.shift || dash, 'From the employee record'],
   ];
   return (
@@ -913,13 +1096,34 @@ function PoliciesTab({ policies, me }: any) {
   );
 }
 
-function AssetsTab() {
+function AssetsTab({ assets }: { assets: any[] }) {
+  // BUG_477 — real AssetAssignment rows from /api/my-profile; honest empty state.
   return (
     <div className="pf-grid">
       <div className="ps">
-        <div className="ps-h"><div><h3><span className="ic"><Icon name="laptop" size={14} /></span>Assigned to me</h3></div></div>
+        <div className="ps-h"><div><h3><span className="ic"><Icon name="laptop" size={14} /></span>Assigned to me</h3><p>{assets.length ? `${assets.length} asset${assets.length !== 1 ? 's' : ''} issued to you` : 'Assets IT issues to you appear here'}</p></div></div>
         <div className="ps-b" style={{ paddingTop: 12 }}>
-          <div className="info-b"><Icon name="info" size={15} /><div>Asset details are managed by IT. Contact IT for any issues.</div></div>
+          {assets.length === 0 ? (
+            <div className="info-b"><Icon name="info" size={15} /><div>No assets assigned to you yet.</div></div>
+          ) : (
+            <div className="dcards">
+              {assets.map((a) => (
+                <div className="dcard" key={a.id}>
+                  <div className="dcard-t"><span className="dthumb laptop"><Icon name="laptop" size={16} /></span>
+                    <div>
+                      <b>{a.name}</b>
+                      <span>{[a.brand, a.model].filter(Boolean).join(' ') || a.category || a.assetId || '—'}</span>
+                      {a.issuedAt ? <span>Issued {fmtD(a.issuedAt)}{a.issuedByName ? ` by ${a.issuedByName}` : ''}</span> : null}
+                    </div>
+                  </div>
+                  <div className="dcard-f">
+                    {a.serialNumber ? <span className="mono xs">S/N {a.serialNumber}</span> : null}
+                    <Badge tone={a.status === 'returned' ? 'gray' : 'green'}>{a.status === 'assigned' ? 'With me' : a.status || 'Issued'}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>
