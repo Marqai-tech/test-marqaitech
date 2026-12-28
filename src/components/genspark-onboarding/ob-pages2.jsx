@@ -203,7 +203,7 @@ function AssetsPage({ s, nav, params }) {
 }
 function AssetOverview({ s }) {
   const [q, setQ] = useState(''); const [cat, setCat] = useState(''); const [ack, setAck] = useState(''); const [view, setView] = useState(null); const [ret, setRet] = useState(null); const [ackM, setAckM] = useState(null); const [sigV, setSigV] = useState(null);
-  const rows = s.assets.filter(a => a.status === 'Allocated').map(a => ({ ...a, _n: onbName(s, a.to) || a.assignName || '' })).filter(a => (a._n + a.name + a.id + a.serial).toLowerCase().includes(q.toLowerCase()) && (!cat || a.cat === cat) && (!ack || a.ack === ack));
+  const rows = s.assets.filter(a => a.status === 'Allocated').map(a => ({ ...a, _n: (s.onb.find(x => x.id === a.to) || {}).name || a.assignName || a.to || '' })).filter(a => (a._n + a.name + a.id + a.serial).toLowerCase().includes(q.toLowerCase()) && (!cat || a.cat === cat) && (!ack || a.ack === ack));
   const cols = [{ k: '_n', label: 'Employee' }, { k: 'name', label: 'Asset Name' }, { k: 'cat', label: 'Category' }, { k: 'id', label: 'Asset Tag' }, { k: 'serial', label: 'Serial No.' }, { k: 'date', label: 'Issued Date', x: r => fmtD(r.date) }, { k: 'by', label: 'Issued By' }, { k: 'cond', label: 'Condition' }, { k: 'ack', label: 'Acknowledgement' }];
   const catTone = { Laptop: 'blue', Monitor: 'purple', Accessory: 'teal', Mobile: 'amber' };
   return <div className="card">
