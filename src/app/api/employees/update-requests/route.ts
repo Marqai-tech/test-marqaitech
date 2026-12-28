@@ -12,6 +12,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import { applyEmployeeFieldChange, FIELD_SENSITIVITY, attachUpdateRequestReviewer } from '@/lib/employee-update-request';
@@ -39,6 +40,11 @@ export async function GET(req: NextRequest) {
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const url = new URL(req.url);
     const scope = url.searchParams.get('scope') || 'mine';
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
     // BUG_414 — 'hrhead' can see the inbox too (canEditEmployeeRecords
     // includes it; the scope check forgot it).
     const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);

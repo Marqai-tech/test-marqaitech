@@ -2,6 +2,7 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 import { loadWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, APPROVER_TYPE_LABELS, type WorkflowTier } from '@/lib/approverResolve';
@@ -56,6 +57,10 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     const db = await getDb(request);
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot read or change their profile through the self-service API.
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status });
     await ensureSchemaSynced();
     const rawDb = db as unknown as { $queryRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown> };
 

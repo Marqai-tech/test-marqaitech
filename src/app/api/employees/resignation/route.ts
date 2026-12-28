@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed route: tenant Prisma handle, raw SQL rows and lifecycle JSON payloads are consumed as any (kept surgical; no runtime change) */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
@@ -103,6 +104,11 @@ export async function GET(request: Request) {
 
     const role = String(decoded.role ?? '');
     const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot use this self-service module (403 NOT_ACTIVATED).
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
+
 
     // ─── Employee Module rules — Probation & Notice config (BUG_486) ───
     // BUG_542 — the Onboarding & Separation steps are needed as well: they
@@ -552,6 +558,11 @@ export async function POST(request: Request) {
       enabled: true, defaultNoticePeriodDays: 60, approvalRoles: ['tenant_admin', 'ceo', 'admin'], notifyReportingManager: true,
     });
     if (!lifecycle.enabled) return NextResponse.json({ error: 'Resignation requests are disabled in Employee Settings' }, { status: 409, headers: corsHeaders() });
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot apply for resignation (HR creating exits passes — admins have
+    // no unactivated employee record).
+    const essGatePost = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
+    if (!essGatePost.ok) return NextResponse.json(essGatePost.body, { status: essGatePost.status, headers: corsHeaders() });
     let { employeeId, lastWorkingDate } = body;
     const {
       employeeName,

@@ -385,9 +385,15 @@ function ActivationTimeline({ currentKey }: { currentKey: string }) {
       {steps.map((s, i) => {
         const done = effectiveIdx >= 0 && i < effectiveIdx;
         const cur = effectiveIdx === i;
+        // BUG_301 — Submitted / Activated are completed-ish states and read
+        // green; only the waiting state (approval chain) stays amber, so the
+        // timeline matches the portal's status colour map.
+        const curColor = cur && (s.key === 'submitted_for_verification' || s.key === 'active')
+          ? 'var(--ok, #15803d)'
+          : undefined;
         return (
           <div key={s.key} className={`${done ? 'done' : ''} ${cur ? 'cur' : ''}`}>
-            <span>{done ? <Icon name="check" size={12} stroke={3} /> : i + 1}</span>
+            <span style={curColor ? { color: curColor, borderColor: curColor } : undefined}>{done ? <Icon name="check" size={12} stroke={3} /> : i + 1}</span>
             <b>{s.label}</b>
           </div>
         );

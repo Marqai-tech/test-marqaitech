@@ -26,6 +26,7 @@
  */
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
+import { assertEssActivated } from '@/lib/ess-gate';
 import { getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
@@ -113,15 +114,24 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   try {
     await ensureSchemaSynced();
     const auth = await getAuthInfo(request);
+    let decodedFallbackUserId: string | null = auth?.userId || null;
     if (!auth) {
       // Fallback to the legacy token check for backward compat
       const token = getTokenFromHeaders(request);
       const decoded = token ? await verifyToken(token) : null;
       if (!decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      decodedFallbackUserId = String((decoded as { userId?: string }).userId || '');
     }
     const { id } = await context.params;
     const body = await request.json();
     const action = String(body.action || '').toLowerCase();
+    // BUG_303 — ESS access gate: an employee whose profile is not activated
+    // yet cannot act on their resignation (403 NOT_ACTIVATED). Best-effort:
+    // when the actor has no employee record (HR/admin) the gate passes.
+    const essGateActor = await getAuthInfo(request);
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(essGateActor?.userId || decodedFallbackUserId || ''), essGateActor?.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status });
+
     const comments = sanitizeMultiLineText(body.comments || body.rejectionReason, 2000);
 
     if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist', 'sync_checklist', 'extend'].includes(action)) {

@@ -22,7 +22,7 @@ import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 export interface ApprovalWorkflowMeta {
   type: string;
   label: string;
-  apiType: 'update-request' | 'probation' | 'transfer' | 'termination' | 'resignation' | 'activation';
+  apiType: 'update-request' | 'probation' | 'transfer' | 'termination' | 'resignation' | 'activation' | 'promotion';
 }
 
 /** Mirrors WF_TYPES on /employees/approval-config. */
@@ -33,6 +33,9 @@ export const APPROVAL_WORKFLOW_TYPES: ApprovalWorkflowMeta[] = [
   { type: 'termination', label: 'Termination', apiType: 'termination' },
   { type: 'resignation', label: 'Resignation', apiType: 'resignation' },
   { type: 'employee_activation', label: 'Employee Activation', apiType: 'activation' },
+  // BUG_320 — Promotion is a configurable workflow type (approval-config
+  // exposes it; the promotion flow starts engine requests for it).
+  { type: 'promotion', label: 'Promotion', apiType: 'promotion' },
 ];
 
 const OVERRIDE_ROLES = ['super_admin', 'tenant_admin', 'ceo'];
