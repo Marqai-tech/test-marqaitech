@@ -52,6 +52,8 @@ import {
   Icon, Btn, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
+// BUG_303: single source of truth for "which lifecycle status unlocks ESS".
+import { isEssActivated, ESS_STATUS_ENDPOINT } from '@/lib/ess-gate';
 import '../employees/emp-styles.css';
 
 type GateStatus =
@@ -61,9 +63,10 @@ type GateStatus =
   | 'skipped_admin'          // admin role bypassed
   | 'error';                 // network / 401 — treat as inactive
 
-// Lifecycle statuses that count as "not yet active" and should block ESS access.
-// Anything other than `active` (and not `exited`) blocks.
-const ACTIVE_STATUSES = new Set(['active']);
+// BUG_303: the "active" test lives in src/lib/ess-gate.ts now (isEssActivated)
+// so the page gate, the dashboard shell and the API guards all agree: ONLY
+// lifecycleStatus === 'active' unlocks ESS. (The old local ACTIVE_STATUSES
+// set is gone — same semantics, shared implementation.)
 
 const LIFECYCLE_LABELS: Record<string, string> = {
   draft: 'Draft',
@@ -116,7 +119,7 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
 
     (async () => {
       try {
-        const res = await fetch(apiUrl('/api/employees/onboarding-portal/submit'), {
+        const res = await fetch(apiUrl(ESS_STATUS_ENDPOINT), {
           headers: getAuthHeaders(),
           cache: 'no-store',
         });
@@ -193,7 +196,7 @@ export function EssAccessGate({ children, bypassForAdmins = true, message }: Gat
           }
         } catch { /* use default */ }
 
-        if (ACTIVE_STATUSES.has(ls)) {
+        if (isEssActivated(ls)) {
           setStatus('active');
         } else if (portalAccessType === 'immediate' && ls !== 'draft' && ls !== 'pending_joining' && ls !== 'exited') {
           // Immediate access mode — allow after invitation is sent
