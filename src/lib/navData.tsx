@@ -100,6 +100,13 @@ const C: Record<string, string> = {
  * share the same meetings nav, matching the role-based UI contract. */
 const SELF_SERVICE_ROLES = ['employee', 'finance', 'it_admin', 'candidate', 'job_seeker'];
 
+/* Roles that see the ADMIN Meetings nav ("Meetings" → /meetings and its
+ * sub-links). Mirrors MODULE_ACCESS.collaboration minus 'employee' — the
+ * admin-tier roles that reach /meetings. Self-service roles keep ONLY the
+ * Employee-side "My Meetings" group above; the two role families never
+ * share the same meetings nav. */
+const ADMIN_MEETINGS_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'];
+
 export const navSections: NavSection[] = [
 
   // ─── 0. SUPER ADMIN (platform-level, super_admin only) ───
@@ -1043,7 +1050,14 @@ export const navSections: NavSection[] = [
       { label: 'Communication', href: '#comm-divider', icon: <FiMessageCircle className="w-3.5 h-3.5" />, isDivider: true },
       { label: 'Chat', href: '/collaboration/chat', icon: <FiMessageCircle className="w-4 h-4" />, moduleKey: 'collaboration', isNew: true },
       { label: 'Calls', href: '/collaboration/calls', icon: <FiVideo className="w-4 h-4" />, moduleKey: 'collaboration', isNew: true },
-      { label: 'Meetings', href: '/meetings', icon: <FiVideo className="w-4 h-4" />, moduleKey: 'collaboration', isNew: true },
+      // Admin Meetings module entry + sub-links, role-gated. The module now
+      // renders inside the standard HRMS dashboard shell — one nav family
+      // for admins/managers, mirroring the old HRMS sidebar structure.
+      { label: 'Meetings', href: '/meetings', icon: <FiVideo className="w-4 h-4" />, moduleKey: 'collaboration', isNew: true, roles: ADMIN_MEETINGS_ROLES },
+      { label: 'All Meetings', href: '/meetings/all', icon: <FiVideo className="w-4 h-4" />, moduleKey: 'collaboration', roles: ADMIN_MEETINGS_ROLES },
+      { label: 'Meeting Rooms', href: '/meetings/rooms', icon: <FiMapPin className="w-4 h-4" />, moduleKey: 'collaboration', roles: ADMIN_MEETINGS_ROLES },
+      { label: 'Meeting Minutes', href: '/meetings/minutes', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'collaboration', roles: ADMIN_MEETINGS_ROLES },
+      { label: 'Action Items', href: '/meetings/actions', icon: <FiList className="w-4 h-4" />, moduleKey: 'collaboration', roles: ADMIN_MEETINGS_ROLES },
       { label: 'Calendar', href: '/calendar', icon: <FiCalendar className="w-4 h-4" />, moduleKey: 'collaboration', isNew: true },
 
       // ── My Meetings (Employee-Side Meetings — participant-scoped view) ──

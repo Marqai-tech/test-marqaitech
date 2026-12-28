@@ -687,6 +687,22 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
     // (Migrated from 3boxes-hrms with the Meetings module — API-side RBAC
     // still rejects every admin write from self-service roles with 403.)
     '/my-meetings',
+    // ADMIN Meetings pages (/meetings + the six sub-pages) are allowed for
+    // self-service roles ONLY so they can reach the page and be redirected by
+    // the module's MeetingsAccessGuard to /my-meetings?denied=admin with the
+    // explainer banner — instead of the silent /my-profile bounce this
+    // allowlist would otherwise trigger on a direct URL. '/meetings' is an
+    // EXACT match (a prefix would wrongly white-list the /meetings/room/*
+    // WebRTC deep links, which keep their pre-existing handling); the six
+    // admin sub-pages are prefix entries. The sidebar never surfaces these
+    // links to self-service roles (navData gates them with
+    // ADMIN_MEETINGS_ROLES), and the API still rejects their writes (403).
+    '/meetings/all',
+    '/meetings/schedule',
+    '/meetings/book-room',
+    '/meetings/rooms',
+    '/meetings/minutes',
+    '/meetings/actions',
     '/email',
     '/todo',
     '/notes',
@@ -712,5 +728,11 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
     // gates HR-only actions behind role checks server-side).
     '/interviews',
   ];
+  // EXACT '/meetings' — see the ADMIN Meetings note at '/meetings/all' above:
+  // allowed as an exact match ONLY (a '/meetings' prefix entry would also
+  // white-list /meetings/room/<room> WebRTC deep links, which must keep their
+  // pre-existing handling). Self-service roles that land here get the
+  // MeetingsAccessGuard redirect to /my-meetings?denied=admin.
+  if (path === '/meetings') return true;
   return allowedPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }

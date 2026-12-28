@@ -1,5 +1,8 @@
 import type { Metadata } from 'next';
-import '../../meetings/meetings.css';
+// Shared Meetings design system (.meetings-root scope) — lives next to the
+// module's components since the admin pages moved into the (dashboard)
+// route group; both /meetings and /my-meetings import it from here.
+import '@/components/meetings/meetings.css';
 import './my-meetings.css';
 import MyDataProvider from '@/components/my-meetings/MyDataProvider';
 import Toasts from '@/components/my-meetings/Toasts';
