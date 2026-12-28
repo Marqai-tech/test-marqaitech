@@ -3,7 +3,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import * as xlsx from 'xlsx';
 import {
-  Icon, Badge, Btn, PageHeader, Card, Field, Select, Grid, Check, Table,
+  Icon, Badge, Btn, PageHeader, Card, Field, Select, Grid, Check, Radio, Table,
   Stat, Status, Dropzone, toast,
   useCompanyInfo, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
@@ -71,12 +71,14 @@ interface BulkIssue {
 interface RowResult {
   row: number;
   employeeId: string;
-  /** BUG_396 — code the Employee ID series WILL assign when the cell is blank (non-consuming preview) */
+  /** BUG_396 — code the Employee ID series WILL assign when the cell is blank / "Auto" (non-consuming preview) */
   employeeIdPreview?: string;
   name: string;
   status: string;
   issues: Issue[];
   include?: boolean;
+  /** update mode (BUG_507/509) — the changes this row will apply, old → new */
+  changes?: { key: string; label: string; section: string; old: string; nu: string; sensitive: boolean }[];
 }
 
 interface ValidateSum { total: number; valid: number; errors: number; warnings: number; duplicates: number; unchanged?: number; }
@@ -87,21 +89,28 @@ interface CredentialRow { row: number; employeeId: string; name: string; email: 
 
 interface InvitationRow { id?: string; name: string; email: string; status: string; reason?: string; }
 
+/** BUG_396/510 — one entry per processed row with the concrete Employee ID and what happened */
+interface ImportedRow { row: number; employeeId: string; name: string; action: 'created' | 'updated' | 'unchanged'; }
+
 interface BulkResponse {
   batchId: string;
   mode: string;
   success: number;
   created: number;
   updated: number;
+  /** BUG_507 — update rows that matched but had no change (exported file re-uploaded unchanged) */
+  unchanged?: number;
   failed: number;
   total: number;
   credentials: CredentialRow[];
   invitations: InvitationRow[];
-  /** Per-row backend errors — matches the validation report entries */
+  /** Per-row backend errors — one per failed row, matching the validation report */
   errors?: BulkIssue[];
+  imported?: ImportedRow[];
   companyName?: string | null;
-  /** BUG_399/402 — Employee Settings → Bulk Operations → Auto invite */
+  /** BUG_399/402 — whether invitations were allowed to go out (Import-step choice, else Employee Settings → Bulk Operations → Auto invite) */
   autoInvite?: boolean;
+  inviteSource?: 'request' | 'settings';
   /** Invitations a provider really delivered (never counted on a sandbox / failed send) */
   invitesSent?: number;
   error?: string;
@@ -116,6 +125,8 @@ interface BatchRow {
   total: number;
   success: number;
   failed: number;
+  created?: number;
+  updated?: number;
   invites: number;
   status: string;
   errors: Issue[];
@@ -142,19 +153,19 @@ function jaccard(a: string[], b: string[]): number {
   return inter / (A.size + B.size - inter);
 }
 
-/** Exact label → alias → fuzzy token overlap (≥ 0.6) — mirrors the wizard rules. */
+/** Exact label → alias → fuzzy token overlap (≥ 0.6) — mirrors the wizard rules. `how` is the match TYPE shown under each mapping row (BUG_394) — always a string, never "undefined". */
 function autoMatchColumn(header: string, fields: SchemaField[], taken: Set<string>): { key: string; status: ColMapping['status']; how: string } {
   const label = cleanHeader(header);
   const hn = normFlat(label);
   if (!hn) return { key: '', status: 'unmatched', how: 'No matching HRMS field found' };
   for (const f of fields) {
     if (!taken.has(f.key) && (normFlat(f.label) === hn || normFlat(f.key) === hn)) {
-      return { key: f.key, status: 'matched', how: 'Exact field name' };
+      return { key: f.key, status: 'matched', how: `Exact match — column name is the HRMS field "${f.label}"` };
     }
   }
   for (const f of fields) {
     if (!taken.has(f.key) && (f.aliases || []).some((a) => normFlat(a) === hn)) {
-      return { key: f.key, status: 'matched', how: 'Known alias' };
+      return { key: f.key, status: 'matched', how: `Alias match — known alternative name of "${f.label}"` };
     }
   }
   let best: SchemaField | null = null;
@@ -279,6 +290,9 @@ export default function BulkImportPage() {
   // import
   const [importing, setImporting] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkResponse | null>(null);
+  // BUG_402 — the HR's explicit Import-step choice (Add Employee's "Send now"
+  // default): create the records AND send the invitations, or records only.
+  const [sendInvitations, setSendInvitations] = useState(true);
 
   // history
   const [history, setHistory] = useState<BatchRow[]>([]);
@@ -318,8 +332,12 @@ export default function BulkImportPage() {
 
   const unmappedReq = useMemo(() => {
     const mappedKeys = new Set(mappings.map((m) => m.key).filter(Boolean));
-    return hrFlat.filter((f) => f.req && !f.cond && !mappedKeys.has(f.key));
-  }, [hrFlat, mappings]);
+    // BUG_395/507 — Employee ID is optional in Add New (blank / Auto = series)
+    // but the REQUIRED match key in Update Existing Employees
+    const reqFields = hrFlat.filter((f) => (f.req && !f.cond && !mappedKeys.has(f.key))
+      || (f.key === 'employeeId' && mode === 'update' && !mappedKeys.has('employeeId')));
+    return reqFields;
+  }, [hrFlat, mappings, mode]);
 
   const errorRowCount = useMemo(
     () => (validateResult ? validateResult.results.filter((r) => (r.issues || []).some((i) => i.sev === 'Error')).length : 0),
@@ -497,21 +515,41 @@ export default function BulkImportPage() {
     }
   };
 
+  // BUG_398/511 — the validation report lists every row with an issue (row
+  // number, Employee ID / preview code, field, value, severity, reason and
+  // fix) so failed rows can be corrected offline and re-uploaded. Works even
+  // when the Validate step only produced warnings.
+  const buildReportSheet = (rows: unknown[][]) => xlsx.utils.aoa_to_sheet([
+    ['Row', 'Employee ID', 'Name', 'Field', 'Value', 'Severity', 'Issue', 'Fix / Expected'],
+    ...rows,
+  ]);
+
   const downloadValidationReport = () => {
     if (!validateResult) return;
     const rows = validateResult.results
-      .filter((r) => (r.issues || []).some((i) => i.sev === 'Error'))
-      .flatMap((r) => (r.issues || [])
-        .filter((i) => i.sev === 'Error')
-        .map((i) => [r.row, r.employeeId || '', r.name || '', i.field || '', i.value || '', i.error || '', i.fix || i.expected || '']));
-    if (!rows.length) { toast('No error rows to report', 'red'); return; }
+      .flatMap((r) => (r.issues || []).map((i) => [r.row, r.employeeId || r.employeeIdPreview || '', r.name || '', i.field || '', i.value || '', i.sev || '', i.error || '', i.fix || i.expected || '']));
+    if (!rows.length) { toast('No issues to report — every row passed validation', 'green'); return; }
     const wb = xlsx.utils.book_new();
-    const ws = xlsx.utils.aoa_to_sheet([['Row', 'Employee ID', 'Name', 'Field', 'Value', 'Error', 'Fix'], ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 20 }, { wch: 48 }, { wch: 48 }];
+    const ws = buildReportSheet(rows);
+    ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 20 }, { wch: 10 }, { wch: 48 }, { wch: 48 }];
     xlsx.utils.book_append_sheet(wb, ws, 'Validation Report');
     const out = xlsx.write(wb, { type: 'array', bookType: 'xlsx' });
     saveBlob(new Blob([out], { type: XLSX_MIME }), 'Employee_Import_Validation_Report.xlsx');
-    toast('Validation report downloaded');
+    toast(`Validation report downloaded — ${rows.length} issue${rows.length === 1 ? '' : 's'}`);
+  };
+
+  // BUG_398/511 — failed rows of a finished import, downloadable from the
+  // result screen (same columns as the validation report)
+  const downloadErrorReport = () => {
+    if (!bulkResult?.errors?.length) return;
+    const rows = bulkResult.errors.map((e) => [e.row || '', e.employeeId || '', e.name || '', e.field || '', e.value || '', 'Error', e.error || '', e.fix || '']);
+    const wb = xlsx.utils.book_new();
+    const ws = buildReportSheet(rows);
+    ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 20 }, { wch: 10 }, { wch: 48 }, { wch: 48 }];
+    xlsx.utils.book_append_sheet(wb, ws, 'Import Errors');
+    const out = xlsx.write(wb, { type: 'array', bookType: 'xlsx' });
+    saveBlob(new Blob([out], { type: XLSX_MIME }), `Import_Errors_${bulkResult.batchId}.xlsx`);
+    toast('Error report downloaded');
   };
 
   // ── Import (step 4) ──
@@ -528,7 +566,8 @@ export default function BulkImportPage() {
         method: 'POST',
         headers: getAuthHeaders(),
         // BUG_512 — no companyId: the server resolves the default company.
-        body: JSON.stringify({ mode, fileName: file.name, records, selected }),
+        // BUG_402 — the Import-step invitation choice travels with the rows.
+        body: JSON.stringify({ mode, fileName: file.name, records, selected, sendInvitations }),
       });
       const d = await res.json();
       if (!res.ok) { toast(d.error || 'Import failed', 'red'); return; }
@@ -597,7 +636,7 @@ export default function BulkImportPage() {
     { k: 'preview', h: 'Employee ID to be assigned', r: (x) => <span className="mono">{x.preview}</span> },
   ];
 
-  const issueCols: TblCol<{ row: number; name: string; employeeId: string; employeeIdPreview?: string; field?: string; type?: string; value?: string; error: string; expected?: string; fix?: string }>[] = [
+  const issueCols: TblCol<{ row: number; name: string; employeeId: string; employeeIdPreview?: string; field?: string; type?: string; sev?: string; value?: string; error: string; expected?: string; fix?: string }>[] = [
     { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
     { k: 'emp', h: 'Employee', w: 190, r: (x) => (
       <div>
@@ -606,7 +645,8 @@ export default function BulkImportPage() {
       </div>
     ) },
     { k: 'field', h: 'Field', w: 160, r: (x) => x.field || '—' },
-    { k: 'error', h: 'Error', r: (x) => (
+    { k: 'sev', h: 'Severity', w: 80, r: (x) => (x.sev ? <Badge tone={x.sev === 'Error' ? 'red' : 'amber'}>{x.sev}</Badge> : null) },
+    { k: 'error', h: 'Issue', r: (x) => (
       <div>
         <div>{x.error}</div>
         {x.type ? <span className="muted xs">{x.type}{x.value ? ` · ${trunc(x.value, 40)}` : ''}</span> : null}
@@ -615,14 +655,41 @@ export default function BulkImportPage() {
     { k: 'fix', h: 'Expected / Fix', w: 260, r: (x) => x.fix || x.expected || '—' },
   ];
 
+  // BUG_507/509 — update mode: the old → new changes the Validate step found
+  const changeRows = useMemo(
+    () => (validateResult && mode === 'update'
+      ? validateResult.results.flatMap((r) => (r.changes || []).map((c) => ({ row: r.row, employeeId: r.employeeId, name: r.name, ...c })))
+      : []),
+    [validateResult, mode],
+  );
+  const changedRowCount = useMemo(
+    () => (validateResult && mode === 'update' ? validateResult.results.filter((r) => (r.changes || []).length > 0).length : 0),
+    [validateResult, mode],
+  );
+  const changeCols: TblCol<{ row: number; employeeId: string; name: string; label: string; section: string; old: string; nu: string; sensitive: boolean }>[] = [
+    { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
+    { k: 'emp', h: 'Employee', w: 200, r: (x) => `${x.name || `Row ${x.row}`}${x.employeeId ? ` · ${x.employeeId}` : ''}` },
+    { k: 'field', h: 'Field', w: 200, r: (x) => `${x.label}${x.section ? ` · ${x.section}` : ''}` },
+    { k: 'old', h: 'Old', r: (x) => (x.sensitive ? '••••' : (x.old || '(blank)')) },
+    { k: 'nu', h: 'New', r: (x) => (x.sensitive ? '••••' : x.nu) },
+  ];
+
+  // BUG_396/510 — processed rows with the concrete Employee ID on the result screen
+  const importedCols: TblCol<ImportedRow>[] = [
+    { k: 'row', h: 'Row', w: 64, r: (x) => `#${x.row}` },
+    { k: 'employeeId', h: 'Employee ID', w: 150, r: (x) => <span className="mono">{x.employeeId || '—'}</span> },
+    { k: 'name', h: 'Employee', w: 220, r: (x) => x.name || '—' },
+    { k: 'action', h: 'Result', w: 120, r: (x) => (x.action === 'created' ? <Badge tone="green">Created</Badge> : x.action === 'updated' ? <Badge tone="green">Updated</Badge> : <Badge>Unchanged</Badge>) },
+  ];
+
   const credCols: TblCol<CredentialRow>[] = [
     { k: 'name', h: 'Name', r: (c) => c.name || '—' },
-    { k: 'email', h: 'Email', r: (c) => c.email || '—' },
-    { k: 'empid', h: 'Employee ID', r: (c) => c.employeeId || '—' },
+    { k: 'email', h: 'Login email', r: (c) => c.email || '—' },
+    { k: 'empid', h: 'Employee ID', r: (c) => <span className="mono">{c.employeeId || '—'}</span> },
     { k: 'invite', h: 'Invitation', r: (c) => (c.emailSent
       ? <Badge tone="green">Sent</Badge>
       : bulkResult?.autoInvite === false
-        ? <Badge>Not sent — Auto invite OFF</Badge>
+        ? <Badge>Not sent — invitations off for this import</Badge>
         : <Badge tone="red">Failed{c.emailError ? ` — ${trunc(c.emailError, 40)}` : ''}</Badge>) },
   ];
 
@@ -641,11 +708,16 @@ export default function BulkImportPage() {
 
   const historyCols: TblCol<BatchRow>[] = [
     { k: 'file', h: 'File', r: (b) => <b>{b.file || '—'}</b> },
+    // BUG_511 — Type follows the upload mode (New / Update)
     { k: 'type', h: 'Type', w: 90, r: (b) => (b.mode === 'update' ? 'Update' : 'New') },
     { k: 'by', h: 'Uploaded By', w: 130, r: (b) => b.by || '—' },
     { k: 'date', h: 'Date', w: 150, r: (b) => fmtWhen(b.at) },
-    { k: 'result', h: 'Result', w: 90, r: (b) => `${b.success ?? 0} / ${b.total ?? 0}` },
+    { k: 'result', h: 'Result', w: 110, r: (b) => (b.mode === 'update'
+      ? `${b.updated ?? b.success ?? 0} / ${b.total ?? 0}`
+      : `${b.created ?? b.success ?? 0} / ${b.total ?? 0}`) },
+    // BUG_402 — Invites column counts real deliveries only
     { k: 'invites', h: 'Invites', w: 80, r: (b) => String(b.invites ?? 0) },
+    // BUG_511 — Errors = failed rows (one entry per failed row)
     { k: 'errors', h: 'Errors', w: 80, r: (b) => String(Array.isArray(b.errors) ? b.errors.length : (b.failed ?? 0)) },
     { k: 'status', h: 'Status', w: 170, r: (b) => batchStatusBadge(b.status) },
   ];
@@ -664,8 +736,12 @@ export default function BulkImportPage() {
         </Field>
         {/* BUG_512 — the Legal Entity selector is removed: every row is imported
             into the default company resolved on the server. */}
-        <Field label="Employee ID" hint="Blank in the file auto-generates the next ID from the Employee ID series in Employee Settings">
-          <div className="locked"><Icon name="lock" size={13} /><span>Auto-generate from series</span></div>
+        {/* BUG_395/396 — blank OR "Auto" in the file auto-generates the next ID from
+            the Employee Settings series; in Update mode the column is the match key */}
+        <Field label="Employee ID" hint={mode === 'update'
+          ? 'The Employee ID column matches the records to update — use the IDs from the downloaded file'
+          : 'Leave Employee ID blank (or type Auto) in the file to auto-generate the next ID from the Employee ID series in Employee Settings'}>
+          <div className="locked"><Icon name="lock" size={13} /><span>{mode === 'update' ? 'Match by Employee ID' : 'Auto-generate from series'}</span></div>
         </Field>
       </Grid>
       <div className="mt16">
@@ -735,6 +811,7 @@ export default function BulkImportPage() {
                     <td>{mappingBadge(m)}</td>
                   </tr>
                   <tr>
+                    {/* BUG_394 — helper text is the match TYPE (always a string, never "undefined") */}
                     <td colSpan={4} className="muted xs" style={{ borderTop: 0, paddingTop: 0 }}>
                       {m.how || 'No matching HRMS field found'}
                     </td>
@@ -751,7 +828,7 @@ export default function BulkImportPage() {
       {unmappedReq.length > 0 && (
         <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
           <b>{unmappedReq.length} required HR field{unmappedReq.length > 1 ? 's' : ''} not mapped:</b>{' '}
-          {unmappedReq.map((f) => (f.key === 'employeeId' && mode === 'new' ? 'Employee ID (blank = auto-generate)' : f.label)).join(', ')}
+          {unmappedReq.map((f) => (f.key === 'employeeId' && mode === 'update' ? 'Employee ID (match key for updates)' : f.label)).join(', ')}
         </div>
       )}
     </>
@@ -767,6 +844,20 @@ export default function BulkImportPage() {
           <Stat label="Warnings" value={sum ? sum.warnings : 0} tone="amber" />
           <Stat label="Errors" value={sum ? sum.errors + sum.duplicates : 0} tone="red" />
         </div>
+        {/* BUG_507/509 — update mode: how many rows carry a change and what it is */}
+        {mode === 'update' && validateResult && (
+          <div className="muted xs mt16" style={{ marginTop: 10 }}>
+            <b>{changedRowCount}</b> row{changedRowCount === 1 ? '' : 's'} with changes · <b>{sum?.unchanged ?? 0}</b> unchanged (re-uploaded as exported) · <b>{sum?.errors ? sum.errors + sum.duplicates : 0}</b> with errors. Only the changed columns are applied; unchanged rows are reported, never a failure.
+          </div>
+        )}
+        {mode === 'update' && changeRows.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div className="strong sm" style={{ marginBottom: 6 }}>Changes to apply (old → new)</div>
+            <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+              <Table cols={changeCols} rows={changeRows} />
+            </div>
+          </div>
+        )}
         {validating ? (
           <div className="empty-note muted sm" style={{ padding: 30, textAlign: 'center' }}>
             <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />Validating rows against the HRMS…
@@ -786,7 +877,7 @@ export default function BulkImportPage() {
             <Table cols={issueCols} rows={issueRows} />
           </div>
         )}
-        {/* BUG_396 — blank Employee ID cells: the code the series will assign */}
+        {/* BUG_396/395 — blank or "Auto" Employee ID cells: the code the series will assign */}
         {mode === 'new' && previewRows.length > 0 && (
           <div style={{ marginTop: 16 }}>
             <div className="row jb" style={{ marginBottom: 6 }}>
@@ -831,11 +922,31 @@ export default function BulkImportPage() {
                 {importableCount} row{importableCount === 1 ? '' : 's'} will be imported into {targetCompany}
               </div>
               <div className="muted xs mt16" style={{ marginTop: 4 }}>
-                Employee IDs: blank cells are filled from the Employee Settings series (previewed in Validate). Invitations: a login account is created for every new row; the invitation email is sent only when Employee Settings → Bulk Operations → <b>Auto invite</b> is ON (onboarding link + temporary password to the personal email). When it is OFF, no email is sent and the generated credentials are listed below for hand-over. {validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
+                {mode === 'new'
+                  ? 'Employee IDs: blank or "Auto" cells are filled from the Employee Settings series (previewed in Validate). Invitations: a login account (personal email, Employee Role column) is created for every new row and the invitation email — onboarding link + temporary password per Employee Settings → Invite — follows the choice below. With "records only", no email is sent and the generated credentials are listed for hand-over.'
+                  : 'Employees are matched by Employee ID; only the columns you changed are applied and audit-logged with the batch ID. Unchanged rows are reported as unchanged.'}
+                {' '}{validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
               </div>
               {mode === 'new' && previewRows.length > 0 && (
                 <div className="muted xs" style={{ marginTop: 6 }}>
-                  {previewRows.length} row{previewRows.length === 1 ? '' : 's'} with a blank Employee ID — first IDs: {previewRows.slice(0, 3).map((p) => p.preview).join(', ')}{previewRows.length > 3 ? '…' : ''}
+                  {previewRows.length} row{previewRows.length === 1 ? '' : 's'} with a blank / Auto Employee ID — first IDs: {previewRows.slice(0, 3).map((p) => p.preview).join(', ')}{previewRows.length > 3 ? '…' : ''}
+                </div>
+              )}
+              {/* BUG_402 — the HR's explicit invitation choice (Add Employee's
+                  "Create & Send Invite" parity). Applies to new records only. */}
+              {mode === 'new' && (
+                <div style={{ marginTop: 14 }}>
+                  <div className="lbl" style={{ marginBottom: 6 }}>After import</div>
+                  <Radio
+                    options={['Create employee records and send invitations', 'Create employee records only']}
+                    value={sendInvitations ? 'Create employee records and send invitations' : 'Create employee records only'}
+                    onChange={(v: string) => setSendInvitations(v === 'Create employee records and send invitations')}
+                  />
+                  <div className="muted xs" style={{ marginTop: 6 }}>
+                    {sendInvitations
+                      ? 'Invitation emails go to each new employee\'s personal email (Employee Settings → Invite: expiry days, sections, username format, temp-password validity). The delivered count appears in Import History → Invites.'
+                      : 'No email is sent. Login credentials for the created accounts are listed on the result screen for manual hand-over; New Joiners → Send Invites can send them later.'}
+                  </div>
                 </div>
               )}
               <div className="mt16" style={{ marginTop: 14 }}>
@@ -850,31 +961,34 @@ export default function BulkImportPage() {
     // BUG_511 — honest result screen: a run in which NOTHING was imported is
     // a FAILED run, never a green 'Import complete'. Failed is exactly
     // total − success; the error count comes from the backend's per-row
-    // errors array so it matches the validation report entries.
+    // errors array (one entry per failed row) so it matches the validation
+    // report entries.
     const resultFailed = bulkResult.total > 0 && bulkResult.success === 0;
     const failedCount = bulkResult.total - bulkResult.success;
     const resultErrorCount = Array.isArray(bulkResult.errors) && bulkResult.errors.length ? bulkResult.errors.length : failedCount;
+    const importedRows = Array.isArray(bulkResult.imported) ? bulkResult.imported : [];
     return (
       <>
         {resultFailed ? (
           <div className="done-state">
             <span className="big-ic" style={{ background: '#fef2f2', color: '#dc2626' }}><Icon name="x" size={28} stroke={2.5} /></span>
             <h2>Import failed</h2>
-            <p className="muted">No records were imported. Fix the validation errors and re-import.</p>
+            <p className="muted">No records were imported. Fix the errors below and re-import.</p>
           </div>
         ) : (
           <div className="done-state">
             <span className="big-ic"><Icon name="check" size={28} stroke={2.5} /></span>
             <h2>Import complete</h2>
             <p className="muted">
-              Batch {bulkResult.batchId} recorded in Import History — {bulkResult.companyName || targetCompany}.
+              {bulkResult.mode === 'update' ? 'Update' : 'New'} batch {bulkResult.batchId} recorded in Import History — {bulkResult.companyName || targetCompany}.
             </p>
           </div>
         )}
         <div className="stats4" style={{ marginTop: 8 }}>
           <Stat label="Total Rows" value={bulkResult.total} />
           <Stat label="Created" value={bulkResult.created} tone="green" />
-          <Stat label="Updated" value={bulkResult.updated} tone="blue" />
+          {/* BUG_507 — update rows with nothing to change are "Unchanged", not failed */}
+          <Stat label="Updated" value={bulkResult.updated} tone="green" sub={(bulkResult.unchanged ?? 0) > 0 ? `${bulkResult.unchanged ?? 0} unchanged` : undefined} />
           <Stat label="Failed" value={failedCount} tone="red" />
         </div>
         {resultFailed ? (
@@ -893,29 +1007,50 @@ export default function BulkImportPage() {
             <b>{resultErrorCount} row{resultErrorCount > 1 ? 's' : ''} failed</b> — fix them in the validation report and re-import; details are stored on batch {bulkResult.batchId}.
           </div>
         )}
-        {!resultFailed && (
-          <div className="mt16">
-            <div className="strong sm" style={{ marginBottom: 8 }}>Employee IDs assigned &amp; invitations</div>
-            {bulkResult.credentials?.length ? (
-              <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
-                <Table cols={credCols} rows={bulkResult.credentials} />
-              </div>
-            ) : (
-              <div className="muted xs empty-note" style={{ padding: 16 }}>
-                No employee account invitations in this batch{mode === 'update' ? ' (update mode — existing accounts are unchanged)' : ''}.
-              </div>
-            )}
-            {/* BUG_399/402 + BUG_511 — honest invitation summary: counts only
-                real deliveries, is shown only when something was actually
-                imported, and never claims accounts that were not created. */}
-            {(bulkResult.created + bulkResult.updated) > 0 && (
-              <div className="muted xs mt16" style={{ marginTop: 8 }}>
-                {bulkResult.autoInvite === false
-                  ? `Invitation emails were not sent — Auto invite is OFF in Employee Settings → Bulk Operations.${bulkResult.credentials?.length ? ' Share the credentials listed above manually or use New Joiners → Send Invites.' : ''}`
-                  : `Invitations delivered: ${invitesSent} of ${bulkResult.created || 0} created account(s)${bulkResult.invitations?.some((i) => i.status === 'Failed') ? ' — failed sends are listed in Import History with the provider error' : ''}.`}
-              </div>
-            )}
+        {/* BUG_398/511 — failed rows downloadable as an error report (row + reason) */}
+        {Array.isArray(bulkResult.errors) && bulkResult.errors.length > 0 && (
+          <div className="row g8 mt16" style={{ marginTop: 12 }}>
+            <Btn icon="download" onClick={downloadErrorReport}>Download Error Report ({bulkResult.errors.length})</Btn>
           </div>
+        )}
+        {!resultFailed && (
+          <>
+            {/* BUG_396/510 — the concrete Employee ID of every processed row */}
+            {importedRows.length > 0 && (
+              <div className="mt16" style={{ marginTop: 16 }}>
+                <div className="strong sm" style={{ marginBottom: 8 }}>Imported employees ({importedRows.length})</div>
+                <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+                  <Table cols={importedCols} rows={importedRows} />
+                </div>
+              </div>
+            )}
+            <div className="mt16">
+              <div className="strong sm" style={{ marginBottom: 8 }}>Employee IDs assigned &amp; invitations</div>
+              {bulkResult.credentials?.length ? (
+                <div style={{ maxHeight: 256, overflowY: 'auto', borderRadius: 10 }}>
+                  <Table cols={credCols} rows={bulkResult.credentials} />
+                </div>
+              ) : (
+                <div className="muted xs empty-note" style={{ padding: 16 }}>
+                  {mode === 'update'
+                    ? 'Update mode — existing accounts are unchanged, so no invitations in this batch.'
+                    : bulkResult.autoInvite === false
+                      ? 'No invitations were requested for this import.'
+                      : 'No login accounts were created in this batch (existing accounts are reused unchanged; invitations are sent link-only per the Login Credentials setting).'}
+                </div>
+              )}
+              {/* BUG_399/402 + BUG_511 — honest invitation summary: counts only
+                  real deliveries, is shown only when something was actually
+                  imported, and never claims accounts that were not created. */}
+              {(bulkResult.created + bulkResult.updated) > 0 && (
+                <div className="muted xs mt16" style={{ marginTop: 8 }}>
+                  {bulkResult.autoInvite === false
+                    ? `Invitation emails were not sent — ${bulkResult.inviteSource === 'request' ? '"Create employee records only" was selected for this import' : 'Auto invite is OFF in Employee Settings → Bulk Operations'}.${bulkResult.credentials?.length ? ' Share the credentials listed above manually or use New Joiners → Send Invites.' : ''}`
+                    : `Invitations delivered: ${invitesSent} of ${bulkResult.created || 0} created account(s)${bulkResult.invitations?.some((i) => i.status === 'Failed') ? ' — failed sends are listed in Import History with the provider error' : ''}.`}
+                </div>
+              )}
+            </div>
+          </>
         )}
         <div className="row g8 mt16" style={{ justifyContent: 'center' }}>
           {resultFailed ? (
