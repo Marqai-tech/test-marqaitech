@@ -22,6 +22,7 @@ import { useAuthStore } from '@/store/authStore'
 import {
   ACCESS_MODS,
   ACCESS_ACTS,
+  DEFAULT_ACCESS_PERMISSIONS,
   type AccessPermissionsSection,
 } from '@/lib/employee-module-defaults'
 
@@ -44,18 +45,21 @@ export interface EmpAccess {
 }
 
 export function useEmpAccess(): EmpAccess {
-  const user = useAuthStore((s: any) => s.user)
+  const user = useAuthStore(s => s.user)
   const role = user?.role as string | undefined
   const roleIndex = empRoleIndexClient(role)
   const isSuper = String(role || '').toLowerCase() === 'super_admin'
 
   const [matrix, setMatrix] = useState<AccessPermissionsSection | null>(null)
-  const [ready, setReady] = useState(false)
+  const [matrixReady, setMatrixReady] = useState(false)
+  // super_admins never fetch the matrix — readiness is derived, not set from
+  // inside the effect (setState directly in an effect body breaks the
+  // react-hooks rules and can cascade renders).
+  const ready = isSuper || matrixReady
 
   useEffect(() => {
+    if (isSuper) return
     let alive = true
-    // super_admin bypasses everything — no need to fetch
-    if (isSuper) { setReady(true); return () => { alive = false } }
     fetch('/api/employee-module/config', { headers: authHeaders() })
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
@@ -63,10 +67,9 @@ export function useEmpAccess(): EmpAccess {
         const sec = data?.sections?.access_permissions as AccessPermissionsSection | undefined
         if (sec?.matrix) setMatrix(sec)
       })
-      .catch(() => { /* offline/fail → default-deny matrix unavailable; keep permissive defaults */ })
-      .finally(() => { if (alive) setReady(true) })
+      .catch(() => { /* fetch failed → fall back to the default matrix below, never a blanket deny */ })
+      .finally(() => { if (alive) setMatrixReady(true) })
     return () => { alive = false }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSuper])
 
   const can = useMemo(() => {
@@ -76,9 +79,15 @@ export function useEmpAccess(): EmpAccess {
       const a = (ACCESS_ACTS as readonly string[]).indexOf(action)
       if (m < 0 || a < 0) return false
       // Fail open only while the matrix is still loading (avoids the whole
-      // dashboard flashing away for authorized roles); after load, fail closed.
+      // dashboard flashing away for authorized roles); after load, decide on
+      // the matrix.
       if (!ready) return true
-      const v = matrix?.matrix?.[roleIndex]?.[m]?.[a]
+      // No saved matrix (fresh tenant that never opened Employee
+      // Configuration, API hiccup, legacy shape) → the SAME merged-over-
+      // defaults rules the server enforces (Tenant Admin row is all-allow),
+      // never a blanket deny that locked admins out of Settings/Configuration.
+      const rows = matrix?.matrix?.length ? matrix.matrix : DEFAULT_ACCESS_PERMISSIONS.matrix
+      const v = rows?.[roleIndex]?.[m]?.[a]
       return v === 1
     }
   }, [isSuper, ready, matrix, roleIndex])

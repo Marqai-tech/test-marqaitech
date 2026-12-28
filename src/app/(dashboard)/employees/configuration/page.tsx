@@ -62,7 +62,7 @@ const SECTION_OF: Record<string, string> = {
 }
 
 export default function EmployeeConfigurationPage() {
-  const { user } = useAuthStore()
+  const { user, isLoading } = useAuthStore()
   const isAdmin = canAccessEmployeeSettings(user?.role)
   // Access & Permissions matrix — "Settings" → View gates the whole Configuration screen
   const access = useEmpAccess()
@@ -94,6 +94,19 @@ export default function EmployeeConfigurationPage() {
     setCustomFields: cfg.setCustomFields,
   }), [cfg.sections, cfg.upd, cfg.departments, cfg.series, cfg.setSeries, cfg.customFields, cfg.setCustomFields])
 
+  /* ── load state (BEFORE the access gate) — the auth store hydrates on every
+     hard load (/auth/me) and the matrix loads from the config API; judging
+     access before either lands showed "You do not have access to Employee
+     Configuration" to legitimate tenant admins on a plain F5 / direct URL. */
+  if (isLoading || !access.ready || cfg.loading) {
+    return (
+      <div className="flex flex-col items-center justify-center py-24 gap-3 text-thb-text-muted">
+        <span className="w-8 h-8 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
+        <p className="text-sm">Loading Employee Configuration…</p>
+      </div>
+    )
+  }
+
   /* ── access gate ── */
   if (!isAdmin || !settingsAllowed) {
     return (
@@ -103,15 +116,6 @@ export default function EmployeeConfigurationPage() {
     )
   }
 
-  /* ── load states ── */
-  if (cfg.loading) {
-    return (
-      <div className="flex flex-col items-center justify-center py-24 gap-3 text-thb-text-muted">
-        <span className="w-8 h-8 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
-        <p className="text-sm">Loading Employee Configuration…</p>
-      </div>
-    )
-  }
   if (cfg.loadError || !cfg.sections) {
     return (
       <div className="py-16 text-center space-y-3">
