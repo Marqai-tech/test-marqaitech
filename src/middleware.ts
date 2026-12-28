@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
+import { jwtVerify } from 'jose'
+// BUG_303 — ESS activation gate: shared path allow-list + 403 payload.
+// ess-gate.ts is dependency-free (type-only imports), so it is Edge-safe.
+import { isEssAllowedApiPath, ESS_NOT_ACTIVATED_BODY } from '@/lib/ess-gate'
+import { isSelfServiceRole } from '@/lib/roleAccess'
 
 /**
  * Combined middleware: i18n locale detection + tenant detection.
@@ -61,6 +66,59 @@ const DEMO_DOMAINS = [
 
 // The demo tenant slug — this tenant's dedicated DB contains sample data only
 const DEMO_SLUG = '3boxes-hrms-demo'
+
+// ─── BUG_303: ESS activation gate (edge, no DB) ───────────────────────
+// The middleware CANNOT query the DB, so employee activation itself is
+// enforced inside the module API routes via assertEssActivated() (src/lib/
+// ess-gate.ts). What the edge CAN do cheaply:
+//   1. allow-list the endpoints an unactivated joiner needs (onboarding
+//      status/wizard, notifications, auth/logout, auth/me, me/context);
+//   2. check the JWT — if the login token carries the lifecycle claim `ls`
+//      and it is not 'active', reject every other dashboard API call with
+//      403 {code: NOT_ACTIVATED} before it even hits the route.
+// The `ls` claim is optional: tokens without it (every token issued before
+// login starts embedding it) skip the check, so this gate can never lock out
+// an activated employee or an admin. Follow-up for the /api/auth/login owner:
+// add `lifecycleStatus: true` to the linkedEmp select and `ls:
+// linkedEmp?.lifecycleStatus || ''` to the createToken payload — the check
+// below then becomes live with zero further changes.
+const ESS_JWT_SECRET = new TextEncoder().encode(
+  process.env.JWT_SECRET || '3boxes-hrms-fallback-secret'
+) // mirrors src/lib/auth.ts
+
+async function essTokenLifecycleClaim(token: string): Promise<{ role: string; ls: string } | null> {
+  try {
+    const { payload } = await jwtVerify(token, ESS_JWT_SECRET)
+    return {
+      role: typeof payload.role === 'string' ? payload.role : '',
+      ls: typeof payload.ls === 'string' ? payload.ls : '',
+    }
+  } catch {
+    return null // invalid/expired token — the route's own auth handles 401
+  }
+}
+
+async function essGateApiDecision(request: NextRequest, pathname: string): Promise<NextResponse | null> {
+  // Allow-listed endpoints (onboarding status/wizard, notifications read,
+  // auth/logout, auth/me, me/context) pass untouched — any method where the
+  // joiner needs it.
+  if (isEssAllowedApiPath(pathname, request.method)) return null
+
+  // Identity: APIs carry the token in an Authorization Bearer header; the
+  // tb_token cookie is the fallback for cookie-only callers (auth/me).
+  const authHeader = request.headers.get('authorization') || ''
+  const token = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7)
+    : request.cookies.get('tb_token')?.value
+  if (!token) return null
+
+  const claim = await essTokenLifecycleClaim(token)
+  if (!claim || !claim.ls) return null // no lifecycle claim → nothing to enforce
+  if (!isSelfServiceRole(claim.role)) return null // admins/managers never gated
+  if (claim.ls.toLowerCase() === 'active') return null // activated employee
+
+  return NextResponse.json(ESS_NOT_ACTIVATED_BODY, { status: 403 })
+}
 
 function isSupportedLocale(loc: string | undefined | null): loc is typeof LOCALES[number] {
   return !!loc && (LOCALES as readonly string[]).includes(loc);
@@ -133,8 +191,17 @@ function extractTenantSlug(request: NextRequest): string {
   return '';
 }
 
-export function middleware(request: NextRequest) {
+export async function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
+
+  // 0. BUG_303 — ESS activation gate for dashboard APIs (edge-cheap: path
+  //    allow-list + JWT claim, NO DB). Returns null when the request may
+  //    proceed; the per-route assertEssActivated() guard remains the source
+  //    of truth for employee activation state.
+  if (pathname.startsWith('/api/')) {
+    const essDenial = await essGateApiDecision(request, pathname);
+    if (essDenial) return essDenial;
+  }
 
   // 1. Detect locale
   const locale = detectLocale(request);

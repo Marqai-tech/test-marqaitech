@@ -25,6 +25,8 @@ import { canRoleAccessModule, canSeeAllEmployees, homeHrefForRole, isSelfService
 import { canAccessRecruitmentPageAction, canAccessRecruitmentTab, matchRecruitmentPageAction, matchRecruitmentTab, RECRUITMENT_TABS } from '@/lib/recruitment-tabs';
 import toast from 'react-hot-toast';
 import { loggedInPhotoUrl } from '@/lib/profile-photo';
+// BUG_303 — ESS activation gate (page allow-list + status helpers).
+import { isEssActivated, isEssAllowedPath, ESS_STATUS_ENDPOINT } from '@/lib/ess-gate';
 import {
   FiUsers, FiBriefcase, FiClock, FiMenu,
   FiCpu, FiGrid, FiBell, FiUser,
@@ -67,6 +69,14 @@ export default function DashboardLayout({
   // Mirrors Sidebar.tsx: the nav entry is hidden when the logged-in user is
   // not an approver in any active approval workflow. null = still resolving.
   const [approverNavAllowed, setApproverNavAllowed] = useState<boolean | null>(null);
+
+  // ─── BUG_303: ESS activation gate — shell lock state ───
+  // True while the logged-in EMPLOYEE's lifecycleStatus is not 'active'
+  // (submitted for verification, needs correction, pending approval, …).
+  // Until HR approves and activates the employee, only the onboarding status
+  // page and notifications stay reachable. null = still resolving (no
+  // redirect decision yet — avoids false denies on first paint).
+  const [essLocked, setEssLocked] = useState<boolean | null>(null);
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -86,6 +96,11 @@ export default function DashboardLayout({
   // Task 153 — footer is always [2 left] + raised CENTER AI button + [2 right]
   // so the AI Assistant dock button sits perfectly centered (PhonePe-style).
   const leftNavItems = useMemo(() => {
+    // BUG_303 — locked ESS: the footer shortcuts are gated routes (Dashboard /
+    // Me / People). Only the onboarding status entry remains.
+    if (essLocked === true) {
+      return [{ label: 'Onboarding', href: '/onboarding-portal', icon: FiClock }] as { label: string; href: string; icon: typeof FiGrid }[];
+    }
     // ─── BGV view-only restriction (2026-12) ───
     // A BGV-pending employee only has Leave & Attendance (view-only); the
     // footer "Dashboard / Me" shortcuts would both be blocked routes.
@@ -104,10 +119,17 @@ export default function DashboardLayout({
       items.push({ label: 'Me', href: '/employees?view=self', icon: FiUser });
     }
     return items;
-  }, [userRole, user]);
+  }, [userRole, user, essLocked]);
 
   const rightNavItems = useMemo(() => {
     const items: { label: string; href: string; icon: typeof FiGrid }[] = [];
+    // BUG_303 — locked ESS: only the notifications entry on the right side
+    // (the Attend/Recruit shortcuts are gated routes).
+    if (essLocked === true) {
+      items.push({ label: 'Alerts', href: '/notifications', icon: FiBell });
+      items.push({ label: 'More', href: '#more', icon: FiMoreHorizontal });
+      return items;
+    }
     if (canRoleAccessModule(userRole, 'recruitment')) {
       items.push({ label: 'Recruit', href: '/recruitment', icon: FiBriefcase });
     } else if (canRoleAccessModule(userRole, 'attendance')) {
@@ -115,7 +137,7 @@ export default function DashboardLayout({
     }
     items.push({ label: 'More', href: '#more', icon: FiMoreHorizontal });
     return items.slice(0, 2);
-  }, [userRole]);
+  }, [userRole, essLocked]);
 
   // Filter sections based on user role
   // Per-item role filtering: must pass BOTH module-level AND per-item role checks.
@@ -296,6 +318,55 @@ export default function DashboardLayout({
     if (onGateScreen || onWizard) return;
     router.replace(PROFILE_GATE_ALLOWED_PREFIX);
   }, [profileGateActive, user, pathname, isLoading, router]);
+
+  // ─── BUG_303: resolve the employee's ESS activation state ───
+  // Same data source the onboarding-portal gate uses (GET /api/employees/
+  // onboarding-portal/submit returns lifecycleStatus for the caller without
+  // requiring activation). Self-service roles only — admins, super admins,
+  // HR and managers are never gated by the onboarding lifecycle.
+  useEffect(() => {
+    if (!user?.id || !user?.role) return;
+    if (!isSelfServiceRole(user.role)) {
+      queueMicrotask(() => setEssLocked(false));
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(ESS_STATUS_ENDPOINT, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          cache: 'no-store',
+        });
+        if (cancelled) return;
+        // 404 = authenticated user with NO Employee record (admin/service
+        // account) → not an ESS joiner, never locked. Other API errors fail
+        // OPEN for the shell — the module APIs enforce the gate server-side;
+        // a status-endpoint hiccup must never lock a valid user out of the
+        // chrome (logout/notifications stay reachable).
+        if (!res.ok) { setEssLocked(false); return; }
+        const data = await res.json().catch(() => null);
+        if (!data) { setEssLocked(false); return; }
+        setEssLocked(!isEssActivated(data?.lifecycleStatus));
+      } catch {
+        if (!cancelled) setEssLocked(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [user?.id, user?.role, token]);
+
+  // ─── BUG_303: ESS route guard ───
+  // Hiding the sidebar links is not sufficient: entering a module URL
+  // directly must be denied too. Until HR approves and activates the
+  // employee, only the onboarding status page (/onboarding-portal) and
+  // notifications (/notifications) stay reachable — every other dashboard
+  // route redirects to the portal (mirrors the BGV view-only guard above).
+  // The profile-completion gate takes priority: bulk-import accounts must
+  // finish /complete-profile first.
+  useEffect(() => {
+    if (isLoading || profileGateActive || essLocked !== true || !pathname) return;
+    if (isEssAllowedPath(pathname)) return;
+    router.replace('/onboarding-portal');
+  }, [isLoading, profileGateActive, essLocked, pathname, router]);
 
   // ─── Req-5: direct-URL guard for Recruitment tabs ───
   // Hiding a sidebar link is not sufficient: entering a restricted tab URL
@@ -478,6 +549,34 @@ export default function DashboardLayout({
     );
   }
 
+  // ─── BUG_303: ESS activation gate (render side) ───
+  // While the employee is not yet activated, every gated route is replaced by
+  // a redirecting panel instead of flashing the module chrome; the effect
+  // above sends them to the onboarding portal. Allowed paths (onboarding
+  // portal, notifications) keep the normal shell with the locked sidebar.
+  if (essLocked === true && !isEssAllowedPath(pathname)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-thb-background px-4">
+        <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white shadow-lg p-8 text-center">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+            <FiClock className="h-7 w-7" />
+          </span>
+          <h1 className="mt-4 text-xl font-bold text-slate-900">Your ESS access isn&apos;t ready yet</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            Your self-service dashboard unlocks once HR verifies and activates your profile. Redirecting you to the onboarding portal…
+          </p>
+          <button
+            type="button"
+            onClick={() => router.replace('/onboarding-portal')}
+            className="mt-6 inline-flex items-center justify-center rounded-lg bg-green-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-green-700"
+          >
+            Go to Onboarding Status
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // ─── Req-5: direct-URL denial for restricted Recruitment tabs ───
   // A restricted tab renders an explicit Access Restricted panel (never a
   // silent blank page). Sidebar-hidden + URL-denied are enforced together.
@@ -556,7 +655,7 @@ export default function DashboardLayout({
           <div className="fixed inset-0 z-50" onClick={() => setShowMobileMenu(false)}>
             <div className="absolute inset-0 bg-black/30" />
             <div className="absolute top-14 left-0 right-0 bg-white border-b border-slate-200 shadow-xl max-h-[70vh] overflow-y-auto animate-slide-in-down" onClick={(e) => e.stopPropagation()}>
-              <Sidebar collapsed={false} onToggle={() => setShowMobileMenu(false)} isMobileMenu currentModuleKey={currentModuleKey} onModuleSelect={handleSidebarModuleSelect} />
+              <Sidebar collapsed={false} onToggle={() => setShowMobileMenu(false)} isMobileMenu currentModuleKey={currentModuleKey} onModuleSelect={handleSidebarModuleSelect} essLocked={essLocked === true} />
               <div className="p-3 border-t border-slate-100">
                 <button onClick={async () => { await logout(); window.location.href = '/login'; }} className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-red-500 hover:bg-red-50 transition-colors text-sm font-medium">Sign Out</button>
               </div>
@@ -672,6 +771,7 @@ export default function DashboardLayout({
         onToggle={handleSidebarToggle}
         currentModuleKey={currentModuleKey}
         onModuleSelect={handleSidebarModuleSelect}
+        essLocked={essLocked === true}
       />
 
       {/* MAIN CONTENT */}
