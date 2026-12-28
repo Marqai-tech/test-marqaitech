@@ -31,11 +31,18 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
           lastName: true,
           email: true,
           personalEmail: true,
+          // BUG_473 — mobile + invitation date for the Employee Summary card.
+          phone: true,
+          credentialsInvitedAt: true,
+          dateOfJoining: true,
           lifecycleStatus: true,
           activatedAt: true,
           onboardingCompletedAt: true,
           department: { select: { name: true } },
-          designation: { select: { name: true } },
+          // BUG_473 — Designation has NO `name` column (only `title`); the old
+          // `select: { name: true }` threw a Prisma validation error, this GET
+          // answered 500 and the summary lost its email / manager / timeline.
+          designation: { select: { title: true } },
           reportingManager: { select: { id: true, firstName: true, lastName: true, email: true } },
         },
       }),

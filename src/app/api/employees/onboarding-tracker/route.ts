@@ -16,6 +16,7 @@
  *   needs_correction | resubmitted | pending_approval | active
  */
 import { NextResponse } from 'next/server';
+import type { Prisma } from '@/generated/prisma/client';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
@@ -64,6 +65,7 @@ type TrackerEmployeeRow = {
   lastName?: string | null;
   email?: string | null;
   personalEmail?: string | null;
+  phone?: string | null;
   lifecycleStatus?: string | null;
   employeeType?: string | null;
   dateOfJoining?: Date | string | null;
@@ -77,6 +79,7 @@ type TrackerEmployeeRow = {
   branch?: { name: string } | null;
   reportingManager?: { firstName?: string | null; lastName?: string | null } | null;
   user?: { role?: string | null } | null;
+  createdAt?: Date | string | null;
   // raw-SQL aliases
   dept_name?: string | null;
   desig_title?: string | null;
@@ -101,6 +104,43 @@ type SectionSummaryRow = {
 /** Minimal query surface employeeIdsWithStoredPhoto() needs. */
 type RawQueryDb = { $queryRawUnsafe: (sql: string, ...values: unknown[]) => Promise<unknown> };
 
+// ─── BUG_428 — duplicate joiners ────────────────────────────────────────────
+// Add Employee and the bulk-import validator BLOCK new duplicates (same mobile,
+// personal email or first + last name), but rows that were created before that
+// guard (QA: 'Rhea Kapoor' as MARQ-005 and MARQ-006) must still be surfaced.
+// Every joiner is compared against the other onboarding joiners and against
+// any employee sharing a mobile (digits only, +91 / 0 / 91 variants), an email
+// (official or personal, case-insensitive) or a first + last name.
+export type DuplicateMatch = {
+  /** DB id of the other record — the detail page links to it. */
+  id: string;
+  employeeId: string;
+  name: string;
+  field: 'mobile' | 'email' | 'name';
+  lifecycleStatus: string;
+};
+
+/** All spellings of one mobile that should count as the same number. */
+function phoneVariants(raw: string | null | undefined): string[] {
+  const text = (raw || '').trim();
+  if (!text) return [];
+  const digits = text.replace(/\D/g, '');
+  const local = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
+  if (local.length === 10) return [local, `+91${local}`, `91${local}`, `0${local}`];
+  return [text];
+}
+
+const emailsOf = (e: { email?: string | null; personalEmail?: string | null }): string[] =>
+  [e.email, e.personalEmail]
+    .map((m) => (m || '').trim().toLowerCase())
+    .filter((m) => m !== '');
+
+const nameKeyOf = (e: { firstName?: string | null; lastName?: string | null }): string | null => {
+  const f = (e.firstName || '').trim().toLowerCase();
+  const l = (e.lastName || '').trim().toLowerCase();
+  return f && l ? `name:${f}\u0000${l}` : null;
+};
+
 /**
  * GET /api/employees/onboarding-tracker
  *   ?stage=pending_joining|invitation_sent|profile_in_progress|submitted|needs_correction|pending_approval|active
@@ -117,6 +157,10 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const stage = searchParams.get('stage');
+    // BUG_416/469 — the detail page (/employees/onboarding-tracker/[id])
+    // loads ONE joiner's header data here; it bypasses the lifecycle filter so
+    // an employee that left onboarding (e.g. exited) still resolves.
+    const onlyEmployeeId = searchParams.get('employeeId');
 
     // Build the where clause — filter by lifecycleStatus
     let lifecycleFilter: string[] = [];
@@ -133,9 +177,9 @@ export async function GET(request: Request) {
     let employees: TrackerEmployeeRow[] = [];
     try {
       employees = await db.employee.findMany({
-        where: {
-          lifecycleStatus: { in: lifecycleFilter },
-        },
+        where: onlyEmployeeId
+          ? { id: onlyEmployeeId }
+          : { lifecycleStatus: { in: lifecycleFilter } },
         include: {
           department: { select: { name: true } },
           // Designation has no `name` column — selecting it threw a Prisma
@@ -151,32 +195,49 @@ export async function GET(request: Request) {
     } catch {
       // Fallback to raw SQL if schema drift
       try {
-        const placeholders = lifecycleFilter.map((_, i) => `$${i + 1}`).join(',');
-        employees = await db.$queryRawUnsafe<TrackerEmployeeRow[]>(
-          `SELECT e.*, d."name" as dept_name, des."title" as desig_title,
-                  b."name" as branch_name,
-                  rm."firstName" as mgr_first, rm."lastName" as mgr_last,
-                  u."role" as user_role, u."email" as user_email
-           FROM "Employee" e
-           LEFT JOIN "Department" d ON d."id" = e."departmentId"
-           LEFT JOIN "Designation" des ON des."id" = e."designationId"
-           LEFT JOIN "Branch" b ON b."id" = e."branchId"
-           LEFT JOIN "Employee" rm ON rm."id" = e."reportingManagerId"
-           LEFT JOIN "User" u ON u."id" = e."userId"
-           WHERE e."lifecycleStatus" IN (${placeholders})
-           ORDER BY e."dateOfJoining" DESC LIMIT 200`,
-          ...lifecycleFilter,
-        );
+        if (onlyEmployeeId) {
+          employees = await db.$queryRawUnsafe<TrackerEmployeeRow[]>(
+            `SELECT e.*, d."name" as dept_name, des."title" as desig_title,
+                    b."name" as branch_name,
+                    rm."firstName" as mgr_first, rm."lastName" as mgr_last,
+                    u."role" as user_role, u."email" as user_email
+             FROM "Employee" e
+             LEFT JOIN "Department" d ON d."id" = e."departmentId"
+             LEFT JOIN "Designation" des ON des."id" = e."designationId"
+             LEFT JOIN "Branch" b ON b."id" = e."branchId"
+             LEFT JOIN "Employee" rm ON rm."id" = e."reportingManagerId"
+             LEFT JOIN "User" u ON u."id" = e."userId"
+             WHERE e."id" = $1 LIMIT 1`,
+            onlyEmployeeId,
+          );
+        } else {
+          const placeholders = lifecycleFilter.map((_, i) => `$${i + 1}`).join(',');
+          employees = await db.$queryRawUnsafe<TrackerEmployeeRow[]>(
+            `SELECT e.*, d."name" as dept_name, des."title" as desig_title,
+                    b."name" as branch_name,
+                    rm."firstName" as mgr_first, rm."lastName" as mgr_last,
+                    u."role" as user_role, u."email" as user_email
+             FROM "Employee" e
+             LEFT JOIN "Department" d ON d."id" = e."departmentId"
+             LEFT JOIN "Designation" des ON des."id" = e."designationId"
+             LEFT JOIN "Branch" b ON b."id" = e."branchId"
+             LEFT JOIN "Employee" rm ON rm."id" = e."reportingManagerId"
+             LEFT JOIN "User" u ON u."id" = e."userId"
+             WHERE e."lifecycleStatus" IN (${placeholders})
+             ORDER BY e."dateOfJoining" DESC LIMIT 200`,
+            ...lifecycleFilter,
+          );
+        }
       } catch {
         // If lifecycleStatus column doesn't exist yet, fall back to employeeStatus
         try {
           employees = await db.employee.findMany({
-            where: {
-              OR: [
+            where: onlyEmployeeId
+              ? { id: onlyEmployeeId }
+              : { OR: [
                 { employeeStatus: 'pending_joining' },
                 { employeeStatus: 'probation' },
-              ],
-            },
+              ] },
             include: {
               department: { select: { name: true } },
               designation: { select: { title: true } },
@@ -192,6 +253,12 @@ export async function GET(request: Request) {
         }
       }
     }
+
+    // BUG_428 — duplicate joiners (same mobile / email / name). One query
+    // pulls every OTHER onboarding joiner plus any employee that shares a
+    // key with one of the listed rows; the index below then resolves the
+    // earliest record for each key as the "original" the joiner duplicates.
+    const duplicateOf = await resolveDuplicates(db, employees, lifecycleFilter);
 
     // For each employee, fetch their section verification summary
     const employeeIds = employees.map((e) => e.id);
@@ -267,6 +334,9 @@ export async function GET(request: Request) {
         invited: e.credentialsInvitedAt ? new Date(e.credentialsInvitedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) : '—',
         lifecycleStatus,
         lifecycleLabel: LIFECYCLE_STATUS_LABELS[lifecycleStatus] || lifecycleStatus,
+        // BUG_428 — non-null when another record shares this joiner's mobile,
+        // email or first + last name (list + detail page render a flag).
+        duplicateOf: duplicateOf.get(e.id) || null,
         activatedAt: e.activatedAt || null,
         onboardingCompletedAt: e.onboardingCompletedAt || null,
         // Section summary
@@ -303,6 +373,121 @@ export async function GET(request: Request) {
     console.error('[OnboardingTracker GET] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
   }
+}
+
+/**
+ * BUG_428 — earliest other record per joiner sharing a mobile (digits), an
+ * email (official or personal) or a first + last name. Never fails the list:
+ * any lookup error simply leaves every joiner unflagged.
+ */
+async function resolveDuplicates(
+  db: Awaited<ReturnType<typeof getDb>>,
+  employees: TrackerEmployeeRow[],
+  lifecycleFilter: string[],
+): Promise<Map<string, DuplicateMatch>> {
+  const out = new Map<string, DuplicateMatch>();
+  if (employees.length === 0) return out;
+  type Candidate = {
+    id: string;
+    employeeId: string | null;
+    firstName: string | null;
+    lastName: string | null;
+    email: string | null;
+    personalEmail: string | null;
+    phone: string | null;
+    lifecycleStatus: string | null;
+    createdAt: Date;
+  };
+  const phones = new Set<string>();
+  const emails = new Set<string>();
+  const firstNames = new Set<string>();
+  const lastNames = new Set<string>();
+  for (const e of employees) {
+    for (const p of phoneVariants(e.phone)) phones.add(p);
+    for (const m of emailsOf(e)) emails.add(m);
+    const f = (e.firstName || '').trim();
+    const l = (e.lastName || '').trim();
+    if (f) firstNames.add(f);
+    if (l) lastNames.add(l);
+  }
+  const conditions: Prisma.EmployeeWhereInput[] = [{ lifecycleStatus: { in: lifecycleFilter } }];
+  if (phones.size) conditions.push({ phone: { in: [...phones] } });
+  if (emails.size) {
+    conditions.push(
+      { email: { in: [...emails], mode: 'insensitive' } },
+      { personalEmail: { in: [...emails], mode: 'insensitive' } },
+    );
+  }
+  if (firstNames.size && lastNames.size) {
+    conditions.push(
+      { firstName: { in: [...firstNames], mode: 'insensitive' }, lastName: { in: [...lastNames], mode: 'insensitive' } },
+    );
+  }
+  let candidates: Candidate[];
+  try {
+    candidates = await db.employee.findMany({
+      where: { OR: conditions },
+      select: {
+        id: true,
+        employeeId: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        personalEmail: true,
+        phone: true,
+        lifecycleStatus: true,
+        createdAt: true,
+      },
+      take: 2000,
+    });
+  } catch {
+    return out;
+  }
+
+  // key → every record sharing it.
+  const index = new Map<string, Candidate[]>();
+  const push = (key: string, c: Candidate) => {
+    const list = index.get(key) || [];
+    list.push(c);
+    index.set(key, list);
+  };
+  for (const c of candidates) {
+    for (const p of phoneVariants(c.phone)) push(`mobile:${p}`, c);
+    for (const m of emailsOf(c)) push(`email:${m}`, c);
+    const nk = nameKeyOf(c);
+    if (nk) push(nk, c);
+  }
+  const keysOf = (e: TrackerEmployeeRow): [string, DuplicateMatch['field']][] => {
+    const keys: [string, DuplicateMatch['field']][] = [];
+    for (const p of phoneVariants(e.phone)) keys.push([`mobile:${p}`, 'mobile']);
+    for (const m of emailsOf(e)) keys.push([`email:${m}`, 'email']);
+    const nk = nameKeyOf(e);
+    if (nk) keys.push([nk, 'name']);
+    return keys;
+  };
+  for (const e of employees) {
+    let best: { match: DuplicateMatch; createdAt: Date } | null = null;
+    for (const [key, field] of keysOf(e)) {
+      for (const other of index.get(key) || []) {
+        if (other.id === e.id) continue;
+        const createdAt = other.createdAt;
+        if (!best || createdAt < best.createdAt) {
+          best = {
+            createdAt,
+            match: {
+              id: other.id,
+              employeeId: other.employeeId || other.id,
+              name: `${other.firstName || ''} ${other.lastName || ''}`.trim() || 'Employee',
+              field,
+              lifecycleStatus: other.lifecycleStatus || 'active',
+            },
+          };
+        }
+      }
+    }
+    if (best) out.set(e.id, best.match);
+  }
+  return out;
 }
 
 /**
