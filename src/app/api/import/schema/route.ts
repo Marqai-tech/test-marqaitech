@@ -23,16 +23,39 @@ export async function OPTIONS() {
 // GET /api/import/schema
 //
 // Single source of truth for the Bulk Import UI (and the import template):
-// the 17-section employee field registry merged with the tenant's Employee
-// Settings (/employees/configuration + /employees/settings — profile_fields
+// the employee field registry merged with the tenant's Employee Settings
+// (/employees/configuration + /employees/settings — profile_fields
 // mandatory / visible overrides) and LIVE master options from the Company
 // module (companies, branches, departments, designations, grades) + policies.
+//
+// BUG_399 — the masters also come from the Employee Configuration masters
+// (EmployeeMasterItem: employment types, employee sub types, sub departments,
+// grades) and the Tenant Management roles (Employee Role column), so the
+// dropdowns the import validates against are the ones Add Employee offers.
 //
 // Powers: template card counts ("N fields in 17 sections · N mandatory ·
 // N conditional" + the HR-only hrCounts mirror), the Map Fields dropdown
 // (grouped by section, HR-owner fields only), server-side validation and the
 // final import.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** Grade code from a designation level — same rule as Company → Grades / Add Employee. */
+const gradeCodeOf = (level: number): string => (level <= 1 ? 'E1' : level === 2 ? 'E2' : level === 3 ? 'E3' : level >= 4 ? 'M1' : `L${level}`);
+
+/** Active names of an Employee Configuration master type (all company scopes + tenant-wide). */
+async function configMasterNames(db: Awaited<ReturnType<typeof getDb>>, type: string): Promise<string[]> {
+  try {
+    const rows = await db.employeeMasterItem.findMany({
+      where: { type, status: 'active' },
+      select: { name: true },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      take: 500,
+    });
+    return [...new Set(rows.map((r) => r.name).filter(Boolean))];
+  } catch {
+    return []; // table / model not available in this DB — static defaults stand
+  }
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -76,9 +99,27 @@ export async function GET(req: NextRequest) {
     ]);
 
     // Grades page (/company/grades) derives the grade master from designation
-    // levels — mirror that here so Import dropdowns match the Company module.
-    const grades = [...new Set(designations.map((d) => `L${d.level}`))].sort();
-    const subdepartments = [...new Set(designations.map((d) => d.department?.name).filter(Boolean))] as string[];
+    // levels — mirror that here (same E1/E2/E3/M1 codes as Company → Grades and
+    // the Add Employee form) so Import dropdowns match the Company module.
+    // BUG_399 — the Employee Configuration masters (employment types, employee
+    // sub types, sub departments, grades) and the Tenant Management roles are
+    // merged in too, so the import validates against exactly what Add Employee
+    // offers.
+    const [configEmpTypes, configSubTypes, configSubDepts, configGrades, tenantRoles] = await Promise.all([
+      configMasterNames(db, 'employment_type'),
+      configMasterNames(db, 'employee_sub_type'),
+      configMasterNames(db, 'sub_department'),
+      configMasterNames(db, 'grade'),
+      db.role.findMany({
+        where: { OR: [{ tenantId }, { tenantId: null }], status: 'active' },
+        select: { key: true, name: true },
+        orderBy: { level: 'asc' },
+        take: 300,
+      }).catch(() => [] as { key: string; name: string }[]),
+    ]);
+    const union = (base: string[], extra: string[]): string[] => [...new Set([...base, ...extra].map((s) => String(s || '').trim()).filter(Boolean))];
+    const grades = union([...new Set(designations.map((d) => gradeCodeOf(Number(d.level) || 1)))].sort(), configGrades);
+    const subdepartments = union([...new Set(designations.map((d) => d.department?.name).filter(Boolean))] as string[], configSubDepts);
 
     const masters: Record<string, string[]> = {
       ...DEFAULT_MASTERS,
@@ -93,6 +134,12 @@ export async function GET(req: NextRequest) {
       attendancePolicies: attendancePolicies.map((p) => p.name),
       shifts: ['General (9:30-18:30)', 'Morning (6-15)', 'Night (21-6)', 'Flexible'],
       banks: ['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank', 'Kotak Mahindra', 'Other'],
+      // BUG_390/399 — Employee Configuration masters + Tenant Management roles
+      employeeTypes: union(DEFAULT_MASTERS.employeeTypes, configEmpTypes),
+      employeeSubtypes: union(DEFAULT_MASTERS.employeeSubtypes, configSubTypes),
+      // role NAMES and KEYS from Tenant Management; the import resolves a cell by
+      // role name OR role key
+      employeeRoles: union(tenantRoles.map((r) => r.name || ''), tenantRoles.map((r) => r.key)),
     };
 
     // ── Employee Settings overrides (profile_fields — mandatory / visible) ──

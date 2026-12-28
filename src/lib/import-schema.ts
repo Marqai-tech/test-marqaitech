@@ -95,15 +95,24 @@ const F = (
 
 export const BASE_SECTIONS: ImportSection[] = [
   S('Basic Information', [
-    F('employeeId', 'Employee ID', 'empid', 1, null, { aliases: ['emp code', 'emp id', 'employee code', 'staff id', 'id'], example: 'MARQ-001', desc: 'Auto-generated from the Employee ID series in Employee Settings when left blank.' }),
+    // BUG_395/396 — Employee ID is OPTIONAL in the HR template: a blank (or
+    // "Auto") cell auto-generates the next ID from the Employee Settings series
+    // (see isAutoEmployeeId). It is mandatory only in UPDATE mode, where it is
+    // the match key (enforced by /api/import/validate), so the template header
+    // carries no asterisk.
+    F('employeeId', 'Employee ID', 'empid', 0, null, { aliases: ['emp code', 'emp id', 'employee code', 'staff id', 'id'], example: 'MARQ-001', desc: 'Leave blank to auto-generate the next ID from the Employee ID series in Employee Settings (required only for Update Existing Employees).' }),
     F('salutation', 'Salutation', 'select', 0, 'salutations', { aliases: ['title', 'prefix'] }),
     F('firstName', 'First Name', 'text', 1, null, { aliases: ['fname', 'given name'], example: 'Sneha' }),
     F('middleName', 'Middle Name', 'text', 0),
     F('lastName', 'Last Name', 'text', 1, null, { aliases: ['surname', 'lname', 'family name'], example: 'Reddy' }),
     // BUG_512 — 'Alias / Display Name' removed from the import registry (banned
     // column: not part of the HR bulk template / export / mapping).
-    F('employeeType', 'Employee Type', 'select', 1, 'employeeTypes', { aliases: ['employee category', 'category', 'employment type'] }),
-    F('personalEmail', 'Personal Email', 'email', 1, null, { aliases: ['personal mail', 'email personal', 'private email'], example: 'sneha.reddy@gmail.com', desc: 'Invitation & password setup link are sent here.' }),
+    // BUG_390/397 — ONE employment-type column, named like Add Employee
+    // ("Employment Type"), mapped to the Employee.employeeType column. The
+    // old registry also carried a phantom "Employment Type" field with no DB
+    // column (a duplicate dropdown that was validated but never saved).
+    F('employeeType', 'Employment Type', 'select', 1, 'employeeTypes', { aliases: ['employee type', 'employment category', 'category', 'emp type', 'type'], example: 'Full-time' }),
+    F('personalEmail', 'Personal Email', 'email', 1, null, { aliases: ['personal mail', 'email personal', 'private email', 'personal email id'], example: 'sneha.reddy@gmail.com', desc: 'Invitation & password setup link are sent here.' }),
     // BUG_397 — only fields HR is REQUIRED to enter in Add Employee are
     // mandatory in bulk import; mobile is optional there, so req = 0.
     F('mobile', 'Mobile Number', 'mobile', 0, null, { aliases: ['mobile', 'phone', 'contact number', 'mobile no'], example: '9876543210' }),
@@ -137,19 +146,24 @@ export const BASE_SECTIONS: ImportSection[] = [
   ]),
   S('Employment Information', [
     F('doj', 'Date of Joining', 'date', 1, null, { aliases: ['joining', 'joining date', 'doj', 'start date'], example: '2027-01-05' }),
-    F('employmentType', 'Employment Type', 'select', 0, 'employeeTypes', { aliases: ['employment type'] }),
-    F('employeeSubtype', 'Employee Subtype', 'select', 0, 'employeeSubtypes'),
+    // (Employment Type lives in Basic Information — see BUG_390 note above.)
+    // BUG_390/397 — labels follow Add Employee: "Employee Sub Type" and
+    // "Branch / Work Location". Branch and Reporting Manager are required
+    // there, so they are required in the HR bulk import too.
+    F('employeeSubtype', 'Employee Sub Type', 'select', 0, 'employeeSubtypes', { aliases: ['employee subtype', 'employee sub-type', 'sub type', 'subtype'], desc: 'Optional — sub type of the selected Employment Type (from Employee Configuration masters).' }),
     // BUG_512 — 'Legal Entity' removed from the import registry (banned
     // column): every imported row lands in the default company resolved on
     // the server (the importing admin's company, else the tenant's first).
     F('department', 'Department', 'select', 1, 'departments', { aliases: ['dept', 'department name'] }),
-    F('subdepartment', 'Subdepartment', 'select', 0, 'subdepartments', { aliases: ['sub department', 'team', 'sub-department'] }),
+    F('subdepartment', 'Sub Department', 'select', 0, 'subdepartments', { aliases: ['sub department', 'subdept', 'team', 'sub-department'] }),
     F('designation', 'Designation', 'select', 1, 'designations', { aliases: ['role', 'job title', 'position', 'designation title'], desc: 'Must be mapped to the selected Department.' }),
-    F('grade', 'Grade', 'select', 0, 'grades', { aliases: ['level', 'band'] }),
+    F('grade', 'Grade', 'select', 0, 'grades', { aliases: ['level', 'band'], desc: 'From Company → Grades (designation levels).' }),
     F('shift', 'Shift', 'select', 0, 'shifts'),
-    F('reportingManager', 'Reporting Manager', 'employee', 0, 'employees', { aliases: ['manager', 'reporting to', 'reports to'], example: 'Rohan Kulkarni (MARQ-001)', desc: 'Existing employee — name or Employee ID.' }),
-    F('workLocation', 'Work Location / Branch', 'select', 0, 'branches', { aliases: ['location', 'branch', 'office', 'work location'] }),
+    F('reportingManager', 'Reporting Manager', 'employee', 1, 'employees', { aliases: ['manager', 'reporting to', 'reports to', 'reporting manager name'], example: 'Rohan Kulkarni (MARQ-001)', desc: 'Existing employee — name or Employee ID.' }),
+    F('workLocation', 'Branch / Work Location', 'select', 1, 'branches', { aliases: ['location', 'branch', 'office', 'work location', 'branch/location', 'work location / branch', 'branch / location'] }),
     F('workMode', 'Work Mode', 'select', 0, 'workModes'),
+    F('skill', 'Skill', 'text', 0, null, { aliases: ['primary skill', 'skills'], example: 'Java' }),
+    F('employeeRole', 'Employee Role', 'select', 0, 'employeeRoles', { aliases: ['role', 'user role', 'login role'], desc: 'Login role for the new account — a role name or key from Tenant Management → Roles (blank = Employee).' }),
     // BUG_512 — 'Employment Status' removed from the import registry (banned
     // column): employee status is derived server-side from Employee
     // Configuration → Probation & Notice on create.
@@ -159,12 +173,15 @@ export const BASE_SECTIONS: ImportSection[] = [
   S('Tenure, Probation & Contract', [
     F('probationPeriod', 'Probation Period', 'select', 0, 'probationPeriods', { desc: 'Auto-assigned from Employee Configuration → Probation & Notice when left blank.' }),
     F('confirmationDate', 'Confirmation Date', 'date', 0, null, { desc: 'Auto-calculated from the configured probation months when left blank.' }),
-    F('contractStart', 'Contract Start Date', 'date', 0, null, { cond: { f: 'employmentType', in: ['Contract', 'Intern', 'Consultant'] } }),
-    F('contractEnd', 'Contract End Date', 'date', 0, null, { cond: { f: 'employmentType', in: ['Contract', 'Intern', 'Consultant'] } }),
+    F('contractStart', 'Contract Start Date', 'date', 0, null, { cond: { f: 'employeeType', in: ['Contract', 'Intern', 'Consultant'] } }),
+    F('contractEnd', 'Contract End Date', 'date', 0, null, { cond: { f: 'employeeType', in: ['Contract', 'Intern', 'Consultant'] } }),
     F('noticePeriod', 'Notice Period (days)', 'number', 0, null, { example: '30', min: 0, max: 180, desc: 'Auto-assigned from the Probation & Notice notice table when left blank.' }),
   ]),
   S('Company Email & Work Information', [
-    F('officialEmail', 'Official Email', 'email', 1, null, { aliases: ['mail', 'work email', 'company email', 'office email', 'email'], example: 'sneha.r@marqaitech.com', desc: 'Used as the login email for the HRMS account.' }),
+    // BUG_397 — the company email is OPTIONAL in Add Employee (BUG_499/500:
+    // "Company Email ID"); the login falls back to the personal email. It is
+    // optional in the HR bulk import too.
+    F('officialEmail', 'Official Email', 'email', 0, null, { aliases: ['mail', 'work email', 'company email', 'company email id', 'office email', 'email'], example: 'sneha.r@marqaitech.com', desc: 'Optional company email — used as the login email when present, otherwise the personal email is used.' }),
     F('workPhone', 'Work Phone / Extension', 'text', 0, null, { aliases: ['extension', 'work phone'] }),
     F('linkedin', 'LinkedIn Profile', 'text', 0, null, { aliases: ['linkedin url'] }),
   ]),
@@ -425,6 +442,12 @@ export interface DbFieldMap {
   col?: string;
   /** related-table writer: qualification | experience | dependent */
   rel?: 'qualification' | 'experience' | 'dependent';
+  /**
+   * Raw (non-Prisma) Employee column — BUG_390/509: Grade, Sub Department and
+   * Skill live in raw columns that Add Employee writes with raw SQL (the
+   * Prisma model does not declare them). Same best-effort write here.
+   */
+  raw?: 'grade' | 'subDept' | 'skill';
   date?: boolean;                   // parse as date
   number?: boolean;
   upper?: boolean;                  // uppercase before save
@@ -493,6 +516,10 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   pan: { col: 'panNumber', upper: true },
   aadhaar: { col: 'aadhaarNumber', digitsOnly: true },
   leavePolicy: { col: 'leavePolicyId', reference: 'leavePolicy' },
+  // ── Raw (non-Prisma) Employee column writers — BUG_390/509 (Add Employee parity) ──
+  subdepartment: { raw: 'subDept' },
+  grade: { raw: 'grade' },
+  skill: { raw: 'skill' },
   // ── Related-table writers ──
   qualification: { rel: 'qualification' },
   institute: { rel: 'qualification' },
@@ -506,8 +533,7 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   dep1Relation: { rel: 'dependent' },
   dep1Dob: { rel: 'dependent', date: true },
   // ── Validated / reviewed only (no dedicated Employee column) ──
-  subdepartment: {},
-  grade: {},
+  // (subdepartment / grade moved to the raw-column writers above)
   employeeSubtype: {},
   probationPeriod: {},
   confirmationDate: {},
@@ -543,6 +569,9 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   expensePolicy: {},
   hrbp: { reference: 'manager' },
   onboardingWorkflow: {},
+  // BUG_390/402 — Employee Role is the LOGIN role of the new account (User.role
+  // key resolved from Tenant Management roles); it is not an Employee column.
+  employeeRole: {},
 };
 
 // ─── Format validators (mirrors the reference engine) ───────────────────────
@@ -564,6 +593,54 @@ export const FORMAT: Record<string, { re: RegExp; exp: string; fix: string; up?:
   // auto-generated from the configured series and are never format-checked.
   empid: { re: /^[A-Z0-9][A-Z0-9._-]{1,18}$/i, exp: '2–19 characters: letters, digits, dot, underscore or dash (e.g. MARQ-001)', fix: 'Leave blank to auto-generate from the Employee ID series, or use the configured format' },
 };
+
+// ─── Employee ID cell helpers (BUG_395/396) ──────────────────────────────────
+
+const AUTO_ID_RE = /^(auto|automatic|automatically|auto[\s-]*generat(e|ed|ion)?|auto[\s-]*assign(ed)?|auto[\s-]*id|generate|generated|system[\s-]*generated|-{1,2}|na|null|none)$/i;
+
+/**
+ * True for an Employee ID cell that means "let the system assign the next ID
+ * from the Employee Settings series": blank, "Auto", "Auto-generate",
+ * "Automatic", "System generated"… Add Employee's Auto mode is the same idea.
+ * BUG_395 — "Auto" used to pass the format check and was then saved as a
+ * literal Employee ID ("Auto", "Auto-1"…) instead of a real series code.
+ */
+export function isAutoEmployeeId(v: unknown): boolean {
+  const s = String(v == null ? '' : v).trim();
+  return !s || AUTO_ID_RE.test(s);
+}
+
+/**
+ * Normalised Employee ID cell: '' when the cell means auto-generate, else the
+ * trimmed manual ID (upper-case, like Add Employee's manual mode).
+ */
+export function normalizeEmployeeIdCell(v: unknown): string {
+  const s = String(v == null ? '' : v).trim();
+  return isAutoEmployeeId(s) ? '' : s.toUpperCase();
+}
+
+/** Employment-type vocabulary: dropdown label ("Full-time") → DB value ("full_time"). */
+export const EMPLOYEE_TYPE_DB: Record<string, string> = {
+  'full-time': 'full_time', fulltime: 'full_time', 'part-time': 'part_time', parttime: 'part_time',
+  contract: 'contract', intern: 'intern', consultant: 'consultant', temporary: 'temporary',
+};
+
+export function employeeTypeToDb(v: unknown): string {
+  const raw = String(v == null ? '' : v).trim();
+  const low = raw.toLowerCase();
+  return EMPLOYEE_TYPE_DB[low] || low.replace(/\s+/g, '_');
+}
+
+/** DB employment-type value → the dropdown label used in the template / export. */
+const EMPLOYEE_TYPE_LABEL: Record<string, string> = {
+  full_time: 'Full-time', part_time: 'Part-time', contract: 'Contract', intern: 'Intern',
+  consultant: 'Consultant', temporary: 'Temporary',
+};
+
+export function employeeTypeToLabel(v: unknown): string {
+  const low = String(v == null ? '' : v).toLowerCase();
+  return EMPLOYEE_TYPE_LABEL[EMPLOYEE_TYPE_DB[low] || low] || String(v ?? '');
+}
 
 // ─── Date helpers (shared by validate + bulk routes) ────────────────────────
 
