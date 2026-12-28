@@ -151,11 +151,19 @@ export function hashFileBuffer(buf: Buffer): string {
  * submitted_for_verification (previously only → resubmitted /
  * verification_in_progress, so the final submit failed with "Invalid lifecycle
  * transition" and the joiner was locked out of the wizard forever).
+ *
+ * BUG_462 (QA v10): the joiner's own "Submit profile for verification" may
+ * be the FIRST lifecycle action after the invite (every section saved with
+ * Save & Continue never reached profile_in_progress on older builds), so
+ * invitation_sent → submitted_for_verification must be a legal edge — it was
+ * not, and the final submit answered exactly the error QA saw. pending_joining
+ * gets the same forward edges (a seeded employee whose invite was never
+ * recorded fills the portal like any other joiner).
  */
 const ALLOWED_TRANSITIONS: Record<LifecycleStatus, LifecycleStatus[]> = {
   draft: ['pending_joining'],
-  pending_joining: ['invitation_sent', 'active'], // direct-activate shortcut for seeded employees
-  invitation_sent: ['profile_in_progress', 'pending_joining', 'active'],
+  pending_joining: ['invitation_sent', 'profile_in_progress', 'submitted_for_verification', 'active'], // forward fill / direct-activate shortcut for seeded employees
+  invitation_sent: ['profile_in_progress', 'submitted_for_verification', 'pending_joining', 'active'],
   // Bug-sheet approval flow: HR can approve the profile directly from ANY
   // pre-active stage via the Onboarding Tracker ('Approve & Activate',
   // hrApproved flag 0 → 1) — e.g. when HR already entered all details at
