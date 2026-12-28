@@ -3,11 +3,16 @@
  *
  *   PATCH /api/employees/resignation/[id]
  *     { action: 'approve', comments }      — current-tier approver (or admin)
- *     { action: 'reject', comments }       — any tier approver (or admin) — reason required
- *     { action: 'cancel' }                 — employee self-withdrawal (window per config)
- *     { action: 'buyout', buyoutDays }     — BUG_486 HR/admin notice-period buyout
+ *     { action: 'reject', comments }        — any tier approver (or admin) — reason required
+ *     { action: 'cancel' }                  — employee self-withdrawal (window per config)
+ *     { action: 'buyout', buyoutDays }      — BUG_486 HR/admin notice-period buyout
  *     { action: 'early_release', effectiveDate? } — BUG_486 HR/admin early release
- *     { action: 'checklist', item, done }  — BUG_485 clearance & handover toggle
+ *     { action: 'checklist', item, done }   — BUG_485 clearance & handover toggle
+ *                                              (BUG_542: the configured step owner may
+ *                                              toggle too; clearance status is updated)
+ *     { action: 'sync_checklist' }          — BUG_542 HR/admin: rebuild the checklist
+ *                                              from Onboarding & Separation (owners +
+ *                                              due dates), keeping done flags
  *
  * §11.3 — The approval chain is read from EmployeeWorkflowConfig (workflowType =
  * 'resignation').  Each tier must approve in sequence before the resignation is
@@ -29,8 +34,26 @@ import { writeAuditLog, transitionLifecycle } from '@/lib/employee-lifecycle';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
+import { loadEmployeeSetting } from '@/lib/employee-config';
 import type { ProbationNoticeSection } from '@/lib/employee-module-defaults';
-import { addUtcDays, defaultExitChecklist, parseExitChecklist, parseJsonbArray } from '@/lib/notice-period';
+import {
+  addUtcDays,
+  buildExitChecklistFromConfig,
+  checklistHasOwners,
+  clearanceStatusOf,
+  computeNoticeDays,
+  matchStepOwnerUsers,
+  normalizeExitAutoActions,
+  parseExitChecklist,
+  parseJsonbArray,
+  shiftUtcDays,
+  defaultExitChecklist,
+  EXIT_AUTO_ACTIONS_KEY,
+  EXIT_AUTO_ACTIONS_DEFAULT,
+  RESIGNATION_SYNC_STATEMENTS,
+  type ExitChecklistStep,
+  type ExitAutoActions,
+} from '@/lib/notice-period';
 
 /** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
 type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
@@ -50,7 +73,7 @@ interface ResignationRow {
   status: string;
   submittedById: string;
   approvedById: string | null;
-  approvedAt: Date | null;
+  approvedAt: Date | string | null;
   rejectionReason: string | null;
   decisionDate: Date | null;
   approvalHistory: unknown;
@@ -65,6 +88,11 @@ interface ResignationRow {
   attachmentName: string | null;
   // BUG_513 — snapshot of the configured approval chain this request started with
   approvalTiers: unknown;
+  // BUG_542 — persisted clearance state
+  clearanceStatus: string | null;
+  // BUG_541 — per-exit auto-actions override + run log
+  autoActions: unknown;
+  autoRun: unknown;
 }
 
 /** UTC-midnight "today" so buyout / early-release date math ignores time-of-day. */
@@ -96,8 +124,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const action = String(body.action || '').toLowerCase();
     const comments = sanitizeMultiLineText(body.comments || body.rejectionReason, 2000);
 
-    if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist', 'extend'].includes(action)) {
-      return NextResponse.json({ error: 'Action must be approve, reject, cancel, buyout, early_release, checklist, or extend.' }, { status: 400 });
+    if (!['approve', 'reject', 'cancel', 'buyout', 'early_release', 'checklist', 'sync_checklist', 'extend'].includes(action)) {
+      return NextResponse.json({ error: 'Action must be approve, reject, cancel, buyout, early_release, checklist, sync_checklist, or extend.' }, { status: 400 });
     }
     if (action === 'reject' && !comments) {
       return NextResponse.json({ error: 'A rejection reason is required.' }, { status: 400 });
@@ -107,18 +135,10 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const resignation = rows[0];
     if (!resignation) return NextResponse.json({ error: 'Resignation request not found.' }, { status: 404 });
 
-    // BUG_486 — make sure the new columns exist before any UPDATE touches them
-    // (ensureSchemaSynced is a no-op at runtime; follow the inline-DDL pattern
-    // used by the collection routes).
-    const newColumnStatements = [
-      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "buyoutDays" INTEGER`,
-      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "earlyRelease" BOOLEAN NOT NULL DEFAULT false`,
-      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`,
-      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "withdrawalReason" TEXT`,
-      // BUG_513 — the tier snapshot must exist before any decision reads it
-      `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`,
-    ];
-    for (const sql of newColumnStatements) {
+    // BUG_486 / BUG_513 / BUG_541 / BUG_542 — make sure the additive columns
+    // exist before any UPDATE touches them (ensureSchemaSynced is a no-op at
+    // runtime; follow the inline-DDL pattern used by the collection routes).
+    for (const sql of RESIGNATION_SYNC_STATEMENTS) {
       try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
     }
 
@@ -136,8 +156,8 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     // Status gates — approve/reject/cancel behave exactly as before;
     // buyout / early release also work once notice is being served.
-    if (action === 'buyout' || action === 'early_release' || action === 'checklist' || action === 'extend') {
-      if (!['pending', 'pending_approval', 'approved'].includes(resignation.status)) {
+    if (action === 'buyout' || action === 'early_release' || action === 'checklist' || action === 'extend' || action === 'sync_checklist') {
+      if (!['pending', 'pending_approval', 'approved', 'notice_period'].includes(resignation.status)) {
         return NextResponse.json({ error: `Resignation request is already ${resignation.status}.` }, { status: 409 });
       }
     } else if (!['pending', 'pending_approval'].includes(resignation.status)) {
@@ -145,16 +165,41 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     }
 
     // ─── Employee Module rules — Probation & Notice settings (BUG_486) ───
+    // BUG_542 — Onboarding & Separation steps build the clearance checklist.
     let pnRules: ProbationNoticeSection | null = null;
+    let separationSteps: Parameters<typeof buildExitChecklistFromConfig>[0] = null;
     try {
       const rules = await getEmpModuleRules(db as unknown as EmpRulesDb, auth?.tenantId || null);
       pnRules = rules.probationNotice;
+      separationSteps = rules.onboardingSeparation?.separation ?? null;
     } catch { /* defaults below */ }
+
+    // BUG_544 — notice-period start policy (per tenant, Auto-actions card)
+    const exitAuto: ExitAutoActions = normalizeExitAutoActions(
+      await loadEmployeeSetting<Partial<ExitAutoActions>>(db as Record<string, unknown>, request, EXIT_AUTO_ACTIONS_KEY, { ...EXIT_AUTO_ACTIONS_DEFAULT }).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT })),
+    );
 
     const history = Array.isArray(resignation.approvalHistory)
       ? resignation.approvalHistory as Array<Record<string, unknown>>
       : [];
     const approvalCount = history.filter((h) => h?.action === 'approve').length;
+    // BUG_543 — once HR adjusted the notice (buyout / extension / early release)
+    // the stored dates are authoritative over the config projection.
+    const noticeAdjusted =
+      Boolean(resignation.buyoutDays)
+      || history.some((h) => h?.action === 'extend' || h?.action === 'early_release');
+
+    /** Stored checklist, upgraded in place to the config steps when it still lacks owners. */
+    const effectiveChecklist = (): ExitChecklistStep[] => {
+      const stored = parseExitChecklist(resignation.exitChecklist);
+      if (checklistHasOwners(stored)) return stored;
+      const rebuilt = buildExitChecklistFromConfig(
+        separationSteps,
+        { resignationDate: resignation.resignationDate, lastWorkingDate: resignation.lastWorkingDate, approvalDate: resignation.approvedAt },
+        stored,
+      );
+      return checklistHasOwners(rebuilt) ? rebuilt : (stored.length ? stored : defaultExitChecklist());
+    };
 
     // ─── §11.3 — Load the configurable resignation approval workflow ───
     // (moved above the cancel branch — BUG_486 withdrawal-window gating needs
@@ -240,15 +285,17 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       }
       const noticeDays = Math.max(0, Number(resignation.noticePeriodDays) || 0);
       const buyoutDays = noticeDays > 0 ? Math.min(requested, noticeDays) : requested;
-      // Shortened LWD = min(current LWD, today + (noticeDays - buyoutDays))
-      const newLwd = addUtcDays(startOfTodayUtc(), noticeDays - buyoutDays);
-      let effectiveLwd = newLwd;
-      if (resignation.lastWorkingDate) {
-        const currentLwd = new Date(resignation.lastWorkingDate);
-        if (!isNaN(currentLwd.getTime()) && currentLwd.getTime() < effectiveLwd.getTime()) {
-          effectiveLwd = currentLwd;
-        }
-      }
+      // BUG_543 — LWD = current LWD − bought-out days (never earlier than the
+      // resignation date + the notice days still to be served). The old
+      // formula (today + remaining) left the LWD untouched for anyone already
+      // mid-notice, so a buyout had no effect.
+      const currentLwd = resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate) : null;
+      const baseLwd = currentLwd && !isNaN(currentLwd.getTime())
+        ? currentLwd
+        : addUtcDays(resignation.resignationDate || startOfTodayUtc(), noticeDays);
+      const shortened = shiftUtcDays(baseLwd, -buyoutDays);
+      const todayUtc = startOfTodayUtc();
+      const effectiveLwd = shortened.getTime() < todayUtc.getTime() ? todayUtc : shortened;
       history.push({
         action: 'buyout',
         actorId,
@@ -436,43 +483,120 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       });
     }
 
-    // ─── BUG_485 — Clearance & Handover checklist toggle (HR/admin/manager) ───
+    // ─── BUG_542 — rebuild the clearance checklist from Onboarding & Separation ───
+    // HR/admin only. Steps get their configured owners and fresh due dates;
+    // done flags (and completion metadata) survive by step name.
+    if (action === 'sync_checklist') {
+      if (!isAdmin) {
+        return NextResponse.json({ error: 'Only HR/Admin can rebuild the clearance checklist.' }, { status: 403 });
+      }
+      const checklist = effectiveChecklist();
+      const rebuilt = buildExitChecklistFromConfig(
+        separationSteps,
+        { resignationDate: resignation.resignationDate, lastWorkingDate: resignation.lastWorkingDate, approvalDate: resignation.approvedAt },
+        checklist,
+      );
+      const clearance = clearanceStatusOf(rebuilt);
+      await db.$executeRawUnsafe(
+        `UPDATE "Resignation" SET "exitChecklist"=$1::jsonb,"clearanceStatus"=$2,"updatedAt"=NOW() WHERE "id"=$3`,
+        JSON.stringify(rebuilt), clearance, id,
+      );
+      await writeAuditLog(db, {
+        userId: actorId,
+        action: 'RESIGNATION_CHECKLIST_SYNC',
+        module: 'employees',
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, steps: rebuilt.length, clearanceStatus: clearance }),
+        targetEmployeeId: resignation.employeeId,
+        oldValue: String(resignation.clearanceStatus || ''),
+        newValue: clearance,
+        approvalStatus: resignation.status,
+      });
+      return NextResponse.json({ success: true, action: 'sync_checklist', exitChecklist: rebuilt, clearanceStatus: clearance });
+    }
+
+    // ─── BUG_485 / BUG_542 — Clearance & Handover checklist toggle ───
+    // HR / admin / reporting manager — and BUG_542: the resolved owner of the
+    // configured step (Employee Configuration > Onboarding & Separation).
     if (action === 'checklist') {
       const item = String(body.item || '');
       const done = Boolean(body.done);
-      const mgrRows = await db.$queryRawUnsafe(
-        `SELECT m."userId" AS "managerUserId" FROM "Employee" e LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId" WHERE e."id" = $1 LIMIT 1`,
-        resignation.employeeId,
-      ) as Array<{ managerUserId: string | null }>;
-      const isReportingManager = Boolean(mgrRows?.[0]?.managerUserId && mgrRows[0].managerUserId === actorId);
-      if (!isAdmin && !isReportingManager) {
-        return NextResponse.json({ error: 'Only HR, admin or the reporting manager can update the clearance checklist.' }, { status: 403 });
-      }
-      const checklist = (() => {
-        const parsed = parseExitChecklist(resignation.exitChecklist);
-        return parsed.length ? parsed : defaultExitChecklist();
-      })();
+      const checklist = effectiveChecklist();
       const entry = checklist.find((c) => c.item === item);
       if (!entry) {
         return NextResponse.json({ error: `Unknown checklist item "${item}". Valid items: ${checklist.map((c) => c.item).join(', ')}.` }, { status: 400 });
       }
+      // Owner candidates: the linked users of the tenant with their designation
+      // / department, the reporting manager flagged, the employee flagged.
+      const ownerRows = (await db.$queryRawUnsafe(
+        `SELECT e."id" AS "employeeId", e."userId", u."role", des."title" AS "designation", d."name" AS "department",
+                (e."id" = (SELECT m."id" FROM "Employee" x LEFT JOIN "Employee" m ON m."id" = x."reportingManagerId" WHERE x."id" = $1 LIMIT 1)) AS "isManager",
+                (e."id" = $1) AS "isSelf"
+           FROM "Employee" e
+           LEFT JOIN "User" u ON u."id" = e."userId"
+           LEFT JOIN "Designation" des ON des."id" = e."designationId"
+           LEFT JOIN "Department" d ON d."id" = e."departmentId"
+          WHERE e."userId" IS NOT NULL AND e."userId" <> ''
+            AND ($2::text IS NULL OR u."tenantId" = $2::text)
+          LIMIT 600`,
+        resignation.employeeId,
+        auth?.tenantId || null,
+      ).catch(() => []) as Array<{ employeeId: string; userId: string | null; role: string | null; designation: string | null; department: string | null; isManager: boolean | null; isSelf: boolean | null }>);
+      const candidates = ownerRows.map((r) => ({
+        userId: String(r.userId || ''),
+        role: r.role,
+        designation: r.designation,
+        department: r.department,
+        isReportingManager: Boolean(r.isManager),
+        isSelf: Boolean(r.isSelf),
+      }));
+      const isReportingManager = Boolean(candidates.some((c) => c.isReportingManager && c.userId === actorId));
+      const isStepOwner = entry.owner
+        ? matchStepOwnerUsers(entry.owner, candidates).includes(actorId)
+        : false;
+      if (!isAdmin && !isReportingManager && !isStepOwner) {
+        return NextResponse.json({ error: 'Only HR, admin, the reporting manager or the step owner can update this clearance step.' }, { status: 403 });
+      }
       entry.done = done;
+      entry.completedAt = done ? decisionDate.toISOString() : null;
+      entry.completedBy = done ? actorId : null;
+      const clearance = clearanceStatusOf(checklist);
       await db.$executeRawUnsafe(
-        `UPDATE "Resignation" SET "exitChecklist"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`,
-        JSON.stringify(checklist),
-        id,
+        `UPDATE "Resignation" SET "exitChecklist"=$1::jsonb,"clearanceStatus"=$2,"updatedAt"=NOW() WHERE "id"=$3`,
+        JSON.stringify(checklist), clearance, id,
       );
       await writeAuditLog(db, {
         userId: actorId,
         action: 'RESIGNATION_CHECKLIST_UPDATE',
         module: 'employees',
-        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, item, done }),
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, item, done, clearanceStatus: clearance, owner: entry.owner || null, isStepOwner }),
         targetEmployeeId: resignation.employeeId,
         fieldName: item,
-        newValue: done ? 'done' : 'pending',
+        oldValue: resignation.clearanceStatus || '',
+        newValue: clearance,
         approvalStatus: resignation.status,
       });
-      return NextResponse.json({ success: true, action: 'checklist', item, done, exitChecklist: checklist });
+      // BUG_542 — tell HR when the exit is ready for F&F (every step done)
+      if (clearance === 'completed' && resignation.clearanceStatus !== 'completed') {
+        try {
+          const hrUsers = await db.user.findMany({
+            where: { tenantId: auth?.tenantId || '', role: { in: ['hr_admin', 'company_hr_admin', 'admin'] }, status: 'active' },
+            select: { id: true },
+            take: 10,
+          }).catch(() => []);
+          for (const u of hrUsers) {
+            await createNotification({
+              tenantId: auth?.tenantId || '',
+              userId: u.id,
+              title: 'Clearance complete — ready for F&F',
+              message: `${resignation.employeeName || 'Employee'} (${resignation.employeeCode || resignation.employeeId}) completed every clearance step${resignation.lastWorkingDate ? ` · LWD ${fmtIsoDate(resignation.lastWorkingDate)}` : ''}.`,
+              type: 'info',
+              category: 'workflow',
+              link: '/employees/notice-period',
+            }).catch(() => null);
+          }
+        } catch { /* non-critical */ }
+      }
+      return NextResponse.json({ success: true, action: 'checklist', item, done, exitChecklist: checklist, clearanceStatus: clearance });
     }
 
     // ─── Approve / Reject (contract unchanged — My Approvals depends on it) ───
@@ -552,10 +676,58 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (isFinalTier) {
       // Final approval
       const status = 'approved';
+      // BUG_533 / BUG_543 / BUG_544 — the last working day is CALCULATED at
+      // approval: LWD = (approval date | resignation date per the tenant's
+      // notice-start policy) + notice days from the Probation & Notice config
+      // for the employee's type / probation status / management level. Once HR
+      // adjusted the notice (buyout / extension / early release) the stored
+      // dates stay authoritative.
+      let finalLwd: Date | string | null = resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate) : null;
+      let finalNoticeDays = Math.max(0, Number(resignation.noticePeriodDays) || 0);
+      if (!noticeAdjusted) {
+        try {
+          const emp = await db.employee.findUnique({
+            where: { id: resignation.employeeId },
+            select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true },
+          }).catch(() => null);
+          finalNoticeDays = computeNoticeDays({
+            employmentType: emp?.employeeType,
+            employeeStatus: emp?.employeeStatus,
+            isManagement: emp?.isManagement,
+            noticePeriodDays: emp?.noticePeriodDays,
+            dateOfJoining: emp?.dateOfJoining,
+            config: pnRules,
+          });
+          const resigDate = resignation.resignationDate ? new Date(resignation.resignationDate) : null;
+          const base = exitAuto.noticeStarts === 'approval'
+            ? startOfTodayUtc()
+            : (resigDate && !isNaN(resigDate.getTime()) ? resigDate : startOfTodayUtc());
+          finalLwd = addUtcDays(base, finalNoticeDays);
+        } catch { /* keep the stored dates */ }
+      }
+      const approvedAt = new Date();
       await db.$executeRawUnsafe(
-        `UPDATE "Resignation" SET "status"=$1,"approvedById"=$2,"approvedAt"=$3,"decisionDate"=$3,"approvalHistory"=$4::jsonb,"updatedAt"=NOW() WHERE "id"=$5`,
-        status, actorId, decisionDate, JSON.stringify(history), id,
+        `UPDATE "Resignation" SET "status"=$1,"approvedById"=$2,"approvedAt"=$3,"decisionDate"=$3,"lastWorkingDate"=COALESCE($4,"lastWorkingDate"),"noticePeriodDays"=$5,"approvalHistory"=$6::jsonb,"updatedAt"=NOW() WHERE "id"=$7`,
+        status, actorId, approvedAt, finalLwd, finalNoticeDays, JSON.stringify(history), id,
       );
+
+      // BUG_542 — the config-driven checklist is rebuilt on approval so the
+      // 'Resignation approval' step completes and the due dates follow the
+      // final LWD. Legacy owner-less lists are upgraded here as well.
+      try {
+        const checklist = parseExitChecklist(resignation.exitChecklist);
+        const rebuilt = buildExitChecklistFromConfig(
+          separationSteps,
+          { resignationDate: resignation.resignationDate, lastWorkingDate: finalLwd, approvalDate: approvedAt },
+          checklist,
+        );
+        if (checklistHasOwners(rebuilt)) {
+          await db.$executeRawUnsafe(
+            `UPDATE "Resignation" SET "exitChecklist"=$1::jsonb,"clearanceStatus"=$2,"updatedAt"=NOW() WHERE "id"=$3`,
+            JSON.stringify(rebuilt), clearanceStatusOf(rebuilt), id,
+          );
+        }
+      } catch { /* non-critical */ }
 
       // §11.4 — Do NOT auto-change Employee.status to 'resigned'.
       // The final exit process follows the company's configured separation workflow.
@@ -573,13 +745,15 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
       const empRows = await db.$queryRawUnsafe(`SELECT "userId","email" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null; email: string }>;
       const recipient = empRows[0];
+      // BUG_543 — report the LWD that was just calculated at approval
+      const approvedLwd = finalLwd || resignation.lastWorkingDate;
       let notification = null;
       if (recipient && recipient.userId) {
         notification = await createNotification({
           tenantId: auth?.tenantId || '',
           userId: recipient.userId,
           title: 'Resignation Approved',
-          message: `Your resignation was approved. Last working date: ${resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toLocaleDateString('en-IN') : 'TBD'}.`,
+          message: `Your resignation was approved. Notice period: ${finalNoticeDays} day(s). Last working date: ${approvedLwd ? new Date(approvedLwd).toLocaleDateString('en-IN') : 'TBD'}.`,
           type: 'info',
           category: 'employee_lifecycle',
           link: '/employees/resignation',
@@ -589,12 +763,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         userId: actorId,
         action: 'APPROVE_RESIGNATION_REQUEST',
         module: 'employees',
-        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, finalTier: true }),
+        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, finalTier: true, noticeDays: finalNoticeDays, lastWorkingDate: approvedLwd ? new Date(approvedLwd).toISOString() : null, noticeStarts: exitAuto.noticeStarts }),
         targetEmployeeId: resignation.employeeId,
+        oldValue: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null,
+        newValue: approvedLwd ? new Date(approvedLwd).toISOString() : null,
         reason: comments || null,
         approvalStatus: 'approved',
       });
-      return NextResponse.json({ success: true, status, decisionDate, notification, finalized: true });
+      return NextResponse.json({ success: true, status, decisionDate, notification, finalized: true, noticeDays: finalNoticeDays, lastWorkingDate: approvedLwd ? new Date(approvedLwd).toISOString() : null });
     }
 
     // Intermediate tier approval — advance to next tier, keep status as pending_approval

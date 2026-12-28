@@ -14,16 +14,24 @@ interface TermApprovalEntry {
   userId?: string;
   at?: string;
   reason?: string;
+  comments?: string | null;
   tier?: number;
   effective?: boolean;
 }
 interface TermTier {
   approverType?: string;
+  approverUserId?: string;
   approverName?: string;
 }
+/* BUG_542 — clearance step with the configured owner / due date (same shape as the tracker) */
 interface ChecklistItem {
   item: string;
   done: boolean;
+  owner?: string | null;
+  when?: string | null;
+  dueDate?: string | null;
+  completedAt?: string | null;
+  completedBy?: string | null;
 }
 interface TerminationRow {
   id: string;
@@ -38,6 +46,7 @@ interface TerminationRow {
   status: string;
   rejectionReason?: string | null;
   settlementStatus?: string | null;
+  clearanceStatus?: string | null;
   approvalHistory?: TermApprovalEntry[] | null;
   approvalTiers?: TermTier[] | null;
   exitChecklist?: ChecklistItem[] | null;
@@ -55,7 +64,21 @@ function asChecklist(raw: unknown): ChecklistItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((e): e is ChecklistItem => Boolean(e) && typeof e === 'object' && typeof (e as ChecklistItem).item === 'string')
-    .map((e) => ({ item: e.item, done: Boolean(e.done) }));
+    .map((e) => {
+      const step: ChecklistItem = { item: e.item, done: Boolean(e.done) };
+      for (const key of ['owner', 'when', 'dueDate', 'completedAt', 'completedBy'] as const) {
+        const v = (e as Record<string, unknown>)[key];
+        if (typeof v === 'string' && v) step[key] = v;
+      }
+      return step;
+    });
+}
+
+function fmtDay(d: string | Date | null | undefined): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
 }
 
 function fmtDateTime(d: string | null | undefined): string {
@@ -79,11 +102,14 @@ function chainTimelineItems(row: TerminationRow): Array<{ t: string; s: string; 
     for (let i = 0; i < tiers.length; i++) {
       const tier = tiers[i];
       const label = tier?.approverName || tier?.approverType || `Tier ${i + 1}`;
-      const done = tierApprovals.find((h) => h.tier === i + 1);
+      // BUG_487 — the API records the zero-based tier index (gate.tierIndex);
+      // accept the legacy one-based form as well so the chain never stalls.
+      const done = tierApprovals.find((h) => h.tier === i || h.tier === i + 1);
       if (done) {
         items.push({
           t: `${label} — Approved`,
-          s: `by ${done.userId || '—'} · ${fmtDateTime(done.at)}${done.effective ? ' · effective (termination date reached)' : ''}`,
+          // BUG_487 — approver comments are shown with every recorded decision
+          s: `by ${done.userId || '—'} · ${fmtDateTime(done.at)}${done.effective ? ' · effective (termination date reached)' : ''}${done.comments ? ` · ${done.comments}` : ''}`,
           state: 'done',
         });
       } else if (rejected) {
@@ -123,6 +149,7 @@ export default function TerminationPage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [chainRow, setChainRow] = useState<TerminationRow | null>(null);
+  const [busyItem, setBusyItem] = useState('');
   const { empOptions, employees } = useEmployeeOptions();
   // WP-D — the termination type list comes from the exit_reason master; the
   // previous hardcoded list stays as the fallback while loading / when empty.
@@ -193,6 +220,31 @@ export default function TerminationPage() {
   useEffect(() => {
     loadItems();
   }, []);
+
+  /* BUG_487 / BUG_542 — mark an exit clearance step done (owners, HR/admin and
+     the reporting manager may toggle; the API enforces the rule and updates
+     the clearance status). */
+  const toggleTermChecklist = async (row: TerminationRow, item: string, done: boolean) => {
+    setBusyItem(`${row.id}:${item}`);
+    try {
+      const res = await fetch(apiUrl(`/api/employees/termination/${row.id}`), {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ action: 'checklist', item, done }),
+      });
+      const data = await res.json();
+      if (data.error) {
+        toast(String(data.error), 'red');
+      } else if (Array.isArray(data.exitChecklist)) {
+        const updated = asChecklist(data.exitChecklist);
+        setItems((prev) => prev.map((r) => (r.id === row.id ? { ...r, exitChecklist: updated, clearanceStatus: String(data.clearanceStatus || r.clearanceStatus || '') } : r)));
+        setChainRow((prev) => (prev && prev.id === row.id ? { ...prev, exitChecklist: updated, clearanceStatus: String(data.clearanceStatus || prev.clearanceStatus || '') } : prev));
+      }
+    } catch {
+      toast('Action failed', 'red');
+    }
+    setBusyItem('');
+  };
 
   const selEmp = employees.find((e: Record<string, unknown>) => {
     const name = `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim();
@@ -422,19 +474,54 @@ export default function TerminationPage() {
               </div>
             )}
             {(chainRow.exitChecklist || []).length > 0 && (
-              <Section title="Exit Clearance & Handover" sub="Generated on final approval">
+              <Section title="Exit Clearance & Handover" sub="Generated on final approval — click a status to mark the step done">
+                {/* BUG_487 / BUG_542 — clearance status follows the steps */}
+                <div className="row g8" style={{ marginBottom: 8, alignItems: 'center' }}>
+                  <Badge tone={(chainRow.exitChecklist || []).every((c) => c.done) ? 'green' : 'amber'}>
+                    {(chainRow.exitChecklist || []).every((c) => c.done)
+                      ? 'Clearance complete'
+                      : `${(chainRow.exitChecklist || []).filter((c) => c.done).length}/${(chainRow.exitChecklist || []).length} steps cleared`}
+                  </Badge>
+                  {chainRow.clearanceStatus ? (
+                    <span className="muted xs">Status: {String(chainRow.clearanceStatus).replace('_', ' ')}</span>
+                  ) : null}
+                </div>
                 <div className="stack g10">
-                  {chainRow.exitChecklist!.map((c) => (
-                    <span key={c.item} className="chk">
-                      <span className={`cbx ${c.done ? 'on' : ''}`}>{c.done && <Icon name="check" size={11} stroke={3} />}</span>
-                      {c.item}
-                    </span>
-                  ))}
+                  {chainRow.exitChecklist!.map((c) => {
+                    const busy = busyItem === `${chainRow.id}:${c.item}`;
+                    const overdue = !c.done && c.dueDate && new Date(c.dueDate).getTime() < Date.now() - 86400000;
+                    return (
+                      <div key={c.item} className="row g8" style={{ alignItems: 'center', opacity: busy ? 0.5 : 1 }}>
+                        <span className={`chk`}>
+                          <span className={`cbx ${c.done ? 'on' : ''}`}>{c.done && <Icon name="check" size={11} stroke={3} />}</span>
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <b style={{ fontSize: 12.5 }}>{c.item}</b>
+                          {c.owner ? <span className="muted xs"> · {c.owner}</span> : null}
+                          <div className="muted xs">
+                            {c.dueDate ? `Due ${fmtDay(c.dueDate)}` : 'No due date set'}
+                            {c.done && c.completedAt ? ` · done ${fmtDateTime(c.completedAt)}` : overdue ? ' · overdue' : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className={`badge b-${c.done ? 'green' : overdue ? 'red' : 'gray'}`}
+                          style={{ cursor: 'pointer', font: 'inherit', fontSize: 10.5 }}
+                          disabled={busy}
+                          aria-pressed={c.done}
+                          title={c.done ? 'Click to reopen the step' : 'Click to mark the step done'}
+                          onClick={() => { void toggleTermChecklist(chainRow, c.item, !c.done); }}
+                        >
+                          {c.done ? 'Done' : overdue ? 'Overdue' : 'Pending'}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </Section>
             )}
             <div className="muted xs" style={{ marginTop: 10 }}>
-              Approve / reject / settlement decisions are made in My Approvals by the configured approvers.
+              Approve / reject / settlement decisions are made in My Approvals by the configured approvers; clearance steps are updated here by their owners.
             </div>
           </>
         )}
