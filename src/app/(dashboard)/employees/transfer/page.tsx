@@ -7,15 +7,18 @@ import {
   Section, Radio, Check, Timeline, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
   useCompanyOptionsWithIds, useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
+import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfer-policies';
 import '../emp-styles.css';
 
 // BUG_521 — 'Inter-company' removed (single company per tenant now).
 const TRANSFER_TYPES = ['Inter-branch', 'Inter-department', 'Change of manager', 'Promotion with transfer'];
 const PROMO_REASONS = ['Annual appraisal', 'Performance', 'Business requirement', 'Skill / competency upgrade', 'Role expansion', 'Manager recommendation'];
 
+// BUG_318 (user note: "we r not entering ctc details … it is showing 0") —
+// a missing CTC must read 'Not provided', never ₹0 / '—'.
 const fmtCtc = (n: any) => {
   const v = parseFloat(n);
-  if (!v || isNaN(v)) return '—';
+  if (!v || isNaN(v)) return 'Not provided';
   return '₹ ' + v.toLocaleString('en-IN');
 };
 
@@ -71,7 +74,10 @@ export default function TransferPage() {
   const [detail, setDetail] = useState<any>(null);
   const { departments, branches, designations } = useCompanyOptions();
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
-  const { empOptions, managers, employees } = useEmployeeOptions();
+  // BUG_316 — empOptions is rebuilt locally from ACTIVE employees only
+  // (moveCandidates below); managers/employees stay for the manager + name
+  // resolution used by the reportee and policy panels.
+  const { managers, employees } = useEmployeeOptions();
   // BUG_516/BUG_521 — grade & cost centre come from the Employee Configuration
   // masters API — no hardcoded lists.
   const { names: gradeOptions } = useEmployeeMasters('grade');
@@ -128,6 +134,12 @@ export default function TransferPage() {
   const [flow, setFlow] = useState<any>(null);
   const [flowReq, setFlowReq] = useState<any>(null);
   const [letterModal, setLetterModal] = useState<{ title: string; content: string } | null>(null);
+  // BUG_316 — server-filtered movable employees (active + joined + no
+  // pending/approved termination or resignation, NOT EXISTS in the API).
+  const [eligible, setEligible] = useState<any[]>([]);
+  // BUG_318 (user note) — the real current CTC comes from the compensation
+  // API (EmployeeCompensation history); employeeSalary is the fallback.
+  const [compCtc, setCompCtc] = useState<number | null>(null);
 
   const loadTransfers = () => {
     setLoading(true);
@@ -136,6 +148,8 @@ export default function TransferPage() {
       .then(d => {
         const list = d.transfers || d.data || d.items || [];
         setTransfers(list);
+        // BUG_316 — active employees only in the picker (server NOT EXISTS).
+        setEligible(Array.isArray(d.eligibleEmployees) ? d.eligibleEmployees : []);
         setLoading(false);
         // BUG_522 — the panel shows the CONFIGURED workflow levels even before
         // an employee is selected, and mirrors the newest request that runs on
@@ -157,12 +171,22 @@ export default function TransferPage() {
   };
 
   const parsed = selectedEmpOpt ? parseOption(selectedEmpOpt) : null;
+  // BUG_316 — the picker offers ACTIVE employees only: the server list when it
+  // answered, otherwise the client-side mirror of the same rule.
+  const moveCandidates = useMemo(
+    () => (eligible.length ? eligible : employees.filter((e: any) => isMoveEligibleEmployee(e))),
+    [eligible, employees],
+  );
+  const empOptions = useMemo(
+    () => moveCandidates.map((e: any) => `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim() + ' · ' + (e.employeeId || e.id || '')).filter((x: string) => !x.startsWith(' · ')),
+    [moveCandidates],
+  );
   const selectedEmp = parsed
-    ? employees.find((e: any) => {
+    ? (moveCandidates.find((e: any) => {
         const eid = e.employeeId || e.id || '';
         const ename = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim();
         return (parsed.id && eid === parsed.id) || (parsed.name && ename === parsed.name);
-      })
+      }) || null)
     : null;
 
   const selName = selectedEmp ? `${(selectedEmp.firstName || '').trim()} ${(selectedEmp.lastName || '').trim()}`.trim() : '';
@@ -177,7 +201,19 @@ export default function TransferPage() {
       .then(r => r.json())
       .then(d => { if (!cancelled) setDetail(d.employee || d); })
       .catch(() => { if (!cancelled) setDetail(null); });
-    return () => { cancelled = true; };
+    // BUG_318 (user note) — load the REAL current CTC from the compensation
+    // service (active EmployeeCompensation row), employeeSalary as fallback.
+    // A missing CTC stays null → the UI reads 'Not provided', never ₹0.
+    fetch(apiUrl(`/api/employees/${selectedEmp.id}/compensation`), { headers: getAuthHeaders() })
+      .then(r => r.json())
+      .then(c => {
+        if (cancelled) return;
+        const eff = c?.effective || c?.active || null;
+        const ctcNum = eff && eff.ctc != null && Number(eff.ctc) > 0 ? Number(eff.ctc) : null;
+        setCompCtc(ctcNum);
+      })
+      .catch(() => { if (!cancelled) setCompCtc(null); });
+    return () => { cancelled = true; setCompCtc(null); };
   }, [selectedEmp?.id]);
 
   // BUG_517/BUG_518/BUG_520/BUG_522 — everything about the selected employee
@@ -219,8 +255,26 @@ export default function TransferPage() {
   const curBranch = dash(current?.branch) || selectedEmp?.branch?.name || '';
   const curMgr = dash(current?.reportingManager) || (selectedEmp?.reportingManager ? mgrNameOf(selectedEmp.reportingManager) : '');
   const curGrade = detail?.grade || '';
-  const curCtc = detail?.salary ?? null;
+  // BUG_318 (user note) — the compensation row wins; the legacy salary column
+  // is only the fallback. null means 'Not provided' (never ₹0).
+  const curCtc = compCtc ?? (detail?.salary != null && Number(detail.salary) > 0 ? Number(detail.salary) : null);
   const curCostCentre = current?.costCenter || selectedEmp?.costCenter || '';
+
+  // BUG_317 — LATERAL-only designation options for the New Designation
+  // dropdown: same grade level as the current designation (the designation
+  // master carries the level; seniority-keyword fallback when it does not).
+  const curDesigLevel = useMemo(() => {
+    const byId = selectedEmp?.designationId ? desigObjs.find((d: any) => d.id === selectedEmp.designationId) : null;
+    if (byId && byId.level != null) return Number(byId.level);
+    const byTitle = curDesig ? desigObjs.find((d: any) => d.title === curDesig) : null;
+    if (byTitle && byTitle.level != null) return Number(byTitle.level);
+    const lv = Number((selectedEmp as any)?.designationLevel);
+    return Number.isFinite(lv) && lv > 0 ? lv : null;
+  }, [desigObjs, selectedEmp?.designationId, selectedEmp?.designationLevel, curDesig]);
+  const lateralDesignations = useMemo(
+    () => filterDesignationsForMove(desigObjs, { title: curDesig, level: curDesigLevel }, 'lateral').map((d: any) => d.title),
+    [desigObjs, curDesig, curDesigLevel],
+  );
 
   const idOf = (name: string, list: any[], key: string) =>
     (list.find((x: any) => x[key] === name)?.id) || null;
@@ -400,7 +454,8 @@ export default function TransferPage() {
         // BUG_521 — Legal Entity row removed entirely.
         ['Branch', curBranch, branches],
         ['Department', curDept, departments],
-        ['Designation', curDesig, designations],
+        // BUG_317 — lateral designations only (same grade level as today).
+        ['Designation', curDesig, lateralDesignations],
         ['Reporting Manager', curMgr, managerOptions],
         ['Cost Center', curCostCentre, costCentres],
       ];
@@ -552,6 +607,12 @@ export default function TransferPage() {
                 </div>
                 {fieldErrors.assignments && <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }}>{fieldErrors.assignments}</div>}
                 {fieldErrors.reportingManager && <div className="xs" style={{ color: '#b91c1c', marginTop: 4 }}>{fieldErrors.reportingManager}</div>}
+                {/* BUG_317 — honest empty state: no same-level designation exists */}
+                {!isPromotion && curDesig && lateralDesignations.length === 0 && (
+                  <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>
+                    No lateral designations at this grade level — add same-level designations in Company Masters, or leave Designation unchanged.
+                  </div>
+                )}
               </Section>
               <Section title="Leave & Attendance — auto-mapped"
                 sub={effDate && effDate > todayStr()
@@ -688,7 +749,7 @@ export default function TransferPage() {
                 <dl className="mini">
                   <dt>Joined</dt><dd>{selectedEmp?.dateOfJoining ? new Date(selectedEmp.dateOfJoining).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</dd>
                   {isPromotion && <><dt>Grade</dt><dd>{curGrade || '—'}</dd></>}
-                  {isPromotion && <><dt>Current CTC</dt><dd>{fmtCtc(curCtc)}</dd></>}
+                  {isPromotion && <><dt>Current CTC</dt><dd>{fmtCtc(curCtc)}</dd></>}{/* BUG_318 — 'Not provided' when no CTC */}
                   {/* BUG_517 — leave balance from the employee record (same
                       source + rules as /api/leave/balance; 'Not available' when no
                       balance rows exist — never a wrong value). */}
@@ -738,7 +799,8 @@ export default function TransferPage() {
                     <div>
                       <b>{t.employeeName || `${t.employee?.firstName || ''} ${t.employee?.lastName || ''}`}</b>
                       {/* BUG_522 — real engine status per request. */}
-                      <span>{sub}{t.statusLabel ? ` · ${t.statusLabel}` : ''}</span>
+                      {/* BUG_310 — readable TRF-xxx request number on every row. */}
+                      <span>{t.requestNo ? `${t.requestNo} · ` : ''}{sub}{t.statusLabel ? ` · ${t.statusLabel}` : ''}</span>
                     </div>
                     <div className="row g8" style={{ marginLeft: 'auto', alignItems: 'center' }}>
                       <Badge tone={statusTone(t)}>{t.statusLabel || t.status || '—'}</Badge>
