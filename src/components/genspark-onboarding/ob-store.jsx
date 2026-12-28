@@ -603,8 +603,19 @@ const OB = {
     } catch (e) { /* silent — local record already created */ }
     return o;
   },
-  approveStart(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Active'; if (o.bgv.caseId && o.bgv.status === 'Not Started') { o.bgv.status = 'In Progress'; o.bgv.initiated = TODAY; o.bgv.checks.forEach(c => c.status = 'In Progress'); } hist(o, 'Onboarding start approved'); hist(o, 'Welcome email & joiner portal invite sent', 'System'); }, 'Approved — onboarding is now active and the joiner has been invited'); },
-  rejectStart(id, r) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Rejected'; o.holdReason = r; hist(o, 'Onboarding start rejected — ' + r); const c = d.candidates.find(c => c.id === o.cand); if (c) c.status = 'Offer Accepted'; }, 'Request rejected and sent back to recruiter', 'info'); },
+  approveStart(id) {
+    const live = liveRow(id);
+    mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Active'; if (o.bgv.caseId && o.bgv.status === 'Not Started') { o.bgv.status = 'In Progress'; o.bgv.initiated = TODAY; o.bgv.checks.forEach(c => c.status = 'In Progress'); } hist(o, 'Onboarding start approved'); hist(o, 'Welcome email & joiner portal invite sent', 'System'); }, 'Approved — onboarding is now active and the joiner has been invited');
+    // LIVE: persist the approval so it survives reload / other devices.
+    if (live) goPersist({ action: 'approve-start', employeeDbId: live.empDbId }).then(() => refreshLive()).catch(e => toast('Approved locally — server sync failed: ' + e.message, 'err'));
+  },
+  rejectStart(id, r) {
+    const live = liveRow(id);
+    mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Rejected'; o.holdReason = r; hist(o, 'Onboarding start rejected — ' + r); const c = d.candidates.find(c => c.id === o.cand); if (c) c.status = 'Offer Accepted'; }, 'Request rejected and sent back to recruiter', 'info');
+    // LIVE: persist the rejection (status → rejected, open tasks waived,
+    // preboarding candidate returned to the Ready to Onboard queue).
+    if (live) goPersist({ action: 'reject-start', employeeDbId: live.empDbId, reason: r || '' }).then(() => refreshLive()).catch(e => toast('Rejected locally — server sync failed: ' + e.message, 'err'));
+  },
   setStatus(id, status, reason) {
     mut(d => { const o = d.onb.find(x => x.id === id); const prev = o.status; o.status = status; o.holdReason = reason || ''; hist(o, `Status changed to ${status === 'Active' ? 'Active (resumed)' : status}${reason ? ' — ' + reason : ''}`); if (status === 'Withdrawn') { d.assets.filter(a => a.to === id).forEach(a => Object.assign(a, { status: 'Available', to: '', ack: '', date: '' })); } }, `Onboarding ${status === 'Active' ? 'resumed' : 'marked ' + status}`);
     /* LIVE: persist On Hold / Resume / Withdrawn to Employee.onboardingStatus. */

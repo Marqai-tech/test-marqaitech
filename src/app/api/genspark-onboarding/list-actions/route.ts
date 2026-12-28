@@ -306,6 +306,53 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
       }, { headers: GO_CORS });
     }
 
+    /* ── 3b. APPROVE / REJECT START (Pending Start Approval tab) ───── */
+    if (action === 'approve-start' || action === 'reject-start') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const reason = String(body.reason || '').trim();
+
+      if (action === 'approve-start') {
+        /* Approval moves the joiner from pending_approval to in_progress —
+           exactly the transition the wizard promised ("invites go out after
+           approval"). Persists across reloads / devices via /state. */
+        await db.$executeRawUnsafe(
+          `UPDATE "Employee" SET "onboardingStatus" = 'in_progress', "updatedAt" = NOW() WHERE "id" = $1`,
+          emp.id,
+        );
+        await audit('ONBOARDING_START_APPROVED', { employeeId: emp.employeeId, name: emp.name });
+        await notifyUser(
+          emp.userId,
+          `Your onboarding has started — ${emp.name}`,
+          'Onboarding start approved. Welcome email & joiner portal invite are on their way.',
+          '/onboarding/my',
+        );
+        return Response.json({ ok: true, status: 'in_progress' }, { headers: GO_CORS });
+      }
+
+      /* reject-start — the request goes back to the recruiter: the joiner's
+         employee record is reverted to cancelled, open tasks are waived and
+         the preboarding candidate returns to the Ready-to-Onboard queue. */
+      await db.$executeRawUnsafe(
+        `UPDATE "Employee" SET "onboardingStatus" = 'rejected', "updatedAt" = NOW() WHERE "id" = $1`,
+        emp.id,
+      );
+      const waived = await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask"
+            SET "status" = 'waived', "waivedReason" = $2, "waivedByName" = $3, "waivedAt" = NOW(), "updatedAt" = NOW()
+          WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped')`,
+        emp.id, `Onboarding start rejected — ${reason || 'no reason given'}`, who,
+      ).catch(() => 0);
+      if (emp.preboardingCandidateId) {
+        await db.$executeRawUnsafe(
+          `UPDATE "PreboardingCandidate" SET "employeeId" = NULL, "status" = 'offer_accepted', "updatedAt" = NOW() WHERE "id" = $1`,
+          emp.preboardingCandidateId,
+        ).catch(() => 0);
+      }
+      await audit('ONBOARDING_STATUS_SET', { employeeId: emp.employeeId, name: emp.name, status: 'rejected', reason, waived: Number(waived) });
+      return Response.json({ ok: true, status: 'rejected', waived: Number(waived) }, { headers: GO_CORS });
+    }
+
     /* ── 4. EXTEND TARGET DATE ─────────────────────────────────────── */
     if (action === 'extend-target') {
       const emp = await loadEmp();

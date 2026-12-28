@@ -122,7 +122,7 @@ export async function GET(request: NextRequest) {
 
     /* ── 1. The onboarding population (mirrors /api/onboarding/dashboard) ── */
   type EmpRow = {
-    id: string; code: string; firstName: string; lastName: string; email: string; phone: string | null;
+    id: string; code: string; firstName: string; lastName: string; email: string; personalEmail: string | null; phone: string | null;
     dateOfJoining: string | Date | null; onboardingStatus: string | null; employeeType: string | null;
     salary: number | null; dept: string | null; title: string | null; manager: string | null;
     pbcId: string | null; bgv: string | null; buddy: string | null; offeredSalary: number | null;
@@ -140,7 +140,7 @@ export async function GET(request: NextRequest) {
   await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingStartedAt" TIMESTAMPTZ`).catch(() => 0);
   await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "buddyEmployeeId" TEXT`).catch(() => 0);
   const empRows = (await db.$queryRawUnsafe(
-    `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."phone",
+    `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."personalEmail", e."phone",
             e."dateOfJoining", e."onboardingStatus", e."employeeType", e."salary",
             d."name" AS dept, dg."title" AS title, c."name" AS company, e."city" AS "city",
             (m."firstName" || ' ' || m."lastName") AS manager,
@@ -484,7 +484,10 @@ export async function GET(request: NextRequest) {
         emp: code,
         name: [r.firstName, r.lastName].filter(Boolean).join(' ').trim(),
         workEmail: r.email || '',
-        email: r.email || '',
+        // Personal vs official email: the wizard collects BOTH — Employee.email
+        // is the official mailbox the start flow created, personalEmail is the
+        // candidate's own address. Map them separately so neither is lost.
+        email: r.personalEmail || r.email || '',
         phone: r.phone || '',
         dept: r.dept || 'Unassigned',
         title: r.title || '',
@@ -515,12 +518,13 @@ export async function GET(request: NextRequest) {
           if (ob === 'pending_approval') return 'Pending Approval';
           if (ob === 'on_hold') return 'On Hold';
           if (ob === 'cancelled') return 'Withdrawn';
+          if (ob === 'rejected') return 'Rejected';
           return 'Active';
         })(),
         holdReason: (() => {
           const h = holdReasonBy.get(r.id);
           if (!h) return '';
-          if (h.status === 'on_hold' || h.status === 'cancelled') return h.reason;
+          if (h.status === 'on_hold' || h.status === 'cancelled' || h.status === 'rejected') return h.reason;
           return ''; // resumed / active clears the banner
         })(),
         recruiter: r.onboardingRecruiter || '',

@@ -144,6 +144,18 @@ export async function POST(request: NextRequest) {
 
     /* ── 1. Resolve or create the Employee record ── */
     let emp = null as null | { id: string; employeeId: string };
+    /* ── Company / Entity wiring: the wizard sends the company NAME the HR
+       picked (live from the Company master). Resolve it to the Company row
+       so the joiner's entity survives re-hydration instead of silently
+       falling back to the first active company. ── */
+    let bodyCompanyId: string | null = null;
+    if (String(body.company || '').trim()) {
+      const cRows = (await db.$queryRawUnsafe(
+        `SELECT "id" FROM "Company" WHERE LOWER("name") = LOWER($1) ORDER BY "createdAt" ASC LIMIT 1`,
+        String(body.company).trim(),
+      ).catch(() => [])) as Array<{ id: string }>;
+      bodyCompanyId = cRows[0]?.id || null;
+    }
     if (body.employeeDbId) {
       const rows = await db.$queryRawUnsafe(
         `SELECT "id", "employeeId" FROM "Employee" WHERE "id" = $1 LIMIT 1`,
@@ -153,8 +165,9 @@ export async function POST(request: NextRequest) {
       emp = rows[0];
     } else {
       // Manual joiner — create the Employee row (formal MarqNNN code).
-      // Company first (a new Department row needs its companyId).
-      let companyIdFinal: string | null = companyId || null;
+      // Company first (a new Department row needs its companyId). The HR's
+      // wizard choice wins; scope/default fallbacks only fill the gap.
+      let companyIdFinal: string | null = bodyCompanyId || companyId || null;
       if (!companyIdFinal) {
         const cRows = (await db.$queryRawUnsafe(
           `SELECT "id" FROM "Company" WHERE LOWER(COALESCE("status",'active')) = 'active' ORDER BY "createdAt" ASC LIMIT 1`,
@@ -266,6 +279,7 @@ export async function POST(request: NextRequest) {
     const sets: string[] = [`"onboardingStatus" = $1`, `"updatedAt" = NOW()`];
     const vals: unknown[] = [body.pendingApproval ? 'pending_approval' : 'in_progress'];
     let p = 2;
+    if (bodyCompanyId) { sets.push(`"companyId" = $${p++}`); vals.push(bodyCompanyId); }
     if (mgrId) { sets.push(`"reportingManagerId" = $${p++}`); vals.push(mgrId); }
     if (buddyId) { sets.push(`"buddyEmployeeId" = $${p++}`); vals.push(buddyId); }
     if (Number(body.ctc) > 0) { sets.push(`"salary" = $${p++}`); vals.push(Number(body.ctc)); }
