@@ -149,6 +149,17 @@ export const REMOVED_REQUEST_FIELDS: Record<string, string> = {
 };
 export const REMOVED_SECTION_REQUESTS: Record<string, string> = { health: 'Health' };
 
+/**
+ * BUG_305 — fields NEITHER Add Employee nor the onboarding portal ever
+ * captures. The New Request form does not offer them (the client owns the
+ * field lists); this map makes a direct API call fail with the same clear
+ * refusal so a legacy caller cannot sneak them back in.
+ */
+export const NEVER_CAPTURED_REQUEST_FIELDS: Record<string, string> = {
+  alternatePhone: 'Alternate Phone',
+  spouseName: 'Spouse Name',
+};
+
 export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; category: string; label: string }> = {
   // Contact (low-risk — direct update)
   phone:               { sensitivity: 'low',  category: 'contact',    label: 'Phone Number' },
@@ -196,13 +207,15 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   accountType:         { sensitivity: 'high', category: 'financial',  label: 'Account Type' },
   // Bug-sheet BUG_382/386 — remaining onboarding Personal / Contact / KYC columns
   middleName:          { sensitivity: 'high', category: 'personal',   label: 'Middle Name' },
-  spouseName:          { sensitivity: 'high', category: 'personal',   label: 'Spouse Name' },
   fatherName:          { sensitivity: 'high', category: 'personal',   label: 'Father / Husband Name' },
   motherName:          { sensitivity: 'high', category: 'personal',   label: 'Mother Name' },
   childrenCount:       { sensitivity: 'high', category: 'personal',   label: 'No. of Children' },
   religion:            { sensitivity: 'high', category: 'personal',   label: 'Religion' },
   bloodGroup:          { sensitivity: 'high', category: 'personal',   label: 'Blood Group' },
-  alternatePhone:      { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
+  // BUG_305 — spouseName / alternatePhone removed: neither Add Employee nor
+  // the onboarding portal ever captures them (the portal stores an alternate
+  // phone only inside an emergency-contact row), so they are not requestable.
+  // They are refused explicitly in applyEmployeeFieldChange (NEVER_CAPTURED_REQUEST_FIELDS).
   // (emergencyContactRelation / currentAddress / currentCity / currentState /
   // currentZipCode / currentCountry are defined in the Contact block above —
   // duplicate object keys are a TS1117 error and the later labels were dead.)
@@ -436,6 +449,22 @@ export async function writeSectionJsonValue(
 }
 
 /**
+ * BUG_306 — the onboarding Bank section stores the employee-entered salary
+ * account under these JSON keys. When the matching Employee column is empty
+ * (a joiner onboarded before the bank write-back existed, or a tenant where
+ * the write-back did not run), the current-value reader falls back to the
+ * section JSON so "Value on record" shows what the employee actually entered
+ * instead of "Not provided". Mirrors hydrateEmployeeFromSections' bank case.
+ */
+const BANK_SECTION_COLUMN_FALLBACK: Record<string, string> = {
+  accountHolderName: 'accountHolderName',
+  bankName: 'bankName',
+  accountType: 'accountType',
+  bankAccountNo: 'accountNumber',
+  bankIfscCode: 'ifsc',
+};
+
+/**
  * Read the value currently on record for a requestable field. Returns
  * `found: false` only when the employee row itself does not exist.
  */
@@ -469,7 +498,15 @@ export async function readEmployeeColumnValue(
     }
     const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { [fieldName]: true } });
     if (!emp) return { found: false, value: '' };
-    return { found: true, value: asStoredString(emp[fieldName]) };
+    const value = asStoredString(emp[fieldName]);
+    if (value !== '' || !BANK_SECTION_COLUMN_FALLBACK[fieldName]) {
+      return { found: true, value };
+    }
+    // BUG_306 — empty bank column: fall back to what the employee entered in
+    // the onboarding Bank section (the write-back copies it to the Employee
+    // columns on submit, so this only matters for older / partially-migrated rows).
+    const bankData = await readSectionJson(db, employeeId, 'bank');
+    return { found: true, value: asStoredString(bankData[BANK_SECTION_COLUMN_FALLBACK[fieldName]]) };
   } catch {
     return { found: false, value: '' };
   }
@@ -584,6 +621,11 @@ export async function applyEmployeeFieldChange(
   const removedField = REMOVED_REQUEST_FIELDS[fieldName];
   if (removedField) {
     return { ok: false, status: 400, applied: false, error: `${removedField} is no longer part of the profile form (the Health / Statutory section was removed from onboarding). Contact HR if the value on record needs a correction.` };
+  }
+  // BUG_305 — fields nobody ever captures (Alternate Phone, Spouse Name).
+  const neverCaptured = NEVER_CAPTURED_REQUEST_FIELDS[fieldName];
+  if (neverCaptured) {
+    return { ok: false, status: 400, applied: false, error: `${neverCaptured} is not captured by Add Employee or the onboarding profile, so it cannot be requested here. Contact HR if the value on record needs a correction.` };
   }
 
   // Task 158 — SECTION requests (Experience / Achievements / Documents /

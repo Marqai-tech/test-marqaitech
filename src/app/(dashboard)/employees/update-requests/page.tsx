@@ -32,6 +32,26 @@ const CATEGORY_LABELS: Record<string, string> = {
 // BUG_383 — missing old / new values read "Not provided" (never '—').
 const MISSING = 'Not provided';
 
+// BUG_306 — bank account numbers never render in full in the review queue:
+// the current and requested values are masked (••••1234). The full number
+// stays inside the request payload so approving still applies the real value.
+function maskAccountNumber(v: unknown): string {
+  const s = String(v ?? '').replace(/\s+/g, '');
+  if (!s) return '';
+  return `••••${s.slice(-4)}`;
+}
+
+/** True when a request row / change tuple is the bank account number. */
+function isAccountNumberField(field: unknown, label?: unknown): boolean {
+  return String(field ?? '') === 'bankAccountNo' || /account number/i.test(String(label ?? ''));
+}
+
+/** Old / new value for a diff row — masked when the field is the account number. */
+function diffValue(field: unknown, label: unknown, v: unknown): string {
+  if (isAccountNumberField(field, label)) return maskAccountNumber(v) || MISSING;
+  return String(v ?? '') || MISSING;
+}
+
 // BUG_389 — the reviewer's Effective From is typed dd/mm/yyyy (the HRMS date
 // format) and validated before it is sent; '' when blank, null when invalid.
 function normalizeDmy(raw: string): string | null {
@@ -250,10 +270,13 @@ export default function UpdateRequestsPage() {
     // BUG_383 — missing values read "Not provided"; BUG_409/410 — photo rows
     // keep the raw image values so the detail can render thumbnails.
     const photo = isPhotoRequest(r);
+    // BUG_306 — mask bank account numbers in every change row.
     const changes = r.fieldName
-      ? [[r.fieldLabel || r.fieldName, r.oldValue || MISSING, r.newValue || MISSING]]
+      ? [[r.fieldLabel || r.fieldName, diffValue(r.fieldName, r.fieldLabel, r.oldValue), diffValue(r.fieldName, r.fieldLabel, r.newValue)]]
       : Array.isArray(r.changes)
-        ? r.changes.map((c: any) => Array.isArray(c) ? c : [c.field || c.fieldName, c.oldValue || c.old || MISSING, c.newValue || c.new || MISSING])
+        ? r.changes.map((c: any) => Array.isArray(c)
+          ? c
+          : [c.field || c.fieldName, diffValue(c.field || c.fieldName, c.fieldLabel, c.oldValue ?? c.old), diffValue(c.field || c.fieldName, c.fieldLabel, c.newValue ?? c.new)])
         : [];
     return {
       id: r.id,
