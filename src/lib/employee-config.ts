@@ -2,6 +2,15 @@ import { getAuthInfo } from '@/lib/companyScope';
 
 export type EmployeeFieldRule = { sensitivity: 'low' | 'high' | 'restricted'; category: string; label: string };
 
+// BUG_379/448 — Health (Blood Group, Height, Weight), Statutory (UAN, PF, ESI,
+// Professional Tax, LWF), Driving Licence, UPI ID and Domicile were removed from
+// onboarding, so they can never be requested through Update Requests.
+export const REMOVED_REQUEST_FIELDS = [
+  'bloodGroup', 'height', 'weight', 'uan', 'pfNumber', 'pfUAN', 'esiNumber', 'esi',
+  'professionalTaxNumber', 'lwfNumber', 'drivingLicenceNumber', 'drivingLicence',
+  'upiId', 'domicileOfGujarat', 'spouseName', 'alternatePhone',
+];
+
 export const DEFAULT_EMPLOYEE_FIELD_RULES: Record<string, EmployeeFieldRule> = {
   phone: { sensitivity: 'low', category: 'contact', label: 'Phone Number' },
   address: { sensitivity: 'low', category: 'contact', label: 'Address' },
@@ -32,18 +41,18 @@ export const DEFAULT_EMPLOYEE_FIELD_RULES: Record<string, EmployeeFieldRule> = {
   // Bug-sheet BUG_382/386 — the remaining onboarding Personal / Contact /
   // Bank / Overseas columns are requestable through Update Requests.
   middleName: { sensitivity: 'high', category: 'personal', label: 'Middle Name' },
-  spouseName: { sensitivity: 'high', category: 'personal', label: 'Spouse Name' },
   fatherName: { sensitivity: 'high', category: 'personal', label: 'Father / Husband Name' },
   motherName: { sensitivity: 'high', category: 'personal', label: 'Mother Name' },
   childrenCount: { sensitivity: 'high', category: 'personal', label: 'No. of Children' },
   religion: { sensitivity: 'high', category: 'personal', label: 'Religion' },
-  bloodGroup: { sensitivity: 'high', category: 'personal', label: 'Blood Group' },
+  // BUG_379/448 — Blood Group (Health) is removed from onboarding and must not
+  // be offered as a requestable field. spouseName / alternatePhone were never
+  // captured in onboarding either (BUG_382/413), so they are not listed.
   // BUG_382 — Suffix / Alias / Place of Birth are requestable; approved
   // values are written into the onboarding Personal section JSON.
   suffix: { sensitivity: 'high', category: 'personal', label: 'Suffix' },
   alias: { sensitivity: 'high', category: 'personal', label: 'Alias' },
   placeOfBirth: { sensitivity: 'high', category: 'personal', label: 'Place of Birth' },
-  alternatePhone: { sensitivity: 'low', category: 'contact', label: 'Alternate Phone' },
   emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relationship' },
   currentAddress: { sensitivity: 'low', category: 'contact', label: 'Current Address Line 1' },
   currentCity: { sensitivity: 'low', category: 'contact', label: 'Current City' },
@@ -83,9 +92,13 @@ export async function loadEmployeeFieldRules(db: Record<string, any>, req: Reque
     // Merge so tenants with a saved snapshot still pick up newly added
     // requestable fields (bug-sheet BUG_382/386 additions) — tenant values
     // keep precedence for fields they have explicitly tuned.
-    return parsed && typeof parsed === 'object'
+    const merged = parsed && typeof parsed === 'object'
       ? { ...DEFAULT_EMPLOYEE_FIELD_RULES, ...(parsed as Record<string, EmployeeFieldRule>) }
-      : DEFAULT_EMPLOYEE_FIELD_RULES;
+      : { ...DEFAULT_EMPLOYEE_FIELD_RULES };
+    // BUG_379/448 — a tenant snapshot saved before the Health / Statutory
+    // removal must not resurrect those fields as requestable.
+    for (const removed of REMOVED_REQUEST_FIELDS) delete merged[removed];
+    return merged;
   } catch { return DEFAULT_EMPLOYEE_FIELD_RULES; }
 }
 

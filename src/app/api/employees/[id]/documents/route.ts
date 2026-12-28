@@ -289,8 +289,21 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       return NextResponse.json({ error: 'You can view this profile but cannot change its documents' }, { status: 403, headers: corsHeaders() });
     }
 
-    await db.document.delete({ where: { id: docId, employeeId: id } });
-    return NextResponse.json({ message: 'Document deleted' }, { headers: corsHeaders() });
+    // BUG_468/460 — "Remove" must keep the version history: every upload,
+    // replacement and removal has to stay traceable for HR. A hard delete
+    // cascaded the EmployeeDocumentVersion rows, so the history was lost.
+    // Archive the document and mark its live versions superseded instead.
+    const existing = await db.document.findFirst({ where: { id: docId, employeeId: id }, select: { id: true, status: true } });
+    if (!existing) return NextResponse.json({ error: 'Document not found' }, { status: 404, headers: corsHeaders() });
+
+    await db.$transaction([
+      db.document.update({ where: { id: docId }, data: { status: 'archived' } }),
+      db.employeeDocumentVersion.updateMany({
+        where: { documentId: docId, status: { in: ['active', 'needs_correction'] } },
+        data: { status: 'superseded', supersededAt: new Date() },
+      }),
+    ]);
+    return NextResponse.json({ message: 'Document removed (kept in the version history as archived)' }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Employee docs DELETE error:', error);
     return NextResponse.json({ error: 'Failed to delete document' }, { status: 500, headers: corsHeaders() });

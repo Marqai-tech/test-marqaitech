@@ -42,6 +42,11 @@ const TASKS: ReadonlyArray<{ name: string; path: string }> = [
   // emailed on that date. The sweep is also flushed opportunistically after
   // every employee create / list load; this daily run is the guarantee.
   { name: 'scheduled-invitations', path: '/api/cron/scheduled-invitations' },
+  // BUG_541 — Notice Period Tracker exit auto-actions (clearance reminders before
+  // due, IT access revocation on the last working day, F&F start after clearance,
+  // backfill requisition). Each approved exit runs each action once; the sweep
+  // is also flushed when HR opens the tracker, this daily run is the guarantee.
+  { name: 'exit-auto-actions', path: '/api/separation/auto-actions/run' },
 ];
 
 function cors() {
