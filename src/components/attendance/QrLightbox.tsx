@@ -12,7 +12,7 @@
  * crisp at any size.
  */
 import { useEffect, useState } from 'react';
-import { FiDownload, FiPrinter, FiShare2, FiX, FiCamera } from 'react-icons/fi';
+import { FiDownload, FiPrinter, FiShare2, FiX, FiCamera, FiCopy } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { qrActionOptions, type QrActionScreen } from '@/lib/qr-pass-source';
 
@@ -24,7 +24,7 @@ function getAuthHeaders() {
 }
 
 export default function QrLightbox({
-  open, onClose, token, title, subtitle, screen, selfie,
+  open, onClose, token, title, subtitle, screen, selfie, manualCode,
 }: {
   open: boolean;
   onClose: () => void;
@@ -33,6 +33,7 @@ export default function QrLightbox({
   subtitle?: string | null;
   screen: QrActionScreen;
   selfie?: boolean;
+  manualCode?: string | null;
 }) {
   const actions = qrActionOptions(screen);
   const [png, setPng] = useState<string | null>(null);
@@ -77,6 +78,17 @@ export default function QrLightbox({
 
   if (!open || !token) return null;
 
+  /* Copy the manual entry code to the clipboard. */
+  const copyCode = async () => {
+    if (!manualCode) return;
+    try {
+      await navigator.clipboard.writeText(manualCode);
+      toast.success(`Code ${manualCode} copied`);
+    } catch {
+      toast.error('Could not copy — note the code shown below the QR');
+    }
+  };
+
   const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const fileBase = (title || 'qr-pass').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'qr-pass';
 
@@ -93,7 +105,7 @@ export default function QrLightbox({
 
   const print = () => {
     if (!png) return toast.error('QR not ready — try again');
-    const w = window.open('', '_blank', 'width=820,height=900');
+    const w = window.open('', '_blank', 'width=820,height=980');
     if (!w) return toast.error('Pop-up blocked — allow pop-ups for this site');
     w.document.write(`<!doctype html><html><head><title>QR pass — ${esc(title)}</title>
       <style>
@@ -101,10 +113,13 @@ export default function QrLightbox({
         h1 { font-size:20px; color:#0f172a; margin:0 0 4px; }
         p { font-size:12px; color:#64748b; margin:0 0 14px; }
         img { width:620px; height:620px; }
+        .codelabel { margin-top:18px; font-size:11px; font-weight:700; letter-spacing:2px; color:#9ca3af; text-transform:uppercase; }
+        .code { margin-top:8px; font-family:monospace; font-size:34px; font-weight:800; letter-spacing:10px; color:#5b21b6; border:3px dashed #c4b5fd; border-radius:12px; padding:10px 26px; }
       </style></head><body>
       <h1>${esc(title)}</h1>
       ${subtitle ? `<p>${esc(subtitle)}</p>` : ''}
       <img src="${png}" alt="QR pass" />
+      ${manualCode ? `<p class="codelabel">Manual entry code</p><div class="code">${esc(manualCode)}</div>` : ''}
       </body></html>`);
     w.document.close();
     w.focus();
@@ -121,7 +136,7 @@ export default function QrLightbox({
         await navigator.share({
           files: [file],
           title: `QR pass — ${title}`,
-          text: subtitle || 'Scan this QR pass at the gate.',
+          text: subtitle || 'Scan this QR pass at the gate.' + (manualCode ? ` Manual entry code: ${manualCode}.` : ''),
         });
         toast.success('Shared');
       } else {
@@ -166,6 +181,29 @@ export default function QrLightbox({
             <span className="mt-2 inline-flex items-center gap-1.5 text-[10px] px-2 py-1 rounded-full bg-amber-100 text-amber-700 border border-amber-200">
               <FiCamera className="w-3 h-3" /> Selfie proof required at the gate
             </span>
+          )}
+          {/* 2026-12-28: the UNIQUE manual entry code printed BELOW every
+           * generated QR — 3 letters + 4 digits (ex. RTS8990). The guard
+           * types it into the QR Scanner's "Manual token entry" field when
+           * the camera cannot read the QR (glare, damaged print, technical
+           * issues). Dead as soon as the QR is revoked / expired / fully
+           * punched — it can never validate another pass. */}
+          {manualCode && (
+            <div className="mt-3 w-full rounded-xl border-2 border-dashed border-violet-300 bg-violet-50/60 px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="text-left">
+                <p className="text-[9px] font-bold uppercase tracking-widest text-violet-500">Manual entry code</p>
+                <p className="font-mono text-2xl font-extrabold tracking-[0.28em] text-violet-800 leading-tight">{manualCode}</p>
+              </div>
+              <button onClick={() => void copyCode()}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-violet-200 text-violet-700 text-xs font-bold hover:bg-violet-50">
+                <FiCopy className="w-3.5 h-3.5" /> Copy
+              </button>
+            </div>
+          )}
+          {manualCode && (
+            <p className="mt-1.5 text-[10px] text-slate-400 text-center">
+              Camera not reading the QR? Type this code into the QR Scanner’s manual entry.
+            </p>
           )}
         </div>
 

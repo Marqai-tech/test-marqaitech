@@ -58,6 +58,7 @@ interface ScanOutcome {
   purpose?: string; reason?: string | null; expiresAt?: string | null;
   scanRole?: string; message?: string; holder?: string | null;
   selfieVerified?: boolean; scansLeft?: number; usedCount?: number; maxUses?: number;
+  manualCode?: string | null;
 }
 
 type Stage = 'scan' | 'validating' | 'selfie' | 'working';
@@ -550,6 +551,10 @@ export default function QrScannerPage() {
                     icon: <FiClock className="w-3.5 h-3.5" />, label: 'Expiry',
                     value: expiryLabel(outcome.expiresAt) || 'No expiry set',
                   },
+                  {
+                    icon: <FiTag className="w-3.5 h-3.5" />, label: 'Pass code',
+                    value: outcome.manualCode || '—',
+                  },
                 ].map(cell => (
                   <div key={cell.label} className="rounded-xl bg-white/80 border border-emerald-100 px-3 py-2 min-w-0">
                     <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-600/80">
@@ -577,9 +582,10 @@ export default function QrScannerPage() {
         <div className="flex gap-2">
           <input
             value={manual}
-            onChange={e => setManual(e.target.value)}
-            placeholder="hrms://v1/…"
-            className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
+            onChange={e => setManual(e.target.value.toUpperCase())}
+            placeholder="Ex. RTS8990"
+            maxLength={12}
+            className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono font-bold tracking-widest uppercase"
           />
           <button
             onClick={() => { void handleScan(manual); setManual(''); }}
@@ -589,6 +595,13 @@ export default function QrScannerPage() {
             Verify
           </button>
         </div>
+        {/* 2026-12-28: the manual entry accepts the UNIQUE code printed below
+           * every generated QR (3 letters + 4 digits, ex. RTS8990) or the
+           * full hrms://v1 token — for the camera-fails / damaged-print cases. */}
+        <p className="mt-2 text-[11px] text-slate-400 leading-relaxed">
+          Enter the unique code printed below the QR (3 letters + 4 digits) when the camera cannot
+          scan it — it validates the same pass and stops working once the QR expires or its punches are used up.
+        </p>
       </div>
 
       {/* Scan log */}

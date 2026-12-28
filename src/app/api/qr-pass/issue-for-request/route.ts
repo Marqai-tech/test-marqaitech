@@ -32,6 +32,7 @@ import {
   hashToken,
   buildQrPayload,
   qrCodeOptions,
+  mintUniqueManualCode,
 } from '@/lib/qr-pass';
 import {
   mergeQrPolicy,
@@ -62,7 +63,7 @@ async function notify(db: any, userId: string | null | undefined, tenantId: stri
 
 interface IssuedOut {
   visitorName: string; token: string; qrSvg: string; expiresAt: string | null;
-  selfieRequired: boolean; maxUses: number;
+  selfieRequired: boolean; maxUses: number; manualCode: string | null;
 }
 
 export async function POST(request: Request) {
@@ -124,6 +125,7 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
         id: existing.id, purpose: existing.purpose, selfieRequired: existing.selfieRequired,
         maxUses: existing.maxUses, usedCount: existing.usedCount,
         expiresAt: existing.expiresAt, visitorName: existing.visitorName,
+        manualCode: (existing as any).manualCode || null,
       },
       message: 'A live QR pass already exists for this permission — revoke it first to issue a fresh one.',
     });
@@ -135,9 +137,13 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
   const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
   const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
   const raw = mintToken();
+  // 2026-12-28: unique manual entry code (3 letters + 4 digits, ex. RTS8990)
+  // shown below the QR — the guard types it when the camera cannot scan.
+  const manualCode = await mintUniqueManualCode(db);
   const pass = await db.qrPass.create({
     data: {
       tokenHash: hashToken(raw),
+      manualCode,
       purpose: 'short_permission',
       subjectRef: row.employee.id,
       requestId: source.id,
@@ -160,7 +166,7 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
   return ok({
     purpose: 'short_permission', selfieRequired: pass.selfieRequired,
     ttlSeconds, maxUses: pass.maxUses, expiresAt: expiresAt ? expiresAt.toISOString() : null,
-    token: raw, qrSvg: svg,
+    token: raw, qrSvg: svg, manualCode,
   });
 }
 
@@ -218,15 +224,19 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
         visitorName: v.name, token: '', qrSvg: '',
         expiresAt: live.expiresAt ? live.expiresAt.toISOString() : null,
         selfieRequired: live.selfieRequired, maxUses: live.maxUses,
+        manualCode: (live as any).manualCode || null,
       });
       continue;
     }
     const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
     const raw = mintToken();
+    // unique manual entry code for THIS visitor's QR (ex. RTS8990)
+    const manualCode = await mintUniqueManualCode(db);
     const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
     await db.qrPass.create({
       data: {
         tokenHash: hashToken(raw),
+        manualCode,
         purpose: 'visitor_pass',
         subjectRef: row.employee.id,
         requestId: source.id,
@@ -243,7 +253,7 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
       },
     });
     out.push({
-      visitorName: v.name, token: raw,
+      visitorName: v.name, token: raw, manualCode,
       qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
       expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: punches,
     });
@@ -294,6 +304,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
           id: existing.id, purpose: existing.purpose, selfieRequired: existing.selfieRequired,
           maxUses: existing.maxUses, usedCount: existing.usedCount,
           expiresAt: existing.expiresAt, visitorName: existing.visitorName,
+          manualCode: (existing as any).manualCode || null,
         },
         message: 'A live QR pass already exists for this request — revoke it first to issue a fresh one.',
       });
@@ -301,9 +312,12 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
     const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
     const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
     const raw = mintToken();
+    // unique manual entry code (ex. RTS8990) shown below the QR
+    const manualCode = await mintUniqueManualCode(db);
     const pass = await db.qrPass.create({
       data: {
         tokenHash: hashToken(raw),
+        manualCode,
         purpose: 'short_permission',
         subjectRef: reqRow.employee.id,
         requestId,
@@ -326,7 +340,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
     return ok({
       purpose: 'short_permission', selfieRequired: pass.selfieRequired,
       ttlSeconds, maxUses: pass.maxUses, expiresAt: expiresAt ? expiresAt.toISOString() : null,
-      token: raw, qrSvg: svg,
+      token: raw, qrSvg: svg, manualCode,
     });
   }
 
@@ -349,15 +363,19 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
           visitorName: v.name, token: '', qrSvg: '',
           expiresAt: live.expiresAt ? live.expiresAt.toISOString() : null,
           selfieRequired: live.selfieRequired, maxUses: live.maxUses,
+          manualCode: (live as any).manualCode || null,
         });
         continue;
       }
       const ttlSeconds = ttlSecondsFromValidity(validityMinutes);
       const raw = mintToken();
+      // unique manual entry code for THIS visitor's QR (ex. RTS8990)
+      const manualCode = await mintUniqueManualCode(db);
       const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
       await db.qrPass.create({
         data: {
           tokenHash: hashToken(raw),
+          manualCode,
           purpose: 'visitor_pass',
           subjectRef: reqRow.employee.id,
           requestId,
@@ -374,7 +392,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
         },
       });
       out.push({
-        visitorName: v.name, token: raw,
+        visitorName: v.name, token: raw, manualCode,
         qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
         expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: punches,
       });

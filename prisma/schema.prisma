@@ -11173,6 +11173,13 @@ model GOActivityLog {
 model QrPass {
   id          String    @id @default(cuid())
   tokenHash   String    @unique // SHA-256 hex of the raw token (raw token only lives in the QR image)
+  // 2026-12-28: UNIQUE human-readable manual entry code — 3 uppercase
+  // letters + 4 digits (ex. RTS8990), shown below every generated QR. The
+  // guard types it into the QR Scanner's "Manual token entry" when the
+  // camera cannot read the QR. Assigned once at issue time, kept through
+  // token rotations, and dead the moment the pass is revoked / expired /
+  // fully punched — one code per pass, never recycled.
+  manualCode  String?   @unique
   purpose     String    // gate_pass | short_permission | temp_login | visitor_pass
   subjectRef  String?   // employeeId of the requester (who sees/extends the pass)
   requestId   String?   // source row id (HourlyPermission / Gatepass / AttendanceRequest)

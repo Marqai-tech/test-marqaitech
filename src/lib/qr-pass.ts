@@ -17,7 +17,7 @@
  * Scanner side (html5-qrcode, Apache-2.0) lives in the guard console page:
  * src/app/(dashboard)/attendance/gate-scan/page.tsx
  */
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, randomInt, createHash } from 'node:crypto';
 
 /** The R&D workflows and their expiry/use rules. */
 export const TTL_POLICY = {
@@ -38,6 +38,56 @@ export type QrPurpose = keyof typeof TTL_POLICY;
 /** 32 random bytes → 43-char base64url token (the QR payload core). */
 export function mintToken(): string {
   return randomBytes(32).toString('base64url');
+}
+
+/* ─── Manual entry code (2026-12-28 request) ────────────────────────────
+ * Every generated QR carries a UNIQUE human-readable code — 3 uppercase
+ * letters + 4 digits (owner's pattern, ex. RTS8990) — printed BELOW the
+ * QR image. When the scanner camera cannot read the QR (glare, damaged
+ * print, technical issues), the guard types this code into the QR Scanner's
+ * "Manual token entry" field. The code is resolved to the SAME pass and
+ * flows through the identical guards: once the QR is revoked, expired or
+ * its punch limit is used up, the code is dead too — it can never validate
+ * another pass (unique index, one code per pass, never recycled). */
+
+/** Manual entry code shape — `^[A-Z]{3}\d{4}$` (ex. RTS8990). */
+export const MANUAL_CODE_RE = /^[A-Z]{3}\d{4}$/;
+
+/** Mint a random manual code — 3 uppercase letters + 4 digits. */
+export function mintManualCode(): string {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  let s = '';
+  for (let i = 0; i < 3; i++) s += letters[randomInt(0, letters.length)];
+  for (let i = 0; i < 4; i++) s += String(randomInt(0, 10));
+  return s;
+}
+
+/**
+ * Normalize a TYPED code for lookup: uppercase and strip every
+ * non-alphanumeric (users type 'rts 8990', 'RTS-8990', '(RTS8990)').
+ * Returns the clean `LLLDDDD` code, or null when the input cannot be a
+ * manual code (a token, a URL, junk…). A bare manual code is intentionally
+ * NOT accepted by parseQrPayload — only this resolver handles it.
+ */
+export function normalizeManualCode(input: string): string | null {
+  const s = String(input || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return MANUAL_CODE_RE.test(s) ? s : null;
+}
+
+/**
+ * Mint a manual code verified unique against the existing passes (the
+ * table's unique index is the final arbiter; this loop makes the
+ * astronomically rare collision a non-event). 175.76M combinations exist.
+ */
+export async function mintUniqueManualCode(db: any): Promise<string> {
+  for (let i = 0; i < 8; i++) {
+    const code = mintManualCode();
+    const clash = await db.qrPass
+      .findUnique({ where: { manualCode: code }, select: { id: true } })
+      .catch(() => null);
+    if (!clash) return code;
+  }
+  return mintManualCode(); // last resort — the unique index rejects it if truly taken
 }
 
 /** Only ever stored: SHA-256 hex digest of the raw token. */
@@ -87,11 +137,17 @@ export function ttlSecondsFor(
  * WHERE clause — if zero rows update, the scan is rejected immediately.
  * This is what blocks two devices scanning the same screenshot in the
  * same second: the first UPDATE wins, the second matches 0 rows.
+ * `matchColumn` selects the lookup key: the QR token hash (camera scan)
+ * or the manual entry code (guard-typed, ex. RTS8990) — the guards are
+ * identical either way.
  */
-export function consumePredicateSql(table = 'QrPass'): string {
+export function consumePredicateSql(
+  table = 'QrPass',
+  matchColumn: 'tokenHash' | 'manualCode' = 'tokenHash',
+): string {
   return `UPDATE "${table}"
      SET "usedCount" = "usedCount" + 1, "lastUsedAt" = NOW()
-   WHERE "tokenHash" = $1
+   WHERE "${matchColumn}" = $1
      AND "revokedAt" IS NULL
      AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
      AND "usedCount" < "maxUses"

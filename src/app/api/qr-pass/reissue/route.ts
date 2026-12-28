@@ -18,6 +18,7 @@ import {
   hashToken,
   buildQrPayload,
   qrCodeOptions,
+  mintUniqueManualCode,
   TTL_POLICY,
   type QrPurpose,
 } from '@/lib/qr-pass';
@@ -56,13 +57,18 @@ export async function GET(request: Request) {
     /* Rotate the TOKEN only — the original expiry window and scan
      * capacity stay untouched. "Show QR again" must never quietly extend
      * an admin-set validity; rotating the hash also kills any printed /
-     * shared copy of the previous QR immediately. */
+     * shared copy of the previous QR immediately. The manual entry code is
+     * NOT rotated — it identifies the pass (printed below the QR), so it
+     * stays the same for the life of the pass. Passes issued before the
+     * manual-code feature get one backfilled here, on their next view. */
     const raw = mintToken();
+    const manualCode = (pass as any).manualCode || await mintUniqueManualCode(db);
 
     await db.qrPass.update({
       where: { id },
       data: {
         tokenHash: hashToken(raw),
+        manualCode,
         maxUses: pass.purpose === 'temp_login' ? TTL_POLICY.temp_login.maxUses : pass.maxUses,
       },
     });
@@ -71,6 +77,7 @@ export async function GET(request: Request) {
     return ok({
       token: raw,
       payload: buildQrPayload(raw),
+      manualCode,
       purpose,
       ttlSeconds: pass.expiresAt
         ? Math.max(0, Math.round((new Date(pass.expiresAt).getTime() - Date.now()) / 1000))

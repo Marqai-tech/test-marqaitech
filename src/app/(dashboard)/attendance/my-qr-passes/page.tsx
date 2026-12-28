@@ -16,7 +16,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
-  FiClock, FiShield, FiRefreshCw, FiZap, FiLoader,
+  FiClock, FiShield, FiRefreshCw, FiZap, FiLoader, FiTag,
 } from 'react-icons/fi';
 import { useAuthStore } from '@/store/authStore';
 
@@ -28,6 +28,7 @@ function getAuthHeaders() {
 interface PassRow {
   id: string; purpose: string; issuedTo?: string | null; maxUses: number; usedCount: number;
   expiresAt: string; lastUsedAt?: string | null; revokedAt?: string | null; createdAt: string;
+  manualCode?: string | null;
 }
 
 const PURPOSE_META: Record<string, { label: string; icon: React.ReactNode; tone: string }> = {
@@ -216,6 +217,17 @@ export default function MyQrPassesPage() {
                         ? `revoked ${fmtDT(p.revokedAt)}`
                         : `expires ${fmtDT(p.expiresAt)}`}
                     </p>
+                    {/* 2026-12-28: the manual entry code — click to copy */}
+                    {p.manualCode && (
+                      <button
+                        type="button"
+                        title="Manual entry code — click to copy. Typed into the QR Scanner when the camera cannot read the QR."
+                        onClick={() => { void navigator.clipboard?.writeText(p.manualCode as string).then(() => toast.success(`Code ${p.manualCode} copied`)).catch(() => toast.error('Could not copy')); }}
+                        className="mt-1.5 inline-flex items-center gap-1.5 font-mono text-[11px] font-bold tracking-widest px-2 py-1 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                      >
+                        <FiTag className="w-3 h-3 text-slate-400" /> {p.manualCode}
+                      </button>
+                    )}
                   </div>
                   {!dead && !spent && (
                     <button

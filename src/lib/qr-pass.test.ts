@@ -23,7 +23,42 @@ import {
   consumePredicateSql,
   parseQrPayload,
   qrCodeOptions,
+  mintManualCode,
+  normalizeManualCode,
+  MANUAL_CODE_RE,
 } from './qr-pass.ts';
+
+test('mintManualCode: 3 uppercase letters + 4 digits (owner pattern ex. RTS8990), unique per call', () => {
+  const seen = new Set<string>();
+  for (let i = 0; i < 500; i++) {
+    const c = mintManualCode();
+    assert.ok(MANUAL_CODE_RE.test(c), `pattern LLLDDDD: got ${c}`);
+    assert.ok(/^[A-Z]{3}\d{4}$/.test(c), 'exactly 3 letters then 4 digits');
+    seen.add(c);
+  }
+  assert.ok(seen.size > 400, 'minted codes are effectively unique (500 draws, few collisions at most)');
+});
+
+test('normalizeManualCode: accepts case/space/dash variants, rejects junk', () => {
+  assert.equal(normalizeManualCode('RTS8990'), 'RTS8990');
+  assert.equal(normalizeManualCode('rts8990'), 'RTS8990');
+  assert.equal(normalizeManualCode(' rts 8990 '), 'RTS8990');
+  assert.equal(normalizeManualCode('RTS-8990'), 'RTS8990');
+  assert.equal(normalizeManualCode('(rts)[8990]'), 'RTS8990');
+  // NOT manual codes: tokens, GP- legacy, URLs, wrong shape
+  assert.equal(normalizeManualCode(mintToken()), null);
+  assert.equal(normalizeManualCode('GP-ABC123'), null);
+  assert.equal(normalizeManualCode('http://x'), null);
+  assert.equal(normalizeManualCode('RTS899'), null);
+  assert.equal(normalizeManualCode('RTS89901'), null);
+  assert.equal(normalizeManualCode('R7S8990'), null);
+  assert.equal(normalizeManualCode(''), null);
+});
+
+test('parseQrPayload: a manual code is NOT a token (guard-console manual entry is resolved by manualCode lookup, not here)', () => {
+  assert.equal(parseQrPayload('RTS8990'), null);
+  assert.equal(parseQrPayload('rts8990'), null);
+});
 
 test('mintToken: 32 random bytes, base64url charset, 43 chars, unique per call', () => {
   const t1 = mintToken();
@@ -99,6 +134,16 @@ test('consumePredicateSql: one atomic guarded UPDATE statement', () => {
   assert.ok(/"expiresAt" > NOW\(\)/.test(sql), 'expiry enforced in SQL');
   assert.ok(/"usedCount" < "maxUses"/.test(sql), 'max_uses enforced in SQL');
   assert.ok(/RETURNING/.test(sql), 'caller learns the updated row');
+});
+
+test('consumePredicateSql: manual-code match column swaps the WHERE key, guards unchanged', () => {
+  const sql = consumePredicateSql('QrPass', 'manualCode');
+  assert.ok(/UPDATE "QrPass"/.test(sql), 'updates the token row');
+  assert.ok(/WHERE "manualCode" = \$1/.test(sql), 'matches the manual code');
+  assert.ok(!/"tokenHash"/.test(sql), 'token hash not involved in the manual path');
+  assert.ok(/"revokedAt" IS NULL/.test(sql), 'revocation still blocks the code');
+  assert.ok(/"expiresAt" IS NULL OR "expiresAt" > NOW\(\)/.test(sql), 'expiry still enforced');
+  assert.ok(/"usedCount" < "maxUses"/.test(sql), 'punch limit still enforced');
 });
 
 test('qrCodeOptions: SVG output, generous quiet zone, high error correction', () => {

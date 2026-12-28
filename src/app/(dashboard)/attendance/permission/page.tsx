@@ -1,7 +1,7 @@
 'use client';
 
-import { Fragment, useEffect, useState, useCallback } from 'react';
-import { FiClock, FiPlus, FiRefreshCw, FiZap, FiCheckCircle, FiXCircle, FiInfo, FiEye, FiX, FiEdit2 } from 'react-icons/fi';
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import { FiClock, FiPlus, FiRefreshCw, FiZap, FiCheckCircle, FiXCircle, FiInfo, FiEye, FiX, FiEdit2, FiCalendar, FiSearch, FiUser } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
@@ -39,6 +39,9 @@ export default function PermissionPage() {
   const [submitting, setSubmitting] = useState(false);
   const [viewTarget, setViewTarget] = useState<Permission | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // ─── 2026-12-28 list rework: status filter + search over a clean card list ───
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [search, setSearch] = useState('');
 
   // ─── QR passes for hourly permissions (scenario 1) + the tenant's
   // configured punch-validation channel, shown on the apply form ───
@@ -169,6 +172,31 @@ export default function PermissionPage() {
   const fmtDate = (d: string) => new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
   const fmtTime = (d: string) => new Date(d).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 
+  /* Filtered + searched list (newest first — the API sorts by date desc). */
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items
+      .filter(r => statusFilter === 'all' || r.status === statusFilter)
+      .filter(r => !q
+        || (r.employee ? `${r.employee.firstName} ${r.employee.lastName}`.toLowerCase().includes(q) : false)
+        || (r.reason || '').toLowerCase().includes(q)
+        || fmtDate(r.date).toLowerCase().includes(q))
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+        || new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
+  }, [items, statusFilter, search]);
+  const counts = useMemo(() => ({
+    all: items.length,
+    pending: items.filter(r => r.status === 'pending').length,
+    approved: items.filter(r => r.status === 'approved').length,
+    rejected: items.filter(r => r.status === 'rejected').length,
+  }), [items]);
+
+  const STATUS_STYLE: Record<string, { chip: string; bar: string; label: string }> = {
+    approved: { chip: 'bg-emerald-100 text-emerald-700 border-emerald-200', bar: 'border-l-emerald-500', label: 'Approved' },
+    rejected: { chip: 'bg-rose-100 text-rose-700 border-rose-200', bar: 'border-l-rose-500', label: 'Rejected' },
+    pending: { chip: 'bg-amber-100 text-amber-700 border-amber-200', bar: 'border-l-amber-400', label: 'Pending' },
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -242,73 +270,138 @@ export default function PermissionPage() {
         </div>
       )}
 
-      <div className="thb-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200">
-              <tr>
-                {isAdmin && <th className="text-left px-4 py-3 font-semibold text-slate-700">Employee</th>}
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Date</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">From</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">To</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Hours</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Reason</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Adjusted C/O</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Status</th>
-                <th className="text-right px-4 py-3 font-semibold text-slate-700">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr><td colSpan={isAdmin ? 9 : 8} className="text-center py-8 text-slate-400">Loading...</td></tr>
-              ) : items.length === 0 ? (
-                <tr><td colSpan={isAdmin ? 9 : 8} className="text-center py-12 text-slate-500">No permission requests yet</td></tr>
-              ) : items.map(r => (
-                <Fragment key={r.id}>
-                <tr className="hover:bg-slate-50">
-                  {isAdmin && <td className="px-4 py-3 text-slate-700">{r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : '—'}</td>}
-                  <td className="px-4 py-3 text-slate-700">{fmtDate(r.date)}</td>
-                  <td className="px-4 py-3 text-slate-700">{fmtTime(r.startTime)}</td>
-                  <td className="px-4 py-3 text-slate-700">{fmtTime(r.endTime)}</td>
-                  <td className="px-4 py-3 text-slate-700">{r.hours}h</td>
-                  <td className="px-4 py-3 text-slate-600 max-w-xs truncate">{r.reason}</td>
-                  <td className="px-4 py-3 text-slate-700">{r.adjustedCheckOut ? fmtTime(r.adjustedCheckOut) : '—'}</td>
-                  <td className="px-4 py-3">
-                    <span className={`thb-badge ${
-                      r.status === 'approved' ? 'thb-badge-success' :
-                      r.status === 'rejected' ? 'thb-badge-error' : 'thb-badge-warning'
-                    }`}>
-                      {r.status}
-                      {r.autoApproved && <span className="ml-1 text-[9px]"><FiZap className="inline w-2.5 h-2.5" /> AI</span>}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="flex items-center justify-end gap-1">
-                      <button onClick={() => setViewTarget(r)} className="p-1.5 rounded-lg text-slate-400 hover:text-amber-600 hover:bg-amber-50 transition-colors" title="View Permission">
-                        <FiEye className="w-4 h-4" />
-                      </button>
-                      {!isAdmin && r.status === 'pending' && (
-                        <>
-                          <button onClick={() => startEdit(r)} className="p-1.5 text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded" title="Edit pending permission"><FiEdit2 className="w-4 h-4" /></button>
-                          <button onClick={() => cancelRequest(r.id)} className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded" title="Cancel pending permission"><FiX className="w-4 h-4" /></button>
-                        </>
-                      )}
-                      {isAdmin && r.status === 'pending' && (
-                        <>
-                          <button onClick={() => handleAction(r.id, 'approved')} className="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 rounded" title="Approve">
-                            <FiCheckCircle className="w-4 h-4" />
-                          </button>
-                          <button onClick={() => handleAction(r.id, 'rejected')} className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded" title="Reject">
-                            <FiXCircle className="w-4 h-4" />
-                          </button>
-                        </>
-                      )}
+      {/* ─── 2026-12-28 list rework: status tabs + search + clean card list
+           * (replaces the wide 9-column table with interleaved QR sub-rows —
+           * the same data, readable at a glance, QR panel inside the card) ─── */}
+      <div className="thb-card p-4">
+        {/* toolbar: status filter tabs with counts + search */}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ['all', 'All', counts.all],
+              ['pending', 'Pending', counts.pending],
+              ['approved', 'Approved', counts.approved],
+              ['rejected', 'Rejected', counts.rejected],
+            ] as const).map(([key, label, n]) => (
+              <button
+                key={key}
+                onClick={() => setStatusFilter(key)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition ${
+                  statusFilter === key
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {label}
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                  statusFilter === key ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                }`}>{n}</span>
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Search employee, reason, date…"
+              className="w-full sm:w-64 rounded-full border border-slate-200 pl-9 pr-3 py-1.5 text-xs bg-white"
+            />
+          </div>
+        </div>
+
+        {/* the list */}
+        {loading ? (
+          <p className="text-center py-10 text-sm text-slate-400">Loading…</p>
+        ) : visible.length === 0 ? (
+          <div className="text-center py-12">
+            <FiCalendar className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+            <p className="text-sm text-slate-500">
+              {items.length === 0 ? 'No permission requests yet' : 'No requests match this filter or search'}
+            </p>
+          </div>
+        ) : (
+          <ul className="space-y-3">
+            {visible.map(r => {
+              const st = STATUS_STYLE[r.status] || STATUS_STYLE.pending;
+              const hasQr = r.status === 'approved' || qrPasses.some(qp => qp.requestId === r.id);
+              return (
+                <li key={r.id} className={`rounded-xl border border-slate-200 border-l-4 ${st.bar} bg-white overflow-hidden`}>
+                  {/* card header: employee + status */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 pb-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="grid place-items-center w-9 h-9 rounded-full bg-amber-50 border border-amber-200 text-amber-600 shrink-0">
+                        <FiUser className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-800 truncate">
+                          {isAdmin && r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : 'Permission request'}
+                        </p>
+                        <p className="text-[11px] text-slate-400 flex items-center gap-1">
+                          <FiClock className="w-3 h-3" /> {fmtTime(r.startTime)} → {fmtTime(r.endTime)} · {r.hours}h
+                        </p>
+                      </div>
                     </div>
-                  </td>
-                </tr>
-                {(r.status === 'approved' || qrPasses.some(qp => qp.requestId === r.id)) && (
-                  <tr className="bg-violet-50/30">
-                    <td colSpan={isAdmin ? 9 : 8} className="px-4 pb-3">
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full border ${st.chip}`}>
+                      {st.label}
+                      {r.autoApproved && <span className="text-[9px]"><FiZap className="inline w-2.5 h-2.5" /> AI</span>}
+                    </span>
+                  </div>
+
+                  {/* info grid */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 px-4 pb-2">
+                    {[
+                      { label: 'Date', value: fmtDate(r.date) },
+                      { label: 'Hours', value: `${r.hours}h` },
+                      { label: 'Adjusted C/O', value: r.adjustedCheckOut ? fmtTime(r.adjustedCheckOut) : '—' },
+                    ].map(cell => (
+                      <div key={cell.label} className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-1.5">
+                        <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">{cell.label}</p>
+                        <p className="text-xs font-semibold text-slate-700">{cell.value}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* reason */}
+                  <p className="px-4 pb-2 text-xs text-slate-600 leading-relaxed break-words">
+                    <span className="font-semibold text-slate-500">Reason:</span> {r.reason || '—'}
+                  </p>
+
+                  {/* actions */}
+                  <div className="flex flex-wrap items-center gap-1.5 px-4 py-2 border-t border-slate-100 bg-slate-50/60">
+                    <button onClick={() => setViewTarget(r)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100">
+                      <FiEye className="w-3.5 h-3.5" /> View
+                    </button>
+                    {!isAdmin && r.status === 'pending' && (
+                      <>
+                        <button onClick={() => startEdit(r)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-amber-600 hover:bg-amber-50">
+                          <FiEdit2 className="w-3.5 h-3.5" /> Edit
+                        </button>
+                        <button onClick={() => cancelRequest(r.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-rose-600 hover:bg-rose-50">
+                          <FiX className="w-3.5 h-3.5" /> Cancel
+                        </button>
+                      </>
+                    )}
+                    {isAdmin && r.status === 'pending' && (
+                      <>
+                        <button onClick={() => handleAction(r.id, 'approved')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100">
+                          <FiCheckCircle className="w-3.5 h-3.5" /> Approve
+                        </button>
+                        <button onClick={() => handleAction(r.id, 'rejected')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-rose-600 bg-rose-50 border border-rose-200 hover:bg-rose-100">
+                          <FiXCircle className="w-3.5 h-3.5" /> Reject
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {/* QR passes inside the card (approved / issued) */}
+                  {hasQr && (
+                    <div className="px-4 pb-3">
                       <SourceQrPanel
                         sourceId={r.id}
                         sourceType="hourly_permission"
@@ -317,14 +410,13 @@ export default function PermissionPage() {
                         passes={passesFor(r.id)}
                         onRefresh={() => void fetchQrPasses()}
                       />
-                    </td>
-                  </tr>
-                )}
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
 
       {/* ─── View Permission Application Modal ─── */}

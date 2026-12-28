@@ -37,6 +37,8 @@ export interface QrPassLite {
   purpose: string;
   issuedTo?: string | null;
   visitorName?: string | null;
+  // 2026-12-28: unique manual entry code (3 letters + 4 digits, ex. RTS8990)
+  manualCode?: string | null;
   selfieRequired: boolean;
   maxUses: number;
   usedCount: number;
@@ -75,7 +77,7 @@ export default function SourceQrPanel({
   const [genPunches, setGenPunches] = useState('2');
   const [genBusy, setGenBusy] = useState(false);
   const [tokens, setTokens] = useState<Record<string, string>>({});
-  const [lightbox, setLightbox] = useState<{ id: string; token: string; title: string; subtitle: string; selfie: boolean } | null>(null);
+  const [lightbox, setLightbox] = useState<{ id: string; token: string; title: string; subtitle: string; selfie: boolean; manualCode: string | null } | null>(null);
   const [extReason, setExtReason] = useState<Record<string, string>>({});
   const [extBusy, setExtBusy] = useState(false);
 
@@ -118,7 +120,9 @@ export default function SourceQrPanel({
         const sub = pass.expiresAt
           ? `expires ${new Date(pass.expiresAt).toLocaleString()}`
           : 'no time limit — expires after both punches';
-        setLightbox({ id: pass.id, token: data.token, title, subtitle: sub, selfie: pass.selfieRequired });
+        // the manual entry code rides along (reissue backfills one for
+        // passes issued before the manual-code feature)
+        setLightbox({ id: pass.id, token: data.token, title, subtitle: sub, selfie: pass.selfieRequired, manualCode: data.manualCode || pass.manualCode || null });
         onRefresh();
       } else toast.error(data.error || 'Cannot show this QR');
     } catch { toast.error('Cannot show this QR'); }
@@ -169,6 +173,7 @@ export default function SourceQrPanel({
           subtitle={lightbox.subtitle}
           screen={screen}
           selfie={lightbox.selfie}
+          manualCode={lightbox.manualCode}
         />
       )}
       <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -242,15 +247,28 @@ export default function SourceQrPanel({
                   </span>
                 )}
               </p>
-              <p className="text-[10px] text-slate-500">
-                {p.revokedAt ? 'revoked'
-                  : spent
-                    ? `expired — all ${p.maxUses} punch(es) used (${p.usedCount}/${p.maxUses})`
-                    : dead ? 'expired'
-                    : timed
-                      ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · punches ${p.usedCount}/${p.maxUses}`
-                      : `no time limit · punches ${p.usedCount}/${p.maxUses} · closes after ${p.maxUses === 1 ? 'the punch' : `punch ${p.maxUses}`}`}
-              </p>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <p className="text-[10px] text-slate-500">
+                  {p.revokedAt ? 'revoked'
+                    : spent
+                      ? `expired — all ${p.maxUses} punch(es) used (${p.usedCount}/${p.maxUses})`
+                      : dead ? 'expired'
+                      : timed
+                        ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · punches ${p.usedCount}/${p.maxUses}`
+                        : `no time limit · punches ${p.usedCount}/${p.maxUses} · closes after ${p.maxUses === 1 ? 'the punch' : `punch ${p.maxUses}`}`}
+                </p>
+                {/* the manual entry code — clickable to copy */}
+                {p.manualCode && (
+                  <button
+                    type="button"
+                    title="Manual entry code — click to copy. Typed into the QR Scanner when the camera cannot read the QR."
+                    onClick={() => { void navigator.clipboard?.writeText(p.manualCode as string).then(() => toast.success(`Code ${p.manualCode} copied`)).catch(() => toast.error('Could not copy')); }}
+                    className="font-mono text-[10px] font-bold tracking-widest px-1.5 py-0.5 rounded border border-violet-200 bg-white text-violet-700 hover:bg-violet-50"
+                  >
+                    {p.manualCode}
+                  </button>
+                )}
+              </div>
             </div>
             {!dead && !spent && (
               <button onClick={() => void showQr(p)}

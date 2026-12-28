@@ -30,6 +30,7 @@ import {
   hashToken,
   buildQrPayload,
   qrCodeOptions,
+  mintUniqueManualCode,
   TTL_POLICY,
   type QrPurpose,
 } from '@/lib/qr-pass';
@@ -73,7 +74,7 @@ export async function GET(request: Request) {
       select: {
         id: true, purpose: true, subjectRef: true, issuedTo: true, branchId: true,
         maxUses: true, usedCount: true, expiresAt: true, lastUsedAt: true,
-        revokedAt: true, notes: true, createdAt: true,
+        revokedAt: true, notes: true, createdAt: true, manualCode: true,
         requestId: true, sourceType: true, visitorName: true, selfieRequired: true,
         entrySelfieAt: true,
         extensionStatus: true, extensionReason: true, extensionRequestedAt: true, extensionMinutes: true,
@@ -122,11 +123,14 @@ export async function POST(request: Request) {
       ?? ttlSecondsFromValidity(body.slotMinutes);
     const maxUses = TTL_POLICY[purpose].maxUses;
     const raw = mintToken();
+    // unique manual entry code (3 letters + 4 digits, ex. RTS8990)
+    const manualCode = await mintUniqueManualCode(db);
     const expiresAt = ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null;
 
     await db.qrPass.create({
       data: {
         tokenHash: hashToken(raw),
+        manualCode,
         purpose,
         subjectRef,
         issuedBy: user.userId || user.id || null,
@@ -144,6 +148,7 @@ export async function POST(request: Request) {
     return ok({
       token: raw, // shown ONCE — the app re-renders it into the QR image
       payload,
+      manualCode,
       purpose,
       ttlSeconds,
       maxUses,

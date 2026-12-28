@@ -119,6 +119,12 @@ async function main() {
     `CREATE INDEX IF NOT EXISTS "QrPass_requestId_idx" ON "QrPass"("requestId")`,
     `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "sourceType" TEXT`,
     `ALTER TABLE "QrPass" ALTER COLUMN "expiresAt" DROP NOT NULL`,
+    // ─── QrPass manual entry code (2026-12-28): unique 3-letters + 4-digits
+    // code (ex. RTS8990) printed below every generated QR — the guard types
+    // it into the scanner's manual entry when the camera cannot read the
+    // QR. Additive + unique index, idempotent. ───
+    `ALTER TABLE "QrPass" ADD COLUMN IF NOT EXISTS "manualCode" TEXT`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "QrPass_manualCode_key" ON "QrPass"("manualCode")`,
     `ALTER TABLE "Gatepass" ADD COLUMN IF NOT EXISTS "payload" JSONB`,
 
     // ─── Assets & IT screen (2026-12-28): IT provisioning requests get device

@@ -1,7 +1,7 @@
 'use client';
 
-import { Fragment, useEffect, useState, useCallback } from 'react';
-import { FiShield, FiPlus, FiRefreshCw, FiCheckCircle, FiXCircle, FiUserCheck, FiUserX, FiEye, FiX } from 'react-icons/fi';
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import { FiShield, FiPlus, FiRefreshCw, FiUserCheck, FiEye, FiX, FiSearch, FiUser, FiClock, FiLogOut, FiLogIn, FiArrowRight } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
@@ -44,6 +44,9 @@ export default function GatepassPage() {
   const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [viewTarget, setViewTarget] = useState<Gatepass | null>(null);
+  // ─── 2026-12-28 list rework: status filter + search over a clean card list ───
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [search, setSearch] = useState('');
 
   const [form, setForm] = useState({
     type: 'early_departure',
@@ -149,6 +152,41 @@ export default function GatepassPage() {
 
   const fmtDateTime = (d: string | null) => d ? new Date(d).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
+  /* Filtered + searched list (newest first — the API sorts by requestedAt desc). */
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items
+      .filter(r => {
+        if (statusFilter === 'all') return true;
+        if (statusFilter === 'approved') return ['approved', 'completed'].includes(r.status);
+        if (statusFilter === 'pending') return r.status === 'pending' || (r.managerStatus === 'pending' && r.securityStatus === 'pending' && r.status !== 'rejected');
+        return r.status === 'rejected';
+      })
+      .filter(r => !q
+        || (r.type || '').replace('_', ' ').toLowerCase().includes(q)
+        || (r.visitorName || '').toLowerCase().includes(q)
+        || (r.visitorCompany || '').toLowerCase().includes(q)
+        || (r.reason || '').toLowerCase().includes(q)
+        || (r.employee ? `${r.employee.firstName} ${r.employee.lastName}`.toLowerCase().includes(q) : false))
+      .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+  }, [items, statusFilter, search]);
+  const counts = useMemo(() => ({
+    all: items.length,
+    pending: items.filter(r => r.status === 'pending' || (r.managerStatus === 'pending' && r.securityStatus === 'pending' && r.status !== 'rejected')).length,
+    approved: items.filter(r => ['approved', 'completed'].includes(r.status)).length,
+    rejected: items.filter(r => r.status === 'rejected').length,
+  }), [items]);
+
+  const STATUS_STYLE: Record<string, { chip: string; bar: string; label: string }> = {
+    approved: { chip: 'bg-emerald-100 text-emerald-700 border-emerald-200', bar: 'border-l-emerald-500', label: 'Approved' },
+    completed: { chip: 'bg-emerald-100 text-emerald-700 border-emerald-200', bar: 'border-l-emerald-500', label: 'Completed' },
+    rejected: { chip: 'bg-rose-100 text-rose-700 border-rose-200', bar: 'border-l-rose-500', label: 'Rejected' },
+    pending: { chip: 'bg-amber-100 text-amber-700 border-amber-200', bar: 'border-l-amber-400', label: 'Pending' },
+  };
+  const TIER_ICON: Record<string, string> = {
+    approved: 'bg-emerald-500', rejected: 'bg-rose-500', pending: 'bg-amber-400',
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -229,108 +267,171 @@ export default function GatepassPage() {
         </div>
       )}
 
-      <div className="thb-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200">
-              <tr>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Type</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Employee / Visitor</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Requested</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Out</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">In</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Reason</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Manager</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Security</th>
-                <th className="text-left px-4 py-3 font-semibold text-slate-700">Status</th>
-                <th className="text-right px-4 py-3 font-semibold text-slate-700">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr><td colSpan={isAdmin ? 10 : 9} className="text-center py-8 text-slate-400">Loading...</td></tr>
-              ) : items.length === 0 ? (
-                <tr><td colSpan={isAdmin ? 10 : 9} className="text-center py-12 text-slate-500">No gatepass requests yet</td></tr>
-              ) : items.map(r => (
-                <Fragment key={r.id}>
-                <tr className="hover:bg-slate-50">
-                  <td className="px-4 py-3 text-slate-700 capitalize">{r.type.replace('_', ' ')}</td>
-                  <td className="px-4 py-3 text-slate-700">
-                    {r.visitorName ? (
-                      <div>
-                        <p className="font-medium">{r.visitorName}</p>
-                        {r.visitorCompany && <p className="text-xs text-slate-500">{r.visitorCompany}</p>}
-                      </div>
-                    ) : r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : '—'}
-                  </td>
-                  <td className="px-4 py-3 text-slate-700">{fmtDateTime(r.requestedAt)}</td>
-                  <td className="px-4 py-3 text-slate-700">{fmtDateTime(r.actualOutTime)}</td>
-                  <td className="px-4 py-3 text-slate-700">{fmtDateTime(r.actualInTime)}</td>
-                  <td className="px-4 py-3 text-slate-600 max-w-xs truncate">{r.reason}</td>
-                  <td className="px-4 py-3">
-                    <span className={`thb-badge ${
-                      r.managerStatus === 'approved' ? 'thb-badge-success' :
-                      r.managerStatus === 'rejected' ? 'thb-badge-error' : 'thb-badge-warning'
-                    }`}>{r.managerStatus}</span>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={`thb-badge ${
-                      r.securityStatus === 'approved' ? 'thb-badge-success' :
-                      r.securityStatus === 'rejected' ? 'thb-badge-error' : 'thb-badge-warning'
-                    }`}>{r.securityStatus}</span>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={`thb-badge ${
-                      r.status === 'approved' || r.status === 'completed' ? 'thb-badge-success' :
-                      r.status === 'rejected' ? 'thb-badge-error' : 'thb-badge-warning'
-                    }`}>{r.status}</span>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="flex items-center justify-end gap-1">
-                      <button onClick={() => setViewTarget(r)} className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors" title="View Gatepass">
-                        <FiEye className="w-4 h-4" />
-                      </button>
-                      {isAdmin && r.managerStatus === 'pending' && (
-                        <button onClick={() => handleTierAction(r.id, 'manager', 'approved')} className="p-1 text-slate-500 hover:text-emerald-600" title="Manager approve">
-                          <FiUserCheck className="w-4 h-4" />
-                        </button>
-                      )}
-                      {isAdmin && r.securityStatus === 'pending' && r.managerStatus === 'approved' && (
-                        <button onClick={() => handleTierAction(r.id, 'security', 'approved')} className="p-1 text-slate-500 hover:text-emerald-600" title="Security approve">
-                          <FiShield className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-                {(() => {
-                  // QR sub-row: visitor/contractor passes that are fully
-                  // approved (or already have QRs issued)
-                  const isVisitorType = r.type === 'visitor' || r.type === 'contractor';
-                  const fullyApproved = (r.managerStatus === 'approved' && r.securityStatus === 'approved')
-                    || r.status === 'approved' || r.status === 'completed';
-                  const hasPasses = qrPasses.some(qp => qp.requestId === r.id);
-                  if (!isVisitorType || (!fullyApproved && !hasPasses)) return null;
-                  return (
-                    <tr className="bg-violet-50/30">
-                      <td colSpan={10} className="px-4 pb-3">
-                        <SourceQrPanel
-                          sourceId={r.id}
-                          sourceType="gatepass"
-                          mode="visitor"
-                          isAdmin={isAdmin && fullyApproved}
-                          passes={passesFor(r.id)}
-                          onRefresh={() => void fetchQrPasses()}
-                        />
-                      </td>
-                    </tr>
-                  );
-                })()}
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
+      {/* ─── 2026-12-28 list rework: status tabs + search + clean card list
+           * (replaces the wide 10-column table with interleaved QR sub-rows —
+           * the same data with a clear two-tier approval progress, QR panel
+           * inside the card) ─── */}
+      <div className="thb-card p-4">
+        {/* toolbar: status filter tabs with counts + search */}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ['all', 'All', counts.all],
+              ['pending', 'Pending', counts.pending],
+              ['approved', 'Approved', counts.approved],
+              ['rejected', 'Rejected', counts.rejected],
+            ] as const).map(([key, label, n]) => (
+              <button
+                key={key}
+                onClick={() => setStatusFilter(key)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition ${
+                  statusFilter === key
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {label}
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                  statusFilter === key ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                }`}>{n}</span>
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Search type, employee, visitor, reason…"
+              className="w-full sm:w-72 rounded-full border border-slate-200 pl-9 pr-3 py-1.5 text-xs bg-white"
+            />
+          </div>
         </div>
+
+        {/* the list */}
+        {loading ? (
+          <p className="text-center py-10 text-sm text-slate-400">Loading…</p>
+        ) : visible.length === 0 ? (
+          <div className="text-center py-12">
+            <FiShield className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+            <p className="text-sm text-slate-500">
+              {items.length === 0 ? 'No gatepass requests yet' : 'No requests match this filter or search'}
+            </p>
+          </div>
+        ) : (
+          <ul className="space-y-3">
+            {visible.map(r => {
+              const st = STATUS_STYLE[r.status] || STATUS_STYLE.pending;
+              const isVisitorType = r.type === 'visitor' || r.type === 'contractor';
+              const fullyApproved = (r.managerStatus === 'approved' && r.securityStatus === 'approved')
+                || r.status === 'approved' || r.status === 'completed';
+              const hasPasses = qrPasses.some(qp => qp.requestId === r.id);
+              const showQrZone = isVisitorType && (fullyApproved || hasPasses);
+              return (
+                <li key={r.id} className={`rounded-xl border border-slate-200 border-l-4 ${st.bar} bg-white overflow-hidden`}>
+                  {/* card header: type badge + who + status */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 pb-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="grid place-items-center w-9 h-9 rounded-full bg-rose-50 border border-rose-200 text-rose-500 shrink-0">
+                        <FiUser className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-800 truncate">
+                          {r.visitorName || (r.employee ? `${r.employee.firstName} ${r.employee.lastName}` : 'Gatepass')}
+                          {r.visitorCompany && <span className="ml-1.5 text-[11px] font-medium text-slate-400">· {r.visitorCompany}</span>}
+                          {(r.payload?.visitors?.length || 0) > 1 && (
+                            <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-600 border border-indigo-100">
+                              +{(r.payload?.visitors?.length || 1) - 1} more
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-400 flex items-center gap-1">
+                          <FiClock className="w-3 h-3" /> {fmtDateTime(r.requestedAt)}
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide px-2 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                        {r.type.replace('_', ' ')}
+                      </span>
+                    </div>
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full border ${st.chip}`}>
+                      {st.label}
+                    </span>
+                  </div>
+
+                  {/* two-tier approval progress: Manager → Security */}
+                  <div className="flex items-center gap-2 px-4 pb-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={`w-2 h-2 rounded-full ${TIER_ICON[r.managerStatus] || 'bg-slate-300'}`} />
+                      <span className="text-[11px] font-semibold text-slate-600">
+                        Manager {r.managerStatus === 'approved' ? '✓' : r.managerStatus === 'rejected' ? '✕' : '…'}
+                      </span>
+                    </span>
+                    <FiArrowRight className="w-3 h-3 text-slate-300" />
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={`w-2 h-2 rounded-full ${TIER_ICON[r.securityStatus] || 'bg-slate-300'}`} />
+                      <span className="text-[11px] font-semibold text-slate-600">
+                        Security {r.securityStatus === 'approved' ? '✓' : r.securityStatus === 'rejected' ? '✕' : '…'}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* info grid */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 px-4 pb-2">
+                    {[
+                      { icon: <FiLogOut className="w-3 h-3" />, label: 'Out', value: fmtDateTime(r.actualOutTime) },
+                      { icon: <FiLogIn className="w-3 h-3" />, label: 'In', value: fmtDateTime(r.actualInTime) },
+                      { icon: <FiUser className="w-3 h-3" />, label: 'Requested by', value: r.employee ? `${r.employee.firstName} ${r.employee.lastName}`.split(' ')[0] : '—' },
+                    ].map(cell => (
+                      <div key={cell.label} className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-1.5 min-w-0">
+                        <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">{cell.icon} {cell.label}</p>
+                        <p className="text-xs font-semibold text-slate-700 truncate">{cell.value}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* reason */}
+                  <p className="px-4 pb-2 text-xs text-slate-600 leading-relaxed break-words">
+                    <span className="font-semibold text-slate-500">Reason:</span> {r.reason || '—'}
+                  </p>
+
+                  {/* actions */}
+                  <div className="flex flex-wrap items-center gap-1.5 px-4 py-2 border-t border-slate-100 bg-slate-50/60">
+                    <button onClick={() => setViewTarget(r)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100">
+                      <FiEye className="w-3.5 h-3.5" /> View
+                    </button>
+                    {isAdmin && r.managerStatus === 'pending' && (
+                      <button onClick={() => handleTierAction(r.id, 'manager', 'approved')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100">
+                        <FiUserCheck className="w-3.5 h-3.5" /> Manager approve
+                      </button>
+                    )}
+                    {isAdmin && r.securityStatus === 'pending' && r.managerStatus === 'approved' && (
+                      <button onClick={() => handleTierAction(r.id, 'security', 'approved')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100">
+                        <FiShield className="w-3.5 h-3.5" /> Security approve
+                      </button>
+                    )}
+                  </div>
+
+                  {/* QR passes inside the card (visitor / contractor, approved) */}
+                  {showQrZone && (
+                    <div className="px-4 pb-3">
+                      <SourceQrPanel
+                        sourceId={r.id}
+                        sourceType="gatepass"
+                        mode="visitor"
+                        isAdmin={isAdmin && fullyApproved}
+                        passes={passesFor(r.id)}
+                        onRefresh={() => void fetchQrPasses()}
+                      />
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
 
       {/* ─── View Gatepass Modal ─── */}
