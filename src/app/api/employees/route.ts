@@ -703,6 +703,53 @@ export async function GET(request: Request) {
           for (const e of employeesRaw) { if (gm.get(e.id)) (e as Record<string, unknown>).grade = gm.get(e.id); }
         }
       } catch { /* grade column may not exist yet — harmless */ }
+      // BUG_452 — Skill and Employee Sub Type (Add Employee "Set by HR" fields) are
+      // raw columns too; each is merged on its own so a tenant without the column
+      // never hides the others (the column selector offers them).
+      const listIds = employeesRaw.map((e) => e.id).filter(Boolean);
+      for (const col of ['skill', 'employeeSubType'] as const) {
+        try {
+          if (!listIds.length) continue;
+          const extraRows = await queryDb.$queryRawUnsafe<Array<Record<string, string | null>>>(
+            `SELECT id, "${col}" FROM "Employee" WHERE id = ANY($1::text[])`,
+            listIds,
+          );
+          const em = new Map(extraRows.map((r) => [r.id, r[col]]));
+          for (const e of employeesRaw) {
+            const v = em.get(e.id);
+            if (v !== undefined && v !== null && String(v).trim() && !(e as Record<string, unknown>)[col]) {
+              (e as Record<string, unknown>)[col] = String(v);
+            }
+          }
+        } catch { /* column may not exist yet — harmless */ }
+      }
+      // BUG_477/478 — the ESS dashboard reads the signed-in employee's own row
+      // (?own=1): attach the REAL asset assignments so the "Assets with me"
+      // widget shows issued items (empty array = honest empty state) instead
+      // of demo content.
+      if (searchParams.get('own') === '1' && employeesRaw.length > 0 && employeesRaw.length <= 5) {
+        try {
+          const ownIds = employeesRaw.map((e) => e.id);
+          const assignments = await queryDb.assetAssignment.findMany({
+            where: { employeeId: { in: ownIds }, status: { not: 'returned' } },
+            include: { asset: { select: { id: true, name: true, assetTag: true, category: true } } },
+            orderBy: { assignedDate: 'desc' },
+          });
+          for (const e of employeesRaw) {
+            (e as Record<string, unknown>).assets = assignments
+              .filter((a) => a.employeeId === e.id)
+              .map((a) => ({
+                id: a.id,
+                name: a.asset?.name || 'Asset',
+                assetId: a.asset?.assetTag || null,
+                category: a.asset?.category || null,
+                issuedAt: a.assignedDate ? a.assignedDate.toISOString() : null,
+                status: a.status || 'assigned',
+                issuedByName: a.issuedByName || null,
+              }));
+          }
+        } catch { /* assets optional */ }
+      }
       const employees = await attachListPhotoUrls(queryDb, employeesRaw, request.url, getTokenFromHeaders(request));
       // 2026-12: surface recruiters whose login hasn't been created yet —
       // the Assign-Recruiter dropdown lists them with loginPending: true so
