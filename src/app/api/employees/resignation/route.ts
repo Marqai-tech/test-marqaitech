@@ -591,7 +591,18 @@ export async function POST(request: Request) {
       const resTenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
       if (resTenantId) {
         resRules = await getEmpModuleRules(db as unknown as EmpRulesDb, resTenantId);
-        const resDeny = empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
+        // BUG_484 — applying for one's OWN resignation is self-service ("My
+        // Resignation"); it must not depend on the HR "Create Resignation"
+        // matrix cell, which governs creating exits for other employees.
+        let ownId: string | null = null;
+        if (decoded.userId) {
+          try {
+            const ownRows = await db.$queryRawUnsafe(`SELECT id FROM "Employee" WHERE "userId" = $1 LIMIT 1`, decoded.userId) as Array<{ id: string }>;
+            ownId = ownRows?.[0]?.id || null;
+          } catch { /* ignore */ }
+        }
+        const isOwnRecord = Boolean(ownId && employeeId && String(ownId) === String(employeeId));
+        const resDeny = isOwnRecord ? null : empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
         if (resDeny) return NextResponse.json({ error: resDeny }, { status: 403, headers: corsHeaders() });
       }
     } catch (resRulesErr) {
@@ -601,8 +612,19 @@ export async function POST(request: Request) {
     // Employee context for the config-driven notice computation
     const resEmp = await db.employee.findUnique({
       where: { id: employeeId },
-      select: { employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true },
+      select: {
+        employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true,
+        employeeId: true, firstName: true, lastName: true,
+        department: { select: { name: true } }, designation: { select: { title: true } },
+      },
     }).catch(() => null);
+    // BUG_540 — the client (self-service "My Resignation") does not send the
+    // employee's name / code / department / designation; snapshot them from the
+    // employee record so the row is never anonymous in the tracker.
+    const snapName = employeeName || `${resEmp?.firstName || ''} ${resEmp?.lastName || ''}`.trim() || null;
+    const snapCode = employeeCode || resEmp?.employeeId || null;
+    const snapDept = department || resEmp?.department?.name || null;
+    const snapDesig = designation || resEmp?.designation?.title || null;
     // Config is authoritative; an explicit per-employee override
     // (Employee.noticePeriodDays) wins only when actually set on the record.
     // A noticePeriodDays value sent from the client is ignored.
@@ -682,7 +704,7 @@ export async function POST(request: Request) {
     // notification try-block, which threw at runtime and silently skipped the
     // multi-channel dispatch + the employee confirmation notification).
     const tenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
-    const empName = employeeName || 'an employee';
+    const empName = snapName || 'an employee';
     // BUG_542 — the clearance checklist is seeded from Employee Configuration >
     // Onboarding & Separation (enabled separation steps with owners and due
     // dates computed off the resignation date / projected LWD). The five
@@ -711,10 +733,10 @@ export async function POST(request: Request) {
            ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb, $22::jsonb, 'pending')`,
         resignationId,
         employeeId,
-        employeeName || null,
-        employeeCode || null,
-        department || null,
-        designation || null,
+        snapName,
+        snapCode,
+        snapDept,
+        snapDesig,
         resignationDate ? new Date(resignationDate) : null,
         lastWorkingDate ? new Date(lastWorkingDate) : null,
         reasonCategory || null,
@@ -849,7 +871,7 @@ export async function POST(request: Request) {
           userId: submittedById,
           action: 'CREATE_RESIGNATION_REQUEST',
           module: 'employees',
-          details: `Created resignation request for employee ${employeeName || employeeId}. Last working date: ${lastWorkingDate || 'TBD'}`,
+          details: `Created resignation request for employee ${snapName || employeeId}. Last working date: ${lastWorkingDate || 'TBD'}`,
         },
       });
     } catch { /* non-critical */ }
@@ -877,8 +899,8 @@ export async function POST(request: Request) {
         resignation: {
           id: resignationId,
           employeeId,
-          employeeName: employeeName || '',
-          employeeCode: employeeCode || '',
+          employeeName: snapName || '',
+          employeeCode: snapCode || '',
           resignationDate,
           lastWorkingDate: lastWorkingDate || null,
           // BUG_486 — server-computed notice period + policy flags in the response

@@ -221,9 +221,20 @@ export async function OPTIONS() {
 
 async function loadEmployeeProfileExtras(db: PrismaClient, employeeId: string) {
   try {
-    const cols = EXTRA_PROFILE_KEYS.map((c) => `"${c}"`).join(',');
+    // BUG_453/475 — the extras are runtime columns created lazily per tenant.
+    // Selecting them all in one query meant ONE missing column silently dropped
+    // every other extra (grade, skill, sub department, current address …) from
+    // the HR view. Select only the columns that exist on THIS tenant.
+    const known = await db.$queryRawUnsafe(
+      `SELECT column_name::text AS column_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'Employee' AND column_name = ANY($1::text[])`,
+      EXTRA_PROFILE_KEYS,
+    ) as Array<{ column_name: string }>;
+    const existing = new Set((Array.isArray(known) ? known : []).map((r) => r.column_name));
+    const cols = EXTRA_PROFILE_KEYS.filter((c) => existing.has(c));
+    if (!cols.length) return {};
     const rows = await db.$queryRawUnsafe(
-      `SELECT ${cols} FROM "Employee" WHERE "id" = $1 LIMIT 1`,
+      `SELECT ${cols.map((c) => `"${c}"`).join(',')} FROM "Employee" WHERE "id" = $1 LIMIT 1`,
       employeeId,
     ) as Record<string, unknown>[];
     return rows?.[0] || {};

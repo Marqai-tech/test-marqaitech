@@ -605,13 +605,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (tiers.length === 0) {
       return NextResponse.json({ error: 'Resignation workflow is not configured - set it up in Approval Workflow Settings' }, { status: 409 });
     }
-    history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
-
-    // Determine the current tier from the approval history (count prior approvals)
+    // Determine the current tier from the approval history (count prior
+    // approvals) — BEFORE this decision is recorded, otherwise the first
+    // approval always looked like the final tier (BUG_523 sequential chain).
     const priorApprovals = history.filter((h) => {
       const entry = h as { action?: string };
       return entry?.action === 'approve';
     }).length;
+    history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
     const currentTierIndex = priorApprovals; // 0-indexed
     const currentTier = tiers[currentTierIndex];
 

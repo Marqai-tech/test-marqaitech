@@ -713,7 +713,7 @@ export async function GET(request: Request) {
       // raw columns too; each is merged on its own so a tenant without the column
       // never hides the others (the column selector offers them).
       const listIds = employeesRaw.map((e) => e.id).filter(Boolean);
-      for (const col of ['skill', 'employeeSubType'] as const) {
+      for (const col of ['skill', 'employeeSubType', 'subDept'] as const) {
         try {
           if (!listIds.length) continue;
           const extraRows = await queryDb.$queryRawUnsafe<Array<Record<string, string | null>>>(
