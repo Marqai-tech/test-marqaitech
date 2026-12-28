@@ -679,6 +679,11 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
     '/project-management',
     '/collaboration',
     '/calendar',
+    // Employee-Side Meetings module (participant-scoped, read-only data):
+    // dashboard, all meetings, rooms, minutes, own action items.
+    // (Migrated from 3boxes-hrms with the Meetings module — API-side RBAC
+    // still rejects every admin write from self-service roles with 403.)
+    '/my-meetings',
     '/email',
     '/todo',
     '/notes',

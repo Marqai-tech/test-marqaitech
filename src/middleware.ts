@@ -124,6 +124,15 @@ function isSupportedLocale(loc: string | undefined | null): loc is typeof LOCALE
   return !!loc && (LOCALES as readonly string[]).includes(loc);
 }
 
+/** True when the hostname is a bare IP address (v4/v6) — an IP host is the
+ * platform itself (sandbox/preview gateways, health checks, direct access),
+ * never a tenant subdomain. Prevents e.g. 127.0.0.1 from being parsed as
+ * tenant "127" by the generic 3+ part hostname rule below. */
+function isIpHost(hostname: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true; // IPv4
+  return hostname.includes(':') || hostname === '[::1]'; // IPv6 (port-stripped host)
+}
+
 function detectLocale(request: NextRequest): string {
   const cookieLocale = request.cookies.get('NEXT_LOCALE')?.value;
   if (isSupportedLocale(cookieLocale)) return cookieLocale;
@@ -147,6 +156,14 @@ function extractTenantSlug(request: NextRequest): string {
 
   const host = request.headers.get('host') || '';
   const hostname = host.split(':')[0];
+
+  // 2. Bare IP hosts (127.0.0.1, sandbox/preview gateways, direct-IP access)
+  //    are the platform itself — never a tenant. Must run before the generic
+  //    3+ part hostname rule, which would otherwise read the first octet
+  //    (e.g. "127") as a tenant slug and 307 "/" to /login.
+  if (isIpHost(hostname)) {
+    return '';
+  }
 
   // 2. Demo domain detection — resolves known demo Vercel URLs to the demo tenant
   if (DEMO_DOMAINS.includes(hostname)) {

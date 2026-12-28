@@ -11232,3 +11232,168 @@ model QrPassScan {
   @@index([qrPassId])
   @@index([createdAt])
 }
+
+// ══════════════════════════════════════════════════════════════════════
+//  MEETINGS MODULE (migrated from 3boxes-hrms — Collaboration → Meetings)
+//  Standalone tables: no Prisma relations; cross-links are plain String IDs
+//  (organizerId/roomId/employeeId → Employee/MeetingRoom ids, JSON arrays
+//  for participants/attendance). Multi-tenant scoping via companyId.
+// ══════════════════════════════════════════════════════════════════════
+model Meeting {
+  id            String   @id @default(cuid())
+  title         String
+  description   String   @default("")
+  agenda        String   @default("")
+  notes         String   @default("")
+  date          DateTime
+  startTime     String   // "HH:MM" 24h
+  endTime       String   // "HH:MM" 24h
+  type          String   @default("online") // online | in-person | hybrid
+  status        String   @default("scheduled") // scheduled | completed | cancelled
+  organizerId   String?  // Employee.id
+  participants  String?  // JSON array of Employee.id
+  attendance    String?  // JSON array of { employeeId, status }
+  department    String?
+  roomId        String?  // MeetingRoom.id
+  meetingLink   String?
+  attachments   String?  // JSON array of attachment metadata
+  companyId     String?
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([organizerId])
+  @@index([roomId])
+  @@index([date])
+  @@index([companyId])
+}
+
+model MeetingRoom {
+  id          String   @id @default(cuid())
+  name        String
+  capacity    Int      @default(8)
+  facilities  String?  // JSON array of facility names
+  image       String?
+  description String?
+  location    String?
+  isActive    Boolean  @default(true)
+  companyId   String?
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId])
+}
+
+model RoomBooking {
+  id          String   @id @default(cuid())
+  roomId      String   // MeetingRoom.id
+  date        DateTime
+  startTime   String   // "HH:MM" 24h
+  endTime     String   // "HH:MM" 24h
+  purpose     String
+  bookedById  String?  // Employee.id
+  sendInvite  Boolean  @default(true)
+  meetingId   String?  // linked Meeting.id when the reservation came from a meeting
+  companyId   String?
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([roomId, date])
+  @@index([bookedById])
+  @@index([companyId])
+}
+
+model MeetingMinutes {
+  id          String   @id @default(cuid())
+  meetingId   String
+  // Employee-Side Meeting Minutes: the submitting employee. NULL = the
+  // official/admin-authored minutes record (created from the admin module).
+  // Multiple employees can submit their own minutes for the SAME meeting —
+  // each submission is an independent row (the one-per-meeting unique was
+  // removed for that; see scripts/schema-sync.js for the additive migration).
+  employeeId  String?
+  employeeName String?
+  summary     String
+  keyPoints   String?  // JSON array of strings
+  decisions   String?  // JSON array of strings
+  actionItems String?  // JSON array of strings (employee submissions)
+  attachments String?  // JSON array of attachment metadata
+  companyId   String?
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([meetingId])
+  @@index([employeeId])
+}
+
+model MeetingActionItem {
+  id           String    @id @default(cuid())
+  title        String
+  meetingId    String?   // linked Meeting.id
+  assignedToId String?   // Employee.id
+  department   String?
+  dueDate      DateTime
+  priority     String    @default("medium")  // high | medium | low
+  status       String    @default("pending") // pending | in-progress | completed
+  description  String    @default("")
+  progressNotes String?  // JSON array of { note, at, byId } - progress updates from the assignee (Employee-Side Meetings module)
+  companyId    String?
+
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([assignedToId])
+  @@index([meetingId])
+  @@index([status])
+  @@index([dueDate])
+  @@index([companyId])
+}
+
+model MeetingAttachment {
+  id           String   @id @default(cuid())
+  fileName     String
+  mimeType     String?
+  fileSize     Int      @default(0)
+  dataUrl     String   // base64 data URL — same storage architecture as onboarding documents
+  uploadedById String?  // Employee.id
+  meetingId    String?
+  minutesId    String?
+  companyId    String?
+
+  createdAt     DateTime @default(now())
+
+  @@index([meetingId])
+  @@index([minutesId])
+}
+
+model MeetingInvitation {
+  id           String    @id @default(cuid())
+  meetingId    String
+  employeeId   String
+  status       String    @default("invited") // invited | accepted | declined | tentative
+  respondedAt  DateTime?
+
+  // ─── Invitation email delivery tracking (additive, 2026-12) ───
+  // Per-attendee delivery state for the automatic invitation emails:
+  //   pending — not attempted yet (or no email provider configured)
+  //   sent    — delivered by the email provider
+  //   failed  — provider rejected it; admin can retry via the resend endpoint
+  emailStatus        String    @default("pending") // pending | sent | failed
+  emailSentAt        DateTime?
+  lastEmailAttemptAt DateTime?
+  emailError         String?
+  // Last "reminder" email to a non-responder (RSVP still 'invited') —
+  // cooldown-guarded so reminder emails can never spam attendees.
+  reminderSentAt     DateTime?
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([meetingId, employeeId])
+  @@index([employeeId])
+  @@index([meetingId])
+  @@index([status])
+}

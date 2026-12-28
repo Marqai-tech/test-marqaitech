@@ -102,6 +102,25 @@ if (typeof globalThis !== 'undefined' && typeof setInterval === 'function') {
   if (timer && typeof timer.unref === 'function') timer.unref()
 }
 
+// ─── getClientSchema(client) ──────────────────────────────────────────
+
+/**
+ * The schema name a specific Prisma client targets (null = default/public).
+ *
+ * Migrated from the Meetings module (3boxes-hrms): the Meetings API's
+ * self-heal DDL (MeetingMinutes / MeetingInvitation drift columns) calls
+ * this to schema-qualify its idempotent ALTER TABLE statements. This
+ * deployment model is DATABASE-per-tenant (each tenant gets its own
+ * database via TenantDatabase records) — not schema-per-tenant — so every
+ * client targets the default schema and this always returns null. The
+ * Meetings heal then correctly falls back to unqualified statements on the
+ * tenant's own database (see src/lib/meetings/api.ts).
+ */
+export function getClientSchema(client: object): string | null {
+  void client
+  return null
+}
+
 // ─── Demo domain detection ───────────────────────────────────────────
 
 const DEMO_DOMAINS = [

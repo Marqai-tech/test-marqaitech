@@ -1,7 +1,11 @@
 'use client';
 
 /**
- * /meetings — native WebRTC meeting rooms inside the HRMS layout.
+ * /live-meetings — native WebRTC meeting rooms inside the HRMS layout.
+ * (Relocated from /meetings when the 3boxes-hrms Meetings management
+ * module was migrated in — /meetings now serves the admin Meetings
+ * suite. Nothing linked to the old lobby URL; /meetings/room/<room>
+ * deep links are unchanged.)
  *
  * Lobby: start an instant meeting (server-generated unique code) or join an
  * existing room by code. The room itself runs on the HRMS backend — a
