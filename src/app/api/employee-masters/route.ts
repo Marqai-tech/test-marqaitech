@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/lib/tenant-db';
+import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { getCompanyFilter } from '@/lib/companyScope';
+import { getCompanyFilter, resolveCompanyScope } from '@/lib/companyScope';
+import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
 
 function corsHeaders() {
   return {
@@ -64,6 +65,10 @@ const DEFAULTS: Record<string, Array<{ name: string; code: string; extra: string
     { name: 'L3', code: 'Senior', extra: '₹ 9–18L' },
     { name: 'L4', code: 'Associate', extra: '₹ 4–9L' },
   ],
+  // BUG_552 — 'Probation' is an employee STATUS, never an employment type.
+  // The reference list is Full-time / Part-time / Contract / Intern only;
+  // sub types such as Permanent / Trainee live under the Employee Sub Types
+  // master (BUG_546) and 'Probation' tracking belongs to the Probation module.
   employment_type: [
     { name: 'Full-time', code: 'FT', extra: 'Yes' },
     { name: 'Part-time', code: 'PT', extra: 'Yes' },
@@ -127,6 +132,13 @@ const DEFAULTS: Record<string, Array<{ name: string; code: string; extra: string
   ],
 };
 
+// Default ID-format prefixes (mirrors /api/company-settings DEFAULT_SETTINGS.idFormats)
+const ID_PREFIX: Record<string, string> = {
+  cost_center: 'CC', sub_department: 'SDP', designation: 'DSG', grade: 'GRD',
+  employment_type: 'ET', employee_sub_type: 'EST', contractor: 'VND', role: 'ROL',
+  bank: 'BNK', country: 'CTY', currency: 'CUR', custom_field: 'CF', exit_reason: 'EXR',
+};
+
 // Legacy JSON-blob keys in EmployeeSetting.configurationMasters → master types
 const LEGACY_KEYS: Record<string, string> = {
   grade: 'grades',
@@ -160,16 +172,97 @@ async function ensureTable(db: any) {
   );
 }
 
-// Resolve the company scope for a request: companyId string or null (global)
-async function resolveCompanyId(request: Request): Promise<string | null> {
+// ─── BUG_545 — tenant scoping ───
+// Masters belong to the TENANT, not to one company switcher selection.
+// Before: the list matched `companyId` EXACTLY (null vs a selected company),
+// so rows created by a Tenant Admin viewing "all companies" (companyId null)
+// were invisible to a Super Admin with a company selected — and vice versa —
+// and never reached the Employee module dropdowns. Now:
+//   * dedicated tenant DB → every row in that DB is the tenant's → list all;
+//   * shared platform DB   → tenant-wide rows (companyId null) + rows of the
+//     companies belonging to the caller's / selected tenant.
+//   * Super Admin calls carry the selected tenant via ?tenantId= (getDb
+//     routes to that tenant's database) — the masters page appends it.
+interface MasterScope {
+  companyId: string | null;
+  tenantId: string | null;
+  /** null = dedicated tenant DB (no restriction); otherwise tenant company ids (shared mode) */
+  tenantCompanyIds: string[] | null;
+  shared: boolean;
+  isAdmin: boolean;
+}
+
+async function resolveScope(request: Request, db: any, decoded: any): Promise<MasterScope> {
+  const role = (decoded.role as string) || 'employee';
+  const qTenant = new URL(request.url).searchParams.get('tenantId') || '';
+  const tenantId = (role === 'super_admin' ? qTenant : (decoded.tenantId as string) || '') || null;
+
+  let companyId: string | null = null;
+  let isAdmin = false;
   try {
-    const filter = await getCompanyFilter(request);
-    if (filter && typeof filter === 'object' && 'companyId' in filter) {
-      return (filter as any).companyId ?? null;
+    const scope = await resolveCompanyScope(request);
+    if (scope) {
+      isAdmin = scope.scope === 'all';
+      companyId = scope.companyId || null;
     }
   } catch { /* fall through */ }
-  const q = new URL(request.url).searchParams.get('companyId');
-  return q || null;
+  if (!companyId) companyId = new URL(request.url).searchParams.get('companyId') || null;
+
+  // The platform DB is shared between tenants without a dedicated database.
+  const shared = db === getPlatformDb();
+  let tenantCompanyIds: string[] | null = null;
+  if (shared && tenantId) {
+    try {
+      const companies = await db.company.findMany({
+        where: { companyGroup: { tenantId } },
+        select: { id: true },
+      });
+      tenantCompanyIds = companies.map((c: { id: string }) => c.id);
+    } catch { tenantCompanyIds = null; }
+  }
+  return { companyId, tenantId, tenantCompanyIds: shared ? tenantCompanyIds : null, shared, isAdmin };
+}
+
+function listWhere(type: string, scope: MasterScope): Record<string, unknown> {
+  if (scope.shared && scope.tenantCompanyIds !== null) {
+    return { type, OR: [{ companyId: null }, { companyId: { in: scope.tenantCompanyIds } }] };
+  }
+  return { type };
+}
+
+// ─── BUG_546 — ID generation (EST-001 …) ───
+// Next number = highest numeric suffix among the tenant's existing codes of
+// the type + 1 (the old client-side `items.length + 1` collided whenever the
+// list was filtered). The format comes from Company Settings → ID formats.
+async function nextCodeFor(db: any, type: string, scope: MasterScope): Promise<string> {
+  let fmt = { prefix: ID_PREFIX[type] || (type.slice(0, 3).toUpperCase()), separator: '-', digits: 3 };
+  try {
+    const tenantKey = scope.tenantId || '';
+    const row = await db.employeeModuleSetting.findUnique({
+      where: { tenantId_section: { tenantId: tenantKey, section: 'company_module' } },
+    });
+    const cfg = row?.value ? JSON.parse(row.value) : null;
+    const f = cfg?.idFormats?.[type];
+    if (f && typeof f === 'object') {
+      fmt = {
+        prefix: String(f.prefix || fmt.prefix),
+        separator: f.separator == null ? fmt.separator : String(f.separator),
+        digits: Number(f.digits) > 0 ? Number(f.digits) : fmt.digits,
+      };
+    }
+  } catch { /* defaults */ }
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${esc(fmt.prefix)}${esc(fmt.separator)}(\\d+)$`);
+  const rows = await db.employeeMasterItem.findMany({
+    where: listWhere(type, scope),
+    select: { code: true },
+  });
+  let max = 0;
+  for (const r of rows) {
+    const m = re.exec(String(r.code || ''));
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  }
+  return `${fmt.prefix}${fmt.separator}${String(max + 1).padStart(fmt.digits, '0')}`;
 }
 
 // Best-effort usage counts
@@ -199,6 +292,15 @@ async function usageCounts(db: any, type: string): Promise<Record<string, number
       // Sub departments live as Employee.subDepartment name strings
       const groups = await db.employee.groupBy({ by: ['subDepartment'], _count: { _all: true } }).catch(() => []);
       for (const g of groups) if (g.subDepartment) counts[g.subDepartment] = g._count?._all || g._count || 0;
+    } else if (type === 'employee_sub_type') {
+      // BUG_546 — 'Used' for sub types: Employee.employeeSubType is a runtime
+      // column (not in the Prisma schema), so count it through raw SQL.
+      try {
+        const rows = await db.$queryRawUnsafe(
+          `SELECT "employeeSubType" AS "name", COUNT(*)::int AS "n" FROM "Employee" WHERE "employeeSubType" IS NOT NULL AND "employeeSubType" <> '' GROUP BY "employeeSubType"`,
+        ) as Array<{ name: string; n: number }>;
+        for (const r of rows) counts[r.name] = Number(r.n) || 0;
+      } catch { /* column missing on this tenant DB */ }
     } else if (type === 'contractor') {
       const groups = await db.employee.groupBy({ by: ['contractorName'], _count: { _all: true } }).catch(() => []);
       for (const g of groups) if (g.contractorName) counts[g.contractorName] = g._count?._all || g._count || 0;
@@ -216,29 +318,45 @@ async function usageCounts(db: any, type: string): Promise<Record<string, number
   return counts;
 }
 
+function authDenied() {
+  return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+}
+
 /**
  * GET /api/employee-masters?type=grades
- * Returns the master items for the caller's company scope. Seeds reference
- * defaults (migrating any legacy JSON-blob rows) the first time.
+ * Returns the master items for the caller's TENANT scope (BUG_545) — all
+ * rows in a dedicated tenant DB, or tenant-wide + tenant-company rows in the
+ * shared platform DB. Seeds reference defaults (migrating any legacy JSON-blob
+ * rows) the first time. Response: { items, nextCode, scope }.
+ *
+ * Query options:
+ *   employeeType | employeeTypeId  → (BUG_547) sub types under an Employee
+ *                                    Type: matches the parent type NAME or CODE
+ *                                    (extra column) or an employment_type row id.
+ *   includeStatusTypes=1           → (BUG_552) also return 'Probation' rows
+ *                                    stored as employment types (hidden by
+ *                                    default: Probation is a status).
+ *   activeOnly=1                  → only status='active' rows.
  */
 export async function GET(request: Request) {
   const db = await getDb(request);
   try {
     const token = getTokenFromHeaders(request);
-    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
 
-    const type = normType(new URL(request.url).searchParams.get('type'));
+    const url = new URL(request.url);
+    const type = normType(url.searchParams.get('type'));
     if (!type) {
-      return NextResponse.json({ error: 'type must be one of: grades, employmentTypes, customFields, exitReasons' }, { status: 400, headers: corsHeaders() });
+      return NextResponse.json({ error: 'type must be one of: grades, employmentTypes, customFields, exitReasons, costCenters, subDepartments, employeeSubTypes, contractors, roles, banks, countries, currencies' }, { status: 400, headers: corsHeaders() });
     }
-    const companyId = await resolveCompanyId(request);
 
     await ensureTable(db);
+    const scope = await resolveScope(request, db, decoded);
 
     let items: any[] = await db.employeeMasterItem.findMany({
-      where: { type, companyId },
+      where: listWhere(type, scope),
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
 
@@ -256,7 +374,7 @@ export async function GET(request: Request) {
           if (Array.isArray(legacy) && legacy.length > 0) {
             const seed = legacy.filter((r: any) => r?.name).map((r: any, i: number) => ({
               id: `emi-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
-              type, companyId,
+              type, companyId: null,
               name: String(r.name), code: r.code != null ? String(r.code) : null,
               extra: r.extra != null ? String(r.extra) : null,
               section: type === 'custom_field' ? (r.extra || null) : null,
@@ -273,10 +391,10 @@ export async function GET(request: Request) {
         }
       } catch { /* no legacy data */ }
 
-      if (!migrated) {
+      if (!migrated && DEFAULTS[type]) {
         await db.employeeMasterItem.createMany({
           data: DEFAULTS[type].map((d, i) => ({
-            type, companyId,
+            type, companyId: null,
             name: d.name, code: d.code, extra: d.extra,
             section: d.section || null, options: d.options || null,
             mandatory: !!d.mandatory, status: 'active', sortOrder: i,
@@ -285,49 +403,142 @@ export async function GET(request: Request) {
       }
 
       items = await db.employeeMasterItem.findMany({
-        where: { type, companyId },
+        where: listWhere(type, scope),
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
       });
     }
 
-    // Enrich with usage counts
+    // BUG_552 — 'Probation' is a status: keep it out of the employment-type
+    // list (Add Employee reads this endpoint) unless explicitly requested.
+    const includeStatusTypes = url.searchParams.get('includeStatusTypes') === '1';
+    if (type === 'employment_type' && !includeStatusTypes) {
+      items = items.filter((it: any) => String(it.name || '').trim().toLowerCase() !== 'probation');
+    }
+    if (type === 'employment_type' && includeStatusTypes) {
+      items = items.map((it: any) => (String(it.name || '').trim().toLowerCase() === 'probation' ? { ...it, isStatus: true } : it));
+    }
+
+    // BUG_547 — sub types filtered by parent Employee Type (name, code or id)
+    if (type === 'employee_sub_type') {
+      const parent = (url.searchParams.get('employeeType') || url.searchParams.get('employeeTypeId') || '').trim();
+      if (parent) {
+        const parentRow = await db.employeeMasterItem.findFirst({
+          where: { id: parent, type: 'employment_type' },
+          select: { id: true, name: true, code: true },
+        }).catch(() => null);
+        const keys = new Set<string>(
+          [parent, parentRow?.name, parentRow?.code].filter(Boolean).map((k) => String(k).trim().toLowerCase()),
+        );
+        items = items.filter((it: any) => {
+          const extra = String(it.extra || '').trim().toLowerCase();
+          for (const k of keys) if (extra === k || extra.includes(k)) return true;
+          return false;
+        });
+      }
+    }
+
+    if (url.searchParams.get('activeOnly') === '1') {
+      items = items.filter((it: any) => String(it.status || 'active').toLowerCase() === 'active');
+    }
+
+    // Enrich with usage counts + the server-computed Next ID
     const counts = await usageCounts(db, type);
+    const nextCode = await nextCodeFor(db, type, scope).catch(() => null);
     const data = items.map((it: any) => ({
       ...it,
       count: counts[it.name] ?? counts[it.code] ?? 0,
     }));
 
-    return NextResponse.json({ items: data }, { headers: corsHeaders() });
+    return NextResponse.json(
+      { items: data, nextCode, scope: { tenantId: scope.tenantId, companyId: scope.companyId, shared: scope.shared } },
+      { headers: corsHeaders() },
+    );
   } catch (error) {
     console.error('[EmployeeMasters GET] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
   }
 }
 
+// A company-scoped caller may only touch tenant-wide rows or its own company's rows
+function canTouch(existing: any, scope: MasterScope): boolean {
+  if (!existing.companyId) return true;
+  if (scope.isAdmin) {
+    if (scope.shared && scope.tenantCompanyIds !== null) return scope.tenantCompanyIds.includes(existing.companyId);
+    return true;
+  }
+  return !scope.companyId || existing.companyId === scope.companyId;
+}
+
 /**
  * POST /api/employee-masters
- * Body: { type, name, code?, extra?, section?, options?, mandatory?, status? }
+ * Body: { type, name, code?, extra?, section?, options?, mandatory?, status?, companyId? }
+ * The row is saved under the caller's tenant (BUG_545); when `code` is missing
+ * or already used the server issues the next ID in the Company Settings format
+ * (BUG_546: EST-001 …). Employment types cannot be named 'Probation' (BUG_552).
  */
 export async function POST(request: Request) {
   const db = await getDb(request);
   try {
     const token = getTokenFromHeaders(request);
-    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
 
     const body = await request.json().catch(() => null);
     if (!body) return NextResponse.json({ error: 'Request body must be valid JSON' }, { status: 400, headers: corsHeaders() });
 
     const type = normType(body.type);
-    if (!type) return NextResponse.json({ error: 'type must be one of: grades, employmentTypes, customFields, exitReasons' }, { status: 400, headers: corsHeaders() });
+    if (!type) return NextResponse.json({ error: 'type must be one of: grades, employmentTypes, customFields, exitReasons, costCenters, subDepartments, employeeSubTypes, contractors, roles, banks, countries, currencies' }, { status: 400, headers: corsHeaders() });
     if (!body.name || typeof body.name !== 'string') return NextResponse.json({ error: 'name is required' }, { status: 400, headers: corsHeaders() });
 
-    const companyId = await resolveCompanyId(request);
     await ensureTable(db);
+    const scope = await resolveScope(request, db, decoded);
+
+    // BUG_552 — Probation is an employee status (Probation module), not an
+    // employment type; sub types such as Permanent / Trainee go under Employee
+    // Sub Types.
+    if (type === 'employment_type' && String(body.name).trim().toLowerCase() === 'probation') {
+      return NextResponse.json(
+        { error: 'Probation is an employee status, not an employment type. Track it from Probation Management; add employment types such as Full-time, Part-time, Contract or Intern.' , code: 'PROBATION_IS_STATUS' },
+        { status: 400, headers: corsHeaders() },
+      );
+    }
+
+    // Company scope of the new row: explicit companyId, else the caller's
+    // selected / own company. Non-admins cannot write into another company.
+    let companyId: string | null = null;
+    if (scope.isAdmin && typeof body.companyId === 'string' && body.companyId) companyId = body.companyId;
+    if (!companyId) companyId = scope.companyId;
+    if (scope.shared && scope.tenantCompanyIds !== null && companyId && !scope.tenantCompanyIds.includes(companyId)) {
+      return NextResponse.json({ error: 'Forbidden: company does not belong to your tenant' }, { status: 403, headers: corsHeaders() });
+    }
+
+    // BUG_546 — server-issued unique ID when the client sends none or a taken one
+    let code = body.code != null && body.code !== '' ? String(body.code).trim() : '';
+    if (code) {
+      const taken = await db.employeeMasterItem.findFirst({ where: { ...listWhere(type, scope), code }, select: { id: true } });
+      if (taken) code = '';
+    }
+    if (!code) code = await nextCodeFor(db, type, scope).catch(() => body.name.trim().substring(0, 3).toUpperCase());
+
+    // BUG_547 — parent Employee Type for sub types: accept employeeType(_id)
+    // (name / code / row id) in addition to `extra` sent by the generic page.
+    let extra = body.extra ?? null;
+    if (type === 'employee_sub_type' && !extra) {
+      const parent = String(body.employeeType || body.employeeTypeId || '').trim();
+      if (parent) {
+        const parentRow = await db.employeeMasterItem.findFirst({
+          where: { id: parent, type: 'employment_type' }, select: { id: true, name: true, code: true },
+        }).catch(() => null);
+        extra = parentRow?.name || parent;
+      }
+    }
 
     const last = await db.employeeMasterItem.findFirst({
-      where: { type, companyId },
+      where: listWhere(type, scope),
       orderBy: { sortOrder: 'desc' },
       select: { sortOrder: true },
     });
@@ -336,8 +547,8 @@ export async function POST(request: Request) {
       data: {
         type, companyId,
         name: body.name.trim(),
-        code: body.code ? String(body.code).trim() : body.name.trim().substring(0, 3).toUpperCase(),
-        extra: body.extra ?? null,
+        code,
+        extra: extra ?? null,
         section: body.section ?? (type === 'custom_field' ? 'Personal' : null),
         options: body.options ?? null,
         mandatory: !!body.mandatory,
@@ -348,7 +559,7 @@ export async function POST(request: Request) {
       },
     });
 
-    return NextResponse.json({ item }, { status: 201, headers: corsHeaders() });
+    return NextResponse.json({ item, code }, { status: 201, headers: corsHeaders() });
   } catch (error) {
     console.error('[EmployeeMasters POST] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -357,33 +568,40 @@ export async function POST(request: Request) {
 
 /**
  * PUT /api/employee-masters
- * Body: { id, name?, code?, extra?, section?, options?, mandatory?, status? }
+ * Body: { id, name?, code?, extra?, section?, options?, mandatory?, status?, employeeType? }
  */
 export async function PUT(request: Request) {
   const db = await getDb(request);
   try {
     const token = getTokenFromHeaders(request);
-    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
 
     const body = await request.json().catch(() => null);
     if (!body?.id) return NextResponse.json({ error: 'id is required' }, { status: 400, headers: corsHeaders() });
 
     await ensureTable(db);
+    const scope = await resolveScope(request, db, decoded);
 
     const existing = await db.employeeMasterItem.findUnique({ where: { id: body.id } });
     if (!existing) return NextResponse.json({ error: 'Item not found' }, { status: 404, headers: corsHeaders() });
 
-    // Scope guard: a company-scoped caller cannot touch other companies' rows
-    const companyId = await resolveCompanyId(request);
-    if (companyId && existing.companyId && existing.companyId !== companyId) {
-      return NextResponse.json({ error: 'Forbidden: item belongs to another company' }, { status: 403, headers: corsHeaders() });
+    // Scope guard (BUG_545): tenant-wide rows and own-company rows only
+    if (!canTouch(existing, scope)) {
+      return NextResponse.json({ error: 'Forbidden: item belongs to another company or tenant' }, { status: 403, headers: corsHeaders() });
+    }
+
+    if (existing.type === 'employment_type' && body.name != null && String(body.name).trim().toLowerCase() === 'probation') {
+      return NextResponse.json({ error: 'Probation is an employee status, not an employment type.' , code: 'PROBATION_IS_STATUS' }, { status: 400, headers: corsHeaders() });
     }
 
     const data: any = {};
     if (body.name != null) data.name = String(body.name).trim();
-    if (body.code != null) data.code = String(body.code).trim();
+    if (body.code != null && String(body.code).trim()) data.code = String(body.code).trim();
     if (body.extra != null) data.extra = body.extra;
     if (body.section != null) data.section = body.section;
     if (body.options != null) data.options = body.options;
@@ -392,6 +610,18 @@ export async function PUT(request: Request) {
     if (body.description != null) data.description = body.description;
     if (body.status != null) data.status = body.status;
     if (body.sortOrder != null) data.sortOrder = body.sortOrder;
+    // BUG_547 — re-parent a sub type under another Employee Type
+    if (existing.type === 'employee_sub_type' && body.employeeType != null && body.extra == null) {
+      const parent = String(body.employeeType || '').trim();
+      if (parent) {
+        const parentRow = await db.employeeMasterItem.findFirst({
+          where: { id: parent, type: 'employment_type' }, select: { id: true, name: true },
+        }).catch(() => null);
+        data.extra = parentRow?.name || parent;
+      } else {
+        data.extra = null;
+      }
+    }
 
     const item = await db.employeeMasterItem.update({ where: { id: body.id }, data });
     return NextResponse.json({ item }, { headers: corsHeaders() });
@@ -403,26 +633,40 @@ export async function PUT(request: Request) {
 
 /**
  * DELETE /api/employee-masters?id=xxx
+ * Rows in use by employees cannot be deleted (409) — the page has always
+ * promised this; now the API enforces it.
  */
 export async function DELETE(request: Request) {
   const db = await getDb(request);
   try {
     const token = getTokenFromHeaders(request);
-    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
 
     const id = new URL(request.url).searchParams.get('id');
     if (!id) return NextResponse.json({ error: 'id is required' }, { status: 400, headers: corsHeaders() });
 
     await ensureTable(db);
+    const scope = await resolveScope(request, db, decoded);
 
     const existing = await db.employeeMasterItem.findUnique({ where: { id } });
     if (!existing) return NextResponse.json({ error: 'Item not found' }, { status: 404, headers: corsHeaders() });
 
-    const companyId = await resolveCompanyId(request);
-    if (companyId && existing.companyId && existing.companyId !== companyId) {
-      return NextResponse.json({ error: 'Forbidden: item belongs to another company' }, { status: 403, headers: corsHeaders() });
+    if (!canTouch(existing, scope)) {
+      return NextResponse.json({ error: 'Forbidden: item belongs to another company or tenant' }, { status: 403, headers: corsHeaders() });
+    }
+
+    const counts = await usageCounts(db, existing.type);
+    const used = counts[existing.name] ?? counts[existing.code] ?? 0;
+    if (used > 0) {
+      return NextResponse.json(
+        { error: `Cannot delete "${existing.name}": it is used by ${used} employee record(s). Mark it inactive instead.`, code: 'IN_USE', used },
+        { status: 409, headers: corsHeaders() },
+      );
     }
 
     await db.employeeMasterItem.delete({ where: { id } });
