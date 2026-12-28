@@ -2,12 +2,32 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Table, EmpCell, SearchBox, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
+  Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Table, SearchBox, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
 function fmtName(e: any): string {
   return e.name || `${e.firstName || ''} ${e.lastName || ''}`.trim() || '—';
+}
+
+/* BUG_536 — manager cell: PUBLIC Employee ID (TECH-055) under the name, then
+ * designation and branch, so two managers with the same name ("Amrutha S")
+ * stay distinguishable. Never falls back to the internal row cuid (e.id). */
+function MgrCell({ e }: { e: any }) {
+  const id = e.employeeId || '';
+  return (
+    <div className="row g10">
+      <Avatar name={e.name} />
+      <div>
+        <div className="strong">{e.name}</div>
+        <div className="muted xs">
+          {id ? <span className="mono xs">{id}</span> : <span className="muted">No employee ID</span>}
+          {e.desig && e.desig !== '—' ? ` · ${e.desig}` : ''}
+          {e.branch && e.branch !== '—' ? ` · ${e.branch}` : ''}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export default function ManagementListPage() {
@@ -70,9 +90,27 @@ export default function ManagementListPage() {
       base = base.filter(e => {
         const nm = fmtName(e).toLowerCase();
         return nm.includes(q) || (e.employeeId || '').toLowerCase().includes(q) ||
-          (e.department?.name || '').toLowerCase().includes(q);
+          (e.department?.name || '').toLowerCase().includes(q) ||
+          (e.designation?.title || '').toLowerCase().includes(q) || (e.branch?.name || '').toLowerCase().includes(q);
       });
     }
+    // BUG_537 — Total span = the manager's whole downstream chain (BFS over
+    // reportingManagerId), not just the direct reports.
+    const reportsTo = new Map<string, string[]>();
+    current.forEach(e => { if (e.reportingManagerId) reportsTo.set(e.reportingManagerId, [...(reportsTo.get(e.reportingManagerId) || []), e.id]); });
+    const spanOf = (rootId: string): number => {
+      const seen = new Set<string>([rootId]);
+      const queue = [...(reportsTo.get(rootId) || [])];
+      let n = 0;
+      while (queue.length) {
+        const id = queue.shift()!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        n += 1;
+        for (const child of (reportsTo.get(id) || [])) if (!seen.has(child)) queue.push(child);
+      }
+      return n;
+    };
     return base.map(e => {
       const reports = current.filter(x => x.reportingManagerId === e.id);
       const mgrName = e.reportingManager ? fmtName(e.reportingManager) : '';
@@ -80,8 +118,7 @@ export default function ManagementListPage() {
       return {
         id: e.id,
         name: fmtName(e),
-        // BUG_536 — EmpCell renders the PUBLIC employee ID (TECH-055), never
-        // the internal cuid, so same-name managers stay distinguishable.
+        // BUG_536 — public employee ID (TECH-055), never the internal cuid.
         employeeId: e.employeeId || e.employeeCode || '',
         desig: e.designation?.title || e.designation || '—',
         dept: e.department?.name || e.department || '—',
@@ -91,6 +128,7 @@ export default function ManagementListPage() {
         mgr: mgrName ? `${mgrName}${mgrCode ? ` (${mgrCode})` : ''}` : '—',
         reports: reports.length,
         reportees: reports.slice(0, 4).map(r => fmtName(r)),
+        totalSpan: spanOf(e.id),
       };
     });
   }, [all, search, deptFilter, branchFilter, levelFilter]);
@@ -147,7 +185,7 @@ export default function ManagementListPage() {
           </div>
         ) : (
           <Table cols={[
-            { k: 'n', h: 'Manager', r: (e: any) => <EmpCell e={e} /> },
+            { k: 'n', h: 'Manager', r: (e: any) => <MgrCell e={e} /> },
             { k: 'dept', h: 'Department' },
             { k: 'level', h: 'Level', r: (e: any) => <Badge tone="purple">{e.level}</Badge> },
             { k: 'reports', h: 'Direct Reports', r: (e: any) => (
@@ -161,7 +199,7 @@ export default function ManagementListPage() {
                 <span className="muted xs ml4">{e.reports}</span>
               </div>
            ) },
-            { k: 'span', h: 'Total Span', r: (e: any) => <b>{e.reports}</b> },
+            { k: 'span', h: 'Total Span', r: (e: any) => <b title="Direct + indirect reports">{e.totalSpan}</b> },
             { k: 'mgr', h: 'Reports To' },
             { k: 'branch', h: 'Branch' },
             { k: 'x', h: '', align: 'right', r: (e: any) => (

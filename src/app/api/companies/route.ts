@@ -24,6 +24,19 @@ async function requireAuth(req: NextRequest) {
   return decoded;
 }
 
+/**
+ * BUG_545 — tenant id for a write. Tenant users stay on their own tenant;
+ * a Super Admin carries the SELECTED tenant (?tenantId= or body.tenantId) so
+ * the company is updated / deleted in the same tenant DB the list reads.
+ */
+function writeTenantId(req: NextRequest, role: string, callerTenantId: string, body?: { tenantId?: unknown }): string {
+  if (role !== 'super_admin') return callerTenantId;
+  const q = new URL(req.url).searchParams.get('tenantId');
+  if (q) return q;
+  if (body && typeof body.tenantId === 'string' && body.tenantId) return body.tenantId;
+  return callerTenantId;
+}
+
 // GET /api/companies — List companies
 export async function GET(req: NextRequest) {
   const db = await getDb(req);
@@ -494,6 +507,8 @@ export async function PUT(req: NextRequest) {
     // DateTime extension fields arrive as ISO strings from the UI — Prisma
     // needs real Date objects, and empty strings must become null.
     const updateData: Record<string, unknown> = { ...updateDataRaw };
+    delete updateData.tenantId;
+    delete updateData.companyGroupId;
     for (const df of ['establishmentDate', 'pfFromDate', 'pfToDate']) {
       if (updateData[df] !== undefined) {
         const v = updateData[df];
@@ -506,8 +521,9 @@ export async function PUT(req: NextRequest) {
       if (typeof updateData[sf] === 'string' && updateData[sf]) updateData[sf] = String(updateData[sf]).toUpperCase();
     }
 
-    // FIX: Use tenant-specific DB for company lookup/update
-    const updateDb = callerTenantId ? await getDbForTenantById(callerTenantId) : db;
+    // FIX: Use tenant-specific DB for company lookup/update (BUG_545: Super Admin carries the selected tenant)
+    const putTenantId = writeTenantId(req, role, callerTenantId, body);
+    const updateDb = putTenantId ? await getDbForTenantById(putTenantId) : db;
 
     const existing = await updateDb.company.findUnique({
       where: { id },
@@ -592,8 +608,9 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: 'Company ID is required' }, { status: 400, headers: corsHeaders() });
     }
 
-    // FIX: Use tenant-specific DB for company lookup/delete
-    const deleteDb = callerTenantId ? await getDbForTenantById(callerTenantId) : db;
+    // FIX: Use tenant-specific DB for company lookup/delete (BUG_545: Super Admin carries the selected tenant)
+    const delTenantId = writeTenantId(req, role, callerTenantId);
+    const deleteDb = delTenantId ? await getDbForTenantById(delTenantId) : db;
 
     const existing = await deleteDb.company.findUnique({
       where: { id },

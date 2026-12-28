@@ -24,6 +24,18 @@ async function requireAuth(req: NextRequest) {
   return decoded;
 }
 
+/**
+ * BUG_545 — tenant id for a write: a Super Admin carries the SELECTED tenant
+ * (?tenantId= or body.tenantId); tenant users stay on their own tenant.
+ */
+function scopedTenantIdFor(req: NextRequest, role: string, callerTenantId: string, body?: { tenantId?: unknown }): string | null {
+  if (role !== 'super_admin') return callerTenantId || null;
+  const q = new URL(req.url).searchParams.get('tenantId');
+  if (q) return q;
+  if (body && typeof body.tenantId === 'string' && body.tenantId) return body.tenantId;
+  return callerTenantId || null;
+}
+
 // ─── Belt-and-suspenders schema safety (per-process, cached) ───
 // The build-time tenant-schema-sync.js creates the Plant table + Branch
 // extension columns on every tenant DB. This helper re-asserts them on the
@@ -267,7 +279,9 @@ export async function PUT(req: NextRequest) {
     const body = await req.json();
     if (!body.id) return NextResponse.json({ error: 'Plant ID is required' }, { status: 400, headers: corsHeaders() });
 
-    const updateDb = callerTenantId ? await getDbForTenantById(callerTenantId) : db;
+    // BUG_545 — Super Admin carries the selected tenant
+    const scopedTenantId = scopedTenantIdFor(req, role, callerTenantId, body);
+    const updateDb = scopedTenantId ? await getDbForTenantById(scopedTenantId) : db;
     await ensurePlantSchema(updateDb);
 
     const existing = await updateDb.plant.findUnique({
@@ -320,7 +334,9 @@ export async function DELETE(req: NextRequest) {
     const id = new URL(req.url).searchParams.get('id');
     if (!id) return NextResponse.json({ error: 'Plant ID is required' }, { status: 400, headers: corsHeaders() });
 
-    const deleteDb = callerTenantId ? await getDbForTenantById(callerTenantId) : db;
+    // BUG_545 — Super Admin carries the selected tenant
+    const scopedTenantId = scopedTenantIdFor(req, role, callerTenantId);
+    const deleteDb = scopedTenantId ? await getDbForTenantById(scopedTenantId) : db;
     await ensurePlantSchema(deleteDb);
 
     const existing = await deleteDb.plant.findUnique({
