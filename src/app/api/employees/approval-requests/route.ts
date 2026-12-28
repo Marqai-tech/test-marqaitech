@@ -261,8 +261,11 @@ async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequest
         steps,
       }));
     }
+    /* BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn reference */
+    const termRowNos = new Map<string, string>();
+    for (const r of rows) { if (r.requestNo) termRowNos.set(String(r.id), String(r.requestNo)); }
     const nos = await refRequestNos(db as any, tenantId, 'termination', list.map((q) => q.refId));
-    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+    for (const q of list) out.push({ ...q, requestNo: termRowNos.get(q.refId) || nos.get(q.refId) || '' });
   } catch (e) { console.error('approval-requests history (termination):', e); }
 
   // ── Resignation ── approvalTiers snapshot + approvalHistory (approve/reject)
@@ -294,8 +297,11 @@ async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequest
         steps,
       }));
     }
+    /* BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn reference */
+    const resRowNos = new Map<string, string>();
+    for (const r of rows) { if (r.requestNo) resRowNos.set(String(r.id), String(r.requestNo)); }
     const nos = await refRequestNos(db as any, tenantId, 'resignation', list.map((q) => q.refId));
-    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+    for (const q of list) out.push({ ...q, requestNo: resRowNos.get(q.refId) || nos.get(q.refId) || '' });
   } catch (e) { console.error('approval-requests history (resignation):', e); }
 
   // ── Probation (PerformanceReview) ── tiers + tierDecisions in comments JSON
@@ -526,7 +532,9 @@ async function decideEngineRequest(
   if (!result.ok || !result.request) {
     return { ok: false, status: 409, error: result.error || 'Decision failed' };
   }
-  await enrichRequests(db, [result.request]);
+  /* BUG_312 — lean decide path: the engine has committed the step + status;
+     skip the enrichment lookups (subject / requester / decider names) so the
+     response returns quickly. The inbox / history re-enrich on load. */
   return { ok: true, status: 200, request: result.request };
 }
 

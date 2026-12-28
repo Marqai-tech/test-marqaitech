@@ -343,7 +343,11 @@ export async function GET(req: NextRequest) {
     payload.terminations = await (async () => {
       if (!isStatic('termination') && !isManager('termination') && !scopes.override) return [];
       try {
-        const sql = `SELECT r.*, ${nameCols} FROM "Termination" r ${empJoin}
+        const sql = `SELECT r.*, ${nameCols}, d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName"
+          FROM "Termination" r ${empJoin}
+          LEFT JOIN "Department" d ON d."id" = e."departmentId"
+          LEFT JOIN "Designation" des ON des."id" = e."designationId"
+          LEFT JOIN "User" su ON su."id" = r."submittedById"
           WHERE ${queueCondition('termination', `'pending'`)}
              OR ${completedCondition(`'approved','rejected','completed','processing'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
@@ -353,7 +357,15 @@ export async function GET(req: NextRequest) {
           const pending = r.status === 'pending';
           if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
           const idx0 = currentTierOf(r.approvalHistory);
-          const tiers = parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : (r.status === 'pending' ? await activeTiers(db, auth.tenantId, 'termination') : []);
+          /* BUG_311 — a PENDING request follows the CURRENT configured chain
+             (the decide gate resolves against it), so the panel shows every
+             level of the live workflow instead of a stale 1-tier snapshot. */
+          const snapshotTiers = parseTiers(r.approvalTiers);
+          let tiers = snapshotTiers;
+          if (pending) {
+            const cfgTiers = await activeTiers(db, auth.tenantId, 'termination');
+            tiers = cfgTiers.length >= snapshotTiers.length ? cfgTiers : snapshotTiers;
+          }
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
           if (pending && tiers.length) {
@@ -362,13 +374,26 @@ export async function GET(req: NextRequest) {
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
           }
           if (bucket === 'hide') continue;
+          /* BUG_311 — per-level chain status: recorded approvals + the rejection
+             level (waiting / pending / approved / rejected), not just the count */
+          const histEntries = jsonbArray(r.approvalHistory) as HistoryEntry[];
+          const decidedStatuses: string[] = tiers.map((_, i) => {
+            const hit = histEntries.find((h) => ['approved', 'approve'].includes(String(h?.action || '')) && (Number((h as Record<string, unknown>)?.tier) === i || Number((h as Record<string, unknown>)?.tier) === i + 1));
+            return hit ? 'approved' : '';
+          });
+          if (String(r.status) === 'rejected' && tiers.length) decidedStatuses[Math.min(idx0, tiers.length - 1)] = 'rejected';
           out.push({
             ...r,
             employeeName: `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
             employeeCode: r.empCode || '—',
+            // BUG_311 — department / designation / raised-by name for the detail panel
+            department: r.deptName || '—',
+            designation: r.desgTitle || '—',
+            submittedBy: r.submittedByName || null,
             currentTierIndex: tierIdx,
-            chain: tiers.length ? buildChain(tiers, tierIdx) : undefined,
-            requestNo: null,
+            chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses) : undefined,
+            // BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn ref
+            requestNo: r.requestNo || null,
             _bucket: bucket,
           });
         }
@@ -380,7 +405,11 @@ export async function GET(req: NextRequest) {
     payload.resignations = await (async () => {
       if (!isStatic('resignation') && !isManager('resignation') && !scopes.override) return [];
       try {
-        const sql = `SELECT r.*, ${nameCols} FROM "Resignation" r ${empJoin}
+        const sql = `SELECT r.*, ${nameCols}, d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName"
+          FROM "Resignation" r ${empJoin}
+          LEFT JOIN "Department" d ON d."id" = e."departmentId"
+          LEFT JOIN "Designation" des ON des."id" = e."designationId"
+          LEFT JOIN "User" su ON su."id" = r."submittedById"
           WHERE ${queueCondition('resignation', `'pending','pending_approval'`)}
              OR ${completedCondition(`'approved','rejected','cancelled'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
@@ -390,7 +419,13 @@ export async function GET(req: NextRequest) {
           const pending = PENDING_STATUSES.includes(String(r.status));
           if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
           const idx0 = currentTierOf(r.approvalHistory);
-          const tiers = parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : (pending ? await activeTiers(db, auth.tenantId, 'resignation') : []);
+          /* BUG_311 — pending resignations follow the live configured chain too */
+          const resSnapshot = parseTiers(r.approvalTiers);
+          let tiers = resSnapshot;
+          if (pending) {
+            const cfgTiers = await activeTiers(db, auth.tenantId, 'resignation');
+            tiers = cfgTiers.length >= resSnapshot.length ? cfgTiers : resSnapshot;
+          }
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
           if (pending && tiers.length) {
@@ -399,13 +434,26 @@ export async function GET(req: NextRequest) {
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
           }
           if (bucket === 'hide') continue;
+          /* BUG_311 — per-level chain status (waiting / pending / approved / rejected);
+             resignation history entries use action 'approve' / 'reject' with actorId */
+          const resHist = jsonbArray(r.approvalHistory) as HistoryEntry[];
+          const resDecided: string[] = tiers.map((_, i) => {
+            const hit = resHist.find((h) => ['approved', 'approve'].includes(String(h?.action || '')) && (Number((h as Record<string, unknown>)?.tier) === i || Number((h as Record<string, unknown>)?.tier) === i + 1));
+            return hit ? 'approved' : '';
+          });
+          if (String(r.status) === 'rejected' && tiers.length) resDecided[Math.min(idx0, tiers.length - 1)] = 'rejected';
           out.push({
             ...r,
             employeeName: r.employeeName || `${r.empFirstName || ''} ${r.empLastName || ''}`.trim() || 'Unknown',
             employeeCode: r.employeeCode || r.empCode || '—',
+            // BUG_311 — department / designation / raised-by name for the detail panel
+            department: r.deptName || r.department || '—',
+            designation: r.desgTitle || r.designation || '—',
+            submittedBy: r.submittedByName || null,
             currentTierIndex: tierIdx,
-            chain: tiers.length ? buildChain(tiers, tierIdx) : undefined,
-            requestNo: null,
+            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided) : undefined,
+            // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
+            requestNo: r.requestNo || null,
             _bucket: bucket,
           });
         }
@@ -705,9 +753,11 @@ export async function POST(req: NextRequest) {
     if (!result.ok || !result.request) {
       return NextResponse.json({ ok: false, error: result.error || 'Decision failed' }, { status: 409, headers: corsHeaders() });
     }
-    const enriched: ApprovalRequestInfo[] = [result.request];
-    await enrichEngineRequests(db, enriched);
-    const r = enriched[0];
+    /* BUG_312 — lean decide path: the row update + status are committed by the
+       engine above; the response only needs the raw request shape (status,
+       currentLevel, totalLevels, requestNo). The per-request enrichment
+       (subject / name lookups) is skipped here — the inbox reloads anyway. */
+    const r = result.request;
     const message = r.status === 'in_progress'
       ? `Request ${r.requestNo} approved — moved to level ${r.currentLevel} of ${r.totalLevels}`
       : r.status === 'rejected'

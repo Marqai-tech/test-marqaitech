@@ -25,6 +25,24 @@ import {
 } from '@/lib/notice-period';
 import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+/* BUG_310 — readable running request numbers per tenant (RES-001 …); NUMBERING ONLY */
+import { nextRequestNumber } from '@/lib/request-numbering';
+
+/**
+ * BUG_310 — lazily give legacy resignation rows a readable RES-nnn: every row
+ * with a NULL requestNo draws the next number, oldest first, so the running
+ * numbers follow submission order. The column is additive (runtime DDL).
+ */
+async function backfillResignationRequestNos(db: { $executeRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown>; $queryRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown> }, tenantId: string): Promise<void> {
+  try {
+    await db.$executeRawUnsafe(`ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`);
+    const missing = (await db.$queryRawUnsafe(`SELECT "id" FROM "Resignation" WHERE "requestNo" IS NULL ORDER BY "createdAt" ASC LIMIT 200`) as Array<{ id: string }>) || [];
+    for (const row of missing) {
+      const requestNo = await nextRequestNumber(db, tenantId || null, 'resignation');
+      await db.$executeRawUnsafe(`UPDATE "Resignation" SET "requestNo"=$1 WHERE "id"=$2 AND "requestNo" IS NULL`, requestNo, String(row.id));
+    }
+  } catch { /* numbering stays unassigned — the UI falls back to the record id */ }
+}
 
 /** Structural DB shape expected by getEmpModuleRules (no `any` casts). */
 type EmpRulesDb = Parameters<typeof getEmpModuleRules>[0];
@@ -171,6 +189,8 @@ export async function GET(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalPhone" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "attachmentName" TEXT`,
+        /* BUG_310 — readable display number (RES-nnn); the cuid-style id stays the DB key */
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`,
         // BUG_486 / BUG_513 / BUG_541 / BUG_542 — additive columns (shared list)
         ...RESIGNATION_SYNC_STATEMENTS,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
@@ -180,6 +200,9 @@ export async function GET(request: Request) {
         try { await db.$executeRawUnsafe(sql); } catch { /* already exists */ }
       }
     } catch { /* non-fatal */ }
+
+    // BUG_310 — legacy rows get their RES-nnn on first list/tracker read (oldest first)
+    await backfillResignationRequestNos(db, tenantId);
 
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '20');
@@ -307,6 +330,7 @@ export async function GET(request: Request) {
       personalEmail: string | null;
       personalPhone: string | null;
       attachmentName: string | null;
+      requestNo: string | null;
       createdAt: string;
       updatedAt: string;
     }
@@ -445,6 +469,8 @@ export async function GET(request: Request) {
         personalEmail: r.personalEmail || null,
         personalPhone: r.personalPhone || null,
         attachmentName: r.attachmentName || null,
+        // BUG_310 — readable RES-nnn reference (the cuid id stays the DB key)
+        requestNo: r.requestNo || null,
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
       };
@@ -687,6 +713,8 @@ export async function POST(request: Request) {
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalEmail" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "personalPhone" TEXT`,
         `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "attachmentName" TEXT`,
+        /* BUG_310 — readable display number (RES-nnn); the cuid-style id stays the DB key */
+        `ALTER TABLE "Resignation" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`,
         // BUG_486 / BUG_513 / BUG_541 / BUG_542 — additive columns (shared list)
         ...RESIGNATION_SYNC_STATEMENTS,
         `CREATE INDEX IF NOT EXISTS "Resignation_employeeId_idx" ON "Resignation"("employeeId")`,
@@ -698,6 +726,8 @@ export async function POST(request: Request) {
     } catch { /* non-fatal */ }
 
     const resignationId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    /* BUG_310 — readable running number for the new resignation (RES-nnn) */
+    const resignationRequestNo = await nextRequestNumber(db, String((decoded as { tenantId?: string }).tenantId ?? '') || null, 'resignation');
     const submittedById = decoded.userId as string;
     // Function-scope bindings — the notification blocks below reference these
     // from sibling scopes (previously they were block-scoped inside the first
@@ -724,14 +754,15 @@ export async function POST(request: Request) {
     try {
       await db.$executeRawUnsafe(
         `INSERT INTO "Resignation"
-           ("id", "employeeId", "employeeName", "employeeCode", "department", "designation",
+           ("id", "requestNo", "employeeId", "employeeName", "employeeCode", "department", "designation",
             "resignationDate", "lastWorkingDate", "reasonCategory", "detailedReason",
             "noticePeriodDays", "isNoticePeriodWaived", "waiverReason",
             "handoverPlan", "pendingTasks", "status", "submittedById", "createdAt", "updatedAt",
             "surveyAnswers", "personalEmail", "personalPhone", "attachmentName", "exitChecklist", "approvalTiers", "clearanceStatus")
          VALUES
-           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, NOW(), NOW(), $17::jsonb, $18, $19, $20, $21::jsonb, $22::jsonb, 'pending')`,
+           ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'pending', $17, NOW(), NOW(), $18::jsonb, $19, $20, $21, $22::jsonb, $23::jsonb, 'pending')`,
         resignationId,
+        resignationRequestNo,
         employeeId,
         snapName,
         snapCode,
