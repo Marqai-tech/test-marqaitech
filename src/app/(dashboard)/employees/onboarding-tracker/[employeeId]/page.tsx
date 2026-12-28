@@ -102,9 +102,37 @@ function verificationVerb(action: string): string {
   }
 }
 
-// ─── Section data → readable fields (BUG_427 / BUG_470) ─────────────────────
+// ─── Section data → readable fields (BUG_427 / BUG_470 / BUG_304) ──────────
 
 type Entry = [string, unknown];
+
+/**
+ * BUG_304 — labels the shared FIELD_LABELS table (onboarding-validation.ts)
+ * does not cover yet. Rendered through localFieldLabel() so no raw camelCase
+ * key ("permTaluka", "lastCTC" → "Last C T C") ever reaches the screen.
+ */
+const LOCAL_FIELD_LABELS: Record<string, string> = {
+  permTaluka: 'Taluka', permDistrict: 'District',
+  currTaluka: 'Taluka', currDistrict: 'District',
+  lastCTC: 'Last CTC',
+  notes: 'Notes',
+  relieving: 'Relieving Letter',
+  achievements: 'Achievements',
+  photoName: 'Photo file name',
+};
+
+function localFieldLabel(k: string): string {
+  return LOCAL_FIELD_LABELS[k] || fieldLabelFor(k);
+}
+
+/**
+ * BUG_304 — echo / working keys that carry no information of their own:
+ * the re-typed account-number confirmation and the in-memory photo preview
+ * (a base64 blob — the uploaded file itself lives in the Documents section).
+ * They are never printed, so the Bank / Personal sections cannot end with a
+ * duplicated account number or a wall of base64 text.
+ */
+const SKIP_FIELD_KEYS = new Set(['confirmAccountNumber', 'photoPreview']);
 
 /** True when a value carries nothing worth printing (BUG_427 — blanks omitted). */
 function isBlank(v: unknown): boolean {
@@ -177,7 +205,7 @@ function isWide(key: string, v: unknown): boolean {
 
 /** Label inside a Permanent / Current address group — qualifier stripped. */
 function groupedAddressLabel(k: string): string {
-  return fieldLabelFor(k).replace(/^(Permanent|Present|Current)\s+/i, '');
+  return localFieldLabel(k).replace(/^(Permanent|Present|Current)\s+/i, '');
 }
 
 const PERM_PREFIX = /^perm[A-Z]/;
@@ -236,6 +264,10 @@ const LIST_ROW_LABELS: Record<string, string> = {
   resignDate: 'Resignation Date',
   isCurrent: 'Currently working here',
   reason: 'Reason for Leaving',
+  lastCTC: 'Last CTC',
+  notes: 'Notes',
+  relieving: 'Relieving Letter',
+  achievements: 'Achievements',
   degree: 'Degree',
   institute: 'Institute / University',
   university: 'University',
@@ -247,7 +279,7 @@ const LIST_ROW_LABELS: Record<string, string> = {
 };
 
 function listRowLabel(k: string): string {
-  return LIST_ROW_LABELS[k] || fieldLabelFor(k);
+  return LIST_ROW_LABELS[k] || localFieldLabel(k);
 }
 
 /** Singular heading for a list key (contacts → "Contact", dependents → "Dependent"). */
@@ -256,16 +288,18 @@ const LIST_SINGULAR: Record<string, string> = {
   dependents: 'Dependent',
   employers: 'Employer',
   education: 'Qualification',
+  educationEntries: 'Qualification',
 };
 
 /**
  * Recursively render the JSON payload stored in EmployeeProfileSection.data as
- * readable labelled fields (BUG_427 / BUG_470):
+ * readable labelled fields (BUG_427 / BUG_470 / BUG_304):
  *   • every field WITH its value, blanks omitted
  *   • booleans as Yes / No, dates as dd Mon yyyy, mobile numbers formatted
- *   • Permanent / Current address groups
+ *   • Permanent / Current address groups (incl. Taluka / District)
  *   • arrays (emergency contacts, dependents, employers, education) as
  *     numbered groups — never a bare list of labels
+ *   • echo keys (confirm account number, photo preview blob) skipped
  * `empty` is rendered when nothing of substance is left.
  */
 function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
@@ -273,7 +307,7 @@ function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
   if (Array.isArray(data)) return renderList('Item', data, empty);
 
   const entries = (Object.entries(data as Record<string, unknown>) as Entry[])
-    .filter(([, v]) => !isBlank(v));
+    .filter(([k, v]) => !SKIP_FIELD_KEYS.has(k) && !isBlank(v));
   if (entries.length === 0) return empty;
 
   // BUG_427 — group the perm*/curr* address fields under sub-headings.
@@ -310,7 +344,7 @@ function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
       if (Array.isArray(v) && v.length > 0 && v.every((item) => item && typeof item === 'object')) {
         cells.push(
           <div key={k} style={{ gridColumn: '1 / -1' }}>
-            <div className="muted xs strong" style={{ marginBottom: 6 }}>{fieldLabelFor(k)}</div>
+            <div className="muted xs strong" style={{ marginBottom: 6 }}>{localFieldLabel(k)}</div>
             {renderList(LIST_SINGULAR[k] || 'Entry', v, <span className="muted xs">None provided</span>)}
           </div>,
         );
@@ -319,14 +353,14 @@ function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         cells.push(
           <div key={k} style={{ gridColumn: '1 / -1' }}>
-            <div className="muted xs strong" style={{ marginBottom: 6 }}>{fieldLabelFor(k)}</div>
+            <div className="muted xs strong" style={{ marginBottom: 6 }}>{localFieldLabel(k)}</div>
             {renderSectionFields(v, <span className="muted xs">—</span>)}
           </div>,
         );
         continue;
       }
       cells.push(
-        <FieldCell key={k} label={fieldLabelFor(k)} value={displayValue(k, v)} wide={isWide(k, v)} />,
+        <FieldCell key={k} label={localFieldLabel(k)} value={displayValue(k, v)} wide={isWide(k, v)} />,
       );
     }
     if (cells.length > 0) {
@@ -340,7 +374,7 @@ function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
   return <div className="stack g12">{blocks}</div>;
 }
 
-/** Numbered groups for a list of objects (BUG_470 — every field with its value). */
+/** Numbered groups for a list of objects (BUG_470 / BUG_304 — every field with its value). */
 function renderList(singular: string, items: unknown[], empty: ReactNode): ReactNode {
   const filled = items.filter((item) => !isBlank(item));
   if (filled.length === 0) return empty;
@@ -348,7 +382,8 @@ function renderList(singular: string, items: unknown[], empty: ReactNode): React
     <div className="stack g8">
       {filled.map((item, i) => {
         const obj = item && typeof item === 'object' && !Array.isArray(item)
-          ? (Object.entries(item as Record<string, unknown>) as Entry[]).filter(([, v]) => !isBlank(v))
+          ? (Object.entries(item as Record<string, unknown>) as Entry[])
+              .filter(([k, v]) => !SKIP_FIELD_KEYS.has(k) && !isBlank(v))
           : [];
         if (obj.length === 0) {
           return (
