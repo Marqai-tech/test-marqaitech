@@ -2326,9 +2326,12 @@ function FamilyFields({ data, set, errors = {} }: { data: Record<string, any>; s
               <input className={`obw-inp ${errors[`d${i}-occupation`] ? 'err' : ''}`} placeholder="e.g. Retired, Teacher, Student" value={m.occupation || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, occupation: e.target.value } : x))} />
               {errors[`d${i}-occupation`] && <span className="obw-err">{errors[`d${i}-occupation`]}</span>}
             </div>
-            <div className="obw-f"><label>Date of Birth</label>
-              <input className="obw-inp" type="date" value={m.dob || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} />
-              <span className="obw-hint">Optional</span>
+            {/* BUG_307 — Date of Birth is REQUIRED for every dependent (the
+                server mirrors this in validateSectionData) and the inline
+                error is shown under the field like the other row errors. */}
+            <div className="obw-f"><label>Date of Birth<span className="req">*</span></label>
+              <input className={`obw-inp ${errors[`d${i}-dob`] ? 'err' : ''}`} type="date" value={m.dob || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} />
+              {errors[`d${i}-dob`] && <span className="obw-err">{errors[`d${i}-dob`]}</span>}
             </div>
             <div className="obw-f" style={{ gridColumn: '1/-1' }}><label>Major illness</label>
               <textarea className="obw-inp" style={{ minHeight: 56 }} placeholder="Leave blank if none" value={m.illness || ''} onChange={e => upd(members.map((x, j) => j === i ? { ...x, illness: e.target.value } : x))} />

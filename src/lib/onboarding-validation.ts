@@ -326,6 +326,26 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'Ju
 const INSTITUTION_RE = /^[A-Za-z][A-Za-z0-9\s.,'’()&\-/]{1,}$/;
 const isInstitutionName = (v: unknown): boolean => INSTITUTION_RE.test(String(v ?? '').trim());
 
+/**
+ * BUG_307 — dependant name rule: minimum 2 characters, letters / spaces /
+ * dots / hyphens only ('Rao', 'S.K. Rao' and 'Anne-Marie' pass; '' and 'R' do
+ * not). Mirrors the institution rule's intent, tuned for people's names.
+ */
+const PERSON_NAME_RE = /^[A-Za-z][A-Za-z\s.'\-]{1,}$/;
+const isPersonName = (v: unknown): boolean => PERSON_NAME_RE.test(String(v ?? '').trim());
+
+/**
+ * BUG_307 — relations with an unambiguous gender (keys lowercase, values the
+ * wizard's Gender options lowercased). The Relation dropdown feeds
+ * Father / Mother / Son / Daughter / Brother / Sister and HR-seeded rows may
+ * carry Wife / Husband. Spouse and Other are gender-neutral and are NOT
+ * checked, so a legitimate entry is never blocked.
+ */
+const RELATION_GENDER: Record<string, 'male' | 'female'> = {
+  father: 'male', husband: 'male', son: 'male', brother: 'male',
+  mother: 'female', wife: 'female', daughter: 'female', sister: 'female',
+};
+
 export function validateSectionData(
   sectionKey: string,
   data: Record<string, any>,
@@ -446,9 +466,33 @@ export function validateSectionData(
       (Array.isArray(data.dependents) ? data.dependents : []).forEach((d: any, i: number) => {
         if (!filledRow(d)) return;
         req(`d${i}-name`, d.name);
+        // BUG_307 — sensible name rule: min 2 characters, letters / spaces /
+        // dots / hyphens only.
+        if (d.name && !isPersonName(d.name)) {
+          e[`d${i}-name`] = 'Enter a valid name (at least 2 characters — letters, spaces, dots and hyphens only)';
+        }
         req(`d${i}-gender`, d.gender);
         req(`d${i}-relation`, d.relation);
+        // BUG_307 — relationship must match gender (Mother/Wife = Female,
+        // Father/Husband = Male; Son/Daughter/Brother/Sister likewise). The
+        // error lands on the relation field so the wizard shows it inline
+        // next to the Relationship dropdown.
+        if (d.gender && d.relation) {
+          const expected = RELATION_GENDER[String(d.relation).trim().toLowerCase()];
+          if (expected && String(d.gender).trim().toLowerCase() !== expected) {
+            e[`d${i}-relation`] = 'Relationship and gender do not match';
+          }
+        }
         req(`d${i}-occupation`, d.occupation);
+        // BUG_307 — Date of Birth is REQUIRED for every dependent. Company
+        // Settings carries no per-section mandatory-field config for the
+        // wizard's family step (settings-config has no such key), so it is
+        // always mandatory, and a future date is rejected as well.
+        req(`d${i}-dob`, d.dob, 'Date of Birth is required for each dependent');
+        if (d.dob) {
+          const ddob = parseYmd(d.dob);
+          if (ddob && ddob > new Date()) e[`d${i}-dob`] = 'Date of Birth cannot be in the future';
+        }
       });
       break;
     }
