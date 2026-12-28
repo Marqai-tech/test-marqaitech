@@ -57,7 +57,9 @@ import {
 import { useAuthStore } from '@/store/authStore';
 // BUG_317/316 — move rules shared with the Transfer screen (higher-level
 // designations only for promotions; active employees only in the picker).
-import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/employee-promotion';
+// Imports the dependency-free client-safe module (employee-promotion pulls the
+// server leave/email stack and cannot reach a client bundle).
+import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfer-move-rules';
 // BUG_318 — CTC helpers: default salary structure + honest ₹ formatting.
 import { defaultComponentsFromCtc, formatInrCtc, type CompensationComponent } from '@/lib/employee-compensation';
 import '../emp-styles.css';

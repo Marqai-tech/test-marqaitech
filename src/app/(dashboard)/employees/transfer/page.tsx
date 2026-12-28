@@ -7,7 +7,7 @@ import {
   Section, Radio, Check, Timeline, Modal, toast, getAuthHeaders, apiUrl, useCompanyOptions,
   useCompanyOptionsWithIds, useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
-import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfer-policies';
+import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfer-move-rules';
 import '../emp-styles.css';
 
 // BUG_521 — 'Inter-company' removed (single company per tenant now).
