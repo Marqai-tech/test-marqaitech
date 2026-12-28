@@ -3,8 +3,8 @@ import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Badge, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
-  Section, Timeline, Modal, Status, toast, getAuthHeaders, apiUrl,
-  useEmployeeOptions, useEmployeeMasters,
+  Section, Timeline, Modal, Status, SearchBox, toast, getAuthHeaders, apiUrl,
+  useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
 
@@ -35,6 +35,7 @@ interface ChecklistItem {
 }
 interface TerminationRow {
   id: string;
+  requestNo?: string | null;
   employeeId: string;
   employeeName: string;
   employeeCode: string;
@@ -47,9 +48,20 @@ interface TerminationRow {
   rejectionReason?: string | null;
   settlementStatus?: string | null;
   clearanceStatus?: string | null;
+  attachmentName?: string | null;
   approvalHistory?: TermApprovalEntry[] | null;
   approvalTiers?: TermTier[] | null;
   exitChecklist?: ChecklistItem[] | null;
+}
+
+/* BUG_314 — eligible employees for termination (server-filtered) */
+interface EligibleEmployee {
+  id: string;
+  employeeId: string;
+  name: string;
+  status: string;
+  department: string;
+  designation: string;
 }
 
 function asEntries(raw: unknown): TermApprovalEntry[] {
@@ -150,7 +162,12 @@ export default function TerminationPage() {
   const [submitting, setSubmitting] = useState(false);
   const [chainRow, setChainRow] = useState<TerminationRow | null>(null);
   const [busyItem, setBusyItem] = useState('');
-  const { empOptions, employees } = useEmployeeOptions();
+  // BUG_314 — the Select Employee list comes from the termination API's
+  // eligible-employees mode (active + joined + no open separation), NOT the
+  // raw employee directory (which mixes pending joiners, separated staff and
+  // test rows into the dropdown).
+  const [eligible, setEligible] = useState<EligibleEmployee[]>([]);
+  const [empSearch, setEmpSearch] = useState('');
   // WP-D — the termination type list comes from the exit_reason master; the
   // previous hardcoded list stays as the fallback while loading / when empty.
   const { names: exitReasonNames } = useEmployeeMasters('exit_reason');
@@ -206,6 +223,7 @@ export default function TerminationPage() {
         setItems(list.map((r) => ({
           ...(r as unknown as TerminationRow),
           id: String(r.id || ''),
+          requestNo: (r.requestNo as string | null) || null,
           employeeId: String(r.employeeId || ''),
           status: String(r.status || 'pending'),
           approvalHistory: asEntries(r.approvalHistory),
@@ -217,9 +235,26 @@ export default function TerminationPage() {
       .catch(() => setLoading(false));
   };
 
+  /* BUG_314 — eligible Select Employee options (searchable by name / ID) */
+  const loadEligible = () => {
+    fetch(apiUrl('/api/employees/termination?selectEmployees=1'), { headers: getAuthHeaders() })
+      .then((r) => r.json())
+      .then((d) => setEligible((d.employees || []) as EligibleEmployee[]))
+      .catch(() => setEligible([]));
+  };
+
   useEffect(() => {
     loadItems();
+    loadEligible();
   }, []);
+
+  const empOptions = eligible
+    .map((e) => `${e.name} · ${e.employeeId}`)
+    .filter((label) => {
+      if (!empSearch.trim()) return true;
+      const q = empSearch.toLowerCase();
+      return label.toLowerCase().includes(q);
+    });
 
   /* BUG_487 / BUG_542 — mark an exit clearance step done (owners, HR/admin and
      the reporting manager may toggle; the API enforces the rule and updates
@@ -246,11 +281,7 @@ export default function TerminationPage() {
     setBusyItem('');
   };
 
-  const selEmp = employees.find((e: Record<string, unknown>) => {
-    const name = `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim();
-    const id = String(e.employeeId || e.id || '');
-    return `${name} · ${id}` === selEmpOpt;
-  }) || null;
+  const selEmp = eligible.find((e) => `${e.name} · ${e.employeeId}` === selEmpOpt) || null;
 
   const submit = async () => {
     if (!selEmp) { toast('Please select an employee', 'red'); return; }
@@ -291,8 +322,10 @@ export default function TerminationPage() {
         setDetailedReason('');
         setChecks([false, false, false, false]);
         setEvidenceFile(null);
-        // Reload list
+        // Reload list + the eligible-employee dropdown (the chosen employee now
+        // has an open separation and must drop out — BUG_314)
         loadItems();
+        loadEligible();
       }
     } catch (e) {
       toast('Failed to submit: ' + (e instanceof Error ? e.message : 'error'), 'red');
@@ -312,12 +345,17 @@ export default function TerminationPage() {
         <Card>
           <Section title="Employee"><Grid cols={3}>
             <Field label="Select Employee" req span={2}>
-              <div className="sel">
-                <select className="inp" value={selEmpOpt} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSelEmpOpt(e.target.value)}>
-                  <option value="" disabled>Select employee</option>
-                  {empOptions.map((o: string) => <option key={o} value={o}>{o}</option>)}
-                </select>
-                <Icon name="down" size={14} />
+              {/* BUG_314 — searchable by name / ID over the eligible list */}
+              <div className="stack g8">
+                <SearchBox placeholder="Search by name or employee ID…" w={220} value={empSearch} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEmpSearch(e.target.value)} />
+                <div className="sel">
+                  <select className="inp" value={selEmpOpt} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSelEmpOpt(e.target.value)}>
+                    <option value="" disabled>Select employee</option>
+                    {empOptions.map((o: string) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                  <Icon name="down" size={14} />
+                </div>
+                {selEmp && <span className="muted xs">{selEmp.department} · {selEmp.designation}</span>}
               </div>
             </Field>
             <Field label="Current Status"><Input value={String(selEmp?.status || '—')} readOnly className="inp ro" /></Field>
@@ -432,8 +470,8 @@ export default function TerminationPage() {
                   <span className="ic-sq"><Icon name="userX" size={14} /></span>
                   <div>
                     <b>{it.employeeName || 'Unknown'}</b>
-                    {/* BUG_292 fix: formatted date + capitalised status. */}
-                    <span>{it.terminationType || 'Termination'} · {fmtDate(it.lastWorkingDate || it.terminationDate)}</span>
+                    {/* BUG_310 — the readable TERM-nnn reference, never the raw id */}
+                    <span>{it.requestNo || it.id} · {it.terminationType || 'Termination'} · {fmtDate(it.lastWorkingDate || it.terminationDate)}</span>
                   </div>
                   {/* BUG_487 — approval chain viewer per record */}
                   <div className="row g8" style={{ alignItems: 'center' }}>
@@ -454,7 +492,7 @@ export default function TerminationPage() {
         open={Boolean(chainRow)}
         onClose={() => setChainRow(null)}
         title="Approval Chain"
-        sub={chainRow ? `${chainRow.employeeName || 'Unknown'} · ${chainRow.employeeCode || ''}` : ''}
+        sub={chainRow ? `${chainRow.requestNo || chainRow.id} · ${chainRow.employeeName || 'Unknown'} · ${chainRow.employeeCode || ''}` : ''}
         w={620}
         footer={<Btn variant="primary" onClick={() => setChainRow(null)}>Close</Btn>}
       >
