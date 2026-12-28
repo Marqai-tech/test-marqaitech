@@ -22,7 +22,10 @@ export async function OPTIONS() {
 // table. The DEFAULT_REQUISITION_CONFIG mirrors these exactly:
 //   tier 1 = HR_ROLES, tier 2 = FINANCE_ROLES
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
-const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin'];
+// BUG-REC-008: 'finance' added — the tenant's Finance logins use the role
+// 'finance' (not just 'finance_admin'); without it Finance could not approve
+// or reject at the finance tier.
+const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin', 'finance'];
 
 // C-32: legacy approvalStatus values map to a "tier index" that the
 // configured chain works against. The mapping is:

@@ -38,7 +38,10 @@ async function generateRequisitionId(db: PrismaClient): Promise<string> {
 
 // Task 164: roles that can approve at each tier
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
-const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin'];
+// BUG-REC-008: 'finance' added — the tenant's Finance logins use the role
+// 'finance' (not just 'finance_admin'); without it Finance could neither see
+// the pending budget-approval list nor act on the finance tier.
+const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin', 'finance'];
 
 export async function GET(request: Request) {
   const db = await getDb(request);

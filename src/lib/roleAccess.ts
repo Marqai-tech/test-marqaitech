@@ -56,7 +56,7 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   dashboard: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'recruiter', 'it_admin'],
   employees: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee', 'it_admin'],
   company: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
-  recruitment: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'recruiter', 'recruiter_admin'],
+  recruitment: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'finance', 'recruiter', 'recruiter_admin'],
   // BRD §3.1: IT Admin (IT provisioning / asset allocation) and Finance
   // (payroll setup) are onboarding stakeholders. Their in-module visibility is
   // still narrowed by per-item roles + the self-service path allowlist, and
@@ -107,7 +107,10 @@ export const MODULE_ACCESS: Record<string, string[]> = {
   // Admin-only sub-areas (Collaboration Settings, SMTP Email Config,
   // Collaboration Reports) are restricted via per-item `roles` in navData.
   collaboration: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'employee'],
-  requisitions: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'recruiter'],
+  // BUG-REC-008 (2026-12-28): Finance must be able to open the requisition
+  // list to review/approve budgets — the tenant's finance login uses the
+  // role 'finance' (self-service BY DESIGN), so it is granted explicitly.
+  requisitions: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager', 'finance_admin', 'finance', 'recruiter'],
   offers: ['super_admin', 'tenant_admin', 'ceo', 'admin'],
   job_portal: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'manager'],
   ai_interview: ['super_admin', 'tenant_admin', 'ceo', 'admin'],

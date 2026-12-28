@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2017",
-    "lib": ["dom", "dom.iterable", "esnext"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
     "allowJs": true,
     "skipLibCheck": true,
     "strict": true,
@@ -13,7 +17,11 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
-    "paths": { "@/*": ["./src/*"] }
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    }
   },
   "include": [
     "src/app/(dashboard)/requisitions/page.tsx",
@@ -22,7 +30,11 @@
     "src/lib/db.ts",
     "src/lib/tenant-db.ts",
     "src/lib/notification-events.ts",
-    "src/lib/notification-center.ts"
+    "src/lib/notification-center.ts",
+    "src/lib/navData.tsx",
+    "src/lib/roleAccess.ts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules"
+  ]
 }

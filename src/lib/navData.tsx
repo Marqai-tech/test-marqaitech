@@ -511,7 +511,11 @@ export const navSections: NavSection[] = [
       // 2026-12: single Requisitions entry (user request — the Form/List
       // sub-tabs were duplicates of the same page; the raise-form opens from
       // the "+ Raise Requisition" button on the page itself).
-      { label: 'Requisitions', href: '/requisitions', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'recruitment' },
+      // BUG-REC-008 (2026-12-28): explicit role list — the tenant's Finance
+      // login (role 'finance', a self-service role) must see Requisitions to
+      // review/approve budgets. Items WITH `roles` bypass the self-service
+      // path allowlist, so this list is authoritative.
+      { label: 'Requisitions', href: '/requisitions', icon: <FiClipboard className="w-4 h-4" />, moduleKey: 'recruitment', roles: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'finance_admin', 'finance', 'manager', 'recruiter', 'recruiter_admin'] },
       { label: 'Post Jobs', href: '/recruitment?tab=jobs&single=jobs', icon: <FiBriefcase className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       { label: 'Find Candidates', href: '/recruitment?tab=candidates&single=candidates', icon: <FiSearch className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },
       { label: 'Interview Management', href: '/interviews', icon: <FiClock className="w-4 h-4" />, moduleKey: 'recruitment', isNew: true },

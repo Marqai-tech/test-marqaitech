@@ -56,7 +56,9 @@ interface ApprovalHistoryEntry {
 interface RecruiterOption { id: string; name: string; email: string; userId?: string | null; loginPending?: boolean }
 
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
-const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin'];
+// BUG-REC-008: 'finance' added — Finance logins (role 'finance') must see
+// the pending budget-approval list and the Approve action.
+const FINANCE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'finance_admin', 'finance'];
 const HIST_LABEL: Record<string, string> = { done: '✓ Completed', approved: '✓ Approved', pending: '⏳ Pending', rejected: '✕ Rejected', returned: '↩ Returned', submitted: '➔ Submitted', updated: '✎ Updated' };
 
 // 5 tips card (from the mock — verbatim copy, collapsible)
