@@ -1,39 +1,50 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 /**
- * Update Requests (ESS) — bug-sheet fixes HRMS_BUG_379–389.
+ * My update requests (ESS) — bug-sheet fixes HRMS_BUG_379–389, 403–414, 440–449.
  *
- *  • BUG_379/380 — Health and Statutory sections are REMOVED (they were
- *    removed from onboarding, so they are not editable here either).
- *  • BUG_381 — Driving Licence removed from Identification; Voter ID stays
- *    because it is part of the onboarding Identification block.
- *  • BUG_382 — Personal Details now lists exactly the editable onboarding
+ *  • BUG_379/380/448 — Health (Blood Group, Height, Weight) and Statutory
+ *    (UAN, PF, ESI…) sections are REMOVED: they are not part of onboarding,
+ *    so they are not requestable here either (the engine also refuses them).
+ *  • BUG_381 — Driving Licence removed from Identification; the rows are
+ *    exactly the onboarding Identification Details block (Aadhaar / name on
+ *    Aadhaar / PAN / name on PAN / Voter ID), all requestable.
+ *  • BUG_382/413 — Personal Details lists exactly the editable onboarding
  *    Personal fields (Middle Name, DOB, Gender, Marital Status, Suffix, Alias,
  *    Nationality, Place of Birth, Religion, Father/Husband Name, Mother Name,
- *    No. of Children). Mobile moved to the Contact section; Spouse to Family.
+ *    No. of Children). Mobile sits in Contact (Personal Email ID with it).
  *  • BUG_383 — "Value on record" shows the ACTUAL saved value from the
  *    employee record / onboarding sections ('Not provided' when empty).
- *  • BUG_384 — "Set by HR" lists every HR-entered value (Employee ID,
+ *  • BUG_384/412 — "Set by HR" lists every HR-entered value (Employee ID,
  *    Salutation, DOJ, Manager, Company, Branch, Grade…) exactly as in Add
- *    Employee, read-only where HR owns the field.
+ *    Employee; rows HR left empty are hidden.
  *  • BUG_385 — master-data fields (Department, Designation, Reporting
- *    Manager, Company / Legal Entity, Branch) are dropdowns fed live from the
- *    company masters — free text can no longer be requested.
- *  • BUG_386 — Family & Dependents, Contact and Documents sections are now
- *    available; Experience & Education support multiple entries.
+ *    Manager, Company / Legal Entity, Branch, Grade) are dropdowns fed live
+ *    from the company masters — free text can no longer be requested.
+ *  • BUG_386 — Contact, Address (permanent + present), Bank, Emergency, Family,
+ *    Overseas, Experience & Education (multi-entry) and Documents are available.
  *  • BUG_387 — every section shows a consistent approval badge
- *    (HR approval vs auto-applied).
- *  • BUG_388 — the proof-document rule is explicit per section and Submit is
- *    blocked (with a message) when a required proof is not uploaded.
+ *    (HR approval vs auto-applied), matching the engine's sensitivity.
+ *  • BUG_388 — the proof-document rule is per field and enforced on submit
+ *    (validation message when a mandatory proof is not uploaded).
  *  • BUG_389 — dates are entered/displayed as dd/mm/yyyy.
+ *  • BUG_403/405/446 — the requester sees Withdraw only while Pending and
+ *    never Approve / Reject.
+ *  • BUG_406/407 — submit reports Pending / Auto-applied counts and the
+ *    engine's reason for anything not created; a failed load never clears
+ *    the existing list.
+ *  • BUG_404/414 — "<Section> change request" titles, clean sub-text and the
+ *    status / submitted date / approver / decision date / comments in detail.
+ *  • BUG_409/410/411 — profile-photo upload with preview, old/new thumbnails
+ *    with click-to-enlarge, and a Photos tab with its own count.
  */
-import { useState, useEffect, useMemo, type SyntheticEvent, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useState, useEffect, useMemo, type CSSProperties, type SyntheticEvent, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   Icon, Avatar, Status, Btn, PageHeader, Card, Field, Textarea,
   Section, Grid, Tabs, Timeline, Dropzone, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
-import { gradeCode } from '@/components/company/useCompanyData';
+import { gradeCode, gradeName } from '@/components/company/useCompanyData';
 import { fileToProfilePhotoDataUrl } from '@/lib/profile-photo';
 import { validatePhone } from '@/lib/validators';
 import '../portal-me-styles.css';
@@ -138,9 +149,10 @@ const CATEGORY_LABELS: Record<string, string> = {
 type Opt = { value: string; label: string };
 type FieldDef = {
   label: string;          // display label
-  col: string | null;     // real Employee column key — null ⇒ display-only row
+  col: string | null;     // real Employee column / requestable field key — null ⇒ display-only row
   v: string;              // value on record (already formatted)
-  major?: boolean;        // change needs HR approval + proof
+  major?: boolean;        // change needs HR approval (mirrors the engine's 'high' sensitivity)
+  proof?: boolean;        // BUG_388 — a proof document is MANDATORY when this field is changed
   opts?: Opt[];           // dropdown options (value = what is sent)
   type?: 'text' | 'date' | 'number';
   lockNote?: string;      // shown when the field is intentionally not requestable
@@ -152,11 +164,35 @@ type CatDef = {
   by: 'HR' | 'You';
   src: string;
   note?: string;
-  doc?: { text: string; requiredFor: 'any' | 'major' | 'none' };
+  /** BUG_388 — section-level proof text; the mandatory/optional rule itself is
+   *  per field (FieldDef.proof) and enforced on submit. */
+  doc?: { text: string; optional?: boolean };
   section?: 'family' | 'experience' | 'documents';   // section-request categories
   photo?: boolean;                     // BUG_409 — profile-photo upload category
   fields: FieldDef[];
 };
+
+// ─── Layout helpers for the multi-entry editors ─────────────────────────────
+// BUG_386 — the ob-wizard / req-entry classes are not part of this page's CSS,
+// so the grid, entry card and sub-heading styles are applied inline.
+const GRID_2: CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '14px 16px' };
+const ENTRY: CSSProperties = { border: '1px solid #e3e9e6', borderRadius: 10, padding: '10px 14px', margin: '0 0 12px', background: '#fff' };
+const ENTRY_HEAD: CSSProperties = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 };
+const SUBHEAD: CSSProperties = { fontWeight: 700, fontSize: 12.5, margin: '4px 0 8px', color: '#33413c' };
+const MT12: CSSProperties = { marginTop: 12 };
+
+/** BUG_382/413 — grade options exactly as Add Employee derives them (Company → Grades from designation levels). */
+function gradeOptionsFrom(designations: any[]): Opt[] {
+  const seen = new Map<string, number>();
+  for (const d of designations || []) {
+    const lvl = Number(d?.level ?? d?.lvl) || 1;
+    const code = gradeCode(lvl);
+    if (!seen.has(code)) seen.set(code, lvl);
+  }
+  return Array.from(seen.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([code, lvl]) => ({ value: gradeName(lvl) || code, label: `${gradeName(lvl)} (${code})` }));
+}
 
 const PROVIDER = (v: unknown): string => {
   const s = v === undefined || v === null ? '' : String(v).trim();
@@ -195,7 +231,8 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       k: 'set_by_hr', name: 'Set by HR', ic: 'briefcase', by: 'HR',
       src: `Add Employee · entered by HR · Employee ID ${PROVIDER(me?.employeeId)}`,
       note: 'Corrections only — HR checks the change against your offer letter and appointment records.',
-      doc: { text: 'Offer letter or supporting proof (optional)', requiredFor: 'major' },
+      // BUG_388 — proof is OPTIONAL here: HR verifies corrections against the employment record.
+      doc: { text: 'Offer letter or supporting proof (optional — HR verifies the change against your employment records)', optional: true },
       fields: [
         { label: 'Employee ID', col: null, v: PROVIDER(me?.employeeId), lockNote: 'Assigned by HR from the employee ID series' },
         { label: 'Salutation', col: null, v: PROVIDER(me?.salutation || personal.salutation), lockNote: 'Part of your HR record' },
@@ -203,9 +240,14 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
         { label: 'Last Name', col: null, v: PROVIDER(me?.lastName), lockNote: 'Locked for self-service — contact HR to change' },
         { label: 'Date of Joining', col: null, v: fmtDMY(me?.dateOfJoining) || 'Not provided', lockNote: 'Owned by HR' },
         { label: 'Work Email ID', col: null, v: PROVIDER(me?.email), lockNote: 'Managed by IT/HR' },
-        { label: 'Grade', col: null, v: grade || 'Not provided', lockNote: 'As set by HR in Add Employee' },
-        { label: 'Skill', col: null, v: skill, lockNote: 'As set by HR in Add Employee' },
-        { label: 'Employee Sub Type', col: null, v: subType, lockNote: 'As set by HR in Add Employee' },
+        {
+          // BUG_385/412 — Grade is a master-data pick (Company → Grades derive
+          // from designation levels), not free text and not a locked row.
+          label: 'Grade', col: 'grade', v: grade || 'Not provided', major: true,
+          opts: gradeOptionsFrom(masters.designations || []).filter((o: Opt) => o.value !== grade),
+        },
+        { label: 'Skill', col: null, v: skill, lockNote: 'As set by HR in Add Employee — ask HR for a correction' },
+        { label: 'Employee Sub Type', col: null, v: subType, lockNote: 'As set by HR in Add Employee — ask HR for a correction' },
         {
           label: 'Employment Type', col: 'employeeType', v: EMP_TYPE_LABELS[empTypeVal] || empTypeVal, major: true,
           opts: Object.entries(EMP_TYPE_LABELS).filter(([k]) => k !== empTypeVal).map(([value, label]) => ({ value, label })),
@@ -239,98 +281,118 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       k: 'profile_photo', name: 'Profile Photo', ic: 'camera', by: 'You',
       src: 'My Profile · profile photo',
       note: 'Pick a JPG or PNG up to 5 MB. The new photo is shown to HR next to your current one and goes live only after approval.',
-      doc: { text: 'No proof needed — the photo itself is the request', requiredFor: 'none' },
+      doc: { text: 'No proof needed — the photo itself is the request', optional: true },
       photo: true,
       fields: [],
     },
+    // BUG_382/448 — exactly the editable onboarding Personal fields (no Blood
+    // Group / Health / Statutory). Every 'high' engine field carries the HR
+    // tag so the badge matches what the workflow actually does (BUG_387).
     {
       k: 'personal', name: 'Personal Details', ic: 'user', by: 'You',
       src: 'ESS onboarding · Personal section',
-      doc: { text: 'Proof for DOB / marital status / nationality changes (required if those are changed)', requiredFor: 'major' },
+      doc: { text: 'Proof for DOB / gender / marital status / nationality changes — required when one of those is changed' },
       fields: [
-        { label: 'Middle Name', col: 'middleName', v: PROVIDER(me?.middleName || personal.middleName) },
-        { label: 'Date of Birth', col: 'dateOfBirth', v: fmtDMY(me?.dateOfBirth || personal.dob) || 'Not provided', major: true, type: 'date' },
+        { label: 'Middle Name', col: 'middleName', v: PROVIDER(me?.middleName || personal.middleName), major: true },
+        { label: 'Date of Birth', col: 'dateOfBirth', v: fmtDMY(me?.dateOfBirth || personal.dob) || 'Not provided', major: true, proof: true, type: 'date' },
         {
-          label: 'Gender', col: 'gender', v: PROVIDER(me?.gender || personal.gender), major: true,
+          label: 'Gender', col: 'gender', v: PROVIDER(me?.gender || personal.gender), major: true, proof: true,
           opts: ['Female', 'Male', 'Other'].filter(x => x !== PROVIDER(me?.gender || personal.gender)).map(x => ({ value: x, label: x })),
         },
         {
-          label: 'Marital Status', col: 'maritalStatus', v: PROVIDER(me?.maritalStatus || personal.maritalStatus), major: true,
+          label: 'Marital Status', col: 'maritalStatus', v: PROVIDER(me?.maritalStatus || personal.maritalStatus), major: true, proof: true,
           opts: ['Single', 'Married', 'Divorced', 'Widowed'].filter(x => x !== PROVIDER(me?.maritalStatus || personal.maritalStatus)).map(x => ({ value: x, label: x })),
         },
-        { label: 'Suffix', col: 'suffix', v: PROVIDER(personal.suffix) },
-        { label: 'Alias', col: 'alias', v: PROVIDER(personal.alias) },
+        { label: 'Suffix', col: 'suffix', v: PROVIDER(personal.suffix), major: true },
+        { label: 'Alias', col: 'alias', v: PROVIDER(personal.alias), major: true },
         {
-          label: 'Nationality', col: 'nationality', v: PROVIDER(me?.nationality || personal.nationality), major: true,
+          label: 'Nationality', col: 'nationality', v: PROVIDER(me?.nationality || personal.nationality), major: true, proof: true,
           opts: ['Indian', 'Other'].filter(x => x !== PROVIDER(me?.nationality || personal.nationality)).map(x => ({ value: x, label: x })),
         },
-        { label: 'Place of Birth', col: 'placeOfBirth', v: PROVIDER(personal.placeOfBirth) },
+        { label: 'Place of Birth', col: 'placeOfBirth', v: PROVIDER(personal.placeOfBirth), major: true },
         {
-          label: 'Religion', col: 'religion', v: PROVIDER(me?.religion || personal.religion),
+          label: 'Religion', col: 'religion', v: PROVIDER(me?.religion || personal.religion), major: true,
           opts: ['Hinduism', 'Islam', 'Christianity', 'Sikhism', 'Buddhism', 'Jainism', 'Other', 'Prefer not to say'].filter(x => x !== PROVIDER(me?.religion || personal.religion)).map(x => ({ value: x, label: x })),
         },
-        { label: 'Father / Husband Name', col: 'fatherName', v: PROVIDER(me?.fatherName || personal.fatherName) },
-        { label: 'Mother Name', col: 'motherName', v: PROVIDER(me?.motherName || personal.motherName) },
-        { label: 'No. of Children', col: 'childrenCount', v: PROVIDER(me?.childrenCount ?? personal.childrenCount), type: 'number' },
+        { label: 'Father / Husband Name', col: 'fatherName', v: PROVIDER(me?.fatherName || personal.fatherName), major: true },
+        { label: 'Mother Name', col: 'motherName', v: PROVIDER(me?.motherName || personal.motherName), major: true },
+        { label: 'No. of Children', col: 'childrenCount', v: PROVIDER(me?.childrenCount ?? personal.childrenCount), type: 'number', major: true },
       ],
     },
+    // BUG_381 — Driving Licence is gone; the Identification rows are exactly
+    // the onboarding Identification Details block. BUG_382/413 — the names on
+    // the cards and the Voter ID are real request fields (stored in the
+    // Personal section JSON), not "include it in Remarks" notes. BUG_388 — the
+    // Aadhaar / PAN card copy is mandatory ONLY for the Aadhaar / PAN rows.
     {
       k: 'identification', name: 'Identification', ic: 'idcard', by: 'You',
       src: 'ESS onboarding · Personal section · Identification details',
-      doc: { text: 'Updated Aadhaar / PAN card copy — REQUIRED for Aadhaar / PAN changes', requiredFor: 'any' },
+      doc: { text: 'Updated Aadhaar / PAN card copy — required only when an Aadhaar or PAN row is changed; optional for Voter ID' },
       fields: [
-        { label: 'Aadhaar Number', col: 'aadhaarNumber', v: PROVIDER(me?.aadhaarNumber || personal.aadhaar), major: true },
-        { label: 'Name as on Aadhaar', col: null, v: PROVIDER(personal.aadhaarName), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
-        { label: 'PAN Number', col: 'panNumber', v: PROVIDER(me?.panNumber || personal.pan), major: true },
-        { label: 'Name as on PAN', col: null, v: PROVIDER(personal.panName), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
-        { label: 'Voter ID', col: null, v: PROVIDER(personal.voterId), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Aadhaar Number', col: 'aadhaarNumber', v: PROVIDER(me?.aadhaarNumber || personal.aadhaar), major: true, proof: true },
+        { label: 'Name as on Aadhaar', col: 'aadhaarName', v: PROVIDER(personal.aadhaarName), major: true, proof: true },
+        { label: 'PAN Number', col: 'panNumber', v: PROVIDER(me?.panNumber || personal.pan), major: true, proof: true },
+        { label: 'Name as on PAN', col: 'panName', v: PROVIDER(personal.panName), major: true, proof: true },
+        { label: 'Voter ID', col: 'voterId', v: PROVIDER(personal.voterId), major: true },
       ],
     },
+    // BUG_382/413 — the onboarding Contact fields: Mobile (Personal step) and
+    // Personal Email ID (Address step). No never-filled "Alternate Phone" row.
     {
       k: 'contact', name: 'Contact', ic: 'phone', by: 'You',
-      src: 'ESS onboarding · Address section · Contact fields',
+      src: 'ESS onboarding · Personal step (Mobile) + Address step (Personal Email ID)',
       fields: [
-        { label: 'Mobile Number', col: 'phone', v: PROVIDER(me?.phone || address.mobile) },
-        { label: 'Alternate Phone', col: 'alternatePhone', v: PROVIDER(me?.alternatePhone) },
+        { label: 'Mobile Number', col: 'phone', v: PROVIDER(me?.phone || personal.mobile || address.mobile) },
         { label: 'Personal Email ID', col: 'personalEmail', v: PROVIDER(me?.personalEmail || address.personalEmail) },
       ],
     },
+    // BUG_382/386/413 — every onboarding Address field: Permanent Address
+    // (Employee.address / city / state / PIN / country) and the Present
+    // Address lines (current* columns), all low-risk → auto-applied.
     {
       k: 'address', name: 'Address', ic: 'building', by: 'You',
-      src: 'ESS onboarding · Address section',
-      doc: { text: 'Address proof — rent agreement / utility bill (optional)', requiredFor: 'none' },
+      src: 'ESS onboarding · Address section (permanent + present address)',
+      doc: { text: 'Address proof — rent agreement / utility bill (optional)', optional: true },
       fields: [
-        { label: 'Current Address Line 1', col: 'currentAddress', v: PROVIDER(me?.currentAddress || address.currAddress1) },
-        { label: 'Current City', col: 'currentCity', v: PROVIDER(me?.currentCity || address.currCity) },
-        { label: 'Current State', col: 'currentState', v: PROVIDER(me?.currentState || address.currState) },
-        { label: 'Current PIN Code', col: 'currentZipCode', v: PROVIDER(me?.currentZipCode || address.currPincode), type: 'number' },
-        { label: 'Current Country', col: 'currentCountry', v: PROVIDER(me?.currentCountry || address.currCountry) },
-        { label: 'Permanent Address', col: null, v: PROVIDER([address.permAddress1, address.permAddress2, address.permAddress3].filter(Boolean).join(', ') || me?.address), lockNote: 'Stored with your onboarding profile — include the corrected address in Remarks' },
+        { label: 'Permanent Address', col: 'address', v: PROVIDER(me?.address || [address.permAddress1, address.permAddress2, address.permAddress3].filter(Boolean).join(', ')) },
+        { label: 'Permanent City', col: 'city', v: PROVIDER(me?.city || address.permCity) },
+        { label: 'Permanent State', col: 'state', v: PROVIDER(me?.state || address.permState) },
+        { label: 'Permanent PIN Code', col: 'zipCode', v: PROVIDER(me?.zipCode || address.permPincode), type: 'number' },
+        { label: 'Permanent Country', col: 'country', v: PROVIDER(me?.country || address.permCountry) },
+        { label: 'Present Address', col: 'currentAddress', v: PROVIDER(me?.currentAddress || [address.currAddress1, address.currAddress2].filter(Boolean).join(', ')) },
+        { label: 'Present City', col: 'currentCity', v: PROVIDER(me?.currentCity || address.currCity) },
+        { label: 'Present State', col: 'currentState', v: PROVIDER(me?.currentState || address.currState) },
+        { label: 'Present PIN Code', col: 'currentZipCode', v: PROVIDER(me?.currentZipCode || address.currPincode), type: 'number' },
+        { label: 'Present Country', col: 'currentCountry', v: PROVIDER(me?.currentCountry || address.currCountry) },
       ],
     },
     {
       k: 'bank', name: 'Bank Details', ic: 'briefcase', by: 'You',
       src: 'ESS onboarding · Bank section',
-      doc: { text: 'Cancelled cheque / passbook — REQUIRED for any bank change', requiredFor: 'any' },
+      doc: { text: 'Cancelled cheque / passbook — required for any bank detail change' },
       fields: [
-        { label: 'Account Holder Name', col: 'accountHolderName', v: PROVIDER(me?.accountHolderName || bank.accountHolderName).toUpperCase(), major: true },
-        { label: 'Bank Name', col: 'bankName', v: PROVIDER(me?.bankName || bank.bankName), major: true },
+        { label: 'Account Holder Name', col: 'accountHolderName', v: PROVIDER(me?.accountHolderName || bank.accountHolderName).toUpperCase(), major: true, proof: true },
+        { label: 'Bank Name', col: 'bankName', v: PROVIDER(me?.bankName || bank.bankName), major: true, proof: true },
         {
-          label: 'Account Type', col: 'accountType', v: PROVIDER(me?.accountType || bank.accountType), major: true,
+          label: 'Account Type', col: 'accountType', v: PROVIDER(me?.accountType || bank.accountType), major: true, proof: true,
           opts: ['Savings', 'Current', 'Salary'].filter(x => x.toLowerCase() !== PROVIDER(me?.accountType || bank.accountType).toLowerCase()).map(x => ({ value: x, label: x })),
         },
-        { label: 'Account Number', col: 'bankAccountNo', v: PROVIDER(me?.bankAccountNo || bank.accountNumber), major: true },
-        { label: 'IFSC Code', col: 'bankIfscCode', v: PROVIDER(me?.bankIfscCode || bank.ifsc).toUpperCase(), major: true },
+        { label: 'Account Number', col: 'bankAccountNo', v: PROVIDER(me?.bankAccountNo || bank.accountNumber), major: true, proof: true },
+        { label: 'IFSC Code', col: 'bankIfscCode', v: PROVIDER(me?.bankIfscCode || bank.ifsc).toUpperCase(), major: true, proof: true },
+        // BUG_413 — the Bank step's "Branch" (bank branch name) is stored in the Bank section JSON.
+        { label: 'Bank Branch', col: 'bankBranch', v: PROVIDER(bank.branch), major: true, proof: true },
       ],
     },
+    // BUG_386/413 — the onboarding Emergency step writes the first contact to
+    // the Employee record; the request edits that same contact.
     {
       k: 'emergency', name: 'Emergency Contact', ic: 'phone', by: 'You',
-      src: 'ESS onboarding · Emergency section',
+      src: 'ESS onboarding · Emergency section · Contact 1',
       fields: [
         { label: 'Contact Name', col: 'emergencyContactName', v: PROVIDER(me?.emergencyContactName || emergency.contacts?.[0]?.name) },
         {
           label: 'Relationship', col: 'emergencyContactRelation', v: PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship),
-          opts: ['Father', 'Mother', 'Spouse', 'Sibling', 'Son', 'Daughter', 'Friend', 'Other'].filter(x => x !== PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship)).map(x => ({ value: x, label: x })),
+          opts: ['Father', 'Mother', 'Spouse', 'Sibling', 'Friend', 'Other'].filter(x => x !== PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship)).map(x => ({ value: x, label: x })),
         },
         { label: 'Phone Number', col: 'emergencyContactPhone', v: PROVIDER(me?.emergencyContactPhone || emergency.contacts?.[0]?.phone) },
       ],
@@ -339,27 +401,28 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       k: 'family', name: 'Family & Dependents', ic: 'users', by: 'You',
       src: 'ESS onboarding · Family section · multiple entries supported',
       note: 'Edit your spouse and dependants — add, remove or correct each entry.',
-      doc: { text: 'Marriage / birth certificate for Spouse & dependant changes (optional)', requiredFor: 'none' },
+      doc: { text: 'Marriage / birth certificate for dependant changes (optional)', optional: true },
       section: 'family',
-      fields: [
-        { label: 'Spouse Name', col: 'spouseName', v: PROVIDER(me?.spouseName || personal.spouseName) },
-      ],
+      fields: [],
     },
+    // BUG_382/413 — the onboarding Overseas step: passport number / validity
+    // (Employee columns) + visa type and work-permit details (section JSON).
     {
       k: 'overseas', name: 'Overseas', ic: 'link', by: 'You',
       src: 'ESS onboarding · Overseas section (optional)',
-      doc: { text: 'Passport first & last page (optional)', requiredFor: 'none' },
+      doc: { text: 'Passport first & last page (optional)', optional: true },
       fields: [
         { label: 'Passport Number', col: 'passportNumber', v: PROVIDER(me?.passportNumber || overseas.passportNumber), major: true },
-        { label: 'Passport Expiry Date', col: 'passportExpiry', v: fmtDMY(me?.passportExpiry || overseas.passportValidUntil), type: 'date', major: true },
-        { label: 'Visa / Work Permit', col: null, v: PROVIDER(overseas.visaType || 'None on record'), lockNote: 'Stored with your onboarding profile — include it in Remarks' },
+        { label: 'Passport Expiry Date', col: 'passportExpiry', v: fmtDMY(me?.passportExpiry || overseas.passportValidUntil) || 'Not provided', type: 'date', major: true },
+        { label: 'Visa / Work Permit Type', col: 'visaType', v: PROVIDER(overseas.visaType), major: true },
+        { label: 'Work Permit Details', col: 'workPermitDetails', v: PROVIDER(overseas.workPermitDetails), major: true },
       ],
     },
     {
       k: 'experience', name: 'Experience & Education', ic: 'clock', by: 'You',
       src: 'ESS onboarding · Experience section · multiple entries supported',
       note: 'Employment history and education qualifications support multiple entries — add, remove or correct each row.',
-      doc: { text: 'Relieving letter / degree certificate (optional)', requiredFor: 'none' },
+      doc: { text: 'Relieving letter / degree certificate (optional)', optional: true },
       section: 'experience',
       fields: [],
     },
@@ -367,16 +430,17 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       k: 'documents', name: 'Documents', ic: 'file', by: 'You',
       src: 'ESS onboarding · Documents section',
       note: 'Request a re-upload, a metadata correction (name / expiry) or add a missing document. Existing files are never deleted by a request.',
-      doc: { text: 'The corrected document file itself (optional — HR may ask for it)', requiredFor: 'none' },
+      doc: { text: 'The corrected document file itself (optional — HR may ask for it)', optional: true },
       section: 'documents',
       fields: [],
     },
   ];
   // BUG_412 — "Set by HR" lists only the fields HR actually entered, with
-  // the values HR entered. Fields HR left empty are hidden, not shown as '—'.
+  // the values HR entered. Fields HR left empty are hidden (Employee ID and
+  // the Grade picker stay so the employee can report a missing value).
   for (const c of cats) {
     if (c.k === 'set_by_hr') {
-      c.fields = c.fields.filter(f => (String(f.v).trim() !== '' && String(f.v) !== 'Not provided') || f.label === 'Employee ID');
+      c.fields = c.fields.filter(f => (String(f.v).trim() !== '' && String(f.v) !== 'Not provided') || f.label === 'Employee ID' || f.col === 'grade');
     }
   }
   return cats;
@@ -390,14 +454,14 @@ function FamilyEditor({ initial, setEntries }: { initial: any[]; setEntries: (ro
   const rows: any[] = Array.isArray(initial) && initial.length ? initial : [{ name: '', relation: '', gender: '', occupation: '', dob: '', illness: '' }];
   const upd = (i: number, k: string, v: string) => setEntries(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
   return (
-    <div className="req-entries">
+    <div className="req-entries" style={{ display: 'grid', gap: 12 }}>
       {rows.map((r, i) => (
-        <div key={i} className="req-entry">
-          <div className="req-entry-head">
+        <div key={i} className="req-entry" style={ENTRY}>
+          <div className="req-entry-head" style={ENTRY_HEAD}>
             <b className="sm">Dependant {i + 1}</b>
             {rows.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries(rows.filter((_, j) => j !== i))} />}
           </div>
-          <div className="obw-fgrid">
+          <div className="obw-fgrid" style={GRID_2}>
             <Field label="Name" req><input className="inp" value={r.name || ''} onChange={e => upd(i, 'name', e.target.value)} /></Field>
             <Field label="Relationship" req><input className="inp" value={r.relation || ''} onChange={e => upd(i, 'relation', e.target.value)} placeholder="Father / Mother / Spouse / Son…" /></Field>
             <Field label="Gender"><input className="inp" value={r.gender || ''} onChange={e => upd(i, 'gender', e.target.value)} /></Field>
@@ -418,16 +482,16 @@ function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (
   const updEmp = (i: number, k: string, v: any) => setEntries({ ...initial, employers: employers.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
   const updEdu = (i: number, k: string, v: any) => setEntries({ ...initial, education: education.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
   return (
-    <div className="req-entries">
-      <div className="obw-subhead" style={{ gridColumn: '1/-1', margin: '4px 0 8px' }}>Employment history</div>
+    <div className="req-entries" style={{ display: 'grid', gap: 12 }}>
+      <div className="obw-subhead" style={{ ...SUBHEAD, gridColumn: '1/-1', margin: '4px 0 8px' }}>Employment history</div>
       {employers.map((r, i) => (
-        <div key={i} className="req-entry">
-          <div className="req-entry-head">
+        <div key={i} className="req-entry" style={ENTRY}>
+          <div className="req-entry-head" style={ENTRY_HEAD}>
             <b className="sm">Employer {i + 1}</b>
             <label className="chk"><input type="checkbox" checked={!!r.isCurrent} onChange={e => updEmp(i, 'isCurrent', e.target.checked)} /> Currently working here</label>
             {employers.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries({ ...initial, employers: employers.filter((_, j) => j !== i) })} />}
           </div>
-          <div className="obw-fgrid">
+          <div className="obw-fgrid" style={GRID_2}>
             <Field label="Company" req><input className="inp" value={r.company || ''} onChange={e => updEmp(i, 'company', e.target.value)} /></Field>
             <Field label="Designation" req><input className="inp" value={r.designation || ''} onChange={e => updEmp(i, 'designation', e.target.value)} /></Field>
             <Field label="Joining date" hint="dd/mm/yyyy"><input className="inp" value={dispDate(r.joinDate)} onChange={e => updEmp(i, 'joinDate', e.target.value)} placeholder="dd/mm/yyyy" /></Field>
@@ -437,14 +501,14 @@ function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (
       ))}
       <Btn small variant="ghost" icon="plus" onClick={() => setEntries({ ...initial, employers: [...employers, { company: '', designation: '', joinDate: '', resignDate: '', isCurrent: false }] })}>Add employer</Btn>
 
-      <div className="obw-subhead" style={{ gridColumn: '1/-1', margin: '16px 0 8px' }}>Education qualifications</div>
+      <div className="obw-subhead" style={{ ...SUBHEAD, gridColumn: '1/-1', margin: '16px 0 8px' }}>Education qualifications</div>
       {education.map((r, i) => (
-        <div key={i} className="req-entry">
-          <div className="req-entry-head">
+        <div key={i} className="req-entry" style={ENTRY}>
+          <div className="req-entry-head" style={ENTRY_HEAD}>
             <b className="sm">Qualification {i + 1}</b>
             {education.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => setEntries({ ...initial, education: education.filter((_, j) => j !== i) })} />}
           </div>
-          <div className="obw-fgrid">
+          <div className="obw-fgrid" style={GRID_2}>
             <Field label="Degree / Course" req><input className="inp" value={r.degree || ''} onChange={e => updEdu(i, 'degree', e.target.value)} /></Field>
             <Field label="Institute" req><input className="inp" value={r.institute || ''} onChange={e => updEdu(i, 'institute', e.target.value)} /></Field>
             <Field label="University / Board"><input className="inp" value={r.university || ''} onChange={e => updEdu(i, 'university', e.target.value)} /></Field>
@@ -553,12 +617,16 @@ function NewRequest({
     (c.section === 'documents' && expVal?.entries?.some((r: any) => (r.name || '').trim()));
   // Photo requests always need HR approval (they never auto-apply).
   const major = picked.some(x => x.major) || c.by === 'HR' || photoMode;
-  const docRequired = sectionMode || photoMode
-    ? false
-    : !!c.doc && (c.doc.requiredFor === 'any' || (c.doc.requiredFor === 'major' && picked.some(x => x.major)));
-  const ok = photoMode
-    ? (!!photoData && ack)
-    : (sectionMode ? sectionChanged : (picked.length > 0 && (!docRequired || docId))) && ack;
+  // BUG_388 — the proof rule is per FIELD: exactly the picked fields flagged
+  // `proof` need a document (none for multi-entry sections and photos). The
+  // rule is stated under the fields, repeated in step 3 and enforced on submit.
+  const proofFields = sectionMode || photoMode ? [] : picked.filter(x => x.proof);
+  const docRequired = proofFields.length > 0;
+  // BUG_388/406 — the Submit button only waits for something to submit and the
+  // confirmation; a missing mandatory proof is reported as a validation message
+  // on click (and the warning below) instead of a silently disabled button.
+  const ready = photoMode ? !!photoData : sectionMode ? sectionChanged : picked.length > 0;
+  const ok = ready && ack;
 
   const set = (label: string, patch: any) => {
     setVals(v => ({ ...v, [label]: { ...v[label], ...patch } }));
@@ -635,6 +703,12 @@ function NewRequest({
 
   const submit = async () => {
     if (!ok || submitting) return;
+    // BUG_388 — a mandatory proof that was not uploaded blocks the submission
+    // with an explicit reason (never a bare "failed to submit").
+    if (docRequired && !docId) {
+      toast(`Supporting document required — upload the ${c.doc?.text.split('—')[0].trim() || 'proof'} for ${proofFields.map(x => x.label).join(', ')} before submitting`, 'red');
+      return;
+    }
     setSubmitting(true);
     try {
       const headers = getAuthHeaders();
@@ -729,13 +803,26 @@ function NewRequest({
           }),
         }));
       }
-      const results = await Promise.all(posts.map(p => p.then(r => r.json().catch(() => ({}))).catch(() => ({}))));
+      const results = await Promise.all(posts.map(p => p.then(r => r.json().catch(() => ({}))).catch(() => ({ error: 'Network error' }))));
+      // BUG_406/407 — report exactly what happened: Pending vs Auto-applied
+      // counts, and the engine's reason for every change that was NOT created
+      // (duplicate pending request, same value, workflow not configured…).
+      // The existing list is never touched by a failure — onSubmitted() only
+      // runs after at least one request was created, which then refetches it.
       const okCount = results.filter((r: any) => r.request || r.id || r.applied).length;
+      const failed = results.filter((r: any) => !(r.request || r.id || r.applied));
       if (okCount > 0) {
-        toast(`Request submitted · ${okCount} change${okCount > 1 ? 's' : ''} · sent for HR approval`);
+        const appliedCount = results.filter((r: any) => r.applied).length;
+        const pendingCount = okCount - appliedCount;
+        const parts = [
+          pendingCount ? `${pendingCount} sent for HR approval (Pending)` : '',
+          appliedCount ? `${appliedCount} low-risk change${appliedCount > 1 ? 's' : ''} auto-applied` : '',
+        ].filter(Boolean).join(' · ');
+        toast(`Request submitted · ${parts}`);
+        if (failed.length) toast(`${failed.length} change${failed.length > 1 ? 's were' : ' was'} not submitted: ${failed.map((r: any) => r.error || 'could not be created').join(' · ')}`, 'red');
         onSubmitted();
       } else {
-        toast((results[0]?.error) || 'Could not submit request', 'red');
+        toast(failed.map((r: any) => r.error || 'Could not submit request').join(' · ') || 'Could not submit request', 'red');
       }
     } catch {
       toast('Network error — please try again', 'red');
@@ -758,25 +845,39 @@ function NewRequest({
           </button>
         ))}</div>
         <div className="src-h"><span className="src-tag you">You</span>Filled by you in the onboarding profile (ESS)</div>
-        <div className="req-pick">{youCats.map(x => (
-          <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => chooseCat(x.k)}>
-            <div className="row jb"><Icon name={x.ic} size={17} />
-              {/* BUG_387 — a consistent badge on EVERY section: multi-entry
-                  section requests, major fields and photo uploads need HR
-                  approval; only genuinely low-risk field sets are auto-applied. */}
-              <span className={'appr-badge ' + (x.section || x.photo || x.fields.some(f => f.major) || x.doc?.requiredFor !== 'none' ? '' : 'auto')}>
-                {x.section || x.photo || x.fields.some(f => f.major) ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
-              </span>
-            </div>
-            <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : x.photo ? 'Upload a new photo' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
-          </button>
-        ))}</div>
+        <div className="req-pick">{youCats.map(x => {
+          // BUG_387 — a consistent badge on EVERY section, derived only from
+          // what the engine will do with its fields: multi-entry sections,
+          // photos and any 'high' (major) field → HR approval; a section whose
+          // fields are all low-risk → Auto-applied (no reviewer). Bank Details
+          // always carries the HR-approval badge.
+          const needsApproval = !!(x.section || x.photo || x.fields.some(f => f.major));
+          return (
+            <button key={x.k} className={cat === x.k ? 'on' : ''} onClick={() => chooseCat(x.k)}>
+              <div className="row jb"><Icon name={x.ic} size={17} />
+                <span className={'appr-badge ' + (needsApproval ? '' : 'auto')}>
+                  {needsApproval ? <><Icon name="shield" size={10} />HR approval</> : <>Auto-applied</>}
+                </span>
+              </div>
+              <b>{x.name}</b><span>{x.section ? 'Multi-entry section' : x.photo ? 'Upload a new photo' : `${x.fields.length} fields · ${x.fields.slice(0, 2).map(f => f.label).join(', ')}…`}</span>
+            </button>
+          );
+        })}</div>
       </Section>
 
       <Section title={'2 · ' + c.name} sub={c.src}
         right={<span className={'src-tag ' + (c.by === 'HR' ? 'hr' : 'you')}>{c.by === 'HR' ? 'Entered by HR' : 'Filled by you'}</span>}>
         {c.by === 'HR' && c.note && <div className="info-b a mb12"><Icon name="shield" size={15} /><div><b>These were set by HR during onboarding.</b> {c.note}</div></div>}
-        {c.by !== 'HR' && c.note && <div className="info-b mb12"><Icon name="info" size={15} /><div>{c.note}</div></div>}
+        {c.by !== 'HR' && c.note && <div className="info-b a mb12"><Icon name="info" size={15} /><div>{c.note}</div></div>}
+        {/* BUG_387 — the badge travels with the form: the selected section
+            states its approval route right above the fields. */}
+        {!photoMode && !sectionMode && (() => {
+          // Whole-section route (independent of what is ticked so far).
+          const sectionNeedsApproval = c.by === 'HR' || c.fields.some(f => f.major);
+          return (
+            <div className="info-b a mb12"><Icon name={sectionNeedsApproval ? 'shield' : 'check'} size={15} /><div><b>{sectionNeedsApproval ? 'Needs HR approval' : 'Auto-applied'}.</b> {sectionNeedsApproval ? 'A change here goes to your reporting manager (advisory) and HR for approval before it touches your record.' : 'Every field here is low-risk: the change is written to your record as soon as you submit (no reviewer decision needed).'}</div></div>
+          );
+        })()}
 
         {photoMode ? (
           <div>
@@ -791,8 +892,8 @@ function NewRequest({
                   <Icon name={photoBusy ? 'refresh' : 'camera'} size={13} />{photoBusy ? 'Processing…' : photoData ? 'Choose a different photo' : 'Upload new photo'}
                 </div>
                 <div className="muted xs" style={{ marginTop: 6 }}>{photoName ? `Selected: ${photoName}` : 'JPG or PNG, up to 5 MB — compressed automatically'}</div>
-                {photoErr && <div className="warn mt8" style={{ color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {photoErr}</div>}
-                {pendingPhoto && !photoData && <div className="info-b mt12"><Icon name="clock" size={14} /><div>A photo is already waiting for HR approval. Submitting a new one replaces that pending request.</div></div>}
+                {photoErr && <div className="warn" style={{ marginTop: 8, color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {photoErr}</div>}
+                {pendingPhoto && !photoData && <div className="info-b a" style={MT12}><Icon name="clock" size={14} /><div>A photo is already waiting for HR approval. Submitting a new one replaces that pending request.</div></div>}
               </div>
             </div>
             <PhotoLightbox src={lightbox} onClose={() => setLightbox(null)} />
@@ -818,7 +919,8 @@ function NewRequest({
               return (
                 <div key={x.label} className={'chg-row ' + (s.on ? 'on' : '')}>
                   <span className={'cbx ' + (s.on ? 'on' : '')} onClick={() => !x.lockNote && set(x.label, { on: !s.on })} style={{ cursor: x.lockNote ? 'not-allowed' : 'pointer' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
-                  <b className="sm row g6">{x.label}{x.major && <span className="hr-tag" title="Change needs HR approval"><Icon name="shield" size={9} />HR</span>}</b>
+                  {/* BUG_387/388 — the row tag states the field's route: HR approval, or HR approval + mandatory proof. */}
+                  <b className="sm row g6">{x.label}{x.major && <span className="hr-tag" title={x.proof ? 'Change needs HR approval and a proof document' : 'Change needs HR approval'}><Icon name="shield" size={9} />{x.proof ? 'HR + proof' : 'HR'}</span>}{!x.major && !x.lockNote && <span className="muted xs" title="Low-risk: applied without a reviewer">auto</span>}</b>
                   <span className="cur">{x.v}</span>
                   {x.lockNote
                     ? <span className="muted xs" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Icon name="lock" size={12} />{x.lockNote}</span>
@@ -846,7 +948,7 @@ function NewRequest({
             })}
           </div>
         )}
-        {c.k === 'bank' && <div className="info-b mt12"><Icon name="info" size={15} /><div>Enter the full account number — it&apos;s masked after submission. Account holder name must match your PAN. Requests approved after the 25th apply from next month&apos;s payroll.</div></div>}
+        {c.k === 'bank' && <div className="info-b a" style={MT12}><Icon name="info" size={15} /><div>Enter the full account number — it&apos;s masked after submission. Account holder name must match your PAN. Requests approved after the 25th apply from next month&apos;s payroll.</div></div>}
       </Section>
 
       <Section title="3 · Supporting document"
@@ -854,11 +956,14 @@ function NewRequest({
           ? 'No proof needed — the photo itself is the request'
           : sectionMode
           ? (c.doc?.text || 'Optional for this section')
+          // BUG_388 — the rule reads unambiguously: exactly which picked fields make the proof mandatory.
           : docRequired
-            ? `${c.doc?.text || 'Proof required'} — required for: ${picked.filter(x => x.major || c.doc?.requiredFor === 'any').map(x => x.label).join(', ') || '—'}`
-            : 'Optional for the fields you picked'}>
+            ? `MANDATORY — ${c.doc?.text || 'Proof required'} · required for: ${proofFields.map(x => x.label).join(', ')}`
+            : picked.length
+              ? 'Optional for the fields you picked'
+              : (c.doc?.text || 'Optional')}>
         {photoMode ? (
-          <div className="info-b"><Icon name="shield" size={15} /><div>HR compares the new photo with your current one before approving it. Nothing else is needed.</div></div>
+          <div className="info-b a"><Icon name="shield" size={15} /><div>HR compares the new photo with your current one before approving it. Nothing else is needed.</div></div>
         ) : docId && docName ? (
           <div className="att" style={{ marginTop: 0 }}><Icon name="paperclip" size={14} /><a>{docName}</a><span className="muted xs">Uploaded</span><div className="f1" /><Btn small variant="ghost" icon="trash" onClick={() => { setDocId(null); setDocName(null); }} /></div>
         ) : (
@@ -866,8 +971,8 @@ function NewRequest({
             <Dropzone label={docUploading ? 'Uploading…' : 'Upload proof'} sub="PDF, JPG, PNG up to 5 MB — uploaded to your Documents" />
           </div>
         )}
-        {docErr && <div className="warn mt8" style={{ color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {docErr}</div>}
-        {!photoMode && docRequired && !docId && <div className="warn mt8" style={{ color: '#b45309', fontSize: 12 }}><Icon name="alert" size={13} /> Submit stays blocked until the required proof is uploaded.</div>}
+        {docErr && <div className="warn" style={{ marginTop: 8, color: '#b91c1c', fontSize: 12 }}><Icon name="alert" size={13} /> {docErr}</div>}
+        {!photoMode && docRequired && !docId && <div className="warn" style={{ marginTop: 8, color: '#b45309', fontSize: 12 }} role="alert"><Icon name="alert" size={13} /> Submit is blocked until the mandatory proof for {proofFields.map(x => x.label).join(', ')} is uploaded.</div>}
       </Section>
 
       <Section title="4 · Remarks for the reviewer">
@@ -878,7 +983,7 @@ function NewRequest({
       </Section>
 
       <div className="ffoot">
-        <span className="muted xs">{photoMode ? <><b>Profile photo</b> · goes to HR for approval</> : sectionMode ? <><b>Multi-entry section</b> · goes to HR for approval</> : <>{picked.length ? <><b>{picked.length}</b> field{picked.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> Manager (advisory) → HR (approver)</> : <><b>Goes to:</b> applied on approval</>}</>}</span>
+        <span className="muted xs">{photoMode ? <><b>Profile photo</b> · goes to HR for approval</> : sectionMode ? <><b>Multi-entry section</b> · goes to HR for approval</> : <>{picked.length ? <><b>{picked.length}</b> field{picked.length > 1 ? 's' : ''} selected · </> : ''}{major ? <><b>Goes to:</b> HR approval{docRequired ? ' (proof required)' : ''}</> : <><b>Goes to:</b> auto-applied{docRequired ? ' (proof required)' : ''}</>}</>}</span>
         <div className="row g8">
           <Btn onClick={onCancel}>Cancel</Btn>
           <Btn variant="primary" icon="send" disabled={!ok || submitting} onClick={submit}>
@@ -897,17 +1002,17 @@ function DocumentsEditor({ documents, initial, onChange }: { documents: any[]; i
   const rows: any[] = initial && initial.length ? initial : [{ name: '', type: 'other', category: 'other', description: '', existingId: null }];
   const upd = (i: number, k: string, v: any) => onChange({ entries: rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
   return (
-    <div className="req-entries">
+    <div className="req-entries" style={{ display: 'grid', gap: 12 }}>
       {documents.length > 0 && (
-        <div className="info-b mb12"><Icon name="file" size={14} /><div><b>On record:</b> {documents.slice(0, 6).map(d => d.name).join(', ')}{documents.length > 6 ? ` +${documents.length - 6} more` : ''}</div></div>
+        <div className="info-b a mb12"><Icon name="file" size={14} /><div><b>On record:</b> {documents.slice(0, 6).map(d => d.name).join(', ')}{documents.length > 6 ? ` +${documents.length - 6} more` : ''}</div></div>
       )}
       {rows.map((r, i) => (
-        <div key={i} className="req-entry">
-          <div className="req-entry-head">
+        <div key={i} className="req-entry" style={ENTRY}>
+          <div className="req-entry-head" style={ENTRY_HEAD}>
             <b className="sm">Document {i + 1}</b>
             {rows.length > 1 && <Btn small variant="ghost" icon="trash" onClick={() => onChange({ entries: rows.filter((_, j) => j !== i) })} />}
           </div>
-          <div className="obw-fgrid">
+          <div className="obw-fgrid" style={GRID_2}>
             <Field label="Document name" req><input className="inp" value={r.name || ''} onChange={e => upd(i, 'name', e.target.value)} /></Field>
             <Field label="Correction / action"><input className="inp" value={r.description || ''} onChange={e => upd(i, 'description', e.target.value)} placeholder="Re-upload with corrected name / new expiry…" /></Field>
           </div>
@@ -969,12 +1074,19 @@ export default function UpdateRequestsPage() {
           employees: emps.employees || emps.data || [],
         });
 
+        // BUG_407 — only a successful load replaces the list: a failed request
+        // (500 / network) must never clear the requests the employee already
+        // sees ("No update requests · All 0") — the previous list stays.
         const reqRes = await fetch(apiUrl('/api/employees/update-requests?scope=mine&limit=50'), { headers });
-        const reqJson = reqRes.ok ? await reqRes.json().catch(() => ({})) : {};
         if (cancelled) return;
-        setReqs(reqJson.requests || reqJson.data || []);
+        if (reqRes.ok) {
+          const reqJson = await reqRes.json().catch(() => ({}));
+          if (!cancelled) setReqs(reqJson.requests || reqJson.data || []);
+        } else {
+          toast('Could not refresh your update requests — showing the list you already have', 'red');
+        }
       } catch {
-        // leave empty
+        // leave the existing list untouched
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -1022,8 +1134,16 @@ export default function UpdateRequestsPage() {
       : null;
     return {
       id: r.id,
-      cat: photo ? 'Profile Photo' : (CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update'),
+      // BUG_414 — proper request title: "<Section> change request" / "Profile
+      // Photo change request"; section-edit rows carry "Family & Dependents
+      // (section edit)" as label, so the suffix is trimmed. No raw keys.
+      cat: photo ? 'Profile Photo'
+        : r.category === 'profile_section' ? String(r.fieldLabel || 'Profile section').replace(/\s*\(section edit\)\s*$/i, '')
+        : (CATEGORY_LABELS[r.category] || r.fieldLabel || r.fieldName || 'Profile Update'),
+      // BUG_414 — short readable reference instead of the raw UUID.
+      ref: `REQ-${String(r.id || '').slice(-6).toUpperCase()}`,
       date: fmtDMY(r.requestedAt || r.createdAt),
+      submittedAt: r.requestedAt || r.createdAt || null,
       s,
       major: photo || r.currentTier > 0 || false,
       changes,
@@ -1089,7 +1209,10 @@ export default function UpdateRequestsPage() {
         <NewRequest {...newRequestProps} />
       ) : (
         <>
-          <PageHeader icon="inbox" title="Update Requests"
+          {/* BUG_449 — the employee page is "My update requests" with the New
+              Request action; the admin /employees/update-requests page is the
+              review queue without one. */}
+          <PageHeader icon="inbox" title="My update requests"
             sub="Ask HR to change your profile details and track each request"
             actions={<>
               <Btn icon="refresh" onClick={() => setRefreshKey(k => k + 1)}>Refresh</Btn>
@@ -1121,9 +1244,10 @@ export default function UpdateRequestsPage() {
                     <div key={q.id || i} className={`my-req ${r === q ? 'on' : ''}`} onClick={() => setSel(i)} style={{ cursor: 'pointer' }}>
                       <span className="ic-sq"><Icon name={q.isPhoto ? 'camera' : 'edit'} size={14} /></span>
                       <div className="f1">
-                        <div className="row jb"><b>{q.cat}</b><span className="muted xs">{q.date}</span></div>
+                        {/* BUG_414 — title + clean sub-text (section, fields changed, count); short ref, never the raw UUID or an empty "—" */}
+                        <div className="row jb"><b>{q.cat} change request</b><span className="muted xs">{q.date}</span></div>
                         <div className="row jb mt4">
-                          <span className="muted xs mono">{q.id} · {q.changes.length} change{q.changes.length > 1 ? 's' : ''}</span>
+                          <span className="muted xs" title={q.changes.map((c: [string, string, string]) => c[0]).join(', ')}>{q.changes.length} field{q.changes.length > 1 ? 's' : ''}{q.isPhoto ? '' : ` · ${q.changes.slice(0, 2).map((c: [string, string, string]) => c[0]).join(', ')}${q.changes.length > 2 ? '…' : ''}`} · {q.ref}</span>
                           <div className="row g6">{q.major && <span className="appr-badge"><Icon name="shield" size={10} />HR</span>}<Status s={q.s} /></div>
                         </div>
                       </div>
@@ -1131,7 +1255,11 @@ export default function UpdateRequestsPage() {
                   ))}
                 </div>
               </Card>
-              <Card title={`${r.cat} change request`} sub={`${r.id} · raised ${r.date}`}
+              {/* BUG_404/414 — "<Section> change request" + name / employee ID /
+                  section / field count in the sub-text; status, submitted date,
+                  approver, decision date and comments in the body. */}
+              <Card title={`${r.cat} change request`}
+                sub={[me?.firstName || me?.lastName ? `${me.firstName || ''} ${me.lastName || ''}`.trim() : '', me?.employeeId, r.ref, `${r.changes.length} field${r.changes.length > 1 ? 's' : ''}`, `submitted ${r.date}`].filter(Boolean).join(' · ')}
                 actions={<div className="row g6">{r.major && <span className="appr-badge"><Icon name="shield" size={10} />Requires HR approval</span>}<Status s={r.s} /></div>}>
                 {r.isPhoto ? (
                   /* BUG_410 — old / new photo thumbnails, click to enlarge */
@@ -1167,29 +1295,40 @@ export default function UpdateRequestsPage() {
                   </Section>
                 )}
                 {r.s === 'Auto-applied' && !r.reviewer && (
-                  <div className="info-b g mt12"><Icon name="check" size={15} /><div><b>Auto-applied.</b> This was a low-risk change, so no reviewer decision was needed{r.eff ? ` — applied on ${r.eff}` : ''}.</div></div>
+                  <div className="info-b g" style={MT12}><Icon name="check" size={15} /><div><b>Auto-applied.</b> This was a low-risk change, so no reviewer decision was needed{r.eff ? ` — applied on ${r.eff}` : ''}.</div></div>
                 )}
                 <Section title="Approval progress">
-                  <Timeline items={[
-                    { t: 'Submitted by you', s: r.date, state: 'done' },
-                    { t: 'Manager review', s: r.s === 'Pending' ? 'Pending' : 'Reviewed', state: r.s === 'Pending' ? 'cur' : 'done' },
-                    ...(r.major ? [{ t: 'HR approval', s: r.s === 'Pending' ? 'Pending' : r.s, state: r.s === 'Pending' ? '' : 'done' }] : []),
-                    { t: 'Applied to your profile', s: ['Approved', 'Auto-applied'].includes(r.s) ? 'Applied' : 'On approval', state: ['Approved', 'Auto-applied'].includes(r.s) ? 'done' : '' },
-                  ]} />
+                  {/* BUG_387/445 — the timeline follows the route the request really took:
+                      low-risk changes never pass a reviewer, so no fake "Manager review" step. */}
+                  {r.major ? (
+                    <Timeline items={[
+                      { t: 'Submitted by you', s: r.date, state: 'done' },
+                      { t: 'Manager review', s: r.s === 'Pending' ? 'Pending' : ['Rejected', 'Withdrawn'].includes(r.s) ? r.s : 'Reviewed', state: r.s === 'Pending' ? 'cur' : 'done' },
+                      { t: 'HR approval', s: r.s === 'Pending' ? 'Pending' : r.s, state: r.s === 'Pending' ? '' : 'done' },
+                      { t: 'Applied to your profile', s: ['Approved', 'Auto-applied'].includes(r.s) ? 'Applied' : 'On approval', state: ['Approved', 'Auto-applied'].includes(r.s) ? 'done' : '' },
+                    ]} />
+                  ) : (
+                    <Timeline items={[
+                      { t: 'Submitted by you', s: r.date, state: 'done' },
+                      { t: 'Auto-applied (low-risk)', s: r.s === 'Rejected' || r.s === 'Withdrawn' ? r.s : 'Applied', state: r.s === 'Rejected' || r.s === 'Withdrawn' ? '' : 'done' },
+                    ]} />
+                  )}
                 </Section>
                 <div className="ffoot">
                   <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : r.s === 'Withdrawn' ? 'You withdrew this request — raise a fresh one any time' : 'Changes are now on your profile and in your edit log'}</span>
                   <div className="row g8">
-                    {r.s === 'Pending' && (
+                    {/* BUG_405/446 — the requester's ONLY action: Withdraw, while Pending.
+                        Approve / Reject are never shown to the requester (BUG_403). */}
+                    {(r.s === 'Pending' || r.s === 'Draft') && (
                       <Btn icon="x" onClick={async () => {
                         try {
                           const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), {
                             method: 'PATCH', headers: getAuthHeaders(),
                             body: JSON.stringify({ action: 'cancel', comments: 'Withdrawn by employee' }),
                           });
-                          if (res.ok) { toast('Request withdrawn', 'blue'); setRefreshKey(k => k + 1); }
-                          else { const d = await res.json().catch(() => ({})); toast(`Failed: ${d.error || res.statusText}`, 'red'); }
-                        } catch { toast('Network error', 'red'); }
+                          if (res.ok) { toast('Request withdrawn — it no longer waits for approval'); setRefreshKey(k => k + 1); }
+                          else { const d = await res.json().catch(() => ({})); toast(`Could not withdraw: ${d.error || res.statusText}`, 'red'); }
+                        } catch { toast('Network error — please try again', 'red'); }
                       }}>Withdraw</Btn>
                     )}
                     {r.s === 'Rejected' && <Btn variant="primary" icon="refresh" onClick={() => { setMode('new'); router.replace('/my-profile/update-requests?mode=new'); }}>Raise again</Btn>}
@@ -1220,7 +1359,7 @@ function PhotosTab({ me, items, pendingCount, onOpen, onNew }: PhotosTabProps) {
         {pending ? (
           <div className="info-b a mb12"><Icon name="clock" size={15} /><div><b>A new photo is waiting for HR approval.</b> It is visible to you but not to others until approved.</div></div>
         ) : (
-          <div className="info-b mb12"><Icon name="info" size={15} /><div>No photo is waiting for approval. Your current photo is the one everyone sees.</div></div>
+          <div className="info-b a mb12"><Icon name="info" size={15} /><div>No photo is waiting for approval. Your current photo is the one everyone sees.</div></div>
         )}
         <div style={{ display: 'flex', alignItems: 'center', gap: 28, flexWrap: 'wrap' }}>
           <PhotoThumb src={current} label="Current photo" size={96} onOpen={onOpen} />
