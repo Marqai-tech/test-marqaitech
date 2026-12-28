@@ -261,9 +261,13 @@ export async function GET(req: NextRequest) {
         take: 200,
       });
       const empLinkIds = Array.from(new Set(pcs.map((p) => p.employeeId as string)));
-      const linked = empLinkIds.length
+      // Fetch by link id first, then filter by company scope IN CODE: a
+      // preboarding-converted employee with companyId = NULL (legacy rows /
+      // test flows) belongs to the tenant too — silently dropping it left the
+      // Ready-to-Onboard queue empty even though the joiner exists.
+      const linkedAll = empLinkIds.length
         ? await db.employee.findMany({
-            where: { id: { in: empLinkIds }, ...(companyId ? { companyId } : {}) },
+            where: { id: { in: empLinkIds } },
             select: {
               id: true, employeeId: true, firstName: true, lastName: true, email: true,
               personalEmail: true, phone: true, departmentId: true, designationId: true,
@@ -273,6 +277,7 @@ export async function GET(req: NextRequest) {
             },
           }).catch(() => [])
         : [];
+      const linked = (linkedAll as Array<any>).filter((e: any) => !companyId || !e.companyId || e.companyId === companyId);
       const linkedById = new Map(linked.map((e: any) => [e.id, e]));
       joinersOut = pcs
         .map((p: any) => {
