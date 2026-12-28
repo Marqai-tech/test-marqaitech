@@ -14,7 +14,7 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import {
   PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId,
-  PERSONAL_SECTION_JSON_FIELDS, writeEmployeeColumnValue, applyApprovedProfilePhoto, clearPendingProfilePhoto,
+  isSectionJsonField, writeEmployeeColumnValue, applyApprovedProfilePhoto, clearPendingProfilePhoto,
   isProfilePhotoField, attachUpdateRequestReviewer,
 } from '@/lib/employee-update-request';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
@@ -29,6 +29,31 @@ function corsHeaders() {
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
+}
+
+/**
+ * BUG_389 — "Effective From" arrives from the reviewer form as dd/mm/yyyy
+ * (the HRMS date format). Accept dd/mm/yyyy or an ISO yyyy-mm-dd date and
+ * return it formatted dd/mm/yyyy; '' when blank; null when invalid.
+ */
+function normalizeEffectiveFrom(raw: unknown): string | null {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  let y = 0, m = 0, d = 0;
+  const dmy = /^(\d{1,2})[\/](\d{1,2})[\/](\d{4})$/.exec(s);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (dmy) { d = Number(dmy[1]); m = Number(dmy[2]); y = Number(dmy[3]); }
+  else if (iso) { y = Number(iso[1]); m = Number(iso[2]); d = Number(iso[3]); }
+  else return null;
+  const dt = new Date(y, m - 1, d);
+  if (isNaN(dt.getTime()) || dt.getDate() !== d || dt.getMonth() !== m - 1 || dt.getFullYear() !== y) return null;
+  return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+}
+
+/** Reviewer comments with the optional effective-from note appended (shown to the employee). */
+function withEffectiveNote(comments: string, effNote: string): string | null {
+  const joined = [comments, effNote].filter(Boolean).join(' · ');
+  return joined || null;
 }
 
 // BUG_404 — `reviewedBy` (approver user) + `reviewedAt` (decision date) are
@@ -117,34 +142,39 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       }
     }
 
-    // ─── Cancel (owner only, while pending or draft) ───
+    // ─── Withdraw (BUG_405/446: request OWNER only, only while pending / draft) ───
     if (action === 'cancel') {
-      if (updateRequest.requestedById !== auth.userId && !isAdmin) {
-        return NextResponse.json({ error: 'Only the requester or admin can cancel' }, { status: 403, headers: corsHeaders() });
+      // BUG_405/446 — Withdraw is the requester's own action. Reviewers never
+      // withdraw someone else's request (their decisions are Approve / Reject /
+      // Send back), so the former "or admin" bypass is gone.
+      if (updateRequest.requestedById !== auth.userId) {
+        return NextResponse.json({ error: 'Only the requester can withdraw this request' }, { status: 403, headers: corsHeaders() });
       }
       if (!['pending', 'draft'].includes(updateRequest.status)) {
-        return NextResponse.json({ error: `Cannot cancel a request that is ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: `This request is already ${updateRequest.status} — only a pending request can be withdrawn` }, { status: 400, headers: corsHeaders() });
       }
       await db.employeeUpdateRequest.update({
         where: { id },
         data: { status: 'cancelled', approverComments: comments },
       });
+      // Pending approval steps are closed, so the request leaves the approver's
+      // My Approvals / Update Requests pending list immediately.
       await (db as any).employeeUpdateApprovalStep.updateMany({
         where: { updateRequestId: id, status: 'pending' },
-        data: { status: 'skipped', comments: 'Request cancelled', actedAt: new Date() },
+        data: { status: 'skipped', comments: 'Request withdrawn by the employee', actedAt: new Date() },
       });
       // BUG_409 — withdrawing a photo request also drops the parked photo.
       if (isProfilePhotoField(updateRequest.fieldName)) {
         await clearPendingProfilePhoto(db as unknown as Record<string, unknown>, updateRequest.employeeId);
       }
-      // BUG_450 — withdrawn requests land in the audit log so the employee
-      // and HR can see who withdrew what and when.
+      // BUG_405/446 — the withdrawal is logged (who withdrew what, when) so it
+      // shows in the employee Edit Log next to the other request events.
       try {
         await writeAuditLog(db as any, {
           userId: auth.userId,
           action: 'update_request_withdrawn',
           module: 'employees',
-          details: `Withdrawn: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
+          details: `Withdrawn by requester: ${updateRequest.fieldLabel || updateRequest.fieldName}`,
           targetEmployeeId: updateRequest.employeeId,
           section: updateRequest.category,
           fieldName: updateRequest.fieldName,
@@ -155,7 +185,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           approvalStatus: 'withdrawn',
         });
       } catch { /* non-fatal */ }
-      return NextResponse.json({ message: 'Request cancelled' }, { headers: corsHeaders() });
+      return NextResponse.json({ message: 'Request withdrawn', finalized: true }, { headers: corsHeaders() });
     }
 
     // ─── §10.3 Send Back for Correction (approver returns to employee) ───
@@ -165,8 +195,21 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       const approverName = (actor as { name?: string | null; email?: string | null } | null)?.name
         || (actor as { email?: string | null } | null)?.email
         || 'Admin';
-      if (!isAdmin && !(updateRequest.approverUserId === auth.userId)) {
-        return NextResponse.json({ error: 'Only an approver or admin can send back for correction' }, { status: 403, headers: corsHeaders() });
+      // BUG_403/444 — same actor rule as Approve / Reject: the current-tier
+      // approver (approverUserId on the request is only set AFTER a decision, so
+      // it can never identify the reviewer of a pending request) or an admin;
+      // never the requester.
+      if (updateRequest.requestedById === auth.userId) {
+        return NextResponse.json({ error: 'You cannot send back your own request' }, { status: 403, headers: corsHeaders() });
+      }
+      if (updateRequest.status !== 'pending') {
+        return NextResponse.json({ error: `This request is already ${updateRequest.status}` }, { status: 400, headers: corsHeaders() });
+      }
+      const pendingStep = isProfilePhotoField(updateRequest.fieldName)
+        ? null
+        : await (db as any).employeeUpdateApprovalStep.findFirst({ where: { updateRequestId: id, tier: updateRequest.currentTier || 1, status: 'pending' } }).catch(() => null);
+      if (!isAdmin && !(pendingStep && pendingStep.approverUserId === auth.userId)) {
+        return NextResponse.json({ error: 'Only the assigned approver can send back for correction' }, { status: 403, headers: corsHeaders() });
       }
       if (!comments) {
         return NextResponse.json({ error: 'Correction remarks are required when sending back (§10.3)' }, { status: 400, headers: corsHeaders() });
@@ -237,6 +280,14 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (!['approve', 'reject'].includes(action)) {
       return NextResponse.json({ error: 'Unknown action' }, { status: 400, headers: corsHeaders() });
     }
+    // BUG_389/404 — the reviewer's "Effective From" date (dd/mm/yyyy) travels
+    // with the decision: it is recorded on the request comments, in the audit
+    // row and in the employee notification instead of being dropped.
+    const effectiveFrom = normalizeEffectiveFrom(body.effectiveFrom);
+    if (body.effectiveFrom && !effectiveFrom) {
+      return NextResponse.json({ error: 'Effective From must be a valid date in dd/mm/yyyy format' }, { status: 400, headers: corsHeaders() });
+    }
+    const effNote = effectiveFrom ? `Effective from ${effectiveFrom}` : '';
     // Task 88 (spec rule 4): the admin must provide a reason when rejecting.
     if (action === 'reject' && !comments) {
       return NextResponse.json({ error: 'A rejection reason is required' }, { status: 400, headers: corsHeaders() });
@@ -280,18 +331,20 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         where: { id: step.id },
         data: {
           status: action === 'approve' ? 'approved' : 'rejected',
-          comments: comments || null,
+          comments: withEffectiveNote(comments, effNote),
           actedAt: new Date(),
           approverUserId: auth.userId,
         },
       });
     }
+    const decisionComments = withEffectiveNote(comments, effNote);
+    const decisionCommentVar = decisionComments ? `Comments: ${decisionComments}` : '';
 
     if (action === 'reject') {
       // Reject the whole request
       await db.employeeUpdateRequest.update({
         where: { id },
-        data: { status: 'rejected', approverUserId: auth.userId, approverComments: comments, approvedAt: new Date() },
+        data: { status: 'rejected', approverUserId: auth.userId, approverComments: decisionComments, approvedAt: new Date() },
       });
       // BUG_409 — a rejected photo request drops the parked photo; the live photo stays.
       if (isProfilePhotoField(updateRequest.fieldName)) {
@@ -309,7 +362,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           fieldName: updateRequest.fieldName,
           oldValue: updateRequest.oldValue || null,
           newValue: updateRequest.newValue || null,
-          reason: comments || null,
+          reason: decisionComments,
           requestId: id,
           approvalStatus: 'rejected',
         });
@@ -327,7 +380,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
               Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
               Status: 'REJECTED',
               Approver_Name: approverName,
-              Comment: comments ? `Comments: ${comments}` : '',
+              Comment: decisionCommentVar,
             },
             entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
             origin: req.headers.get('origin') || undefined,
@@ -352,7 +405,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       // which is what the UIs label "Auto-applied".
       await db.employeeUpdateRequest.update({
         where: { id },
-        data: { status: 'approved', approverUserId: auth.userId, approverComments: comments, approvedAt: new Date() },
+        data: { status: 'approved', approverUserId: auth.userId, approverComments: decisionComments, approvedAt: new Date() },
       });
 
       // Shared post-apply steps — BUG_450: every approved request writes an
@@ -365,7 +418,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
             userId: auth.userId,
             action: 'update_request_applied',
             module: 'employees',
-            details,
+            details: effNote ? `${details} (${effNote})` : details,
             targetEmployeeId: updateRequest.employeeId,
             section: updateRequest.category,
             fieldName: updateRequest.fieldName,
@@ -373,7 +426,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
             newValue: updateRequest.newValue || null,
             requestId: id,
             approvalStatus: 'approved',
-            reason: comments || null,
+            reason: decisionComments,
           });
         } catch { /* non-fatal */ }
       };
@@ -390,7 +443,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
                 Field_Name: updateRequest.fieldLabel || updateRequest.fieldName,
                 Status: statusLabel,
                 Approver_Name: approverName,
-                Comment: comments ? `Comments: ${comments}` : '',
+                Comment: decisionCommentVar,
               },
               entity: { type: 'employee_update_request', id, link: '/employees/update-requests' },
               origin: req.headers.get('origin') || undefined,
@@ -433,30 +486,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           return NextResponse.json({ message: `Request approved and applied to employee record (${sectionResult.applied} item(s))`, finalized: true }, { headers: corsHeaders() });
         }
 
-        // Handle JSON-encoded values
-        // BUG_382 — suffix / alias / place of birth have no Employee column;
-        // they live in the onboarding Personal section JSON. Approved values
-        // are merged into that section instead of a column write.
-        if (PERSONAL_SECTION_JSON_FIELDS.includes(updateRequest.fieldName as (typeof PERSONAL_SECTION_JSON_FIELDS)[number])) {
-          const secRow = await (db as any).employeeProfileSection.findFirst({
-            where: { employeeId: updateRequest.employeeId, sectionKey: 'personal' },
-          });
-          let secData: Record<string, unknown> = {};
-          try { secData = secRow?.data ? (typeof secRow.data === 'string' ? JSON.parse(secRow.data) : secRow.data) : {}; } catch { secData = {}; }
-          secData = { ...secData, [updateRequest.fieldName]: newValue };
-          if (secRow) {
-            await (db as any).employeeProfileSection.update({ where: { id: secRow.id }, data: { data: JSON.stringify(secData) } });
-          } else {
-            await (db as any).employeeProfileSection.create({
-              data: {
-                employeeId: updateRequest.employeeId,
-                sectionKey: 'personal',
-                sectionName: 'Personal',
-                status: 'in_progress',
-                data: JSON.stringify(secData),
-              },
-            });
-          }
+        // BUG_382/413 — suffix / alias / place of birth / Aadhaar-PAN names /
+        // Voter ID / visa / bank branch have no Employee column; they live in an
+        // onboarding profile-section JSON block. The shared accessor
+        // (writeEmployeeColumnValue → writeSectionJsonValue) merges the approved
+        // value into that section, so the generic apply path below covers them.
+        if (isSectionJsonField(updateRequest.fieldName)) {
+          await writeEmployeeColumnValue(looseDb, updateRequest.employeeId, updateRequest.fieldName, newValue);
           await markApplied();
           await recordApprovalAudit(`Approved & applied by ${approverName}: ${updateRequest.fieldLabel || updateRequest.fieldName}`);
           await notifyResult('APPROVED & APPLIED');

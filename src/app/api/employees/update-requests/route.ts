@@ -47,7 +47,10 @@ export async function GET(req: NextRequest) {
     // employee update requests. Older rows created by
     // `PUT /api/employees/[id]` carry the raw-API reason text and are hidden
     // from every list scope (they are not the employee's own requests).
-    const NOT_ADMIN_EDIT = { reason: { not: { startsWith: 'Admin edit via' } } };
+    // BUG_407 — a plain `NOT LIKE` drops every row whose reason is NULL (SQL
+    // three-valued logic), which emptied the employee's list ("No update
+    // requests") although requests existed — NULL reasons must stay visible.
+    const NOT_ADMIN_EDIT = { OR: [{ reason: null }, { reason: { not: { startsWith: 'Admin edit via' } } }] };
 
     let where: Record<string, unknown> = {};
     // Optional client-side filters (edit-log page dropdowns)
@@ -96,7 +99,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ requests: hydrated }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Employee update requests GET error:', error);
-    return NextResponse.json({ requests: [] }, { headers: corsHeaders() });
+    // BUG_407 — a failed load must not look like "no requests": answer 500 so
+    // the pages keep the list they already have instead of clearing it.
+    return NextResponse.json({ error: 'Could not load update requests' }, { status: 500, headers: corsHeaders() });
   }
 }
 
