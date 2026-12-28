@@ -199,6 +199,21 @@ const PROVIDER = (v: unknown): string => {
   return s === '' ? 'Not provided' : s;
 };
 
+// BUG_306 — bank account numbers never render in full anywhere in the request
+// UI: the value on record and the stored request values are shown masked
+// (••••1234). The full number travels only inside the request payload so HR
+// can apply the change.
+function maskAccountNumber(v: unknown): string {
+  const s = String(v ?? '').replace(/\s+/g, '');
+  if (!s) return '';
+  return `••••${s.slice(-4)}`;
+}
+
+/** True when a request row / field is the bank account number (mask it). */
+function isAccountNumberField(field: unknown, label?: unknown): boolean {
+  return String(field ?? '') === 'bankAccountNo' || /account number/i.test(String(label ?? ''));
+}
+
 function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[] {
   const personal = secMap.personal || {};
   const address = secMap.address || {};
@@ -370,6 +385,12 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       k: 'bank', name: 'Bank Details', ic: 'briefcase', by: 'You',
       src: 'ESS onboarding · Bank section',
       doc: { text: 'Cancelled cheque / passbook — required for any bank detail change' },
+      // BUG_306 — the owner badge is 'You': the EMPLOYEE fills these in the
+      // onboarding Bank section (the old build tagged them HR). Value on
+      // record reads the Employee columns first (what HR self-fill / an
+      // approved request wrote) and falls back to the onboarding Bank section
+      // JSON (what the employee actually entered) — never "NOT PROVIDED"
+      // when onboarding captured it. Account numbers are masked on screen.
       fields: [
         { label: 'Account Holder Name', col: 'accountHolderName', v: PROVIDER(me?.accountHolderName || bank.accountHolderName).toUpperCase(), major: true, proof: true },
         { label: 'Bank Name', col: 'bankName', v: PROVIDER(me?.bankName || bank.bankName), major: true, proof: true },
@@ -377,7 +398,7 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
           label: 'Account Type', col: 'accountType', v: PROVIDER(me?.accountType || bank.accountType), major: true, proof: true,
           opts: ['Savings', 'Current', 'Salary'].filter(x => x.toLowerCase() !== PROVIDER(me?.accountType || bank.accountType).toLowerCase()).map(x => ({ value: x, label: x })),
         },
-        { label: 'Account Number', col: 'bankAccountNo', v: PROVIDER(me?.bankAccountNo || bank.accountNumber), major: true, proof: true },
+        { label: 'Account Number', col: 'bankAccountNo', v: maskAccountNumber(me?.bankAccountNo || bank.accountNumber) || 'Not provided', major: true, proof: true },
         { label: 'IFSC Code', col: 'bankIfscCode', v: PROVIDER(me?.bankIfscCode || bank.ifsc).toUpperCase(), major: true, proof: true },
         // BUG_413 — the Bank step's "Branch" (bank branch name) is stored in the Bank section JSON.
         { label: 'Bank Branch', col: 'bankBranch', v: PROVIDER(bank.branch), major: true, proof: true },
@@ -451,7 +472,11 @@ const EMPTY_MASTERS = { departments: [], designations: [], companies: [], branch
 // ─── Section editors (multi-entry) ─────────────────────────────────────────
 
 function FamilyEditor({ initial, setEntries }: { initial: any[]; setEntries: (rows: any[]) => void }) {
-  const rows: any[] = Array.isArray(initial) && initial.length ? initial : [{ name: '', relation: '', gender: '', occupation: '', dob: '', illness: '' }];
+  // BUG_305 — "Known illness (optional)" removed: the Update Request form must
+  // offer exactly what onboarding captures for a dependant (name, relation,
+  // gender, occupation, DOB). Older section rows may still carry an illness
+  // value — it is dropped when the request is submitted.
+  const rows: any[] = Array.isArray(initial) && initial.length ? initial : [{ name: '', relation: '', gender: '', occupation: '', dob: '' }];
   const upd = (i: number, k: string, v: string) => setEntries(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
   return (
     <div className="req-entries" style={{ display: 'grid', gap: 12 }}>
@@ -467,11 +492,10 @@ function FamilyEditor({ initial, setEntries }: { initial: any[]; setEntries: (ro
             <Field label="Gender"><input className="inp" value={r.gender || ''} onChange={e => upd(i, 'gender', e.target.value)} /></Field>
             <Field label="Occupation"><input className="inp" value={r.occupation || ''} onChange={e => upd(i, 'occupation', e.target.value)} /></Field>
             <Field label="Date of birth" hint="dd/mm/yyyy"><input className="inp" value={dispDate(r.dob)} onChange={e => upd(i, 'dob', e.target.value)} placeholder="dd/mm/yyyy" /></Field>
-            <Field label="Known illness (optional)"><input className="inp" value={r.illness || ''} onChange={e => upd(i, 'illness', e.target.value)} /></Field>
           </div>
         </div>
       ))}
-      <Btn small variant="ghost" icon="plus" onClick={() => setEntries([...rows, { name: '', relation: '', gender: '', occupation: '', dob: '', illness: '' }])}>Add dependant</Btn>
+      <Btn small variant="ghost" icon="plus" onClick={() => setEntries([...rows, { name: '', relation: '', gender: '', occupation: '', dob: '' }])}>Add dependant</Btn>
     </div>
   );
 }
@@ -636,7 +660,9 @@ function NewRequest({
   /** BUG_441 — inline validation for a single field value (DOB / mobile); returns the error text or ''. */
   const fieldError = (x: FieldDef, raw: string): string => {
     if (x.col === 'dateOfBirth') return dateOfBirthError(isoFromDMY(raw), dateOfJoining) || '';
-    if (x.col && ['phone', 'alternatePhone', 'emergencyContactPhone'].includes(x.col)) {
+    // BUG_305 — 'alternatePhone' is not captured anywhere, so it is never a
+    // field here; only the real mobile / emergency-contact numbers validate.
+    if (x.col && ['phone', 'emergencyContactPhone'].includes(x.col)) {
       const m = mobileTenDigits(raw);
       return m.ok ? '' : m.error;
     }
@@ -726,9 +752,17 @@ function NewRequest({
         })];
       } else if (sectionMode) {
         if (c.section === 'family' && familyRows) {
+          // BUG_305 — explicit row shape: never-captured keys (illness) and
+          // blanks cannot leak into the request payload.
           const entries = familyRows
             .filter(r => (r.name || '').trim())
-            .map(r => ({ ...r, dob: isoFromDMY(r.dob) || null }));
+            .map(r => ({
+              name: (r.name || '').trim(),
+              relation: r.relation || '',
+              gender: r.gender || '',
+              occupation: r.occupation || '',
+              dob: isoFromDMY(r.dob) || null,
+            }));
           if (!entries.length) { toast('Add at least one dependant with a name', 'red'); setSubmitting(false); return; }
           posts = [fetch(apiUrl('/api/employees/update-requests'), {
             method: 'POST', headers,
@@ -785,7 +819,7 @@ function NewRequest({
           return;
         }
         const mobileValues: Record<string, string> = {};
-        for (const f of picked.filter(x => ['phone', 'alternatePhone', 'emergencyContactPhone'].includes(String(x.col)))) {
+        for (const f of picked.filter(x => ['phone', 'emergencyContactPhone'].includes(String(x.col)))) {
           // Already validated above — keep the normalised local 10 digits.
           const m = mobileTenDigits(vals[f.label].v || '');
           if (m.ok) mobileValues[f.label] = m.digits;
@@ -919,8 +953,17 @@ function NewRequest({
               return (
                 <div key={x.label} className={'chg-row ' + (s.on ? 'on' : '')}>
                   <span className={'cbx ' + (s.on ? 'on' : '')} onClick={() => !x.lockNote && set(x.label, { on: !s.on })} style={{ cursor: x.lockNote ? 'not-allowed' : 'pointer' }}>{s.on && <Icon name="check" size={11} stroke={3} />}</span>
-                  {/* BUG_387/388 — the row tag states the field's route: HR approval, or HR approval + mandatory proof. */}
-                  <b className="sm row g6">{x.label}{x.major && <span className="hr-tag" title={x.proof ? 'Change needs HR approval and a proof document' : 'Change needs HR approval'}><Icon name="shield" size={9} />{x.proof ? 'HR + proof' : 'HR'}</span>}{!x.major && !x.lockNote && <span className="muted xs" title="Low-risk: applied without a reviewer">auto</span>}</b>
+                  {/* BUG_306 — the row tag is the field's REAL owner (per the
+                      Expected Update Request Fields sheet): 'HR' only for
+                      HR-entered fields, 'You' for everything the employee
+                      fills in onboarding (bank, address, emergency…). The
+                      approval route is a separate neutral hint so "needs HR
+                      approval" can no longer be read as "HR-entered". */}
+                  <b className="sm row g6">{x.label}
+                    <span className={'src-tag ' + (c.by === 'HR' ? 'hr' : 'you')}>{c.by === 'HR' ? 'HR' : 'You'}</span>
+                    {x.major && <span className="hr-tag" title={x.proof ? 'Change needs HR approval and a proof document' : 'Change needs HR approval'}>{x.proof ? 'Needs approval + proof' : 'Needs approval'}</span>}
+                    {!x.major && !x.lockNote && <span className="muted xs" title="Low-risk: applied without a reviewer">auto</span>}
+                  </b>
                   <span className="cur">{x.v}</span>
                   {x.lockNote
                     ? <span className="muted xs" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Icon name="lock" size={12} />{x.lockNote}</span>
@@ -1121,7 +1164,14 @@ export default function UpdateRequestsPage() {
       };
       changes = parseEntries(r.newValue, r.fieldLabel || r.fieldName);
     } else {
-      changes = [[r.fieldLabel || r.fieldName, r.oldValue || MISSING, r.newValue || MISSING]];
+      // BUG_306 — account numbers are masked in the employee's own request
+      // list (old AND new values) exactly like in the review queue.
+      const acc = isAccountNumberField(r.fieldName, r.fieldLabel);
+      changes = [[
+        r.fieldLabel || r.fieldName,
+        acc ? (maskAccountNumber(r.oldValue) || MISSING) : (r.oldValue || MISSING),
+        acc ? (maskAccountNumber(r.newValue) || MISSING) : (r.newValue || MISSING),
+      ]];
     }
     const rawStatus = String(r.status || 'pending');
     // BUG_445 — 'applied' means "auto-applied by the employee (no reviewer)".
@@ -1220,7 +1270,11 @@ export default function UpdateRequestsPage() {
             </>} />
           <div className="info-b a mb12">
             <Icon name="shield" size={15} />
-            <div><b>You can request changes only to details captured at onboarding.</b> Fields marked HR need proof and HR approval — e.g. DOB, ID numbers, bank and anything HR entered for you.</div>
+            {/* BUG_306 — owner wording matches the new per-field tags: 'HR' /
+                'You' say WHO entered the value, 'Needs approval' says what
+                happens to a change (bank details are employee-entered but
+                still go through HR approval). */}
+            <div><b>You can request changes only to details captured at onboarding.</b> Fields marked <b>You</b> are the ones you filled in; fields marked <b>HR</b> were entered by HR. Changes tagged <b>Needs approval</b> (DOB, ID numbers, bank details…) go to HR before they touch your record; low-risk fields apply at once.</div>
           </div>
           {/* BUG_445 — reviewer-approved requests keep the status 'approved' and
               list under "Approved"; only low-risk self-service changes are
