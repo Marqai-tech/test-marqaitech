@@ -7,10 +7,14 @@
  * auto-mapping, server-side validation and the final import.
  *
  * The tenant's Employee Settings (/employees/configuration + /employees/settings)
- * override the base registry through /api/import/schema, which merges the
- * stored EmployeeModuleSetting profile_fields config (mandatory / enabled)
- * over BASE_SECTIONS below.
+ * override the base registry through buildImportSchema() below (shared by
+ * /api/import/schema, the template and the existing-employees export), which
+ * merges the stored EmployeeModuleSetting profile_fields config (mandatory /
+ * enabled) over BASE_SECTIONS and adds the LIVE masters + Bulk Operations
+ * settings flags (BUG_399).
  */
+
+import { getEmpModuleRules, bulkOpConfig, type SeriesRow } from './employee-module-rules';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -116,6 +120,12 @@ export const BASE_SECTIONS: ImportSection[] = [
     // BUG_397 — only fields HR is REQUIRED to enter in Add Employee are
     // mandatory in bulk import; mobile is optional there, so req = 0.
     F('mobile', 'Mobile Number', 'mobile', 0, null, { aliases: ['mobile', 'phone', 'contact number', 'mobile no'], example: '9876543210' }),
+    // BUG_390/500 — Add Employee's optional "Company Email ID" lives in Basic
+    // Information. Optional here too (BUG_397/499): the login falls back to the
+    // personal email when it is blank. The rest of the old "Company Email &
+    // Work Information" section (work phone, LinkedIn) is not part of Add
+    // Employee any more (BUG_498) and is retired from the HR template.
+    F('officialEmail', 'Company Email ID', 'email', 0, null, { aliases: ['mail', 'work email', 'company email', 'company email id', 'office email', 'official email', 'email'], example: 'sneha.r@marqaitech.com', desc: 'Optional company email — used as the login email when present, otherwise the personal email is used.' }),
     // BUG_397 — DOB and Gender are filled by the EMPLOYEE in onboarding. They
     // stay in the registry so a file that contains them is still validated and
     // imported, but they are never mandatory in the HR bulk import.
@@ -161,14 +171,14 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('shift', 'Shift', 'select', 0, 'shifts'),
     F('reportingManager', 'Reporting Manager', 'employee', 1, 'employees', { aliases: ['manager', 'reporting to', 'reports to', 'reporting manager name'], example: 'Rohan Kulkarni (MARQ-001)', desc: 'Existing employee — name or Employee ID.' }),
     F('workLocation', 'Branch / Work Location', 'select', 1, 'branches', { aliases: ['location', 'branch', 'office', 'work location', 'branch/location', 'work location / branch', 'branch / location'] }),
-    F('workMode', 'Work Mode', 'select', 0, 'workModes'),
+    // BUG_390 — Work Mode and Source of Hire are not Add Employee fields and
+    // are retired from the HR template (Employee-owned details stay out too).
     F('skill', 'Skill', 'text', 0, null, { aliases: ['primary skill', 'skills'], example: 'Java' }),
     F('employeeRole', 'Employee Role', 'select', 0, 'employeeRoles', { aliases: ['role', 'user role', 'login role'], desc: 'Login role for the new account — a role name or key from Tenant Management → Roles (blank = Employee).' }),
     // BUG_512 — 'Employment Status' removed from the import registry (banned
     // column): employee status is derived server-side from Employee
     // Configuration → Probation & Notice on create.
-    F('costCenter', 'Cost Center', 'text', 0),
-    F('sourceOfHire', 'Source of Hire', 'text', 0, null, { example: 'Job Portal' }),
+    F('costCenter', 'Cost Centre', 'text', 0, null, { aliases: ['cost center', 'cost centre', 'cost ctr'] }),
   ]),
   S('Tenure, Probation & Contract', [
     F('probationPeriod', 'Probation Period', 'select', 0, 'probationPeriods', { desc: 'Auto-assigned from Employee Configuration → Probation & Notice when left blank.' }),
@@ -177,30 +187,22 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('contractEnd', 'Contract End Date', 'date', 0, null, { cond: { f: 'employeeType', in: ['Contract', 'Intern', 'Consultant'] } }),
     F('noticePeriod', 'Notice Period (days)', 'number', 0, null, { example: '30', min: 0, max: 180, desc: 'Auto-assigned from the Probation & Notice notice table when left blank.' }),
   ]),
-  S('Company Email & Work Information', [
-    // BUG_397 — the company email is OPTIONAL in Add Employee (BUG_499/500:
-    // "Company Email ID"); the login falls back to the personal email. It is
-    // optional in the HR bulk import too.
-    F('officialEmail', 'Official Email', 'email', 0, null, { aliases: ['mail', 'work email', 'company email', 'company email id', 'office email', 'email'], example: 'sneha.r@marqaitech.com', desc: 'Optional company email — used as the login email when present, otherwise the personal email is used.' }),
-    F('workPhone', 'Work Phone / Extension', 'text', 0, null, { aliases: ['extension', 'work phone'] }),
-    F('linkedin', 'LinkedIn Profile', 'text', 0, null, { aliases: ['linkedin url'] }),
-  ]),
-  S('Attendance, Transport & Facilities', [
+  // BUG_390/512 — the old "Company Email & Work Information", "Attendance,
+  // Transport & Facilities", "Payroll & Company Statutory" sections carried
+  // fields that are NOT part of Add Employee (work phone, LinkedIn, biometric
+  // ID, transport, weekly off, pay group, salary template, CTC, tax regime…).
+  // Only what HR really maintains in Add Employee stays in the HR template.
+  S('Attendance, Payroll & Assets', [
     F('attendancePolicy', 'Attendance Policy', 'select', 0, 'attendancePolicies'),
-    F('weeklyOff', 'Weekly Off', 'select', 0, 'weeklyOffs'),
-    F('biometricId', 'Biometric / Device ID', 'text', 0),
-    F('transportRequired', 'Transport Required', 'select', 0, 'yesNo'),
-    F('assets', 'Assets to Issue', 'text', 0, null, { example: 'Laptop, ID card' }),
-  ]),
-  S('Payroll & Company Statutory', [
-    F('payGroup', 'Pay Group', 'text', 0, null, { example: 'Monthly - India' }),
-    F('salaryTemplate', 'Salary Template', 'text', 0, null, { example: 'Standard CTC' }),
-    F('annualCtc', 'Annual CTC (INR)', 'number', 0, null, { aliases: ['ctc', 'annual ctc', 'salary', 'ctc inr'], example: '537744', min: 0 }),
-    F('ctcEffectiveFrom', 'CTC Effective From', 'date', 0),
     F('paymentMode', 'Payment Mode', 'select', 0, 'paymentModes'),
-    F('variablePay', 'Variable Pay (%)', 'number', 0, null, { min: 0, max: 100 }),
-    F('taxRegime', 'Tax Regime', 'select', 0, 'taxRegimes'),
+    F('assets', 'Asset Allocation', 'text', 0, null, { aliases: ['assets', 'assets to issue'], example: 'Laptop, ID card' }),
   ]),
+  S('Policies & Assignments', [
+    F('leavePolicy', 'Leave Policy', 'select', 0, 'leavePolicies'),
+  ]),
+  // ── Employee-owned sections below are kept in the registry so a file that
+  // still carries them is validated and (API-level) imported — they never
+  // appear in the HR template / export / Map Fields (owner = 'employee').
   S('Bank Details', [
     // BUG_397 — bank details are filled by the employee in onboarding; in bulk
     // import they are OPTIONAL (never conditionally required on Payment Mode).
@@ -258,12 +260,8 @@ export const BASE_SECTIONS: ImportSection[] = [
     F('offerLetterRef', 'Offer Letter Reference', 'text', 0),
     F('documentsLink', 'Documents Folder Link', 'text', 0, null, { desc: 'Shared drive link; files are attached after creation.' }),
   ]),
-  S('Policies & Assignments', [
-    F('leavePolicy', 'Leave Policy', 'select', 0, 'leavePolicies'),
-    F('expensePolicy', 'Expense Policy', 'text', 0),
-    F('hrbp', 'HR Business Partner', 'employee', 0, 'employees'),
-    F('onboardingWorkflow', 'Onboarding Workflow', 'text', 0, null, { example: 'New Employee Activation' }),
-  ]),
+  // BUG_390 — Expense Policy / HR Business Partner / Onboarding Workflow are
+  // not Add Employee fields and are retired from the HR import registry.
 ];
 
 // ─── Field ownership (BUG_390–399) ──────────────────────────────────────────
@@ -489,19 +487,15 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   shift: { col: 'shift' },
   reportingManager: { col: 'reportingManagerId', reference: 'manager' },
   workLocation: { col: 'branchId', reference: 'branch' },
-  workMode: { col: 'workMode' },
+  // BUG_390 — workMode / sourceOfHire / workPhone / linkedin / CTC / tax
+  // regime / pay group… are not Add Employee fields and were retired from the
+  // import registry, so they are no longer written by the import either.
   // BUG_512 — employmentStatus removed from the import registry (banned
   // column; the Employee.employeeStatus column is derived server-side).
   costCenter: { col: 'costCenter' },
-  sourceOfHire: { col: 'sourceOfHire' },
   noticePeriod: { col: 'noticePeriodDays', number: true },
   officialEmail: { col: 'email' },
-  workPhone: { col: 'workPhone' },
-  linkedin: { col: 'linkedinUrl' },
   attendancePolicy: { col: 'attendancePolicyId', reference: 'attendancePolicy' },
-  annualCtc: { col: 'salary', number: true },
-  variablePay: { col: 'variablePayPercentage', number: true },
-  taxRegime: { col: 'taxRegime' },
   accountHolder: { col: 'accountHolderName' },
   bankName: { col: 'bankName' },
   accountType: { col: 'accountType' },
@@ -539,13 +533,7 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   confirmationDate: {},
   contractStart: {},
   contractEnd: {},
-  payGroup: {},
-  salaryTemplate: {},
-  ctcEffectiveFrom: {},
   paymentMode: {},
-  weeklyOff: {},
-  biometricId: {},
-  transportRequired: {},
   assets: {},
   ecEmail: {},
   nameAsAadhaar: {},
@@ -566,11 +554,10 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
   idProofNumber: {},
   offerLetterRef: {},
   documentsLink: {},
-  expensePolicy: {},
-  hrbp: { reference: 'manager' },
-  onboardingWorkflow: {},
   // BUG_390/402 — Employee Role is the LOGIN role of the new account (User.role
   // key resolved from Tenant Management roles); it is not an Employee column.
+  // (expensePolicy / hrbp / onboardingWorkflow are not Add Employee fields —
+  // retired from the registry, BUG_390.)
   employeeRole: {},
 };
 
@@ -699,4 +686,267 @@ export function schemaCounts(sections: ImportSection[]) {
     mandatory: fields.filter((f) => f.req && !f.cond).length,
     conditional: fields.filter((f) => f.req && f.cond).length,
   };
+}
+
+// ─── Employee ID policies from Employee Settings (BUG_395/396/399) ───────────
+
+/** Fixed policy text — shared by /api/import/validate (report) and /api/import/bulk (row error). */
+export const AUTO_CODES_OFF_ERROR = 'Employee ID is required — "Auto-generate employee codes for blank rows" is OFF in Employee Settings → Bulk Operations';
+export const AUTO_CODES_OFF_FIX = 'Fill the Employee ID column, or switch "Auto-generate employee codes for blank rows" ON in Employee Settings → Bulk Operations';
+
+/** True when Bulk Operations lets blank Employee ID cells take the next series code. */
+export function autoCodesEnabled(bulk: { autoCodes?: boolean } | null | undefined): boolean {
+  return !bulk || bulk.autoCodes !== false;
+}
+
+/**
+ * BUG_395/399 — a TYPED (manual) Employee ID follows Employee Settings →
+ * Employee Code exactly like Add Employee: the section's "Allow manual
+ * override" switch decides whether HR may type an ID at all (the form hides the
+ * option when OFF), and the series' own "Allow manual override" flag is what
+ * Add Employee's create API enforces through nextEmployeeCode({ manualId }).
+ * Returns the error text when the typed ID is not allowed, else null. Blank
+ * cells and update-mode match keys are never checked (new-mode typed IDs only).
+ */
+export function manualEmployeeIdError(
+  sectionManualAllowed: boolean,
+  series: Pick<SeriesRow, 'name' | 'allowManual'> | null,
+  manualId: string | null | undefined,
+): string | null {
+  const id = String(manualId || '').trim();
+  if (!id) return null;
+  if (!sectionManualAllowed) {
+    return `Manual Employee ID "${id}" is not allowed — "Allow manual override" is OFF in Employee Settings → Employee Code`;
+  }
+  if (series && series.allowManual !== true) {
+    return `Manual Employee ID "${id}" is not allowed — the "${series.name}" series has "Allow manual override" OFF (Employee Settings → Employee Code)`;
+  }
+  return null;
+}
+export const MANUAL_ID_FIX = 'Leave the Employee ID cell blank to auto-generate the next code from the series, or enable "Allow manual override" in Employee Settings → Employee Code';
+
+// ─── Settings-aware schema bundle (BUG_390–399) ───────────────────────────────
+// Shared by /api/import/schema (Map Fields + validation overrides), the
+// template workbook (columns / Required flags / Dropdown Values) and the
+// existing-employees export, so the three never drift apart.
+
+/** Grade code from a designation level — same rule as Company → Grades / Add Employee. */
+const gradeCodeOf = (level: number): string => (level <= 1 ? 'E1' : level === 2 ? 'E2' : level === 3 ? 'E3' : level >= 4 ? 'M1' : `L${level}`);
+
+/** Shift names shown when the tenant has no shift master rows yet (Attendance → Shifts is the source otherwise). */
+export const DEMO_SHIFTS = ['General (9:30-18:30)', 'Morning (6-15)', 'Night (21-6)', 'Flexible'];
+
+/**
+ * Minimal structural view of the tenant DB this builder reads. The real
+ * PrismaClient is structurally compatible (method parameters are bivariant), so
+ * no cast is needed at the call sites; the module stays free of generated-client
+ * imports.
+ */
+type ReadDelegate = { findMany(args: unknown): Promise<unknown[]> };
+export type ImportSchemaDb = {
+  company: ReadDelegate;
+  branch: ReadDelegate;
+  department: ReadDelegate;
+  designation: ReadDelegate;
+  employee: ReadDelegate;
+  leavePolicyRule: ReadDelegate;
+  attendancePolicyConfig: ReadDelegate;
+  employeeMasterItem: ReadDelegate;
+  role: ReadDelegate;
+  shift: ReadDelegate;
+  employeeCodeSeries: ReadDelegate;
+  employeeModuleSetting: { findMany(args: unknown): Promise<{ section: string; value: string }[]> };
+};
+
+/** Employee Settings flags the Bulk Import UI / routes act on (BUG_399). */
+export interface ImportSettings {
+  /** Bulk Operations → Auto-generate employee codes for blank rows (BUG_395) */
+  autoCodes: boolean;
+  /** Bulk Operations → Send invites automatically after import (BUG_402) */
+  autoInvite: boolean;
+  /** Bulk Operations → Validate all rows before committing (no partial import) */
+  validateFirst: boolean;
+  /** Bulk Operations card: Import enabled + max rows per batch */
+  importEnabled: boolean;
+  importMaxRows: number;
+  /** Bulk Operations card: Update enabled + max rows per batch */
+  updateEnabled: boolean;
+  updateMaxRows: number;
+  /** Employee Code → Allow manual override (typed IDs in Add Employee) */
+  manualIds: boolean;
+}
+
+export interface ImportSchemaBundle {
+  /** Full registry with the tenant's profile_fields overrides (HR + employee-owned keys) */
+  sections: ImportSection[];
+  counts: ReturnType<typeof schemaCounts>;
+  /** Same counts over the HR-owned subset only (the template / Map Fields) */
+  hrCounts: ReturnType<typeof schemaCounts>;
+  masters: Record<string, string[]>;
+  settings: ImportSettings;
+}
+
+/** Apply the Employee Settings profile_fields overrides over the HR-owned registry fields. */
+export function applyProfileFieldOverrides(
+  overrides: Record<string, { req?: boolean; vis?: boolean; lock?: boolean; stage?: string }>,
+): ImportSection[] {
+  return BASE_SECTIONS.map((s) => ({
+    title: s.title,
+    fields: s.fields
+      .map((f): ImportField & { enabled?: boolean } => {
+        // BUG_397 — overrides drive the HR BULK IMPORT, so they apply ONLY to
+        // HR-owned fields; employee-owned details keep the registry defaults
+        // (their "mandatory" belongs to onboarding, not to the HR file).
+        const o = f.owner === 'hr' ? overrides[f.label] : undefined;
+        if (!o) return { ...f, enabled: true };
+        const out: ImportField & { enabled?: boolean } = { ...f, enabled: true };
+        // A system-locked row, or one staged outside "At Creation (HR)", is not
+        // an at-creation requirement — its req override is ignored.
+        const atCreation = !o.lock && (!o.stage || o.stage === 'At Creation (HR)');
+        if (atCreation && o.req !== undefined) out.req = !!o.req;
+        if (o.vis === false) out.enabled = false;
+        return out;
+      })
+      .filter((f) => f.enabled !== false),
+  })).filter((s) => s.fields.length > 0);
+}
+
+/** Override rows keyed by field LABEL from the merged Employee Module rules (profile_fields). */
+export function profileFieldOverrides(rules: { profileFields?: unknown } | null): Record<string, { req?: boolean; vis?: boolean; lock?: boolean; stage?: string }> {
+  const overrides: Record<string, { req?: boolean; vis?: boolean; lock?: boolean; stage?: string }> = {};
+  const pf = rules?.profileFields as { sections?: Record<string, { n: string; req?: boolean; vis?: boolean; lock?: boolean; stage?: string }[]> } | undefined;
+  if (pf?.sections) {
+    for (const rows of Object.values(pf.sections)) {
+      for (const row of rows || []) {
+        if (row?.n && !overrides[row.n]) overrides[row.n] = row;
+      }
+    }
+  }
+  return overrides;
+}
+
+/**
+ * Build the settings-aware schema bundle for a tenant (BUG_390–399):
+ *   • registry + profile_fields overrides (required / visible at creation)
+ *   • LIVE masters (Company module departments / designations / branches, grades,
+ *     Employee Configuration employment types / sub types / sub departments /
+ *     grades, Tenant Management roles, Attendance shifts, policies)
+ *   • Bulk Operations / Employee Code flags the import acts on
+ * `db === null` (no token) → base registry + static masters, default settings.
+ */
+export async function buildImportSchema(db: ImportSchemaDb | null, tenantId: string | null): Promise<ImportSchemaBundle> {
+  // Company → CompanyGroup.tenantId; company-scoped masters go through their `company` relation
+  const TENANT_GROUP = { companyGroup: { tenantId } };
+  const TENANT_COMPANY = { company: { companyGroup: { tenantId } } };
+  const settings: ImportSettings = {
+    autoCodes: true, autoInvite: false, validateFirst: true,
+    importEnabled: true, importMaxRows: 0, updateEnabled: true, updateMaxRows: 0,
+    manualIds: false,
+  };
+  const masters: Record<string, string[]> = { ...DEFAULT_MASTERS, shifts: [...DEMO_SHIFTS] };
+
+  if (db && tenantId) {
+    // ── Employee Settings (cached, merged over defaults) ──
+    let rules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    try {
+      rules = await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], tenantId);
+    } catch { /* config optional — defaults stand */ }
+    const overrides = profileFieldOverrides(rules);
+    if (rules) {
+      const bulk = rules.bulkOperations;
+      settings.autoCodes = bulk?.autoCodes !== false;
+      settings.autoInvite = !!bulk?.autoInvite;
+      settings.validateFirst = bulk?.validateFirst !== false;
+      const importOp = bulkOpConfig(bulk, 'import');
+      settings.importEnabled = !!importOp?.enabled;
+      settings.importMaxRows = Number(importOp?.maxRows) || 0;
+      const updateOp = bulkOpConfig(bulk, 'update');
+      settings.updateEnabled = !!updateOp?.enabled;
+      settings.updateMaxRows = Number(updateOp?.maxRows) || 0;
+      settings.manualIds = rules.employeeCode?.manual !== false;
+    }
+
+    // ── LIVE masters (Company module is the source; Employee Configuration
+    //    masters + Tenant Management roles complete the Add Employee set) ──
+    // Structural delegates return unknown[]; each live list is typed once here.
+    const rows = async <T>(p: Promise<unknown>): Promise<T[]> => (await p.catch(() => [])) as T[];
+    const [companies, branches, departments, designations, employees, leavePolicies, attendancePolicies, configEmpTypes, configSubTypes, configSubDepts, configGrades, tenantRoles, shifts] = await Promise.all([
+      rows<{ name: string }>(db.company.findMany({ where: TENANT_GROUP, select: { name: true }, orderBy: { name: 'asc' } })),
+      rows<{ name: string }>(db.branch.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' } })),
+      rows<{ name: string }>(db.department.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' } })),
+      rows<{ title: string; level: number; department: { name: string } }>(db.designation.findMany({
+        where: { department: { company: { companyGroup: { tenantId } } }, status: 'active' },
+        select: { title: true, level: true, department: { select: { name: true } } },
+        orderBy: { title: 'asc' },
+      })),
+      rows<{ firstName: string; lastName: string; employeeId: string }>(db.employee.findMany({ select: { firstName: true, lastName: true, employeeId: true }, orderBy: { firstName: 'asc' }, take: 2000 })),
+      rows<{ name: string }>(db.leavePolicyRule.findMany({ where: TENANT_COMPANY, select: { name: true }, orderBy: { name: 'asc' } })),
+      rows<{ name: string }>(db.attendancePolicyConfig.findMany({ where: TENANT_COMPANY, select: { name: true }, orderBy: { name: 'asc' } })),
+      configMasterNames(db, 'employment_type'),
+      configMasterNames(db, 'employee_sub_type'),
+      configMasterNames(db, 'sub_department'),
+      configMasterNames(db, 'grade'),
+      rows<{ key: string; name: string }>(db.role.findMany({
+        where: { OR: [{ tenantId }, { tenantId: null }], status: 'active' },
+        select: { key: true, name: true },
+        orderBy: { level: 'asc' },
+        take: 300,
+      })),
+      rows<{ name: string }>(db.shift.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' }, take: 300 })),
+    ]);
+    const union = (base: string[], extra: string[]): string[] => [...new Set([...base, ...extra].map((s) => String(s || '').trim()).filter(Boolean))];
+    // Grades page (/company/grades) derives the grade master from designation
+    // levels — mirror that here (same E1/E2/E3/M1 codes as Company → Grades and
+    // the Add Employee form) so Import dropdowns match the Company module.
+    const grades = union([...new Set(designations.map((d) => gradeCodeOf(Number(d.level) || 1)))].sort(), configGrades);
+    const subdepartments = union([...new Set(designations.map((d) => d.department?.name).filter(Boolean))] as string[], configSubDepts);
+    const liveShifts = shifts.map((s) => s.name).filter(Boolean);
+    Object.assign(masters, {
+      legalEntities: companies.map((c) => c.name),
+      branches: branches.map((b) => b.name),
+      departments: departments.map((d) => d.name),
+      designations: designations.map((d) => d.title),
+      grades,
+      subdepartments,
+      employees: employees.map((e) => `${e.firstName} ${e.lastName} (${e.employeeId})`.trim()),
+      leavePolicies: leavePolicies.map((p) => p.name),
+      attendancePolicies: attendancePolicies.map((p) => p.name),
+      // Attendance → Shifts is the source; the demo list only while none exist
+      shifts: liveShifts.length ? liveShifts : [...DEMO_SHIFTS],
+      // BUG_390/399 — Employee Configuration masters + Tenant Management roles
+      employeeTypes: union(DEFAULT_MASTERS.employeeTypes, configEmpTypes),
+      employeeSubtypes: union(DEFAULT_MASTERS.employeeSubtypes, configSubTypes),
+      // role NAMES and KEYS from Tenant Management; the import resolves a cell by
+      // role name OR role key
+      employeeRoles: union(tenantRoles.map((r) => r.name || ''), tenantRoles.map((r) => r.key)),
+    });
+
+    const sections = applyProfileFieldOverrides(overrides);
+    return { sections, counts: schemaCounts(sections), hrCounts: schemaCounts(hrSectionsOf(sections)), masters, settings };
+  }
+
+  const sections = baseSections();
+  return { sections, counts: schemaCounts(sections), hrCounts: schemaCounts(hrSectionsOf(sections)), masters, settings };
+}
+
+/** Active names of an Employee Configuration master type (all company scopes + tenant-wide). */
+async function configMasterNames(db: Pick<ImportSchemaDb, 'employeeMasterItem'>, type: string): Promise<string[]> {
+  try {
+    const rows = await db.employeeMasterItem.findMany({
+      where: { type, status: 'active' },
+      select: { name: true },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      take: 500,
+    }) as { name: string }[];
+    return [...new Set(rows.map((r) => r.name).filter(Boolean))];
+  } catch {
+    return []; // table / model not available in this DB — static defaults stand
+  }
+}
+
+/** HR-owned subset of already-merged sections (empty sections dropped). */
+export function hrSectionsOf(sections: ImportSection[]): ImportSection[] {
+  return sections
+    .map((s) => ({ title: s.title, fields: s.fields.filter((f) => (f.owner || fieldOwner(f.key)) === 'hr').map((f) => ({ ...f, section: s.title })) }))
+    .filter((s) => s.fields.length > 0);
 }

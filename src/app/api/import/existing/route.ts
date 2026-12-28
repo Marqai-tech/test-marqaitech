@@ -3,7 +3,7 @@ import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import {
-  FIELD_TO_DB, fmtImportDate, hrFields, employeeTypeToLabel,
+  FIELD_TO_DB, fmtImportDate, buildImportSchema, hrSectionsOf, employeeTypeToLabel,
   type ImportField,
 } from '@/lib/import-schema';
 
@@ -24,9 +24,11 @@ export async function OPTIONS() {
 //
 // "Update Existing Employees" mode: exports the LIVE employee records with
 // the HR-editable Add Employee field columns only (BUG_390–399) — the same
-// HR-owned registry as the import template. Employee-owned sensitive details
-// (DOB, gender, family, addresses, bank details, PAN/Aadhaar/UPI, emergency
-// contacts…) are filled by the employee in onboarding and are NOT exported.
+// settings-aware HR-owned registry as the import template (buildImportSchema:
+// hidden / not-at-creation fields follow Employee Settings). Employee-owned
+// sensitive details (DOB, gender, family, addresses, bank details,
+// PAN/Aadhaar/UPI, emergency contacts…) are filled by the employee in
+// onboarding and are NOT exported.
 // HR edits the sheet in Excel and uploads it — employees are matched by
 // Employee ID (BUG_507/508: the REAL Employee.employeeId of every record,
 // whatever series issued it) and every change is shown old → new before
@@ -34,21 +36,28 @@ export async function OPTIONS() {
 //
 // BUG_392 — only columns with a value source are exported: the registry
 // fields that map to an Employee column, a relation (department / designation /
-// branch / reporting manager) or a raw column (grade / sub department / skill).
-// Registry fields the import only validates (pay group, assets, onboarding
-// workflow, policies…) are not written by the import either, so an empty column
-// for them would only invite edits that are never saved.
+// branch / reporting manager), a resolved policy name (leave / attendance
+// policy) or a raw column (grade / sub department / skill). Registry fields the
+// import only validates (probation period, confirmation date, asset
+// allocation, employee sub type…) are not written by the import either, so an
+// empty column for them would only invite edits that are never saved.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Raw (non-Prisma) Employee columns the export reads — same set FIELD_TO_DB writes (grade / subDept / skill). */
 type RawRow = { id: string; grade?: string | null; subDept?: string | null; skill?: string | null };
 
-/** HR field key → relation on the Employee row (readable-name export). Leave / attendance policy ids have no Employee relation in the Prisma model, so they are not exported. */
+/** HR field key → relation on the Employee row (readable-name export). */
 const RELATION_OF: Record<string, { field: string; pick: string }> = {
   department: { field: 'department', pick: 'name' },
   designation: { field: 'designation', pick: 'title' },
   workLocation: { field: 'branch', pick: 'name' },
   reportingManager: { field: 'reportingManager', pick: 'employee' },
+};
+
+/** Policy id columns exported by NAME (no Employee relation in the Prisma model): resolved below. */
+const POLICY_OF: Record<string, { col: string; list: string }> = {
+  leavePolicy: { col: 'leavePolicyId', list: 'leavePolicies' },
+  attendancePolicy: { col: 'attendancePolicyId', list: 'attendancePolicies' },
 };
 
 export async function GET(req: NextRequest) {
@@ -61,6 +70,7 @@ export async function GET(req: NextRequest) {
     if (!decoded) {
       return NextResponse.json({ error: 'Invalid or expired token' }, { status: 401, headers: corsHeaders() });
     }
+    const tenantId = decoded.tenantId as string;
     const db = await getDb(req);
 
     const { searchParams } = new URL(req.url);
@@ -68,11 +78,14 @@ export async function GET(req: NextRequest) {
     const statusFilter = searchParams.get('status');
 
     // ── Export columns: HR-owned registry fields with a value source ──
-    // (BUG_390/392). Order = registry order, so the workbook matches the
+    // (BUG_390/392) — from the SAME settings-aware registry as the template
+    // and Map Fields. Order = registry order, so the workbook matches the
     // import template; Employee ID is always first (the update match key).
-    const exportFields: ImportField[] = hrFields().filter((f) => {
+    const bundle = await buildImportSchema(db, tenantId);
+    const hrFields = hrSectionsOf(bundle.sections).flatMap((s) => s.fields);
+    const exportFields: ImportField[] = hrFields.filter((f) => {
       const map = FIELD_TO_DB[f.key];
-      return f.key === 'employeeId' || !!(map && (map.col || map.raw || RELATION_OF[f.key]));
+      return f.key === 'employeeId' || !!(map && (map.col || map.raw || RELATION_OF[f.key] || POLICY_OF[f.key]));
     });
     // No asterisks in the export: in Update mode a blank cell means "keep the
     // current value", so nothing is mandatory here except the Employee ID match key.
@@ -103,6 +116,24 @@ export async function GET(req: NextRequest) {
       take: 5000,
     });
 
+    // ── Policy id → name (BUG_507 — the old export wrote the raw policy id, so
+    // a re-uploaded file failed "Leave Policy not found"). The ids come from
+    // this tenant's own employee rows, so a plain id lookup is enough. ──
+    const policyNameById = new Map<string, string>();
+    try {
+      const policyIds = employees
+        .map((e) => Object.values(POLICY_OF).map((p) => (e as Record<string, unknown>)[p.col]).filter(Boolean) as string[])
+        .flat();
+      const uniq = [...new Set(policyIds)];
+      if (uniq.length) {
+        const names = await Promise.all([
+          db.leavePolicyRule.findMany({ where: { id: { in: uniq } }, select: { id: true, name: true } }).catch(() => [] as { id: string; name: string }[]),
+          db.attendancePolicyConfig.findMany({ where: { id: { in: uniq } }, select: { id: true, name: true } }).catch(() => [] as { id: string; name: string }[]),
+        ]);
+        for (const p of names.flat()) policyNameById.set(p.id, p.name);
+      }
+    } catch { /* ids without a name export blank — the import keeps the current value */ }
+
     // ── Raw Employee columns (grade / subDept / skill) — BUG_452 pattern ──
     const rawById = new Map<string, RawRow>();
     try {
@@ -131,6 +162,8 @@ export async function GET(req: NextRequest) {
             : String(r[rel.pick] ?? '');
           continue;
         }
+        const pol = POLICY_OF[f.key];
+        if (pol) { out[f.label] = policyNameById.get(String(rec[pol.col] ?? '')) || ''; continue; }
         if (map?.raw) { out[f.label] = String(raw[map.raw] ?? ''); continue; }
         if (!map?.col) { out[f.label] = ''; continue; }
         const v = rec[map.col];
@@ -158,14 +191,14 @@ export async function GET(req: NextRequest) {
     const instr: unknown[][] = [
       ['EXISTING EMPLOYEES — UPDATE EXPORT'],
       [''],
-      [`${rows.length} employee records exported with the ${exportFields.length} HR-editable fields (Employee ID + every field HR maintains in Add Employee that the import saves).`],
+      [`${rows.length} employee records exported with the ${exportFields.length} HR-editable Add Employee fields (Employee ID + every field HR maintains in Add Employee that the import saves).`],
       [''],
       ['HOW TO USE'],
       ['1. Edit values in Excel — keep the header row exactly as provided.'],
       ['2. Employees are matched by Employee ID — do not change that column (the IDs are the real codes on record, whatever series issued them).'],
       ['3. Upload on Employees → Bulk Import → Update Existing Employees.'],
-      ['4. Only the columns you changed are validated and applied; every change is shown old → new before anything is saved.'],
-      ['5. Blank cells keep the current value unless "Clear HRMS values where Excel cell is blank" is ticked.'],
+      ['4. Only the columns you changed are validated and applied; every change is audit-logged (old → new) with the import batch ID.'],
+      ['5. Blank cells keep the current HRMS value — a cell is never cleared by leaving it empty.'],
       [''],
       ['Employee-owned details (DOB, gender, family, addresses, bank details, PAN/Aadhaar/UPI, emergency contacts, passport, experience & education, documents) are filled by the employee in onboarding and are intentionally excluded from this export.'],
     ];
