@@ -187,6 +187,170 @@ export function parseAdvert(description: string): AdvertSections {
   return splitAdvertSections(description || '');
 }
 
+/* ─────────────────────────────────────────────────────────────────────────────
+ * BUG-POS-013 (2026-12-28): uploaded JD documents are parsed into the RIGHT
+ * sections.
+ *
+ * The original upload parse only recognised the exact canonical headings
+ * ("About the company", "Role Review", …). Real JD documents use dozens of
+ * other headings ("Job Description", "Responsibilities", "Requirements",
+ * "About Us", "Key Qualifications", "Benefits", …), so nothing matched and
+ * the ENTIRE document was dumped into "About the company" while every other
+ * section kept its template text — exactly what the bug report describes.
+ *
+ * parseUploadedJd fixes that with:
+ *   1. A wide heading dictionary mapping common JD headings onto the six
+ *      canonical sections.
+ *   2. Markdown/bullet normalisation (## / ** / • / ● / – / 1. → "- ") so
+ *      the document's structure (bullets, line breaks) is preserved.
+ *   3. A structural fallback when NO heading is recognised: prose blocks map
+ *      to Role Review, bullet blocks map in order to "What you will do" then
+ *      "Basic qualifications", trailing prose to "Our commitment to you" —
+ *      and NOTHING is dumped into "About the company" (JD content never
+ *      belongs there).
+ * ───────────────────────────────────────────────────────────────────────────── */
+
+/** Extended heading dictionary for UPLOADED documents (canonical first). */
+const UPLOAD_HEADS: Array<{ key: keyof AdvertSections; heads: string[] }> = [
+  { key: 'about', heads: [
+    'About the company', 'About us', 'About the organisation', 'About the organization',
+    'Company overview', 'Company profile', 'Who we are', 'Our company', 'About our company',
+  ] },
+  { key: 'review', heads: [
+    'Role Review', 'Role overview', 'Job overview', 'Position overview', 'Role summary',
+    'Job summary', 'Position summary', 'About the role', 'The role', 'Role description',
+    'Job description', 'Overview', 'Job purpose', 'About the position',
+  ] },
+  { key: 'doing', heads: [
+    'What you will do', "What you'll do", 'What you will be doing', 'Your responsibilities',
+    'Responsibilities and duties', 'Key responsibilities', 'Duties and responsibilities',
+    'Responsibilities', 'Duties', 'Key result areas', 'What you will be responsible for',
+    'Role and responsibilities', 'Job responsibilities', 'Main responsibilities',
+  ] },
+  { key: 'looking', heads: [
+    'Basic qualifications', "What we're looking for", 'Minimum qualifications',
+    'Required qualifications', 'Requirements', 'Required skills and qualifications',
+    'Qualifications', 'Required skills', 'Must have', 'Mandatory requirements',
+    'Eligibility criteria', 'Skills required', 'Educational qualifications',
+    'What you will need', 'Experience required',
+  ] },
+  { key: 'preferred', heads: [
+    'Preferred Qualifications', 'Preferred qualifications and skills',
+    'Nice to have', 'Good to have', 'Preferred skills', 'Preferred requirements',
+    'Desired qualifications', 'Desired skills', 'Plus points', 'Bonus points',
+  ] },
+  { key: 'commitment', heads: [
+    'Our commitment to you', 'What we offer', 'What we offer you', 'Benefits',
+    'Benefits and perks', 'Perks and benefits', 'Why join us', 'Why you should join',
+    "What's in it for you", 'We offer', 'Our commitment', 'Life at', 'Equal opportunity',
+    'Equal employment opportunity',
+  ] },
+];
+
+/** Normalise an uploaded document's markup so headings/bullets are uniform. */
+function normalizeJdText(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    // strip markdown heading/bold/italic artefacts
+    .replace(/^[\s]*#{1,6}[\s]+/gm, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/^[\s]*[-–—=_*]{3,}[\s]*$/gm, '') // horizontal rules
+    // unify every bullet marker to "- "
+    .replace(/^[\s]*[•●▪‣·◦o][\s]+/gm, '- ')
+    .replace(/^[\s]*[-–—][\s]+/gm, '- ')
+    .replace(/^[\s]*(\d{1,2})[.)][\s]+/gm, '- ') // numbered lists → bullets
+    // headings often end with a colon — drop it so head matching is uniform
+    .replace(/^[\s]*([^:\n]{3,60})[\s]*:[\s]*$/gm, '$1');
+}
+
+/** True when the line looks like a standalone heading for one of the dictionary heads. */
+function findHeadingLine(line: string): { key: keyof AdvertSections; head: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  const bare = trimmed.replace(/[-*]+$/, '').trim();
+  for (const def of UPLOAD_HEADS) {
+    for (const head of def.heads) {
+      const re = new RegExp(`^${head.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(\\(.+\\))?\\s*$`, 'i');
+      if (re.test(bare)) return { key: def.key, head };
+    }
+  }
+  return null;
+}
+
+export function parseUploadedJd(raw: string): AdvertSections {
+  const out: AdvertSections = { about: '', review: '', doing: '', looking: '', preferred: '', commitment: '' };
+  if (!raw || !raw.trim()) return out;
+  const text = normalizeJdText(raw);
+  const lines = text.split('\n');
+
+  // Pass 1 — split the document into blocks at recognised heading lines.
+  const blocks: Array<{ key: keyof AdvertSections; lines: string[] }> = [];
+  let current: { key: keyof AdvertSections; lines: string[] } | null = null;
+  let firstHeadingIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const h = findHeadingLine(line);
+    if (h) {
+      if (firstHeadingIdx === -1) firstHeadingIdx = i;
+      current = { key: h.key, lines: [] };
+      blocks.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    }
+    // content BEFORE the first heading is a preamble — held for the fallback
+  }
+
+  // Fill sections from the heading blocks (first heading wins per section,
+  // later duplicates append so no uploaded content is lost).
+  const preamble = firstHeadingIdx > 0 ? lines.slice(0, firstHeadingIdx).join('\n').trim() : '';
+  for (const b of blocks) {
+    const content = b.lines.join('\n').trim();
+    if (!content) continue;
+    out[b.key] = out[b.key] ? `${out[b.key]}\n${content}` : content;
+  }
+
+  const matched = Object.values(out).filter((v) => v && v.trim()).length;
+  if (matched > 0) {
+    // A preamble before the first heading is intro/role context — put it on
+    // Role Review when that section is empty (never into About the company).
+    if (preamble && !out.review) out.review = preamble.slice(0, 4000);
+    return out;
+  }
+
+  // Pass 2 — structural fallback (no heading recognised at all). Group the
+  // normalised lines into blocks separated by blank lines and map them by
+  // shape: prose → review (first) / commitment (last), bullet groups → doing
+  // then looking. About the company stays EMPTY — JD content never belongs
+  // there (that is exactly the reported bug).
+  const groups: Array<string[]> = [];
+  let g: string[] = [];
+  for (const line of lines) {
+    if (line.trim()) g.push(line);
+    else if (g.length) { groups.push(g); g = []; }
+  }
+  if (g.length) groups.push(g);
+
+  const isBullet = (ls: string[]) => ls.filter((l) => l.trim().startsWith('-')).length >= Math.ceil(ls.length / 2);
+  let bulletIndex = 0;
+  const prose: string[] = [];
+  for (const grp of groups) {
+    if (isBullet(grp)) {
+      const content = grp.map((l) => (l.trim().startsWith('-') ? l.trim() : `- ${l.trim()}`)).join('\n');
+      if (bulletIndex === 0) out.doing = content;
+      else if (bulletIndex === 1) out.looking = content;
+      else if (bulletIndex === 2) out.preferred = (out.preferred ? `${out.preferred}\n` : '') + content;
+      bulletIndex++;
+    } else {
+      prose.push(grp.join(' ').trim());
+    }
+  }
+  if (prose.length > 0) out.review = prose[0].slice(0, 4000);
+  // remaining prose after the first paragraph reads like a closing statement
+  if (prose.length > 1) out.commitment = prose.slice(1).join(' ').slice(0, 4000);
+  return out;
+}
+
 /** Compose the plain-text advert the portal job board renders. */
 export function composeAdvert(d: AdvertSections): string {
   const list = (v: string) => v.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => (l.startsWith('-') ? l : `- ${l}`)).join('\n');

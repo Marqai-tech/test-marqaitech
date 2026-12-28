@@ -198,6 +198,9 @@ module.exports = [
   "jobApprovalRemarks" TEXT,
   "jobApprovedAt" TIMESTAMP(3),
   "requisitionId" TEXT,
+  "goLiveAt" TIMESTAMP(3),
+  "workMode" TEXT,
+  "showPayRange" BOOLEAN,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "JobPosting_pkey" PRIMARY KEY ("id")

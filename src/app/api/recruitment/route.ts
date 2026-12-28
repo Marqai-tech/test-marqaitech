@@ -645,6 +645,21 @@ export async function POST(request: Request) {
       hiringTeam,
       status,
     } = body;
+    // BUG-POS-011 (2026-12-28): selectable work type (on-site / hybrid /
+    // remote) — previously sent by the UI but silently dropped here.
+    const workMode = body?.workMode;
+    // BUG-POS-015 (2026-12-28): explicit "Show the pay range to candidates"
+    // preference persisted on the posting so the candidate-facing careers
+    // page shows/hides the range exactly as HR chose (legacy rows derive
+    // it from the salary text).
+    const showPayRange = body?.showPayRange;
+
+    // BUG-POS-011/015: the two new JobPosting columns must exist before the
+    // Prisma create below touches them (P2022 guard, additive-only).
+    try {
+      await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "workMode" TEXT`);
+      await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "showPayRange" BOOLEAN`);
+    } catch { /* already exists */ }
 
     // Requisition auto-map + gate (mirrors /api/jobs): when the form is driven
     // by a requisition, it must be fully approved before a posting can be
@@ -770,6 +785,10 @@ export async function POST(request: Request) {
         status: requestedStatus,
         jobApprovalStatus: null,
         jobApprovalChain: null,
+        // BUG-POS-011: persist the selected work type (on-site / hybrid / remote).
+        workMode: typeof workMode === 'string' && ['on-site', 'hybrid', 'remote'].includes(workMode) ? workMode : null,
+        // BUG-POS-015: persist the explicit pay-range visibility preference.
+        showPayRange: typeof showPayRange === 'boolean' ? showPayRange : null,
         // 2026-12: link the posting to its source requisition (recruiter ownership)
         requisitionId: requisitionId || null,
       } as any,

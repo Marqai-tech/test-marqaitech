@@ -2104,6 +2104,20 @@ async function main() {
   // must be added explicitly. Nullable TEXT, idempotent, additive-only.
   statements.push(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "interviewPlan" TEXT`);
 
+  // ─── JobPosting.goLiveAt (BUG-POS-010, 2026-12-28) ───
+  // Scheduled publishing: the go-live moment of a 'scheduled' posting. The
+  // column was previously created at request time by the PUT route's own
+  // ALTER guard; adding it here at build time keeps every tenant DB in sync.
+  statements.push(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "goLiveAt" TIMESTAMP(3)`);
+
+  // ─── JobPosting.workMode (BUG-POS-011, 2026-12-28) ───
+  // Selectable work type (on-site / hybrid / remote) persisted on the posting.
+  statements.push(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "workMode" TEXT`);
+
+  // ─── JobPosting.showPayRange (BUG-POS-015, 2026-12-28) ───
+  // Explicit "Show the pay range to candidates" preference.
+  statements.push(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "showPayRange" BOOLEAN`);
+
   // ─── Requisition.interviewPlan (bda0fa0 plan source moves to requisition) ───
   // Same coverage gap as JobPosting (not in 0_init, CREATE IF NOT EXISTS is a
   // no-op). Required at build time: requisition create INSERT writes the column

@@ -38,6 +38,10 @@ interface PublicJob {
   type: string;
   experience?: string | null;
   salary?: string | null;
+  // BUG-POS-011/015 (2026-12-28): work type + explicit pay-range visibility
+  // preference from the posting (see /api/public/jobs).
+  workMode?: string | null;
+  showPayRange?: boolean | null;
   description: string;
   requirements?: string | null;
   vacancies: number;
@@ -1320,6 +1324,19 @@ function JobCard({ job, onView, isReferred }: { job: PublicJob; onView: () => vo
             <FiBriefcase className="w-3 h-3" /> {job.experience}
           </span>
         )}
+        {/* BUG-POS-011 (2026-12-28): work type chip on the candidate-facing card */}
+        {job.workMode && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[11px] font-semibold ring-1 ring-indigo-100">
+            <FiMapPin className="w-3 h-3" /> <span className="capitalize">{job.workMode}</span>
+          </span>
+        )}
+        {/* BUG-POS-015 (2026-12-28): the pay range is shown on the card ONLY
+            when HR enabled "Show the pay range" for this posting. */}
+        {job.showPayRange && job.salary && job.salary !== 'Competitive' && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[11px] font-semibold ring-1 ring-amber-100">
+            <FiDollarSign className="w-3 h-3" /> {job.salary}
+          </span>
+        )}
         {job.vacancies > 0 && (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
             <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
@@ -1454,6 +1471,13 @@ function JobDetailFullScreen({ job, onBack, onApply, isReferred }: {
                 <FiBriefcase className="w-3 h-3" /> {job.experience}
               </span>
             )}
+            {/* BUG-POS-011 (2026-12-28): show the selected work type
+                (on-site / hybrid / remote) on the candidate-facing posting. */}
+            {job.workMode && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[11px] font-semibold ring-1 ring-indigo-100">
+                <FiMapPin className="w-3 h-3" /> <span className="capitalize">{job.workMode}</span>
+              </span>
+            )}
             {job.vacancies > 0 && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
                 <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
@@ -1506,7 +1530,10 @@ function JobDetailFullScreen({ job, onBack, onApply, isReferred }: {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
               <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Salary</span>
-              <b className="text-slate-800">{job.salary || 'Shared at offer stage'}</b>
+              {/* BUG-POS-015 (2026-12-28): the pay range is shown to candidates
+                  ONLY when HR enabled "Show the pay range" on the posting;
+                  when disabled the range stays hidden (offer-stage note). */}
+              <b className="text-slate-800">{job.showPayRange && job.salary && job.salary !== 'Competitive' ? job.salary : 'Shared at offer stage'}</b>
             </div>
             <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
               <span className="block text-slate-400 font-bold uppercase tracking-wide text-[10px]">Openings</span>

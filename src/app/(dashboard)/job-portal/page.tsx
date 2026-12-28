@@ -490,7 +490,7 @@ function CreateJobPostingForm() {
         <div className="mb-5 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-3">
           <div><p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Role</p><p className="mt-1 text-sm font-semibold text-slate-800">{form.title || 'Position title'}</p></div>
           <div><p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Department</p><p className="mt-1 text-sm font-semibold text-slate-800">{departments.find(d => d.id === form.departmentId)?.name || form.departmentId || 'Department'}</p></div>
-          <div><p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Requisition status</p><p className="mt-1 text-sm font-semibold text-emerald-700">Approved · Ready to publish</p></div>
+          <div><p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Requisition status</p><p className="mt-1 text-sm font-semibold text-emerald-700">Approved · Post Job</p></div>
         </div>
         <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-800"><span className="flex h-6 w-6 items-center justify-center rounded-full bg-violet-100 text-xs font-bold text-violet-700">1</span> Role details</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

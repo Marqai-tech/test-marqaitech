@@ -992,6 +992,25 @@ model JobPosting {
   requisitionId String?
   requisition   Requisition? @relation(fields: [requisitionId], references: [id])
 
+  // BUG-POS-010 (2026-12-28): scheduled publishing — the moment a 'scheduled'
+  // posting goes live. Existed as a raw ALTER TABLE column but was MISSING
+  // from the Prisma model, so every PUT that stored goLiveAt failed Prisma
+  // client validation and returned 500 ("Internal Server Error" when
+  // scheduling a job posting for a later date/time). Adding the field makes
+  // the client accept (and read back) the column.
+  goLiveAt DateTime?
+
+  // BUG-POS-011 (2026-12-28): Work type — on-site / hybrid / remote. Was
+  // hardcoded in the UI ("Hybrid · 3 days office") and silently dropped by the
+  // API; now selectable in the Post Jobs wizard and persisted on the posting.
+  workMode String? // on-site | hybrid | remote
+
+  // BUG-POS-015 (2026-12-28): explicit "Show the pay range to candidates"
+  // preference saved on the posting (null on legacy rows → derived from the
+  // salary text). When true the candidate-facing careers page shows the
+  // configured range; when false the range stays hidden.
+  showPayRange Boolean?
+
   applications JobApplication[]
   referrals    Referral[]
   boardPostings JobBoardPosting[]

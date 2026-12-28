@@ -1279,7 +1279,10 @@ function RequisitionsInner() {
       if (r.status === 'filled' || r.status === 'closed') return <span className="rq-chip rq-c-ok">✓ Closed — filled</span>;
       if (r.status === 'in_progress') return <span className="rq-chip rq-c-vio">Tracking · collecting applications</span>;
       if (r.assignedRecruiter) return <span className="rq-chip rq-c-vio">👑 {r.assignedRecruiter.name} owns this</span>;
-      return <span className="rq-chip rq-c-info">Ready to publish</span>;
+      // BUG-POS-009 (2026-12-28): once every approval stage is complete the
+      // current step reads "Post Job" — the next action IS posting the job
+      // (was the confusing "Ready to publish").
+      return <span className="rq-chip rq-c-info">Post Job</span>;
     }
     const idx = stageIndexOf(r, tierLabels.length, stages.length);
     const tier = r.nextTier;

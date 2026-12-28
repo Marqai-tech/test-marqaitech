@@ -66,6 +66,11 @@ interface JobPosting {
   department?: { id: string; name: string } | null;
   // Fix-6: scheduled publishing — the moment a 'scheduled' posting goes live.
   goLiveAt?: string | null;
+  // BUG-POS-011 (2026-12-28): the saved work type (on-site / hybrid / remote).
+  workMode?: string | null;
+  // BUG-POS-015 (2026-12-28): explicit "Show the pay range to candidates"
+  // preference saved on the posting.
+  showPayRange?: boolean | null;
   _count?: { applications: number };
 }
 
@@ -81,6 +86,9 @@ interface Draft {
   commitment: string;         // Our commitment to you
   skills: string[];
   showPay: 'hidden' | 'show';
+  // BUG-POS-011 (2026-12-28): selectable work type — the field previously
+  // displayed a fixed "Hybrid · 3 days office" with no way to change it.
+  workType: 'on-site' | 'hybrid' | 'remote';
   channels: Record<string, boolean>;
   schedule: 'now' | 'later';
   // Fix-6 (2026-12): the chosen go-live moment when schedule === 'later'.
@@ -154,12 +162,50 @@ function buildRequirements(skills: string[], channelsLine?: string): string {
   return parts.join('\n');
 }
 
+/* ── BUG-POS-014 (2026-12-28): per-posting "ready" marker ──
+ * A requisition's job card shows In draft once a draft posting is saved,
+ * and becomes Ready only after the recruiter takes it through
+ * "Continue to preview". The progression is tracked with a lightweight
+ * per-posting marker (module-scope helpers — pure localStorage, no state). */
+function readyMarkerKey(postingId: string): string {
+  return `jtp_ready_${postingId}`;
+}
+function readReadyMarker(postingId?: string | null): boolean {
+  if (!postingId || typeof window === 'undefined') return false;
+  try { return window.localStorage.getItem(readyMarkerKey(postingId)) === '1'; } catch { return false; }
+}
+function writeReadyMarker(postingId?: string | null): void {
+  if (!postingId || typeof window === 'undefined') return;
+  try { window.localStorage.setItem(readyMarkerKey(postingId), '1'); } catch { /* private mode */ }
+}
+
 const CHANNELS: Array<{ key: string; name: string; desc: string; cost: string; on: boolean; badge: string; badgeCls: string }> = [
   // Fix-4 (2026-12, user requirement): ALL external portals removed —
   // LinkedIn, Indeed, Naukri, Glassdoor, Monster are gone. The only publish
   // channel is the company's own careers page (public Job Board), where every
   // application arrives directly and no external spend exists.
   { key: 'careers', name: 'Company careers page', desc: 'Always on · SEO-optimised · appears on the Job Board', cost: 'Free', on: true, badge: 'C', badgeCls: 'bg-slate-700 text-white' },
+];
+
+// BUG-POS-016 (2026-12-28): ease-rating labels for the "Was this easy?"
+// feedback form on the published screen.
+const RATING_LABELS: Record<number, string> = { 1: '1 — Hard', 2: '2 — Not easy', 3: '3 — Okay', 4: '4 — Easy', 5: '5 — Very easy' };
+
+// BUG-POS-012 (2026-12-28): the Posting Guide — a real overlay opened from
+// the "Posting guide" button (it was a dead button with no handler).
+const POSTING_GUIDE_STEPS: Array<{ n: string; title: string; body: string }> = [
+  { n: '1', title: 'Start from an approved requisition', body: 'Every job begins as an approved requisition. Once HR and Finance approve it, it lands on this screen under “Assigned to you” with its approved pay band, headcount and timeline already fixed.' },
+  { n: '2', title: 'Draft the advert', body: 'The advert is auto-created from the role template using the company JD structure — About the company, Role Review, What you will do, Basic qualifications, Preferred Qualifications and Our commitment to you. Use “Draft with AI” to tailor it, upload your JD document (.docx / .pdf / .txt) to replace the sections, or edit every field by hand. Pick the Work type (On-site / Hybrid / Remote) and add the skills that power candidate ranking.' },
+  { n: '3', title: 'Decide the pay range', body: 'Choose whether candidates see the approved salary range or a “Competitive” note. Showing the range typically pulls up to 40% more applications — your call, saved with the draft.' },
+  { n: '4', title: 'Preview exactly what candidates see', body: '“Continue to preview” shows the advert exactly as it appears on the careers page and on mobile — check it before anything goes live. Nothing is public until you publish.' },
+  { n: '5', title: 'Publish now or schedule', body: 'Publish puts the job live on the company careers page in about 2 minutes, or pick an exact date and time and it goes live automatically. Applications then collect in Find candidates automatically.' },
+];
+const POSTING_GUIDE_TIPS: string[] = [
+  'Drafts are never public — save at any point and continue later from the “In draft” filter.',
+  'The advert can only promise what the approved requisition allows — pay band and headcount stay locked.',
+  'Published jobs are locked to keep the listing stable; open “View” on a posted job to read it back.',
+  'Skills you add power the search ranking candidates receive — keep them precise.',
+  'Use “Delete Test Candidate” (admin) to wipe a test candidate’s records end-to-end before a demo.',
 ];
 
 // ───────────────────────────── small ui pieces ─────────────────────────────
@@ -235,6 +281,16 @@ export function JobsToPostFlow() {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [deletingCandidate, setDeletingCandidate] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // ── BUG-POS-012 (2026-12-28): the "Posting guide" button was a dead button ──
+  // it now opens a real guide overlay explaining the whole posting flow.
+  const [guideOpen, setGuideOpen] = useState(false);
+  // ── BUG-POS-016 (2026-12-28): "Was this easy? (Give Feedback)" was a toast ──
+  // it is now a real feedback form persisted through /api/recruitment/posting-feedback.
+  const [fbRating, setFbRating] = useState<number | null>(null);
+  const [fbSlowStep, setFbSlowStep] = useState('');
+  const [fbComment, setFbComment] = useState('');
+  const [fbSending, setFbSending] = useState(false);
+  const [fbSent, setFbSent] = useState(false);
   // ── Applicants view state (2026-12): per-job applicants + resume drawer ──
   const [applicantsOf, setApplicantsOf] = useState<JobPosting | null>(null);   // job being inspected
   const [applicants, setApplicants] = useState<Applicant[]>([]);
@@ -395,13 +451,18 @@ export function JobsToPostFlow() {
   }, [requisitions]);
 
   // Card state per requisition (Not started / In draft / Ready)
+  // BUG-POS-014 (2026-12-28): a saved DRAFT posting must show under the
+  // "In draft" filter. Previously the state was computed from section
+  // completeness — and because the role template auto-fills every section,
+  // every saved draft instantly counted as "Ready", so the In draft filter
+  // was always empty ("No jobs to post right now"). Ready is now an
+  // explicit progression: a draft becomes Ready once the recruiter takes it
+  // through "Continue to preview" (module-scope marker helpers above).
   const cardState = useCallback((r: Requisition): CardState => {
     const p = postingById(r.jobPostingId);
     if (!p || p.status === 'open' || p.status === 'closed' || p.status === 'filled' || p.status === 'scheduled') return 'not_started';
-    const ad = parseAdvert(p.description || '');
-    const skills = parseSkills(p.requirements);
-    const done = sectionDone(ad, skills).filter(Boolean).length;
-    if (done >= 3) return 'ready';
+    // saved draft posting → In draft until explicitly progressed to Ready
+    if (readReadyMarker(p.id)) return 'ready';
     return 'draft';
   }, [postingById]);
 
@@ -510,7 +571,7 @@ export function JobsToPostFlow() {
   // ── flow actions ──
 
   /** Fresh draft — the advert is AUTO-CREATED from the role template. */
-  const makeDraft = useCallback((r: Requisition, postingId: string | null, ad?: AdvertSections, showPay: 'hidden' | 'show' = 'hidden'): Draft => {
+  const makeDraft = useCallback((r: Requisition, postingId: string | null, ad?: AdvertSections, showPay: 'hidden' | 'show' = 'hidden', workType: 'on-site' | 'hybrid' | 'remote' = 'hybrid'): Draft => {
     const roleInput = {
       title: r.designation?.title || r.positionTitle,
       department: r.department?.name,
@@ -533,6 +594,8 @@ export function JobsToPostFlow() {
       commitment: ad?.commitment || tpl.commitment,
       skills: roleInput.skills,
       showPay,
+      // BUG-POS-011: the work type chosen by the recruiter (was hardcoded).
+      workType,
       channels: Object.fromEntries(CHANNELS.map((c) => [c.key, c.on])),
       schedule: 'now',
     };
@@ -554,8 +617,16 @@ export function JobsToPostFlow() {
       return;
     }
     const ad = parseAdvert(p.description || '');
+    // BUG-POS-015: read the saved pay-range preference back — the explicit
+    // flag first, legacy rows fall back to the salary-text heuristic.
+    const savedShowPay: 'hidden' | 'show' = typeof p.showPayRange === 'boolean'
+      ? (p.showPayRange ? 'show' : 'hidden')
+      : ((p.salary && p.salary !== 'Competitive' && p.salary !== '—') ? 'show' : 'hidden');
+    // BUG-POS-011: read the saved work type back (validated against the list).
+    const savedWorkType: 'on-site' | 'hybrid' | 'remote' =
+      p.workMode === 'on-site' || p.workMode === 'remote' ? p.workMode : 'hybrid';
     setNextJobId(null);
-    setDraft(makeDraft(r, p.id, ad, (p.salary && p.salary !== 'Competitive' && p.salary !== '—') ? 'show' : 'hidden'));
+    setDraft(makeDraft(r, p.id, ad, savedShowPay, savedWorkType));
     setView('post');
   }, [postings, makeDraft]);
 
@@ -570,10 +641,14 @@ export function JobsToPostFlow() {
         departmentId: activeReq.department?.id || '',
         position: activeReq.designation?.title || activeReq.positionTitle || '',
         location: activeReq.branch ? `${activeReq.branch.name}${activeReq.branch.city ? ` — ${activeReq.branch.city}` : ''}` : '',
-        workMode: 'hybrid',
+        // BUG-POS-011: the selected work type is persisted (was a fixed 'hybrid').
+        workMode: draft.workType,
         type: activeReq.employmentType || 'full-time',
         experience: activeReq.experienceRequired || '',
         salary: draft.showPay === 'show' ? (activeReq.salaryBudget || '') : 'Competitive',
+        // BUG-POS-015: the pay-range preference is saved explicitly on the
+        // posting and applied by the candidate-facing careers page.
+        showPayRange: draft.showPay === 'show',
         description: composeAdvert(draft),
         requirements: buildRequirements(draft.skills, status === 'open' ? `Posted to: ${CHANNELS.filter((c) => draft.channels[c.key]).map((c) => c.name).join(', ')}` : undefined),
         vacancies: activeReq.numberOfOpenings || 1,
@@ -618,12 +693,20 @@ export function JobsToPostFlow() {
 
   const onSaveDraft = async () => {
     const id = await persistDraft('draft');
+    // BUG-POS-014: a saved draft STAYS In draft (no ready marker is written
+    // here) so it is listed under the "In draft" filter with continue/edit.
     if (id) { toast.success('Draft saved — nothing is public yet'); setView('assigned'); }
   };
 
   const onContinueToPreview = async () => {
     const id = await persistDraft('draft');
-    if (id) { setDraft((d) => (d ? { ...d, postingId: id } : d)); setView('preview'); }
+    if (id) {
+      setDraft((d) => (d ? { ...d, postingId: id } : d));
+      // BUG-POS-014: passing through the preview marks the draft Ready —
+      // it moves to the "Ready" bucket with Preview / Publish actions.
+      writeReadyMarker(id);
+      setView('preview');
+    }
   };
 
   const onPublishNow = async () => {
@@ -716,7 +799,13 @@ export function JobsToPostFlow() {
     setPublishedPosting(p);
     const r = requisitions.find((x) => x.jobPostingId === p.id);
     const ad = parseAdvert(p.description || '');
-    setDraft(r ? makeDraft(r, p.id, ad, (p.salary && p.salary !== 'Competitive' && p.salary !== '—') ? 'show' : 'hidden') : null);
+    // BUG-POS-015/011: read the saved pay-range preference and work type back
+    // (explicit flag first, legacy rows fall back to the salary text).
+    const showPay: 'hidden' | 'show' = typeof p.showPayRange === 'boolean'
+      ? (p.showPayRange ? 'show' : 'hidden')
+      : ((p.salary && p.salary !== 'Competitive' && p.salary !== '—') ? 'show' : 'hidden');
+    const workType: 'on-site' | 'hybrid' | 'remote' = p.workMode === 'on-site' || p.workMode === 'remote' ? p.workMode : 'hybrid';
+    setDraft(r ? makeDraft(r, p.id, ad, showPay, workType) : null);
     setNextJobId(null);
     setView('published');
   };
@@ -746,7 +835,7 @@ export function JobsToPostFlow() {
               if (st === 'not_started') startNewDraft(target);
               else continueDraft(target);
             }}><FiPlus className="h-3.5 w-3.5" />Create Job</Btn>
-            <Btn tone="ghost"><FiInfo className="h-3.5 w-3.5" />Posting guide</Btn>
+            <Btn tone="ghost" onClick={() => setGuideOpen(true)}><FiInfo className="h-3.5 w-3.5" />Posting guide</Btn>
             <Btn tone="danger" onClick={handleDeleteTestCandidate} disabled={deletingCandidate} title="Testing/admin: enter a candidate email and permanently delete ALL their records from the recruitment module">
               {deletingCandidate ? <FiRefreshCw className="h-3.5 w-3.5 animate-spin" /> : <FiTrash2 className="h-3.5 w-3.5" />}
               Delete Test Candidate
@@ -898,6 +987,51 @@ export function JobsToPostFlow() {
             </table>
           )}
         </div>
+
+        {/* BUG-POS-012 (2026-12-28): the Posting Guide overlay — the button on
+            this screen previously had NO handler and did nothing. It now opens
+            the full posting guide (5 steps + tips) in a dismissible overlay. */}
+        {guideOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Posting guide"
+            onClick={(e) => { if (e.target === e.currentTarget) setGuideOpen(false); }}
+          >
+            <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl">
+              <div className="sticky top-0 flex items-start justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-green-700 to-green-600 px-5 py-4 text-white">
+                <div>
+                  <h3 className="text-base font-bold tracking-tight">Posting guide — how a job goes live</h3>
+                  <p className="mt-0.5 text-[11px] text-green-100">Five steps from approved requisition to live posting — about 4 minutes per job.</p>
+                </div>
+                <button type="button" aria-label="Close the posting guide" onClick={() => setGuideOpen(false)} className="flex h-8 w-8 flex-none items-center justify-center rounded-full bg-white/15 text-lg font-bold leading-none transition hover:bg-white/25">✕</button>
+              </div>
+              <div className="space-y-3.5 px-5 py-5">
+                {POSTING_GUIDE_STEPS.map((s) => (
+                  <div key={s.n} className="flex items-start gap-3">
+                    <span className="flex h-6 w-6 flex-none items-center justify-center rounded-md bg-green-600 text-[11px] font-bold text-white">{s.n}</span>
+                    <div>
+                      <b className="block text-[13px] font-bold text-slate-900">{s.title}</b>
+                      <p className="mt-0.5 text-xs leading-relaxed text-slate-600">{s.body}</p>
+                    </div>
+                  </div>
+                ))}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <b className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">Good to know</b>
+                  <ul className="mt-2 space-y-1.5">
+                    {POSTING_GUIDE_TIPS.map((t) => (
+                      <li key={t} className="flex items-start gap-2 text-xs leading-relaxed text-slate-600"><span className="mt-1 h-1.5 w-1.5 flex-none rounded-full bg-green-500" />{t}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="flex justify-end pt-1">
+                  <Btn onClick={() => setGuideOpen(false)}>Got it — start posting</Btn>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -955,7 +1089,7 @@ export function JobsToPostFlow() {
               <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3.5">
                 <div>
                   <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900"><span className="flex h-5 w-5 items-center justify-center rounded-md bg-green-600 text-[11px] font-bold text-white">1</span>Details already filled in</h3>
-                  <p className="mt-1 max-w-xl text-xs text-slate-500">These come from the approved requisition. You cannot edit them here — that is on purpose, so the advert can never promise something finance did not approve.</p>
+                  <p className="mt-1 max-w-xl text-xs text-slate-500">These come from the approved requisition — they cannot be edited here, so the advert can never promise something finance did not approve. The only exception is <b>Work type</b>, which you set for the posting.</p>
                 </div>
                 <Chip tone="neutral"><FiLock className="h-3 w-3" />Read-only</Chip>
               </div>
@@ -964,7 +1098,22 @@ export function JobsToPostFlow() {
                 <ReadOnlyField label="Department" value={activeReq.department?.name || '—'} />
                 <ReadOnlyField label="Openings" value={`${activeReq.numberOfOpenings} position${activeReq.numberOfOpenings === 1 ? '' : 's'}`} />
                 <ReadOnlyField label="Location" value={activeReq.branch ? `${activeReq.branch.name}${activeReq.branch.city ? `, ${activeReq.branch.city}` : ''}` : '—'} />
-                <ReadOnlyField label="Work type" value="Hybrid · 3 days office" />
+                {/* BUG-POS-011 (2026-12-28): Work type is a FUNCTIONAL dropdown —
+                    On-site / Hybrid / Remote are selectable, saved on the posting
+                    and shown to candidates (was a fixed "Hybrid · 3 days office"). */}
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-slate-400">Work type <span className="text-green-600">*</span></label>
+                  <select
+                    value={draft.workType}
+                    onChange={(e) => setDraft((d) => d && ({ ...d, workType: e.target.value as 'on-site' | 'hybrid' | 'remote' }))}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 outline-none transition focus:border-green-500 focus:ring-2 focus:ring-green-500/15"
+                  >
+                    <option value="on-site">On-site</option>
+                    <option value="hybrid">Hybrid</option>
+                    <option value="remote">Remote</option>
+                  </select>
+                  <div className="mt-0.5 text-[10px] font-medium text-slate-400">Saved on the job and shown to candidates.</div>
+                </div>
                 <ReadOnlyField label="Employment type" value={(activeReq.employmentType || 'full-time').replace('-', ' ')} />
                 <ReadOnlyField label="Experience" value={activeReq.experienceRequired || '—'} />
                 <ReadOnlyField label="Position closing date" value={fmtDate(activeReq.expectedJoiningDate)} />
@@ -1133,7 +1282,7 @@ export function JobsToPostFlow() {
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-slate-900">{activeReq.designation?.title || activeReq.positionTitle}</div>
                     <div className="mt-0.5 text-xs text-slate-500">3Boxes HRMS · {activeReq.branch ? `${activeReq.branch.name}${activeReq.branch.city ? `, ${activeReq.branch.city}` : ''}` : '—'}</div>
-                    <div className="mt-0.5 text-xs text-slate-500">Hybrid · <span className="capitalize">{activeReq.employmentType || 'full-time'}</span> · {activeReq.numberOfOpenings} openings · {activeReq.experienceRequired || 'experience on file'}</div>
+                    <div className="mt-0.5 text-xs text-slate-500"><span className="capitalize">{draft.workType === 'on-site' ? 'On-site' : draft.workType}</span> · <span className="capitalize">{activeReq.employmentType || 'full-time'}</span> · {activeReq.numberOfOpenings} openings · {activeReq.experienceRequired || 'experience on file'}</div>
                   </div>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-1.5">
@@ -1409,7 +1558,7 @@ export function JobsToPostFlow() {
               <p className="mt-2 text-[11px] text-slate-400">Numbers refresh every 30 minutes.</p>
             </RailCard>
             <RailCard title="Two things done already">
-              <p className="text-[11px] leading-relaxed text-slate-500">The hiring manager and HR were notified the moment it went live.<br /><br />{activeReq?.requisitionId || 'The requisition'} has moved from <b>Ready to publish</b> to <b>Tracking applications</b> — the requisition screen updates itself, no extra step for you.</p>
+              <p className="text-[11px] leading-relaxed text-slate-500">The hiring manager and HR were notified the moment it went live.<br /><br />{activeReq?.requisitionId || 'The requisition'} has moved from <b>Post Job</b> to <b>Tracking applications</b> — the requisition screen updates itself, no extra step for you.</p>
             </RailCard>
             {nextJob && (
               <RailCard title="Next job to post">
@@ -1417,9 +1566,81 @@ export function JobsToPostFlow() {
                 <Btn tone="line" sm onClick={() => startNewDraft(nextJob)} className="mt-2">Continue <span className="ml-1 text-slate-400">2 min</span></Btn>
               </RailCard>
             )}
+            {/* BUG-POS-016 (2026-12-28): "Was this easy? (Give Feedback)" is a
+                REAL form now — rating + slow step + comment, persisted via
+                /api/recruitment/posting-feedback (it was a dead toast button). */}
             <RailCard title="Was this easy?">
-              <p className="text-[11px] text-slate-500">Tell us what slowed you down — it goes straight to the product team.</p>
-              <Btn tone="line" sm onClick={() => toast.success('Thanks — feedback noted')} className="mt-2">Give feedback <span className="ml-1 text-slate-400">10 sec</span></Btn>
+              {fbSent ? (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[11px] font-semibold text-emerald-800">
+                  ✓ Thanks — your {fbRating ? `${fbRating}/5 ` : ''}rating and notes reached the product team.
+                </div>
+              ) : (
+                <>
+                  <p className="text-[11px] text-slate-500">Tell us what slowed you down — it goes straight to the product team.</p>
+                  <div className="mt-2 flex gap-1">
+                    {([1, 2, 3, 4, 5] as const).map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        title={RATING_LABELS[n]}
+                        onClick={() => setFbRating(n)}
+                        className={`h-8 flex-1 rounded-lg border text-xs font-bold transition ${fbRating === n ? 'border-green-500 bg-green-600 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-600 hover:bg-green-50'}`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-1 flex justify-between text-[9px] font-bold uppercase tracking-wide text-slate-400"><span>1 · Hard</span><span>5 · Very easy</span></div>
+                  <select
+                    value={fbSlowStep}
+                    onChange={(e) => setFbSlowStep(e.target.value)}
+                    className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 outline-none focus:border-green-500"
+                  >
+                    <option value="">Which step slowed you down? (optional)</option>
+                    {['Advert template', 'Uploading a document', 'Skills', 'Preview', 'Publish / Schedule'].map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <textarea
+                    value={fbComment}
+                    onChange={(e) => setFbComment(e.target.value)}
+                    rows={2}
+                    placeholder="Anything else? (optional)"
+                    className="mt-1.5 w-full resize-y rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] text-slate-700 outline-none focus:border-green-500"
+                  />
+                  <Btn
+                    tone="line"
+                    sm
+                    disabled={fbSending || fbRating == null}
+                    onClick={async () => {
+                      if (fbRating == null) { toast.error('Pick a rating from 1 to 5 first'); return; }
+                      setFbSending(true);
+                      try {
+                        const res = await fetch('/api/recruitment/posting-feedback', {
+                          method: 'POST',
+                          headers: getAuthHeaders(),
+                          body: JSON.stringify({
+                            rating: fbRating,
+                            slowStep: fbSlowStep || undefined,
+                            comment: fbComment || undefined,
+                            jobTitle: p?.title || activeReq?.designation?.title || activeReq?.positionTitle || '',
+                            requisitionId: activeReq?.requisitionId || '',
+                          }),
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (!res.ok) throw new Error((data as { error?: string }).error || 'Could not save the feedback');
+                        setFbSent(true);
+                        toast.success('Feedback submitted — thank you!');
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Could not save the feedback');
+                      } finally {
+                        setFbSending(false);
+                      }
+                    }}
+                    className="mt-2 w-full justify-center"
+                  >
+                    {fbSending ? 'Submitting…' : 'Give feedback'} <span className="ml-1 text-slate-400">10 sec</span>
+                  </Btn>
+                </>
+              )}
             </RailCard>
             <Btn tone="line" onClick={() => { setPublishedPosting(null); setDraft(null); setView('assigned'); }} className="w-full justify-center"><FiRotateCcw className="h-3.5 w-3.5" />Back to Jobs to post</Btn>
           </div>

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { splitAdvertSections, type AdvertSections } from '@/lib/jobAdvert';
+import { parseUploadedJd, type AdvertSections } from '@/lib/jobAdvert';
 
 /**
  * POST /api/recruitment/parse-advert-file — "Upload document" for the Post
@@ -9,6 +9,15 @@ import { splitAdvertSections, type AdvertSections } from '@/lib/jobAdvert';
  * company JD headings (About the company / Role Review / What you will do /
  * Basic qualifications / Preferred Qualifications / Our commitment to you).
  * The HR then edits the sections in the advert editor.
+ *
+ * BUG-POS-013 (2026-12-28): uploaded JDs previously only matched the exact
+ * canonical headings, so unmatched documents were dumped WHOLE into "About
+ * the company" and the other sections kept their template text. The parse now
+ * uses parseUploadedJd: a wide heading dictionary (Responsibilities,
+ * Requirements, About us, Benefits, …), markdown/bullet normalisation so the
+ * document's formatting is preserved, and a structural fallback that maps
+ * bullet/prose blocks to the right sections — JD content never lands in
+ * "About the company" any more.
  */
 export async function POST(request: NextRequest) {
   const token = getTokenFromHeaders(request);
@@ -56,13 +65,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'No readable text found in the file' }, { status: 400 });
   }
 
-  const sections: AdvertSections = splitAdvertSections(text);
+  const sections: AdvertSections = parseUploadedJd(text);
   const filled = Object.values(sections).filter((v) => v && v.trim()).length;
-  if (filled === 0) {
-    // No headings matched — put the raw text into "About the company" so the
-    // HR can re-organise it in the editor rather than losing the upload.
-    sections.about = text.trim().slice(0, 4000);
-  }
 
   return NextResponse.json({ sections, filled, source: 'upload' });
 }

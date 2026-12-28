@@ -262,6 +262,13 @@ export async function PUT(
       hiringTeam,
       status,
       goLiveAt,
+      // BUG-POS-011 (2026-12-28): selectable work type (on-site / hybrid /
+      // remote) — previously dropped on save, so every edit reverted to the
+      // UI default.
+      workMode,
+      // BUG-POS-015 (2026-12-28): explicit "Show the pay range to candidates"
+      // preference — saved with the draft and applied by the careers page.
+      showPayRange,
     } = body;
 
     // If moving to a new department, verify it's in the same tenant
@@ -295,6 +302,15 @@ export async function PUT(
     if (vacancies !== undefined) updateData.vacancies = parseInt(String(vacancies)) || 1;
     if (closingDate !== undefined) updateData.closingDate = closingDate ? new Date(closingDate) : null;
     if (status !== undefined) updateData.status = status;
+    // BUG-POS-011: persist the selected work type (validated against the
+    // allowed list; anything else clears the value).
+    if (workMode !== undefined) {
+      updateData.workMode = typeof workMode === 'string' && ['on-site', 'hybrid', 'remote'].includes(workMode) ? workMode : null;
+    }
+    // BUG-POS-015: persist the explicit pay-range visibility preference.
+    if (showPayRange !== undefined) {
+      updateData.showPayRange = typeof showPayRange === 'boolean' ? showPayRange : null;
+    }
     if (interviewPlan !== undefined) {
       try {
         const parsed = typeof interviewPlan === 'string' ? JSON.parse(interviewPlan) : interviewPlan;
@@ -323,6 +339,10 @@ export async function PUT(
     // if the tenant DB hasn't been schema-synced yet (P2022 guard).
     try {
       await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "hiringTeam" TEXT`);
+      // BUG-POS-011/015: additive columns for the selectable work type and the
+      // explicit pay-range visibility preference (P2022 guard, idempotent).
+      await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "workMode" TEXT`);
+      await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "showPayRange" BOOLEAN`);
     } catch { /* already exists */ }
 
     // Fix-6 (2026-12): scheduled publishing — a PUT may store the posting as

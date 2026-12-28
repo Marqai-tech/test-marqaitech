@@ -140,6 +140,17 @@ export async function GET(req: NextRequest) {
       type: j.type,
       experience: j.experience,
       salary: j.salary,
+      // BUG-POS-011 (2026-12-28): the selected work type (on-site / hybrid /
+      // remote) shown as a chip on the candidate-facing posting.
+      workMode: (j as { workMode?: string | null }).workMode || null,
+      // BUG-POS-015 (2026-12-28): explicit pay-range visibility preference.
+      // When false the careers page HIDES the configured range (candidates
+      // then see the "shared at offer stage" note); when true it is shown.
+      // Legacy null → derive from the salary text ("Competitive"/empty = hidden).
+      showPayRange:
+        typeof (j as { showPayRange?: boolean | null }).showPayRange === 'boolean'
+          ? (j as { showPayRange?: boolean | null }).showPayRange
+          : !!(j.salary && j.salary !== 'Competitive' && j.salary !== '—' && j.salary.trim() !== ''),
       description: j.description,
       requirements: j.requirements,
       vacancies: j.vacancies,
