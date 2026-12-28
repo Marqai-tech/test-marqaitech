@@ -23,14 +23,42 @@ function fmtDate(d: any): string {
 // BUG_414 — proper section titles instead of raw lowercase categories
 // ('personal change request' → 'Personal Details change request').
 const CATEGORY_LABELS: Record<string, string> = {
-  personal: 'Personal Details', identification: 'Identification', address: 'Address',
-  bank: 'Bank Details', emergency: 'Emergency Contact', contact: 'Contact Details',
+  personal: 'Personal Details', identification: 'Identification', kyc: 'Identification', address: 'Address',
+  bank: 'Bank Details', financial: 'Bank Details', emergency: 'Emergency Contact', contact: 'Contact & Address',
   family: 'Family & Dependents', overseas: 'Overseas', experience: 'Experience & Education',
   documents: 'Documents', profile_photo: 'Profile Photo', profilePhoto: 'Profile Photo',
-  employment: 'Employment', education: 'Education', set_by_hr: 'Set by HR',
+  employment: 'Job & Employment', education: 'Education', set_by_hr: 'Set by HR', system: 'HR-owned record',
 };
 // BUG_383 — missing old / new values read "Not provided" (never '—').
 const MISSING = 'Not provided';
+
+// BUG_389 — the reviewer's Effective From is typed dd/mm/yyyy (the HRMS date
+// format) and validated before it is sent; '' when blank, null when invalid.
+function normalizeDmy(raw: string): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if (!m) return null;
+  const d = Number(m[1]), mo = Number(m[2]), y = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (isNaN(dt.getTime()) || dt.getDate() !== d || dt.getMonth() !== mo - 1 || dt.getFullYear() !== y) return null;
+  return `${String(d).padStart(2, '0')}/${String(mo).padStart(2, '0')}/${y}`;
+}
+
+// BUG_445 — one status vocabulary for every row: Pending | Approved |
+// Rejected | Withdrawn | Auto-applied (+ Draft / Needs correction for the
+// two workflow side-states, which never count under Pending).
+const STATUS_LABEL: Record<string, string> = {
+  pending: 'Pending', approved: 'Approved', applied: 'Auto-applied', rejected: 'Rejected',
+  cancelled: 'Withdrawn', needs_correction: 'Needs correction', draft: 'Draft',
+};
+function statusLabel(r: any): string {
+  const raw = String(r?.status || 'pending');
+  // 'applied' is "auto-applied" ONLY when no reviewer decided; a row with an
+  // approver (e.g. a photo approved from the Photos tab) reads Approved.
+  const eff = raw === 'applied' && r?.approverUserId ? 'approved' : raw;
+  return STATUS_LABEL[eff] || eff.charAt(0).toUpperCase() + eff.slice(1);
+}
 
 // BUG_480 — reviewer page guard. This queue was reachable by direct URL for
 // every signed-in user (the nav now routes employees to
@@ -91,9 +119,15 @@ function PhotoLightbox({ src, onClose }: { src: string | null; onClose: () => vo
   );
 }
 
-function catLabel(c: string): string {
-  if (!c) return 'Profile Update';
+// BUG_414 — request title from the stored category / label; section-edit rows
+// ("Family & Dependents (section edit)") drop the suffix; camelCase keys are humanized.
+function catLabel(c: string, fieldLabel?: string | null): string {
+  if (c === 'profile_section') {
+    const label = String(fieldLabel || '').replace(/\s*\(section edit\)\s*$/i, '').trim();
+    if (label) return label;
+  }
   if (CATEGORY_LABELS[c]) return CATEGORY_LABELS[c];
+  if (fieldLabel && fieldLabel !== c) return fieldLabel;
   // humanize camelCase field-name fallbacks (firstName → First Name)
   const spaced = c.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
@@ -155,9 +189,14 @@ export default function UpdateRequestsPage() {
 
   const fetchReqs = useCallback(() => {
     setLoading(true);
+    // BUG_407 — only a successful load replaces the queue; a failed response
+    // keeps the list the reviewer already has (never "No update requests").
     fetch(apiUrl('/api/employees/update-requests?scope=all&limit=50'), { headers: getAuthHeaders() })
-      .then(r => r.json())
-      .then(d => { setReqs(d.requests || d.data || d.items || []); setLoading(false); })
+      .then(async r => {
+        if (!r.ok) { toast('Could not refresh the review queue — showing the list you already have', 'red'); return null; }
+        return r.json();
+      })
+      .then(d => { if (d) setReqs(d.requests || d.data || d.items || []); setLoading(false); })
       .catch(() => setLoading(false));
   }, []);
 
@@ -201,8 +240,11 @@ export default function UpdateRequestsPage() {
 
   const norm = useMemo(() => reqs.map((r: any) => {
     const empName = fmtName(r.employee || r);
-    const empId = r.employee?.employeeId || r.employeeId || r.id || '';
-    const empDept = r.employee?.department?.name || r.department || '—';
+    // BUG_414 — employee ID only (never the request UUID as a stand-in); the
+    // department is optional and dropped from the sub-text when empty.
+    const empId = r.employee?.employeeId || r.employeeId || '';
+    const empDept = r.employee?.department?.name || r.department || '';
+    const ref = `REQ-${String(r.id || '').slice(-6).toUpperCase()}`;
     // The API stores changes as individual field requests (fieldName + oldValue + newValue)
     // Map them to the [field, oldVal, newVal] tuple format the UI expects
     // BUG_383 — missing values read "Not provided"; BUG_409/410 — photo rows
@@ -215,16 +257,13 @@ export default function UpdateRequestsPage() {
         : [];
     return {
       id: r.id,
+      ref,
       emp: { name: empName, id: empId, dept: empDept },
-      cat: photo ? 'Profile Photo' : catLabel(r.category || r.type || r.fieldName || ''),
+      cat: photo ? 'Profile Photo' : catLabel(r.category || r.type || r.fieldName || '', r.fieldLabel),
       date: fmtDate(r.requestedAt || r.createdAt || r.date),
       // BUG_445 — one status vocabulary: Pending | Approved | Rejected |
-      // Withdrawn | Auto-applied. 'applied' is "auto-applied" ONLY when no
-      // reviewer decided (low-risk self-service); a row with an approver
-      // (e.g. a photo approved from the Photos tab) reads Approved.
-      s: r.status === 'cancelled' ? 'Withdrawn'
-        : r.status === 'applied' ? (r.approverUserId ? 'Approved' : 'Auto-applied')
-        : (r.status || 'Pending').charAt(0).toUpperCase() + (r.status || 'Pending').slice(1),
+      // Withdrawn | Auto-applied (+ Draft / Needs correction).
+      s: statusLabel(r),
       major: photo || r.majorChange || r.requiresApproval || r.currentTier > 0 || false,
       changes,
       isPhoto: photo,
@@ -241,23 +280,34 @@ export default function UpdateRequestsPage() {
     };
   }), [reqs]);
 
-  const counts = useMemo(() => ({ Pending: norm.filter(r => ['Pending', 'pending'].includes(r.s)).length, Applied: norm.filter(r => r.s === 'Auto-applied').length, Approved: norm.filter(r => ['Approved', 'approved'].includes(r.s)).length, Rejected: norm.filter(r => ['Rejected', 'rejected'].includes(r.s)).length, Withdrawn: norm.filter(r => r.s === 'Withdrawn').length, All: norm.length }), [norm]);
+  const counts = useMemo(() => ({ Pending: norm.filter(r => r.s === 'Pending').length, Applied: norm.filter(r => r.s === 'Auto-applied').length, Approved: norm.filter(r => r.s === 'Approved').length, Rejected: norm.filter(r => r.s === 'Rejected').length, Withdrawn: norm.filter(r => r.s === 'Withdrawn').length, All: norm.length }), [norm]);
   const list = useMemo(() => { let r = norm; if (tab !== 'All') r = r.filter(x => x.s === tab); if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.emp.name} ${x.cat}`.toLowerCase().includes(q)); } return r; }, [norm, tab, search]);
   const r = list[sel] || list[0];
-  // BUG_403/BUG_444 — buttons depend ONLY on (a) the logged-in user's role
-  // relation to THIS request and (b) its status: the requester sees Withdraw
-  // while Pending and nothing else; reviewers see Approve / Reject / Cancel
-  // while Pending; every non-pending status is read-only — for every request.
-  const isOwnPendingRequest = !!(r && r.requestedById && myUserId && r.requestedById === myUserId && r.s === 'Pending');
-  const isFinalized = !!r && ['Approved', 'Rejected', 'Withdrawn', 'Auto-applied', 'approved', 'rejected', 'cancelled', 'applied'].includes(r.s);
+  // BUG_403/443/444 — buttons depend ONLY on (a) the signed-in user's
+  // relation to THIS request and (b) its status — the same rule for every row:
+  //   • the requester (even when they are an admin) sees Withdraw while the
+  //     request is Pending / Draft and nothing else — never Approve / Reject;
+  //   • anyone else with a reviewer role sees Approve / Reject / Send back with
+  //     Effective From + comments while Pending — never Withdraw;
+  //   • every other status is read-only.
+  const isOwn = !!(r && r.requestedById && myUserId && r.requestedById === myUserId);
+  const isOwnOpenRequest = isOwn && ['Pending', 'Draft'].includes(r.s);
+  const canReview = !!r && r.s === 'Pending' && !isOwn;
 
+  const DECISIONS = ['Approve', 'Reject', 'Send back'];
   const submitDecision = async () => {
-    if (!r) return; if (!decision) { toast('Please select a decision', 'red'); return; }
+    if (!r) return;
+    if (!decision) { toast('Please select a decision', 'red'); return; }
+    if (decision !== 'Approve' && !comments.trim()) { toast(`${decision === 'Reject' ? 'A rejection reason' : 'Correction remarks'} are required`, 'red'); return; }
+    // BUG_389 — Effective From is dd/mm/yyyy (optional, validated).
+    const eff = normalizeDmy(effectiveFrom);
+    if (eff === null) { toast('Effective From must be a valid date in dd/mm/yyyy format', 'red'); return; }
+    const action = decision === 'Approve' ? 'approve' : decision === 'Reject' ? 'reject' : 'send_back';
     setActing(true);
     try {
-      const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: decision === 'Approve' ? 'approve' : 'reject', comments, effectiveFrom }) });
+      const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action, comments, effectiveFrom: eff }) });
       if (!res.ok) { const d = await res.json().catch(() => ({})); toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
-      toast(decision === 'Approve' ? 'Approved · employee master updated' : 'Rejected · employee notified');
+      toast(decision === 'Approve' ? 'Approved · employee record updated' : decision === 'Reject' ? 'Rejected · employee notified' : 'Sent back for correction · employee notified');
       setDecision(''); setComments(''); setEffectiveFrom(''); setRefreshKey(k => k + 1);
     } catch (e: any) { toast(`Error: ${e.message}`, 'red'); } finally { setActing(false); }
   };
@@ -350,9 +400,10 @@ export default function UpdateRequestsPage() {
                     <div key={q.id || i} className={`req ${sel === i ? 'on' : ''}`} onClick={() => selectRow(i)}>
                       <Avatar name={q.emp.name} size={34} />
                       <div className="f1">
-                        <div className="row jb"><b>{q.emp.name}</b><span className="muted xs">{q.date}</span></div>
+                        {/* BUG_414 — employee name, employee ID, section, field count and a short ref — no empty "—" */}
+                        <div className="row jb"><b>{q.emp.name}{q.emp.id ? ` · ${q.emp.id}` : ''}</b><span className="muted xs">{q.date}</span></div>
                         <div className="row jb mt4">
-                          <span className="muted xs">{q.cat} · {q.changes.length} field{q.changes.length > 1 ? 's' : ''}</span>
+                          <span className="muted xs">{q.cat} · {q.changes.length} field{q.changes.length > 1 ? 's' : ''} · {q.ref}</span>
                           <div className="row g6">{q.major && <span className="appr-badge"><Icon name="shield" size={10} />HR</span>}<Status s={q.s} /></div>
                         </div>
                       </div>
@@ -361,7 +412,8 @@ export default function UpdateRequestsPage() {
                 </div>
               </Card>
               {r && (
-                <Card title={`${r.cat} change request`} sub={`${r.emp.name} · ${r.emp.id} · ${r.emp.dept}`}
+                <Card title={`${r.cat} change request`}
+                  sub={[r.emp.name, r.emp.id, r.emp.dept, `${r.changes.length} field${r.changes.length > 1 ? 's' : ''}`, `submitted ${r.date}`, r.ref].filter(Boolean).join(' · ')}
                   actions={<div className="row g6">{r.major && <span className="appr-badge"><Icon name="shield" size={10} />Requires HR approval</span>}<Status s={r.s} /></div>}>
                   {r.isPhoto ? (
                     /* BUG_410 — old / new photo thumbnails, click to enlarge */
@@ -393,17 +445,26 @@ export default function UpdateRequestsPage() {
                       </div>
                     </Section>
                   )}
-                  {r.s === 'Pending' && !isOwnPendingRequest && (
-                    <Section title="Reviewer action">
+                  {/* BUG_403/443/444 — reviewer panel ONLY for a non-own Pending
+                      request: Approve / Reject / Send back + Effective From +
+                      comments. The requester never sees it, whatever their role. */}
+                  {canReview && (
+                    <Section title="Reviewer action"
+                      right={<span className="muted xs">{r.major ? 'Major change — needs HR approval' : 'Applies on approval'}</span>}>
                       <Grid cols={2}>
-                        <Field label="Decision" req><Radio options={['Approve', 'Reject']} def={decision} onChange={(v: string) => setDecision(v)} /></Field>
-                        <Field label="Effective From" req><Input type="date" value={effectiveFrom} onChange={(e: any) => setEffectiveFrom(e.target.value)} /></Field>
-                        <Field label="Reviewer Comments" span={2}><Textarea value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder="Add a comment visible to the employee" /></Field>
+                        <Field label="Decision" req>
+                          {/* Photo requests have no approval steps, so only HR/admin roles may send them back (the API enforces the same rule). */}
+                          <Radio options={r.isPhoto && !canReviewPhotos ? ['Approve', 'Reject'] : DECISIONS} def={decision} onChange={(v: string) => setDecision(v)} />
+                        </Field>
+                        <Field label="Effective From (optional)" hint="dd/mm/yyyy">
+                          <Input inputMode="numeric" value={effectiveFrom} onChange={(e: any) => setEffectiveFrom(e.target.value)} placeholder="dd/mm/yyyy" aria-invalid={normalizeDmy(effectiveFrom) === null} style={normalizeDmy(effectiveFrom) === null ? { borderColor: '#dc2626' } : undefined} />
+                        </Field>
+                        <Field label="Reviewer Comments" span={2} req={decision === 'Reject' || decision === 'Send back'}><Textarea value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder={decision === 'Send back' ? 'What must the employee correct?' : 'Add a comment visible to the employee (required when rejecting)'} /></Field>
                       </Grid>
                     </Section>
                   )}
-                  {r.s === 'Pending' && isOwnPendingRequest && (
-                    <div className="info-b mt12"><Icon name="info" size={15} /><div><b>Awaiting reviewer decision.</b> You cannot approve or reject your own request — it is read-only until HR or your reporting manager acts on it.</div></div>
+                  {isOwnOpenRequest && (
+                    <div className="info-b a mt12"><Icon name="info" size={15} /><div><b>This is your own request.</b> It is read-only for you — {r.s === 'Draft' ? 'submit it from My update requests' : 'HR or your reporting manager acts on it'}; you can withdraw it below.</div></div>
                   )}
                   {r.s === 'Auto-applied' && (
                     <div className="info-b g mt12"><Icon name="check" size={15} /><div><b>Auto-applied (low-risk).</b> The employee&apos;s own low-risk change was written straight to the employee record — no reviewer decision was pending.</div></div>
@@ -411,31 +472,26 @@ export default function UpdateRequestsPage() {
                   {r.s === 'Approved' && (
                     <div className="info-b g mt12"><Icon name="check" size={15} /><div><b>Approved by a reviewer.</b> The change has been written to the employee record{r.decisionAt ? ` (decision ${r.decisionAt})` : ''}.</div></div>
                   )}
+                  {r.s === 'Withdrawn' && (
+                    <div className="info-b a mt12"><Icon name="info" size={15} /><div><b>Withdrawn by the requester.</b> It left the pending queue; nothing was changed on the record.</div></div>
+                  )}
                   <div className="ffoot">
-                    <span className="muted xs">{r.s === 'Pending' ? (r.major ? 'Major change — only HR can approve' : 'Low-risk change — applies on approval') : isFinalized ? 'This request has been finalized.' : ''}</span>
+                    <span className="muted xs">{isOwnOpenRequest ? 'You can withdraw while no reviewer has acted on it' : r.s === 'Pending' ? (r.major ? 'Major change — only HR can approve' : 'Low-risk change — applies on approval') : ['Approved', 'Rejected', 'Withdrawn', 'Auto-applied'].includes(r.s) ? 'This request has been finalized.' : ''}</span>
                     <div className="row g8">
-                      {isFinalized ? null : isOwnPendingRequest ? (
-                      <Btn disabled={acting} onClick={async () => {
-                        setActing(true);
-                        try {
-                          const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'cancel', comments: 'Withdrawn by employee' }) });
-                          if (!res.ok) { const d = await res.json().catch(() => ({})); toast(`Failed: ${d.error || res.statusText}`, 'red'); return; }
-                          toast('Request withdrawn');
-                          setRefreshKey(k => k + 1);
-                        } catch { toast('Withdraw failed', 'red'); } finally { setActing(false); }
-                      }}>Withdraw Request</Btn>
-                    ) : <>
-                      <Btn disabled={acting} onClick={async () => {
-                        setActing(true);
-                        try {
-                          const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'cancel' }) });
-                          if (!res.ok) { toast('Cancel failed', 'red'); return; }
-                          toast('Request cancelled');
-                          setRefreshKey(k => k + 1);
-                        } catch { toast('Cancel failed', 'red'); } finally { setActing(false); }
-                      }}>Cancel Request</Btn>
-                      <Btn variant="primary" icon="check" disabled={acting || !decision} onClick={submitDecision}>{acting ? 'Submitting…' : decision === 'Reject' ? 'Reject' : 'Approve'}</Btn>
-                    </>}
+                      {/* BUG_405/446 — Withdraw: requester only, Pending (or draft) only; never on an applied / approved / rejected row. */}
+                      {isOwnOpenRequest ? (
+                        <Btn disabled={acting} onClick={async () => {
+                          setActing(true);
+                          try {
+                            const res = await fetch(apiUrl(`/api/employees/update-requests/${r.id}`), { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'cancel', comments: 'Withdrawn by employee' }) });
+                            if (!res.ok) { const d = await res.json().catch(() => ({})); toast(`Could not withdraw: ${d.error || res.statusText}`, 'red'); return; }
+                            toast('Request withdrawn — removed from the pending queue');
+                            setRefreshKey(k => k + 1);
+                          } catch { toast('Withdraw failed — please try again', 'red'); } finally { setActing(false); }
+                        }}>Withdraw Request</Btn>
+                      ) : canReview ? (
+                        <Btn variant="primary" icon="check" disabled={acting || !decision} onClick={submitDecision}>{acting ? 'Submitting…' : decision === 'Reject' ? 'Reject' : decision === 'Send back' ? 'Send back' : 'Approve'}</Btn>
+                      ) : null}
                     </div>
                   </div>
                 </Card>
