@@ -93,6 +93,8 @@ import {
   missingDocumentSlots,
   experiencedFromSectionData,
   bankSalaryAccountNotCreated,
+  fieldLabelFor,
+  normalizeMobile,
   type DocumentSlot,
   type DocumentRowLike,
 } from '@/lib/onboarding-validation';
@@ -124,14 +126,22 @@ const WIZARD_SECTIONS: WizardSectionDef[] = [
   { key: 'review',     name: 'Review & Submit', icon: 'check',     hint: 'Check every section and submit the profile to HR.' },
 ];
 
+/**
+ * BUG_301 — explicit status colour semantics, used everywhere in the portal
+ * (Submitted screen chips, section tags):
+ *   • draft / saved states (not_started, in_progress) = neutral
+ *   • submitted / verified / completed states            = GREEN
+ *   • awaiting verification (under_review and the like)  = AMBER (waiting only)
+ *   • needs correction / fix needed                      = RED
+ */
 const SECTION_STATUS_TONES: Record<string, 'gray' | 'blue' | 'amber' | 'green' | 'red' | 'purple'> = {
   not_started:      'gray',
-  in_progress:      'blue',
-  submitted:        'amber',
-  under_review:     'purple',
+  in_progress:      'gray',
+  submitted:        'green',
+  under_review:     'amber',
   verified:         'green',
   needs_correction: 'red',
-  resubmitted:      'blue',
+  resubmitted:      'green',
 };
 const SECTION_STATUS_LABELS: Record<string, string> = {
   not_started:      'Not Started',
@@ -210,7 +220,10 @@ interface SubmitStatusResponse {
   lifecycleStatus: string;
   employeeName?: string;
   submittedAt?: string | null;
-  sections?: { sectionKey: string; sectionName: string; status: string; remarks?: string | null }[];
+  // BUG_302 — GET /submit now carries sectionName + submittedAt so the
+  // submitted-status page can list every section with its name and date even
+  // when the full sections GET is unavailable.
+  sections?: { sectionKey: string; sectionName?: string; status: string; remarks?: string | null; submittedAt?: string | null }[];
   missingSections?: string[];
   enabledSections?: string[];
   [k: string]: unknown;
@@ -249,6 +262,20 @@ function fmtDateTime(d: string | null | undefined): string {
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+// BUG_302 — strict dd/mm/yyyy renderer for the read-only section details.
+function fmtDateDMY(d: string | null | undefined): string {
+  if (!d) return '—';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(dt.getDate())}/${p(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+}
+// BUG_302 — formatted mobile for the read-only details (+91 XXXXX XXXXX).
+function formatMobileValue(v: unknown): string {
+  const digits = normalizeMobile(v);
+  if (/^\d{10}$/.test(digits)) return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+  return String(v ?? '—');
+}
 
 // Employment type label used in the "Set by HR" rail
 function empTypeLabel(v: string | null | undefined): string {
@@ -276,6 +303,9 @@ export default function OnboardingPortalPage() {
   const [sections, setSections] = useState<SectionsResponse | null>(null);
   const [submitStatus, setSubmitStatus] = useState<SubmitStatusResponse | null>(null);
   const [accepting, setAccepting] = useState(false);
+  // BUG_302 — a section picked on the Submitted screen ("Fix this section" /
+  // "Review corrections") is opened directly by the wizard on its next mount.
+  const [pendingStepKey, setPendingStepKey] = useState<string | null>(null);
 
   // ─── Load form state: sections + submit status ───
   const loadFormState = useCallback(async () => {
@@ -457,8 +487,11 @@ export default function OnboardingPortalPage() {
     return (
       <SubmittedScreen
         status={submitStatus}
-        onEdit={() => setView('form')}
+        // BUG_302 — the full section rows (name / status / submittedAt / data)
+        // come from GET /sections; the submit-status payload only fills gaps.
+        sectionRows={sections?.sections || []}
         onGoToDashboard={() => router.push('/dashboards/employee')}
+        onOpenSection={(key) => { setPendingStepKey(key); setView('form'); }}
       />
     );
   }
@@ -487,7 +520,19 @@ export default function OnboardingPortalPage() {
         sections={sections}
         submitStatus={submitStatus}
         onReload={loadFormState}
-        onSubmitted={(s) => { setSubmitStatus(s); setView('submitted'); }}
+        // BUG_302 — after a successful final submit the parent's state is
+        // already refreshed by onReload (loadFormState also flips the view to
+        // 'submitted' itself), so the wizard no longer passes a stale payload.
+        onSubmitted={() => {
+          // Optimistic lifecycle bump — covers the rare case where onReload
+          // failed after a successful POST (the badge must never show a
+          // pre-submit status on the Submitted screen).
+          setSubmitStatus((prev) => prev && prev.lifecycleStatus !== 'submitted_for_verification'
+            ? { ...prev, lifecycleStatus: 'submitted_for_verification' }
+            : prev);
+          setView('submitted');
+        }}
+        initialStepKey={pendingStepKey}
       />
     );
   }
@@ -628,15 +673,28 @@ function WelcomeScreen({ employee, onAccept, accepting }: { employee: Invitation
 }
 
 // ─── Submitted screen (profile fully submitted, awaiting HR verification) ─
+/**
+ * BUG_302 — the submitted-status page is a proper LIST, not a grid of bare
+ * tags: every section shows its NAME, its status chip (colour semantics from
+ * BUG_301), the submitted date/time, and a read-only "View Details" toggle
+ * that renders the stored section data (labels + values, dd/mm/yyyy dates,
+ * formatted mobiles, Yes/No booleans — SectionDetailsView below). Sections HR
+ * returned carry a red "Needs Correction" chip, the HR remarks and a
+ * "Fix this section" button that jumps straight to that wizard step.
+ */
 function SubmittedScreen({
   status,
-  onEdit,
+  sectionRows,
   onGoToDashboard,
+  onOpenSection,
 }: {
   status: SubmitStatusResponse;
-  onEdit: () => void;
+  sectionRows: SectionRow[];
   onGoToDashboard: () => void;
+  onOpenSection: (sectionKey: string) => void;
 }) {
+  const [openKey, setOpenKey] = useState<string | null>(null);
+
   const ls = status.lifecycleStatus;
   const isPendingApproval = ls === 'pending_approval';
   const isActive = ls === 'active';
@@ -658,7 +716,76 @@ function SubmittedScreen({
         ? 'Please open each section marked below, apply the requested changes and resubmit.'
         : 'HR is reviewing your details and documents. You will be notified as each section is verified.';
 
-  const tone = isActive ? 'green' : needsCorrection ? 'red' : 'blue';
+  // BUG_301 — colour semantics for the overall lifecycle badge: green once
+  // active, red while corrections are pending, amber ONLY while HR verification
+  // is outstanding ("awaiting verification" is a waiting state), neutral
+  // otherwise. Section chips below use the same rules via SECTION_STATUS_TONES.
+  const tone = isActive
+    ? 'green'
+    : needsCorrection
+      ? 'red'
+      : (ls === 'submitted_for_verification' || ls === 'verification_in_progress' || ls === 'pending_approval')
+        ? 'amber'
+        : 'gray';
+
+  // Merge the rich rows (GET /sections: name, status, submittedAt, data,
+  // verifiedAt/By) with the submit-status payload (GET /submit fills any gap).
+  // Rows follow the wizard's design order; unknown keys keep their position.
+  type SubmittedRow = {
+    sectionKey: string;
+    sectionName: string;
+    status: SectionStatus;
+    remarks: string | null;
+    submittedAt: string | null;
+    verifiedAt: string | null;
+    verifiedByName: string | null;
+    data: Record<string, unknown> | null;
+  };
+  const rows: SubmittedRow[] = (() => {
+    const sectionNameFor = (key: string) => WIZARD_SECTIONS.find(w => w.key === key)?.name || key;
+    const byKey = new Map<string, SubmittedRow>();
+    for (const r of sectionRows) {
+      byKey.set(r.sectionKey, {
+        sectionKey: r.sectionKey,
+        sectionName: r.sectionName || sectionNameFor(r.sectionKey),
+        status: r.status,
+        remarks: r.remarks || null,
+        submittedAt: r.submittedAt || null,
+        verifiedAt: r.verifiedAt || null,
+        verifiedByName: r.verifiedByName || null,
+        data: r.data || null,
+      });
+    }
+    for (const s of Array.isArray(status.sections) ? status.sections : []) {
+      if (byKey.has(s.sectionKey)) continue;
+      byKey.set(s.sectionKey, {
+        sectionKey: s.sectionKey,
+        sectionName: s.sectionName || sectionNameFor(s.sectionKey),
+        status: (s.status as SectionStatus) || 'not_started',
+        remarks: s.remarks || null,
+        submittedAt: s.submittedAt || null,
+        verifiedAt: null,
+        verifiedByName: null,
+        data: null,
+      });
+    }
+    const order = WIZARD_SECTIONS.map(w => w.key);
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ia = order.indexOf(a.sectionKey);
+      const ib = order.indexOf(b.sectionKey);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+  })();
+
+  // Only sections that were actually sent to HR are listed here — a joiner who
+  // never submitted anything reaches the wizard, not this screen.
+  const visibleRows = rows.filter((r) => r.submittedAt || (r.status !== 'not_started' && r.status !== 'in_progress'));
+  // Overall submitted date/time = the latest per-section submission.
+  const latestSubmittedAt = visibleRows
+    .map((r) => r.submittedAt)
+    .filter((d): d is string => !!d)
+    .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || status.submittedAt || null;
+  const firstFixKey = visibleRows.find((r) => r.status === 'needs_correction')?.sectionKey || null;
 
   return (
     <div className="content-in" style={{ paddingTop: 40, paddingBottom: 60, maxWidth: 860, margin: '0 auto' }}>
@@ -671,27 +798,72 @@ function SubmittedScreen({
         <div className="card-b" style={{ padding: '22px 28px' }}>
           <div className="row g8 wrap" style={{ marginBottom: 16 }}>
             <Badge tone={tone as any}>{LIFECYCLE_LABELS[ls] || ls}</Badge>
-            {status.submittedAt && <span className="muted xs">Submitted {fmtDateTime(status.submittedAt)}</span>}
+            {latestSubmittedAt && <span className="muted xs">Submitted {fmtDateTime(latestSubmittedAt)}</span>}
           </div>
 
-          {Array.isArray(status.sections) && status.sections.length > 0 && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 10, marginBottom: 18 }}>
-              {status.sections.map((s) => (
-                <div key={s.sectionKey} className="row jb" style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '9px 12px' }}>
-                  <span className="sm strong">{s.sectionName}</span>
-                  <Badge tone={SECTION_STATUS_TONES[s.status] || 'gray'}>{SECTION_STATUS_LABELS[s.status] || s.status}</Badge>
-                </div>
-              ))}
+          {/* BUG_302 — one row per section: name · status chip · submitted
+              date-time · View Details (read-only) · Fix link for corrections */}
+          {visibleRows.length > 0 && (
+            <div style={{ marginBottom: 18 }}>
+              {visibleRows.map((r) => {
+                const open = openKey === r.sectionKey;
+                const hasDetails = !!r.data && Object.keys(r.data).length > 0;
+                return (
+                  <div key={r.sectionKey} style={{ border: '1px solid var(--bd2)', borderRadius: 10, marginBottom: 8, background: '#fff', overflow: 'hidden' }}>
+                    <div className="row jb" style={{ padding: '10px 14px', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ minWidth: 0 }}>
+                        <b className="sm">{r.sectionName}</b>
+                        <div className="muted xs" style={{ marginTop: 2 }}>
+                          {r.submittedAt
+                            ? <>Submitted {fmtDateTime(r.submittedAt)}</>
+                            : <>Not submitted yet</>}
+                          {r.status === 'verified' && r.verifiedAt
+                            ? <> · Verified {fmtDateTime(r.verifiedAt)}{r.verifiedByName ? ` by ${r.verifiedByName}` : ''}</>
+                            : null}
+                        </div>
+                      </div>
+                      <div className="row g8" style={{ flex: 'none', alignItems: 'center' }}>
+                        <Badge tone={SECTION_STATUS_TONES[r.status] || 'gray'}>{SECTION_STATUS_LABELS[r.status] || r.status}</Badge>
+                        <Btn small variant="ghost" icon="eye" onClick={() => setOpenKey(open ? null : r.sectionKey)}>
+                          {open ? 'Hide details' : 'View Details'}
+                        </Btn>
+                        {r.status === 'needs_correction' && (
+                          <Btn small icon="edit" onClick={() => onOpenSection(r.sectionKey)}>Fix this section</Btn>
+                        )}
+                      </div>
+                    </div>
+                    {open && (
+                      <div style={{ padding: '0 14px 12px', borderTop: '1px dashed var(--bd2)' }}>
+                        {r.status === 'needs_correction' && r.remarks && (
+                          <div className="warn" style={{ marginTop: 10 }}>
+                            <Icon name="alert" size={14} />
+                            <div><b>HR remarks:</b> {r.remarks}</div>
+                          </div>
+                        )}
+                        {hasDetails
+                          ? <div style={{ paddingTop: r.status === 'needs_correction' && r.remarks ? 12 : 10 }}>
+                              <SectionDetailsView sectionKey={r.sectionKey} data={r.data as Record<string, unknown>} />
+                            </div>
+                          : r.sectionKey === 'documents'
+                            ? <div className="muted xs" style={{ paddingTop: 10 }}>
+                                The uploaded files are listed in the Documents step of your profile — open it from the wizard to view them.
+                              </div>
+                            : <div className="muted xs" style={{ paddingTop: 10 }}>No details recorded for this section.</div>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
-          {needsCorrection && Array.isArray(status.sections) && (
+          {needsCorrection && firstFixKey && (
             <div className="warn" style={{ marginBottom: 16 }}>
               <Icon name="alert" size={15} />
               <div>
-                {status.sections.filter(s => s.status === 'needs_correction' && s.remarks).map(s => (
-                  <div key={s.sectionKey} style={{ marginTop: 4 }}>
-                    <b>{s.sectionName}:</b> {s.remarks}
+                {visibleRows.filter((r) => r.status === 'needs_correction' && r.remarks).map((r) => (
+                  <div key={r.sectionKey} style={{ marginTop: 4 }}>
+                    <b>{r.sectionName}:</b> {r.remarks}
                   </div>
                 ))}
               </div>
@@ -701,12 +873,100 @@ function SubmittedScreen({
           <div className="ffoot" style={{ paddingTop: 16, borderTop: '1px solid var(--bd2)' }}>
             <span className="muted xs">Questions? Your HR contact can help at every step.</span>
             <div className="row g8">
-              {needsCorrection && <Btn icon="edit" onClick={onEdit}>Review corrections</Btn>}
+              {needsCorrection && firstFixKey && (
+                <Btn icon="edit" onClick={() => onOpenSection(firstFixKey)}>Review corrections</Btn>
+              )}
               {isActive && <Btn variant="primary" icon="dashboard" onClick={onGoToDashboard}>Go to dashboard</Btn>}
             </div>
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ─── BUG_302 — read-only detail rendering used by "View Details" ───────────
+// Every stored section JSON is rendered as label / value pairs: dd/mm/yyyy
+// dates, formatted mobiles, Yes/No booleans, and the repeatable rows
+// (dependents / contacts / employers / education) as their own sub-blocks.
+// Labels come from fieldLabelFor (FIELD_LABELS), the same source the audit
+// trail uses, so the wording matches the rest of the product.
+
+// Keys rendered as dates (dd/mm/yyyy) and phone numbers (formatted mobile).
+const DATE_VALUE_KEYS = new Set(['dob', 'dateofbirth', 'joindate', 'resigndate', 'passportvaliduntil']);
+const PHONE_VALUE_KEYS = new Set(['mobile', 'phone', 'altphone']);
+// Internal keys that must never be printed (data URLs / bookkeeping).
+const DETAIL_SKIP_KEYS = new Set(['photopreview', 'bankproofid', '__pinpatch', 'uploaded']);
+
+function detailValue(key: string, v: unknown): string {
+  if (v === undefined || v === null || String(v).trim() === '') return '—';
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  const k = key.toLowerCase();
+  if (DATE_VALUE_KEYS.has(k) || k.endsWith('date')) return fmtDateDMY(String(v));
+  if (PHONE_VALUE_KEYS.has(k)) return formatMobileValue(v);
+  return String(v);
+}
+
+function DetailPairs({ entries }: { entries: [string, unknown][] }) {
+  const filled = entries.filter(([k, v]) =>
+    !DETAIL_SKIP_KEYS.has(k.toLowerCase())
+    && v !== undefined && v !== null
+    && !(typeof v === 'string' && v.trim() === ''));
+  if (!filled.length) return null;
+  return (
+    <div>
+      {filled.map(([k, v]) => (
+        <div key={k} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5 }}>
+          <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{fieldLabelFor(k)}</span>
+          <span style={{ fontWeight: 600, overflowWrap: 'anywhere', minWidth: 0 }}>{detailValue(k, v)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SectionDetailsView({ sectionKey, data }: { sectionKey: string; data: Record<string, unknown> }) {
+  const scalars: [string, unknown][] = [];
+  const lists: { key: string; rows: Record<string, unknown>[] }[] = [];
+  for (const [k, v] of Object.entries(data)) {
+    if (DETAIL_SKIP_KEYS.has(k.toLowerCase())) continue;
+    if (Array.isArray(v) && v.length > 0 && v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
+      lists.push({ key: k, rows: v as Record<string, unknown>[] });
+    } else {
+      scalars.push([k, v]);
+    }
+  }
+  // The Documents section's snapshot of uploaded files (the live files live in
+  // the Document table — the wizard's Documents step shows those).
+  const uploaded = sectionKey === 'documents' && Array.isArray(data.uploaded)
+    ? (data.uploaded as Record<string, unknown>[])
+    : [];
+
+  return (
+    <div>
+      <DetailPairs entries={scalars} />
+      {lists.map((l) => (
+        <div key={l.key} style={{ marginTop: scalars.length ? 14 : 0 }}>
+          <div className="obw-subhead" style={{ margin: '6px 0 8px' }}>{fieldLabelFor(l.key)}</div>
+          {l.rows.map((row, i) => (
+            <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 9, padding: '8px 12px', marginBottom: 8, background: '#fbfdfc' }}>
+              <div className="muted xs" style={{ marginBottom: 4 }}>{fieldLabelFor(l.key)} {i + 1}</div>
+              <DetailPairs entries={Object.entries(row)} />
+            </div>
+          ))}
+        </div>
+      ))}
+      {uploaded.length > 0 && (
+        <div style={{ marginTop: 14 }}>
+          <div className="obw-subhead" style={{ margin: '6px 0 8px' }}>Uploaded documents</div>
+          {uploaded.map((u, i) => (
+            <div key={i} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5 }}>
+              <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{String(u.name || `Document ${i + 1}`)}</span>
+              <span style={{ fontWeight: 600 }}>{u.uploadedAt ? `Uploaded ${fmtDateDMY(String(u.uploadedAt))}` : 'Uploaded'}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -822,11 +1082,14 @@ function OnboardingWizard({
   submitStatus,
   onReload,
   onSubmitted,
+  initialStepKey = null,
 }: {
   sections: SectionsResponse;
   submitStatus: SubmitStatusResponse | null;
   onReload: () => Promise<void>;
-  onSubmitted: (s: SubmitStatusResponse) => void;
+  onSubmitted: () => void;
+  /** BUG_302 — section to open directly on mount (jump from the Submitted screen). */
+  initialStepKey?: string | null;
 }) {
   const emp = sections.employee;
   const rows = sections.sections;
@@ -844,7 +1107,12 @@ function OnboardingWizard({
 
   const rowFor = useCallback((key: string) => rows.find(r => r.sectionKey === key), [rows]);
 
-  const [activeKey, setActiveKey] = useState<string>(steps[0]?.key || 'personal');
+  // BUG_302 — jump target from the Submitted screen ("Fix this section"):
+  // open that section instead of the first step. Validated against the actual
+  // wizard steps (the review step is a legal target too).
+  const [activeKey, setActiveKey] = useState<string>(
+    initialStepKey && steps.some(s => s.key === initialStepKey) ? initialStepKey : (steps[0]?.key || 'personal'),
+  );
   const [submittingProfile, setSubmittingProfile] = useState(false);
   const [declared, setDeclared] = useState(false);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
@@ -1054,7 +1322,9 @@ function OnboardingWizard({
       }
       toast('Profile submitted for HR verification!');
       await onReload();
-      onSubmitted({ ...(submitStatus || {}), lifecycleStatus: 'submitted_for_verification' } as SubmitStatusResponse);
+      // BUG_302 — no stale payload is passed any more: onReload already
+      // refreshed the parent's submitStatus + section rows (GET /sections).
+      onSubmitted();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Network error', 'red');
     } finally {

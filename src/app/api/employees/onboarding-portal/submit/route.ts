@@ -324,11 +324,15 @@ export async function GET(request: Request) {
     const active = lifecycleStatus === 'active';
     const canAccessEss = active;
 
-    let sections: Array<{ sectionKey: string; status: string; remarks: string | null }> = [];
+    // BUG_302 — include sectionName + submittedAt so the submitted-status page
+    // can render every section with its NAME and its submitted date/time even
+    // when the full sections GET is unavailable. Additive keys only — the gate
+    // (EssAccessGate) reads lifecycleStatus and is unaffected.
+    let sections: Array<{ sectionKey: string; sectionName: string; status: string; remarks: string | null; submittedAt: Date | null }> = [];
     try {
       sections = await db.employeeProfileSection.findMany({
         where: { employeeId: employee.id },
-        select: { sectionKey: true, status: true, remarks: true },
+        select: { sectionKey: true, sectionName: true, status: true, remarks: true, submittedAt: true },
       });
     } catch {
       // EmployeeProfileSection table might not exist — non-fatal
@@ -351,7 +355,7 @@ export async function GET(request: Request) {
       employee,
       active,
       canAccessEss,
-      sections: sections.map((s) => ({ sectionKey: s.sectionKey, status: s.status, remarks: s.remarks })),
+      sections: sections.map((s) => ({ sectionKey: s.sectionKey, sectionName: s.sectionName, status: s.status, remarks: s.remarks, submittedAt: s.submittedAt })),
       enabledSections,
       lifecycleStatus,
     });
