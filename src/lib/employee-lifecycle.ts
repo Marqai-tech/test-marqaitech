@@ -47,6 +47,18 @@ export const LIFECYCLE_STATUS_LABELS: Record<LifecycleStatus, string> = {
 
 export const LIFECYCLE_STATUS_VALUES = Object.keys(LIFECYCLE_STATUS_LABELS) as LifecycleStatus[];
 
+// ─── HRMS_BUG_303 — ESS unlock status ───────────────────────────────────
+// ONLY 'active' unlocks the Employee Self-Service modules. Until HR verifies
+// the profile and the activation approval chain completes, every module page,
+// menu entry and module API stays locked except the onboarding portal,
+// notifications and logout (see src/lib/ess-gate.ts for the gate itself).
+export const ESS_UNLOCK_STATUS: LifecycleStatus = 'active';
+
+/** True only when the lifecycle status unlocks ESS (HRMS_BUG_303). */
+export function isEssUnlockedLifecycle(status?: string | LifecycleStatus | null): boolean {
+  return String(status || '').toLowerCase() === ESS_UNLOCK_STATUS;
+}
+
 // ─── §12.2 Section Verification Status enum ─────────────────────────────
 export type SectionStatus =
   | 'not_started'
