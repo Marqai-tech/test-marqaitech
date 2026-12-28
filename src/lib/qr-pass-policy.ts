@@ -129,28 +129,26 @@ export function needsExpiryAlert(
  * toggles for the guard to get wrong.
  */
 /**
- * Selfie plan for an EMPLOYEE permission QR (2026-12-24 flow re-do):
- *  - pass doesn't require a selfie            → 'none'
- *  - requester HAS an approved face training  → 'enrollment' (every punch
- *    verifies against the enrollment — the strict, unchanged path)
- *  - requester has NO enrolled face           → the FIRST punch CAPTURES the
- *    selfie as the pass's reference; the SECOND punch verifies against that
- *    first-punch selfie. The same person must hold the QR both times — a
- *    shared QR still fails on the second punch.
+ * Selfie plan for an EMPLOYEE permission QR (2026-12-28 rule re-do):
+ *  - pass doesn't require a selfie  → 'none'
+ *  - FIRST punch (usedCount 0) → 'capture_reference' — the selfie is
+ *    captured and stored as the pass's reference and NOTHING is compared
+ *    on this punch (the first punch IS the reference by definition, so a
+ *    holder must never be rejected on it).
+ *  - every LATER punch → 'verify_first_punch' — the fresh selfie is compared
+ *    dynamically against the stored first-punch selfie; a different face is
+ *    rejected and the punch is NOT taken.
  */
 export type PermissionSelfiePlan =
   | 'none'
-  | 'enrollment'
   | 'capture_reference'
   | 'verify_first_punch';
 
 export function permissionSelfiePlan(input: {
   selfieRequired: boolean;
-  hasEnrollment: boolean;
   usedCount: number;
 }): PermissionSelfiePlan {
   if (!input.selfieRequired) return 'none';
-  if (input.hasEnrollment) return 'enrollment';
   return input.usedCount === 0 ? 'capture_reference' : 'verify_first_punch';
 }
 

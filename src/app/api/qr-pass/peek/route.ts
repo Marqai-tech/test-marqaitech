@@ -59,17 +59,13 @@ export async function POST(request: Request) {
     }
 
     // Employee permission QRs: which selfie path applies to the NEXT punch?
-    // (enrolled face → verify against enrollment; no enrolled face → the
-    // first punch stores the reference selfie, the second verifies vs it)
+    // (2026-12-28 rule: the FIRST punch only captures the reference selfie —
+    // nothing is compared on it; every later punch verifies against that
+    // first-punch selfie)
     let selfiePlan: PermissionSelfiePlan | null = null;
     if (pass.selfieRequired && pass.purpose === 'short_permission') {
-      const enrollment = await db.selfieEnrollment.findFirst({
-        where: { employeeId: pass.subjectRef || '', status: 'approved' },
-        select: { id: true },
-      }).catch(() => null);
       selfiePlan = permissionSelfiePlan({
         selfieRequired: true,
-        hasEnrollment: !!enrollment,
         usedCount: pass.usedCount,
       });
     }

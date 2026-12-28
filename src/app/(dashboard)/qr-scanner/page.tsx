@@ -1,23 +1,31 @@
 'use client';
 
 /**
- * QR SCANNER module — the gate punch console (2026-12-28 redesign).
+ * QR SCANNER module — the gate punch console (2026-12-28 redesign, round 2).
  *
  * Assigned to gate personnel via Tenant Admin → RBAC (module key
  * 'qr-scanner'). Flow per scan:
- *   1. Camera (html5-qrcode, QR_CODE-only) decodes the pass.
+ *   1. Camera (html5-qrcode, QR_CODE-only) decodes the pass. A synchronous
+ *      ref-lock (flowLockRef) guards the whole scan pipeline, so the camera
+ *      decoding the SAME QR at 10 fps can NEVER fire a second attempt while
+ *      one is in flight (the millisecond re-scan flood is fixed at the
+ *      root). The camera also STOPS the moment a flow resolves — invalid or
+ *      valid — so a QR still held in front of the lens cannot re-trigger.
  *   2. VALIDATING stage — the pass is checked server-side (peek): only a
  *      QR the admin actually generated, that is not revoked / expired /
- *      punched-out, is valid. Anything else is rejected with the reason
- *      and NEVER opens the selfie screen (the old fake-validation bug).
- *   3. If the admin enabled mandatory selfie for QR punches, a FULL-SCREEN
- *      selfie stage opens (its own screen — not below the scanner). The
- *      FIRST punch captures the holder's selfie as the reference; every
- *      later punch is compared against it dynamically — a different face
- *      is rejected and the punch is NOT taken.
- *   4. CONSUME (one atomic guarded UPDATE) records the punch; when the
- *      admin-set punch count is reached the QR closes and can never punch
- *      again.
+ *      punched-out, is valid.
+ *   3. INVALID QR → the scanner CLOSES and a full block takes its place:
+ *      "Invalid or Unrecognizable QR" + the exact reason + a Try Again
+ *      button that re-opens the scanner for the next attempt.
+ *   4. Valid + selfie required by the admin → the FULL-SCREEN selfie
+ *      stage opens (its own screen). The FIRST punch captures the holder's
+ *      selfie as the reference — nothing is compared on the first punch;
+ *      every later punch is compared against it dynamically — a different
+ *      face is rejected and the punch is NOT taken.
+ *   5. Valid + selfie not required (or selfie captured) → the punch is
+ *      taken atomically and the APPROVED block shows the pass details:
+ *      holder name, reason, expiry (if the admin set one), punch limit
+ *      (default 2 / admin-increased) and punches used.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -29,7 +37,7 @@ import {
 import toast from 'react-hot-toast';
 import {
   FiAperture, FiCamera, FiX, FiCheckCircle, FiRefreshCw, FiUser, FiLoader, FiAlertTriangle,
-  FiShield, FiZap, FiActivity,
+  FiShield, FiZap, FiActivity, FiClock, FiTag, FiRepeat, FiList,
 } from 'react-icons/fi';
 import { useAuthStore } from '@/store/authStore';
 
@@ -41,20 +49,33 @@ function getAuthHeaders() {
 interface PeekInfo {
   id?: string; holder?: string; purpose?: string; selfieRequired?: boolean;
   selfieMode?: 'capture_reference' | 'verify' | null;
-  selfiePlan?: 'none' | 'enrollment' | 'capture_reference' | 'verify_first_punch' | null;
+  selfiePlan?: 'none' | 'capture_reference' | 'verify_first_punch' | null;
   nextScanRole?: string; scansLeft?: number; usedCount?: number; maxUses?: number;
   expiresSoon?: boolean; visitorName?: string | null;
 }
 
 interface ScanOutcome {
-  purpose?: string; scanRole?: string; message?: string; holder?: string | null;
+  purpose?: string; reason?: string | null; expiresAt?: string | null;
+  scanRole?: string; message?: string; holder?: string | null;
   selfieVerified?: boolean; scansLeft?: number; usedCount?: number; maxUses?: number;
 }
 
 type Stage = 'scan' | 'validating' | 'selfie' | 'working';
 
+/** The closed-scanner block: why this QR/punch was not taken. */
+interface BlockedInfo {
+  kind: 'invalid' | 'rejected';
+  title: string;
+  detail: string | null;
+}
+
 const ROLE_LABEL: Record<string, string> = {
   out: 'OUT punch', in: 'IN punch', entry: 'ENTRY punch', exit: 'EXIT punch', single: 'Punch',
+};
+
+const PURPOSE_LABEL: Record<string, string> = {
+  short_permission: 'Hourly permission', visitor_pass: 'Visitor pass',
+  gate_pass: 'Gate pass', temp_login: 'Temporary login',
 };
 
 export default function QrScannerPage() {
@@ -67,7 +88,11 @@ export default function QrScannerPage() {
   const [outcome, setOutcome] = useState<ScanOutcome | null>(null);
   const [log, setLog] = useState<{ at: string; text: string; ok: boolean }[]>([]);
   const [stage, setStage] = useState<Stage>('scan');
-  const [reject, setReject] = useState<string | null>(null);
+  const [blocked, setBlocked] = useState<BlockedInfo | null>(null);
+  /* Synchronous flow lock — the SAME ref object in every closure (fresh or
+   * stale), so repeat camera decodes of a held-up QR can never start a
+   * second validation while one is running. */
+  const flowLockRef = useRef(false);
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const selfieVideoRef = useRef<HTMLVideoElement | null>(null);
   const selfieStreamRef = useRef<MediaStream | null>(null);
@@ -77,9 +102,9 @@ export default function QrScannerPage() {
     setLog(prev => [{ at: new Date().toLocaleTimeString(), text, ok }, ...prev].slice(0, 25));
   }, []);
 
-  /* ── peek: the ONLY gate to the selfie screen — a pass must be
-   * admin-generated AND alive to get past "Validating…". ── */
-  const doPeek = useCallback(async (scanned: string): Promise<PeekInfo | null> => {
+  /* ── peek: the ONLY gate forward — a pass must be admin-generated AND
+   * alive to get past "Validating…". Returns the reason on failure. ── */
+  const doPeek = useCallback(async (scanned: string): Promise<{ info: PeekInfo } | { error: string }> => {
     try {
       const res = await fetch('/api/qr-pass/peek', {
         method: 'POST', headers: getAuthHeaders(),
@@ -87,21 +112,13 @@ export default function QrScannerPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        // INVALID QR — rejected up front; the selfie screen never opens.
-        setReject(data.error || 'Invalid QR — validation failed');
-        setStage('scan');
-        toast.error(data.error || 'Invalid QR — validation failed');
-        record(`INVALID QR — ${data.error}`, false);
-        return null;
+        return { error: data.error || 'Invalid QR — validation failed' };
       }
-      return data as PeekInfo;
+      return { info: data as PeekInfo };
     } catch {
-      setReject('Validation failed — network error, try again');
-      setStage('scan');
-      toast.error('Validation failed — network error');
-      return null;
+      return { error: 'Validation failed — network error, try again' };
     }
-  }, [record]);
+  }, []);
 
   /* ── selfie stage ── */
   const startSelfie = useCallback(async () => {
@@ -172,7 +189,12 @@ export default function QrScannerPage() {
         record(`${data.holder || 'Holder'} — ${data.message}`, true);
       } else {
         toast.error(data.error || 'Punch rejected');
-        setReject(data.error || 'Punch rejected');
+        // Punch NOT taken — the closed-scanner block shows why + Try Again.
+        setBlocked({
+          kind: 'rejected',
+          title: 'Punch not taken',
+          detail: data.error || 'Punch rejected',
+        });
         setStage('scan');
         record(`REJECTED — ${data.error}`, false);
       }
@@ -191,38 +213,35 @@ export default function QrScannerPage() {
     }
   }, [record]);
 
-  /* ── scan pipeline: decode → VALIDATING → (selfie screen | punch) ── */
-  const handleScan = useCallback(async (scanned: string) => {
-    if (busy || stage !== 'scan') return;
-    const code = (scanned || '').trim();
-    if (!code) return;
-    setOutcome(null);
-    setReject(null);
-    setStage('validating');
-    // brief hold so the guard sees the Validating state (network is fast)
-    const [info] = await Promise.all([
-      doPeek(code),
-      new Promise<void>(r => setTimeout(r, 600)),
-    ]);
-    if (!info) return; // rejected — reason already shown
-    setPeek(info);
-    setPendingScanned(code);
-    if (info.selfieRequired) {
-      await startSelfie();
-    } else {
-      await consume(code);
-    }
-  }, [busy, stage, doPeek, startSelfie, consume]);
+  /* ── camera lifecycle ── */
+  const stopQrCamera = useCallback(async () => {
+    try {
+      await scannerRef.current?.stop();
+      scannerRef.current?.clear();
+    } catch { /* already stopped */ }
+    scannerRef.current = null;
+    setQrCameraOn(false);
+  }, []);
 
   const startQrCamera = useCallback(async () => {
     try {
+      // The camera card is conditionally rendered (the invalid-QR block
+      // replaces it) — wait for #qr-scanner-box to be back in the DOM
+      // before html5-qrcode grabs it (Try Again / Scan next pass race).
+      for (let i = 0; i < 40; i++) {
+        if (typeof document !== 'undefined' && document.getElementById('qr-scanner-box')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      if (typeof document === 'undefined' || !document.getElementById('qr-scanner-box')) {
+        throw new Error('Scanner box not ready');
+      }
       const scanner = new Html5Qrcode('qr-scanner-box', {
         formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
         verbose: false,
       });
       scannerRef.current = scanner;
       const onScan: QrcodeSuccessCallback = (decodedText: string) => {
-        void handleScan(decodedText);
+        void handleScanRef.current?.(decodedText);
       };
       const onErr: QrcodeErrorCallback = () => { /* per-frame misses */ };
       await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 230, height: 230 } }, onScan, onErr);
@@ -238,31 +257,86 @@ export default function QrScannerPage() {
       record(`CAMERA START FAILED — ${name || msg}`, false);
       console.error('[qr-scanner] camera start failed', e);
     }
-  }, [handleScan]);
-
-  const stopQrCamera = useCallback(async () => {
-    try {
-      await scannerRef.current?.stop();
-      scannerRef.current?.clear();
-    } catch { /* already stopped */ }
-    scannerRef.current = null;
-    setQrCameraOn(false);
   }, []);
+
+  /* Always-current scan handler for the running camera (html5-qrcode keeps
+   * the callback it was started with; the ref makes sure that callback
+   * reaches TODAY's handler, not a stale closure). */
+  const handleScanRef = useRef<((code: string) => Promise<void>) | null>(null);
+
+  /* ── scan pipeline: decode → VALIDATING → (selfie screen | punch) ── */
+  const handleScan = useCallback(async (scanned: string) => {
+    const code = (scanned || '').trim();
+    if (!code) return;
+    if (flowLockRef.current) return; // an attempt is already in flight
+    flowLockRef.current = true;     // synchronous — beats every later frame
+    setOutcome(null);
+    setBlocked(null);
+    setStage('validating');
+    try {
+      // brief hold so the guard sees the Validating state (network is fast)
+      const [peeked] = await Promise.all([
+        doPeek(code),
+        new Promise<void>(r => setTimeout(r, 600)),
+      ]);
+      if ('error' in peeked) {
+        /* INVALID / UNRECOGNIZABLE QR — close the scanner, show the block.
+         * The camera is stopped, so the same QR held in front of the lens
+         * cannot re-fire: one attempt, one block, one Try Again. */
+        await stopQrCamera();
+        record(`INVALID QR — ${peeked.error}`, false);
+        setBlocked({
+          kind: 'invalid',
+          title: 'Invalid or Unrecognizable QR',
+          detail: `${peeked.error} — this QR is not able to be validated. Scan again properly with a valid QR generated by the admin.`,
+        });
+        setStage('scan');
+        return;
+      }
+      // VALID pass — stop the scanner (no background decodes during the
+      // selfie stage / the punch), then take the flow forward.
+      await stopQrCamera();
+      const info = peeked.info;
+      setPeek(info);
+      setPendingScanned(code);
+      if (info.selfieRequired) {
+        await startSelfie();
+      } else {
+        await consume(code);
+      }
+    } finally {
+      flowLockRef.current = false;
+    }
+  }, [doPeek, stopQrCamera, startSelfie, consume]);
+  handleScanRef.current = handleScan;
 
   useEffect(() => () => {
     void stopQrCamera();
     selfieStreamRef.current?.getTracks().forEach(t => t.stop());
   }, [stopQrCamera]);
 
+  /* Try Again (invalid / rejected) → re-open the scanner for the next attempt. */
+  const tryAgain = useCallback(() => {
+    setBlocked(null);
+    void startQrCamera();
+  }, [startQrCamera]);
+
+  /* Scan next pass (approved) → back to a live scanner. */
+  const scanNext = useCallback(() => {
+    setOutcome(null);
+    void startQrCamera();
+  }, [startQrCamera]);
+
   const selfieHint = peek?.purpose === 'visitor_pass' || peek?.selfieMode === 'capture_reference'
-    ? 'Look straight into the camera — this selfie becomes the reference verified on every later punch.'
+    ? 'First punch — this selfie is stored as the reference verified on every later punch.'
     : peek?.selfiePlan === 'capture_reference'
-      ? 'No enrolled face on file — this selfie is stored as the reference for every later punch.'
+      ? 'First punch — this selfie is stored as the reference verified on every later punch.'
       : peek?.selfiePlan === 'verify_first_punch'
         ? 'Look straight into the camera — verified live against the selfie captured at the first punch.'
-        : peek?.selfiePlan === 'enrollment'
-          ? 'Look straight into the camera — verified against the enrolled face.'
-          : 'Look straight into the camera.';
+        : 'Look straight into the camera.';
+
+  const expiryLabel = (iso?: string | null) =>
+    iso ? new Date(iso).toLocaleString(undefined, { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : null;
 
   /* ═══════════════════ FULL-SCREEN SELFIE STAGE ═══════════════════
    * Its own screen (not below the scanner): camera view, live scan-line,
@@ -351,81 +425,149 @@ export default function QrScannerPage() {
         validate here; every punch is verified server-side atomically.
       </p>
 
-      {/* QR camera */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 mb-4">
-        <div className="flex items-center justify-between mb-3">
-          <span className="flex items-center gap-2 text-sm font-bold text-slate-700">
-            <FiCamera className="w-4 h-4" /> Pass camera
-          </span>
-          {qrCameraOn ? (
-            <button onClick={() => void stopQrCamera()}
-              className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200">
-              <FiX className="w-3.5 h-3.5" /> Stop
-            </button>
-          ) : (
-            <button onClick={() => void startQrCamera()}
-              className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
-              <FiCamera className="w-3.5 h-3.5" /> Start camera
-            </button>
-          )}
-        </div>
-        {/*
-          FIX (2026-12-24 crash): html5-qrcode mounts its own <video> children
-          directly into #qr-scanner-box via the DOM API; the library owns an
-          ISOLATED leaf div and React never renders children into it.
-        */}
-        <div className="relative w-full min-h-52 rounded-xl overflow-hidden bg-slate-900">
-          <div id="qr-scanner-box" className="w-full" />
-          {!qrCameraOn && (
-            <p className="absolute inset-0 z-10 grid place-items-center text-center bg-slate-900/95 text-xs text-slate-300 px-4 pointer-events-none">
-              Camera off — or enter the token manually below.
+      {/* ══ Invalid-QR / rejected-punch block — IN PLACE OF the scanner ══
+       * The scanner is closed whenever this shows; Try Again re-opens it. */}
+      {blocked ? (
+        <div className="rounded-2xl border border-rose-200 bg-gradient-to-br from-rose-50 via-white to-rose-50 p-6 mb-4 relative overflow-hidden">
+          <div className="absolute -right-10 -top-10 w-40 h-40 rounded-full bg-rose-100/70 blur-2xl" aria-hidden="true" />
+          <div className="relative flex flex-col items-center text-center">
+            <span className="relative inline-grid place-items-center w-16 h-16 rounded-2xl bg-rose-100 shrink-0 mb-4">
+              <span className="absolute inset-0 rounded-2xl bg-rose-300/30 animate-pulse" aria-hidden="true" />
+              <FiAlertTriangle className="relative w-8 h-8 text-rose-600" />
+            </span>
+            <h3 className="text-lg font-extrabold text-rose-800 tracking-tight">
+              {blocked.title}
+            </h3>
+            <p className="mt-2 text-sm text-rose-700 max-w-md leading-relaxed">
+              This QR is not able to be validated — only QR passes generated by the admin can punch
+              here. Scan again properly with a valid QR.
             </p>
-          )}
-          {stage === 'validating' && (
-            <div className="absolute inset-0 z-20 grid place-items-center bg-slate-950/80 backdrop-blur-sm">
-              <div className="text-center">
-                <span className="relative inline-grid place-items-center">
-                  <span className="absolute w-16 h-16 rounded-full bg-violet-500/30 animate-ping" aria-hidden="true" />
-                  <FiZap className="relative w-8 h-8 text-violet-300 animate-pulse" />
-                </span>
-                <p className="mt-4 text-sm font-bold tracking-widest uppercase text-violet-200">
-                  Validating<span className="animate-pulse">…</span>
-                </p>
-                <p className="mt-1 text-[11px] text-slate-400">Checking this QR against the admin-issued passes</p>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Invalid-QR rejection banner — the reason, right on the console */}
-      {reject && (
-        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-4 mb-4 flex items-start gap-3">
-          <span className="grid place-items-center w-9 h-9 rounded-xl bg-rose-100 shrink-0">
-            <FiAlertTriangle className="w-4.5 h-4.5 text-rose-600" />
-          </span>
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-rose-800">QR not validated</p>
-            <p className="text-xs text-rose-700 mt-0.5 break-words">{reject}</p>
+            {blocked.detail && (
+              <p className="mt-3 text-xs text-rose-700/90 bg-rose-100/80 border border-rose-200 rounded-xl px-3 py-2 max-w-lg break-words text-left">
+                {blocked.detail}
+              </p>
+            )}
+            <button
+              onClick={tryAgain}
+              className="mt-5 inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold shadow-lg shadow-rose-900/20 hover:bg-rose-500 hover:shadow-rose-900/30 transition"
+            >
+              <FiRefreshCw className="w-4 h-4" /> Try Again
+            </button>
           </div>
-          <button onClick={() => setReject(null)} aria-label="Dismiss"
-            className="ml-auto p-1.5 rounded-lg hover:bg-rose-100 text-rose-500 shrink-0">
-            <FiX className="w-4 h-4" />
-          </button>
+        </div>
+      ) : (
+        /* ══ QR camera ══ */
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 mb-4">
+          <div className="flex items-center justify-between mb-3">
+            <span className="flex items-center gap-2 text-sm font-bold text-slate-700">
+              <FiCamera className="w-4 h-4" /> Pass camera
+            </span>
+            {qrCameraOn ? (
+              <button onClick={() => void stopQrCamera()}
+                className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200">
+                <FiX className="w-3.5 h-3.5" /> Stop
+              </button>
+            ) : (
+              <button onClick={() => void startQrCamera()}
+                className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <FiCamera className="w-3.5 h-3.5" /> Start camera
+              </button>
+            )}
+          </div>
+          {/*
+            FIX (2026-12-24 crash): html5-qrcode mounts its own <video> children
+            directly into #qr-scanner-box via the DOM API; the library owns an
+            ISOLATED leaf div and React never renders children into it.
+          */}
+          <div className="relative w-full min-h-52 rounded-xl overflow-hidden bg-slate-900">
+            <div id="qr-scanner-box" className="w-full" />
+            {!qrCameraOn && (
+              <p className="absolute inset-0 z-10 grid place-items-center text-center bg-slate-900/95 text-xs text-slate-300 px-4 pointer-events-none">
+                Camera off — or enter the token manually below.
+              </p>
+            )}
+            {stage === 'validating' && (
+              <div className="absolute inset-0 z-20 grid place-items-center bg-slate-950/80 backdrop-blur-sm">
+                <div className="text-center">
+                  <span className="relative inline-grid place-items-center">
+                    <span className="absolute w-16 h-16 rounded-full bg-violet-500/30 animate-ping" aria-hidden="true" />
+                    <FiZap className="relative w-8 h-8 text-violet-300 animate-pulse" />
+                  </span>
+                  <p className="mt-4 text-sm font-bold tracking-widest uppercase text-violet-200">
+                    Validating<span className="animate-pulse">…</span>
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-400">Checking this QR against the admin-issued passes</p>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Validated pass card — punch N of M */}
-      {peek && (
-        <div className="rounded-2xl border border-violet-200 bg-violet-50 p-4 mb-4">
-          <span className="flex items-center gap-2 text-sm font-bold text-violet-800">
-            <FiCheckCircle className="w-4 h-4 text-emerald-500" /> QR validated — {peek.holder}
-          </span>
-          <p className="text-xs text-violet-700 mt-1">
-            Purpose {peek.purpose} · punch <b>{Math.min((peek.usedCount ?? 0) + 1, peek.maxUses ?? 1)} of {peek.maxUses}</b> ({peek.nextScanRole})
-            {' '}· {peek.scansLeft} punch(es) left after this
-            {peek.selfieRequired ? ' · selfie verification required' : ''}
-          </p>
+      {/* ══ APPROVED block — the pass details after a taken punch ══ */}
+      {outcome && (
+        <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 via-white to-emerald-50 p-5 mb-4 relative overflow-hidden">
+          <div className="absolute -right-10 -top-10 w-40 h-40 rounded-full bg-emerald-100/70 blur-2xl" aria-hidden="true" />
+          <div className="relative flex items-start gap-3">
+            <span className="relative inline-grid place-items-center w-11 h-11 rounded-2xl bg-emerald-100 shrink-0">
+              <span className="absolute inset-0 rounded-2xl bg-emerald-300/30 animate-pulse" aria-hidden="true" />
+              <FiCheckCircle className="relative w-6 h-6 text-emerald-600" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-extrabold text-emerald-800 tracking-tight">Punch approved</h3>
+                {outcome.scanRole && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-200 text-[11px] font-bold uppercase tracking-wide text-emerald-700">
+                    <FiActivity className="w-3 h-3" /> {ROLE_LABEL[outcome.scanRole] ?? outcome.scanRole}
+                  </span>
+                )}
+                {outcome.selfieVerified && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-100 border border-violet-200 text-[11px] font-bold uppercase tracking-wide text-violet-700">
+                    <FiShield className="w-3 h-3" /> Selfie verified
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-sm font-semibold text-emerald-900">{outcome.message}</p>
+
+              {/* pass details grid */}
+              <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {[
+                  { icon: <FiUser className="w-3.5 h-3.5" />, label: 'Generated for', value: outcome.holder || '—' },
+                  { icon: <FiTag className="w-3.5 h-3.5" />, label: 'Reason', value: outcome.reason || PURPOSE_LABEL[outcome.purpose || ''] || '—' },
+                  {
+                    icon: <FiRepeat className="w-3.5 h-3.5" />, label: 'Punch limit',
+                    value: typeof outcome.maxUses === 'number'
+                      ? `${outcome.maxUses} punch${outcome.maxUses === 1 ? '' : 'es'} ${outcome.maxUses === 2 ? '(default)' : '(admin-set)'}`
+                      : '—',
+                  },
+                  {
+                    icon: <FiList className="w-3.5 h-3.5" />, label: 'Punches used',
+                    value: typeof outcome.usedCount === 'number' && typeof outcome.maxUses === 'number'
+                      ? `${outcome.usedCount} of ${outcome.maxUses}${typeof outcome.scansLeft === 'number' ? ` · ${outcome.scansLeft} left` : ''}`
+                      : '—',
+                  },
+                  {
+                    icon: <FiClock className="w-3.5 h-3.5" />, label: 'Expiry',
+                    value: expiryLabel(outcome.expiresAt) || 'No expiry set',
+                  },
+                ].map(cell => (
+                  <div key={cell.label} className="rounded-xl bg-white/80 border border-emerald-100 px-3 py-2 min-w-0">
+                    <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-600/80">
+                      {cell.icon} {cell.label}
+                    </span>
+                    <p className="mt-0.5 text-xs font-semibold text-emerald-900 break-words leading-snug">{cell.value}</p>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                onClick={scanNext}
+                className="mt-4 inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 text-white text-sm font-bold shadow-lg shadow-emerald-900/20 hover:bg-emerald-500 transition"
+              >
+                <FiRefreshCw className="w-4 h-4" /> Scan next pass
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -441,28 +583,13 @@ export default function QrScannerPage() {
           />
           <button
             onClick={() => { void handleScan(manual); setManual(''); }}
-            disabled={!manual.trim() || busy || stage !== 'scan'}
+            disabled={!manual.trim() || busy || stage !== 'scan' || flowLockRef.current}
             className="rounded-lg px-4 py-2 text-sm font-bold bg-violet-600 text-white disabled:opacity-50"
           >
             Verify
           </button>
         </div>
       </div>
-
-      {/* Outcome */}
-      {outcome && (
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 mb-4">
-          <span className="flex items-center gap-2 text-sm font-bold text-emerald-800">
-            <FiCheckCircle className="w-4 h-4" /> {outcome.message}
-          </span>
-          <p className="text-xs text-emerald-700 mt-1">
-            {outcome.holder || ''} · {outcome.scanRole ? `${outcome.scanRole.toUpperCase()} · ` : ''}
-            {typeof outcome.usedCount === 'number' && typeof outcome.maxUses === 'number'
-              ? `${outcome.usedCount}/${outcome.maxUses} punches used · ` : ''}
-            {outcome.selfieVerified ? 'selfie verified · ' : ''}{outcome.scansLeft} punch(es) left
-          </p>
-        </div>
-      )}
 
       {/* Scan log */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4">

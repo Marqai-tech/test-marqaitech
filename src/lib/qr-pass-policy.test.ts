@@ -102,20 +102,20 @@ test('validateSelfieDataUrlLight: accepts jpeg/png/webp data URLs ≤1MB, reject
   assert.equal(validateSelfieDataUrlLight('data:image/png;base64,' + 'A'.repeat(1.5 * 1024 * 1024)), false, '> 1MB of image bytes rejected');
 });
 
-test('permissionSelfiePlan (2026-12-24 selfie fallback): enrolled → verify against enrollment on EVERY punch; NOT enrolled → 1st punch stores the reference selfie, 2nd punch verifies against it', () => {
+test('permissionSelfiePlan (2026-12-28 first-punch rule): the FIRST punch only captures the reference — comparison happens from the 2nd punch on, enrollment or not', () => {
   // selfie not required → no selfie step at all
-  assert.equal(permissionSelfiePlan({ selfieRequired: false, hasEnrollment: true, usedCount: 0 }), 'none');
-  assert.equal(permissionSelfiePlan({ selfieRequired: false, hasEnrollment: false, usedCount: 1 }), 'none');
+  assert.equal(permissionSelfiePlan({ selfieRequired: false, usedCount: 0 }), 'none');
+  assert.equal(permissionSelfiePlan({ selfieRequired: false, usedCount: 1 }), 'none');
 
-  // enrolled face → every punch verifies against the enrollment (unchanged S1)
-  assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: true, usedCount: 0 }), 'enrollment');
-  assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: true, usedCount: 1 }), 'enrollment');
+  // FIRST punch of a selfie-required pass → ALWAYS capture the reference —
+  // nothing is compared on the first punch (the holder must never be
+  // rejected on it, even when an enrolled face exists)
+  assert.equal(permissionSelfiePlan({ selfieRequired: true, usedCount: 0 }), 'capture_reference');
 
-  // NO enrolled face → the FIRST punch captures the reference selfie, the
-  // SECOND punch validates against that first-punch selfie
-  assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 0 }), 'capture_reference');
-  assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 1 }), 'verify_first_punch');
-  assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 2 }), 'verify_first_punch');
+  // every LATER punch → compare dynamically against the first-punch selfie
+  assert.equal(permissionSelfiePlan({ selfieRequired: true, usedCount: 1 }), 'verify_first_punch');
+  assert.equal(permissionSelfiePlan({ selfieRequired: true, usedCount: 2 }), 'verify_first_punch');
+  assert.equal(permissionSelfiePlan({ selfieRequired: true, usedCount: 5 }), 'verify_first_punch');
 });
 
 test('scanRoleFor (2026-12-28 punches-per-QR): punches alternate OUT→IN→OUT→IN beyond the 2nd punch', () => {
