@@ -59,7 +59,16 @@ const EMPTY_FORM: FormState = {
 export default function BranchesPage() {
   const { user } = useAuthStore();
   const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(user?.role || '');
-  const { selectedCompanyId } = useCompanyContextStore();
+  const { selectedCompanyId, selectedTenantId } = useCompanyContextStore();
+  const isSuperAdmin = (user?.role || 'employee').toLowerCase() === 'super_admin';
+  // BUG_545 — Super Admin writes carry the selected tenant
+  const writeQuery = (sep: '?' | '&') => {
+    const p = new URLSearchParams();
+    if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+    if (selectedCompanyId) p.set('companyId', selectedCompanyId);
+    const qs = p.toString();
+    return qs ? `${sep}${qs}` : '';
+  };
   const { companies, plants, branches, loading, fetchBranches } = useCompanyData({ modules: ['companies', 'plants', 'branches'] });
 
   const [q, setQ] = useState('');
@@ -162,8 +171,7 @@ export default function BranchesPage() {
       const body: Record<string, unknown> = { ...form };
       if (body.plantId === 'none') body.plantId = null;
       if (body.gstNumber) body.gstNumber = String(body.gstNumber).toUpperCase();
-      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/branches${cidParam}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(editingId ? { id: editingId, ...body } : body) });
+      await apiFetch(`/api/branches${writeQuery('?')}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(editingId ? { id: editingId, ...body } : body) });
       toast.success(`Branch ${editingId ? 'updated' : 'created'} successfully`);
       setShowForm(false);
       fetchBranches();
@@ -178,8 +186,7 @@ export default function BranchesPage() {
     if (!deleteConfirmId) return;
     setDeleting(true);
     try {
-      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/branches?id=${deleteConfirmId}${cidParam}`, { method: 'DELETE' });
+      await apiFetch(`/api/branches?id=${deleteConfirmId}${writeQuery('&')}`, { method: 'DELETE' });
       toast.success('Branch deleted');
       fetchBranches();
     } catch (err) {

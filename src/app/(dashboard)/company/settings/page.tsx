@@ -14,6 +14,8 @@ import { apiFetch } from '@/components/company/useCompanyData';
 import { COMPANY_MASTERS } from '@/components/company/masters-config';
 import { CoIcon } from '@/components/company/co-icons';
 import { CoPageH, CoField, CoToggle, CoSeg } from '@/components/company/co-ui';
+import { useAuthStore } from '@/store/authStore';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 
 type Settings = {
   plantsPerCompany: number;
@@ -61,6 +63,19 @@ const FIELD_MATRIX: Array<{ name: string; items: Array<[string, string, boolean]
 ];
 
 export default function CompanySettingsPage() {
+  // BUG_545 / BUG_553 — settings are per tenant; a Super Admin carries the
+  // selected tenant so the Employee module (GET /api/company-settings) reads
+  // the same ID formats / toggles / validations the admin saved here.
+  const { user } = useAuthStore();
+  const isSuperAdmin = (user?.role || 'employee').toLowerCase() === 'super_admin';
+  const { selectedTenantId, tenant, availableTenants } = useCompanyContextStore();
+  const tenantLabel = tenant?.name || (isSuperAdmin && selectedTenantId ? (availableTenants.find((t) => t.id === selectedTenantId)?.name || '') : '');
+  const settingsUrl = () => {
+    const p = new URLSearchParams();
+    if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+    const qs = p.toString();
+    return qs ? `/api/company-settings?${qs}` : '/api/company-settings';
+  };
   const [tab, setTab] = useState<'general' | 'ids' | 'fields' | 'val'>('general');
   const [m, setM] = useState('Company');
   const [s, setS] = useState<Settings>(DEFAULTS);
@@ -69,22 +84,27 @@ export default function CompanySettingsPage() {
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
-        const res = await apiFetch<{ settings: Settings }>('/api/company-settings');
+        const res = await apiFetch<{ settings: Settings }>(settingsUrl());
+        if (cancelled) return;
         setS({ ...DEFAULTS, ...res.settings, orgDefaults: { ...DEFAULTS.orgDefaults, ...(res.settings?.orgDefaults || {}) }, idFormats: { ...(res.settings?.idFormats || {}) }, validations: { ...(res.settings?.validations || {}) } });
       } catch {
-        toast.error('Failed to load settings — showing defaults');
+        if (!cancelled) toast.error('Failed to load settings — showing defaults');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, []);
+    return () => { cancelled = true; };
+    // settingsUrl depends on the selected tenant (Super Admin) — reload on switch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTenantId, isSuperAdmin]);
 
   const save = async () => {
     setSaving(true);
     try {
-      await apiFetch('/api/company-settings', { method: 'PUT', body: JSON.stringify({ ...s, mandatoryOverrides: overrides }) });
+      await apiFetch(settingsUrl(), { method: 'PUT', body: JSON.stringify({ ...s, mandatoryOverrides: overrides }) });
       toast.success('Settings saved');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Save failed');
@@ -104,7 +124,7 @@ export default function CompanySettingsPage() {
 
   return (
     <div>
-      <CoPageH title="Company Settings" sub="ID formats, structure limits, mandatory fields and validations">
+      <CoPageH title="Company Settings" sub={`ID formats, structure limits, mandatory fields and validations${tenantLabel ? ` · ${tenantLabel}` : ''}`}>
         <button className="btn btn-primary" onClick={save} disabled={saving || loading}><CoIcon name="check" className="w-4 h-4" />{saving ? 'Saving…' : 'Save changes'}</button>
       </CoPageH>
 

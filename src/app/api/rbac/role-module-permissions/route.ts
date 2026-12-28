@@ -1,6 +1,9 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
+import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
+import { requireRbacAdmin } from '../_lib/require-permission';
+import { canManageRoleTenant, isSharedDb } from '../_lib/tenant-scope';
 
 function corsHeaders() {
   return {
@@ -82,10 +85,13 @@ const PAGE_CATALOGS: Record<string, { key: string; label: string }[]> = {
 
 export async function GET(request: Request) {
   try {
-    const { user, db } = await resolveAuthenticatedUser(request);
+    const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
       return NextResponse.json({ error: 'User not found' }, { status: 404, headers: corsHeaders() });
     }
+    // BUG_545 — canonical tenant router (see roles/route.ts)
+    const db = await getDb(request);
+    const shared = isSharedDb(db);
     await db.$executeRawUnsafe(
       `ALTER TABLE "RoleModuleAccessSettings" ADD COLUMN IF NOT EXISTS "moduleEnabled" BOOLEAN NOT NULL DEFAULT true`,
     ).catch(() => null);
@@ -101,7 +107,7 @@ export async function GET(request: Request) {
     if (!role) {
       return NextResponse.json({ error: 'Role not found' }, { status: 404, headers: corsHeaders() });
     }
-    if (user.role !== 'super_admin' && role.tenantId && role.tenantId !== user.tenantId) {
+    if (!canManageRoleTenant(user.role, role.tenantId, user.tenantId, shared) && role.tenantId) {
       return NextResponse.json({ error: 'Access denied' }, { status: 403, headers: corsHeaders() });
     }
 
@@ -162,15 +168,20 @@ export async function GET(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const { user, db } = await resolveAuthenticatedUser(request);
+    const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
       return NextResponse.json({ error: 'User not found' }, { status: 404, headers: corsHeaders() });
     }
-    // Only super_admin / tenant_admin / ceo can modify permissions (same rule as
-    // the existing PUT /api/rbac/roles/[id]/permissions).
-    if (user.role !== 'super_admin' && user.role !== 'tenant_admin' && user.role !== 'ceo') {
-      return NextResponse.json({ error: 'Insufficient permissions to modify role permissions' }, { status: 403, headers: corsHeaders() });
-    }
+    // BUG_545 — canonical tenant router (see roles/route.ts)
+    const db = await getDb(request);
+    const shared = isSharedDb(db);
+    // BUG_551 — permission-driven guard (deny by default, logged); replaces the
+    // hard-coded super_admin / tenant_admin / ceo role list.
+    const deny = await requireRbacAdmin(db, user, { request, corsHeaders: corsHeaders() });
+    if (deny) return deny;
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
     await db.$executeRawUnsafe(
       `ALTER TABLE "RoleModuleAccessSettings" ADD COLUMN IF NOT EXISTS "moduleEnabled" BOOLEAN NOT NULL DEFAULT true`,
     ).catch(() => null);
@@ -195,7 +206,7 @@ export async function PUT(request: Request) {
     if (!role) {
       return NextResponse.json({ error: 'Role not found' }, { status: 404, headers: corsHeaders() });
     }
-    if ((user.role === 'tenant_admin' || user.role === 'ceo') && role.tenantId && role.tenantId !== user.tenantId) {
+    if (!canManageRoleTenant(user.role, role.tenantId, user.tenantId, shared)) {
       return NextResponse.json({ error: 'Cannot modify permissions for roles outside your tenant' }, { status: 403, headers: corsHeaders() });
     }
 

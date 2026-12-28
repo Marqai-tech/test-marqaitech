@@ -61,8 +61,14 @@ const AUTOFILL_MAP: Record<string, string> = { taluka: 'taluka', city: 'city', d
 function CompaniesContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { companies, loading, isAdmin, isSuperAdmin, fetchCompanies } = useCompanyData();
+  const { companies, loading, isAdmin, isSuperAdmin, fetchCompanies, selectedTenantId } = useCompanyData();
   const { availableCompanyGroups, hydrated: ctxHydrated, hydrate } = useCompanyContextStore();
+  // BUG_545 — Super Admin actions carry the selected tenant (body + query)
+  const tenantQ = isSuperAdmin && selectedTenantId ? `?tenantId=${encodeURIComponent(selectedTenantId)}` : '';
+  const tenantBody = (body: Record<string, unknown>) => {
+    if (isSuperAdmin && selectedTenantId && !body.tenantId) body.tenantId = selectedTenantId;
+    return body;
+  };
 
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -226,7 +232,6 @@ function CompaniesContent() {
 
     setSubmitting(true);
     try {
-      const url = '/api/companies';
       const method = editingId ? 'PUT' : 'POST';
       const body: Record<string, unknown> = { ...form };
       if (editingId) body.id = editingId;
@@ -239,7 +244,7 @@ function CompaniesContent() {
       }
       for (const k of ['pan', 'tan', 'tin']) { if (body[k]) body[k] = String(body[k]).toUpperCase(); }
       if (!body.companyGroupId && isSuperAdmin) delete body.companyGroupId;
-      await apiFetch(url, { method, body: JSON.stringify(body) });
+      await apiFetch(`/api/companies${tenantQ}`, { method, body: JSON.stringify(tenantBody(body)) });
       toast.success(`Company ${editingId ? 'updated' : 'created'} successfully`);
       handleCancelForm();
       fetchCompanies();
@@ -253,7 +258,7 @@ function CompaniesContent() {
     if (!deleteConfirmId) return;
     setDeleting(true);
     try {
-      await apiFetch(`/api/companies?id=${deleteConfirmId}`, { method: 'DELETE' });
+      await apiFetch(`/api/companies?id=${deleteConfirmId}${tenantQ ? `&tenantId=${encodeURIComponent(String(selectedTenantId))}` : ''}`, { method: 'DELETE' });
       toast.success('Deleted successfully');
       fetchCompanies();
     } catch (err: unknown) {

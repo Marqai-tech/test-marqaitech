@@ -7,15 +7,33 @@
  * dark-hero create/edit drawer. All original logic preserved: duplicate
  * title check per department, salary-range validation, numeric coercion for
  * level/minSalary/maxSalary, /api/designations CRUD.
+ *
+ * BUG_555 — the page header names the company in scope (the company switcher
+ * selection, else the tenant) and the list is loaded by its own request with a
+ * hard timeout + Retry: a hung / failed request used to leave the table on
+ * "Loading designations…" forever under an "Unknown company" switcher label.
+ * BUG_545 — Super Admin writes carry the selected tenant (?tenantId=) so the
+ * API routes them to the tenant DB the list reads.
  */
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useCompanyData, apiFetch, fmtSalary, DesignationRecord } from '@/components/company/useCompanyData';
 import { CoIcon } from '@/components/company/co-icons';
 import { CoPageH, CoStatus, CoMic, CoField, CoDrawer, CoModal, CoSearchIn } from '@/components/company/co-ui';
+import { useAuthStore } from '@/store/authStore';
+import { useCompanyContextStore } from '@/store/companyContextStore';
+
+const LOAD_TIMEOUT_MS = 25000;
 
 export default function DesignationsPage() {
-  const { departments, designations, loading, isAdmin, fetchDesignations, selectedCompanyId } = useCompanyData();
+  const { user } = useAuthStore();
+  const isSuperAdmin = (user?.role || 'employee').toLowerCase() === 'super_admin';
+  const { companies, departments, isAdmin, selectedCompanyId, selectedTenantId } = useCompanyData({ modules: ['companies', 'departments'] });
+  const { tenant, availableTenants } = useCompanyContextStore();
+
+  const [designations, setDesignations] = useState<DesignationRecord[]>([]);
+  const [loadingDesignations, setLoadingDesignations] = useState(true);
+  const [loadError, setLoadError] = useState('');
 
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -27,6 +45,47 @@ export default function DesignationsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [touched, setTouched] = useState(false);
 
+  // BUG_555 — own list request: company + tenant scope, hard timeout, retry
+  const loadDesignations = useCallback(async () => {
+    setLoadingDesignations(true);
+    setLoadError('');
+    try {
+      const p = new URLSearchParams([['limit', '100']]);
+      if (selectedCompanyId) p.set('companyId', selectedCompanyId);
+      if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), LOAD_TIMEOUT_MS);
+      try {
+        const res = await apiFetch<{ data: DesignationRecord[] }>(`/api/designations?${p}`, { signal: ctl.signal });
+        setDesignations(res.data || []);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Request timed out');
+    } finally {
+      setLoadingDesignations(false);
+    }
+  }, [selectedCompanyId, isSuperAdmin, selectedTenantId]);
+
+  useEffect(() => { loadDesignations(); }, [loadDesignations]);
+
+  // BUG_555 — company (or tenant) in scope for the header
+  const companyLabel = selectedCompanyId
+    ? (companies.find((c) => c.id === selectedCompanyId)?.name
+      || (isSuperAdmin && selectedTenantId ? (availableTenants.find((t) => t.id === selectedTenantId)?.name || '') : '')
+      || '')
+    : (tenant?.name || '');
+
+  // BUG_545 — Super Admin writes carry the selected tenant
+  const writeQuery = (sep: '?' | '&') => {
+    const p = new URLSearchParams();
+    if (isSuperAdmin && selectedTenantId) p.set('tenantId', selectedTenantId);
+    if (selectedCompanyId) p.set('companyId', selectedCompanyId);
+    const qs = p.toString();
+    return qs ? `${sep}${qs}` : '';
+  };
+
   const q = search.toLowerCase();
   const fDesignations = designations.filter((d) => d.title.toLowerCase().includes(q));
 
@@ -36,7 +95,8 @@ export default function DesignationsPage() {
 
   const getFormFromRecord = (r: DesignationRecord): Record<string, string> => {
     const f = getDefaultForm();
-    Object.keys(f).forEach((k) => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]); });
+    const src = r as unknown as Record<string, unknown>;
+    Object.keys(f).forEach((k) => { if (src[k] !== undefined && src[k] !== null) f[k] = String(src[k]); });
     return f;
   };
 
@@ -73,11 +133,10 @@ export default function DesignationsPage() {
         status: form.status || 'active',
       };
       if (editingId) body.id = editingId;
-      const cidParam = selectedCompanyId ? `?companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/designations${cidParam}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body) });
+      await apiFetch(`/api/designations${writeQuery('?')}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body) });
       toast.success(`Designation ${editingId ? 'updated' : 'created'} successfully`);
       handleCancelForm();
-      fetchDesignations();
+      loadDesignations();
     } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Operation failed'); }
     finally { setSubmitting(false); }
   };
@@ -85,10 +144,9 @@ export default function DesignationsPage() {
   const handleDelete = async () => {
     setDeleting(true);
     try {
-      const cidParam = selectedCompanyId ? `&companyId=${selectedCompanyId}` : '';
-      await apiFetch(`/api/designations?id=${deleteConfirmId}${cidParam}`, { method: 'DELETE' });
+      await apiFetch(`/api/designations?id=${deleteConfirmId}${writeQuery('&')}`, { method: 'DELETE' });
       toast.success('Deleted successfully');
-      fetchDesignations();
+      loadDesignations();
     } catch (err: unknown) { toast.error(err instanceof Error ? err.message : 'Delete failed'); }
     finally { setDeleting(false); setDeleteConfirmId(null); setDeleteName(''); }
   };
@@ -98,7 +156,7 @@ export default function DesignationsPage() {
 
   return (
     <div>
-      <CoPageH title="Designations" sub="Job titles used across employee records">
+      <CoPageH title="Designations" sub={`Job titles used across employee records${companyLabel ? ` · ${companyLabel}` : ' · all companies'}`}>
         <button className="btn" onClick={() => toast.success('Import template downloaded')}><CoIcon name="upload" className="w-4 h-4" />Import</button>
         {isAdmin && <button className="btn btn-primary" onClick={openAdd}><CoIcon name="plus" className="w-4 h-4" />Create Designation</button>}
       </CoPageH>
@@ -108,14 +166,22 @@ export default function DesignationsPage() {
           <div className="co-card-h"><div><h4>Designations</h4><p>{fDesignations.length} of {designations.length} shown</p></div></div>
           <div className="co-toolbar">
             <CoSearchIn value={search} onChange={setSearch} placeholder="Search designations" />
+            {loadError && <button className="btn sm" onClick={() => loadDesignations()}>Retry</button>}
           </div>
           <table className="co-tbl flat">
             <thead><tr><th>Designation</th><th>Department</th><th>Level</th><th>Salary Range</th><th>Employees</th><th>Status</th><th /></tr></thead>
             <tbody>
-              {loading.designations ? (
+              {loadingDesignations ? (
                 <tr><td colSpan={7} className="co-empty">Loading designations…</td></tr>
               ) : fDesignations.length === 0 ? (
-                <tr><td colSpan={7} className="co-empty">No designations yet — create the first one.</td></tr>
+                <tr><td colSpan={7} className="co-empty">
+                  {loadError
+                    ? <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center' }}>
+                        <span>Could not load designations: {loadError}</span>
+                        <button className="btn" onClick={() => loadDesignations()}>Retry</button>
+                      </div>
+                    : 'No designations yet — create the first one.'}
+                </td></tr>
               ) : fDesignations.map((d) => (
                 <tr key={d.id}>
                   <td><div className="co-who"><CoMic icon="award" color="#f59e0b" bg="#fef3c7" /><b>{d.title}</b></div></td>
@@ -214,7 +280,7 @@ export default function DesignationsPage() {
       >
         <div style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', gap: 8, alignItems: 'center' }}>
           <CoIcon name="alert" className="w-4 h-4" style={{ color: '#dc2626' }} />
-          Employees holding this designation must be reassigned first.
+          Employees holding this designation must be reassigned first — the API blocks the delete while it is in use.
         </div>
       </CoModal>
     </div>
