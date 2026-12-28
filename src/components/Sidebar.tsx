@@ -8,6 +8,8 @@ import {
   FiChevronLeft,
   FiChevronRight,
   FiChevronDown,
+  FiBell,
+  FiClock,
 } from 'react-icons/fi';
 import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore, isHiddenTenant } from '@/store/companyContextStore';
@@ -24,6 +26,14 @@ interface SidebarProps {
   isMobileMenu?: boolean;
   currentModuleKey: string | null;
   onModuleSelect: (key: string | null) => void;
+  /**
+   * BUG_303 — ESS activation gate. True while the logged-in employee's
+   * lifecycleStatus is NOT 'active' (resolved by the dashboard layout from
+   * the onboarding status endpoint). When true, the nav shows ONLY the
+   * onboarding status + notifications entries — every other module/menu item
+   * is hidden until HR approves and activates the employee.
+   */
+  essLocked?: boolean;
 }
 
 // Modules a BGV-pending (view-only) employee may see — Leave & Attendance ONLY.
@@ -39,7 +49,22 @@ const BGV_DENIED_HREF_PREFIXES = [
   '/attendance/apply-by-hr',
 ];
 
-export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, currentModuleKey, onModuleSelect }: SidebarProps) {
+// BUG_303 — the ONLY nav an unactivated employee sees: onboarding status +
+// notifications (logout stays in the bottom user area). Mirrors the ESS
+// page/API allow-list in src/lib/ess-gate.ts.
+const ESS_LOCKED_SECTION: NavSection = {
+  key: 'ess-locked',
+  label: 'Onboarding',
+  sectionIcon: FiClock,
+  sectionColor: 'emerald',
+  description: 'Onboarding status while awaiting HR activation',
+  items: [
+    { label: 'Onboarding Status', href: '/onboarding-portal', icon: <FiClock className="w-4 h-4" />, moduleKey: 'onboarding' },
+    { label: 'Notifications', href: '/notifications', icon: <FiBell className="w-4 h-4" />, moduleKey: 'notifications' },
+  ],
+};
+
+export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, currentModuleKey, onModuleSelect, essLocked }: SidebarProps) {
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -155,6 +180,11 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
   // automatically once BGV is approved and passed.
   const bgvRestricted = user?.employee?.bgvAccessRestricted === true;
 
+  // BUG_303 — ESS activation lock: until HR activates the employee the
+  // sidebar renders the locked Onboarding section ONLY (pinned items and
+  // module submenus are suppressed below).
+  const essLockActive = essLocked === true;
+
   const filteredSections = useMemo(() => {
     const tabAccessInput = { permissions: rbacPermissions, user, permissionsLoaded };
     return navSections
@@ -268,7 +298,11 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
   }, [userRole, effectiveRoles, bgvRestricted]);
 
   // Find the current section
-  const currentSection = currentModuleKey
+  // BUG_303 — while ESS is locked the locked Onboarding section replaces the
+  // module submenu regardless of the active module key.
+  const currentSection = essLockActive
+    ? ESS_LOCKED_SECTION
+    : currentModuleKey
     ? filteredSections.find((s) => s.key === currentModuleKey)
     : null;
 
@@ -377,6 +411,9 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
       {/* Navigation */}
       <nav className="flex-1 overflow-y-auto py-3 px-2 sidebar-scroll">
         {/* Pinned items: Home + Dashboard + Modules (always visible) */}
+        {/* BUG_303 — hidden entirely while ESS is locked (no Dashboard/Home/
+            Modules shortcuts for an unactivated employee). */}
+        {!essLockActive && (
         <ul className="space-y-0.5 mb-2">
           {visiblePinnedItems.map((item) => {
             const isActive = isItemActive(item.href);
@@ -408,6 +445,7 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
             );
           })}
         </ul>
+        )}
 
         <div className="mx-3 my-2 border-t border-white/[0.06]" />
 
@@ -581,6 +619,16 @@ export default function Sidebar({ collapsed, onToggle, isMobileMenu = false, cur
                 );
               })}
             </ul>
+            {/* BUG_303 — locked-mode note: explains why the rest of the menu is
+                hidden (tooltip wording per the QA expectation). */}
+            {essLockActive && (
+              <p
+                className="px-3 pt-3 text-[9px] leading-relaxed text-thb-sidebar-text/40"
+                title="Activate after HR approval"
+              >
+                Modules unlock after HR approves and activates your profile.
+              </p>
+            )}
           </div>
         ) : !collapsed ? (
           /* No module selected — show instruction */
