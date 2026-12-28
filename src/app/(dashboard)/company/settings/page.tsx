@@ -8,9 +8,13 @@
  * Persisted per tenant via /api/company-settings
  * (EmployeeModuleSetting section='company_module').
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import { apiFetch } from '@/components/company/useCompanyData';
+import {
+  useWorldCountries, useWorldTimezones, countryGroups, currencyLabel, currencyOptions,
+  findCountry, tzLabel, withCurrent,
+} from '@/lib/world-data';
 import { COMPANY_MASTERS } from '@/components/company/masters-config';
 import { CoIcon } from '@/components/company/co-icons';
 import { CoPageH, CoField, CoToggle, CoSeg } from '@/components/company/co-ui';
@@ -83,6 +87,45 @@ export default function CompanySettingsPage() {
   const [saving, setSaving] = useState(false);
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
 
+  // World reference data — countries & currencies from the free dr5hn dataset
+  // (via /api/world/countries with a bundled fallback), time zones from the
+  // browser's own Intl IANA database. Built client-side after hydration so
+  // SSR markup stays identical.
+  const { countries, state: worldState } = useWorldCountries();
+  const tzGroups = useWorldTimezones();
+  const countryOpts = useMemo(() => countryGroups(countries), [countries]);
+  const selCountry = findCountry(countries, s.orgDefaults.defaultCountry);
+  const curCount = useMemo(() => new Set(countries.map((c) => c.cur).filter(Boolean)).size, [countries]);
+  const currencyOpts = useMemo(
+    () => withCurrent(currencyOptions(countries), s.orgDefaults.baseCurrency),
+    [countries, s.orgDefaults.baseCurrency]
+  );
+  const tzAll = useMemo(() => tzGroups.flatMap((g) => g.zones), [tzGroups]);
+  const tzKnown = tzAll.includes(s.orgDefaults.timezone);
+  const worldHint = (() => {
+    if (worldState === 'error') return 'World dataset unavailable — keeping the saved value';
+    if (worldState !== 'ready' || !countries.length) return 'Loading world countries…';
+    if (selCountry) return `${selCountry.em} ${selCountry.n} · calling code ${selCountry.ph} · auto-syncs currency & time zone below`;
+    return `${countries.length} world countries — picking one auto-syncs currency & time zone`;
+  })();
+
+  // Picking a country auto-syncs the base currency and the primary time zone
+  // (both stay freely editable afterwards). Saved value shapes never change.
+  const onCountryChange = (name: string) => {
+    const c = findCountry(countries, name);
+    setS((o) => {
+      const od = { ...o.orgDefaults, defaultCountry: name };
+      if (c) {
+        const cur = currencyLabel(c.cur, c.curN);
+        if (cur) od.baseCurrency = cur;
+        const zl = tzLabel(c.tz);
+        if (zl) od.timezone = zl;
+      }
+      return { ...o, orgDefaults: od };
+    });
+    if (c) toast(`Currency & time zone synced from ${c.n} — Save changes to keep them`);
+  };
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -146,21 +189,26 @@ export default function CompanySettingsPage() {
           {tab === 'general' && (
             <>
               <div className="card">
-                <div className="co-card-h"><div><h4>Organisation defaults</h4><p>Used by every module unless overridden</p></div></div>
+                <div className="co-card-h"><div><h4>Organisation defaults</h4><p>World dataset · used by every module unless overridden{worldState === 'ready' && countries.length ? ` · ${countries.length} countries / ${curCount} currencies / ${tzAll.length || '…'} time zones` : ' · loading world data…'}</p></div></div>
                 <div className="co-card-b"><div className="co-fgrid">
                   <CoField label="Financial year starts" req>
                     <select className="inp" value={s.orgDefaults.fyStart} onChange={(e) => setS((o) => ({ ...o, orgDefaults: { ...o.orgDefaults, fyStart: e.target.value } }))}>
                       {['April', 'January', 'July', 'October'].map((o) => <option key={o}>{o}</option>)}
                     </select>
                   </CoField>
-                  <CoField label="Base currency" req>
+                  <CoField label="Base currency" req hint={selCountry ? 'Auto-synced from the selected country — override freely' : 'All world currencies (ISO 4217)'}>
                     <select className="inp" value={s.orgDefaults.baseCurrency} onChange={(e) => setS((o) => ({ ...o, orgDefaults: { ...o.orgDefaults, baseCurrency: e.target.value } }))}>
-                      {['Indian Rupee (INR)', 'US Dollar (USD)', 'UAE Dirham (AED)', 'Euro (EUR)', 'Pound Sterling (GBP)'].map((o) => <option key={o}>{o}</option>)}
+                      {currencyOpts.map((o) => <option key={o} value={o}>{o}</option>)}
                     </select>
                   </CoField>
-                  <CoField label="Default country" req>
-                    <select className="inp" value={s.orgDefaults.defaultCountry} onChange={(e) => setS((o) => ({ ...o, orgDefaults: { ...o.orgDefaults, defaultCountry: e.target.value } }))}>
-                      {['India', 'United Arab Emirates', 'United States', 'Singapore', 'United Kingdom'].map((o) => <option key={o}>{o}</option>)}
+                  <CoField label="Default country" req hint={worldHint}>
+                    <select className="inp" value={s.orgDefaults.defaultCountry} onChange={(e) => onCountryChange(e.target.value)}>
+                      {!countryOpts.length && <option value={s.orgDefaults.defaultCountry}>{s.orgDefaults.defaultCountry}</option>}
+                      {countryOpts.map((g) => (
+                        <optgroup key={g.region} label={`${g.region} · ${g.items.length}`}>
+                          {g.items.map((c) => <option key={c.c2} value={c.n}>{`${c.em} ${c.n}`}</option>)}
+                        </optgroup>
+                      ))}
                     </select>
                   </CoField>
                   <CoField label="Date format" req>
@@ -168,9 +216,14 @@ export default function CompanySettingsPage() {
                       {['dd/mm/yyyy', 'dd MMM yyyy', 'mm/dd/yyyy'].map((o) => <option key={o}>{o}</option>)}
                     </select>
                   </CoField>
-                  <CoField label="Time zone" req>
+                  <CoField label="Time zone" req hint={tzGroups.length ? `${tzAll.length} world time zones (IANA) · grouped by GMT offset` : 'Loading world time zones…'}>
                     <select className="inp" value={s.orgDefaults.timezone} onChange={(e) => setS((o) => ({ ...o, orgDefaults: { ...o.orgDefaults, timezone: e.target.value } }))}>
-                      {['(GMT+5:30) Asia/Kolkata', '(GMT+4:00) Asia/Dubai', '(GMT+8:00) Asia/Singapore', '(GMT+0:00) Europe/London'].map((o) => <option key={o}>{o}</option>)}
+                      {!tzKnown && <option value={s.orgDefaults.timezone}>{s.orgDefaults.timezone}</option>}
+                      {tzGroups.map((g) => (
+                        <optgroup key={g.offsetLabel} label={g.offsetLabel}>
+                          {g.zones.map((z) => <option key={z} value={z}>{z}</option>)}
+                        </optgroup>
+                      ))}
                     </select>
                   </CoField>
                   <CoField label="Week starts on">
