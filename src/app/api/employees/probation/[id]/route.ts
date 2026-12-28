@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
-import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate } from '@/lib/probation-workflow';
+import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate, resolveProbationTiers, countProbationExtensions } from '@/lib/probation-workflow';
 import { getEmpModuleRules, probationForType } from '@/lib/employee-module-rules';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
@@ -344,7 +344,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
 
     // Determine current workflow stage
-    const currentStage = probationData.workflowStage || 'hr_review';
+    let currentStage = probationData.workflowStage || 'hr_review';
     const isMDAdmin = ['super_admin', 'tenant_admin', 'ceo'].includes(userRole);
     const isHRAdmin = ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole) || isMDAdmin;
 
@@ -365,15 +365,45 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     // the /employees/approval-config page keeps working for other types.
     const pnRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
     const confirmBy = String(pnRules?.probationNotice?.confirmBy || '').trim();
-    const CONFIRM_BY_TIERS: Record<string, WorkflowTier[]> = {
-      'Manager + HR': [
-        { approverType: 'reporting_manager', approverName: 'Reporting Manager' },
-        { approverType: 'hr_admin', approverName: 'HR Admin' },
-      ],
-      'Manager': [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }],
-      'HR': [{ approverType: 'hr_admin', approverName: 'HR Admin' }],
-    };
-    const effTiers: WorkflowTier[] = (wfConfig ? CONFIRM_BY_TIERS[confirmBy] || wfConfig.tiers : wfConfig?.tiers || []);
+    const effTiers: WorkflowTier[] = resolveProbationTiers(confirmBy, wfConfig?.tiers || null);
+
+    // ─── BUG_490 — a review finalized as an EXTENSION (status in_progress,
+    // stage completed, employee still on probation) is RE-OPENABLE: once the
+    // extended period runs out the employee must be evaluated again (confirm /
+    // a further extension within the limit / terminate). The earlier cycle is
+    // archived on the row and the new evaluation starts at tier 1 of the chain —
+    // still ONE review row per employee, never a duplicate. ───
+    if (wfConfig && currentStage === 'completed' && existing.status === 'in_progress'
+      && String(probationData.decision || '').toLowerCase() === 'extend') {
+      probationData.previousCycles = Array.isArray(probationData.previousCycles) ? probationData.previousCycles : [];
+      probationData.previousCycles.push({
+        tierDecisions: Array.isArray(probationData.tierDecisions) ? probationData.tierDecisions : [],
+        ratings: Array.isArray(probationData.ratings) ? probationData.ratings : [],
+        extensionPeriod: Number(probationData.extensionPeriod) || 0,
+        finalActionDate: probationData.finalActionDate || null,
+        finalComments: probationData.finalComments || '',
+        revisedEndDate: probationData.revisedEndDate || null,
+      });
+      probationData.baseExtensionPeriod = Number(probationData.extensionPeriod) || 0;
+      probationData.tierDecisions = [];
+      probationData.tierIndex = 1;
+      probationData.workflowStage = 'hr_review';
+      probationData.hrDecision = null; probationData.hrActionDate = null; probationData.hrComments = '';
+      probationData.mdAction = null; probationData.mdActionDate = null;
+      probationData.decision = 'pending';
+      probationData.finalActionDate = null; probationData.finalComments = '';
+      probationData.escalatedAt = null; probationData.escalatedTo = null;
+      probationData.alertSentReviewReminder = false; probationData.alertSentOverdue = false;
+      currentStage = 'hr_review';
+      appendProbationHistory(probationData, {
+        action: 'reopened_after_extension', actorId: String(decoded.userId), actorRole: userRole,
+        comments: 'Extended probation period reviewed again — evaluation re-opened at tier 1',
+        fromStatus: 'in_progress', toStatus: 'pending',
+      });
+      await db.performanceReview.update({
+        where: { id }, data: { status: 'pending', comments: JSON.stringify(probationData) },
+      });
+    }
 
     const actionRule = wfConfig?.actionRules?.[action];
     if (wfConfig && currentStage !== 'completed' && !actionRule) {
@@ -418,9 +448,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         if (!wfConfig.extension?.enabled) return NextResponse.json({ error: 'Probation extension is disabled in Employee settings' }, { status: 400, headers: corsHeaders() });
         // ─── BUG_494a — enforce the Probation & Notice extension limits ───
         const pnExt = pnRules?.probationNotice || null;
-        const maxExtensions = Math.max(0, parseInt(String(pnExt?.maxExtensions ?? '1'), 10) || 1);
-        const priorExtends = (Array.isArray(probationData.statusHistory) ? probationData.statusHistory : [])
-          .filter((h: any) => typeof h?.action === 'string' && h.action.toLowerCase().includes('extend')).length;
+        // '0' must stay 0 (no extensions allowed) — the previous `|| 1` turned it into 1.
+        const maxParsed = parseInt(String(pnExt?.maxExtensions ?? '1'), 10);
+        const maxExtensions = Number.isFinite(maxParsed) ? Math.max(0, maxParsed) : 1;
+        const priorExtends = countProbationExtensions(probationData);
         if (priorExtends >= maxExtensions) {
           return NextResponse.json({
             error: `Probation extension limit reached: the Probation & Notice settings allow a maximum of ${maxExtensions} extension(s) and this review already has ${priorExtends}. Confirm or terminate the review instead.`,
@@ -437,7 +468,9 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         if (!Number.isFinite(months) || months <= 0) {
           return NextResponse.json({ error: `Extension must be between 1 and ${capMonths} months` }, { status: 400, headers: corsHeaders() });
         }
-        probationData.extensionPeriod = months;
+        // Cumulative: a second extension adds to the earlier one (baseExtensionPeriod
+        // is set when a review is re-opened after an extension).
+        probationData.extensionPeriod = Number(probationData.baseExtensionPeriod || 0) + months;
       }
 
       // Do not persist a tier decision before the complete action succeeds.
@@ -555,7 +588,8 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       const finalAction = action === 'approve' && ['extend', 'reject'].includes(priorDecision) ? priorDecision : action;
       const finalResult = await applyFinalProbationDecision({
         db, tenantId: String((decoded as any).tenantId), reviewId: id, employeeId: existing.employeeId,
-        action: finalAction, effectiveDate: probationData.effectiveDate, extensionPeriod,
+        action: finalAction, effectiveDate: probationData.effectiveDate,
+        extensionPeriod: Number(probationData.extensionPeriod) || extensionPeriod,
         actorId: String(decoded.userId), actorRole: userRole, comments, probationData,
         terminateOnReject: actionRule?.employeeStatus === 'terminated',
       });
@@ -645,11 +679,16 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
               Review_Status: 'Confirmed',
             },
           });
-          // Confirmation letter: store the letter record in the employee's
-          // Documents so the "available in your employee documents" promise
-          // in the notification holds (spec rule: generate/store + notify).
+          // Confirmation letter: the shared finalizer already stored the
+          // generated PDF as an employee Document (type 'confirmation_letter')
+          // plus an HR Letters row (BUG_493) when the tenant's "Generate
+          // confirmation letter automatically" setting is on. Only when NO
+          // letter was produced (setting off / generation failure) does a
+          // plain certificate record get created here — never a duplicate.
           try {
-            if (probationData.confirmationLetter !== false) {
+            if (finalResult?.letterDocument?.id) {
+              // already stored by applyFinalProbationDecision — nothing more to do
+            } else if (probationData.confirmationLetter !== false && pnRules?.probationNotice?.autoLetter !== false) {
               const letter = await (db as any).document.create({
                 data: {
                   employeeId: existing.employeeId,
@@ -661,7 +700,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
                 },
               }).catch(() => null);
               if (letter?.id) {
-                probationData.confirmationLetterDocId = letter.id;
+                probationData.confirmationLetter = letter.id;
                 probationData.confirmationLetterIssuedOn = new Date().toISOString();
                 await db.performanceReview.update({ where: { id }, data: { comments: JSON.stringify(probationData) } });
               }
@@ -1091,10 +1130,14 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
       return NextResponse.json({ error: 'Probation review not found' }, { status: 404, headers: corsHeaders() });
     }
 
-    // Only allow deleting pending reviews
-    if (existing.status !== 'pending') {
+    // Only allow deleting reviews still inside the approval chain (pending, or
+    // in_progress without a completed workflow) — BUG_490 "Archive" for stuck
+    // reviews. Finalized records (completed/rejected, extension in progress)
+    // are history and stay.
+    const stage = String(parseProbationData(existing.comments)?.workflowStage || '').toLowerCase();
+    if (!['pending', 'in_progress'].includes(existing.status) || stage === 'completed') {
       return NextResponse.json({
-        error: `Cannot delete a probation review that has been ${existing.status}. Only pending reviews can be deleted.`,
+        error: `Cannot archive a probation review that has been ${existing.status}. Only reviews still pending in the approval chain can be archived.`,
       }, { status: 400, headers: corsHeaders() });
     }
 
@@ -1107,12 +1150,12 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
           userId: decoded.userId as string,
           action: 'DELETE_PROBATION_REVIEW',
           module: 'employees',
-          details: `Deleted probation review ${id}`,
+          details: `Archived the ${existing.status} probation review ${id} for employee ${existing.employeeId} (stuck review; status ${existing.status}, stage ${stage || 'n/a'})`,
         },
       });
     } catch { /* non-critical */ }
 
-    return NextResponse.json({ success: true, message: 'Probation review deleted successfully' }, { headers: corsHeaders() });
+    return NextResponse.json({ success: true, message: 'Pending probation review archived — the employee can be evaluated again from the tracker' }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Delete probation review error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });

@@ -19,6 +19,10 @@
  */
 import { dispatchNotification } from '@/lib/notification-center';
 import type { NotificationRecipient } from '@/lib/notification-center';
+import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
+import { sendTenantEmail } from '@/lib/notification-channels';
+import { loadProbationNoticeSettings, countProbationExtensions, readProbationPayload, resolveProbationTiers } from '@/lib/probation-workflow';
+import { loadWorkflowConfig, type WorkflowTier } from '@/lib/approverResolve';
 
 type PrismaClient = Record<string, any>;
 
@@ -45,6 +49,242 @@ export interface ProbationNotifyInput {
   vars?: Record<string, string | number | null | undefined>;
   /** Request origin for absolute action links */
   origin?: string;
+}
+
+/* ─── BUG_489 / BUG_494 — reminder, overdue and escalation alerts ───────
+ *
+ * Runs the same rules as /api/cron/probation-alerts (which may not be
+ * scheduled on every tenant), so opening the probation tracker keeps the
+ * reminders flowing:
+ *   • reviewReminder days before the end date → reminder to the CURRENT tier's
+ *     approvers + the reporting manager (+ HR admins fallback) — one per review
+ *     (alertSentReviewReminder flag)
+ *   • on/after the end date → overdue alert (alertSentOverdue flag)
+ *   • overdue by MORE than reviewReminder days with no decision — or a chain
+ *     that has not moved for longer than that window → escalation to the HR
+ *     head roles per "If No Action Taken" (escalatedAt flag)
+ * Every flag lives in the review JSON so a review is alerted once per stage;
+ * every dispatch is recorded in notificationHistory (in-app + email status).
+ */
+export interface ProbationAlertRunResult {
+  checked: number;
+  reminders: number;
+  overdue: number;
+  escalated: number;
+  autoConfirmed: number;
+  emails: number;
+}
+
+const HR_ROLE_FAMILY = ['admin', 'hr_admin', 'company_hr_admin', 'tenant_admin', 'ceo', 'super_admin'];
+const HR_HEAD_FAMILY = ['hr_admin', 'company_hr_admin', 'tenant_admin'];
+
+type AlertRecipient = { userId: string | null; email: string | null };
+
+export async function runProbationAlerts(
+  db: PrismaClient,
+  tenantId: string,
+  opts: { limit?: number; request?: Request | null } = {},
+): Promise<ProbationAlertRunResult> {
+  const result: ProbationAlertRunResult = { checked: 0, reminders: 0, overdue: 0, escalated: 0, autoConfirmed: 0, emails: 0 };
+  try {
+    const settings = await loadProbationNoticeSettings(db, tenantId);
+    const reminderDays = Math.max(1, Number(settings?.reviewReminder) || 15);
+    const maxExtensions = Math.max(0, parseInt(String(settings?.maxExtensions ?? '1'), 10) || 0);
+    const noAction = String(settings?.noAction || 'Escalate to HR head');
+    const now = new Date();
+    const limit = Math.min(200, Math.max(1, Number(opts.limit) || 60));
+
+    const reviews = await db.performanceReview.findMany({
+      where: { reviewCycle: 'Probation', status: { in: ['pending', 'in_progress'] } },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+      include: {
+        employee: {
+          select: {
+            id: true, firstName: true, lastName: true, employeeId: true, email: true, userId: true, reportingManagerId: true,
+            dateOfJoining: true, department: { select: { name: true } }, designation: { select: { title: true } },
+          },
+        },
+      },
+    }).catch(() => [] as any[]);
+    result.checked = reviews.length;
+    if (!reviews.length) return result;
+
+    // HR role-holders (in-app recipients + emails) resolved once per run.
+    let hrUsers: Array<{ id: string; email: string | null; role: string }> = [];
+    try {
+      hrUsers = await db.user.findMany({ where: { role: { in: HR_ROLE_FAMILY }, status: 'active' }, select: { id: true, email: true, role: true }, take: 25 });
+    } catch { /* no HR users resolvable */ }
+    const hrHeadUsers = hrUsers.filter(u => HR_HEAD_FAMILY.includes(String(u.role || '').toLowerCase()));
+    const emailOf = async (userId: string): Promise<string | null> => {
+      const known = hrUsers.find(u => u.id === userId)?.email;
+      if (known) return known;
+      try { return (await db.user.findUnique({ where: { id: userId }, select: { email: true } }))?.email || null; } catch { return null; }
+    };
+
+    // Effective chain (configured tiers or the "Confirmation approval by" preset) — once per run.
+    let tiers: WorkflowTier[] = [];
+    try {
+      const wf = opts.request ? await loadWorkflowConfig(db, opts.request, 'probation_confirmation').catch(() => null) : null;
+      tiers = resolveProbationTiers(settings?.confirmBy, wf?.tiers || null);
+    } catch { /* tiers stay empty → HR fallback */ }
+
+    const sendAlert = async (recipients: AlertRecipient[], title: string, message: string, category: string) => {
+      const entries: Array<Record<string, unknown>> = [];
+      let emails = 0;
+      for (const r of recipients.slice(0, 8)) {
+        let inApp = false;
+        if (r.userId) {
+          try {
+            await db.notification.create({ data: { tenantId, userId: r.userId, title, message, type: 'probation', category, isRead: false, isEmailSent: false, link: '/employees/probation' } });
+            inApp = true;
+          } catch { /* non-critical */ }
+        }
+        let emailStatus = 'skipped';
+        if (r.email) {
+          try {
+            const html = await buildBrandedEmailForTenant(tenantId, { title, bodyText: message });
+            emailStatus = (await sendTenantEmail(db, tenantId, { to: r.email, subject: title, html })).success ? 'sent' : 'failed';
+            if (emailStatus === 'sent') emails += 1;
+          } catch { emailStatus = 'failed'; }
+        }
+        entries.push({ recipientUserId: r.userId || null, recipientEmail: r.email || null, inAppStatus: inApp ? 'sent' : 'skipped', emailStatus, at: now.toISOString() });
+      }
+      result.emails += emails;
+      return entries;
+    };
+
+    for (const review of reviews) {
+      try {
+        const data = readProbationPayload(review.comments);
+        const emp = review.employee || {};
+        // BUG_488 — not-yet-joined employees have no probation clock yet.
+        if (!emp?.dateOfJoining || new Date(emp.dateOfJoining) > now) continue;
+        const startDateStr = data.probationStartDate || new Date(emp.dateOfJoining).toISOString();
+        const period = Number(data.probationPeriod) || Number(settings?.months) || 6;
+        const end = new Date(startDateStr);
+        end.setMonth(end.getMonth() + period + Number(data.extensionPeriod || 0));
+        const daysUntilEnd = Math.ceil((end.getTime() - now.getTime()) / 86400000);
+        const overdueDays = Math.max(0, -daysUntilEnd);
+        const empName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'Unknown';
+        const empCode = emp.employeeId || '—';
+        const roleText = `${emp.designation?.title || '—'}, ${emp.department?.name || '—'}`;
+        const endDateText = end.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+        const tierDecisions = Array.isArray(data.tierDecisions) ? data.tierDecisions : [];
+        const decisionRecorded = Boolean((data.decision && data.decision !== 'pending') || tierDecisions.length > 0);
+        const extensionCount = countProbationExtensions(data);
+        const tierIndex = Number(data.tierIndex) || 1;
+        const stageLabel = data.workflowStage || 'hr_review';
+        // When did the chain last move? (tier decision / HR action / MD action)
+        const lastActionIso = tierDecisions.map((d: any) => d?.at).concat([data.hrActionDate, data.mdActionDate]).filter((x: any) => typeof x === 'string').sort().pop() || null;
+        const daysSinceAction = lastActionIso ? Math.floor((now.getTime() - new Date(lastActionIso).getTime()) / 86400000) : Infinity;
+        const extensionNote = extensionCount >= maxExtensions ? ' (extension limit reached — confirm or terminate)' : '';
+
+        // Recipients: the CURRENT tier's assigned approvers, the reporting manager, HR fallback.
+        const recipientMap = new Map<string, AlertRecipient>();
+        try {
+          const approvers = tiers.length ? await resolveProbationTierRecipients(db, tiers, tierIndex, emp.id) : [];
+          for (const a of approvers) {
+            if (a.userId && !recipientMap.has(a.userId)) recipientMap.set(a.userId, { userId: a.userId, email: await emailOf(a.userId) });
+          }
+        } catch { /* fall back to HR */ }
+        try {
+          if (emp.reportingManagerId) {
+            const mgr = await db.employee.findUnique({ where: { id: emp.reportingManagerId }, select: { userId: true } });
+            if (mgr?.userId && !recipientMap.has(mgr.userId)) recipientMap.set(mgr.userId, { userId: mgr.userId, email: await emailOf(mgr.userId) });
+          }
+        } catch { /* optional */ }
+        if (!recipientMap.size) for (const u of hrUsers) recipientMap.set(u.id, { userId: u.id, email: u.email });
+        const recipients = [...recipientMap.values()];
+        const history = Array.isArray(data.notificationHistory) ? data.notificationHistory : [];
+        let dirty = false;
+
+        // ─── "If No Action Taken: Auto-confirm on end date" (BUG_494): the
+        // probation ended with no decision — the system confirms the employee
+        // (same finalizer: status, notice period, letter, notification, audit). ───
+        if (daysUntilEnd <= 0 && !decisionRecorded && /auto-?confirm/i.test(noAction) && !data.autoConfirmedAt) {
+          try {
+            const { applyFinalProbationDecision } = await import('@/lib/probation-workflow');
+            const { writeAuditLog } = await import('@/lib/employee-lifecycle');
+            const autoComments = `Auto-confirmed: probation ended on ${endDateText} with no action taken (Probation & Notice → If No Action Taken: ${noAction}).`;
+            await applyFinalProbationDecision({
+              db, tenantId, reviewId: review.id, employeeId: emp.id, action: 'approve',
+              effectiveDate: `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`,
+              actorId: null, actorRole: 'system', comments: autoComments,
+              probationData: { ...data, effectiveDate: end.toISOString() }, terminateOnReject: false,
+            });
+            await writeAuditLog(db, {
+              userId: null, action: 'PROBATION_AUTO_CONFIRMED', module: 'employees', targetEmployeeId: emp.id,
+              details: `${empName} (${empCode}) auto-confirmed at probation end (review ${review.id}) per "If No Action Taken: ${noAction}".`,
+            }).catch(() => null);
+            const title = `Probation Auto-confirmed — ${empName}`;
+            const message = `${empName} (${empCode}) — probation ended on ${endDateText} with no decision. Per the Probation & Notice setting "If No Action Taken: ${noAction}" the employment was confirmed automatically with effect from ${endDateText}.`;
+            const entries = await sendAlert(hrUsers.map(u => ({ userId: u.id, email: u.email })), title, message, 'probation_auto_confirmed');
+            history.push({ event: 'probation_auto_confirmed', noAction, recipients: entries, at: now.toISOString() });
+            // The finalizer persisted the review; keep the history entry on top.
+            const fresh = readProbationPayload((await db.performanceReview.findUnique({ where: { id: review.id }, select: { comments: true } }))?.comments);
+            fresh.autoConfirmedAt = now.toISOString();
+            fresh.notificationHistory = [...(Array.isArray(fresh.notificationHistory) ? fresh.notificationHistory : []), ...entries.map(e => ({ event: 'probation_auto_confirmed_hr', ...e }))];
+            await db.performanceReview.update({ where: { id: review.id }, data: { comments: JSON.stringify(fresh) } }).catch(() => null);
+            result.autoConfirmed += 1;
+            continue;
+          } catch (autoErr) {
+            console.warn('[ProbationNotify] auto-confirm failed (non-fatal):', (autoErr as Error)?.message);
+          }
+        }
+
+        // ─── Escalation (BUG_489): no decision, or a chain that has not moved, beyond the reminder window ───
+        const stalledBeyondWindow = !decisionRecorded || daysSinceAction > reminderDays;
+        if (overdueDays > reminderDays && stalledBeyondWindow && !data.escalatedAt) {
+          const escalateToHeads = /escalate/i.test(noAction);
+          const heads = escalateToHeads && hrHeadUsers.length ? hrHeadUsers : hrUsers;
+          const title = `Escalated: Probation Review Overdue — ${empName}`;
+          const message = `${noAction}: Employee ${empName} (${empCode}) — ${roleText} — probation ended on ${endDateText}, now ${overdueDays} days overdue (escalation threshold: ${reminderDays} days per Probation & Notice settings) and the review is still at "${stageLabel}" with no final decision. Please take a decision (confirm${extensionNote ? '' : '/extend'}/reject) immediately.`;
+          const entries = await sendAlert(heads.map(u => ({ userId: u.id, email: u.email })), title, message, 'probation_escalated');
+          history.push({ event: 'probation_escalated', noAction, overdueDays, stage: stageLabel, recipients: entries, at: now.toISOString() });
+          data.escalatedAt = now.toISOString();
+          data.escalatedTo = noAction;
+          data.alertSentOverdue = true;
+          data.alertSentReviewReminder = true;
+          data.lastAlertDate = now.toISOString();
+          data.lastAlertType = 'escalated';
+          result.escalated += 1;
+          dirty = true;
+        } else if (daysUntilEnd <= 0 && !data.alertSentOverdue && !decisionRecorded) {
+          // ─── Overdue (BUG_489): flagged + the assigned approvers are notified ───
+          const title = `OVERDUE: Probation Period Ended — ${empName}`;
+          const message = `OVERDUE: Employee ${empName} (${empCode}) — ${roleText} — probation period ended on ${endDateText} (${overdueDays} day${overdueDays === 1 ? '' : 's'} ago) but no decision has been made (stage: ${stageLabel}). Please review and take action now — confirmation, extension${extensionNote} or termination.`;
+          const entries = await sendAlert(recipients, title, message, 'probation_overdue');
+          history.push({ event: 'probation_overdue', overdueDays, stage: stageLabel, recipients: entries, at: now.toISOString() });
+          data.alertSentOverdue = true;
+          data.lastAlertDate = now.toISOString();
+          data.lastAlertType = 'overdue';
+          result.overdue += 1;
+          dirty = true;
+        } else if (daysUntilEnd > 0 && daysUntilEnd <= reminderDays && !data.alertSentReviewReminder && !decisionRecorded) {
+          // ─── Reminder (BUG_489/494): inside the configured review window ───
+          const title = `Probation Review Due in ${daysUntilEnd} Day${daysUntilEnd === 1 ? '' : 's'} — ${empName}`;
+          const message = `Employee ${empName} (${empCode}) — ${roleText} — probation ends on ${endDateText}, within the ${reminderDays}-day review reminder window (Probation & Notice settings). Please complete the evaluation (ratings are mandatory) and take a decision before the probation period ends.`;
+          const entries = await sendAlert(recipients, title, message, 'probation_review_reminder');
+          history.push({ event: 'probation_review_reminder', daysUntilEnd, stage: stageLabel, recipients: entries, at: now.toISOString() });
+          data.alertSentReviewReminder = true;
+          data.lastAlertDate = now.toISOString();
+          data.lastAlertType = 'review_reminder';
+          result.reminders += 1;
+          dirty = true;
+        }
+        if (dirty) {
+          data.notificationHistory = history;
+          await db.performanceReview.update({ where: { id: review.id }, data: { comments: JSON.stringify(data) } }).catch(() => null);
+        }
+      } catch (e) {
+        console.warn('[ProbationNotify] alert run skipped one review:', (e as Error)?.message);
+      }
+    }
+  } catch (e) {
+    console.warn('[ProbationNotify] alert run failed:', (e as Error)?.message);
+  }
+  return result;
 }
 
 const fmtDate = (d: Date | string | null | undefined): string => {

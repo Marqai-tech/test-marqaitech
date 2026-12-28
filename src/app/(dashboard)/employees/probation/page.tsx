@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: probation API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Icon, Status, Badge, Btn, PageHeader, Card, Field, Input, Textarea, Grid,
   Section, Tabs, Stat, Table, EmpCell, toast, getAuthHeaders, apiUrl,
@@ -21,7 +22,8 @@ const RATING_CRITERIA = [
 ];
 
 // BUG_488/494c — Probation & Notice settings (/employees/configuration →
-// probation_notice) fetched once from the employee-module config API.
+// probation_notice): the probation list API returns them in `config` (merged
+// with defaults server-side); the employee-module config API is the fallback.
 interface ProbationConfig {
   months: number;
   reviewReminder: number;
@@ -29,7 +31,18 @@ interface ProbationConfig {
   maxExtensions: string;
   confirmBy: string;
   reviewFormRequired: boolean;
+  confirmationMode: 'auto' | 'manual';
+  autoLetter: boolean;
+  noAction: string;
+  approvalChain: string;
+  tierCount: number;
 }
+
+// BUG_494 — roles that act at an HR tier of the confirmation chain (the
+// server PATCH gate stays the authority; this only shapes the buttons).
+const HR_ACTING_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'company_hr_admin', 'hr_admin'];
+const OVERRIDE_ROLES = ['super_admin', 'tenant_admin', 'ceo'];
+const TENANT_ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo'];
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -51,6 +64,47 @@ function daysLabel(days: number | null): string {
   if (days === null) return '—';
   if (days < 0) return `Overdue by ${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'}`;
   return String(days);
+}
+
+/** yyyy-mm-dd of today (local) — used for date inputs. */
+function todayIsoDate(): string {
+  const t = new Date();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+}
+
+/** yyyy-mm-dd of a date value (local), or ''. */
+function isoDateOf(v: any): string {
+  if (!v) return '';
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// Tier type from a human label (fallback when the API did not send the type).
+function tierTypeFromLabel(label: string | undefined): string | undefined {
+  const l = String(label || '').toLowerCase();
+  if (!l) return undefined;
+  if (l.includes('manager')) return 'reporting_manager';
+  if (l.includes('hr')) return 'hr_admin';
+  if (l.includes('ceo')) return 'ceo';
+  if (l.includes('tenant') || l.includes('md')) return 'tenant_admin';
+  if (l.includes('finance')) return 'finance';
+  if (l.includes('specific')) return 'specific_user';
+  return undefined;
+}
+
+// BUG_494 — can the logged-in user act on the review's CURRENT tier? Mirrors the
+// server gate: override admins always; HR roles at an HR tier; the assigned
+// manager at a reporting-manager tier; a listed specific user.
+function canActOnTier(role: string, userId: string | undefined, tierUserIds: string[] | undefined, tierType: string | undefined): boolean {
+  if (OVERRIDE_ROLES.includes(role)) return true;
+  const type = String(tierType || '');
+  if (type === 'hr_admin' || type === 'hr_head') return HR_ACTING_ROLES.includes(role);
+  if (type === 'tenant_admin' || type === 'ceo') return TENANT_ADMIN_ROLES.includes(role);
+  if (type === 'reporting_manager' || type === 'specific_user' || type === 'specific_employee' || !type) {
+    return !!userId && !!tierUserIds && tierUserIds.includes(userId);
+  }
+  return false;
 }
 
 export default function ProbationPage() {
@@ -76,17 +130,27 @@ export default function ProbationPage() {
   const [probPeriod, setProbPeriod] = useState('');
   const [revEnd, setRevEnd] = useState('');
   const { user } = useAuthStore();
+  // BUG_494 — the "Probation Policy" action opens Employee Configuration →
+  // Probation & Notice (reminder window, extension limits, who confirms…).
+  const router = useRouter();
   const userRole = (user?.role || '').toLowerCase();
+  const myUserId: string | undefined = user?.id;
   // Archive (DELETE) is an HR/Admin-only action — mirror the API's role list.
   const isHrAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'company_hr_admin', 'hr_admin'].includes(userRole);
 
+  // BUG_489/494 — alerts=1 runs the reminder / overdue / escalation pass after
+  // the response (same rules as the cron endpoint), so the configured "Review
+  // Reminder" and "If No Action Taken: Escalate" settings actually fire.
   const reload = useCallback(() => {
     setLoading(true);
-    fetch(apiUrl('/api/employees/probation?limit=50'), { headers: getAuthHeaders() })
+    fetch(apiUrl('/api/employees/probation?limit=50&alerts=1'), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => {
         const list = d.probations || d.data || d.probation || d.items || [];
         setItems(list);
+        // BUG_494 — the configuration block the page applies (richer than the
+        // standalone config API: includes the resolved approval chain).
+        if (d.config && typeof d.config === 'object') setCfg(d.config as ProbationConfig);
         setLoading(false);
       })
       .catch(() => setLoading(false));
@@ -107,14 +171,21 @@ export default function ProbationPage() {
       .then(d => {
         const pn = d?.sections?.probation_notice;
         if (pn && typeof pn === 'object') {
-          setCfg({
+          // The list API's config block (with the resolved chain) wins when it
+          // already arrived; this is the fallback path.
+          setCfg(prev => prev || ({
             months: Number(pn.months) || 6,
             reviewReminder: Math.max(1, Number(pn.reviewReminder) || 15),
             extDuration: String(pn.extDuration || '3 months'),
             maxExtensions: String(pn.maxExtensions ?? '1'),
             confirmBy: String(pn.confirmBy || ''),
             reviewFormRequired: pn.reviewFormRequired !== false,
-          });
+            confirmationMode: pn.confirmationMode === 'manual' ? 'manual' : 'auto',
+            autoLetter: pn.autoLetter !== false,
+            noAction: String(pn.noAction || 'Escalate to HR head'),
+            approvalChain: String(pn.confirmBy || ''),
+            tierCount: String(pn.confirmBy || '').includes('+') ? 2 : 1,
+          }));
         }
       })
       .catch(() => { /* settings optional — defaults apply */ });
@@ -122,6 +193,7 @@ export default function ProbationPage() {
 
   const reminderDays = cfg?.reviewReminder ?? 15;
 
+  const maxExtensions = Math.max(0, parseInt(String(cfg?.maxExtensions ?? '1'), 10) || 0);
   const rows = useMemo(() => items.map((p: any) => {
     const emp = p.employee || p;
     const startRaw = p.probationStartDate || p.startDate || emp.dateOfJoining || p.createdAt;
@@ -130,14 +202,27 @@ export default function ProbationPage() {
     const decision = String(p.decision || '').toLowerCase();
     const st = String(p.status || 'pending').toLowerCase();
     const empStatus = String(p.employeeStatus || '').toLowerCase();
-    const overdue = days !== null && days < 0;
-    const active = ['pending', 'in_progress'].includes(st);
+    const overdue = days !== null && days < 0 && decision !== 'confirm' && empStatus !== 'confirmed' && empStatus !== 'terminated';
+    const active = ['pending', 'in_progress', 'not_started'].includes(st);
     const s = decision === 'confirm' || empStatus === 'confirmed' ? 'Confirmed'
-      : decision === 'extend' ? 'Extended'
-        : ['rejected', 'terminate', 'terminated'].includes(decision) || empStatus === 'terminated' ? 'Terminated'
-          : overdue ? 'Overdue'
-            : st === 'in_progress' ? 'In Review'
+      : ['rejected', 'terminate', 'terminated'].includes(decision) || empStatus === 'terminated' ? 'Terminated'
+        : overdue ? 'Overdue'
+          : decision === 'extend' ? 'Extended'
+            : st === 'in_progress' || (st === 'pending' && (p.tierDecisions?.length > 0)) ? 'In Review'
               : 'Pending';
+    // BUG_494 — extension limit (Probation & Notice → max extensions) is enforced
+    // on the row: no "Extend" once the employee used all allowed extensions.
+    const extCount = Number(p.extensionCount) || (Number(p.extensionPeriod) > 0 ? 1 : 0);
+    const extLimitReached = extCount >= maxExtensions;
+    // BUG_494 — who acts now: the CURRENT tier's approvers (Confirmation approval by)
+    const tierIndex = Number(p.tierIndex) || 1;
+    const tierTotal = Number(p.tierTotal) || cfg?.tierCount || 1;
+    const stageLabel = String(p.stageLabel || (active ? 'Awaiting evaluation' : 'Completed'));
+    const tierType = p.currentTierType || tierTypeFromLabel(p.currentTierLabel || stageLabel);
+    // Open review → the current tier acts; finalized review but the employee is
+    // still on probation (e.g. rejected review) → tier 1 of a fresh evaluation.
+    const stillOnProbation = empStatus ? empStatus === 'probation' : active;
+    const canAct = (active || stillOnProbation && st !== 'in_progress') && !!userRole && canActOnTier(userRole, myUserId, p.currentTierUserIds, tierType);
     return {
       e: {
         name: emp.name || `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
@@ -154,12 +239,24 @@ export default function ProbationPage() {
       empStatus,
       active,
       reviewId: p.id || '',
+      synthetic: p.synthetic === true || !p.id,
+      stageLabel,
+      tierIndex,
+      tierTotal,
+      canAct,
+      extLimitReached,
+      escalated: !!p.escalatedAt,
       raw: p,
     };
-  }), [items]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [items, cfg, userRole, myUserId]);
 
-  const isDue = (r: any) => r.days !== null && r.days <= reminderDays && (r.active || r.empStatus === 'probation');
-  const onProbation = (r: any) => (r.empStatus ? r.empStatus === 'probation' : r.active);
+  // BUG_488 — "Due for Review": probation ends within the configured Review
+  // Reminder window (15 days by default) and the review is still open; an
+  // overdue probation (end date passed) is due too. Confirmed/terminated rows
+  // never count. "All on Probation": everyone whose status is still probation.
+  const isDue = (r: any) => r.active && r.days !== null && r.days <= reminderDays && !['Confirmed', 'Terminated'].includes(r.s);
+  const onProbation = (r: any) => (r.empStatus ? r.empStatus === 'probation' && !['Confirmed', 'Terminated'].includes(r.s) : r.active);
 
   const counts = {
     due: rows.filter(isDue).length,
@@ -205,13 +302,17 @@ export default function ProbationPage() {
         setStrengths(p.strengths || '');
         setImprovements(p.improvements || '');
         setComments(p.reviewComments || '');
+        // BUG_490/494 — an open review that already moved through a tier keeps
+        // its stored recommendation; an extended (finalized) review being
+        // re-opened starts from the outcome the reviewer picked (Confirm).
         const dec = String(p.decision || '').toLowerCase();
-        setOutcome(dec === 'extend' ? 'Extend Probation' : ['rejected', 'terminate', 'terminated'].includes(dec) ? 'Terminate' : 'Confirm');
-        setConfirmDate(p.effectiveDate ? String(p.effectiveDate).slice(0, 10) : '');
+        const reopened = dec === 'pending' && ['pending', 'in_progress'].includes(String(p.status || '').toLowerCase());
+        setOutcome(reopened ? 'Confirm' : dec === 'extend' ? 'Extend Probation' : ['rejected', 'terminate', 'terminated'].includes(dec) ? 'Terminate' : 'Confirm');
+        setConfirmDate(p.effectiveDate ? isoDateOf(p.effectiveDate) : (cfg?.confirmationMode === 'manual' ? '' : isoDateOf(p.endDate) || todayIsoDate()));
         if (Number(p.extensionPeriod) > 0) setExtendBy(`${Number(p.extensionPeriod)} month${Number(p.extensionPeriod) === 1 ? '' : 's'}`);
         setProbStart(p.probationStartDate || p.startDate || '');
         setProbPeriod(String(Number(p.probationPeriod) || cfg?.months || 6));
-        setRevEnd(p.endDate || '');
+        setRevEnd(p.revisedEndDate || p.endDate || '');
       }
     } catch {
       toast('Failed to load the existing probation review', 'red');
@@ -223,17 +324,27 @@ export default function ProbationPage() {
   // modal: when the employee already has an active review it is loaded and
   // submitted via PATCH (the real workflow); a fresh review is POSTed only
   // when none exists.
+  // BUG_494 — date mode: 'auto' pre-fills the confirmation date with the
+  // probation end date (the system computes it from the probation period);
+  // 'manual' leaves the Effective Date for HR to enter.
+  const defaultConfirmDate = (r: any) => (cfg?.confirmationMode === 'manual' ? '' : isoDateOf(r.raw?.endDate || r.revEnd) || todayIsoDate());
+
   const openEvaluation = (r: any, preset?: string) => {
+    const active = findActiveReview(r.raw);
+    // BUG_494 — extension limit (max extensions): no "Extend" once reached.
+    if (preset === 'Extend Probation' && r.extLimitReached) {
+      toast(`Extension limit reached — Probation & Notice settings allow ${cfg?.maxExtensions || '1'} extension(s) of ${cfg?.extDuration || '3 months'}. Confirm or terminate instead.`, 'red');
+      return;
+    }
     setPick(r);
     setRatings({});
     setStrengths('');
     setImprovements('');
     setComments('');
-    setConfirmDate('');
+    setConfirmDate(defaultConfirmDate(r));
     setRevEnd('');
     setExtendBy('1 month');
     setOutcome(preset || 'Confirm');
-    const active = findActiveReview(r.raw);
     if (active) {
       setMode('patch');
       setReviewMeta({ id: active.id, status: String(active.status || 'pending'), createdAt: active.createdAt || '' });
@@ -261,7 +372,9 @@ export default function ProbationPage() {
 
   const pickName = pick?.e?.name || '';
   const pickDesig = pick?.e?.desig || '';
-  const editable = mode === 'post' || (!!reviewMeta && ['pending', 'in_progress'].includes(reviewMeta.status.toLowerCase()));
+  // BUG_494 — the evaluation is editable only for the CURRENT tier's approvers
+  // (the server gate enforces it too); everyone else gets a read-only view.
+  const editable = !!pick?.canAct && (mode === 'post' || (!!reviewMeta && ['pending', 'in_progress'].includes(reviewMeta.status.toLowerCase())));
 
   // BUG_490 — the modal submits to the endpoint that matches the review state:
   //   PATCH /api/employees/probation/[id]  — existing pending review (workflow)
@@ -271,6 +384,7 @@ export default function ProbationPage() {
     const prob = pick.raw;
     const empId = empIdOf(prob);
     if (!empId) { toast('Cannot find employee ID', 'red'); return; }
+    if (!pick.canAct) { toast('You are not an approver for the current level of this review (see the approval chain above)', 'red'); return; }
 
     // Client-side mirror of the server's reviewFormRequired validation.
     if (cfg?.reviewFormRequired) {
@@ -337,9 +451,20 @@ export default function ProbationPage() {
         });
         const data = await res.json();
         if (data.error) {
+          // BUG_490 — the server already holds an active review for this employee
+          // (created in between): open THAT review instead of a duplicate.
+          if (res.status === 409 && data.existingReviewId) {
+            toast(data.error, 'blue');
+            reload();
+            setOpen(false);
+            setPick(null);
+            return;
+          }
           toast(data.error, 'red');
         } else {
-          toast('Probation review submitted — routed to the approval chain');
+          // BUG_490/494 — the POST records the tier-1 decision when the submitter
+          // may act, so the message says where the review stands now.
+          toast(data.message || 'Probation review submitted — routed to the approval chain', 'blue');
           setOpen(false);
           setPick(null);
           reload();
@@ -395,7 +520,7 @@ export default function ProbationPage() {
     <div className="content-in">
       <PageHeader icon="clock" title="Probation"
         sub="Track probation periods, run evaluations, confirm or extend employees"
-        actions={<Btn icon="settings" onClick={() => toast('Open probation policy')}>Probation Policy</Btn>} />
+        actions={<Btn icon="settings" onClick={() => router.push('/employees/configuration')}>Probation & Notice Settings</Btn>} />
       <div className="stats4">
         <Stat label="On Probation" value={counts.all} />
         <Stat label={`Due in ${reminderDays} days`} value={counts.due} tone="amber" />
@@ -432,12 +557,33 @@ export default function ProbationPage() {
                   ? <span className="txt-red strong">{daysLabel(r.days)}</span>
                   : <span className={r.days <= reminderDays ? 'txt-red strong' : ''}>{r.days}</span> },
               { k: 's', h: 'Status', r: (r: any) => r.s === 'Overdue' ? <Badge tone="red">Overdue</Badge> : <Status s={r.s} /> },
+              { k: 'stg', h: 'Stage', r: (r: any) => (
+                <div style={{ lineHeight: 1.3 }}>
+                  <div className={r.escalated ? 'strong' : ''} style={{ fontSize: 12 }}>{r.stageLabel}{r.tierTotal > 1 && r.active ? ` (${r.tierIndex}/${r.tierTotal})` : ''}</div>
+                  {r.escalated && <div className="xs" style={{ color: '#b91c1c' }}>Escalated per "{cfg?.noAction || 'Escalate to HR head'}"</div>}
+                </div>
+              ) },
+              // BUG_494 — actions follow the configured chain: only the CURRENT
+              // tier's approvers (or override admins) get Confirm / Extend /
+              // Resolve; everyone else sees who acts next. BUG_494 — no Extend
+              // once the extension limit is used. BUG_490 — Archive for stuck
+              // reviews (HR/Admin).
               { k: 'act', h: '', align: 'right', r: (r: any) => (
                 <div className="row g6" onClick={(e: any) => e.stopPropagation()}>
-                  {isHrAdmin && r.active && <Btn small disabled={actionLoading} onClick={() => archiveReview(r)}>Archive</Btn>}
-                  <Btn small disabled={actionLoading} onClick={() => openEvaluation(r, 'Extend Probation')}>Extend</Btn>
-                  <Btn small variant="primary" icon="check" disabled={actionLoading}
-                    onClick={() => openEvaluation(r, r.active ? undefined : 'Confirm')}>{r.active ? 'Resolve' : 'Confirm'}</Btn>
+                  {isHrAdmin && r.active && r.st !== 'not_started' && <Btn small disabled={actionLoading} onClick={() => archiveReview(r)}>Archive</Btn>}
+                  {r.canAct && !r.extLimitReached && ['Pending', 'Overdue', 'Extended'].includes(r.s) && <Btn small disabled={actionLoading} onClick={() => openEvaluation(r, 'Extend Probation')}>Extend</Btn>}
+                  {r.canAct && (() => {
+                    // A review that already carries a tier decision is "resolved"
+                    // (the stored recommendation is loaded); a fresh evaluation is
+                    // "confirmed" from the form.
+                    const inChain = r.active && r.st !== 'not_started' && (r.raw?.tierDecisions?.length > 0 || r.raw?.hrActionDate);
+                    return (
+                      <Btn small variant="primary" icon="check" disabled={actionLoading}
+                        onClick={() => openEvaluation(r, inChain ? undefined : 'Confirm')}>
+                        {inChain ? 'Resolve' : 'Confirm'}
+                      </Btn>
+                    );
+                  })()}
                 </div>
               )},
             ]} rows={visible} onRow={(r: any) => openEvaluation(r)} />
@@ -457,6 +603,22 @@ export default function ProbationPage() {
                   <b>Active review loaded</b> — status <b>{reviewMeta.status}</b>, created {fmtDate(reviewMeta.createdAt)}. Submitting routes this existing review through the approval workflow; no duplicate review is created.
                 </div>
               )}
+              {/* BUG_494 — the configured confirmation chain (Configuration & Settings →
+                  "Confirmation approval by") with the tier that acts now; the review form is
+                  mandatory when the setting is on. */}
+              <div style={{ border: '1px solid var(--bd)', background: '#f6faf8', borderRadius: 10, padding: '9px 12px', fontSize: 12.5, marginBottom: 12 }}>
+                <div className="row g8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span className="muted">Approval chain:</span>
+                  <b>{cfg?.approvalChain || cfg?.confirmBy || (cfg ? 'Not configured' : 'Loading configuration…')}</b>
+                  {pick?.stageLabel && <span className="muted">· now: <span style={{ color: '#15803d' }}>{pick.stageLabel}</span></span>}
+                </div>
+                <div className="muted xs" style={{ marginTop: 4 }}>
+                  {cfg?.reviewFormRequired !== false ? 'Ratings for all 7 criteria are required before a decision. ' : 'Ratings are optional (review form not required). '}
+                  {cfg?.confirmationMode === 'manual' ? 'Confirmation date is entered manually. ' : 'Confirmation date is system-derived from the probation period. '}
+                  {cfg?.autoLetter !== false ? 'Confirmation letter is generated and emailed on final approval.' : 'Confirmation letter is issued manually (auto letter off).'}
+                  {pick && !pick.canAct && <div style={{ color: '#92620a', marginTop: 4 }}>You are not an approver for the current level — the evaluation is read-only for you.</div>}
+                </div>
+              </div>
               {mode === 'patch' ? (
                 <Grid cols={3}>
                   <Field label="Probation Start"><Input value={fmtDate(probStart)} readOnly className="inp ro" /></Field>
@@ -494,10 +656,11 @@ export default function ProbationPage() {
                 ))}
               </Section>
               <Section title="Recommendation"><Grid cols={2}>
-                <Field label="Outcome" req span={2}>
+                <Field label="Outcome" req span={2} hint={pick?.extLimitReached ? `Extension limit reached (${cfg?.maxExtensions || '1'} allowed of ${cfg?.extDuration || '3 months'}) — confirm or terminate` : undefined}>
                   <div className="radios">
                     {['Confirm', 'Extend Probation', 'Terminate'].map(o => (
-                      <span key={o} className={`rad ${outcome === o ? 'on' : ''}`} onClick={() => editable && setOutcome(o)}><i />{o}</span>
+                      <span key={o} className={`rad ${outcome === o ? 'on' : ''}`} style={o === 'Extend Probation' && pick?.extLimitReached ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
+                        onClick={() => { if (editable && !(o === 'Extend Probation' && pick?.extLimitReached)) setOutcome(o); }}><i />{o}</span>
                     ))}
                   </div>
                 </Field>
@@ -519,10 +682,10 @@ export default function ProbationPage() {
               <div className="ffoot">
                 <span className="muted xs">
                   {mode === 'patch'
-                    ? (outcome === 'Confirm' ? 'Routes through the configured approval chain · letter generated on final approval'
+                    ? (outcome === 'Confirm' ? `Routes through: ${cfg?.approvalChain || 'the configured approval chain'}${cfg?.autoLetter !== false ? ' · letter generated on final approval' : ''}`
                       : outcome === 'Extend Probation' ? `Extension request via the approval workflow (max ${cfg?.maxExtensions || '1'} extension(s), ${cfg?.extDuration || '3 months'} each)`
                         : 'Routes to Termination after approval')
-                    : (outcome === 'Confirm' ? 'Creates the probation review and routes it for approval' : outcome === 'Extend Probation' ? 'Creates the probation review with an extension recommendation' : 'Creates the probation review with a termination recommendation')}
+                    : (outcome === 'Confirm' ? `Creates the review and routes it through: ${cfg?.approvalChain || 'the configured approval chain'}` : outcome === 'Extend Probation' ? 'Creates the probation review with an extension recommendation' : 'Creates the probation review with a termination recommendation')}
                 </span>
                 <div className="row g8">
                   <Btn onClick={() => setOpen(false)}>Cancel</Btn>
