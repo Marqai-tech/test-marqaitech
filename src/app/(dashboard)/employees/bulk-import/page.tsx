@@ -36,12 +36,25 @@ interface SchemaSection { title: string; fields: SchemaField[]; }
 
 interface SchemaCounts { fields: number; sections: number; mandatory: number; conditional: number; }
 
+/** BUG_399 — Employee Settings flags the import acts on (Bulk Operations + Employee Code) */
+interface SchemaSettings {
+  autoCodes: boolean;
+  autoInvite: boolean;
+  validateFirst: boolean;
+  importEnabled: boolean;
+  importMaxRows: number;
+  updateEnabled: boolean;
+  updateMaxRows: number;
+  manualIds: boolean;
+}
+
 interface ImportSchema {
   version: number;
   sections: SchemaSection[];
   counts: SchemaCounts;
   hrCounts?: SchemaCounts;
   masters?: Record<string, string[]>;
+  settings?: SchemaSettings;
 }
 
 interface Issue {
@@ -281,6 +294,9 @@ export default function BulkImportPage() {
 
   // mapping
   const [mappings, setMappings] = useState<ColMapping[]>([]);
+  // BUG_393 — file columns that match no HR import field are auto-skipped and
+  // listed apart (collapsed) so the Map Fields table lists HR fields only
+  const [showSkipped, setShowSkipped] = useState(false);
 
   // validate
   const [validating, setValidating] = useState(false);
@@ -343,8 +359,12 @@ export default function BulkImportPage() {
     () => (validateResult ? validateResult.results.filter((r) => (r.issues || []).some((i) => i.sev === 'Error')).length : 0),
     [validateResult],
   );
+  // BUG_399 — Employee Settings → Bulk Operations → "Validate all rows before
+  // committing" ON: no partial import — every row must pass before anything is saved
+  const partialAllowed = schema?.settings?.validateFirst !== true;
+  // rows that will really be sent (valid-rows-only → rows without errors)
   const importableCount = validateResult
-    ? (validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
+    ? (partialAllowed && validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
     : 0;
 
   // ── Data loaders ──
@@ -526,16 +546,20 @@ export default function BulkImportPage() {
 
   const downloadValidationReport = () => {
     if (!validateResult) return;
+    // BUG_398 — the report always downloads: rows with issues one line each
+    // (row number + reason + fix), else a single "all rows passed" line
     const rows = validateResult.results
       .flatMap((r) => (r.issues || []).map((i) => [r.row, r.employeeId || r.employeeIdPreview || '', r.name || '', i.field || '', i.value || '', i.sev || '', i.error || '', i.fix || i.expected || '']));
-    if (!rows.length) { toast('No issues to report — every row passed validation', 'green'); return; }
+    const reportRows: unknown[][] = rows.length
+      ? rows
+      : [['', '', '', '', '', 'Info', `All ${validateResult.results.length} row${validateResult.results.length === 1 ? '' : 's'} passed validation — no issues found`, 'Ready to import']];
     const wb = xlsx.utils.book_new();
-    const ws = buildReportSheet(rows);
+    const ws = buildReportSheet(reportRows);
     ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 20 }, { wch: 10 }, { wch: 48 }, { wch: 48 }];
     xlsx.utils.book_append_sheet(wb, ws, 'Validation Report');
     const out = xlsx.write(wb, { type: 'array', bookType: 'xlsx' });
     saveBlob(new Blob([out], { type: XLSX_MIME }), 'Employee_Import_Validation_Report.xlsx');
-    toast(`Validation report downloaded — ${rows.length} issue${rows.length === 1 ? '' : 's'}`);
+    toast(rows.length ? `Validation report downloaded — ${rows.length} issue${rows.length === 1 ? '' : 's'}` : `Validation report downloaded — all ${validateResult.results.length} rows passed`);
   };
 
   // BUG_398/511 — failed rows of a finished import, downloadable from the
@@ -556,10 +580,13 @@ export default function BulkImportPage() {
 
   const runImport = async () => {
     if (!validateResult || !file) return;
-    const selected = validOnly
+    // BUG_399 — validate-first (Employee Settings) means only a complete,
+    // error-free file is imported; otherwise HR's "valid rows only" choice
+    const rowsOnly = validOnly || !partialAllowed;
+    const selected = rowsOnly
       ? validateResult.results.filter((r) => !(r.issues || []).some((i) => i.sev === 'Error')).map((r) => r.row)
       : null;
-    if (validOnly && (!selected || selected.length === 0)) { toast('No error-free rows to import', 'red'); return; }
+    if (rowsOnly && (!selected || selected.length === 0)) { toast('No error-free rows to import', 'red'); return; }
     setImporting(true);
     try {
       const res = await fetch(apiUrl('/api/import/bulk'), {
@@ -585,7 +612,8 @@ export default function BulkImportPage() {
   const canProceed = (s: number): boolean => {
     if (s === 0) return !!file;
     if (s === 1) return mappedCount > 0 && records.length > 0;
-    if (s === 2) return !!validateResult && importableCount > 0;
+    // BUG_399 — with validate-first ON, rows with errors block the Import step
+    if (s === 2) return !!validateResult && importableCount > 0 && (partialAllowed || errorRowCount === 0);
     return true;
   };
 
@@ -736,14 +764,36 @@ export default function BulkImportPage() {
         </Field>
         {/* BUG_512 — the Legal Entity selector is removed: every row is imported
             into the default company resolved on the server. */}
-        {/* BUG_395/396 — blank OR "Auto" in the file auto-generates the next ID from
-            the Employee Settings series; in Update mode the column is the match key */}
+        {/* BUG_395/396/399 — blank OR "Auto" in the file auto-generates the next ID
+            from the Employee Settings series (while Bulk Operations → "Auto-generate
+            employee codes" is ON); in Update mode the column is the match key */}
         <Field label="Employee ID" hint={mode === 'update'
           ? 'The Employee ID column matches the records to update — use the IDs from the downloaded file'
-          : 'Leave Employee ID blank (or type Auto) in the file to auto-generate the next ID from the Employee ID series in Employee Settings'}>
-          <div className="locked"><Icon name="lock" size={13} /><span>{mode === 'update' ? 'Match by Employee ID' : 'Auto-generate from series'}</span></div>
+          : schema?.settings?.autoCodes === false
+            ? 'REQUIRED in every row — "Auto-generate employee codes for blank rows" is OFF in Employee Settings → Bulk Operations'
+            : schema?.settings?.manualIds === false
+              ? 'Leave Employee ID blank in the file — the next ID from the Employee Settings series is assigned. Manual IDs are disabled in Employee Settings → Employee Code'
+              : 'Leave Employee ID blank (or type Auto) in the file to auto-generate the next ID from the Employee ID series in Employee Settings'}>
+          <div className="locked"><Icon name="lock" size={13} /><span>{mode === 'update' ? 'Match by Employee ID' : schema?.settings?.autoCodes === false ? 'Manual IDs only (settings)' : 'Auto-generate from series'}</span></div>
         </Field>
       </Grid>
+      {/* BUG_399 — Employee Settings → Bulk Operations card for the selected mode */}
+      {schema?.settings && mode === 'new' && !schema.settings.importEnabled && (
+        <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
+          Bulk import is disabled in Employee Settings → Bulk Operations (Import card). Enable it to run an import.
+        </div>
+      )}
+      {schema?.settings && mode === 'update' && !schema.settings.updateEnabled && (
+        <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
+          Bulk update is disabled in Employee Settings → Bulk Operations (Update card). Enable it to update employees from a file.
+        </div>
+      )}
+      {schema?.settings && ((mode === 'new' && schema.settings.importMaxRows > 0 && file && file.rowCount > schema.settings.importMaxRows)
+        || (mode === 'update' && schema.settings.updateMaxRows > 0 && file && file.rowCount > schema.settings.updateMaxRows)) && (
+        <div style={{ border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
+          Employee Settings → Bulk Operations limits this {mode === 'new' ? 'import' : 'update'} to {mode === 'new' ? schema.settings.importMaxRows : schema.settings.updateMaxRows} rows per file — the file has {file.rowCount}.
+        </div>
+      )}
       <div className="mt16">
         <input
           ref={fileInputRef}
@@ -786,6 +836,17 @@ export default function BulkImportPage() {
     </>
   );
 
+  // BUG_393 — only HR import fields are listed: file columns that match no HR
+  // field (employee-owned / removed columns such as UPI ID, Nominees, Statutory,
+  // Health, Driving Licence, Domicile…) are auto-skipped and counted apart, so a
+  // legacy 118-column file still maps in one screen. HR can expand the skipped
+  // list to map a column the matcher missed.
+  // Auto-unmatched columns ('unmatched') go to the skipped list; a column HR
+  // deliberately set to "-- Skip column --" stays visible with its Skipped badge.
+  const activeMappings = mappings.filter((m) => m.key || m.status === 'attention' || m.status === 'skipped');
+  const skippedMappings = mappings.filter((m) => !m.key && m.status === 'unmatched');
+  const listedMappings = showSkipped ? mappings : activeMappings;
+
   const renderStep2 = () => (
     <>
       <div className="row jb mb12">
@@ -802,7 +863,7 @@ export default function BulkImportPage() {
           <table className="diff">
             <thead><tr><th>File Column</th><th style={{ width: 180 }}>Sample</th><th style={{ width: 280 }}>HRMS Field</th><th style={{ width: 110 }} /></tr></thead>
             <tbody>
-              {mappings.map((m) => (
+              {listedMappings.map((m) => (
                 <Fragment key={m.col}>
                   <tr>
                     <td className="mono">{m.header}</td>
@@ -823,7 +884,12 @@ export default function BulkImportPage() {
         </div>
       )}
       <div className="mt16">
-        <span className="sm"><b>{mappedCount}</b> of <b>{mappings.length}</b> columns mapped</span>
+        <span className="sm"><b>{mappedCount}</b> HR column{mappedCount === 1 ? '' : 's'} mapped{skippedMappings.length > 0 && (
+          <>
+            {' · '}<b>{skippedMappings.length}</b> file column{skippedMappings.length === 1 ? '' : 's'} not imported (no matching HR field)
+            {' '}<Btn small variant="ghost" icon={showSkipped ? 'down' : 'right'} onClick={() => setShowSkipped((v) => !v)}>{showSkipped ? 'Hide skipped columns' : 'Review skipped columns'}</Btn>
+          </>
+        )}</span>
       </div>
       {unmappedReq.length > 0 && (
         <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12 }}>
@@ -889,15 +955,23 @@ export default function BulkImportPage() {
             </div>
           </div>
         )}
-        <div className="row g8 mt16" style={{ flexWrap: 'wrap' }}>
+        <div className="row g8 mt16" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
           <Btn icon="download" onClick={downloadValidationReport} disabled={!validateResult}>Download Validation Report</Btn>
-          <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
+          {/* BUG_398/399 — partial import ("valid rows only") follows Employee
+              Settings → Bulk Operations → "Validate all rows before committing" */}
+          {partialAllowed
+            ? <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
+            : (
+              <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '8px 12px', fontSize: 12 }}>
+                <b>Validate-first is ON</b> in Employee Settings → Bulk Operations: every row must pass before anything is saved (no partial import).{errorRowCount > 0 ? ` Fix the ${errorRowCount} row${errorRowCount === 1 ? '' : 's'} with errors to continue.` : ''}
+              </div>
+            )}
         </div>
         {validateResult && (
           <div className="muted xs mt16">
-            {validOnly
-              ? `${importableCount} of ${validateResult.results.length} rows will be imported (rows with errors are skipped — partial import).`
-              : `All ${validateResult.results.length} rows will be attempted — rows with errors will be reported in Import History.`}
+            {partialAllowed && validOnly
+              ? `${importableCount} of ${validateResult.results.length} rows will be imported (rows with errors are skipped — partial import). Fix the skipped rows with the Download Validation Report button and re-upload them.`
+              : `All ${validateResult.results.length} rows will be attempted — rows with errors are reported in Import History${partialAllowed ? '' : ' (validate-first is ON in Employee Settings)'}.`}
           </div>
         )}
       </>
@@ -925,7 +999,7 @@ export default function BulkImportPage() {
                 {mode === 'new'
                   ? 'Employee IDs: blank or "Auto" cells are filled from the Employee Settings series (previewed in Validate). Invitations: a login account (personal email, Employee Role column) is created for every new row and the invitation email — onboarding link + temporary password per Employee Settings → Invite — follows the choice below. With "records only", no email is sent and the generated credentials are listed for hand-over.'
                   : 'Employees are matched by Employee ID; only the columns you changed are applied and audit-logged with the batch ID. Unchanged rows are reported as unchanged.'}
-                {' '}{validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
+                {' '}{(validOnly || !partialAllowed) ? (partialAllowed ? 'Rows with errors are skipped (partial import).' : 'Employee Settings → Bulk Operations has "Validate all rows before committing" ON: every row passed and will be imported.') : 'Rows with errors will be reported in Import History.'}
               </div>
               {mode === 'new' && previewRows.length > 0 && (
                 <div className="muted xs" style={{ marginTop: 6 }}>
