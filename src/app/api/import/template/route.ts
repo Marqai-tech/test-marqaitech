@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
+import { getDb } from '@/lib/tenant-db';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { DEFAULT_MASTERS, hrFields, type ImportField } from '@/lib/import-schema';
 
 function corsHeaders() {
@@ -92,50 +94,126 @@ const TYPE_LABEL: Record<ImportField['type'], string> = {
 };
 
 // Demo values for the few lookup columns whose masters live in the DB (they
-// cannot be listed statically). Everything else uses field.example or the
-// first value of the static DEFAULT_MASTERS list.
+// cannot be listed statically): the fallback when the request has no token or
+// the tenant has no such record yet.
 const DEMO_LOOKUPS: Record<string, string> = {
   departments: 'Engineering',
   designations: 'Software Engineer',
+  branches: 'Head Office',
 };
 
-/** Row 1 — filled with valid values; Employee ID blank (auto-generated). */
-function sampleRow1(fields: ImportField[]): string[] {
-  return fields.map((f) => {
-    if (f.key === 'employeeId') return ''; // demonstrate auto-generation from the Employee ID series
-    if (f.example) return f.example;
-    if (f.type === 'select' && f.src) {
-      const staticList = DEFAULT_MASTERS[f.src];
-      if (staticList?.length) return staticList[0];
-      if (DEMO_LOOKUPS[f.src]) return DEMO_LOOKUPS[f.src];
-    }
-    return '';
-  });
+interface LiveLookups {
+  department?: string;
+  designation?: string;
+  branch?: string;
+  manager?: string;
+  subType?: string;
+  grade?: string;
 }
 
-/** Row 2 — partial row with an explicit Employee ID. */
-const SAMPLE_ROW_2_KEYS: Record<string, string> = {
-  employeeId: 'MARQ-001',
-  firstName: 'Aarav',
-  lastName: 'Sharma',
-  personalEmail: 'aarav.sharma@gmail.com',
-  officialEmail: 'aarav.s@marqaitech.com',
-  doj: '2027-02-01',
-  employmentType: 'Full-time',
-  department: 'Engineering',
-  designation: 'Software Engineer',
-};
-
-function sampleRow2(fields: ImportField[]): string[] {
-  return fields.map((f) => SAMPLE_ROW_2_KEYS[f.key] || '');
+/**
+ * BUG_391 — the sample rows' lookup columns must be VALID in the tenant, so
+ * the workbook reads the first live Department / Designation / Branch /
+ * employee (reporting manager) / sub type / grade for the caller's tenant.
+ * Best-effort: without a token, or on any DB failure, the static DEMO_LOOKUPS
+ * are used.
+ */
+async function liveLookups(req: NextRequest): Promise<LiveLookups> {
+  const out: LiveLookups = {};
+  try {
+    const token = getTokenFromHeaders(req);
+    if (!token) return out;
+    const decoded = await verifyToken(token);
+    const tenantId = decoded?.tenantId as string | undefined;
+    if (!tenantId) return out;
+    const db = await getDb(req);
+    const TENANT_COMPANY = { company: { companyGroup: { tenantId } } };
+    const dept = await db.department.findFirst({ where: { ...TENANT_COMPANY, status: 'active' }, select: { id: true, name: true }, orderBy: { name: 'asc' } }).catch(() => null);
+    const [desig, branch, mgr, subType, grade] = await Promise.all([
+      // the designation must sit UNDER the chosen department, else the sample
+      // row would fail the Designation → Department relationship check
+      db.designation.findFirst({
+        where: { ...TENANT_COMPANY, status: 'active', ...(dept?.id ? { departmentId: dept.id } : {}) },
+        select: { title: true }, orderBy: { title: 'asc' },
+      }).catch(() => null),
+      db.branch.findFirst({ where: { ...TENANT_COMPANY, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' } }).catch(() => null),
+      db.employee.findFirst({ select: { firstName: true, lastName: true, employeeId: true }, orderBy: { firstName: 'asc' } }).catch(() => null),
+      db.employeeMasterItem.findFirst({ where: { type: 'employee_sub_type', status: 'active' }, select: { name: true }, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }).catch(() => null),
+      db.employeeMasterItem.findFirst({ where: { type: 'grade', status: 'active' }, select: { name: true }, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }).catch(() => null),
+    ]);
+    if (dept?.name) out.department = dept.name;
+    if (desig?.title) out.designation = desig.title;
+    if (branch?.name) out.branch = branch.name;
+    if (mgr) out.manager = `${mgr.firstName} ${mgr.lastName} (${mgr.employeeId})`;
+    if (subType?.name) out.subType = subType.name;
+    if (grade?.name) out.grade = grade.name;
+  } catch {
+    /* static demo values stand */
+  }
+  return out;
 }
 
-function employeesWorkbook(sample: boolean): NextResponse {
+/**
+ * Row 1 (BUG_391) — a complete, valid new joiner with the Employee ID blank
+ * (auto-generated from the Employee Settings series — BUG_395/396). Only HR
+ * fields are filled; employee-owned details are left for onboarding.
+ */
+function sampleRow1(fields: ImportField[], live: LiveLookups): string[] {
+  const values: Record<string, string> = {
+    salutation: 'Ms.',
+    firstName: 'Sneha',
+    lastName: 'Reddy',
+    employeeType: 'Full-time',
+    personalEmail: 'sneha.reddy@gmail.com',
+    mobile: '9876543210',
+    doj: '2027-01-05',
+    employeeSubtype: live.subType || 'Permanent',
+    department: live.department || DEMO_LOOKUPS.departments,
+    designation: live.designation || DEMO_LOOKUPS.designations,
+    // Grade is optional — only filled when the tenant really has a grade master
+    grade: live.grade || '',
+    reportingManager: live.manager || 'Rohan Kulkarni (MARQ-001)',
+    workLocation: live.branch || DEMO_LOOKUPS.branches,
+    workMode: 'Office',
+    officialEmail: 'sneha.r@marqaitech.com',
+  };
+  return fields.map((f) => (f.key === 'employeeId' ? '' : values[f.key] ?? ''));
+}
+
+/**
+ * Row 2 (BUG_391) — a second valid joiner with the Employee ID blank as well
+ * (a typed sample ID could collide with a real employee; the Instructions
+ * sheet explains manual IDs).
+ */
+function sampleRow2(fields: ImportField[], live: LiveLookups): string[] {
+  const values: Record<string, string> = {
+    salutation: 'Mr.',
+    firstName: 'Aarav',
+    lastName: 'Sharma',
+    employeeType: 'Full-time',
+    personalEmail: 'aarav.sharma@gmail.com',
+    mobile: '9876501234',
+    doj: '2027-02-01',
+    employeeSubtype: live.subType || 'Permanent',
+    department: live.department || DEMO_LOOKUPS.departments,
+    designation: live.designation || DEMO_LOOKUPS.designations,
+    reportingManager: live.manager || 'Rohan Kulkarni (MARQ-001)',
+    workLocation: live.branch || DEMO_LOOKUPS.branches,
+    workMode: 'Hybrid',
+  };
+  return fields.map((f) => (f.key === 'employeeId' ? '' : values[f.key] ?? ''));
+}
+
+function employeesWorkbook(sample: boolean, live: LiveLookups): NextResponse {
   const fields = hrFields(); // HR-owned fields only (BUG_390–399)
 
   // ── Sheet 1: Employee Import Template ──
+  // BUG_391 — the sample file carries the two complete example rows; the plain
+  // template ships the header row only (nothing to delete before filling).
   const headers = fields.map((f) => (f.req ? `${f.label} *` : f.label));
-  const ws1 = xlsx.utils.aoa_to_sheet([headers, sampleRow1(fields), sampleRow2(fields)]);
+  const ws1 = sample
+    ? xlsx.utils.aoa_to_sheet([headers, sampleRow1(fields, live), sampleRow2(fields, live)])
+    : xlsx.utils.aoa_to_sheet([headers]);
   ws1['!cols'] = fields.map((f) => ({ wch: Math.max(f.label.length + 4, 14) }));
   const wb = xlsx.utils.book_new();
   xlsx.utils.book_append_sheet(wb, ws1, 'Employee Import Template');
@@ -144,12 +222,13 @@ function employeesWorkbook(sample: boolean): NextResponse {
   const instr: unknown[][] = [
     ['EMPLOYEE BULK IMPORT — INSTRUCTIONS'],
     [''],
-    ['Required columns must have a value in every row.'],
-    ['Dates: YYYY-MM-DD'],
-    ['Leave Employee ID blank to auto-generate the next ID from the Employee ID series configured in Employee Settings'],
-    ['Employee-owned details (DOB, address, bank, ID proofs, experience...) are filled by the employee in onboarding and are intentionally excluded'],
-    ['Rows with errors can be downloaded as a validation report and valid rows imported'],
-    ['Lookup columns (Department, Designation, Reporting Manager...) must match existing records in the system.'],
+    ['Columns marked * are required in every row (Add New Employees). Blank cells keep the current value in Update Existing Employees.'],
+    ['Dates: DD-MM-YYYY or YYYY-MM-DD'],
+    ['Employee ID: leave it blank (or type Auto) to auto-generate the next ID from the Employee ID series in Employee Settings; type an ID only when it follows the configured format. It is required for Update Existing Employees — employees are matched by it.'],
+    ['Employee-owned details (DOB, address, bank, ID proofs, PAN/Aadhaar, emergency contact, experience...) are filled by the employee in onboarding and are intentionally excluded.'],
+    ['Official Email is optional — the personal email is used as the login when it is blank.'],
+    ['Rows with errors can be downloaded as a validation report and the valid rows imported (partial import).'],
+    ['Lookup columns (Department, Designation, Branch, Reporting Manager, Employee Role...) must match existing records in the system.'],
     [''],
     ['Column', 'Required', 'Type', 'Description', 'Example'],
     ...fields.map((f) => [
@@ -201,7 +280,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (templateModule === 'employees') {
-      return employeesWorkbook(searchParams.get('sample') === '1');
+      const wantSample = searchParams.get('sample') === '1';
+      // BUG_391 — only the sample needs the live lookup values
+      const live = wantSample ? await liveLookups(req) : {};
+      return employeesWorkbook(wantSample, live);
     }
 
     const columns = MODULE_TEMPLATES[templateModule];
