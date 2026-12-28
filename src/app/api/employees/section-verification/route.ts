@@ -441,7 +441,7 @@ export async function GET(request: Request) {
     const db = await getDb(request);
     await ensureSchemaSynced();
 
-    const [sections, history, employee, requiredSectionKeys, activationPending] = await Promise.all([
+    const [sections, history, employee, requiredSectionKeys, activationPending, auditTrail] = await Promise.all([
       db.employeeProfileSection.findMany({
         where: { employeeId },
         orderBy: { sectionKey: 'asc' },
@@ -451,15 +451,58 @@ export async function GET(request: Request) {
         orderBy: { createdAt: 'desc' },
         take: 100,
       }),
+      // BUG_473 — the Employee Summary card needs what HR entered at Add
+      // Employee: Designation has NO `name` column (only `title`), so the
+      // select must use `title` or Prisma rejects the whole query.
       db.employee.findUnique({
         where: { id: employeeId },
-        select: { id: true, employeeId: true, firstName: true, lastName: true, lifecycleStatus: true },
+        select: {
+          id: true,
+          employeeId: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          personalEmail: true,
+          phone: true,
+          dateOfJoining: true,
+          credentialsInvitedAt: true,
+          activatedAt: true,
+          onboardingCompletedAt: true,
+          lifecycleStatus: true,
+          hrApproved: true,
+          department: { select: { name: true } },
+          designation: { select: { title: true } },
+          reportingManager: { select: { id: true, firstName: true, lastName: true, email: true } },
+        },
       }),
       // BUG_422/454 — the same server-side gate PATCH /onboarding-tracker
       // enforces, so the tracker's "Approve & Activate" button state and the
       // API can never disagree.
       requiredSectionKeysForTenant(db, auth.tenantId),
       pendingActivationSections(db, employeeId, auth.tenantId),
+      // BUG_421 — field-level audit trail (old → new value, who, when) for
+      // remarks / edits made AFTER approval — profile changes, verification
+      // decisions and document statuses all land in AuditLog.
+      db.auditLog.findMany({
+        where: { targetEmployeeId: employeeId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        select: {
+          id: true,
+          action: true,
+          module: true,
+          details: true,
+          section: true,
+          fieldName: true,
+          oldValue: true,
+          newValue: true,
+          reason: true,
+          approvalStatus: true,
+          createdAt: true,
+          userId: true,
+          user: { select: { name: true, email: true } },
+        },
+      }),
     ]);
 
     return NextResponse.json({
@@ -472,6 +515,7 @@ export async function GET(request: Request) {
       history,
       requiredSectionKeys,
       activationPending,
+      auditTrail,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
