@@ -371,13 +371,17 @@ export async function POST(request: Request) {
         ? 'EXIT accepted — visitor selfie matches the entry selfie'
         : 'IN scan accepted — pass complete',
       out: entrySelfieToStore && result.purpose === 'short_permission'
-        ? 'OUT accepted — selfie stored as the first-punch reference (no enrolled face) — the IN punch must be the same person'
-        : 'OUT scan accepted — scan the same pass on return (IN)',
-      in: result.purpose === 'short_permission' && selfiePath === 'enrollment'
-        ? 'IN accepted — selfie verified against the enrolled face — pass complete'
-        : result.purpose === 'short_permission' && selfiePath === 'verify_first_punch'
-          ? 'IN accepted — selfie matches the first-punch selfie — pass complete'
-          : 'IN scan accepted — pass complete',
+        ? 'OUT accepted — selfie stored as the first-punch reference (no enrolled face) — every later punch must be the same person'
+        : remaining <= 0
+          ? 'OUT accepted — pass complete: all punches used, the QR is now closed'
+          : 'OUT scan accepted — scan the same pass on return (IN)',
+      in: remaining <= 0
+        ? 'IN accepted — pass complete: all punches used, the QR is now closed'
+        : result.purpose === 'short_permission' && selfiePath === 'enrollment'
+          ? 'IN accepted — selfie verified against the enrolled face'
+          : result.purpose === 'short_permission' && selfiePath === 'verify_first_punch'
+            ? 'IN accepted — selfie matches the first-punch selfie'
+            : 'IN scan accepted',
       single: 'Pass accepted — single use consumed',
     };
     return ok({
