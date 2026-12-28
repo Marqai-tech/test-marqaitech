@@ -17,7 +17,7 @@
  * super_admin / tenant_admin / ceo are an override audience — they keep full
  * visibility and can always decide (matches the probation engine's isMDAdmin).
  */
-import { resolveTierApprovers, WORKFLOW_SEEDS, type WorkflowTier } from '@/lib/approverResolve';
+import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 
 export interface ApprovalWorkflowMeta {
   type: string;
@@ -68,7 +68,7 @@ export async function loadActiveWorkflowTiers(
 ): Promise<WorkflowTier[] | null> {
   if (!tenantId) return null;
   try {
-    const cfg = await (db as DbLike['employeeWorkflowConfig'] & Record<string, unknown>).employeeWorkflowConfig?.findFirst?.({
+    const cfg = await db.employeeWorkflowConfig?.findFirst?.({
       where: { tenantId, workflowType, isActive: true },
       orderBy: { updatedAt: 'desc' },
     });
@@ -81,17 +81,12 @@ export async function loadActiveWorkflowTiers(
   }
 }
 
-/**
- * Effective tier list for SCOPE purposes. When HR has not configured the type
- * yet the runtime engines fall back to the seeds (probation/update_profile) or
- * the HR chain, so the page access must mirror that — otherwise approvers lose
- * My Approvals until HR configures every workflow.
- */
-function effectiveScopeTiers(workflowType: string): WorkflowTier[] {
-  return (
-    WORKFLOW_SEEDS[workflowType] || [{ approverType: 'hr_admin', approverName: 'HR Admin' } as WorkflowTier]
-  );
-}
+// BUG_513 — scopes are config-driven only. Every process now refuses to start
+// when its workflow is not configured (or saved as Draft), so nobody can be
+// "assigned" to an unconfigured type: the earlier seed fallback (which mirrored
+// the retired hardcoded HR chain) granted My Approvals access and empty type
+// chips for workflows that could never produce a request. HR configures the
+// workflow first; assignment then follows automatically.
 
 function tierMatchesUser(tier: WorkflowTier, role: string, userId: string, employeeId: string | null): 'static' | 'manager' | null {
   switch (tier.approverType) {
@@ -132,7 +127,7 @@ export async function loadUserApprovalScopes(
 
   for (const meta of APPROVAL_WORKFLOW_TYPES) {
     const saved = await loadActiveWorkflowTiers(db, auth.tenantId, meta.type);
-    const tiers = saved || effectiveScopeTiers(meta.type);
+    const tiers: WorkflowTier[] = saved || [];
     for (const tier of tiers) {
       const match = tierMatchesUser(tier, auth.role, auth.userId, employeeId);
       if (match === 'static') staticTypes.add(meta.type);
