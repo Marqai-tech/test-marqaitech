@@ -10,16 +10,51 @@ import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import { buildExitChecklistFromConfig, clearanceStatusOf, matchStepOwnerUsers, parseExitChecklist } from '@/lib/notice-period';
 import type { ExitChecklistStep } from '@/lib/notice-period';
 import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
+/* BUG_310 — readable running request numbers (TERM-001 …) for legacy rows */
+import { nextRequestNumber } from '@/lib/request-numbering';
 
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers }); }
+
+/* BUG_313 — dd mmm yyyy date rendering for the employee-facing notice */
+function fmtDayNotice(d: unknown): string {
+  const dt = d ? new Date(d as string | Date) : null;
+  return dt && !isNaN(dt.getTime()) ? dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }) : 'TBD';
+}
+function truncForNotice(s: string | null | undefined, n: number): string {
+  const t = String(s || '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/* BUG_312 — schedule slow, best-effort work (notification fan-out / emails)
+   AFTER the response. The row update + status are committed before this runs;
+   on runtimes without after() the work runs inline but bounded (same as before). */
+async function runAfterResponse(fn: () => Promise<void>): Promise<void> {
+  try {
+    const mod = (await import('next/server')) as unknown as { after?: (cb: () => Promise<void>) => void };
+    if (typeof mod.after === 'function') { mod.after(async () => { try { await fn(); } catch { /* best-effort */ } }); return; }
+  } catch { /* fall through */ }
+  try { await fn(); } catch { /* best-effort */ }
+}
+
 export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const db = await getDb(request); const token = getTokenFromHeaders(request); if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers }); const decoded = await verifyToken(token); if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers });
   const lifecycle = await loadEmployeeSetting(db, request, 'employee_termination_config', { allowedRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], notificationRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], finalStatus: 'terminated', deactivateAccount: true }); const role = decoded.role as string;
   /* BUG_487 — make sure the new columns exist before any UPDATE touches them (ensureSchema lives in the collection route, not here) */
-  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
+  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
   const id = (await params).id; const body = await request.json(); const action = body.action; if (!['approve','reject','settlement','checklist'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, settlement, or checklist' }, { status: 400, headers });
-  const row = (await db.$queryRawUnsafe(`SELECT t.*,e."userId" AS "employeeUserId",u."email" AS "employeeEmail" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "User" u ON u."id"=e."userId" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0]; if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
+  const row = (await db.$queryRawUnsafe(`SELECT t.*,e."userId" AS "employeeUserId",u."email" AS "employeeEmail",e."firstName" AS "empFirstName",e."lastName" AS "empLastName",e."lifecycleStatus" AS "empLifecycleStatus" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "User" u ON u."id"=e."userId" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0]; if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
+  /* BUG_310 — legacy rows may still have a NULL requestNo; draw one now (the
+     UPDATE below guards against a concurrent draw) so every notification and
+     record shows TERM-nnn, never the raw id. */
+  let requestNo = String(row.requestNo || '');
+  if (!requestNo) {
+    try {
+      requestNo = await nextRequestNumber(db, (decoded as any).tenantId || null, 'termination');
+      await db.$executeRawUnsafe(`UPDATE "Termination" SET "requestNo"=$1 WHERE "id"=$2 AND "requestNo" IS NULL`, requestNo, id);
+    } catch { requestNo = String(row.requestNo || ''); }
+  }
+  if (!requestNo) requestNo = id; // last resort — the gate itself never leaks it into prose
   const userId = decoded.userId as string; const now = new Date(); const { sanitizeMultiLineText } = await import('@/lib/sanitize');
   /* BUG_487 — approver comments travel with every decision (approval history + audit), same as resignation */
   const comments = String(body.comments || '').trim() ? sanitizeMultiLineText(body.comments, 2000) : null;
@@ -39,7 +74,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     entry.done = done; entry.completedAt = done ? now.toISOString() : null; entry.completedBy = done ? userId : null;
     const clearance = clearanceStatusOf(checklist);
     await db.$executeRawUnsafe(`UPDATE "Termination" SET "exitChecklist"=$1::jsonb,"clearanceStatus"=$2,"updatedAt"=NOW() WHERE "id"=$3`, JSON.stringify(checklist), clearance, id);
-    try { await writeAuditLog(db, { userId, action: 'TERMINATION_CHECKLIST_UPDATE', module: 'employees', details: JSON.stringify({ terminationId: id, employeeId: row.employeeId, item, done, clearanceStatus: clearance, owner: entry.owner || null, isStepOwner }), targetEmployeeId: row.employeeId, fieldName: item, oldValue: String(row.clearanceStatus || ''), newValue: clearance, approvalStatus: row.status }); } catch {}
+    try { await writeAuditLog(db, { userId, action: 'TERMINATION_CHECKLIST_UPDATE', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, item, done, clearanceStatus: clearance, owner: entry.owner || null, isStepOwner }), targetEmployeeId: row.employeeId, fieldName: item, oldValue: String(row.clearanceStatus || ''), newValue: clearance, approvalStatus: row.status }); } catch {}
     return NextResponse.json({ success: true, action: 'checklist', item, done, exitChecklist: checklist, clearanceStatus: clearance }, { headers });
   }
   // ─── Dynamic approver gate (Employees > Approval Config) ───
@@ -53,8 +88,12 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   } else if (!(lifecycle.allowedRoles || ['super_admin', 'tenant_admin', 'ceo', 'admin']).includes(role)) {
     return NextResponse.json({ error: 'You are not authorized to decide termination requests' }, { status: 403, headers });
   }
-  const notifyDecision = async (title: string, message: string, type: 'info' | 'warning') => {
-    const tenantId = (decoded as any).tenantId;
+  const tenantId = (decoded as any).tenantId;
+  /* BUG_312 — the fan-out is unchanged, but callers now run it through
+     runAfterResponse() so the decide call returns as soon as the row is
+     committed. skipUserId lets the final approval send the EMPLOYEE their own
+     dedicated notice (BUG_313) instead of the generic admin message. */
+  const notifyDecision = async (title: string, message: string, type: 'info' | 'warning', skipUserId?: string | null) => {
     if (!tenantId) return;
     const roleUsers = await db.user.findMany({ where: { tenantId, role: { in: lifecycle.notificationRoles || ['super_admin', 'tenant_admin', 'admin'] }, status: 'active' }, select: { id: true, email: true } }).catch(() => [] as { id: string; email: string | null }[]);
     const recipientIds = new Set<string>([row.employeeUserId, row.submittedById, ...roleUsers.map((u: { id: string }) => u.id)].filter(Boolean) as string[]);
@@ -65,6 +104,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     if (row.employeeUserId && row.employeeEmail) emailMap.set(row.employeeUserId, row.employeeEmail);
     await Promise.all(
       [...recipientIds].map(async (recipientId) => {
+        if (skipUserId && recipientId === skipUserId) return; // dedicated notice below
         const notif = await createNotification({ tenantId, userId: recipientId, title, message, type, category: 'employee_lifecycle', link: '/employees/termination' }).catch(() => null);
         const email = emailMap.get(recipientId);
         if (notif?.id && email) {
@@ -76,8 +116,105 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       }),
     );
   };
-  if (action === 'reject') { const reason = sanitizeMultiLineText(body.rejectionReason, 2000); if (!reason) return NextResponse.json({ error: 'Rejection reason is required.' }, { status: 400, headers }); await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"='rejected',"rejectionReason"=$1,"approvedById"=$2,"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4 AND "status" IN ('pending','approved')`, reason, userId, JSON.stringify([{ action:'rejected', userId, at: now.toISOString(), reason }]), id); try { await db.auditLog.create({ data: { userId, action:'REJECT_TERMINATION_REQUEST', module:'employees', details:`Rejected termination ${id}: ${reason}` } }); } catch {} /* BUG_487 — structured audit with old/new status */ try { await writeAuditLog(db, { userId, action: 'termination_rejected', module: 'employees', details: JSON.stringify({ terminationId: id, employeeId: row.employeeId, reason }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'rejected', reason, approvalStatus: 'rejected' }); } catch {} await notifyDecision('Termination Request Rejected', `Termination request ${id} was rejected. Reason: ${reason}`, 'info'); return NextResponse.json({ success:true, status:'rejected' }, { headers }); }
-  if (action === 'settlement') { const settlementStatus = String(body.settlementStatus || ''); const allowed = ['pending_payroll_review','pending_approval','approved','processing','processed','returned_for_correction']; if (!allowed.includes(settlementStatus)) return NextResponse.json({ error: 'Invalid settlement status' }, { status: 400, headers }); await db.$executeRawUnsafe(`UPDATE "Termination" SET "settlementStatus"=$1,"settlementAmount"=$2,"settlementDeductions"=$3,"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$4::jsonb WHERE "id"=$5`, settlementStatus, body.settlementAmount ?? null, body.settlementDeductions ?? null, JSON.stringify([{ action:'settlement_'+settlementStatus, userId, at:now.toISOString() }]), id); try { await db.auditLog.create({ data:{ userId, action:'UPDATE_TERMINATION_SETTLEMENT', module:'employees', details:`Termination ${id} settlement moved to ${settlementStatus}` } }); } catch {} /* BUG_487 — structured audit with old/new settlement status */ try { await writeAuditLog(db, { userId, action: 'termination_settlement_updated', module: 'employees', details: JSON.stringify({ terminationId: id, employeeId: row.employeeId, settlementStatus }), targetEmployeeId: row.employeeId, oldValue: String(row.settlementStatus || ''), newValue: settlementStatus, approvalStatus: settlementStatus }); } catch {} return NextResponse.json({ success:true, settlementStatus }, { headers }); }
-  if (action === 'approve' && gate.configured && gate.tierIndex < gate.totalTiers && row.status === 'pending') { const effectiveNow = row.terminationDate && new Date(row.terminationDate) <= now; await db.$executeRawUnsafe(`UPDATE "Termination" SET "approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`, JSON.stringify([{ action:'approved', tier: gate.tierIndex, userId, at: now.toISOString(), effective: effectiveNow, comments }]), id); try { await db.auditLog.create({ data:{ userId, action:'APPROVE_TERMINATION_TIER', module:'employees', details:`Termination ${id} approved at level ${gate.tierIndex}/${gate.totalTiers}${comments ? ` — ${comments}` : ''}` } }); } catch {} const nextLabel = String(gate.tiers?.[gate.tierIndex]?.approverName || 'the next approver'); await notifyDecision('Termination approval required', `Termination request ${id} was approved at level ${gate.tierIndex} and is awaiting ${nextLabel}.`, 'warning'); return NextResponse.json({ success:true, status:'pending', finalized:false, message:`Approved — awaiting ${nextLabel} (level ${gate.tierIndex + 1})` }, { headers }); }
-  if (row.status !== 'pending') return NextResponse.json({ error: `This request is already ${row.status}.` }, { status: 409, headers }); const effective = row.terminationDate && new Date(row.terminationDate) <= now; const nextStatus = effective ? 'completed' : 'approved'; await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"=$1,"approvedById"=$2,"approvedAt"=NOW(),"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4`, nextStatus, userId, JSON.stringify([{ action:'approved', userId, at:now.toISOString(), effective, comments }]), id); if (effective) { await db.$executeRawUnsafe(`UPDATE "Employee" SET "status"=$1,"updatedAt"=NOW() WHERE "id"=$2`, lifecycle.finalStatus || 'terminated', row.employeeId); if (row.employeeUserId && lifecycle.deactivateAccount) await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId); } /* BUG_487 / BUG_542 — seed the exit clearance checklist on final approval from Employee Configuration > Onboarding & Separation (owners + due dates); the five legacy defaults stay the fallback */ try { let steps: Parameters<typeof buildExitChecklistFromConfig>[0] = null; try { steps = (await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], (decoded as any).tenantId || null)).onboardingSeparation?.separation ?? null; } catch {} const seeded = buildExitChecklistFromConfig(steps, { resignationDate: row.terminationDate, lastWorkingDate: row.lastWorkingDate || row.terminationDate, approvalDate: now }, null); await db.$executeRawUnsafe(`UPDATE "Termination" SET "exitChecklist"=$1::jsonb,"clearanceStatus"='pending',"updatedAt"=NOW() WHERE "id"=$2 AND "exitChecklist" IS NULL`, JSON.stringify(seeded), id); } catch {} try { await db.auditLog.create({ data:{ userId, action:'APPROVE_TERMINATION_REQUEST', module:'employees', details:`Approved termination ${id}; status ${nextStatus}${comments ? ` — ${comments}` : ''}` } }); } catch {} /* BUG_487 — structured audit with old/new status */ try { await writeAuditLog(db, { userId, action: 'termination_approved', module: 'employees', details: JSON.stringify({ terminationId: id, employeeId: row.employeeId, effective, exitChecklistSeeded: true, comments }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: nextStatus, reason: comments, approvalStatus: nextStatus }); } catch {} await notifyDecision('Termination Request Approved', `Termination request ${id} was approved effective ${new Date(row.terminationDate).toLocaleDateString()}.`, 'warning'); return NextResponse.json({ success:true, status:nextStatus, effective }, { headers });
+
+  /* BUG_313 — the EMPLOYEE-facing termination notice: readable request number,
+     type, effective / last-working date (dd mmm yyyy), reason as allowed, exit
+     clearance summary, final-settlement note and HR contact. Links to the
+     termination page the employee can open. */
+  const employeeNotice = (seededSteps: ExitChecklistStep[] | null) => async () => {
+    if (!tenantId || !row.employeeUserId) return;
+    const lwd = row.lastWorkingDate || row.terminationDate;
+    const lines: string[] = [
+      `Request ${requestNo}`,
+      `Type: ${row.terminationType || 'Termination'}`,
+      `Effective date: ${fmtDayNotice(row.terminationDate)}`,
+      `Last working day: ${fmtDayNotice(lwd)}`,
+    ];
+    const reasonText = row.detailedReason ? `${row.reasonCategory ? `${truncForNotice(row.reasonCategory, 60)} — ` : ''}${truncForNotice(row.detailedReason, 180)}` : truncForNotice(row.reasonCategory, 120);
+    if (reasonText) lines.push(`Reason: ${reasonText}`);
+    if (seededSteps && seededSteps.length) {
+      lines.push(`Exit clearance: ${seededSteps.length} step(s) — ${seededSteps.slice(0, 5).map((s) => s.item).join(', ')}${seededSteps.length > 5 ? ' …' : ''}`);
+    }
+    lines.push(row.finalSettlementRequired === false ? 'Final settlement: not applicable' : 'Final settlement: will be processed by Finance after exit clearance');
+    let hrContact = 'your HR team';
+    try {
+      const hr = await db.user.findFirst({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'tenant_admin', 'super_admin', 'admin'] }, status: 'active' }, select: { name: true, email: true } });
+      if (hr) hrContact = [hr.name || 'HR', hr.email ? `(${hr.email})` : null].filter(Boolean).join(' ');
+    } catch { /* generic contact stays */ }
+    lines.push(`HR contact: ${hrContact}`);
+    const message = lines.join('\n');
+    const notice = await createNotification({ tenantId, userId: row.employeeUserId, title: 'Termination notice', message, type: 'warning', category: 'employee_lifecycle', link: '/employees/termination' }).catch(() => null);
+    if (notice?.id && row.employeeEmail) {
+      try {
+        const html = await buildBrandedEmailForTenant(tenantId, { title: 'Termination notice', bodyText: message });
+        await sendNotificationEmail(db, tenantId, notice, row.employeeEmail, 'Termination notice', html);
+      } catch { /* non-fatal */ }
+    }
+  };
+
+  if (action === 'reject') {
+    const reason = sanitizeMultiLineText(body.rejectionReason, 2000); if (!reason) return NextResponse.json({ error: 'Rejection reason is required.' }, { status: 400, headers });
+    await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"='rejected',"rejectionReason"=$1,"approvedById"=$2,"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4 AND "status" IN ('pending','approved')`, reason, userId, JSON.stringify([{ action:'rejected', userId, at: now.toISOString(), reason }]), id);
+    try { await db.auditLog.create({ data: { userId, action:'REJECT_TERMINATION_REQUEST', module:'employees', details:`Rejected termination ${requestNo}: ${reason}` } }); } catch {}
+    /* BUG_487 — structured audit with old/new status */
+    try { await writeAuditLog(db, { userId, action: 'termination_rejected', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'rejected', reason, approvalStatus: 'rejected' }); } catch {}
+    /* BUG_310/BUG_312 — readable number in the message; fan-out after the response */
+    await runAfterResponse(() => notifyDecision('Termination Request Rejected', `Termination request ${requestNo} was rejected. Reason: ${reason}`, 'info'));
+    return NextResponse.json({ success:true, status:'rejected' }, { headers });
+  }
+  if (action === 'settlement') {
+    const settlementStatus = String(body.settlementStatus || ''); const allowed = ['pending_payroll_review','pending_approval','approved','processing','processed','returned_for_correction']; if (!allowed.includes(settlementStatus)) return NextResponse.json({ error: 'Invalid settlement status' }, { status: 400, headers });
+    await db.$executeRawUnsafe(`UPDATE "Termination" SET "settlementStatus"=$1,"settlementAmount"=$2,"settlementDeductions"=$3,"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$4::jsonb WHERE "id"=$5`, settlementStatus, body.settlementAmount ?? null, body.settlementDeductions ?? null, JSON.stringify([{ action:'settlement_'+settlementStatus, userId, at:now.toISOString() }]), id);
+    try { await db.auditLog.create({ data:{ userId, action:'UPDATE_TERMINATION_SETTLEMENT', module:'employees', details:`Termination ${requestNo} settlement moved to ${settlementStatus}` } }); } catch {}
+    /* BUG_487 — structured audit with old/new settlement status */
+    try { await writeAuditLog(db, { userId, action: 'termination_settlement_updated', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, settlementStatus }), targetEmployeeId: row.employeeId, oldValue: String(row.settlementStatus || ''), newValue: settlementStatus, approvalStatus: settlementStatus }); } catch {}
+    return NextResponse.json({ success:true, settlementStatus }, { headers });
+  }
+  if (action === 'approve' && gate.configured && gate.tierIndex < gate.totalTiers && row.status === 'pending') {
+    const effectiveNow = row.terminationDate && new Date(row.terminationDate) <= now;
+    await db.$executeRawUnsafe(`UPDATE "Termination" SET "approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`, JSON.stringify([{ action:'approved', tier: gate.tierIndex, userId, at: now.toISOString(), effective: effectiveNow, comments }]), id);
+    try { await db.auditLog.create({ data:{ userId, action:'APPROVE_TERMINATION_TIER', module:'employees', details:`Termination ${requestNo} approved at level ${gate.tierIndex}/${gate.totalTiers}${comments ? ` — ${comments}` : ''}` } }); } catch {}
+    const nextLabel = String(gate.tiers?.[gate.tierIndex]?.approverName || 'the next approver');
+    /* BUG_310/BUG_312 — readable number, fan-out after the response */
+    await runAfterResponse(() => notifyDecision('Termination approval required', `Termination request ${requestNo} was approved at level ${gate.tierIndex} and is awaiting ${nextLabel}.`, 'warning'));
+    return NextResponse.json({ success:true, status:'pending', finalized:false, requestNo, message:`Approved — awaiting ${nextLabel} (level ${gate.tierIndex + 1})` }, { headers });
+  }
+  if (row.status !== 'pending') return NextResponse.json({ error: `This request is already ${row.status}.` }, { status: 409, headers });
+  // ─── Final approval ───
+  const effective = row.terminationDate && new Date(row.terminationDate) <= now;
+  const nextStatus = effective ? 'completed' : 'approved';
+  /* BUG_316 — finalize: Employee.status → terminated + lifecycle exited, and
+     the login account deactivated on the LWD when Employee Configuration >
+     Login Credentials says so. There is no scheduler here: when the effective
+     date is today or past the deactivation runs NOW; for a future date the
+     exit auto-actions cron already handles the LWD actions (a note is recorded
+     on the approval history entry). */
+  let disableOnLwd = true;
+  try { disableOnLwd = Boolean((await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], tenantId || null)).loginCredentials?.disableOnLWD); } catch { /* default stands */ }
+  const loginDeactivated = Boolean(effective && row.employeeUserId && (lifecycle.deactivateAccount ?? true) && disableOnLwd);
+  await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"=$1,"approvedById"=$2,"approvedAt"=NOW(),"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4`, nextStatus, userId, JSON.stringify([{ action:'approved', userId, at:now.toISOString(), effective, comments, loginDeactivated: loginDeactivated || (!effective && disableOnLwd ? 'on LWD by exit auto-actions' : false) }]), id);
+  if (effective) {
+    await db.$executeRawUnsafe(`UPDATE "Employee" SET "status"=$1,"lifecycleStatus"='exited',"updatedAt"=NOW() WHERE "id"=$2`, lifecycle.finalStatus || 'terminated', row.employeeId);
+    if (loginDeactivated) await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId);
+    /* BUG_316 — lifecycle history row so the profile timeline records the exit */
+    try { await db.employeeLifecycleHistory.create({ data: { employeeId: row.employeeId, status: 'exited', fromStatus: String(row.empLifecycleStatus || '') || null, reason: String(row.terminationType || 'Termination'), remarks: comments || `Termination ${requestNo} approved`, actorUserId: userId } }); } catch {}
+  }
+  /* BUG_487 / BUG_542 — seed the exit clearance checklist on final approval from Employee Configuration > Onboarding & Separation (owners + due dates); the five legacy defaults stay the fallback */
+  let seededSteps: ExitChecklistStep[] | null = null;
+  try {
+    let steps: Parameters<typeof buildExitChecklistFromConfig>[0] = null;
+    try { steps = (await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], tenantId || null)).onboardingSeparation?.separation ?? null; } catch {}
+    seededSteps = buildExitChecklistFromConfig(steps, { resignationDate: row.terminationDate, lastWorkingDate: row.lastWorkingDate || row.terminationDate, approvalDate: now }, null);
+    await db.$executeRawUnsafe(`UPDATE "Termination" SET "exitChecklist"=$1::jsonb,"clearanceStatus"='pending',"updatedAt"=NOW() WHERE "id"=$2 AND "exitChecklist" IS NULL`, JSON.stringify(seededSteps), id);
+  } catch {}
+  try { await db.auditLog.create({ data:{ userId, action:'APPROVE_TERMINATION_REQUEST', module:'employees', details:`Approved termination ${requestNo}; status ${nextStatus}${effective ? '; employee set to terminated + lifecycle exited' : ''}${loginDeactivated ? '; login deactivated' : ''}${comments ? ` — ${comments}` : ''}` } }); } catch {}
+  /* BUG_487 — structured audit with old/new status */
+  try { await writeAuditLog(db, { userId, action: 'termination_approved', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, effective, employeeStatusUpdated: Boolean(effective), lifecycleStatus: effective ? 'exited' : row.empLifecycleStatus || null, loginDeactivated, loginDeactivationNote: !effective && disableOnLwd ? 'account will be deactivated on the last working day by the exit auto-actions cron' : null, exitChecklistSeeded: true, comments }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: nextStatus, reason: comments, approvalStatus: nextStatus }); } catch {}
+  /* BUG_312/BUG_313 — notifications (incl. the dedicated employee notice) run
+     after the response; the row update + employee status above are committed. */
+  await runAfterResponse(async () => {
+    await notifyDecision('Termination Request Approved', `Termination request ${requestNo} was approved effective ${fmtDayNotice(row.terminationDate)}.`, 'warning', row.employeeUserId || null);
+    await employeeNotice(seededSteps)();
+  });
+  return NextResponse.json({ success:true, status:nextStatus, requestNo, effective }, { headers });
 }

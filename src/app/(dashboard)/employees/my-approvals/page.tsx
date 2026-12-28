@@ -103,6 +103,8 @@ export default function MyApprovalsPage() {
   const [selId, setSelId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<any[]>([]);
+  // BUG_312 — decision in flight: disables the action buttons + prevents double submits
+  const [decidingId, setDecidingId] = useState<string | null>(null);
   // BUG_527 — History tab state (engine-driven approval history)
   const [histItems, setHistItems] = useState<any[]>([]);
   const [histLoading, setHistLoading] = useState(false);
@@ -217,9 +219,11 @@ export default function MyApprovalsPage() {
             empId: r.employeeCode || r.employee?.employeeId || '',
             empDesig: r.designation || '—',
             empDept: r.department || '—',
+            // BUG_311 — raised-by name resolved from submittedById (join User)
             raisedBy: r.submittedBy || '—',
             raisedOn: fmtDate(r.createdAt || r.terminationDate),
-            summary: [['Type', r.terminationType || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)]],
+            // BUG_311 — reason category AND the detailed justification, notice/LWD dates, attachment
+            summary: [['Type', r.terminationType || '—'], ['Reason category', r.reasonCategory || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)], ['Attachment', r.attachmentName || '—']],
             reason: r.detailedReason || r.reasonCategory || '—',
             stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
               name: c.approverName || 'Approver',
@@ -241,9 +245,11 @@ export default function MyApprovalsPage() {
             empId: r.employeeCode || r.employee?.employeeId || '',
             empDesig: r.designation || '—',
             empDept: r.department || '—',
-            raisedBy: r.employeeName || '—',
+            // BUG_311 — raised-by: the submitter when HR filed it, else the employee
+            raisedBy: r.submittedBy || r.employeeName || '—',
             raisedOn: fmtDate(r.createdAt || r.resignationDate),
-            summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)]],
+            // BUG_311 — reason category AND the detailed justification + attachment
+            summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)], ['Reason category', r.reasonCategory || '—'], ['Attachment', r.attachmentName || '—']],
             reason: r.detailedReason || r.reasonCategory || '—',
             stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
               name: c.approverName || 'Approver',
@@ -380,6 +386,8 @@ export default function MyApprovalsPage() {
   // sequential approval engine: approve advances to the next level, reject
   // stops the chain — the inbox is refreshed from the server afterwards.
   const decide = async (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
+    // BUG_312 — a decision is already in flight; ignore repeated clicks
+    if (decidingId) return;
     const rid = String(item.raw?.id ?? item.id ?? '');
     let url = '';
     let method: string = 'PATCH';
@@ -420,6 +428,7 @@ export default function MyApprovalsPage() {
     }
     if (item.apiType === 'activation' && !item.raw?.employeeId) { toast('Activation request is missing the employee reference', 'red'); return; }
     if (item.apiType === 'engine' && !item.raw?.requestNo) { toast('Engine request is missing its request number', 'red'); return; }
+    setDecidingId(String(item.id || rid));
     try {
       const res = await fetch(apiUrl(url), { method, headers: getAuthHeaders(), body: JSON.stringify(body) });
       const d = await res.json();
@@ -444,6 +453,7 @@ export default function MyApprovalsPage() {
         setItems(prev => prev.filter(r => r.id !== item.id));
       }
     } catch (e: unknown) { toast('Failed: ' + (e instanceof Error ? e.message : ''), 'red'); }
+    finally { setDecidingId(null); }
   };
 
   const approve = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }) => decide(item, 'approve', 'Approved');
@@ -528,7 +538,7 @@ export default function MyApprovalsPage() {
           </Card>
           {/* Right: detail */}
           {sel && (
-            <ApprovalDetail key={sel.id} item={sel} onApprove={() => approve(sel)} onReject={(c: string) => reject(sel, c)} />
+            <ApprovalDetail key={sel.id} item={sel} busy={decidingId === sel.id} onApprove={() => approve(sel)} onReject={(c: string) => reject(sel, c)} />
           )}
         </div>
       )}
@@ -537,7 +547,7 @@ export default function MyApprovalsPage() {
   );
 }
 
-function ApprovalDetail({ item, onApprove, onReject }: any) {
+function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
   const [mode, setMode] = useState<string | null>(null);
   const [comments, setComments] = useState('');
   const r = item;
@@ -586,8 +596,9 @@ function ApprovalDetail({ item, onApprove, onReject }: any) {
                 {/* BUG_524 — proxy rows say whose approval is being acted on */}
                 <span className="muted xs">{r.actingAsProxy ? `You are acting as proxy for ${(r.raw?.steps || []).find((s: any) => s.levelNo === r.raw?.currentLevel)?.approverLabel || 'the assigned approver'}` : 'You are the current approver'}</span>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <Btn icon="x" onClick={() => setMode('reject')}>Reject</Btn>
-                  <Btn variant="primary" icon="check" onClick={() => setMode('approve')}>Approve</Btn>
+                  {/* BUG_312 — disabled while a decision is in flight */}
+                  <Btn icon="x" disabled={busy} onClick={() => setMode('reject')}>Reject</Btn>
+                  <Btn variant="primary" icon="check" disabled={busy} onClick={() => setMode('approve')}>Approve</Btn>
                 </div>
               </div>
             ) : (
@@ -601,12 +612,14 @@ function ApprovalDetail({ item, onApprove, onReject }: any) {
                 </Field>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12 }}>
                   <span className="muted xs">{mode === 'approve' ? 'Request moves to next level or completes' : 'Request closes and employee is notified'}</span>
-                  <Btn variant={mode === 'reject' ? 'default' : 'primary'} icon={mode === 'approve' ? 'check' : 'x'} disabled={mode === 'reject' && comments.trim().length < 5} onClick={() => {
+                  {/* BUG_312 — busy spinner + disabled button while the decide call is in flight */}
+                  <Btn variant={mode === 'reject' ? 'default' : 'primary'} icon={mode === 'approve' ? 'check' : 'x'} disabled={busy || (mode === 'reject' && comments.trim().length < 5)} onClick={() => {
+                    if (busy) return;
                     if (mode === 'reject' && comments.trim().length < 5) { toast('Rejection remarks need at least 5 characters', 'red'); return; }
                     if (mode === 'approve') onApprove();
                     else onReject(comments);
                     setMode(null); setComments('');
-                  }}>{mode === 'approve' ? 'Confirm approval' : 'Confirm rejection'}</Btn>
+                  }}>{busy ? <><span className="spin" style={{ display: 'inline-block', marginRight: 6, verticalAlign: 'middle' }} />Saving…</> : mode === 'approve' ? 'Confirm approval' : 'Confirm rejection'}</Btn>
                 </div>
               </div>
             )}
