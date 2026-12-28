@@ -414,6 +414,37 @@ function mut(fn, msg, type) {
   return r;
 }
 function resetDemo() { _state = buildSeed(); localStorage.setItem(LS_KEY, JSON.stringify(_state)); _subs.forEach(f => f(_state)); toast('Demo data reset'); }
+
+/* ── Ready-to-Onboard queue = live preboarding-complete joiners ──
+   Only employees whose preboarding finished (employee ID + account created)
+   appear here; they keep any locally-changed queue status. Shared by setSync
+   (after sync-data lands) and hydrateLive (after the state API overwrites
+   candidates with the offer-accepted-no-employee queue). */
+function applyLiveJoiners(d) {
+  const liveCands = (d.sync?.joiners || []).map(j => ({
+    id: 'PB-' + j.id, pb: j.id, empCode: j.employeeId || '', employeeDbId: j.employeeDbId || '',
+    name: j.name || 'Unknown', email: j.email || '', phone: j.phone || '',
+    dept: j.departmentName || '', title: j.designation || '', loc: '',
+    type: /intern/i.test(j.employeeType || '') ? 'Intern' : /contract/i.test(j.employeeType || '') ? 'Contract' : 'Full-time',
+    company: '', doj: j.doj || '', offer: '', accepted: '', recruiter: '', ctc: j.salary || '',
+    status: 'Offer Accepted', req: j.requisitionId || '', portal: true,
+  }));
+  const prevById = new Map((d.candidates || []).map(c => [c.id, c]));
+  const merged = liveCands.map(c => { const prev = prevById.get(c.id); return prev ? { ...c, status: prev.status || c.status, reason: prev.reason || '' } : c; });
+  const liveIds = new Set(liveCands.map(c => c.id));
+  // Keep manual/deferred/initiated entries that are not in the live feed.
+  const keepLocal = (d.candidates || []).filter(c => !liveIds.has(c.id) && (c.status !== 'Offer Accepted' || !c.portal));
+  d.candidates = [...merged, ...keepLocal];
+  // Reconcile stale local queue entries against the live onboarding
+  // population: a candidate that already has a real onboarding record (same
+  // name) is no longer "ready to onboard" — move it out of the queue so the
+  // wizard can never start a SECOND onboarding / duplicate Employee row.
+  const norm = v => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const startedNames = new Set((d.onb || []).filter(o => o.status !== 'Withdrawn' && o.status !== 'Rejected').map(o => norm(o.name)));
+  (d.candidates || []).forEach(c => {
+    if (c.status === 'Offer Accepted' && startedNames.has(norm(c.name))) c.status = 'Onboarding Initiated';
+  });
+}
 function useStore() {
   const [s, set] = useState(_state);
   useEffect(() => { _subs.add(set); return () => _subs.delete(set); }, []);
@@ -557,7 +588,8 @@ const OB = {
           manager: p.manager || '', buddy: p.buddy === '__later' ? '' : (p.buddy || ''),
           hr: p.hr || '', itOwner: p.itOwner || '', payrollOwner: p.payrollOwner || '',
           company: p.company || '', req: p.req || '', recruiter: p.recruiter || '',
-          tplName: tplNameUsed, duration: +p.duration || 0, dayOne: p.dayOne || {},
+          tplId: p.tpl || '', tplName: tplNameUsed, duration: +p.duration || 0, dayOne: p.dayOne || {},
+          loc: p.loc || '', docs: p.docs || [],
           itNow: !!p.itNow, apps: p.apps || [], pendingApproval: needsApprovalFlag,
           tasks: (createdTasks || []).map(t => ({ title: t.title, cat: t.cat, offset: diffDays(t.due, p.doj), owner: t.owner, mandatory: t.mandatory, approval: t.approval, key: t.key || '' })),
         }),
@@ -892,23 +924,7 @@ const OB = {
       .map(p => ({ id: 'AP-' + p.id, name: p.name || 'Attendance policy', cat: 'Attendance', ver: p.version || 'v1', eff: p.effectiveFrom || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Attendance policy — synced from Attendance → Policy Rules', file: '', pages: 1, synced: 'Attendance' }));
     d.policies = [...manual, ...leaveMapped, ...attMapped];
     if ((d.sync.departments || []).length) d.settings.masters.depts = d.sync.departments;
-    // ── Ready-to-Onboard queue = live preboarding-complete joiners ──
-    // Only employees whose preboarding finished (employee ID + account
-    // created) appear here; they keep any locally-changed queue status.
-    const liveCands = (d.sync.joiners || []).map(j => ({
-      id: 'PB-' + j.id, pb: j.id, empCode: j.employeeId || '', employeeDbId: j.employeeDbId || '',
-      name: j.name || 'Unknown', email: j.email || '', phone: j.phone || '',
-      dept: j.departmentName || '', title: j.designation || '', loc: '',
-      type: /intern/i.test(j.employeeType || '') ? 'Intern' : /contract/i.test(j.employeeType || '') ? 'Contract' : 'Full-time',
-      company: '', doj: j.doj || '', offer: '', accepted: '', recruiter: '', ctc: j.salary || '',
-      status: 'Offer Accepted', req: j.requisitionId || '', portal: true,
-    }));
-    const prevById = new Map((d.candidates || []).map(c => [c.id, c]));
-    const merged = liveCands.map(c => { const prev = prevById.get(c.id); return prev ? { ...c, status: prev.status || c.status, reason: prev.reason || '' } : c; });
-    const liveIds = new Set(liveCands.map(c => c.id));
-    // Keep manual/deferred/initiated entries that are not in the live feed.
-    const keepLocal = (d.candidates || []).filter(c => !liveIds.has(c.id) && (c.status !== 'Offer Accepted' || !c.portal));
-    d.candidates = [...merged, ...keepLocal];
+    applyLiveJoiners(d);
     _state = d;
     try { localStorage.setItem(LS_KEY, JSON.stringify(_state)); } catch (e) { }
     _subs.forEach(f => f(_state));
@@ -930,6 +946,13 @@ const OB = {
     d.onb = api.onb;
     if (Array.isArray(api.tasks)) d.tasks = api.tasks;
     if (Array.isArray(api.candidates)) d.candidates = api.candidates;
+    // ── Re-apply the live preboarding-complete joiners on top of the server
+    //    queue. state.candidates only holds offer-accepted candidates whose
+    //    Employee row does NOT exist yet; without this merge the
+    //    preboarding-complete joiners (employeeDbId!) drop out of the Ready
+    //    to Onboard queue after hydration, so starting onboarding for them
+    //    used to create a DUPLICATE Employee row. ──
+    applyLiveJoiners(d);
     if (Array.isArray(api.assets)) d.assets = api.assets;
     if (Array.isArray(api.it)) d.it = api.it;
     if (Array.isArray(api.policies)) d.policies = api.policies;

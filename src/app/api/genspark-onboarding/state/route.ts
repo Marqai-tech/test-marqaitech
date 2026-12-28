@@ -127,7 +127,18 @@ export async function GET(request: NextRequest) {
     salary: number | null; dept: string | null; title: string | null; manager: string | null;
     pbcId: string | null; bgv: string | null; buddy: string | null; offeredSalary: number | null;
     closureStatus: string | null; company: string | null; city: string | null; tasksTotal: number;
+    onboardingTplId: string | null; onboardingTplName: string | null; onboardingDuration: number | null;
+    onboardingItOwner: string | null; onboardingPayrollOwner: string | null; onboardingReq: string | null;
+    onboardingRecruiter: string | null; onboardingDayOne: string | null; onboardingDocs: string | null;
+    onboardingStartedAt: string | Date | null;
   };
+  /* Schema-sync: make sure the wizard columns exist before selecting them. */
+  for (const col of ['onboardingTplId', 'onboardingTplName', 'onboardingItOwner', 'onboardingPayrollOwner', 'onboardingReq', 'onboardingRecruiter', 'onboardingDayOne', 'onboardingDocs']) {
+    await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "${col}" TEXT`).catch(() => 0);
+  }
+  await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingDuration" INTEGER`).catch(() => 0);
+  await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingStartedAt" TIMESTAMPTZ`).catch(() => 0);
+  await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "buddyEmployeeId" TEXT`).catch(() => 0);
   const empRows = (await db.$queryRawUnsafe(
     `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."email", e."phone",
             e."dateOfJoining", e."onboardingStatus", e."employeeType", e."salary",
@@ -136,6 +147,11 @@ export async function GET(request: NextRequest) {
             pbc."id" AS "pbcId", pbc."backgroundCheckStatus" AS bgv,
             (b."firstName" || ' ' || b."lastName") AS buddy, pbc."offeredSalary",
             oc."status" AS "closureStatus",
+            e."onboardingTplId" AS "onboardingTplId", e."onboardingTplName" AS "onboardingTplName",
+            e."onboardingDuration" AS "onboardingDuration", e."onboardingItOwner" AS "onboardingItOwner",
+            e."onboardingPayrollOwner" AS "onboardingPayrollOwner", e."onboardingReq" AS "onboardingReq",
+            e."onboardingRecruiter" AS "onboardingRecruiter", e."onboardingDayOne" AS "onboardingDayOne",
+            e."onboardingDocs" AS "onboardingDocs", e."onboardingStartedAt" AS "onboardingStartedAt",
             (SELECT COUNT(*)::int FROM "OnboardingTask" t WHERE t."employeeId" = e."id") AS "tasksTotal"
        FROM "Employee" e
        LEFT JOIN "Department" d ON d."id" = e."departmentId"
@@ -382,6 +398,21 @@ export async function GET(request: NextRequest) {
             file: '', reason: '', on: t.status === 'completed' ? iso(t.completedDate) : '',
           }));
       }
+      // Wizard document checklist — merge any doc the HR ticked in Start
+      // Onboarding that has no real upload/review row yet (kept as Pending so
+      // the checklist chosen in the wizard survives re-hydration).
+      try {
+        const wizDocs = r.onboardingDocs ? (JSON.parse(r.onboardingDocs) as string[]) : [];
+        for (const dn of wizDocs) {
+          if (dn && !docs.some(d => d.name === dn)) docs.push({ name: dn, mand: false, status: 'Pending', file: '', reason: '', on: '' });
+        }
+      } catch { /* malformed JSON — ignore */ }
+      // Wizard Day-1 instructions (time / venue / contact) — verbatim
+      let dayOne: Record<string, string> = { time: '09:30', venue: 'Office – Reception', contact: r.manager || hrName };
+      try {
+        const parsed = r.onboardingDayOne ? (JSON.parse(r.onboardingDayOne) as Record<string, string>) : null;
+        if (parsed && typeof parsed === 'object') dayOne = { ...dayOne, ...parsed };
+      } catch { /* malformed JSON — keep defaults */ }
 
       // bgv — REAL PreboardingCandidate.backgroundCheckStatus
       let bgvStatus = 'Not Started';
@@ -465,9 +496,11 @@ export async function GET(request: NextRequest) {
         type: /intern/i.test(String(r.employeeType || '')) ? 'Intern' : /contract/i.test(String(r.employeeType || '')) ? 'Contract' : 'Full-time',
         company: r.company || '',
         hr: hrName,
-        itOwner: 'IT Admin',
-        tpl: '', tplName: '',
-        duration: 90,
+        itOwner: r.onboardingItOwner || 'IT Admin',
+        payrollOwner: r.onboardingPayrollOwner || '',
+        tpl: r.onboardingTplId || '',
+        tplName: r.onboardingTplName || '',
+        duration: Number(r.onboardingDuration) || 90,
         target: (() => {
           // Effective target = furthest OPEN due date, or DOJ + 90 days.
           const open = empTasks.filter(t => !['completed', 'waived', 'skipped'].includes(String(t.status)));
@@ -475,7 +508,7 @@ export async function GET(request: NextRequest) {
           const base = new Date(doj).getTime() + 90 * 86400000;
           return iso(new Date(Math.max(base, ...dues))) || '';
         })(),
-        created: doj,
+        created: iso(r.onboardingStartedAt) || doj,
         status: (() => {
           const ob = String(r.onboardingStatus || '').toLowerCase();
           if (String(r.closureStatus || '') === 'closed' || ob === 'completed') return 'Completed';
@@ -490,8 +523,9 @@ export async function GET(request: NextRequest) {
           if (h.status === 'on_hold' || h.status === 'cancelled') return h.reason;
           return ''; // resumed / active clears the banner
         })(),
-        recruiter: '', req: '',
-        dayOne: { time: '09:30', venue: 'Office – Reception', contact: r.manager || hrName },
+        recruiter: r.onboardingRecruiter || '',
+        req: r.onboardingReq || '',
+        dayOne,
         history: (historyBy.get(r.id) || []).slice(-30),
         cand: '',
         docs,

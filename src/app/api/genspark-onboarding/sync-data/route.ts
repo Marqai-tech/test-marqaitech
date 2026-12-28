@@ -245,6 +245,10 @@ export async function GET(req: NextRequest) {
     const payrollOwnersOut = employeesOut.filter(
       (e) => /finance|payroll|account/i.test(e.departmentName || '') || /payroll/i.test(e.designation || ''),
     );
+    // De-duplicate owner pickers by Employee id — duplicate employee rows with
+    // the same person must not produce duplicate dropdown options.
+    const uniqById = <T extends { id: string }>(arr: T[]) => Array.from(new Map(arr.map(x => [x.id, x])).values());
+    for (const list of [managersOut, itOwnersOut, hrTeamOut, payrollOwnersOut]) list.splice(0, list.length, ...uniqById(list));
 
     // ── Joiners: ONLY preboarding-complete employees enter onboarding ──
     // Gate = PreboardingCandidate.employeeId is set (convert-to-employee ran:

@@ -256,6 +256,10 @@ function StartWizard({ s, cand, onCancel, onDone }) {
     return deptRow ? x.departmentId === deptRow.id : true;
   }).map(x => x.title);
   const desigList = [...new Set([...(deptDesigs.length ? deptDesigs : desigOpts)])].filter(Boolean);
+  // Keep the joiner's current designation selectable even when it is not in
+  // the Designation master — otherwise the field shows the placeholder and
+  // the pre-filled value silently disappears from the UI.
+  if (f.title && !desigList.includes(f.title)) desigList.push(f.title);
   const tpl = s.templates.find(t => t.id === f.tpl);
   const setTpl = id => { const t = s.templates.find(x => x.id === id); setF(p => ({ ...p, tpl: id, duration: t.duration, docs: t.docs })); setE(p => ({ ...p, tpl: '' })); };
   useEffect(() => { if (f.dept && f.type && !f.tpl) { const t = pickTemplate(s.templates, f.dept, f.type); if (t) setTpl(t.id); } }, [f.dept, f.type]);

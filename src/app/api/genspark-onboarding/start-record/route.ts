@@ -50,6 +50,20 @@ const OWNER_MAP: Record<string, string> = {
 const D = (s: string) => new Date(s + 'T00:00:00');
 const addDays = (s: string, n: number) => { const d = D(s); d.setDate(d.getDate() + n); return d; };
 
+/* Resolve an Employee id by full name (used for manager + buddy links). */
+async function mgrByName(db: { $queryRawUnsafe: (q: string, ...v: unknown[]) => Promise<unknown> }, name: string): Promise<string | null> {
+  if (!name) return null;
+  const parts = String(name).trim().split(/\s+/);
+  const rows = (await db.$queryRawUnsafe(
+    `SELECT "id" FROM "Employee"
+      WHERE LOWER("firstName" || ' ' || "lastName") = LOWER($1)
+         OR (LOWER("firstName") = LOWER($2) AND LOWER("lastName") = LOWER($3))
+      ORDER BY "createdAt" ASC LIMIT 1`,
+    String(name).trim().toLowerCase(), parts[0]?.toLowerCase() || '', parts.slice(1).join(' ').toLowerCase() || '',
+  ).catch(() => [])) as Array<{ id: string }>;
+  return rows[0]?.id || null;
+}
+
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: GO_CORS });
 }
@@ -75,13 +89,40 @@ interface StartBody {
   req?: string;
   recruiter?: string;
   payrollOwner?: string;
+  tplId?: string;
   tplName?: string;
   duration?: number;
+  loc?: string;
   dayOne?: Record<string, string>;
   itNow?: boolean;
   apps?: string[];
+  docs?: string[];
   pendingApproval?: boolean;
   tasks?: StartTask[];
+}
+
+/* Wizard → DB column sync. The Start Onboarding wizard collects fields the
+   Employee table historically had no columns for (template, duration, IT /
+   payroll owner, requisition, recruiter, Day-1 instructions, document
+   checklist). They are schema-sync columns: created here on demand, read
+   back by /api/genspark-onboarding/state so nothing the HR entered is
+   lost after a reload or on another device. */
+const OB_EMP_COLUMNS: Array<[string, string]> = [
+  ['onboardingTplId', 'TEXT'],
+  ['onboardingTplName', 'TEXT'],
+  ['onboardingDuration', 'INTEGER'],
+  ['onboardingItOwner', 'TEXT'],
+  ['onboardingPayrollOwner', 'TEXT'],
+  ['onboardingReq', 'TEXT'],
+  ['onboardingRecruiter', 'TEXT'],
+  ['onboardingDayOne', 'TEXT'],
+  ['onboardingDocs', 'TEXT'],
+  ['onboardingStartedAt', 'TIMESTAMPTZ'],
+];
+async function ensureObColumns(db: { $executeRawUnsafe: (q: string, ...v: unknown[]) => Promise<unknown> }) {
+  for (const [col, typ] of OB_EMP_COLUMNS) {
+    await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "${col}" ${typ}`).catch(() => 0);
+  }
 }
 
 export async function POST(request: NextRequest) {
@@ -92,6 +133,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = (await request.json()) as StartBody;
     if (!body?.name || !body?.doj) return goErr('name and doj are required');
+    await ensureObColumns(db);
 
     /* ── 0. Who is saving (their name is assignedBy / the owning HR) ── */
     const meRows = (await db.$queryRawUnsafe(
@@ -111,18 +153,49 @@ export async function POST(request: NextRequest) {
       emp = rows[0];
     } else {
       // Manual joiner — create the Employee row (formal MarqNNN code).
+      // Company first (a new Department row needs its companyId).
+      let companyIdFinal: string | null = companyId || null;
+      if (!companyIdFinal) {
+        const cRows = (await db.$queryRawUnsafe(
+          `SELECT "id" FROM "Company" WHERE LOWER(COALESCE("status",'active')) = 'active' ORDER BY "createdAt" ASC LIMIT 1`,
+        ).catch(() => []) as Array<{ id: string }>);
+        companyIdFinal = cRows[0]?.id || null;
+      }
+
+      // Department / Designation: resolve from the masters, auto-create when
+      // the HR typed a value that is not in the master yet (a manual joiner
+      // must never be rejected because of a missing master row).
       const deptRows = (await db.$queryRawUnsafe(
-        `SELECT "id" FROM "Department" WHERE LOWER("name") = LOWER($1) ORDER BY "name" LIMIT 1`,
-        String(body.dept || ''),
+        `SELECT "id" FROM "Department" WHERE LOWER("name") = LOWER($1) ${companyIdFinal ? 'AND "companyId" = $2' : ''} ORDER BY "name" LIMIT 1`,
+        ...(companyIdFinal ? [String(body.dept || ''), companyIdFinal] : [String(body.dept || '')]),
       ).catch(() => [])) as Array<{ id: string }>;
+      let deptId = deptRows[0]?.id || null;
+      if (!deptId) {
+        if (!String(body.dept || '').trim()) return goErr('Department is required', 422);
+        const newDeptId = `dep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        if (!companyIdFinal) return goErr(`Department "${body.dept}" not found and no company scope to create it in`, 422);
+        await db.$executeRawUnsafe(
+          `INSERT INTO "Department" ("id","name","companyId","status","createdAt","updatedAt")
+           VALUES ($1,$2,$3,'active',NOW(),NOW())`,
+          newDeptId, String(body.dept).trim(), companyIdFinal,
+        ).catch((e: Error & { message?: string }) => { throw new Error(`Department create failed: ${e.message}`); });
+        deptId = newDeptId;
+      }
       const desigRows = (await db.$queryRawUnsafe(
-        `SELECT "id" FROM "Designation" WHERE LOWER("title") = LOWER($1) ORDER BY "title" LIMIT 1`,
-        String(body.title || ''),
+        `SELECT "id" FROM "Designation" WHERE LOWER("title") = LOWER($1) AND "departmentId" = $2 ORDER BY "title" LIMIT 1`,
+        String(body.title || ''), deptId,
       ).catch(() => [])) as Array<{ id: string }>;
-      if (!deptRows.length) return goErr(`Department "${body.dept}" not found in the Department master`, 422);
-      if (!desigRows.length) return goErr(`Designation "${body.title}" not found in the Designation master`, 422);
-      const deptId = deptRows[0].id;
-      const desigId = desigRows[0].id;
+      let desigId = desigRows[0]?.id || null;
+      if (!desigId) {
+        if (!String(body.title || '').trim()) return goErr('Designation is required', 422);
+        const newDesigId = `des-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        await db.$executeRawUnsafe(
+          `INSERT INTO "Designation" ("id","title","departmentId","level","status","createdAt","updatedAt")
+           VALUES ($1,$2,$3,1,'active',NOW(),NOW())`,
+          newDesigId, String(body.title).trim(), deptId,
+        ).catch((e: Error & { message?: string }) => { throw new Error(`Designation create failed: ${e.message}`); });
+        desigId = newDesigId;
+      }
 
       // Sequential formal employee code (MarqNNN — same scheme as preboarding conversion)
       let empCode = body.empCode || 'Marq001';
@@ -140,24 +213,7 @@ export async function POST(request: NextRequest) {
       // Reporting manager (by full name) for the new row
       let mgrId: string | null = null;
       if (body.manager) {
-        const parts = String(body.manager).trim().split(/\s+/);
-        const mgrRows = (await db.$queryRawUnsafe(
-          `SELECT "id" FROM "Employee"
-            WHERE LOWER("firstName" || ' ' || "lastName") = LOWER($1)
-               OR (LOWER("firstName") = LOWER($2) AND LOWER("lastName") = LOWER($3))
-            ORDER BY "createdAt" ASC LIMIT 1`,
-          String(body.manager).trim().toLowerCase(), parts[0]?.toLowerCase() || '', parts.slice(1).join(' ').toLowerCase() || '',
-        ).catch(() => [])) as Array<{ id: string }>;
-        mgrId = mgrRows[0]?.id || null;
-      }
-
-      // Company: explicit scope → else first active company (list/portal scoping)
-      let companyIdFinal: string | null = companyId || null;
-      if (!companyIdFinal) {
-        const cRows = (await db.$queryRawUnsafe(
-          `SELECT "id" FROM "Company" WHERE LOWER(COALESCE("status",'active')) = 'active' ORDER BY "createdAt" ASC LIMIT 1`,
-        ).catch(() => [])) as Array<{ id: string }>;
-        companyIdFinal = cRows[0]?.id || null;
+        mgrId = await mgrByName(db, body.manager);
       }
 
       const empType = /intern/i.test(String(body.type || '')) ? 'intern' : /contract/i.test(String(body.type || '')) ? 'contract' : 'full_time';
@@ -167,46 +223,64 @@ export async function POST(request: NextRequest) {
       const lastName = nameParts.slice(1).join(' ') || nameParts[0];
       // Runtime column safety (onboardingStatus is a schema-sync column)
       await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "onboardingStatus" TEXT`).catch(() => 0);
+      const buddyIdNew = body.buddy && body.buddy !== '__later' ? await mgrByName(db, body.buddy) : null;
       await db.$executeRawUnsafe(
         `INSERT INTO "Employee"
            ("id","employeeId","firstName","lastName","email","personalEmail","phone",
-            "departmentId","designationId","companyId","reportingManagerId",
-            "dateOfJoining","employeeType","salary","status","onboardingStatus",
+            "departmentId","designationId","companyId","reportingManagerId","buddyEmployeeId",
+            "dateOfJoining","employeeType","salary","status","onboardingStatus","city",
+            "onboardingTplId","onboardingTplName","onboardingDuration","onboardingItOwner",
+            "onboardingPayrollOwner","onboardingReq","onboardingRecruiter","onboardingDayOne",
+            "onboardingDocs","onboardingStartedAt",
             "createdAt","updatedAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'active',$15,NOW(),NOW())`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'active',$16,$17,
+                 $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,NOW(),NOW())`,
         newId, empCode, firstName, lastName,
         String(body.workEmail || body.email || '').toLowerCase(),
         String(body.email || '') || null,
         String(body.phone || '') || null,
-        deptId, desigId, companyIdFinal, mgrId,
+        deptId, desigId, companyIdFinal, mgrId, buddyIdNew,
         new Date(String(body.doj)),
         empType, Number(body.ctc) || null,
         body.pendingApproval ? 'pending_approval' : 'in_progress',
+        String(body.loc || '') || null,
+        String(body.tplId || '') || null,
+        String(body.tplName || '') || null,
+        Number(body.duration) || null,
+        String(body.itOwner || '') || null,
+        String(body.payrollOwner || '') || null,
+        String(body.req || '') || null,
+        String(body.recruiter || '') || null,
+        JSON.stringify(body.dayOne || {}),
+        JSON.stringify(Array.isArray(body.docs) ? body.docs : []),
+        new Date(),
       ).catch((e: Error & { message?: string }) => { throw new Error(`Employee create failed: ${e.message}`); });
       emp = { id: newId, employeeId: empCode };
     }
 
-    /* ── 2. Link manager / buddy / status on the joiner ── */
-    const mgrByName = async (name: string): Promise<string | null> => {
-      if (!name) return null;
-      const parts = String(name).trim().split(/\s+/);
-      const rows = (await db.$queryRawUnsafe(
-        `SELECT "id" FROM "Employee"
-          WHERE LOWER("firstName" || ' ' || "lastName") = LOWER($1)
-             OR (LOWER("firstName") = LOWER($2) AND LOWER("lastName") = LOWER($3))
-          ORDER BY "createdAt" ASC LIMIT 1`,
-        String(name).trim().toLowerCase(), parts[0]?.toLowerCase() || '', parts.slice(1).join(' ').toLowerCase() || '',
-      ).catch(() => [])) as Array<{ id: string }>;
-      return rows[0]?.id || null;
-    };
-    const mgrId = await mgrByName(body.manager || '');
-    const buddyId = await mgrByName(body.buddy || '');
+    /* ── 2. Link manager / buddy / status / wizard fields on the joiner ──
+       (both paths: preboarding-complete link AND the freshly created row) */
+    const mgrId = await mgrByName(db, body.manager || '');
+    const buddyId = body.buddy && body.buddy !== '__later' ? await mgrByName(db, body.buddy) : null;
 
     const sets: string[] = [`"onboardingStatus" = $1`, `"updatedAt" = NOW()`];
     const vals: unknown[] = [body.pendingApproval ? 'pending_approval' : 'in_progress'];
     let p = 2;
     if (mgrId) { sets.push(`"reportingManagerId" = $${p++}`); vals.push(mgrId); }
+    if (buddyId) { sets.push(`"buddyEmployeeId" = $${p++}`); vals.push(buddyId); }
     if (Number(body.ctc) > 0) { sets.push(`"salary" = $${p++}`); vals.push(Number(body.ctc)); }
+    if (String(body.loc || '').trim()) { sets.push(`"city" = $${p++}`); vals.push(String(body.loc).trim()); }
+    // Wizard fields — persisted so /state can read them back verbatim
+    sets.push(`"onboardingTplId" = $${p++}`); vals.push(String(body.tplId || '') || null);
+    sets.push(`"onboardingTplName" = $${p++}`); vals.push(String(body.tplName || '') || null);
+    sets.push(`"onboardingDuration" = $${p++}`); vals.push(Number(body.duration) || null);
+    sets.push(`"onboardingItOwner" = $${p++}`); vals.push(String(body.itOwner || '') || null);
+    sets.push(`"onboardingPayrollOwner" = $${p++}`); vals.push(String(body.payrollOwner || '') || null);
+    sets.push(`"onboardingReq" = $${p++}`); vals.push(String(body.req || '') || null);
+    sets.push(`"onboardingRecruiter" = $${p++}`); vals.push(String(body.recruiter || '') || null);
+    sets.push(`"onboardingDayOne" = $${p++}`); vals.push(JSON.stringify(body.dayOne || {}));
+    sets.push(`"onboardingDocs" = $${p++}`); vals.push(JSON.stringify(Array.isArray(body.docs) ? body.docs : []));
+    sets.push(`"onboardingStartedAt" = $${p++}`); vals.push(new Date());
     vals.push(emp!.id);
     await db.$executeRawUnsafe(
       `UPDATE "Employee" SET ${sets.join(', ')} WHERE "id" = $${p}`,
