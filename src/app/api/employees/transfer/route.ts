@@ -18,6 +18,8 @@ import { ensureLetterSchema } from '@/lib/hr-letters';
 import { assignEmployeePolicies, applyLeaveBalanceRuleOnTransfer, attendanceCutOffDate, reroutePendingLeaveApprovals } from '@/lib/transfer-policies';
 import { normalizeLeaveBalances } from '@/lib/leave-balance-rules';
 import { renderTemplate, wrapWithLetterhead, type LetterheadLike } from '@/lib/hr-letters-catalog';
+// BUG_310 — readable running request numbers (TRF-001) for every transfer row.
+import { nextRequestNumber } from '@/lib/request-numbering';
 
 function corsHeaders() {
   return {
@@ -956,6 +958,41 @@ export async function GET(request: Request) {
       } catch { responseExtras.approvalFlow = { configured: false, tiers: [], options: null }; }
     }
 
+    /* ─── BUG_316 — active employees only for the Select Employee picker ───
+       status active + joined (DOJ <= today) + NO pending/approved (or
+       processing) Termination and NO pending/approved/notice-period
+       Resignation (NOT EXISTS — separated staff never appear as movable
+       people). The page falls back to a client-side filter of the same rule. */
+    try {
+      const eligRows = await db.$queryRawUnsafe(
+        `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."dateOfJoining", e."salary", e."employeeStatus",
+                d."name" AS "department", des."title" AS "designation", des."level" AS "designationLevel", b."name" AS "branch"
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" des ON des."id" = e."designationId"
+         LEFT JOIN "Branch" b ON b."id" = e."branchId"
+         WHERE e."status" = 'active'
+           AND (e."dateOfJoining" IS NULL OR e."dateOfJoining" <= NOW())
+           AND (e."employeeStatus" IS NULL OR e."employeeStatus" NOT IN ('terminated','resigned','exited','relieved'))
+           AND NOT EXISTS (SELECT 1 FROM "Termination" t WHERE t."employeeId" = e."id" AND t."status" IN ('pending','approved','processing'))
+           AND NOT EXISTS (SELECT 1 FROM "Resignation" r WHERE r."employeeId" = e."id" AND r."status" IN ('pending','pending_approval','notice_period','approved'))
+         ORDER BY e."firstName" ASC, e."lastName" ASC
+         LIMIT 500`,
+      ) as Array<Record<string, unknown>>;
+      responseExtras.eligibleEmployees = (eligRows || []).map((e) => ({
+        id: e.id,
+        code: e.code || '',
+        name: `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim(),
+        designation: e.designation || '',
+        designationLevel: e.designationLevel ?? null,
+        department: e.department || '',
+        branch: e.branch || '',
+        salary: e.salary != null ? Number(e.salary) : null,
+        dateOfJoining: e.dateOfJoining,
+        employeeStatus: e.employeeStatus || '',
+      }));
+    } catch { responseExtras.eligibleEmployees = []; }
+
     /* ─── Recent transfers list (+ engine approval status, BUG_522) ─── */
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -1127,10 +1164,25 @@ export async function GET(request: Request) {
       } catch { /* non-critical */ }
     }
 
+    /* ─── BUG_310 — backfill readable TRF-xxx request numbers lazily: rows
+       created before the numbering rollout (requestNo NULL) draw the next
+       number on the first list load. Engine-routed rows keep their REQ-xxx
+       engine number — the engine request is always resolved by refId, never
+       by this column, so the snapshot below never collides with it. ─── */
+    try {
+      const missing = rows.filter((r: any) => !r.requestNo).slice(0, 25);
+      for (const r of missing) {
+        const no = await nextRequestNumber(db, tenantId, 'transfer');
+        await db.$executeRawUnsafe(`UPDATE "Transfer" SET "requestNo" = $1, "updatedAt" = NOW() WHERE "id" = $2 AND "requestNo" IS NULL`, no, r.id).catch(() => undefined);
+        r.requestNo = r.requestNo || no;
+      }
+    } catch { /* numbering is cosmetic — never block the list */ }
+
     const transfers = rows.map((r: any) => {
       const req = engineByRef.get(r.id) || null;
       return {
         id: r.id,
+        requestNo: r.requestNo || null, // BUG_310 — TRF-001 shown in the pages/lists
         employeeId: r.employeeId,
         employeeName: `${r.employeeFirstName || ''} ${r.employeeLastName || ''}`.trim() || 'Unknown',
         employeeCode: r.employeeCode || '—',
@@ -1244,9 +1296,28 @@ export async function POST(request: Request) {
     // what the client claims (that mismatch produced the wrong "Current" data).
     const employee = await db.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, firstName: true, lastName: true, email: true, userId: true, employeeId: true, departmentId: true, designationId: true, branchId: true, reportingManagerId: true, costCenter: true },
+      // BUG_316 — status columns are read so separated staff are refused below.
+      select: { id: true, firstName: true, lastName: true, email: true, userId: true, employeeId: true, departmentId: true, designationId: true, branchId: true, reportingManagerId: true, costCenter: true, status: true, employeeStatus: true },
     });
     if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404, headers: corsHeaders() });
+
+    // ─── BUG_316 — terminated / resigned / exiting employees cannot be moved ───
+    const empStatus = String((employee as any).employeeStatus || (employee as any).status || '').toLowerCase();
+    if (['terminated', 'resigned', 'exited', 'relieved', 'inactive'].includes(empStatus)) {
+      return NextResponse.json({ error: 'This employee has left the company or is separated — transfers and promotions are blocked' }, { status: 400, headers: corsHeaders() });
+    }
+    try {
+      const sepRows = await db.$queryRawUnsafe(
+        `SELECT
+           (SELECT 1 FROM "Termination" t WHERE t."employeeId" = $1 AND t."status" IN ('pending','approved','processing') LIMIT 1) AS has_term,
+           (SELECT 1 FROM "Resignation" r WHERE r."employeeId" = $1 AND r."status" IN ('pending','pending_approval','notice_period','approved') LIMIT 1) AS has_resig`,
+        employeeId,
+      ) as Array<{ has_term?: unknown; has_resig?: unknown }>;
+      if (sepRows?.[0]?.has_term || sepRows?.[0]?.has_resig) {
+        return NextResponse.json({ error: 'A termination or resignation is already in progress for this employee — transfers and promotions are blocked' }, { status: 400, headers: corsHeaders() });
+      }
+    } catch { /* separation tables may not exist on a legacy tenant */ }
+
 
     // ─── BUG_516 — validation with per-field messages ───
     const fieldErrors: Record<string, string> = {};
@@ -1362,12 +1433,16 @@ export async function POST(request: Request) {
 
     // Insert the transfer record — promotions are stored as 'approved'
     // (applied by HR on submit); everything else starts 'pending'.
+    // BUG_310 — every row gets a readable running number (TRF-001, TRF-002…)
+    // drawn from the per-tenant RequestSequence at creation time.
+    let trfRequestNo = '';
+    try { trfRequestNo = await nextRequestNumber(db, tenantId, 'transfer'); } catch { trfRequestNo = ''; }
     try {
       const cols: string[] = [
         '"id"', '"employeeId"', '"fromDepartmentId"', '"toDepartmentId"',
         '"fromDesignationId"', '"toDesignationId"', '"fromBranchId"', '"toBranchId"',
         '"transferDate"', '"transferType"', '"reason"', '"reportingManagerId"',
-        '"comments"', '"status"', '"submittedById"', '"costCenter"',
+        '"comments"', '"status"', '"submittedById"', '"costCenter"', '"requestNo"',
       ];
       const vals: unknown[] = [
         transferId,
@@ -1386,6 +1461,7 @@ export async function POST(request: Request) {
         isPromotion ? 'approved' : 'pending',
         submittedById,
         costCenter ? String(costCenter).trim() : null,
+        trfRequestNo || null,
       ];
       // JSONB columns need an explicit Postgres cast when the parameter is a
       // plain JSON string (the PATCH endpoint uses the same $N::jsonb trick).
@@ -1471,6 +1547,25 @@ export async function POST(request: Request) {
             console.warn('[Transfer POST] grade update skipped:', gradeErr);
           }
         }
+        // BUG_318 — the revised CTC is recorded as a real compensation row
+        // (EmployeeCompensation, source 'transfer') so the CTC history and the
+        // Promotion / Transfer screens show the real value, not ₹0.
+        const revisedCtcForComp = parseFloat(promotion?.revisedCtc);
+        if (promotion?.applyCtc !== false && promotion?.salaryRevision === 'Yes' && Number.isFinite(revisedCtcForComp) && revisedCtcForComp > 0) {
+          try {
+            const { upsertCompensation } = await import('@/lib/employee-compensation');
+            await upsertCompensation(db as unknown as Parameters<typeof upsertCompensation>[0], {
+              employeeId,
+              ctc: revisedCtcForComp,
+              effectiveFrom: transferDate ? new Date(String(transferDate).slice(0, 10) + 'T00:00:00') : new Date(),
+              source: 'transfer',
+              note: `Promotion with transfer${trfRequestNo ? ` ${trfRequestNo}` : ''}`,
+              createdById: submittedById,
+            });
+          } catch (compErr) {
+            console.warn('[Transfer POST] compensation row skipped:', compErr instanceof Error ? compErr.message : compErr);
+          }
+        }
       } catch (empErr) {
         console.error('[Transfer POST] Promotion employee update failed:', empErr);
       }
@@ -1505,7 +1600,11 @@ export async function POST(request: Request) {
     // remove the row that was just inserted and answer with the same 409.
     if (!isPromotion && !engineRequest) {
       try {
-        await db.$executeRawUnsafe(`DELETE FROM "Transfer" WHERE "id" = $1 AND "status" = 'pending' AND "requestNo" IS NULL`, transferId);
+        // The row was created milliseconds ago in THIS request and the engine
+        // never picked it up (approvalTiers is only written by the engine path)
+        // — BUG_310: requestNo is now set at insert, so the old
+        // `"requestNo" IS NULL` guard no longer identifies unstarted rows.
+        await db.$executeRawUnsafe(`DELETE FROM "Transfer" WHERE "id" = $1 AND "status" = 'pending' AND "approvalTiers" IS NULL`, transferId);
       } catch (e) {
         console.error('[Transfer POST] could not remove the unstarted transfer row:', e);
       }
@@ -1518,13 +1617,15 @@ export async function POST(request: Request) {
     }
 
     if (engineRequest) {
-      // Persist the engine request number + tier snapshot on the row (the
-      // snapshot keeps PATCH gates working if the config changes later).
+      // Persist the tier snapshot on the row (the snapshot keeps PATCH gates
+      // working if the config changes later). BUG_310 — the readable TRF-xxx
+      // number drawn at insert stays in "requestNo"; the engine's own REQ-xxx
+      // number keeps living in the engine tables and is resolved by refId.
       try {
         const wf = await getActiveWorkflow(db, tenantId, 'transfer');
         await db.$executeRawUnsafe(
-          `UPDATE "Transfer" SET "requestNo" = $1, "currentApprovalLevel" = 0, "approvalTiers" = $2::jsonb, "updatedAt" = NOW() WHERE "id" = $3`,
-          engineRequest.requestNo, JSON.stringify(wf?.tiers || []), transferId,
+          `UPDATE "Transfer" SET "currentApprovalLevel" = 0, "approvalTiers" = $1::jsonb, "updatedAt" = NOW() WHERE "id" = $2`,
+          JSON.stringify(wf?.tiers || []), transferId,
         );
       } catch { /* non-critical — the engine tables remain the source of truth */ }
 
@@ -1559,7 +1660,12 @@ export async function POST(request: Request) {
               {
                 success: true,
                 message: `Transfer applied — every configured approval level was skipped (${engineRequest.requestNo}).`,
-                transfer: { id: transferId, employeeId, employeeName: empName(employee), status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
+                transfer: {
+            id: transferId,
+            requestNo: trfRequestNo || null, // BUG_310
+            employeeId,
+            employeeName: empName(employee),
+            status: 'approved', transferDate, transferType: transferType || configuredTransfer.defaultTransferType, letterId: res.letterId },
                 approval: approvalView(engineRequest),
               },
               { status: 201, headers: corsHeaders() }
@@ -1602,6 +1708,7 @@ export async function POST(request: Request) {
           message: `Transfer request submitted. Pending approval — level ${engineRequest.currentLevel}/${engineRequest.totalLevels} (${engineRequest.requestNo}).`,
           transfer: {
             id: transferId,
+            requestNo: trfRequestNo || null, // BUG_310
             employeeId,
             employeeName: empDisplayName,
             employeeCode: empCode,
@@ -1639,6 +1746,7 @@ export async function POST(request: Request) {
           : 'Promotion recorded, but the employee record could not be updated. Please edit the employee manually or retry.',
         transfer: {
           id: transferId,
+          requestNo: trfRequestNo || null, // BUG_310
           employeeId,
           employeeName: transferRow ? `${transferRow.firstName || ''} ${transferRow.lastName || ''}`.trim() : '',
           employeeCode: transferRow?.employeeCode || '',

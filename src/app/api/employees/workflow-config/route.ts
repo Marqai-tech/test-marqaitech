@@ -26,7 +26,12 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { APPROVER_TYPE_LABELS, WorkflowTier } from '@/lib/approverResolve';
 
-const VALID_TYPES = ['update_profile', 'probation_confirmation', 'termination', 'resignation', 'transfer', 'employee_activation'];
+// HRMS_BUG_320 — 'promotion' added so a Promotion approval workflow can be
+// SAVED from /employees/approval-config (the settings page dropdown lists it;
+// the promotion route reads the configured chain via getActiveWorkflow(...,
+// 'promotion') and the engine runs it like a transfer). The approval engine
+// itself is type-agnostic — only this whitelist needed the new type.
+const VALID_TYPES = ['update_profile', 'probation_confirmation', 'termination', 'resignation', 'transfer', 'employee_activation', 'promotion'];
 const VALID_APPROVER_TYPES = ['reporting_manager', 'hr_admin', 'hr_head', 'tenant_admin', 'ceo', 'specific_user', 'specific_employee', 'finance'];
 
 /** BUG_525 — mirror of the engine's WorkflowOptions defaults (approvalEngine.ts). */

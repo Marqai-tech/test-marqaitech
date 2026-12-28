@@ -14,6 +14,12 @@ const WF_TYPES: [string, string, string, string][] = [
   ['probation_confirmation', 'Probation Confirmation', '/employees/probation', 'Probation review → confirm/extend/terminate'],
   // BUG_514 — one company per tenant: the description no longer mentions "companies"
   ['transfer', 'Transfer', '/employees/transfer', 'Employee transfer between departments/branches'],
+  // HRMS_BUG_320 — Promotion was missing from the request-type list, so no
+  // Promotion approval workflow could ever be configured. The list in
+  // employee-module-rules.ts is not editable here, so the extended type is
+  // declared locally (the workflow-config API whitelist and the promotion
+  // route read the same 'promotion' workflowType).
+  ['promotion', 'Promotion', '/employees/promotion', 'Employee promotion with designation / CTC revision — routes through the configured chain like Transfer'],
   ['termination', 'Termination', '/employees/termination', 'Involuntary separation with compliance checks'],
   ['resignation', 'Resignation', '/employees/resignation', 'Voluntary resignation with exit survey'],
 ];

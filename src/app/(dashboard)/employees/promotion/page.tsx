@@ -55,6 +55,11 @@ import {
   useEmployeeOptions,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
+// BUG_317/316 — move rules shared with the Transfer screen (higher-level
+// designations only for promotions; active employees only in the picker).
+import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/employee-promotion';
+// BUG_318 — CTC helpers: default salary structure + honest ₹ formatting.
+import { defaultComponentsFromCtc, formatInrCtc, type CompensationComponent } from '@/lib/employee-compensation';
 import '../emp-styles.css';
 
 const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
@@ -63,7 +68,6 @@ const PROMO_TYPES = ['Vertical (role + level)', 'Grade only (same role)', 'Promo
 const LETTER_STYLES = ['Classic', 'Modern', 'Celebration'];
 const PROMO_REASONS = ['Consistent high performance', 'Expanded responsibilities', 'Annual appraisal cycle', 'Retention', 'Vacancy / backfill', 'Skill certification'];
 const LEVEL_OPTIONS = ['L1', 'L2', 'L3', 'L4', 'L5'];
-const BRK: Array<[string, number]> = [['Basic', .4], ['HRA', .2], ['Special allowance', .28], ['Employer PF', .06], ['Variable / bonus', .06]];
 
 interface PromoStats {
   promotionsThisCycle: number;
@@ -74,13 +78,17 @@ interface PromoStats {
 
 interface PipelineRow {
   id: string;
+  requestNo: string | null;
   employeeName: string;
   code: string;
   fromDesignation: string;
   toDesignation: string;
   hikePercent: number | null;
+  revisedCtc: number | null;
   status: string;
   effectiveDate: string | null;
+  letterStatus: string | null;
+  letterSentAt: string | null;
 }
 
 interface PromoEmployee {
@@ -89,10 +97,14 @@ interface PromoEmployee {
   name: string;
   designation: string | null;
   level: string;
+  /** Numeric grade level from the Designation master (BUG_317 — drives the
+   *  higher-level-only designation list). */
+  designationLevel?: number | null;
   department: string | null;
   branch: string | null;
   managerName: string | null;
   salary: number;
+  ctcProvided?: boolean;
   salaryCurrency: string;
   dateOfJoining: string | null;
   status: string;
@@ -100,6 +112,7 @@ interface PromoEmployee {
 
 interface HistoryRow {
   id: string;
+  requestNo: string | null;
   fromDesignation: string;
   toDesignation: string;
   effectiveDate: string | null;
@@ -110,6 +123,11 @@ interface HistoryRow {
   approvedAt: string | null;
   promotionType: string | null;
   hikePercent: number | null;
+  proposedCtc: number | null;
+  currentCtc: number | null;
+  proposedComponents: CompensationComponent[] | null;
+  letterStatus: string | null;
+  letterSentAt: string | null;
 }
 
 interface DesignationRow {
@@ -120,6 +138,12 @@ interface DesignationRow {
 
 function inr(n: number): string {
   return `₹ ${Math.round(n).toLocaleString('en-IN')}`;
+}
+
+/** BUG_318 — CTC display: 'Not provided' when no CTC exists (never ₹0). */
+function ctcLabel(n: number | null | undefined, currency = 'INR'): string {
+  if (n === null || n === undefined || !Number.isFinite(Number(n)) || Number(n) <= 0) return 'Not provided';
+  return formatInrCtc(Number(n), currency);
 }
 
 function fmtDate(v: string | null | undefined): string {
@@ -139,7 +163,7 @@ export default function PromotionPage() {
   const userRole = useAuthStore((s) => s.user?.role) || '';
   const allowed = ALLOWED_ROLES.includes(userRole);
 
-  const { empOptions, managers, employees } = useEmployeeOptions();
+  const { managers, employees } = useEmployeeOptions();
   const { branches: companyBranches } = useCompanyOptions();
   const [designations, setDesignations] = useState<DesignationRow[]>([]);
 
@@ -147,10 +171,16 @@ export default function PromotionPage() {
   const [pipeline, setPipeline] = useState<PipelineRow[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
+  // BUG_316 — server-filtered promotable employees (active + joined + no
+  // pending/approved termination or resignation, NOT EXISTS in the API).
+  const [eligible, setEligible] = useState<Array<{ id: string; code: string; name: string; designation: string; designationLevel: number | null; department: string; branch: string; salary: number | null; dateOfJoining: string | null; employeeStatus: string }>>([]);
 
-  // Employee selection — deep link ?employeeId= preselects (Transfer redirect)
-  // via lazy state init (no sync setState in effects).
-  const [empId, setEmpId] = useState(() => searchParams.get('employeeId') || '');
+  // Employee selection — deep links preselect AND LOCK the picker:
+  //   ?employee=<id>          (Growth Path History → Start promotion, BUG_321)
+  //   ?employeeId=<id>&type=… (Transfer → Promotion with transfer)
+  const [empId, setEmpId] = useState(() => searchParams.get('employee') || searchParams.get('employeeId') || '');
+  const lockedFromQuery = Boolean(searchParams.get('employee') || searchParams.get('employeeId'));
+  const [pickerUnlocked, setPickerUnlocked] = useState(false);
   const [emp, setEmp] = useState<PromoEmployee | null>(null);
   const [empLoading, setEmpLoading] = useState(false);
 
@@ -170,12 +200,25 @@ export default function PromotionPage() {
   const [just, setJust] = useState('');
   const [resp, setResp] = useState('');
 
+  // BUG_318 — revised CTC: direct ₹/year input OR hike % (each derives the
+  // other). The component table is editable; when untouched it is re-prefilled
+  // from defaultComponentsFromCtc(revised) and must sum to the revised CTC.
+  const [revisedInput, setRevisedInput] = useState('');
+  const [comps, setComps] = useState<CompensationComponent[]>([]);
+  const [compsDirty, setCompsDirty] = useState(false);
+  const [compError, setCompError] = useState<string | null>(null);
+  const [ctcError, setCtcError] = useState<string | null>(null);
+
   // Letter modal
   const [letter, setLetter] = useState(false);
   const [style, setStyle] = useState('Classic');
   const [opts, setOpts] = useState({ salary: true, resp: true, sign: true, ack: true });
   const [signatory, setSignatory] = useState('HR Head');
   const [gen, setGen] = useState(false);
+  // BUG_319 — delivery state of the letter (Send to employee).
+  const [letterState, setLetterState] = useState<{ status: 'idle' | 'sending' | 'sent' | 'failed'; sentAt?: string | null; error?: string | null }>({ status: 'idle' });
+  // The promotion row the letter was generated for (Send persists the form first).
+  const [letterPromoId, setLetterPromoId] = useState<string | null>(null);
 
   // History modal
   const [histOpen, setHistOpen] = useState(false);
@@ -201,6 +244,8 @@ export default function PromotionPage() {
         lettersToAcknowledge: Number(st.lettersToAcknowledge) || 0,
       });
       setPipeline(Array.isArray(data.pipeline) ? (data.pipeline as PipelineRow[]) : []);
+      // BUG_316 — active employees only in the picker (server NOT EXISTS).
+      setEligible(Array.isArray(data.eligibleEmployees) ? (data.eligibleEmployees as typeof eligible) : []);
     } catch (err) {
       console.error('[Promotion] list fetch failed:', err);
       setListError(err instanceof Error ? err.message : 'Failed to load promotion data');
@@ -222,6 +267,9 @@ export default function PromotionPage() {
       setFMgr(e.managerName || '');
       setFLevel(nextLevel(e.level));
       setPct(15);
+      setRevisedInput('');
+      setCompsDirty(false);
+      setRoleChoice(null);
     } catch (err) {
       console.error('[Promotion] detail fetch failed:', err);
       setEmp(null);
@@ -262,14 +310,43 @@ export default function PromotionPage() {
     queueMicrotask(() => { void fetchDetail(activeEmpId); });
   }, [activeEmpId, fetchDetail]);
 
+  // BUG_318 (user note: "while adding an emp … we r not entering ctc details …
+  // it is showing 0") — the REAL current CTC comes from the compensation
+  // service (GET /api/employees/{id}/compensation); the employee payload
+  // (already compensation-aware on the API side) is the fallback. Missing CTC
+  // stays null → the UI reads 'Not provided', never ₹0.
+  const [compCtc, setCompCtc] = useState<number | null>(null);
+  const [compCurrency, setCompCurrency] = useState('INR');
+  useEffect(() => {
+    if (!activeEmpId) { setCompCtc(null); return; }
+    let cancelled = false;
+    queueMicrotask(() => {
+      fetch(apiUrl(`/api/employees/${encodeURIComponent(activeEmpId)}/compensation`), { headers: getAuthHeaders(), cache: 'no-store' })
+        .then((r) => r.json())
+        .then((c) => {
+          if (cancelled) return;
+          const eff = c?.effective || c?.active || null;
+          const ctcNum = eff && eff.ctc != null && Number(eff.ctc) > 0 ? Number(eff.ctc) : null;
+          setCompCtc(ctcNum);
+          if (eff?.currency) setCompCurrency(String(eff.currency));
+        })
+        .catch(() => { if (!cancelled) setCompCtc(null); });
+    });
+    return () => { cancelled = true; };
+  }, [activeEmpId]);
+
   const pickEmp = (evOrOpt: React.ChangeEvent<HTMLSelectElement> | string) => {
     const opt = typeof evOrOpt === 'string' ? evOrOpt : evOrOpt?.target?.value || '';
     const id = opt.slice(opt.lastIndexOf('·') + 1).trim();
-    const row = employees.find((e: { id?: unknown; employeeId?: unknown }) => String(e.employeeId ?? e.id) === id || String(e.id) === id);
-    const realId = String(row?.id ?? id);
+    // BUG_316 — resolve against the eligible list first, the hook list second.
+    const row = (eligible.length ? eligible : []).find((e) => String(e.id) === id || String(e.code) === id)
+      || employees.find((e: { id?: unknown; employeeId?: unknown }) => String(e.employeeId ?? e.id) === id || String(e.id) === id);
+    const realId = String((row as { id?: unknown } | undefined)?.id ?? id);
     setEmpId(realId);
     setRoleChoice(null);
     setLetter(false);
+    setLetterPromoId(null);
+    setLetterState({ status: 'idle' });
   };
 
   const empOpt = useMemo(() => {
@@ -278,17 +355,28 @@ export default function PromotionPage() {
     return `${emp.name} · ${code}`;
   }, [emp]);
 
-  // Suggested next role — the first designation one level above the current one
-  const suggestedRole = useMemo(() => {
-    if (!emp) return '';
-    const cur = designations.find((d) => d.title === emp.designation);
-    const curLv = cur?.level ?? null;
-    if (curLv && curLv > 1) {
-      const up = designations.find((d) => d.level === curLv - 1 && d.title !== emp.designation);
-      if (up) return up.title;
-    }
-    return emp.designation || '';
-  }, [emp, designations]);
+  // BUG_316 — picker options are ACTIVE employees only: the server-filtered
+  // eligible list when it answered, else the client-side mirror of the rule.
+  const empOptionsList = useMemo(() => {
+    const source = eligible.length
+      ? eligible
+      : employees.filter((e: Record<string, unknown>) => isMoveEligibleEmployee(e));
+    const opts = source.map((e: Record<string, unknown>) => {
+      const name = String(e.name ?? `${String(e.firstName ?? '').trim()} ${String(e.lastName ?? '').trim()}`).trim();
+      return `${name} · ${String(e.code ?? e.employeeId ?? e.id ?? '')}`;
+    }).filter((x: string) => !x.startsWith(' · '));
+    // Keep the preselected employee visible even before the lists settle.
+    if (emp && !opts.some((o) => o.endsWith(`· ${emp.code || emp.id}`))) opts.push(`${emp.name} · ${emp.code || emp.id}`);
+    return Array.from(new Set(opts));
+  }, [eligible, employees, emp]);
+
+  // Suggested next role — the first HIGHER-level designation (BUG_317: the
+  // Promotion picker must never list the current role or a lower one).
+  const higherDesignations = useMemo(
+    () => (emp ? filterDesignationsForMove(designations, { title: emp.designation, level: emp.designationLevel ?? null }, 'promotion') : []),
+    [emp, designations],
+  );
+  const suggestedRole = useMemo(() => higherDesignations[0]?.title || '', [higherDesignations]);
 
   // Proposed role — the user's explicit choice for THIS employee, else the
   // level-based suggestion (derive-during-render; no sync setState in effects).
@@ -296,9 +384,11 @@ export default function PromotionPage() {
   const effectiveRole = roleChoice && roleChoice.emp === activeEmpId ? roleChoice.role : suggestedRole;
 
   const roleOptions = useMemo(() => {
-    const titles = designations.map((d) => d.title);
+    // BUG_317 — HIGHER-level designations only; the user's explicit choice is
+    // kept visible so a saved draft's role does not vanish from the select.
+    const titles = higherDesignations.map((d) => d.title);
     return Array.from(new Set([effectiveRole, ...titles].filter(Boolean)));
-  }, [designations, effectiveRole]);
+  }, [higherDesignations, effectiveRole]);
 
   const branchOptions = useMemo(() =>
     Array.from(new Set([fBranch, ...companyBranches].filter(Boolean))),
@@ -306,17 +396,58 @@ export default function PromotionPage() {
 
   const managerOptions = useMemo(() => Array.from(new Set([fMgr, ...managers].filter(Boolean))), [managers, fMgr]);
 
-  const currentCtc = emp?.salary || 0;
-  const newCtc = currentCtc * (1 + pct / 100);
-  const outOfBand = pct < 8 || pct > 25;
+  // BUG_318 — CTC state: the compensation service is the source of truth; the
+  // employee payload (already compensation-aware) is the fallback. null means
+  // 'Not provided' — the promotion with salary revision is blocked until HR
+  // sets the CTC on the employee profile (inline error + link to the profile).
+  const currentCtc: number | null = (() => {
+    if (compCtc != null && compCtc > 0) return compCtc;
+    const s = Number(emp?.salary);
+    return Number.isFinite(s) && s > 0 ? s : null;
+  })();
+  const curCurrency = emp?.salaryCurrency || compCurrency || 'INR';
+  const revisedCtcNum = revisedInput.trim() !== '' ? parseFloat(revisedInput.replace(/[^\d.]/g, '')) : null;
+  const safeRevised = revisedCtcNum !== null && Number.isFinite(revisedCtcNum) && revisedCtcNum > 0 ? revisedCtcNum : null;
+  const hasRevision = safeRevised !== null;
+  // Components: pre-filled from defaultComponentsFromCtc(revised) until HR edits.
+  const displayComps: CompensationComponent[] = (() => {
+    if (compsDirty && comps.length) return comps;
+    if (safeRevised !== null) return defaultComponentsFromCtc(safeRevised);
+    return comps;
+  })();
+  const compsTotal = displayComps.reduce((s, c) => s + (Number(c.annual) || 0), 0);
+  const compsMismatch = safeRevised !== null && displayComps.length > 0
+    ? Math.abs(compsTotal - safeRevised) > 1 // ±₹1 rounding tolerance
+    : false;
+  const hikePct = safeRevised !== null && currentCtc
+    ? Number((((safeRevised - currentCtc) / currentCtc) * 100).toFixed(1))
+    : pct;
+  const newCtc: number = safeRevised !== null ? safeRevised : (currentCtc ? currentCtc * (1 + pct / 100) : 0);
+  const outOfBand = hikePct < 8 || hikePct > 25;
   const refNo = `MQ/HR/PRM/${new Date().getFullYear()}/${(emp?.code || '0000').replace(/\D/g, '').slice(-4) || '0000'}`;
 
   // ─── Submit paths ───
-  const post = async (draft: boolean) => {
-    if (!emp) { toast('Select an employee first', 'red'); return; }
-    if (!effectiveRole.trim()) { toast('Proposed designation is required', 'red'); return; }
-    if (!draft && !eff) { toast('Pick the effective date', 'red'); return; }
-    if (!draft && !just.trim()) { toast('Add a justification — it is shown to the approvers', 'red'); return; }
+  const post = async (draft: boolean): Promise<string | null> => {
+    if (!emp) { toast('Select an employee first', 'red'); return null; }
+    if (!effectiveRole.trim()) { toast('Proposed designation is required', 'red'); return null; }
+    if (!draft && !eff) { toast('Pick the effective date', 'red'); return null; }
+    if (!draft && !just.trim()) { toast('Add a justification — it is shown to the approvers', 'red'); return null; }
+    // BUG_318 — component totals must equal the revised CTC (inline + submit).
+    if (hasRevision && compsMismatch) {
+      setCompError(`Component total (${inr(compsTotal)}) must equal the revised CTC (${inr(safeRevised ?? 0)}) — adjust the rows or use Auto-balance.`);
+      toast('The salary structure does not add up to the revised CTC', 'red');
+      return null;
+    }
+    setCompError(null);
+    // BUG_318 (user note) — a promotion WITH salary revision requires the
+    // current CTC to exist (never ₹0): block with the exact inline message and
+    // a link to the employee profile Compensation section.
+    if (!draft && currentCtc === null) {
+      setCtcError('Enter the current CTC first — set it on the employee profile (Compensation)');
+      toast('Enter the current CTC first — set it on the employee profile (Compensation)', 'red');
+      return null;
+    }
+    setCtcError(null);
     try {
       const res = await fetch(apiUrl('/api/employees/promotion'), {
         method: 'POST',
@@ -330,8 +461,10 @@ export default function PromotionPage() {
           toBranch: fBranch,
           toManagerName: fMgr,
           promotionType: fType,
-          hikePercent: pct,
-          revisedCtc: newCtc,
+          hikePercent: hikePct,
+          revisedCtc: safeRevised ?? undefined,
+          currentCtc: currentCtc ?? undefined,
+          components: safeRevised !== null ? displayComps : undefined,
           effectiveDate: eff || undefined,
           arrears,
           probation,
@@ -344,14 +477,62 @@ export default function PromotionPage() {
       if (!res.ok || data?.error) throw new Error(String(data?.error || 'Failed to save the promotion'));
       toast(draft ? 'Draft saved — find it in the pipeline' : 'Promotion sent for approval');
       void fetchList();
+      const promo = data.promotion as { id?: string } | undefined;
+      const newId = promo?.id || null;
+      if (newId) setLetterPromoId(newId);
+      return newId;
     } catch (err) {
       console.error('[Promotion] submit failed:', err);
       toast(err instanceof Error ? err.message : 'Failed to save the promotion', 'red');
+      return null;
+    }
+  };
+
+  /** BUG_319 — Send to employee: persist the promotion (if new), then the API
+   *  renders the letter PDF, stores it in the employee's Documents, emails it
+   *  and creates the in-app notification. Delivery state is shown in the UI. */
+  const sendLetter = async () => {
+    let promoId = letterPromoId;
+    if (!promoId) {
+      promoId = await post(false);
+      if (!promoId) return; // post() already surfaced the error
+    }
+    setLetterState({ status: 'sending' });
+    try {
+      const res = await fetch(apiUrl('/api/employees/promotion'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          action: 'send_letter',
+          id: promoId,
+          signatory,
+          justification: just,
+          responsibilities: resp,
+        }),
+      });
+      const data = (await res.json()) as Record<string, unknown>;
+      if (!res.ok || data?.error) throw new Error(String(data?.error || 'Failed to send the letter'));
+      const st = String(data.letterStatus || '');
+      if (st === 'sent') {
+        setLetterState({ status: 'sent', sentAt: String(data.letterSentAt || new Date().toISOString()) });
+        toast(`Promotion letter sent to ${emp?.name || 'the employee'} — a copy is in their Documents`);
+      } else {
+        setLetterState({ status: 'failed', error: String(data.error || 'The letter could not be emailed') });
+        toast(String(data.error || 'The letter could not be emailed'), 'red');
+      }
+      void fetchList();
+    } catch (err) {
+      console.error('[Promotion] send letter failed:', err);
+      const msg = err instanceof Error ? err.message : 'Failed to send the letter';
+      setLetterState({ status: 'failed', error: msg });
+      toast(msg, 'red');
     }
   };
 
   const generate = () => {
     if (!just.trim()) { toast('Add a justification before generating the letter', 'red'); return; }
+    // BUG_319 — every open starts from a clean delivery state.
+    setLetterState({ status: 'idle' });
     setGen(true);
     setTimeout(() => { setGen(false); setLetter(true); }, 500);
   };
@@ -478,22 +659,43 @@ export default function PromotionPage() {
 
       <div className="cols-2-1">
         <Card>
-          <Section title="Employee">
+          <Section title="Employee"
+            sub={lockedFromQuery && !pickerUnlocked ? 'Preselected — opened from another module' : undefined}
+            right={lockedFromQuery && !pickerUnlocked ? (
+              <span className="row g8" style={{ alignItems: 'center' }}>
+                <Badge tone="green">Locked to the preselected employee</Badge>
+                <Btn small onClick={() => setPickerUnlocked(true)}>Change employee</Btn>
+              </span>
+            ) : undefined}>
             <Grid cols={3}>
               <Field label="Select Employee" req span={2}>
-                <Select value={empOpt} onChange={pickEmp} options={empOptions} placeholder={empOptions.length ? 'Select employee' : 'No employees found'} />
+                {/* BUG_321 — the query-param preselect locks the picker; BUG_316 —
+                    the options are ACTIVE employees only. */}
+                <Select
+                  value={empOpt}
+                  onChange={pickEmp}
+                  options={empOptionsList}
+                  disabled={lockedFromQuery && !pickerUnlocked}
+                  placeholder={empOptionsList.length ? 'Select employee' : 'No active employees found'}
+                />
               </Field>
               <Field label="Promotion Type" req>
                 <Select value={fType} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFType(e.target.value)} options={PROMO_TYPES} />
               </Field>
             </Grid>
+            {/* BUG_318 (user note) — missing CTC inline error with the profile link. */}
+            {ctcError && (
+              <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }}>
+                {ctcError} — <a href={`/employees/${emp?.id || ''}`} style={{ color: '#b91c1c', textDecoration: 'underline' }}>open the employee view</a>
+              </div>
+            )}
           </Section>
 
           <Section title="Current → Proposed" sub="Current values are read from the employee record">
             {emp ? (
               <div className="xfer">
                 <div className="xf-h"><span /><b>Current</b><span /><b>Proposed</b></div>
-                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setRoleChoice({ emp: activeEmpId, role: e.target.value })} options={roleOptions} /></div>
+                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setRoleChoice({ emp: activeEmpId, role: e.target.value })} options={roleOptions} placeholder={roleOptions.length ? 'Select designation' : 'No higher designation'} /></div>
                 <div className="xf-r"><span className="lbl">Grade / Level <em>*</em></span><div className="xf-cur">{emp.level}</div><Icon name="right" size={14} /><Select value={fLevel} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFLevel(e.target.value)} options={LEVEL_OPTIONS} /></div>
                 <div className="xf-r"><span className="lbl">Department</span><div className="xf-cur">{emp.department || '—'}</div><Icon name="right" size={14} /><div className="xf-cur xf-static">{emp.department || '—'}</div></div>
                 <div className="xf-r"><span className="lbl">Branch</span><div className="xf-cur">{emp.branch || '—'}</div><Icon name="right" size={14} /><Select value={fBranch} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFBranch(e.target.value)} options={branchOptions} /></div>
@@ -504,28 +706,60 @@ export default function PromotionPage() {
                 {empLoading ? 'Loading the employee record…' : 'Select an employee to read their current record'}
               </div>
             )}
+            {/* BUG_317 — honest empty state: no higher designation exists. */}
+            {emp && higherDesignations.length === 0 && (
+              <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>
+                No higher-level designation is configured above {emp.designation || 'this role'} — add the next level in Company → Designations to propose this promotion.
+              </div>
+            )}
           </Section>
 
-          <Section title="Compensation" right={<Badge tone="green">+{inr(newCtc - currentCtc)} / yr</Badge>}>
+          <Section title="Compensation" right={currentCtc ? <Badge tone="green">+{inr(Math.max(0, newCtc - currentCtc))} / yr</Badge> : <Badge tone="gray">CTC not provided</Badge>}>
             <div className="pr-comp">
-              <div className="pr-ctc"><span>Current CTC</span><b>{inr(currentCtc)}</b></div>
+              <div className="pr-ctc"><span>Current CTC</span><b>{ctcLabel(currentCtc, curCurrency)}</b></div>
               <div className="pr-slider">
-                <div className="row jb"><span className="lbl">Hike %</span><b className="pr-pct">{pct}%</b></div>
+                <div className="row jb"><span className="lbl">Hike %</span><b className="pr-pct">{hikePct}%</b></div>
                 <input
                   type="range"
                   min={0}
                   max={40}
-                  value={pct}
-                  onChange={(e) => setPct(Number(e.target.value))}
-                  style={{ '--p': `${(pct / 40) * 100}%` } as React.CSSProperties}
+                  value={Math.max(0, Math.min(40, hikePct))}
+                  onChange={(e) => {
+                    // BUG_318 — the slider derives the revised CTC from the
+                    // current one (revised = current × (1 + pct / 100)).
+                    const p = Number(e.target.value);
+                    setPct(p);
+                    if (currentCtc) setRevisedInput(String(Math.round(currentCtc * (1 + p / 100))));
+                    else setRevisedInput('');
+                  }}
+                  style={{ '--p': `${(Math.max(0, Math.min(40, hikePct)) / 40) * 100}%` } as React.CSSProperties}
                   aria-label="Hike percentage"
                 />
                 <div className="pr-band"><span>Band for {fLevel || emp?.level || 'L3'}: 8% – 25%</span>{outOfBand && <em>Outside band — needs CHRO approval</em>}</div>
               </div>
-              <div className="pr-ctc nw"><span>Revised CTC</span><b>{inr(newCtc)}</b></div>
+              <div className="pr-ctc nw"><span>Revised CTC (₹ / year)</span><b>{ctcLabel(newCtc, curCurrency)}</b></div>
             </div>
+            {currentCtc === null && (
+              <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>
+                No CTC on record for this employee — enter it on the employee profile (Compensation) before proposing a salary revision.
+              </div>
+            )}
             <div className="mt16">
               <Grid cols={3}>
+                <Field label="Revised CTC (₹ / year)" hint={hasRevision && currentCtc ? `Increment +${hikePct}%` : 'Enter the new annual CTC, or use the hike slider'}>
+                  <Input
+                    placeholder={currentCtc ? `e.g. ${Math.round(currentCtc * 1.15)}` : 'Set the current CTC first'}
+                    value={revisedInput}
+                    disabled={currentCtc === null}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                      // Direct ₹ input — the hike % is derived from it.
+                      const v = e.target.value.replace(/[^\d.]/g, '');
+                      setRevisedInput(v);
+                      const n = parseFloat(v);
+                      if (currentCtc && Number.isFinite(n) && n > 0) setPct(Number((((n - currentCtc) / currentCtc) * 100).toFixed(1)));
+                    }}
+                  />
+                </Field>
                 <Field label="Effective Date" req>
                   <Input type="date" value={eff} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEff(e.target.value)} />
                 </Field>
@@ -533,6 +767,67 @@ export default function PromotionPage() {
                 <Field label="Probation in new role"><Select value={probation} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setProbation(e.target.value)} options={['None', '3 months', '6 months']} /></Field>
               </Grid>
             </div>
+            {/* BUG_318 — editable salary-structure table; totals must equal the
+                revised CTC (validated inline and on submit). */}
+            {hasRevision && (
+              <div className="mt16" style={{ border: '1px solid var(--bd)', borderRadius: 10, padding: 14, background: '#fafcfb' }}>
+                <div className="row jb" style={{ marginBottom: 8 }}>
+                  <b className="sm">Revised salary structure (annual)</b>
+                  <Btn small onClick={() => { setComps(defaultComponentsFromCtc(safeRevised ?? 0)); setCompsDirty(true); }}>Reset to default split</Btn>
+                </div>
+                <div className="tbl-wrap"><table className="tbl">
+                  <thead><tr><th>Component</th><th style={{ textAlign: 'right' }}>Annual (₹)</th><th style={{ textAlign: 'right' }}>Monthly (₹)</th></tr></thead>
+                  <tbody>
+                    {displayComps.map((c, i) => (
+                      <tr key={`${c.component}-${i}`}>
+                        <td>{c.component}</td>
+                        <td style={{ textAlign: 'right' }}>
+                          <input
+                            className="inp"
+                            style={{ width: 140, textAlign: 'right' }}
+                            value={String(Math.round(Number(c.annual) || 0))}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value.replace(/[^\d.]/g, '')) || 0;
+                              setComps((prev) => {
+                                const base = prev.length ? prev : displayComps;
+                                const next = base.map((x, xi) => xi === i ? { ...x, annual: v, monthly: Math.round(v / 12) } : x);
+                                return next;
+                              });
+                              setCompsDirty(true);
+                            }}
+                          />
+                        </td>
+                        <td style={{ textAlign: 'right' }} className="muted">{Math.round((Number(c.annual) || 0) / 12).toLocaleString('en-IN')}</td>
+                      </tr>
+                    ))}
+                    <tr className="tot"><td><b>Total</b></td><td style={{ textAlign: 'right' }}><b style={{ color: compsMismatch ? '#b91c1c' : undefined }}>{inr(compsTotal)}</b></td><td style={{ textAlign: 'right' }} className="muted">{inr(compsTotal / 12)}</td></tr>
+                  </tbody>
+                </table></div>
+                <div className="row jb" style={{ marginTop: 8 }}>
+                  <span className="xs" style={{ color: compsMismatch ? '#b91c1c' : '#15803d' }}>
+                    {compsMismatch
+                      ? `Components total ${inr(compsTotal)} — must equal the revised CTC ${inr(safeRevised ?? 0)}`
+                      : `Components match the revised CTC (${inr(safeRevised ?? 0)})`}
+                  </span>
+                  {compsMismatch && (
+                    <Btn small onClick={() => {
+                      // Auto-balance — put the remainder on the last component.
+                      setComps((prev) => {
+                        const base = prev.length ? prev : displayComps;
+                        if (!base.length || safeRevised === null) return base;
+                        const head = base.slice(0, -1).map((x) => ({ ...x }));
+                        const headSum = head.reduce((s, x) => s + (Number(x.annual) || 0), 0);
+                        const last = base[base.length - 1];
+                        const lastAnnual = Math.max(0, safeRevised - headSum);
+                        return [...head, { ...last, annual: lastAnnual, monthly: Math.round(lastAnnual / 12) }];
+                      });
+                      setCompsDirty(true);
+                    }}>Auto-balance</Btn>
+                  )}
+                </div>
+                {compError && <div className="xs" style={{ color: '#b91c1c', marginTop: 6 }}>{compError}</div>}
+              </div>
+            )}
           </Section>
 
           <Section title="Justification">
@@ -584,7 +879,7 @@ export default function PromotionPage() {
                 </div>
                 <dl className="mini">
                   <dt>Effective</dt><dd>{fmtDate(eff || null)}</dd>
-                  <dt>Hike</dt><dd>{pct}% · {inr(newCtc)}</dd>
+                  <dt>Hike</dt><dd>{hikePct}% · {inr(newCtc)}</dd>
                   <dt>Reports to</dt><dd>{fMgr || '—'}</dd>
                 </dl>
               </div>
@@ -611,7 +906,11 @@ export default function PromotionPage() {
                   <Avatar name={p.employeeName} size={28} />
                   <div>
                     <b>{p.employeeName}</b>
-                    <span>{p.fromDesignation || '—'} → {p.toDesignation || '—'}{p.effectiveDate ? ` · ${fmtDate(p.effectiveDate)}` : ''}</span>
+                    {/* BUG_310 — readable PRM-xxx number on every pipeline row. */}
+                    <span>{p.requestNo ? `${p.requestNo} · ` : ''}{p.fromDesignation || '—'} → {p.toDesignation || '—'}{p.effectiveDate ? ` · ${fmtDate(p.effectiveDate)}` : ''}{p.revisedCtc ? ` · ${inr(p.revisedCtc)}` : ''}</span>
+                    {/* BUG_319 — delivery state of the letter. */}
+                    {p.letterStatus === 'sent' && <span className="muted xs">Letter sent ✓ {p.letterSentAt ? fmtDate(p.letterSentAt) : ''}</span>}
+                    {p.letterStatus === 'failed' && <span className="xs" style={{ color: '#b91c1c' }}>Letter delivery failed</span>}
                   </div>
                   <Badge tone={tone}>{p.status === 'pending' ? 'Pending' : p.status === 'approved' ? 'Approved' : p.status === 'rejected' ? 'Rejected' : 'Draft'}</Badge>
                   {p.status === 'pending' && (
@@ -650,10 +949,12 @@ export default function PromotionPage() {
                   <div>
                     <b>{h.fromDesignation} → {h.toDesignation}</b>
                     <span>
+                      {h.requestNo ? `${h.requestNo} · ` : ''}
                       {fmtDate(h.effectiveDate)}
-                      {h.hikePercent != null ? ` · +${h.hikePercent}%` : ''}
+                      {h.proposedCtc ? ` · ${ctcLabel(h.proposedCtc)}` : (h.hikePercent != null ? ` · +${h.hikePercent}%` : '')}
                       {h.promotionType ? ` · ${h.promotionType}` : ''}
                       {h.approvedBy ? ` · by ${h.approvedBy}` : ''}
+                      {h.letterStatus === 'sent' ? ' · letter sent' : ''}
                     </span>
                   </div>
                   <Badge tone={tone}>{h.status === 'pending' ? 'Pending' : h.status === 'approved' ? 'Approved' : h.status === 'rejected' ? 'Rejected' : 'Draft'}</Badge>
@@ -675,9 +976,23 @@ export default function PromotionPage() {
         sub={`${refNo} · auto-filled from the promotion form`}
         footer={
           <>
-            <span className="muted xs f1">Letter is locked once sent. A copy is stored in the employee&apos;s documents.</span>
+            {/* BUG_319 — real delivery state: sending / Sent ✓ with date / failed + retry. */}
+            <span className="muted xs f1">
+              {letterState.status === 'sent' && <>Sent ✓ {fmtDate(letterState.sentAt || null)} — a copy is in the employee&apos;s documents</>}
+              {letterState.status === 'sending' && 'Sending the letter to the employee…'}
+              {letterState.status === 'failed' && <span style={{ color: '#b91c1c' }}>{letterState.error || 'Delivery failed'} — you can retry</span>}
+              {(letterState.status === 'idle') && <>Letter is locked once sent. A copy is stored in the employee&apos;s documents.</>}
+            </span>
+            {letterState.status === 'failed' && <Btn icon="refresh" onClick={() => { void sendLetter(); }}>Retry</Btn>}
             <Btn icon="download" onClick={printLetter}>Download PDF</Btn>
-            <Btn variant="primary" icon="send" onClick={() => { setLetter(false); toast(`Promotion letter generated for ${emp?.name || 'the employee'} — share the PDF for e-sign`); }}>Send to employee</Btn>
+            <Btn
+              variant="primary"
+              icon="send"
+              disabled={letterState.status === 'sending' || letterState.status === 'sent'}
+              onClick={() => { void sendLetter(); }}
+            >
+              {letterState.status === 'sending' ? 'Sending…' : letterState.status === 'sent' ? 'Sent ✓' : 'Send to employee'}
+            </Btn>
           </>
         }
       >
@@ -741,12 +1056,13 @@ export default function PromotionPage() {
                   )}
                   {opts.salary && (
                     <>
-                      <p>Your annual Cost to Company has been revised from {inr(currentCtc)} to <b>{inr(newCtc)}</b>, an increase of {pct}%. The revised structure is given below.</p>
+                      {/* BUG_318 — REAL components with the real total (never zeros). */}
+                      <p>Your annual Cost to Company has been revised from {ctcLabel(currentCtc, curCurrency)} to <b>{inr(newCtc)}</b>, an increase of {hikePct}%. The revised structure is given below.</p>
                       <table className="lt-tbl">
                         <thead><tr><th>Component</th><th>Annual (₹)</th><th>Monthly (₹)</th></tr></thead>
                         <tbody>
-                          {BRK.map(([c, p]) => (
-                            <tr key={c}><td>{c}</td><td>{Math.round(newCtc * p).toLocaleString('en-IN')}</td><td>{Math.round((newCtc * p) / 12).toLocaleString('en-IN')}</td></tr>
+                          {displayComps.map((c, i) => (
+                            <tr key={`${c.component}-${i}`}><td>{c.component}</td><td>{Math.round(Number(c.annual) || 0).toLocaleString('en-IN')}</td><td>{Math.round((Number(c.annual) || 0) / 12).toLocaleString('en-IN')}</td></tr>
                           ))}
                           <tr className="tot"><td>Total CTC</td><td>{Math.round(newCtc).toLocaleString('en-IN')}</td><td>{Math.round(newCtc / 12).toLocaleString('en-IN')}</td></tr>
                         </tbody>
