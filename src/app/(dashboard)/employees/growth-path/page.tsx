@@ -26,6 +26,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   apiUrl,
   Avatar,
@@ -367,6 +368,13 @@ function AscentChart({ events, j }: { events: GrowthEvent[]; j: Journey }) {
 export default function GrowthPathHistoryPage() {
   const userRole = useAuthStore((s) => s.user?.role) || '';
   const allowed = ALLOWED_ROLES.includes(userRole);
+  // BUG_321 — "Start promotion" opens the Promotion module with the employee
+  // preselected (the promotion page reads ?employee= and locks the picker).
+  const router = useRouter();
+  const startPromotion = (employeeId: string | null | undefined) => {
+    if (!employeeId) { toast('Select an employee first', 'red'); return; }
+    router.push(`/employees/promotion?employee=${encodeURIComponent(String(employeeId))}`);
+  };
 
   const [emps, setEmps] = useState<EmpSummary[]>([]);
   const [recentPromoted, setRecentPromoted] = useState<RecentPromoted[]>([]);
@@ -595,7 +603,8 @@ export default function GrowthPathHistoryPage() {
         actions={
           <>
             <Btn icon="download" onClick={exportJourney} disabled={!detail || !j}>Career Statement</Btn>
-            <Btn variant="primary" icon="trend" onClick={() => toast('Promotion module is coming soon')}>Start Promotion</Btn>
+            {/* BUG_321 — navigates to the Promotion page with this employee preselected. */}
+            <Btn variant="primary" icon="trend" onClick={() => startPromotion(sel?.id || emp?.id)}>Start Promotion</Btn>
           </>
         }
       />
@@ -790,7 +799,7 @@ export default function GrowthPathHistoryPage() {
                 variant="primary"
                 icon="trend"
                 style={{ width: '100%', justifyContent: 'center', marginTop: 14 }}
-                onClick={() => toast('Promotion module is coming soon')}
+                onClick={() => startPromotion(emp.id)}
               >
                 Start promotion for {emp.name.split(' ')[0]}
               </Btn>
