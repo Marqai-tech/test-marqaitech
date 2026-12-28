@@ -1,0 +1,418 @@
+/**
+ * /api/genspark-onboarding/list-actions — Onboarding List action wiring.
+ *
+ * Every per-row action on the Onboarding List screen (the genspark module's
+ * table) lands here and writes to the REAL HRMS tables, so changes survive a
+ * reload (the state endpoint re-reads them on next mount):
+ *
+ *   GET  /  → picker pool: active employees (id, name, dept, title, isManager)
+ *            for the Assign Manager / Buddy modal.
+ *
+ *   POST    { action, ... }:
+ *     add-task       → OnboardingTask.create (+ employee notification)
+ *     remind         → lastRemindedAt on open tasks + in-app notification to
+ *                      the joiner & their manager + best-effort reminder email
+ *     set-status     → Employee.onboardingStatus (on_hold | in_progress |
+ *                      cancelled); cancelled also waives open tasks and
+ *                      releases allocated assets back to inventory
+ *     extend-target  → shifts every OPEN task's due date so the furthest
+ *                      due date becomes the new target (delta days)
+ *     assign-team    → Employee.reportingManagerId + buddyEmployeeId (+ the
+ *                      PreboardingCandidate link + open buddy_setup tasks),
+ *                      notifies both people
+ *
+ * Every action also writes a structured AuditLog row (targetEmployeeId set)
+ * which the state endpoint replays as the onboarding Activity Log history
+ * and the On-Hold / Withdrawn reason.
+ */
+import { NextRequest } from 'next/server';
+import { resolveGOScope, GO_CORS, goErr } from '@/lib/genspark-onboarding-api';
+import { createNotification } from '@/lib/notifications';
+import { sendEmail } from '@/lib/email';
+
+export const dynamic = 'force-dynamic';
+
+const DAY = 86400000;
+const iso = (d: unknown) => {
+  if (!d) return '';
+  const dt = d instanceof Date ? d : new Date(String(d));
+  return isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+};
+
+/** Genspark category label → OnboardingTask.category (inverse of state catOf). */
+const CAT_MAP: Record<string, string> = {
+  'General': 'general',
+  'Documents': 'hr_docs',
+  'BGV': 'bgv',
+  'IT & Assets': 'it_setup',
+  'Payroll': 'payroll_setup',
+  'Policy': 'compliance',
+  'Training': 'training',
+  'Manager & Buddy': 'buddy_setup',
+  'Review': 'follow_up',
+};
+
+/** Genspark owner label → OnboardingTask.ownerRole. */
+const OWNER_MAP: Record<string, string> = {
+  'HR': 'hr',
+  'IT': 'it',
+  'Payroll': 'finance',
+  'Reporting Manager': 'manager',
+  'Buddy': 'buddy',
+  'New Joiner': 'employee',
+  'Facilities': 'hr',
+  'Trainer': 'trainer',
+};
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: GO_CORS });
+}
+
+/* ─────────────────────────── GET: picker pool ─────────────────────────── */
+export async function GET(request: NextRequest) {
+  const scope = await resolveGOScope(request);
+  if ('error' in scope) return goErr(scope.message, scope.status);
+  const { db } = scope;
+  try {
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."email",
+              d."name" AS dept, dg."title" AS title,
+              (SELECT COUNT(*)::int FROM "Employee" r WHERE r."reportingManagerId" = e."id") AS reports
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+        WHERE e."status" = 'active'
+        ORDER BY e."firstName", e."lastName" LIMIT 500`,
+    ).catch(() => [])) as Array<{ id: string; employeeId: string; firstName: string; lastName: string; email: string; dept: string | null; title: string | null; reports: number }>;
+
+    return Response.json({
+      employees: rows.map(r => ({
+        id: r.id,
+        employeeId: r.employeeId,
+        name: [r.firstName, r.lastName].filter(Boolean).join(' ').trim(),
+        email: r.email || '',
+        dept: r.dept || '',
+        title: r.title || '',
+        isManager: Number(r.reports || 0) > 0,
+      })),
+    }, { headers: GO_CORS });
+  } catch (err) {
+    console.error('[go-list-actions GET]', err);
+    return goErr('Failed to load employee pool', 500);
+  }
+}
+
+/* ─────────────────────────── POST: actions ─────────────────────────── */
+export async function POST(request: NextRequest) {
+  const scope = await resolveGOScope(request);
+  if ('error' in scope) return goErr(scope.message, scope.status);
+  const { db, userId } = scope;
+
+  try {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const action = String(body.action || '');
+
+    /* Caller identity (name for audit + tenant for notifications). */
+    const meRows = (await db.$queryRawUnsafe(
+      `SELECT u."name", u."tenantId", (e."firstName" || ' ' || e."lastName") AS empname
+         FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id"
+        WHERE u."id" = $1 LIMIT 1`,
+      userId,
+    ).catch(() => [])) as Array<{ name: string | null; tenantId: string | null; empname: string | null }>;
+    const who = (meRows[0]?.empname || meRows[0]?.name || 'HR Admin').trim();
+    const tenantId = meRows[0]?.tenantId || null;
+
+    /* Shared: load the onboarding employee (Employee row). */
+    const employeeDbId = String(body.employeeDbId || '');
+    if (!employeeDbId) return goErr('employeeDbId is required');
+    const loadEmp = async () => {
+      const rows = (await db.$queryRawUnsafe(
+        `SELECT e."id", e."employeeId", e."firstName", e."lastName", e."email", e."userId",
+                e."dateOfJoining", e."onboardingStatus", e."preboardingCandidateId",
+                d."name" AS dept, dg."title" AS title,
+                (m."firstName" || ' ' || m."lastName") AS manager, m."userId" AS managerUserId
+           FROM "Employee" e
+           LEFT JOIN "Department" d ON d."id" = e."departmentId"
+           LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+           LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"
+          WHERE e."id" = $1 LIMIT 1`,
+        employeeDbId,
+      ).catch(() => [])) as Array<{
+        id: string; employeeId: string; firstName: string; lastName: string; email: string;
+        userId: string | null; dateOfJoining: Date | null; onboardingStatus: string | null;
+        preboardingCandidateId: string | null; dept: string | null; title: string | null;
+        manager: string | null; managerUserId: string | null;
+      }>;
+      if (!rows[0]) return null;
+      const r = rows[0];
+      return {
+        ...r,
+        name: [r.firstName, r.lastName].filter(Boolean).join(' ').trim(),
+        doj: iso(r.dateOfJoining),
+      };
+    };
+
+    /* Shared: structured audit row — replayed by /state as Activity Log. */
+    const audit = async (act: string, details: Record<string, unknown>) => {
+      try {
+        await db.auditLog.create({
+          data: {
+            userId,
+            action: act,
+            module: 'onboarding',
+            targetEmployeeId: employeeDbId,
+            details: JSON.stringify({ by: who, at: new Date().toISOString(), ...details }),
+          },
+        });
+      } catch { /* best-effort */ }
+    };
+    const notifyUser = async (uid: string | null, title: string, message: string, link = '/onboarding/my', type = 'info') => {
+      if (!uid || !tenantId) return;
+      try {
+        await createNotification({ tenantId, userId: uid, title, message, type, category: 'onboarding', link });
+      } catch { /* best-effort */ }
+    };
+
+    /* ── 1. ADD TASK ────────────────────────────────────────────────── */
+    if (action === 'add-task') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const title = String(body.title || '').trim();
+      const dueDate = String(body.dueDate || '');
+      if (!title) return goErr('Task title is required');
+      const cat = CAT_MAP[String(body.category || 'General')] || 'general';
+      const ownerRole = OWNER_MAP[String(body.owner || 'HR')] || 'hr';
+      if (!dueDate || isNaN(new Date(dueDate).getTime())) return goErr('A valid dueDate is required');
+
+      const task = await db.onboardingTask.create({
+        data: {
+          employeeId: emp.id,
+          task: title,
+          category: cat,
+          status: 'pending',
+          dueDate: new Date(dueDate),
+          assignedBy: who,
+          notes: body.notes ? String(body.notes) : null,
+          priority: ['low', 'medium', 'high'].includes(String(body.priority)) ? String(body.priority) : 'medium',
+          ownerRole,
+        },
+      });
+      await notifyUser(
+        emp.userId,
+        'New onboarding task assigned',
+        `"${title}" has been added to your onboarding checklist${dueDate ? ` — due ${dueDate}` : ''}.`,
+      );
+      await audit('ONBOARDING_TASK_ADDED', { employeeId: emp.employeeId, name: emp.name, taskId: task.id, title, category: cat, owner: String(body.owner || 'HR'), assignee: String(body.assignee || ''), due: dueDate });
+      return Response.json({ ok: true, taskId: task.id }, { headers: GO_CORS });
+    }
+
+    /* ── 2. SEND REMINDER ──────────────────────────────────────────── */
+    if (action === 'remind') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const open = (await db.$queryRawUnsafe(
+        `SELECT t."id", t."task", t."dueDate" FROM "OnboardingTask" t
+          WHERE t."employeeId" = $1 AND t."status" NOT IN ('completed','waived','skipped')
+          ORDER BY t."dueDate" ASC NULLS LAST LIMIT 20`,
+        emp.id,
+      ).catch(() => [])) as Array<{ id: string; task: string; dueDate: Date | null }>;
+
+      if (open.length) {
+        await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask" SET "lastRemindedAt" = NOW(), "updatedAt" = NOW()
+            WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped')`,
+          emp.id,
+        ).catch(() => 0);
+      }
+
+      const listTxt = open.slice(0, 8).map(t => `• ${t.task}${t.dueDate ? ` (due ${iso(t.dueDate)})` : ''}`).join('<br/>');
+      const summary = open.length
+        ? `${open.length} pending item${open.length > 1 ? 's' : ''}`
+        : 'your onboarding checklist';
+
+      await notifyUser(emp.userId, 'Onboarding reminder', `This is a friendly reminder to complete ${summary}.`, undefined, 'warning');
+      await notifyUser(emp.managerUserId, `Reminder sent to ${emp.name}`, `An onboarding reminder was sent to ${emp.name} for ${summary}.`, '/genspark-onboarding?tab=list');
+
+      /* Best-effort email (Resend first, env SMTP fallback — see lib/email). */
+      let emailSent = false;
+      if (emp.email) {
+        try {
+          const res = await sendEmail({
+            to: emp.email,
+            subject: `Reminder: complete your onboarding (${emp.name || 'onboarding'})`,
+            html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1e293b">
+<p>Hi ${emp.name || 'there'},</p>
+<p>This is a friendly reminder to complete your pending onboarding items:</p>
+${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting for you in the HRMS portal.</p>'}
+<p>Please log in to the HRMS portal to review and submit them.</p>
+<p style="color:#64748b;font-size:12px">— 3 Boxes HRMS (Onboarding)</p></div>`,
+          });
+          emailSent = Boolean(res?.success);
+        } catch { /* email is best-effort */ }
+      }
+
+      await audit('ONBOARDING_REMINDER_SENT', { employeeId: emp.employeeId, name: emp.name, count: open.length, emailSent });
+      return Response.json({ ok: true, tasks: open.length, emailSent }, { headers: GO_CORS });
+    }
+
+    /* ── 3. SET STATUS (On Hold / Resume / Withdraw) ───────────────── */
+    if (action === 'set-status') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const status = String(body.status || '');
+      const reason = String(body.reason || '').trim();
+      if (!['on_hold', 'in_progress', 'cancelled'].includes(status)) {
+        return goErr('status must be on_hold | in_progress | cancelled');
+      }
+      if ((status === 'on_hold' || status === 'cancelled') && !reason) {
+        return goErr('A reason is required to hold or withdraw an onboarding');
+      }
+
+      await db.$executeRawUnsafe(
+        `UPDATE "Employee" SET "onboardingStatus" = $2, "updatedAt" = NOW() WHERE "id" = $1`,
+        emp.id, status,
+      );
+
+      let waived = 0;
+      let assetsReleased = 0;
+      if (status === 'cancelled') {
+        /* Joiner backed out — open tasks are waived so they stop counting as
+           pending, and allocated assets return to inventory. */
+        waived = await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask"
+              SET "status" = 'waived', "waivedReason" = $2, "waivedByName" = $3, "waivedAt" = NOW(), "updatedAt" = NOW()
+            WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped')`,
+          emp.id, `Onboarding withdrawn — ${reason}`, who,
+        ).catch(() => 0);
+        assetsReleased = await db.$executeRawUnsafe(
+          `UPDATE "Asset" SET "status" = 'available', "updatedAt" = NOW()
+            WHERE "id" IN (SELECT "assetId" FROM "AssetAssignment" WHERE "employeeId" = $1 AND "returnDate" IS NULL)`,
+          emp.id,
+        ).catch(() => 0);
+        await db.$executeRawUnsafe(
+          `UPDATE "AssetAssignment" SET "returnDate" = NOW(), "updatedAt" = NOW()
+            WHERE "employeeId" = $1 AND "returnDate" IS NULL`,
+          emp.id,
+        ).catch(() => 0);
+      }
+
+      await audit('ONBOARDING_STATUS_SET', {
+        employeeId: emp.employeeId, name: emp.name, status, reason,
+        waived: Number(waived), assetsReleased: Number(assetsReleased),
+      });
+      return Response.json({
+        ok: true, status,
+        waived: Number(waived), assetsReleased: Number(assetsReleased),
+      }, { headers: GO_CORS });
+    }
+
+    /* ── 4. EXTEND TARGET DATE ─────────────────────────────────────── */
+    if (action === 'extend-target') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const newTarget = String(body.newTarget || '');
+      const reason = String(body.reason || '').trim();
+      if (!reason) return goErr('A reason is required to extend the target date');
+      const nt = new Date(newTarget);
+      if (!newTarget || isNaN(nt.getTime())) return goErr('newTarget must be a valid date');
+
+      /* Current effective target = furthest OPEN due date, or DOJ + 90 days. */
+      const openRows = (await db.$queryRawUnsafe(
+        `SELECT "dueDate" FROM "OnboardingTask"
+          WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped') AND "dueDate" IS NOT NULL
+          ORDER BY "dueDate" DESC LIMIT 1`,
+        emp.id,
+      ).catch(() => [])) as Array<{ dueDate: Date | null }>;
+      const dojDate = emp.doj ? new Date(emp.doj) : new Date();
+      const baseline = new Date(dojDate.getTime() + 90 * DAY);
+      const current = openRows[0]?.dueDate && new Date(openRows[0].dueDate) > baseline
+        ? new Date(openRows[0].dueDate)
+        : baseline;
+      if (nt.getTime() <= current.getTime()) {
+        return goErr(`New target must be after the current target ${iso(current)}`);
+      }
+      const deltaDays = Math.round((nt.getTime() - current.getTime()) / DAY);
+
+      const moved = await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask"
+            SET "dueDate" = "dueDate" + ($2 || ' days')::interval, "updatedAt" = NOW()
+          WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped') AND "dueDate" IS NOT NULL`,
+        emp.id, String(deltaDays),
+      ).catch(() => 0);
+
+      await audit('ONBOARDING_TARGET_EXTENDED', {
+        employeeId: emp.employeeId, name: emp.name,
+        from: iso(current), to: iso(nt), reason, moved: Number(moved),
+      });
+      return Response.json({ ok: true, from: iso(current), to: iso(nt), deltaDays, moved: Number(moved) }, { headers: GO_CORS });
+    }
+
+    /* ── 5. ASSIGN MANAGER / BUDDY ──────────────────────────────────── */
+    if (action === 'assign-team') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const managerDbId = String(body.managerDbId || '');
+      const buddyDbId = String(body.buddyDbId || '');
+      const note = String(body.note || '').trim();
+      if (!managerDbId && !buddyDbId) return goErr('managerDbId or buddyDbId is required');
+      if (managerDbId === emp.id || buddyDbId === emp.id) {
+        return goErr('An employee cannot be their own manager or buddy');
+      }
+
+      const nameOf = async (pid: string) => {
+        const rows = (await db.$queryRawUnsafe(
+          `SELECT ("firstName" || ' ' || "lastName") AS name, "userId" FROM "Employee" WHERE "id" = $1 LIMIT 1`,
+          pid,
+        ).catch(() => [])) as Array<{ name: string | null; userId: string | null }>;
+        return rows[0] ? { name: (rows[0].name || '').trim(), userId: rows[0].userId } : null;
+      };
+
+      const changes: string[] = [];
+      if (managerDbId) {
+        const m = await nameOf(managerDbId);
+        if (!m) return goErr('Manager employee not found', 404);
+        await db.$executeRawUnsafe(
+          `UPDATE "Employee" SET "reportingManagerId" = $2, "updatedAt" = NOW() WHERE "id" = $1`,
+          emp.id, managerDbId,
+        );
+        changes.push(`manager → ${m.name}`);
+        await notifyUser(m.userId, `You are the reporting manager for ${emp.name}`,
+          `${emp.name}${emp.title ? ` (${emp.title})` : ''} now reports to you${emp.doj ? ` — joins ${emp.doj}` : ''}.${note ? ` ${note}` : ''}`.trim(),
+          '/genspark-onboarding?tab=list');
+      }
+      if (buddyDbId) {
+        const b = await nameOf(buddyDbId);
+        if (!b) return goErr('Buddy employee not found', 404);
+        await db.$executeRawUnsafe(
+          `UPDATE "Employee" SET "buddyEmployeeId" = $2, "updatedAt" = NOW() WHERE "id" = $1`,
+          emp.id, buddyDbId,
+        );
+        if (emp.preboardingCandidateId) {
+          await db.$executeRawUnsafe(
+            `UPDATE "PreboardingCandidate" SET "buddyEmployeeId" = $2, "updatedAt" = NOW() WHERE "id" = $1`,
+            emp.preboardingCandidateId, buddyDbId,
+          ).catch(() => 0);
+        }
+        await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask" SET "buddyEmployeeId" = $2, "updatedAt" = NOW()
+            WHERE "employeeId" = $1 AND "category" = 'buddy_setup' AND "status" NOT IN ('completed','waived','skipped')`,
+          emp.id, buddyDbId,
+        ).catch(() => 0);
+        changes.push(`buddy → ${b.name}`);
+        await notifyUser(b.userId, `You are the onboarding buddy for ${emp.name}`,
+          `${emp.name}${emp.dept ? ` (${emp.dept})` : ''} joins${emp.doj ? ` on ${emp.doj}` : ''} — you are their onboarding buddy.${note ? ` ${note}` : ''}`.trim(),
+          '/genspark-onboarding?tab=list');
+      }
+
+      await audit('ONBOARDING_TEAM_ASSIGNED', {
+        employeeId: emp.employeeId, name: emp.name, changes: changes.join(', '), note,
+      });
+      return Response.json({ ok: true, message: changes.join(', ') || 'no change' }, { headers: GO_CORS });
+    }
+
+    return goErr(`Unknown action: ${action || '(none)'}`);
+  } catch (err) {
+    console.error('[go-list-actions POST]', err);
+    return goErr('Action failed', 500);
+  }
+}
