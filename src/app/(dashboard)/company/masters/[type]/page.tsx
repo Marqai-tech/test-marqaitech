@@ -241,7 +241,7 @@ export default function GenericMasterPage() {
                       <button className="btn" onClick={() => load()}>Retry</button>
                     </div>
                   ) : `No records yet — create the first ${config.one.toLowerCase()}.`}
-                </tr>
+                </td></tr>
               ) : fItems.map((it) => (
                 <tr key={it.id}>
                   {config.columns.map((c, ci) => {

@@ -33,8 +33,8 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
 
-/** Create the Roles & Access module + its actions when missing (best effort). */
-export async function ensureRbacModule(db: any): Promise<void> {
+/** Create the Roles & Access module + its actions when missing (best effort). Not a route export. */
+async function ensureRbacModule(db: any): Promise<void> {
   try {
     const module = await db.module.upsert({
       where: { key: RBAC_MODULE_KEY },

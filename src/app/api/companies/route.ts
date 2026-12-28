@@ -435,7 +435,7 @@ export async function POST(req: NextRequest) {
         pfFromDate: toDateOrNull(pfFromDate),
         pfToDate: toDateOrNull(pfToDate),
         gratuityRegNo: gratuityRegNo || null,
-        regAddress: regAddress && typeof regAddress === 'object' ? (regAddress as Record<string, unknown>) : null,
+        regAddress: regAddress && typeof regAddress === 'object' ? (regAddress as unknown as Record<string, never>) : undefined,
       },
       include: {
         companyGroup: {

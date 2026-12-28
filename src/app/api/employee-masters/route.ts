@@ -661,7 +661,7 @@ export async function DELETE(request: Request) {
     }
 
     const counts = await usageCounts(db, existing.type);
-    const used = counts[existing.name] ?? counts[existing.code] ?? 0;
+    const used = counts[existing.name] ?? (existing.code ? counts[existing.code] : undefined) ?? 0;
     if (used > 0) {
       return NextResponse.json(
         { error: `Cannot delete "${existing.name}": it is used by ${used} employee record(s). Mark it inactive instead.`, code: 'IN_USE', used },

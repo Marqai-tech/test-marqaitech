@@ -177,7 +177,7 @@ export async function GET(request: Request) {
       status: role.status,
       createdBy: role.createdBy,
       permissions: includePermissions && 'permissions' in role
-        ? (role.permissions as Array<{
+        ? (role.permissions as unknown as Array<{
             id: string;
             granted: boolean;
             permission: { id: string; action: string; module: { id: string; key: string; name: string; category: string } | null } | null;

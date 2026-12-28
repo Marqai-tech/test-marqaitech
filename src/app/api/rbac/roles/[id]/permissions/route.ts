@@ -10,8 +10,8 @@ import {
   requireRbacAdmin,
   roleUsageCounts,
   writeRoleDataScope,
-} from '../../_lib/require-permission';
-import { canManageRoleTenant, isSharedDb } from '../../_lib/tenant-scope';
+} from '../../../_lib/require-permission';
+import { canManageRoleTenant, isSharedDb } from '../../../_lib/tenant-scope';
 
 function corsHeaders() {
   return {

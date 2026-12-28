@@ -436,7 +436,7 @@ export default function RolesMasterPage() {
         }
       >
         <div style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', gap: 8, alignItems: 'center' }}>
-          <CoIcon name="alert" className="w-4 h-4" style={{ color: '#dc2626' }} />
+          <span style={{ color: '#dc2626', display: 'inline-flex' }}><CoIcon name="alert" className="w-4 h-4" /></span>
           {deleteRole && deleteRole.used > 0
             ? `This role is assigned to ${deleteRole.used} user(s) and cannot be deleted — remove the assignments first.`
             : 'The permission matrix saved for this role is removed as well.'}

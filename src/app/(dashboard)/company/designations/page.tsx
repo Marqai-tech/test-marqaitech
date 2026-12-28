@@ -95,7 +95,8 @@ export default function DesignationsPage() {
 
   const getFormFromRecord = (r: DesignationRecord): Record<string, string> => {
     const f = getDefaultForm();
-    Object.keys(f).forEach((k) => { if ((r as Record<string, unknown>)[k] !== undefined && (r as Record<string, unknown>)[k] !== null) f[k] = String((r as Record<string, unknown>)[k]); });
+    const src = r as unknown as Record<string, unknown>;
+    Object.keys(f).forEach((k) => { if (src[k] !== undefined && src[k] !== null) f[k] = String(src[k]); });
     return f;
   };
 
@@ -180,7 +181,7 @@ export default function DesignationsPage() {
                         <button className="btn" onClick={() => loadDesignations()}>Retry</button>
                       </div>
                     : 'No designations yet — create the first one.'}
-                </tr>
+                </td></tr>
               ) : fDesignations.map((d) => (
                 <tr key={d.id}>
                   <td><div className="co-who"><CoMic icon="award" color="#f59e0b" bg="#fef3c7" /><b>{d.title}</b></div></td>

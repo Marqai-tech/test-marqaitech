@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
-import { requireRbacAdmin } from '../../_lib/require-permission';
-import { canManageRoleTenant, isSharedDb } from '../../_lib/tenant-scope';
+import { requireRbacAdmin } from '../../../_lib/require-permission';
+import { canManageRoleTenant, isSharedDb } from '../../../_lib/tenant-scope';
 
 function corsHeaders() {
   return {
