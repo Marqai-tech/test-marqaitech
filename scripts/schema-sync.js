@@ -121,6 +121,14 @@ async function main() {
     `ALTER TABLE "QrPass" ALTER COLUMN "expiresAt" DROP NOT NULL`,
     `ALTER TABLE "Gatepass" ADD COLUMN IF NOT EXISTS "payload" JSONB`,
 
+    // ─── Assets & IT screen (2026-12-28): IT provisioning requests get device
+    // requirement + IT owner; asset acknowledgement stores the hand-drawn
+    // digital signature PNG. All additive, idempotent. ───
+    `ALTER TABLE "ItProvisioning" ADD COLUMN IF NOT EXISTS "device" TEXT`,
+    `ALTER TABLE "ItProvisioning" ADD COLUMN IF NOT EXISTS "itOwner" TEXT`,
+    `CREATE INDEX IF NOT EXISTS "ItProvisioning_status_idx" ON "ItProvisioning"("status")`,
+    `ALTER TABLE "AssetAssignment" ADD COLUMN IF NOT EXISTS "signatureData" TEXT`,
+
     // ─── Tenant: new SRS columns (REQ-GL-01/03/06, REQ-SA-02) ───
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'en'`,
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "baseCurrency" TEXT NOT NULL DEFAULT 'INR'`,

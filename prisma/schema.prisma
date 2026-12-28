@@ -1211,12 +1211,16 @@ model ItProvisioning {
   accessStartDate  DateTime?
   provisionedByName String?
   provisionedById  String?
-  status           String   @default("pending") // pending | in_progress | completed | failed
+  status           String   @default("pending") // pending | in_progress | completed | rejected | failed
   notes            String?
+  // Assets & IT screen — device requirement + owning IT person (2026-12-28)
+  device           String?  // Laptop | Desktop | BYOD | None
+  itOwner          String?  // who owns the provisioning request
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
   @@index([employeeId])
+  @@index([status])
 }
 
 // BRD §10.3 — named onboarding template package (multi-task checklist).
@@ -1835,6 +1839,7 @@ model AssetAssignment {
   issuedByName  String?   // BRD §8.6A — who issued the asset
   acknowledgedAt  DateTime? // BRD §8.6A — employee acknowledgement of receipt
   acknowledgedByName String?
+  signatureData  String?   // pen-style digital signature PNG (mouse/touch/stylus)
   notes         String?
   status        String @default("assigned") // assigned, returned, lost
 

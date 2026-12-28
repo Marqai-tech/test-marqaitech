@@ -432,8 +432,10 @@ function notify(d, t, page) { d.notifs.unshift({ id: Math.random(), t, ts: 'Just
    trail). After the write we re-hydrate from the server so ids, statuses and
    history stay authoritative. Failures surface as an error toast; the
    optimistic local change remains visible until the next hydration. */
-async function goPersist(body) {
-  const res = await fetch('/api/genspark-onboarding/list-actions', {
+/* Base for module action endpoints — the onboarding list actions and the
+   Assets & IT actions live in sibling routes with the same conventions. */
+async function goPersist(body, url = '/api/genspark-onboarding/list-actions') {
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
     credentials: 'include',
@@ -443,6 +445,7 @@ async function goPersist(body) {
   if (!res.ok) throw new Error(json.error || 'Action failed on the server');
   return json;
 }
+const GO_ASSETS_URL = '/api/genspark-onboarding/assets-it-actions';
 let _refreshTimer = null;
 function refreshLive() {
   if (_refreshTimer) return;
@@ -657,28 +660,73 @@ const OB = {
       if (o && o.empDbId) notifySpec = { title: 'IT account setup started', message: `Your official email (${r.email}) and application access are being provisioned by IT.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
     }, 'IT provisioning request submitted');
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: persist the request (ItProvisioning row + it_setup task +
+       joiner notification) so it survives a reload. */
+    const lr = liveRow(r.onb);
+    if (lr) {
+      goPersist({ action: 'add-it', employeeDbId: lr.empDbId, email: r.email, username: r.username, apps: r.apps, vpn: r.vpn, device: r.device, itOwner: r.itOwner, remarks: r.remarks }, GO_ASSETS_URL)
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
   setIt(id, status, remarks) {
     let notifySpec = null;
+    const row = (getState().it || []).find(x => x.id === id);
     mut(d => {
       const r = d.it.find(x => x.id === id); r.status = status; if (remarks) r.remarks = remarks;
       const o = d.onb.find(x => x.id === r.onb); hist(o, `IT request ${id} → ${status}`, 'IT');
       if (status === 'Provisioned' && o && o.empDbId) notifySpec = { title: 'Your IT accounts are ready', message: `Official email ${r.email} and application access have been provisioned. You are ready for Day 1.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
     }, `Request marked ${status}`);
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: Start / Mark Provisioned / Reject persist to ItProvisioning
+       (and keep the it_setup checklist task in sync). */
+    if (row && row._dbId) {
+      const stMap = { 'In Progress': 'in_progress', 'Provisioned': 'completed', 'Rejected': 'rejected' };
+      goPersist({ action: 'set-it', requestId: row._dbId, status: stMap[status] || status, reason: remarks || '' }, GO_ASSETS_URL)
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
   allocate(p) {
     let notifySpec = null;
+    const arow = (getState().assets || []).find(x => x.id === p.asset);
     mut(d => {
       const a = d.assets.find(x => x.id === p.asset); Object.assign(a, { status: 'Allocated', to: p.onb, date: p.date, by: p.by, cond: p.cond, ret: p.ret, remarks: p.remarks, ack: 'Pending' });
       const o = d.onb.find(x => x.id === p.onb); hist(o, `Asset ${a.id} (${a.name}) allocated by ${p.by}${p.notify ? ' — employee notified to acknowledge' : ''}`);
       if (p.notify && o && o.empDbId) notifySpec = { title: `Asset issued: ${a.name}`, message: `${a.name} (${a.id}) has been issued to you by ${p.by}. Please acknowledge receipt.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
     }, 'Asset assigned & employee notified');
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: AssetAssignment row + Asset.status='assigned' + notification. */
+    const lr = liveRow(p.onb);
+    if (lr && arow && arow._dbId) {
+      goPersist({ action: 'allocate', assetDbId: arow._dbId, employeeDbId: lr.empDbId, assignedDate: p.date, condition: p.cond, issuedByName: p.by, expectedReturnDate: p.ret || '', remarks: p.remarks || '', notify: p.notify !== false }, GO_ASSETS_URL)
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
-  ackAsset(id, by) { mut(d => { const a = d.assets.find(x => x.id === id); a.ack = 'Acknowledged'; const o = d.onb.find(x => x.id === a.to); hist(o, `Asset ${a.id} receipt acknowledged`, by || o.name); }, 'Asset receipt acknowledged'); },
-  returnAsset(id, cond) { mut(d => { const a = d.assets.find(x => x.id === id); const o = d.onb.find(x => x.id === a.to); if (o) hist(o, `Asset ${a.id} returned / revoked`); Object.assign(a, { status: cond === 'Damaged' ? 'In Repair' : 'Available', to: '', ack: '', date: '', cond: cond || a.cond }); }, 'Asset returned to inventory'); },
-  addAsset(a) { mut(d => { d.assets.push({ status: 'Available', to: '', date: '', by: '', ack: '', ret: '', ...a }); }, 'Asset added to inventory'); },
+  ackAsset(id, by, sigData) { mut(d => { const a = d.assets.find(x => x.id === id); a.ack = 'Acknowledged'; a.ackBy = by || ME; a.ackOn = TODAY; if (sigData) a.sig = sigData; const o = d.onb.find(x => x.id === a.to); hist(o, `Asset ${a.id} receipt acknowledged`, by || o.name); }, 'Asset receipt acknowledged');
+    /* LIVE: store the digital signature with the assignment. */
+    const arow = (getState().assets || []).find(x => x.id === id);
+    if (arow && arow._asId && sigData) {
+      goPersist({ action: 'ack-asset', assignmentDbId: arow._asId, signatureData: sigData, signedByName: by || ME }, GO_ASSETS_URL)
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
+  returnAsset(id, cond) { const arow = (getState().assets || []).find(x => x.id === id); mut(d => { const a = d.assets.find(x => x.id === id); const o = d.onb.find(x => x.id === a.to); if (o) hist(o, `Asset ${a.id} returned / revoked`); Object.assign(a, { status: cond === 'Damaged' ? 'In Repair' : 'Available', to: '', ack: '', ackBy: '', ackOn: '', sig: '', date: '', cond: cond || a.cond }); }, 'Asset returned to inventory');
+    /* LIVE: close the assignment + free the asset in inventory. */
+    if (arow && arow._asId) {
+      goPersist({ action: 'return-asset', assignmentDbId: arow._asId, condition: cond }, GO_ASSETS_URL)
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
+  addAsset(a) { mut(d => { d.assets.push({ status: 'Available', to: '', date: '', by: '', ack: '', ackBy: '', ackOn: '', sig: '', ret: '', ...a }); }, 'Asset added to inventory');
+    /* LIVE: create the real Asset row (available in inventory). */
+    goPersist({ action: 'add-asset', assetTag: a.id, name: a.name, category: a.cat, serialNumber: a.serial, brand: a.brand || '', condition: a.cond || 'Good' }, GO_ASSETS_URL)
+      .then(() => refreshLive())
+      .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+  },
   // payroll
   savePayroll(id, patch, msg, h) { mut(d => { const o = d.onb.find(x => x.id === id); Object.assign(o.payroll, patch); if (h) hist(o, h); }, msg); },
   // policy

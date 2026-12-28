@@ -5,6 +5,7 @@
 import { useState, useEffect, Fragment } from 'react';
 import { TODAY, diffDays, fmtD, fmtDS, PHASES, OWNER_ROLES, CATS, MODULE_KEYS, PEOPLE, BGV_CHECKS, isOverdue, docStatus, OB, ME } from './ob-store';
 import { Icon, IconCircle, Avatar, Emp, Btn, Pill, Field, Inp, Sel, TA, Toggle, Check, Seg, ChipSel, Tabs, FSel, SearchBox, Menu, RowMenu, Modal, Drawer, Confirm, toast, DataTable, PageHead, Kpi2, HowTo, Empty, Stepper, ExportBtn, validate } from './ob-ui';
+import SignaturePad from '@/components/signature/SignaturePad';
 import { TaskModal } from './ob-pages1';
 
 /* ===== Documents & BGV · Task Management · Assets & IT ===== */
@@ -201,8 +202,8 @@ function AssetsPage({ s, nav, params }) {
   </div>;
 }
 function AssetOverview({ s }) {
-  const [q, setQ] = useState(''); const [cat, setCat] = useState(''); const [ack, setAck] = useState(''); const [view, setView] = useState(null); const [ret, setRet] = useState(null);
-  const rows = s.assets.filter(a => a.status === 'Allocated').map(a => ({ ...a, _n: onbName(s, a.to) })).filter(a => (a._n + a.name + a.id + a.serial).toLowerCase().includes(q.toLowerCase()) && (!cat || a.cat === cat) && (!ack || a.ack === ack));
+  const [q, setQ] = useState(''); const [cat, setCat] = useState(''); const [ack, setAck] = useState(''); const [view, setView] = useState(null); const [ret, setRet] = useState(null); const [ackM, setAckM] = useState(null); const [sigV, setSigV] = useState(null);
+  const rows = s.assets.filter(a => a.status === 'Allocated').map(a => ({ ...a, _n: onbName(s, a.to) || a.assignName || '' })).filter(a => (a._n + a.name + a.id + a.serial).toLowerCase().includes(q.toLowerCase()) && (!cat || a.cat === cat) && (!ack || a.ack === ack));
   const cols = [{ k: '_n', label: 'Employee' }, { k: 'name', label: 'Asset Name' }, { k: 'cat', label: 'Category' }, { k: 'id', label: 'Asset Tag' }, { k: 'serial', label: 'Serial No.' }, { k: 'date', label: 'Issued Date', x: r => fmtD(r.date) }, { k: 'by', label: 'Issued By' }, { k: 'cond', label: 'Condition' }, { k: 'ack', label: 'Acknowledgement' }];
   const catTone = { Laptop: 'blue', Monitor: 'purple', Accessory: 'teal', Mobile: 'amber' };
   return <div className="card">
@@ -211,16 +212,50 @@ function AssetOverview({ s }) {
       { k: '_n', label: 'Employee', r: a => <Emp name={a._n} s={26} /> }, { k: 'name', label: 'Asset Name', r: a => <span className="sb">{a.name}</span> }, { k: 'cat', label: 'Category', r: a => <Pill tone={catTone[a.cat]}>{a.cat}</Pill> },
       { k: 'id', label: 'Asset Tag' }, { k: 'serial', label: 'Serial No.' }, { k: 'date', label: 'Issued Date', r: a => fmtD(a.date) }, { k: 'by', label: 'Issued By' },
       { k: 'cond', label: 'Condition', r: a => <Pill tone={a.cond === 'Excellent' ? 'blue' : 'green'}>{a.cond}</Pill> },
-      { k: 'ack', label: 'Acknowledgement', r: a => <Pill s={a.ack} dot /> },
-      { k: 'x', label: 'Actions', nosort: true, stop: true, r: a => <div className="row" style={{ gap: 4 }}><button className="iconbtn" style={{ width: 28, height: 28, color: 'var(--g)' }} onClick={() => setView(a)}><Icon n="eye" s={15} /></button><RowMenu items={[{ label: 'View Details', icon: 'eye', onClick: () => setView(a) }, a.ack === 'Pending' && { label: 'Send acknowledgement reminder', icon: 'send', onClick: () => OB.remind([a.to], 'asset acknowledgement') }, a.ack === 'Pending' && { label: 'Mark acknowledged (physical sign-off)', icon: 'pen', onClick: () => OB.ackAsset(a.id, ME) }, { label: 'Download Assignment Receipt', icon: 'download', onClick: () => toast('Assignment receipt downloaded') }, '-', { label: 'Return / Revoke Asset', icon: 'refresh', danger: true, onClick: () => setRet(a) }]} /></div> }]} />
-    {view && <Modal title={view.name} sub={`${view.id} · ${view.serial}`} icon="laptop" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Assigned to</dt><dd>{onbName(s, view.to)}</dd><dt>Brand / Model</dt><dd>{view.brand}</dd><dt>Category</dt><dd>{view.cat}</dd><dt>Issued</dt><dd>{fmtD(view.date)} by {view.by}</dd><dt>Condition</dt><dd>{view.cond}</dd><dt>Expected return</dt><dd>{view.ret ? fmtD(view.ret) : 'Not applicable'}</dd><dt>Acknowledgement</dt><dd><Pill s={view.ack} /></dd><dt>History</dt><dd style={{ fontWeight: 400 }}>Purchased → In inventory → Allocated {fmtD(view.date)}</dd></dl></Modal>}
+      { k: 'ack', label: 'Acknowledgement', r: a => a.ack === 'Acknowledged' ? <a onClick={() => setSigV(a)}>View Signature</a> : <Pill s="Pending" dot /> },
+      { k: 'x', label: 'Actions', nosort: true, stop: true, r: a => <div className="row" style={{ gap: 4 }}><button className="iconbtn" style={{ width: 28, height: 28, color: 'var(--g)' }} onClick={() => setView(a)}><Icon n="eye" s={15} /></button><RowMenu items={[{ label: 'View Details', icon: 'eye', onClick: () => setView(a) }, a.ack === 'Pending' && { label: 'Send acknowledgement reminder', icon: 'send', onClick: () => OB.remind([a.to], 'asset acknowledgement') }, a.ack === 'Pending' && { label: 'Acknowledge with signature', icon: 'pen', onClick: () => setAckM(a) }, { label: 'Download Assignment Receipt', icon: 'download', onClick: () => toast('Assignment receipt downloaded') }, '-', { label: 'Return / Revoke Asset', icon: 'refresh', danger: true, onClick: () => setRet(a) }]} /></div> }]} />
+    {view && <Modal title={view.name} sub={`${view.id} · ${view.serial || 'no serial'}`} icon="laptop" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Assigned to</dt><dd>{onbName(s, view.to) || view.assignName || '—'}</dd><dt>Brand / Model</dt><dd>{view.brand || '—'}</dd><dt>Serial number</dt><dd>{view.serial || '—'}</dd><dt>Category</dt><dd>{view.cat}</dd><dt>Issued</dt><dd>{fmtD(view.date)} by {view.by}</dd><dt>Condition</dt><dd>{view.cond}</dd><dt>Expected return</dt><dd>{view.ret ? fmtD(view.ret) : 'Not applicable'}</dd><dt>Acknowledgement</dt><dd>{view.ack === 'Acknowledged' ? <>Acknowledged{view.ackBy ? ` by ${view.ackBy}` : ''}{view.ackOn ? ` · ${fmtD(view.ackOn)}` : ''} — <a onClick={() => { setView(null); setSigV(view); }}>view signature</a></> : <Pill s="Pending" />}</dd><dt>History</dt><dd style={{ fontWeight: 400 }}>Purchased → In inventory → Allocated {fmtD(view.date)}</dd></dl></Modal>}
     {ret && <ReturnModal a={ret} onClose={() => setRet(null)} />}
+    {ackM && <AckAssetModal a={ackM} s={s} onClose={() => setAckM(null)} />}
+    {sigV && <SigViewModal a={sigV} s={s} onClose={() => setSigV(null)} />}
   </div>;
 }
 function ReturnModal({ a, onClose }) {
   const [c, setC] = useState('Good'); const [r, setR] = useState('');
   return <Modal title="Return / Revoke Asset" sub={`${a.id} · ${a.name}`} icon="refresh" w={460} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="dangerS" onClick={() => { OB.returnAsset(a.id, c); onClose(); }}>Confirm Return</Btn></>}>
     <div className="fgrid"><Field label="Condition on return" req><Sel value={c} onChange={setC} options={['Excellent', 'Good', 'Damaged']} /></Field><Field label="Remarks"><TA value={r} onChange={e => setR(e.target.value)} placeholder="e.g. Wrong configuration issued" /></Field>{c === 'Damaged' && <div className="note amber"><Icon n="alert" s={16} />Asset will move to “In Repair”.</div>}</div>
+  </Modal>;
+}
+/* Acknowledge an asset with a hand-drawn digital signature (mouse / touch /
+   stylus). The signature PNG + printed name + timestamp are stored with the
+   AssetAssignment row (server: ack-asset action). */
+function AckAssetModal({ a, s, onClose }) {
+  const me = (s.sync?.me?.name) || ME;
+  const [sig, setSig] = useState(null); const [name, setName] = useState(me); const [err, setErr] = useState('');
+  const emp = onbName(s, a.to) || a.assignName || 'the employee';
+  return <Modal title="Asset Receipt Acknowledgement" sub={`${a.id} · ${a.name}`} icon="pen" w={560} onClose={onClose}
+    footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="check" onClick={() => {
+      if (!name.trim()) { setErr('Enter the full name of the person signing'); return; }
+      if (!sig || !sig.startsWith('data:image/')) { setErr('Draw the signature with mouse or touch'); return; }
+      OB.ackAsset(a.id, name.trim(), sig); onClose();
+    }}>Save Acknowledgement</Btn></>}>
+    <dl className="kv" style={{ margin: '0 0 12px' }}><dt>Issued to</dt><dd>{emp}</dd><dt>Asset</dt><dd>{a.name} ({a.id})</dd><dt>Issued by</dt><dd>{a.by || '—'}{a.date ? ` · ${fmtD(a.date)}` : ''}</dd></dl>
+    <Field label="Signed by (full name)" req err={err && !name.trim() ? err : ''}><Inp value={name} bad={err && !name.trim()} onChange={e => { setName(e.target.value); setErr(''); }} placeholder="Person signing the receipt" /></Field>
+    <div style={{ marginTop: 12 }}>
+      <SignaturePad value={sig} onChange={v => { setSig(v); setErr(''); }} label={`Digital signature — ${emp} acknowledges receipt`} hint="Draw with your mouse, finger or stylus — like a pen on paper" />
+      {err && (!sig || !name.trim()) && <div className="note amber" style={{ marginTop: 8 }}><Icon n="alert" s={16} />{err}</div>}
+    </div>
+  </Modal>;
+}
+/* Displays the stored acknowledgement signature (PNG + printed name + date). */
+function SigViewModal({ a, s, onClose }) {
+  const emp = onbName(s, a.to) || a.assignName || '—';
+  return <Modal title="Acknowledgement Signature" sub={`${a.id} · ${a.name}`} icon="pen" w={560} onClose={onClose} footer={<Btn onClick={onClose}>Close</Btn>}>
+    <dl className="kv" style={{ margin: '0 0 12px' }}><dt>Employee</dt><dd>{emp}</dd><dt>Acknowledged by</dt><dd>{a.ackBy || emp}</dd><dt>Acknowledged on</dt><dd>{a.ackOn || '—'}</dd></dl>
+    {a.sig ? <div style={{ border: '1px solid var(--line2)', borderRadius: 10, background: '#fff', padding: 8 }}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={a.sig} alt={`Hand-drawn acknowledgement signature for ${emp}`} style={{ width: '100%', height: 'auto', display: 'block' }} />
+    </div> : <div className="note amber"><Icon n="alert" s={16} />No signature image stored for this acknowledgement — re-acknowledge to capture one.</div>}
   </Modal>;
 }
 function ItProvision({ s, pre }) {
@@ -272,10 +307,10 @@ function ItProvision({ s, pre }) {
 function AssetAlloc({ s, pre }) {
   const me = (s.sync?.me?.name) || ME;
   const blank = { asset: '', cat: '', onb: pre || '', date: TODAY, cond: 'Good', by: me, ret: '', remarks: '', notify: true };
-  const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [ret, setRet] = useState(null);
+  const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [ret, setRet] = useState(null); const [ackM, setAckM] = useState(null); const [sigV, setSigV] = useState(null);
   const avail = s.assets.filter(a => a.status === 'Available' && (!f.cat || a.cat === f.cat)); const a = s.assets.find(x => x.id === f.asset);
   const submit = () => { const er = validate(f, { asset: { req: 1, label: 'Asset' }, onb: { req: 1, label: 'Employee', fn: v => f.cat !== 'Accessory' && a && s.assets.some(x => x.to === v && x.cat === a.cat && a.cat === 'Laptop') ? 'This employee already has a laptop allocated' : '' }, date: { req: 1, label: 'Assigned date' }, ret: { fn: v => v && v <= f.date ? 'Return date must be after assigned date' : '' } }); setE(er); if (Object.keys(er).length) return; OB.allocate(f); setF({ ...blank, onb: '' }); };
-  const rows = s.assets.filter(x => x.status === 'Allocated').map(x => ({ ...x, _o: s.onb.find(o => o.id === x.to) || {} })).filter(x => (x._o.name + x.id + x.name).toLowerCase().includes(q.toLowerCase())).sort((x, y) => y.date > x.date ? 1 : -1);
+  const rows = s.assets.filter(x => x.status === 'Allocated').map(x => ({ ...x, _o: s.onb.find(o => o.id === x.to) || { name: x.assignName || '', emp: x.assignCode || '' } })).filter(x => (x._o.name + x.id + x.name).toLowerCase().includes(q.toLowerCase())).sort((x, y) => y.date > x.date ? 1 : -1);
   const waiting = activeOnb(s).filter(o => !s.assets.some(x => x.to === o.id && x.cat === 'Laptop'));
   const issuerOpts = [...new Set([me, ...(s.sync?.itOwners?.length ? s.sync.itOwners.map(h => h.name) : PEOPLE.it)])];
   return <div>
@@ -305,19 +340,27 @@ function AssetAlloc({ s, pre }) {
         { k: 'e', label: 'Employee ID', r: x => x._o.emp }, { k: 'n', label: 'Employee Name', r: x => x._o.name }, { k: 'date', label: 'Assigned Date', r: x => fmtD(x.date) },
         { k: 'cond', label: 'Condition', r: x => <Pill tone={x.cond === 'Excellent' ? 'blue' : 'green'}>{x.cond}</Pill> },
         { k: 'it', label: 'IT Verification', r: x => s.it.some(r => r.onb === x.to && r.status === 'Provisioned') ? <span className="sb" style={{ color: 'var(--g)' }}>Verified ✓</span> : <span className="mut">—</span> },
-        { k: 'ack', label: 'Acknowledgement', r: x => x.ack === 'Acknowledged' ? <a onClick={() => toast(`Signed by ${x._o.name}`, 'info')}>View Signature</a> : <Pill s="Pending" /> },
-        { k: 'a', label: 'Actions', nosort: true, stop: true, r: x => <RowMenu items={[x.ack === 'Pending' && { label: 'Mark acknowledged', icon: 'pen', onClick: () => OB.ackAsset(x.id, ME) }, { label: 'Download receipt', icon: 'download', onClick: () => toast('Receipt downloaded') }, { label: 'Return / Revoke', icon: 'refresh', danger: true, onClick: () => setRet(x) }]} /> }]} /></div>
+        { k: 'ack', label: 'Acknowledgement', r: x => x.ack === 'Acknowledged' ? <a onClick={() => setSigV(x)}>View Signature</a> : <Pill s="Pending" /> },
+        { k: 'a', label: 'Actions', nosort: true, stop: true, r: x => <RowMenu items={[x.ack === 'Pending' && { label: 'Acknowledge with signature', icon: 'pen', onClick: () => setAckM(x) }, { label: 'Download receipt', icon: 'download', onClick: () => toast('Receipt downloaded') }, { label: 'Return / Revoke', icon: 'refresh', danger: true, onClick: () => setRet(x) }]} /> }]} /></div>
     {ret && <ReturnModal a={ret} onClose={() => setRet(null)} />}
+    {ackM && <AckAssetModal a={ackM} s={s} onClose={() => setAckM(null)} />}
+    {sigV && <SigViewModal a={sigV} s={s} onClose={() => setSigV(null)} />}
   </div>;
 }
 function Inventory({ s }) {
   const [add, setAdd] = useState(false); const [f, setF] = useState({ id: '', name: '', cat: 'Laptop', serial: '', brand: '', cond: 'Good' }); const [e, setE] = useState({}); const [fs, setFs] = useState('');
   const rows = s.assets.filter(a => !fs || a.status === fs);
-  const cats = ['Laptop', 'Monitor', 'Accessory', 'Mobile'];
+  /* Category cards — the canonical four plus any category actually present
+     in inventory (e.g. Mouse, Keyboard…), with proper plurals. Stock chips:
+     nothing when the category isn't stocked at all, "Out of stock" at 0
+     available, "Low stock" at 1-2 available. */
+  const PLURAL = { Laptop: 'Laptops', Monitor: 'Monitors', Accessory: 'Accessories', Mobile: 'Mobiles', Mouse: 'Mice', Keyboard: 'Keyboards', Headset: 'Headsets', Desktop: 'Desktops', Tablet: 'Tablets', Dock: 'Docks' };
+  const extraCats = [...new Set(s.assets.map(a => a.cat))].filter(c => !['Laptop', 'Monitor', 'Accessory', 'Mobile'].includes(c));
+  const cats = [...['Laptop', 'Monitor', 'Accessory', 'Mobile'], ...extraCats].slice(0, 8);
   return <div>
-    <div className="grid g4 mb16">{cats.map(c => { const all = s.assets.filter(a => a.cat === c); const av = all.filter(a => a.status === 'Available').length; return <div key={c} className="card pad"><div className="row"><b>{c}s</b><span className="sp" />{av <= 2 && <Pill tone="red">Low stock</Pill>}</div><div className="row mt8"><span style={{ fontSize: 22, fontWeight: 800 }}>{av}</span><span className="sm mut">available of {all.length}</span></div></div>; })}</div>
-    <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><b>Asset Inventory</b><FSel icon="filter" label="Status" value={fs} onChange={setFs} options={['Available', 'Allocated', 'In Repair']} /><span className="sp" /><Btn v="primary" size="sm" icon="plus" onClick={() => setAdd(true)}>Add Asset</Btn></div>
-      <DataTable rows={rows} cols={[{ k: 'id', label: 'Asset ID' }, { k: 'name', label: 'Name' }, { k: 'cat', label: 'Category' }, { k: 'serial', label: 'Serial' }, { k: 'brand', label: 'Brand' }, { k: 'cond', label: 'Condition' }, { k: 'status', label: 'Status', r: a => <Pill s={a.status} /> }, { k: 'to', label: 'Assigned To', r: a => a.to ? onbName(s, a.to) : '—' }]} /></div>
+    <div className="grid g4 mb16">{cats.map(c => { const all = s.assets.filter(a => a.cat === c); const av = all.filter(a => a.status === 'Available').length; return <div key={c} className="card pad"><div className="row"><b>{PLURAL[c] || (c + 's')}</b><span className="sp" />{all.length > 0 && av === 0 && <Pill tone="red">Out of stock</Pill>}{av > 0 && av <= 2 && <Pill tone="amber">Low stock</Pill>}</div><div className="row mt8"><span style={{ fontSize: 22, fontWeight: 800 }}>{av}</span><span className="sm mut">available of {all.length}</span></div></div>; })}</div>
+    <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><b>Asset Inventory</b><FSel icon="filter" label="Status" value={fs} onChange={setFs} options={['Available', 'Allocated', 'In Repair', 'Retired']} /><span className="sp" /><Btn v="primary" size="sm" icon="plus" onClick={() => setAdd(true)}>Add Asset</Btn></div>
+      <DataTable rows={rows} cols={[{ k: 'id', label: 'Asset ID' }, { k: 'name', label: 'Name' }, { k: 'cat', label: 'Category' }, { k: 'serial', label: 'Serial' }, { k: 'brand', label: 'Brand' }, { k: 'cond', label: 'Condition' }, { k: 'status', label: 'Status', r: a => <Pill s={a.status} /> }, { k: 'to', label: 'Assigned To', r: a => a.to ? onbName(s, a.to) : (a.assignName || '—') }]} /></div>
     {add && <Modal title="Add Asset to Inventory" icon="plus" onClose={() => setAdd(false)} footer={<><Btn onClick={() => setAdd(false)}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate(f, { id: { req: 1, label: 'Asset ID', fn: v => s.assets.some(a => a.id === v) ? 'Asset ID already exists' : '' }, name: { req: 1, label: 'Name' }, serial: { req: 1, label: 'Serial number', fn: v => s.assets.some(a => a.serial === v) ? 'Serial already exists' : '' } }); setE(er); if (Object.keys(er).length) return; OB.addAsset(f); setAdd(false); }}>Add</Btn></>}>
       <div className="fgrid f2"><Field label="Asset ID" req err={e.id}><Inp value={f.id} bad={e.id} onChange={x => setF({ ...f, id: x.target.value.toUpperCase() })} placeholder="AST-00xxx" /></Field><Field label="Category" req><Sel value={f.cat} onChange={v => setF({ ...f, cat: v })} options={cats} /></Field><Field label="Asset Name" req err={e.name}><Inp value={f.name} bad={e.name} onChange={x => setF({ ...f, name: x.target.value })} /></Field><Field label="Serial Number" req err={e.serial}><Inp value={f.serial} bad={e.serial} onChange={x => setF({ ...f, serial: x.target.value.toUpperCase() })} /></Field><Field label="Brand / Model"><Inp value={f.brand} onChange={x => setF({ ...f, brand: x.target.value })} /></Field><Field label="Condition"><Sel value={f.cond} onChange={v => setF({ ...f, cond: v })} options={['Excellent', 'Good', 'Fair']} /></Field></div>
     </Modal>}

@@ -208,21 +208,86 @@ export async function GET(request: NextRequest) {
       if (!prev || a.action === 'accepted') ackMap.set(a.employeeId + ':' + a.policyId, { action: a.action, at: a.acknowledgedAt });
     }
 
-    /* ── 5. Real asset allocations + available inventory ── */
-    type AssetRow = { employeeId: string; assignedDate: string | Date; returnDate: string | Date | null; acknowledgedAt: string | Date | null; issuedByName: string | null; name: string; assetTag: string; category: string; serialNumber: string | null; brand: string | null; condition: string; invStatus: string };
-    const assetRows = empIds.length
-      ? (await db.$queryRawUnsafe(
-          `SELECT aa."employeeId", aa."assignedDate", aa."returnDate", aa."acknowledgedAt", aa."issuedByName",
-                  a."name", a."assetTag", a."category", a."serialNumber", a."brand", a."condition", a."status" AS "invStatus"
-             FROM "AssetAssignment" aa JOIN "Asset" a ON a."id" = aa."assetId"
-            WHERE aa."employeeId" = ANY($1::text[])`,
-          empIds,
-        ).catch(() => [])) as AssetRow[]
-      : [];
-    const invRows = (await db.$queryRawUnsafe(
-      `SELECT "assetTag", "name", "category", "serialNumber", "brand", "condition", "status"
-         FROM "Asset" WHERE LOWER("status") = 'available' LIMIT 200`,
-    ).catch(() => [])) as Array<{ assetTag: string; name: string; category: string; serialNumber: string | null; brand: string | null; condition: string; status: string }>;
+    /* ── 5. Full asset inventory + REAL IT provisioning requests ──────
+       One-time backfills (idempotent, guarded):
+       a) it_setup OnboardingTask rows that pre-date the ItProvisioning
+          table (requests auto-raised from Start Onboarding) get their
+          ItProvisioning record created — apps / IT owner parsed from the
+          task notes the start wizard wrote.
+       b) Asset.status drift healed: an asset with an ACTIVE assignment
+          is 'assigned'; one without is 'available'. */
+    try {
+      await db.$queryRawUnsafe(
+        `INSERT INTO "ItProvisioning"
+           ("id","employeeId","emailId","loginUsername","applicationAccess","roleProfile","vpnAccess",
+            "status","device","itOwner","notes","createdAt","updatedAt")
+         SELECT 'itp-' || t."id", t."employeeId", e."email", split_part(e."email",'@',1),
+                NULLIF(substring(t."notes" from 'apps: (.*?) \\('), ''),
+                dg."title", 'not_required',
+                CASE t."status" WHEN 'completed' THEN 'completed' WHEN 'in_progress' THEN 'in_progress' ELSE 'pending' END,
+                'Laptop',
+                NULLIF(substring(t."notes" from 'IT owner: ([^)]+)'), ''),
+                'Migrated from the onboarding checklist (auto-raised)',
+                t."createdAt", NOW()
+           FROM "OnboardingTask" t
+           JOIN "Employee" e ON e."id" = t."employeeId"
+           LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+          WHERE t."category" = 'it_setup'
+            AND NOT EXISTS (SELECT 1 FROM "ItProvisioning" p WHERE p."employeeId" = t."employeeId")`
+      ).catch(() => null);
+      await db.$executeRawUnsafe(
+        `UPDATE "Asset" a SET "status" = 'assigned', "updatedAt" = NOW()
+          WHERE a."status" = 'available'
+            AND EXISTS (SELECT 1 FROM "AssetAssignment" aa WHERE aa."assetId" = a."id" AND aa."returnDate" IS NULL)`
+      ).catch(() => 0);
+      await db.$executeRawUnsafe(
+        `UPDATE "Asset" a SET "status" = 'available', "updatedAt" = NOW()
+          WHERE a."status" = 'assigned'
+            AND NOT EXISTS (SELECT 1 FROM "AssetAssignment" aa WHERE aa."assetId" = a."id" AND aa."returnDate" IS NULL)`
+      ).catch(() => 0);
+    } catch { /* best-effort — display still derives from the assignment join */ }
+
+    /* The REAL IT provisioning requests (ItProvisioning table). */
+    const itRows = (await db.$queryRawUnsafe(
+      `SELECT p."id", p."emailId", p."loginUsername", p."applicationAccess", p."roleProfile",
+              p."vpnAccess", p."device", p."itOwner", p."status", p."notes", p."createdAt",
+              e."id" AS "empId", e."email" AS "empEmail", (e."firstName" || ' ' || e."lastName") AS name,
+              d."name" AS dept, dg."title" AS title
+         FROM "ItProvisioning" p
+         JOIN "Employee" e ON e."id" = p."employeeId"
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+        ORDER BY p."createdAt" DESC LIMIT 200`,
+    ).catch(() => [])) as Array<{
+      id: string; emailId: string | null; loginUsername: string | null; applicationAccess: string | null;
+      roleProfile: string | null; vpnAccess: string | null; device: string | null; itOwner: string | null;
+      status: string; notes: string | null; createdAt: Date; empId: string; empEmail: string;
+      name: string | null; dept: string | null; title: string | null;
+    }>;
+
+    /* Full inventory: every Asset + its active assignment (if any). */
+    type InvRow = {
+      assetDbId: string; assetTag: string; name: string; category: string; serialNumber: string | null;
+      brand: string | null; condition: string; invStatus: string;
+      assignmentId: string | null; assignedDate: Date | null; expectedReturn: Date | null;
+      assignCond: string | null; issuedByName: string | null; acknowledgedAt: Date | null;
+      acknowledgedByName: string | null; signatureData: string | null; assignEmpId: string | null;
+      assignEmpName: string | null; assignEmpCode: string | null;
+    };
+    const invAll = (await db.$queryRawUnsafe(
+      `SELECT DISTINCT ON (a."id")
+              a."id" AS "assetDbId", a."assetTag", a."name", a."category", a."serialNumber", a."brand",
+              a."condition", a."status" AS "invStatus",
+              aa."id" AS "assignmentId", aa."assignedDate", aa."expectedReturn",
+              aa."condition" AS "assignCond", aa."issuedByName", aa."acknowledgedAt",
+              aa."acknowledgedByName", aa."signatureData", aa."employeeId" AS "assignEmpId",
+              (e."firstName" || ' ' || e."lastName") AS "assignEmpName", e."employeeId" AS "assignEmpCode"
+         FROM "Asset" a
+         LEFT JOIN "AssetAssignment" aa ON aa."assetId" = a."id" AND aa."returnDate" IS NULL
+         LEFT JOIN "Employee" e ON e."id" = aa."employeeId"
+        ORDER BY a."id", aa."assignedDate" DESC
+        LIMIT 500`,
+    ).catch(() => [])) as InvRow[];
 
     /* ── 6. Training / induction sessions ── */
     const trainRows = (await db.$queryRawUnsafe(
@@ -261,6 +326,11 @@ export async function GET(request: NextRequest) {
       ONBOARDING_STATUS_SET: d => `Status changed to ${d.status === 'on_hold' ? 'On Hold' : d.status === 'cancelled' ? 'Withdrawn' : 'Active (resumed)'}${d.reason ? ' — ' + d.reason : ''}`,
       ONBOARDING_TARGET_EXTENDED: d => `Target completion extended to ${d.to} — ${d.reason}`,
       ONBOARDING_TEAM_ASSIGNED: d => `Team updated: ${d.changes || ''}${d.note ? ' — ' + d.note : ''}`,
+      ONBOARDING_IT_REQUESTED: d => `IT provisioning request raised${d.email ? ` (${d.email})` : ''}${Array.isArray(d.apps) && d.apps.length ? ` — apps: ${(d.apps as string[]).join(', ')}` : ''}`,
+      ONBOARDING_IT_STATUS: d => `IT request ${d.statusLabel || d.status}${d.reason ? ' — ' + d.reason : ''}`,
+      ONBOARDING_ASSET_ALLOCATED: d => `Asset ${d.assetTag} (${d.assetName || ''}) allocated by ${d.by}`,
+      ONBOARDING_ASSET_ACKNOWLEDGED: d => `Asset ${d.assetTag} receipt acknowledged${d.signedBy ? ' by ' + d.signedBy : ''} — digital signature on file`,
+      ONBOARDING_ASSET_RETURNED: d => `Asset ${d.assetTag} returned / revoked${d.remarks ? ' — ' + d.remarks : ''}`,
     };
     const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const stamp = (d: Date) => {
@@ -486,54 +556,60 @@ export async function GET(request: NextRequest) {
       stage: c.status,
     }));
 
-    // assets[] — real allocations + available inventory
-    const assets = [
-      ...assetRows.map(a => ({
+    // assets[] — the FULL inventory: every Asset with its live assignment
+    // status (Allocated rows carry the assignment details + acknowledgement
+    // + stored digital signature; the rest map their inventory status).
+    const assets = invAll.map(a => {
+      const allocated = Boolean(a.assignmentId);
+      const st = allocated
+        ? 'Allocated'
+        : String(a.invStatus || 'available') === 'maintenance'
+          ? 'In Repair'
+          : String(a.invStatus || 'available') === 'retired'
+            ? 'Retired'
+            : 'Available';
+      return {
         id: a.assetTag,
+        _dbId: a.assetDbId,
+        _asId: a.assignmentId || '',
         name: a.name,
         cat: cap(String(a.category || 'other')),
         serial: a.serialNumber || '',
         brand: a.brand || '',
-        cond: cap(String(a.condition || 'good')),
-        status: 'Allocated',
-        to: codeOf(a.employeeId),
-        date: iso(a.assignedDate),
-        by: a.issuedByName || 'IT Admin',
-        ack: a.acknowledgedAt ? 'Acknowledged' : 'Pending',
-        ret: iso(a.returnDate),
-      })),
-      ...invRows.map(a => ({
-        id: a.assetTag,
-        name: a.name,
-        cat: cap(String(a.category || 'other')),
-        serial: a.serialNumber || '',
-        brand: a.brand || '',
-        cond: cap(String(a.condition || 'new')),
-        status: 'Available',
-        to: '', date: '', by: '', ack: '', ret: '',
-      })),
-    ];
+        cond: cap(String((allocated && a.assignCond) || a.condition || 'good')),
+        status: st,
+        to: a.assignEmpId ? codeOf(a.assignEmpId) : '',
+        assignName: a.assignEmpName || '',
+        assignCode: a.assignEmpCode || '',
+        date: allocated ? iso(a.assignedDate) : '',
+        by: allocated ? (a.issuedByName || 'IT Admin') : '',
+        ack: allocated ? (a.acknowledgedAt ? 'Acknowledged' : 'Pending') : '',
+        ackBy: a.acknowledgedByName || '',
+        ackOn: iso(a.acknowledgedAt),
+        sig: a.signatureData || '',
+        ret: allocated ? iso(a.expectedReturn) : '',
+      };
+    });
 
-    // it[] — real IT provisioning state
-    const it = taskRows
-      .filter(t => String(t.category).toLowerCase() === 'it_setup')
-      .map(t => {
-        const emp = empById.get(t.employeeId);
-        return {
-          id: 'ITP-' + t.id.slice(0, 8),
-          onb: codeOf(t.employeeId),
-          email: emp?.email || '',
-          username: (emp?.email || '').split('@')[0],
-          apps: [] as string[],
-          role: emp?.title || '',
-          vpn: false,
-          device: 'Laptop',
-          itOwner: 'IT Admin',
-          status: t.status === 'completed' ? 'Provisioned' : t.status === 'in_progress' ? 'In Progress' : 'Requested',
-          date: iso(t.dueDate),
-          remarks: '',
-        };
-      });
+    // it[] — the REAL IT provisioning requests (ItProvisioning table).
+    const it = itRows.map(p => {
+      const st = String(p.status || 'pending');
+      return {
+        id: 'ITP-' + String(p.id).replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase(),
+        _dbId: p.id,
+        onb: codeOf(p.empId),
+        email: p.emailId || p.empEmail || '',
+        username: p.loginUsername || (p.emailId || p.empEmail || '').split('@')[0],
+        apps: String(p.applicationAccess || '').split(',').map(s => s.trim()).filter(Boolean),
+        role: p.roleProfile || p.title || '',
+        vpn: String(p.vpnAccess || '') !== 'not_required',
+        device: p.device || 'Laptop',
+        itOwner: p.itOwner || 'IT Admin',
+        status: st === 'completed' ? 'Provisioned' : st === 'in_progress' ? 'In Progress' : (st === 'rejected' || st === 'failed') ? 'Rejected' : 'Requested',
+        date: iso(p.createdAt),
+        remarks: p.notes || '',
+      };
+    });
 
     // policies[] masters
     const polMasters = polRows.map(p => ({
