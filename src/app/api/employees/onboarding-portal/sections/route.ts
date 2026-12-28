@@ -14,7 +14,10 @@ import {
   buildEmployeeWriteBack,
   buildEmployeeExtraWriteBack,
   collectSectionFieldChanges,
+  normalizeMobile,
   type DependentWriteRow,
+  type ExperienceWriteRow,
+  type QualificationWriteRow,
   type SectionValidationContext,
 } from '@/lib/onboarding-validation';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
@@ -23,6 +26,40 @@ import {
   isExperiencedJoiner,
   loadDocumentCheckContext,
 } from '../_lib/mandatory-docs';
+
+/**
+ * BUG_467/468 — where every wizard section is stored (confirmed, no schema change
+ * needed; all models already exist in prisma/schema.prisma):
+ *
+ *   Section                    Dedicated storage (all keyed by Employee.id)
+ *   ────────────────────────  ─────────────────────────────────────────────
+ *   Personal, Address, Bank,   EmployeeProfileSection — one row per
+ *   Emergency, Family,         employeeId + sectionKey: data JSON, status
+ *   Overseas, Experience       not_started → verified, draftSavedAt /
+ *   (incl. Education),         submittedAt / verifiedAt, createdAt / updatedAt,
+ *   Documents (snapshot)      previousData version history — plus the
+ *                              write-back to the Employee columns below.
+ *   Personal                   Employee.dateOfBirth / gender / phone / aadhaarNumber / panNumber …
+ *   Address                    Employee.address / city / state / zipCode / personalEmail + current-* columns
+ *   Bank                       Employee.bankAccountNo / bankIfscCode / bankName …
+ *   Emergency                  Employee.emergencyContact* (first contact; full list in the section JSON)
+ *   Family                     Dependent rows (delete-existing-then-recreate, BUG_475)
+ *   Overseas                   Employee.passportNumber / passportExpiry
+ *   Experience / Education     Experience + Qualification rows (synced below, BUG_467) + summary columns
+ *   Documents                  Document rows (employeeId, category, type, fileUrl, status,
+ *                              uploadedById, uploadedAt, createdAt / updatedAt) with
+ *                              EmployeeDocumentVersion rows per re-upload (fileName, fileUrl,
+ *                              mimeType, fileSize, fileHash, uploadedById/Name, createdAt,
+ *                              status active → superseded) — written by
+ *                              /api/employees/[id]/documents (§8).
+ *
+ * Nothing the joiner enters lives only in wizard state: every Save (draft or
+ * submit) upserts the EmployeeProfileSection row before anything else.
+ */
+
+// Unified duplicate wording shared with Add Employee (BUG_456)
+const MOBILE_TAKEN_MESSAGE = 'Mobile number already exists';
+
 
 // §5.2 — GET all profile sections for the authenticated employee (onboarding portal)
 export async function GET(request: Request) {
@@ -93,7 +130,6 @@ export async function GET(request: Request) {
     });
 
     const verifiedCount = sections.filter((s) => s.status === 'verified').length;
-    const submittedCount = sections.filter((s) => s.status === 'submitted' || s.status === 'under_review' || s.status === 'verified').length;
 
     // BUG_459 — the Documents step demands more from experienced joiners
     // (relieving letter + payslips). The wizard needs the same answer the
@@ -128,6 +164,18 @@ export async function GET(request: Request) {
       enabledSections = portalSectionsFromInvite(null);
     }
 
+    // BUG_367/463 — the completion % counts the joiner's ENABLED sections that
+    // are truly done (submitted once AND not returned for correction or
+    // re-drafted since) — the same rule the wizard's banner uses, so the
+    // number starts at 0 and never shows 100 before the final submit.
+    // Overseas is optional and excluded (BUG_367).
+    const notDone = new Set(['not_started', 'in_progress', 'needs_correction']);
+    const doneKeys = new Set(sections.filter((s) => s.submittedAt && !notDone.has(s.status)).map((s) => s.sectionKey));
+    const countedKeys = enabledSections.filter((k) => k !== 'overseas');
+    const completionPercentage = countedKeys.length
+      ? Math.round((countedKeys.filter((k) => doneKeys.has(k)).length / countedKeys.length) * 100)
+      : 0;
+
     return NextResponse.json({
       employee: {
         id: employee.id,
@@ -161,7 +209,7 @@ export async function GET(request: Request) {
         verified: verifiedCount,
         needsCorrection: sections.filter((s) => s.status === 'needs_correction').length,
         resubmitted: sections.filter((s) => s.status === 'resubmitted').length,
-        completionPercentage: Math.round((submittedCount / sections.length) * 100),
+        completionPercentage,
       },
     });
   } catch (err) {
@@ -195,6 +243,17 @@ export async function POST(request: Request) {
     });
     if (!employee) {
       return NextResponse.json({ error: 'Employee record not found' }, { status: 404 });
+    }
+
+    // BUG_479 — once the lifecycle is `active` the onboarding portal is closed
+    // for edits: the employee works from My Profile (update requests) and HR
+    // from the employee record. Reads stay open so the wizard can show the
+    // read-only copy of what was submitted.
+    if (employee.lifecycleStatus === 'active') {
+      return NextResponse.json({
+        error: 'Your profile is already active — the onboarding portal is read-only. Request any change from My Profile.',
+        code: 'PORTAL_READ_ONLY',
+      }, { status: 403 });
     }
 
     const sectionName = SECTION_KEY_TO_NAME[sectionKey];
@@ -328,6 +387,36 @@ export async function POST(request: Request) {
         }
       }
 
+      // BUG_456/506 (portal side) — the Personal-step Mobile Number must be
+      // unique: another employee (same tenant DB) already using the same
+      // 10-digit number is a duplicate, whatever prefix form it was stored in.
+      if (sectionKey === 'personal') {
+        const mobile = normalizeMobile((data as Record<string, unknown>).mobile);
+        if (mobile) {
+          const taken = await db.employee.findFirst({
+            where: {
+              NOT: { id: employee.id },
+              OR: [
+                { phone: mobile },
+                { phone: `+91${mobile}` },
+                { phone: `91${mobile}` },
+                { phone: `0${mobile}` },
+                { phone: `+91 ${mobile}` },
+              ],
+            },
+            select: { id: true, employeeId: true, firstName: true, lastName: true },
+          }).catch(() => null);
+          if (taken) {
+            const who = `${taken.firstName || ''} ${taken.lastName || ''}`.trim() || taken.employeeId || 'another employee';
+            return NextResponse.json({
+              error: MOBILE_TAKEN_MESSAGE,
+              code: 'MOBILE_EXISTS',
+              fields: { mobile: `${MOBILE_TAKEN_MESSAGE} (used by ${who})` },
+            }, { status: 409 });
+          }
+        }
+      }
+
       // §5.4 — Submit the section for HR verification
       const status = 'submitted';
       // Fetch current to preserve previousData (§7.5 — retain previous submission)
@@ -410,7 +499,16 @@ export async function POST(request: Request) {
       // "no dependents" submission.
       try {
         const patch = buildEmployeeWriteBack(sectionKey, (data || {}) as Record<string, unknown>);
-        const { dependents: dependentsOp, ...employeePatch } = patch as Record<string, unknown> & { dependents?: unknown };
+        const {
+          dependents: dependentsOp,
+          experiences: experiencesOp,
+          qualifications: qualificationsOp,
+          ...employeePatch
+        } = patch as Record<string, unknown> & {
+          dependents?: unknown;
+          experiences?: unknown;
+          qualifications?: unknown;
+        };
         if (employeePatch && Object.keys(employeePatch).length) {
           await db.employee.update({ where: { id: employee.id }, data: employeePatch });
         }
@@ -426,6 +524,45 @@ export async function POST(request: Request) {
               gender: d.gender,
             })),
           });
+        }
+        // BUG_467 — Experience / Education rows go to their dedicated tables
+        // (Experience, Qualification) exactly like the family dependents above:
+        // delete-existing-then-recreate, only when the submission carries rows.
+        if (sectionKey === 'experience') {
+          if (Array.isArray(experiencesOp) && experiencesOp.length > 0) {
+            const rows = experiencesOp as ExperienceWriteRow[];
+            // One transaction: a failed create must never leave the employee
+            // with their previous-employer rows deleted and nothing restored.
+            await db.$transaction([
+              db.experience.deleteMany({ where: { employeeId: employee.id } }),
+              db.experience.createMany({
+                data: rows.map((x) => ({
+                  employeeId: employee.id,
+                  company: x.company,
+                  designation: x.designation,
+                  startDate: x.startDate,
+                  endDate: x.endDate,
+                  isCurrent: x.isCurrent,
+                  description: x.description,
+                })),
+              }),
+            ]);
+          }
+          if (Array.isArray(qualificationsOp) && qualificationsOp.length > 0) {
+            const rows = qualificationsOp as QualificationWriteRow[];
+            await db.$transaction([
+              db.qualification.deleteMany({ where: { employeeId: employee.id } }),
+              db.qualification.createMany({
+                data: rows.map((q) => ({
+                  employeeId: employee.id,
+                  degree: q.degree,
+                  institution: q.institution,
+                  year: q.year,
+                  percentage: q.percentage,
+                })),
+              }),
+            ]);
+          }
         }
       } catch (e) {
         // Non-fatal: the section JSON is the source of truth for the wizard.
