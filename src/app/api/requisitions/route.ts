@@ -168,11 +168,15 @@ export async function GET(request: Request) {
             if (r.shiftId && shMap.has(r.shiftId)) r.shift = shMap.get(r.shiftId);
           }
         }
-        // Requested By: resolve the hiring manager's display name for the list rows.
+        // Requested By (BUG-REC-006): resolve display names for the list rows.
+        // Hiring-manager name prefers the EMPLOYEE record (firstName+lastName —
+        // the real employee mapping), falling back to User.name, then email.
         const mgrIds = Array.from(new Set((requisitions as any[]).map((r) => r.hiringManagerId).filter(Boolean)));
         if (mgrIds.length > 0) {
           const mgrRows = await db.$queryRawUnsafe(
-            `SELECT "id", "name" FROM "User" WHERE "id" IN (${mgrIds.map((_, i) => `$${i + 1}`).join(',')})`,
+            `SELECT u."id", COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "name"
+               FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id"
+              WHERE u."id" IN (${mgrIds.map((_, i) => `$${i + 1}`).join(',')})`,
             ...mgrIds,
           ) as any[];
           const mgrMap = new Map<string, string>(mgrRows.map((row: any) => [row.id, row.name ?? null]));
@@ -180,6 +184,45 @@ export async function GET(request: Request) {
             if (r.hiringManagerId && mgrMap.has(r.hiringManagerId)) r.managerName = mgrMap.get(r.hiringManagerId) ?? null;
           }
         }
+        // BUG-REC-006: requesterName = the employee who ACTUALLY raised the
+        // requisition (creator recorded on the first CREATE audit entry), so
+        // the HR approval view shows the real requester even when HR raised
+        // the requisition on behalf of a manager. One batched scan of the
+        // CREATE entries, then resolved to names with the same Employee-first
+        // fallback chain.
+        try {
+          const reqIdsAll = (requisitions as any[]).map((r) => r.requisitionId).filter(Boolean);
+          if (reqIdsAll.length > 0) {
+            const createRows = await db.$queryRawUnsafe(
+              `SELECT "details", "userId", "createdAt" FROM "AuditLog"
+                WHERE "module" = 'requisitions' AND "action" IN ('CREATE_REQUISITION','CREATE_REQUISITION_DRAFT')
+                ORDER BY "createdAt" ASC LIMIT 2000`,
+            ) as any[];
+            const creatorByReqId = new Map<string, string>();
+            for (const row of createRows) {
+              const details = String(row.details || '');
+              for (const rid of reqIdsAll) {
+                if (!creatorByReqId.has(rid) && details.includes(rid)) creatorByReqId.set(rid, row.userId);
+              }
+            }
+            const creatorIds = Array.from(new Set(creatorByReqId.values())).filter(Boolean);
+            if (creatorIds.length > 0) {
+              const creatorRows = await db.$queryRawUnsafe(
+                `SELECT u."id", COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "name"
+                   FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id"
+                  WHERE u."id" IN (${creatorIds.map((_, i) => `$${i + 1}`).join(',')})`,
+                ...creatorIds,
+              ) as any[];
+              const creatorNameById = new Map<string, string>(creatorRows.map((row: any) => [row.id, row.name ?? null]));
+              for (const r of requisitions as any[]) {
+                const creatorId = creatorByReqId.get(r.requisitionId);
+                r.requesterName = (creatorId && creatorNameById.get(creatorId)) || r.managerName || null;
+              }
+            } else {
+              for (const r of requisitions as any[]) r.requesterName = r.managerName || null;
+            }
+          }
+        } catch { /* non-fatal — UI falls back to managerName */ }
       }
     } catch { /* very old tenant without the column — leave undefined */ }
     const STATUS_TO_TIER: Record<string, number> = { pending: 0, hr_approved: 1, tier_2_approved: 2, tier_3_approved: 3, tier_4_approved: 4, tier_5_approved: 5, tier_6_approved: 6, tier_7_approved: 7, tier_8_approved: 8, tier_9_approved: 9 };
@@ -509,6 +552,51 @@ export async function POST(request: Request) {
       ).catch(() => []) as any[];
       if (desigDeptRows[0]?.departmentId && desigDeptRows[0].departmentId !== managedDepartment.id) {
         return NextResponse.json({ error: 'Position/Designation must belong to your own department.' }, { status: 403, headers: corsHeaders() });
+      }
+    }
+
+    // ─── BUG-REC-007 (2026-12-28): duplicate ACTIVE requisition prevention ───
+    // A requisition may NOT be raised for a position that already has an
+    // active requisition (submitted and not terminal: pending / at any
+    // approval tier / fully approved with the opening still open, e.g.
+    // converted to a live job posting whose joining date has not arrived).
+    // Drafts never block (not yet real requests); rejected / returned ones do
+    // not block (the requester may re-raise). The API answers with the exact
+    // validation message the process requires.
+    const isDraftEarly = action === 'draft';
+    const ACTIVE_REQ_STATUSES = ['pending', 'hr_approved', 'tier_2_approved', 'tier_3_approved', 'tier_4_approved', 'tier_5_approved', 'tier_6_approved', 'tier_7_approved', 'tier_8_approved', 'tier_9_approved', 'budget_approved'];
+    if (!isDraftEarly && resolvedDepartmentId) {
+      try {
+        const dupConditions: string[] = [`r."departmentId" = $1`, `r."approvalStatus" = ANY($2::text[])`];
+        const dupParams: unknown[] = [resolvedDepartmentId, ACTIVE_REQ_STATUSES];
+        // Same position = same designation master record, OR the same typed
+        // position title (case-insensitive) when no designation is linked.
+        if (resolvedDesignationId) {
+          dupParams.push(resolvedDesignationId);
+          dupConditions.push(`r."designationId" = $${dupParams.length}`);
+        } else if (positionTitle && String(positionTitle).trim()) {
+          dupParams.push(String(positionTitle).trim().toLowerCase());
+          dupConditions.push(`LOWER(TRIM(r."positionTitle")) = $${dupParams.length}`);
+        } else {
+          dupConditions.push(`r."designationId" IS NULL AND (r."positionTitle" IS NULL OR TRIM(r."positionTitle") = '')`);
+        }
+        const dupRows = await db.$queryRawUnsafe(
+          `SELECT r."requisitionId", r."approvalStatus", r."status" FROM "Requisition" r
+            WHERE ${dupConditions.join(' AND ')}
+              AND (r."status" IS NULL OR r."status" NOT IN ('filled','closed','cancelled'))
+            ORDER BY r."createdAt" DESC LIMIT 1`,
+          ...dupParams,
+        ) as any[];
+        if (dupRows[0]) {
+          return NextResponse.json(
+            { error: 'An active requisition already exists for this position. Please review the existing requisition before creating a new one.' },
+            { status: 409, headers: corsHeaders() },
+          );
+        }
+      } catch (dupErr) {
+        // The guard must never block requisition creation on its own failure —
+        // log and continue (field-level validation still applies).
+        console.warn('[Requisitions POST] duplicate-check skipped:', (dupErr as Error).message);
       }
     }
 

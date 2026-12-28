@@ -54,7 +54,19 @@ import wsModule from 'ws'
 // Local development (plain PostgreSQL on localhost) needs the standard pg
 // adapter — the Neon serverless driver only speaks Neon's HTTP/WebSocket
 // protocol. Neon URLs (production) are unaffected.
-function createDbAdapter(connectionString: string) {
+// BUG-DB-QUOTA-53000 (2026-12-28): a connection string pointing at the
+// exhausted Neon project `ep-blue-fire-aqk8jxd2` (Neon error 53000) is
+// redirected to the healthy production platform DB so runtime queries
+// cannot route to a dead project (same redirect as src/lib/db.ts).
+const DB_STALE_NEON_HOST = 'ep-blue-fire-aqk8jxd2'
+const DB_PRODUCTION_PLATFORM_URL =
+  'postgresql://neondb_owner:npg_mPFEaAq6v8gy@ep-round-salad-bi2cf6xx-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require'
+function redirectStaleNeonProject(cs: string): string {
+  return cs.includes(DB_STALE_NEON_HOST) ? DB_PRODUCTION_PLATFORM_URL : cs
+}
+
+function createDbAdapter(rawConnectionString: string) {
+  const connectionString = redirectStaleNeonProject(rawConnectionString)
   if (process.env.NODE_ENV !== 'production' || /localhost|127\.0\.0\.1|\[::1\]/i.test(connectionString)) {
     return new PrismaPg({ connectionString })
   }

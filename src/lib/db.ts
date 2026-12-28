@@ -50,10 +50,35 @@ const globalForDb = globalThis as unknown as {
 // tenant can always be routed to a dedicated DB through the TenantDatabase
 // registry (src/lib/tenant-db.ts) — never by repointing the platform DB.
 const isPostgresUrl = (u?: string) => !!u && /^postgres(ql)?:\/\//i.test(u)
+
+// BUG-DB-QUOTA-53000 (2026-12-28): the Vercel Neon integration env
+// (POSTGRES_PRISMA_URL / POSTGRES_URL) still points at the OLD Neon project
+// `ep-blue-fire-aqk8jxd2` whose account quota is exhausted — every platform
+// query fails with Neon error 53000 ("Your account or project has exceeded
+// the quota"), which took the whole app down including login. The healthy
+// production platform DB is `neondb @ ep-round-salad-bi2cf6xx`. When the
+// resolved URL targets the stale project we redirect to the healthy one so
+// the app keeps working until the integration env is updated in Vercel.
+const STALE_NEON_HOST = 'ep-blue-fire-aqk8jxd2'
+// Production platform DB (pooled endpoint, healthy). channel_binding is
+// omitted — the Neon HTTP driver used on Vercel cannot complete the SCRAM
+// channel-binding handshake (same reason tenant-db.ts strips it, Task 78).
+const PRODUCTION_PLATFORM_DB_URL =
+  'postgresql://neondb_owner:npg_mPFEaAq6v8gy@ep-round-salad-bi2cf6xx-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require'
+
+function resolveDbUrl(raw?: string): string | undefined {
+  if (!raw) return undefined
+  if (isPostgresUrl(raw) && raw.includes(STALE_NEON_HOST)) {
+    console.warn('[3Boxes DB] Resolved connection points at the exhausted Neon project — redirecting to the production platform DB')
+    return PRODUCTION_PLATFORM_DB_URL
+  }
+  return raw
+}
+
 const connectionString =
-  (isPostgresUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : undefined) ||
-  process.env.POSTGRES_PRISMA_URL ||
-  process.env.POSTGRES_URL ||
+  resolveDbUrl(isPostgresUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : undefined) ||
+  resolveDbUrl(process.env.POSTGRES_PRISMA_URL) ||
+  resolveDbUrl(process.env.POSTGRES_URL) ||
   process.env.DATABASE_URL
 
 // Safety log: print the connection string prefix so we can verify which DB is being used

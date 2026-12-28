@@ -27,6 +27,11 @@ interface Requisition {
   skillsRequired: string | null; experienceRequired: string | null; qualification: string | null; salaryBudget: string | null;
   expectedJoiningDate: string | null; interviewPlan?: string | null; companyId?: string; hiringManagerId?: string; positionTitle?: string;
   grade?: string | null; reason?: string | null; createdAt?: string;
+  // BUG-REC-006: resolved server-side — the display name of the employee who
+  // actually RAISED the requisition (audit-trail creator), shown consistently
+  // in the list rows and the detail/approval view.
+  requesterName?: string | null;
+  rejectionReason?: string | null;
   returnFields?: { proposedBudget?: string | null; proposedGrade?: string | null; reason?: string | null; returnedBy?: string; returnedByRole?: string; returnedAt?: string; originalBudget?: string | null; originalGrade?: string | null } | string | null;
   assignedRecruiterId?: string | null; assignedRecruiter?: { id: string; name: string; email: string } | null;
   jobPostingId?: string | null;
@@ -63,6 +68,10 @@ const TIPS = [
   { icon: '🤝', title: 'Hiring Manager Coordination', body: "Keep hiring managers informed at each approval stage to avoid delays. They're notified automatically at every step." },
 ];
 
+const QUALIFICATION_OPTIONS = [
+  'Any Graduate', 'B.E. / B.Tech', 'M.Tech', 'B.Sc', 'M.Sc', 'BCA', 'MCA', 'B.Com', 'M.Com', 'BBA', 'MBA', 'CA', 'Diploma', 'ITI', 'Post Graduate', 'Ph.D', '10+2 (Intermediate)',
+];
+
 const initialForm = {
   departmentId: '', designationId: '', positionTitle: '', positionType: 'new', numberOfOpenings: 1, employmentType: 'full-time',
   skillsRequired: '', experienceRequired: '', qualification: '', salaryBudget: '', priority: 'medium', expectedJoiningDate: '', reason: '',
@@ -86,6 +95,26 @@ function parseSalaryRange(value: string | null | undefined): [string, string] {
   const idx = raw.indexOf('-');
   if (idx === -1) return [raw, ''];
   return [raw.slice(0, idx).trim(), raw.slice(idx + 1).trim()];
+}
+
+// BUG-REC-003 (2026-12-28): Experience accepts NUMERIC year values only —
+// a single number ("3"), a range ("3-5" / "3–5") or an open range ("8+").
+// Alphabets and invalid special characters are rejected with a message.
+const EXPERIENCE_RE = /^\s*\d{1,2}\s*(?:[-–]\s*\d{1,2}\s*)?\+?\s*$/;
+// Characters allowed while typing: digits, range separator, open-range plus.
+function sanitizeExperienceInput(raw: string): string {
+  return raw.replace(/[^0-9\-–+\s]/g, '');
+}
+function validateExperience(raw: string): string {
+  const v = String(raw || '').trim();
+  if (!v) return ''; // optional field
+  if (!EXPERIENCE_RE.test(v)) return 'Enter experience in years using numbers only — e.g. 3 or 3-5 (no letters or special characters)';
+  const m = v.match(/(\d{1,2})\s*[-–]\s*(\d{1,2})/);
+  if (m && Number(m[1]) > Number(m[2])) return 'Invalid range — the minimum experience cannot exceed the maximum';
+  if (m && Number(m[2]) > 50) return 'Experience looks too large — enter years, e.g. 3-5';
+  const single = v.match(/^\s*(\d{1,2})\s*\+?\s*$/);
+  if (single && Number(single[1]) > 50) return 'Experience looks too large — enter years, e.g. 3-5';
+  return '';
 }
 
 // ─── Journey stage computation (dynamic: Submitted → configured tiers →
@@ -162,10 +191,22 @@ function RequisitionsInner() {
   const [skillChips, setSkillChips] = useState<string[]>([]);
   const [skillInput, setSkillInput] = useState('');
   const [search, setSearch] = useState('');
+  // BUG-REC-001 (2026-12-28): when the requester edits a RETURNED requisition
+  // (Fix & Resubmit), the submit control must read "Resubmit for HR Approval"
+  // — not "Submit for approval" — so the action states what actually happens
+  // (the requisition goes back to HR, keeping its approval history).
+  const [editingReturned, setEditingReturned] = useState(false);
+  // BUG-REC-003 (2026-12-28): inline validation message for the Experience
+  // field (numeric years only — no alphabets or invalid special characters).
+  const [experienceError, setExperienceError] = useState('');
   // Journey stepper: collapsible (open by default, like the mock) + step filter
   const [journeyOpen, setJourneyOpen] = useState(true);
   const [howOpen, setHowOpen] = useState(true);
-  const [onbVisible, setOnbVisible] = useState(true);
+  // BUG-REC-005 (2026-12-28): the first-time guidance card is now per-user
+  // and time-boxed — shown from a user's FIRST access to this screen for one
+  // month, then hidden automatically. Visibility tracked in localStorage per
+  // user id; the ✕ hides it for the current browser session only.
+  const [onbVisible, setOnbVisible] = useState(false);
   const [stepFilter, setStepFilter] = useState<number | null>(null);
   // Return-for-correction dialog state. 2026-12 (user requirement): the dialog
   // is tier-aware — Finance approval returns with proposedBudget + reason;
@@ -191,7 +232,34 @@ function RequisitionsInner() {
   // List filters: search + department + priority + quick status chips
   const [deptFilter, setDeptFilter] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
-  const [quickFilter, setQuickFilter] = useState<'' | 'awaiting' | 'returned' | 'mine' | 'approved'>('');
+  const [quickFilter, setQuickFilter] = useState<'' | 'awaiting' | 'returned' | 'mine' | 'approved' | 'finance'>('');
+
+  // BUG-REC-005: per-user, 30-day guidance-card visibility window.
+  const GUIDANCE_DAYS = 30 * 24 * 60 * 60 * 1000; // one month
+  useEffect(() => {
+    if (!user?.id) return; // wait for the logged-in user — visibility is per user
+    try {
+      const seenKey = `rq_guidance_seen_${user.id}`;
+      const sessionKey = `rq_guidance_session_hidden_${user.id}`;
+      if (window.sessionStorage.getItem(sessionKey) === '1') { setOnbVisible(false); return; }
+      const first = window.localStorage.getItem(seenKey);
+      if (!first) {
+        // First time this user opens the Requisitions screen — start their
+        // one-month visibility window now and show the card.
+        window.localStorage.setItem(seenKey, String(Date.now()));
+        setOnbVisible(true);
+        return;
+      }
+      const firstTs = parseInt(first, 10);
+      // Auto-hide after one month from the user's first access.
+      setOnbVisible(Number.isFinite(firstTs) && Date.now() - firstTs < GUIDANCE_DAYS);
+    } catch { setOnbVisible(true); }
+  }, [user?.id, GUIDANCE_DAYS]);
+
+  const dismissOnbCard = () => {
+    setOnbVisible(false);
+    try { if (user?.id) window.sessionStorage.setItem(`rq_guidance_session_hidden_${user.id}`, '1'); } catch { /* ignore */ }
+  };
 
   // URL-driven views: ?new=1 opens the full-screen Raise form, ?detail=<id>
   // opens the full-screen detail. Plain /requisitions shows the list.
@@ -441,6 +509,8 @@ function RequisitionsInner() {
     setForm(managerDepartment ? { ...base, departmentId: managerDepartment.id } : base);
     resetFormExtras();
     setEditingId(null);
+    setEditingReturned(false); // BUG-REC-001: fresh raise — never the resubmit state
+    setExperienceError(''); // BUG-REC-003
     setShowForm(true);
     setViewingId(null); setDetailRequisition(null);
     router.replace('/requisitions?new=1');
@@ -455,7 +525,9 @@ function RequisitionsInner() {
       numberOfOpenings: item.numberOfOpenings || 1,
       employmentType: item.employmentType || 'full-time',
       skillsRequired: item.skillsRequired || '',
-      experienceRequired: item.experienceRequired || '',
+      // BUG-REC-003: legacy values like "3-5 years" are trimmed to the numeric
+      // form the (now validated) field expects.
+      experienceRequired: (item.experienceRequired || '').replace(/\s*years?\.?\s*$/i, '').trim(),
       qualification: item.qualification || '',
       salaryBudget: item.salaryBudget || '',
       priority: item.priority || 'medium',
@@ -470,6 +542,11 @@ function RequisitionsInner() {
     setSkillChips((item.skillsRequired || '').split(',').map(s => s.trim()).filter(Boolean));
     setSkillInput('');
     setEditingId(item.id);
+    // BUG-REC-001: a RETURNED requisition opened for editing is a RESUBMIT —
+    // the footer action reads "Resubmit for HR Approval" and keeps the
+    // previous approval history on submission (API routes it back to Tier 1).
+    setEditingReturned((item.approvalStatus || '') === 'returned');
+    setExperienceError(validateExperience((item.experienceRequired || '').replace(/\s*years?\.?\s*$/i, '').trim())); // BUG-REC-003
     setShowForm(true);
     setViewingId(null); setDetailRequisition(null);
     // BUG-REQ-EDIT-WIPE (QA 2026-12): this previously navigated to ?new=1,
@@ -483,6 +560,8 @@ function RequisitionsInner() {
   const closeForm = () => {
     setShowForm(false);
     setEditingId(null);
+    setEditingReturned(false); // BUG-REC-001
+    setExperienceError(''); // BUG-REC-003
     setForm(initialForm);
     resetFormExtras();
     if (typeof window !== 'undefined' && window.location.search) router.replace('/requisitions');
@@ -511,6 +590,9 @@ function RequisitionsInner() {
     if (!form.hiringManagerId) { toast.error('Hiring manager is required'); return; }
     if (!form.designationId && !form.positionTitle) { toast.error('Position/Designation is required'); return; }
     if (skillChips.length === 0) { toast.error('Add at least one required skill'); return; }
+    // BUG-REC-003: numeric-only experience validation (on submit and draft).
+    const expErr = validateExperience(form.experienceRequired);
+    if (expErr) { setExperienceError(expErr); toast.error(expErr); return; }
     const interviewRounds = parseInterviewPlan(form.interviewPlan);
     if (interviewRounds.length === 0 || interviewRounds.some(round => !round.name.trim())) { toast.error('Add at least one interview round and enter a name for every round'); return; }
     setSubmitting(true);
@@ -521,7 +603,13 @@ function RequisitionsInner() {
           body: JSON.stringify({ ...form, skillsRequired: skillChips.join(', '), action: action === 'submit' ? 'submit' : undefined }),
         });
         if (!res.ok) { const d = await res.json(); throw new Error(d.error || 'Failed'); }
-        toast.success(action === 'draft' ? 'Draft saved' : 'Requisition submitted for approval');
+        // BUG-REC-001: resubmitting a RETURNED requisition goes back to HR —
+        // the toast states that, and the previous approval history is kept.
+        toast.success(action === 'draft'
+          ? 'Draft saved'
+          : editingReturned
+            ? 'Requisition resubmitted — routed back to HR for approval (previous approvals and comments kept)'
+            : 'Requisition submitted for approval');
       } else {
         const res = await fetch('/api/requisitions', {
           method: 'POST', headers: getAuthHeaders(),
@@ -730,6 +818,9 @@ function RequisitionsInner() {
       else if (quickFilter === 'returned') matchesQuick = s === 'returned';
       else if (quickFilter === 'mine') matchesQuick = r.hiringManagerId === user?.id;
       else if (quickFilter === 'approved') matchesQuick = s === 'budget_approved';
+      // BUG-REC-008: Finance's dedicated pending budget-approval list —
+      // requisitions currently waiting at a FINANCE tier (budget review).
+      else if (quickFilter === 'finance') matchesQuick = r.nextTier?.approverType === 'finance';
       return matchesSearch && matchesStep && matchesDept && matchesPriority && matchesQuick;
     });
   }, [requisitions, search, stepFilter, deptFilter, priorityFilter, quickFilter, stages.length, tierLabels.length, user?.id]);
@@ -738,6 +829,9 @@ function RequisitionsInner() {
   const clearAllFilters = () => { setSearch(''); setDeptFilter(''); setPriorityFilter(''); setQuickFilter(''); setStepFilter(null); };
 
   const isRequesterOf = (r: Requisition) => r.hiringManagerId === user?.id;
+  // BUG-REC-008: pure-FINANCE viewer (finance_admin / finance) — sees the
+  // dedicated "Budget approvals" quick filter; HR/Admin see the other chips.
+  const isFinanceOnly = userRole === 'finance_admin' || userRole === 'finance';
   // 2026-12 (user requirement): the Create-posting button is visible to the
   // ASSIGNED RECRUITER only — HR assigns ownership, the recruiter posts the job.
   const canPost = (r: Requisition) => !!r.assignedRecruiterId && r.assignedRecruiterId === user?.id;
@@ -923,14 +1017,14 @@ function RequisitionsInner() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 20, flexWrap: 'wrap' }}>
           <div style={{ flex: '1 1 300px', minWidth: 260 }}>
             <h1>{editingId ? 'Edit Requisition' : 'Raise New Requisition'}</h1>
-            <p className="rq-mut" style={{ fontSize: 13, marginTop: 4 }}>Three short sections · approvers are picked by your approval chain · progress is saved as a draft automatically.</p>
+            <p className="rq-mut" style={{ fontSize: 13, marginTop: 4 }}>Four short sections · approvers are picked by your approval chain · progress is saved as a draft automatically.</p>
           </div>
         </div>
 
-        {/* Section 1 — Who is needed */}
+        {/* Section 1 — Position & role details (BUG-REC-002: professional wording) */}
         <div className="rq-card" style={{ padding: 18, marginTop: 16 }}>
           <div className="rq-fsec">
-            <div className="fs-t"><span className="n">1</span>Who is needed</div>
+            <div className="fs-t"><span className="n">1</span>Position &amp; Role Details</div>
             <div className="rq-r3">
               <div className="rq-f"><label>Department <span className="req">*</span></label>
                 {managerDepartment ? (
@@ -983,8 +1077,23 @@ function RequisitionsInner() {
                   <option value="full-time">Full-time</option><option value="part-time">Part-time</option><option value="contract">Contract</option><option value="internship">Internship</option>
                 </select>
               </div>
-              <div className="rq-f"><label>Experience</label><input value={form.experienceRequired} onChange={(e) => setForm({ ...form, experienceRequired: e.target.value })} placeholder="e.g. 3–5 years" list="rq-exp-suggestions" className="rq-inp" />
-                <datalist id="rq-exp-suggestions"><option value="0-1 years" /><option value="1-3 years" /><option value="3-5 years" /><option value="5-8 years" /><option value="8+ years" /></datalist>
+              <div className="rq-f"><label>Experience (years)</label>
+                <input
+                  value={form.experienceRequired}
+                  onChange={(e) => {
+                    const clean = sanitizeExperienceInput(e.target.value); // BUG-REC-003: strip alphabets / invalid special characters as you type
+                    setForm({ ...form, experienceRequired: clean });
+                    setExperienceError(validateExperience(clean));
+                  }}
+                  placeholder="e.g. 3 or 3-5"
+                  list="rq-exp-suggestions"
+                  className="rq-inp"
+                  aria-invalid={!!experienceError}
+                />
+                <datalist id="rq-exp-suggestions"><option value="0-1" /><option value="1-3" /><option value="3-5" /><option value="5-8" /><option value="8+" /></datalist>
+                {experienceError
+                  ? <div className="rq-hint2" style={{ color: 'var(--rqbad)', fontWeight: 600 }}>⚠ {experienceError}</div>
+                  : <div className="rq-hint2">Numbers only — a single year figure or a range (e.g. 3-5).</div>}
               </div>
             </div>
             <div className="rq-r3" style={{ marginTop: 12 }}>
@@ -1011,10 +1120,10 @@ function RequisitionsInner() {
           </div>
         </div>
 
-        {/* Section 2 — What it takes */}
+        {/* Section 2 — Candidate requirements (BUG-REC-002: professional wording) */}
         <div className="rq-card" style={{ padding: 18 }}>
           <div className="rq-fsec">
-            <div className="fs-t"><span className="n">2</span>What it takes</div>
+            <div className="fs-t"><span className="n">2</span>Candidate Requirements</div>
             <div className="rq-r2">
               <div className="rq-f"><label>Skills required <span className="req">*</span></label>
                 <div className="rq-skillbox">
@@ -1030,17 +1139,35 @@ function RequisitionsInner() {
                 <div className="rq-hint2">These become the AI screening criteria on the job posting.</div>
               </div>
               <div className="rq-f"><label>Qualification <span className="req">*</span></label>
-                <input value={form.qualification} onChange={(e) => setForm({ ...form, qualification: e.target.value })} placeholder="e.g. B.Tech" list="rq-qual-suggestions" className="rq-inp" />
-                <datalist id="rq-qual-suggestions"><option value="B.E. / B.Tech" /><option value="M.Tech" /><option value="MBA" /><option value="Any Graduate" /><option value="Post Graduate" /></datalist>
+                {/* BUG-REC-004 (2026-12-28): Qualification is a DROPDOWN-ONLY
+                    field — selection is restricted to the predefined list so
+                    manual text / special characters can no longer be entered.
+                    Legacy free-text values (older requisitions) are kept as a
+                    marked extra option so edits still display them. */}
+                {(() => {
+                  const legacy = form.qualification && !QUALIFICATION_OPTIONS.includes(form.qualification) ? [form.qualification] : [];
+                  const opts = [...legacy, ...QUALIFICATION_OPTIONS];
+                  return (
+                    <select
+                      value={form.qualification}
+                      onChange={(e) => setForm({ ...form, qualification: e.target.value })}
+                      className="rq-inp"
+                    >
+                      <option value="">Select qualification…</option>
+                      {opts.map(q => <option key={q} value={q}>{q}{legacy.includes(q) ? ' (existing value)' : ''}</option>)}
+                    </select>
+                  );
+                })()}
+                <div className="rq-hint2">Choose from the predefined qualifications — free text is not allowed.</div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Section 3 — Money & timing */}
+        {/* Section 3 — Budget & timeline (BUG-REC-002: professional wording) */}
         <div className="rq-card" style={{ padding: 18 }}>
           <div className="rq-fsec" style={{ marginBottom: 0 }}>
-            <div className="fs-t"><span className="n">3</span>Money &amp; timing</div>
+            <div className="fs-t"><span className="n">3</span>Budget &amp; Timeline</div>
             <div className="rq-r3">
               <div className="rq-f"><label>Salary budget <span className="req">*</span></label>
                 <input value={form.salaryBudget} onChange={(e) => setForm({ ...form, salaryBudget: e.target.value })} placeholder="₹ per year (e.g. 8-12 LPA)" className="rq-inp" />
@@ -1124,7 +1251,13 @@ function RequisitionsInner() {
           <span className="safe">💾 Draft autosaves · you can finish later</span>
           <button className="rq-btn" onClick={closeForm}>Cancel</button>
           <button className="rq-btn" disabled={submitting} onClick={() => handleSave('draft')}>{submitting ? 'Saving…' : 'Save as Draft'}</button>
-          <button className="rq-btn pri" disabled={submitting} onClick={() => handleSave('submit')}>{submitting ? 'Submitting…' : 'Submit for approval →'}</button>
+          {/* BUG-REC-001: editing a RETURNED requisition is a RESUBMISSION —
+              the action label says so and the requisition routes back to HR. */}
+          <button className="rq-btn pri" disabled={submitting} onClick={() => handleSave('submit')}>
+            {submitting
+              ? (editingReturned ? 'Resubmitting…' : 'Submitting…')
+              : (editingReturned ? '↩ Resubmit for HR Approval →' : 'Submit for approval →')}
+          </button>
         </div>
       </div>
     );
@@ -1157,6 +1290,13 @@ function RequisitionsInner() {
   };
 
   const raisedSub = (r: Requisition) => r.createdAt ? new Date(r.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : '';
+  // BUG-REC-006: consistent requester display — "Raised by <who>" uses the
+  // server-resolved requesterName (actual creator from the audit trail) with
+  // the hiring-manager name as fallback.
+  const raisedByLabel = (r: Requisition) => {
+    const who = r.requesterName || r.managerName || '';
+    return who ? ` · by ${who}` : '';
+  };
 
   // Req-fix (issue 1 + user follow-up): the highlighted "awaiting YOUR approval"
   // bar at the top of the LIST view stays removed. Per the user's follow-up,
@@ -1311,7 +1451,8 @@ function RequisitionsInner() {
             )}
             {isReturned && isRequester && (
               <>
-                <button className="rq-btn pri" onClick={() => handleApproval(r.id, 'submit')}>➔ Resubmit after edits</button>
+                {/* BUG-REC-001: the label states the resubmission target (HR) */}
+                <button className="rq-btn pri" onClick={() => handleApproval(r.id, 'submit')}>➔ Resubmit for HR Approval</button>
                 <button className="rq-btn" onClick={() => handleEdit(r)}>✎ Edit fields</button>
               </>
             )}
@@ -1338,7 +1479,13 @@ function RequisitionsInner() {
           <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <div style={{ flex: '1 1 280px' }}>
               <h1 style={{ fontSize: 20 }}>{r.requisitionId} · {r.designation?.title || r.positionTitle || 'Position'}</h1>
-              <div className="rq-mut" style={{ fontSize: 12, marginTop: 2 }}>{r.department?.name || '—'} · {r.numberOfOpenings} opening(s) · {r.employmentType} · raised {r.managerName ? `by ${r.managerName} on ` : ''}{raisedSub(r)}</div>
+              {/* BUG-REC-006: the ACTUAL requester (creator) is shown — "Raised
+                  by <requester> for <hiring manager>" when they differ. */}
+              <div className="rq-mut" style={{ fontSize: 12, marginTop: 2 }}>
+                {r.department?.name || '—'} · {r.numberOfOpenings} opening(s) · {r.employmentType} · Raised{' '}
+                {(r.requesterName || r.managerName) ? <>by <b>{r.requesterName || r.managerName}</b>{r.requesterName && r.managerName && r.requesterName !== r.managerName ? <> for <b>{r.managerName}</b></> : null} </> : null}
+                on {raisedSub(r)}
+              </div>
               <span
                 className={`rq-stagechip ${isRejected ? 'bad' : isReturned ? 'bad' : s === 'budget_approved' ? (r.status === 'in_progress' ? 'vio' : 'ok') : s === 'draft' ? '' : ''}`}
                 style={{ marginTop: 8 }}>
@@ -1523,7 +1670,7 @@ function RequisitionsInner() {
     <div className="rq-page">
       <style dangerouslySetInnerHTML={{ __html: rqCss }} />
 
-      {/* Onboarding banner */}
+          {/* Onboarding banner (BUG-REC-005: per-user, one-month visibility) */}
       {onbVisible && (
         <div className="rq-onb">
           <div className="ic">👋</div>
@@ -1536,7 +1683,7 @@ function RequisitionsInner() {
               {requisitions[0] && <span className="m3" onClick={() => openDetailById(requisitions[0].id)}>🔎 See a live example</span>}
             </div>
           </div>
-          <button className="x" onClick={() => setOnbVisible(false)}>✕</button>
+          <button className="x" onClick={dismissOnbCard}>✕</button>
         </div>
       )}
 
@@ -1623,6 +1770,15 @@ function RequisitionsInner() {
           onClick={() => setQuickFilter(quickFilter === 'awaiting' ? '' : 'awaiting')}
           title="Requisitions waiting for YOUR approval right now"
         >⏳ Awaiting my approval</span>
+        {/* BUG-REC-008: Finance's dedicated pending budget-approval list chip */}
+        {isFinanceOnly && (
+          <span
+            className={`rq-fchip ${quickFilter === 'finance' ? 'on' : ''}`}
+            style={{ cursor: 'pointer', borderColor: quickFilter === 'finance' ? '#86efac' : '#f3dfb6', color: quickFilter === 'finance' ? 'var(--rqbrand2)' : 'var(--rqwarn)' }}
+            onClick={() => setQuickFilter(quickFilter === 'finance' ? '' : 'finance')}
+            title="Pending budget approvals — requisitions HR approved and now waiting for YOUR finance sign-off"
+          >💰 Budget approvals ({requisitions.filter(x => x.nextTier?.approverType === 'finance').length})</span>
+        )}
         <span
           className={`rq-fchip ${quickFilter === 'returned' ? 'on' : ''}`}
           style={{ cursor: 'pointer' }}
@@ -1673,8 +1829,8 @@ function RequisitionsInner() {
               ) : filteredRequisitions.map((r) => {
                 return (
                   <tr key={r.id} className={`rq-row ${viewingId === r.id ? 'sel' : ''}`} onClick={() => openDetailById(r.id)}>
-                    <td><span className="rq-rid">{r.requisitionId || '—'}</span><span className="rq-sub">raised {raisedSub(r)}</span></td>
-                    <td><b>{r.designation?.title || r.positionTitle || 'Position not specified'}</b><span className="rq-sub">{r.department?.name || 'Department not specified'}</span></td>
+                    <td><span className="rq-rid">{r.requisitionId || '—'}</span><span className="rq-sub">raised {raisedSub(r)}{raisedByLabel(r)}</span></td>
+                    <td><b>{r.designation?.title || r.positionTitle || 'Position not specified'}</b><span className="rq-sub">{r.department?.name || 'Department not specified'}{r.requesterName ? ` · Requested by ${r.requesterName}` : r.managerName ? ` · Requested by ${r.managerName}` : ''}</span></td>
                     <td>{r.numberOfOpenings}</td>
                     <td style={{ textTransform: 'capitalize' }}>{r.employmentType}</td>
                     <td>{r.priority === 'critical' ? <span className="rq-chip rq-c-p">Critical</span> : r.priority === 'high' ? <span className="rq-chip rq-c-h">High</span> : r.priority === 'medium' ? <span className="rq-chip rq-c-m">Medium</span> : <span className="rq-chip rq-c-l">Low</span>}</td>

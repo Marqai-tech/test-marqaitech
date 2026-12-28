@@ -304,13 +304,39 @@ export async function GET(
         const sh = (await db.$queryRawUnsafe(`SELECT "id", "name", "startTime", "endTime" FROM "Shift" WHERE "id" = $1 LIMIT 1`, shiftIdVal) as any[])[0];
         if (sh) (requisition as any).shift = sh;
       }
-      // Requested By (Req-4): resolve the hiring manager's display name for
-      // the detail header — same annotation the list GET performs.
+      // Requested By (Req-4 + BUG-REC-006): resolve display names for the
+      // detail header. managerName = hiring manager (Employee record first,
+      // User.name fallback, email last); requesterName = the employee who
+      // ACTUALLY raised the requisition (creator on the first CREATE audit
+      // entry) so the approval view shows the real requester even when HR
+      // raised it on behalf of a manager.
       const mgrIdVal = (requisition as any).hiringManagerId;
+      const nameSelect = `COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "name"`;
       if (mgrIdVal) {
-        const mgr = (await db.$queryRawUnsafe(`SELECT "name" FROM "User" WHERE "id" = $1 LIMIT 1`, mgrIdVal) as any[])[0];
+        const mgr = (await db.$queryRawUnsafe(
+          `SELECT ${nameSelect} FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id" WHERE u."id" = $1 LIMIT 1`,
+          mgrIdVal,
+        ) as any[])[0];
         if (mgr) (requisition as any).managerName = mgr.name || null;
       }
+      try {
+        const createRow = (await db.$queryRawUnsafe(
+          `SELECT "userId" FROM "AuditLog"
+            WHERE "module" = 'requisitions' AND "action" IN ('CREATE_REQUISITION','CREATE_REQUISITION_DRAFT')
+              AND "details" LIKE $1
+            ORDER BY "createdAt" ASC LIMIT 1`,
+          `%${(requisition as any).requisitionId || ''}%`,
+        ) as any[])[0];
+        if (createRow?.userId) {
+          const creator = (await db.$queryRawUnsafe(
+            `SELECT ${nameSelect} FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id" WHERE u."id" = $1 LIMIT 1`,
+            createRow.userId,
+          ) as any[])[0];
+          (requisition as any).requesterName = creator?.name || (requisition as any).managerName || null;
+        } else {
+          (requisition as any).requesterName = (requisition as any).managerName || null;
+        }
+      } catch { (requisition as any).requesterName = (requisition as any).managerName || null; }
     } catch { /* best-effort annotation */ }
 
     // Task 164 + Req-1: fetch the per-requisition history from AuditLog and
@@ -639,6 +665,43 @@ export async function PATCH(
         // expired on publish day.
         if (existing.expectedJoiningDate && new Date(existing.expectedJoiningDate).getTime() < Date.now()) {
           return NextResponse.json({ error: 'Tentative joining date must be in the future — edit the requisition before submitting' }, { status: 400, headers: corsHeaders() });
+        }
+        // BUG-REC-007 (2026-12-28): duplicate ACTIVE requisition prevention on
+        // submit/resubmit too — submitting this requisition must not create a
+        // second active request for the same position (this row itself is
+        // excluded; rejected/returned/filled/closed/cancelled rows never block).
+        try {
+          const dupConditions: string[] = [
+            `r."id" <> $1`,
+            `r."departmentId" = $2`,
+            `r."approvalStatus" = ANY($3::text[])`,
+            `(r."status" IS NULL OR r."status" NOT IN ('filled','closed','cancelled'))`,
+          ];
+          const dupParams: unknown[] = [id, (existing as any).departmentId, ['pending', 'hr_approved', 'tier_2_approved', 'tier_3_approved', 'tier_4_approved', 'tier_5_approved', 'tier_6_approved', 'tier_7_approved', 'tier_8_approved', 'tier_9_approved', 'budget_approved']];
+          if ((existing as any).designationId) {
+            dupParams.push((existing as any).designationId);
+            dupConditions.push(`r."designationId" = $${dupParams.length}`);
+          } else {
+            const pt = String((existing as any).positionTitle || '').trim().toLowerCase();
+            if (pt) {
+              dupParams.push(pt);
+              dupConditions.push(`LOWER(TRIM(r."positionTitle")) = $${dupParams.length}`);
+            } else {
+              dupConditions.push(`r."designationId" IS NULL AND (r."positionTitle" IS NULL OR TRIM(r."positionTitle") = '')`);
+            }
+          }
+          const dupRows = await db.$queryRawUnsafe(
+            `SELECT r."requisitionId" FROM "Requisition" r WHERE ${dupConditions.join(' AND ')} ORDER BY r."createdAt" DESC LIMIT 1`,
+            ...dupParams,
+          ) as any[];
+          if (dupRows[0]) {
+            return NextResponse.json(
+              { error: 'An active requisition already exists for this position. Please review the existing requisition before creating a new one.' },
+              { status: 409, headers: corsHeaders() },
+            );
+          }
+        } catch (dupErr) {
+          console.warn('[requisitions PATCH] duplicate-check skipped:', (dupErr as Error).message);
         }
         updateData.approvalStatus = 'pending';
         updateData.status = 'open';
@@ -1044,6 +1107,37 @@ export async function PATCH(
               }
             }
           }
+        }
+
+        // BUG-REC-008 (2026-12-28): when Finance (or any approver tier)
+        // REJECTS or RETURNS a requisition, HR is notified as well — with the
+        // reason — not just the requester. Keeps HR in the loop on budget
+        // decisions so they can follow up with the requester.
+        if ((action === 'reject' || action === 'hr_reject' || action === 'finance_reject' || action === 'return') && decoded.tenantId) {
+          try {
+            const decisionReason = String(comments || updateData.rejectionReason || '').trim() || 'N/A';
+            const hrUsers = await db.user.findMany({
+              where: { role: { in: HR_ROLES }, status: 'active' },
+              select: { id: true, email: true },
+            }).catch(() => []);
+            const hrRecipients = hrUsers.filter((u: { id: string }) => u.id !== decoded.userId);
+            if (hrRecipients.length > 0) {
+              await dispatchNotification({
+                tenantId: decoded.tenantId as string,
+                module: 'recruitment',
+                eventKey: 'recruitment.requisition.hr_decision',
+                recipients: hrRecipients.map((u: { id: string }) => ({ userId: u.id })),
+                vars: {
+                  Requisition_Title: `${(requisition as any).designation?.title || existing.requisitionId} (${existing.requisitionId})`,
+                  Department: (requisition as any).department?.name || '—',
+                  Decision_By: String(empName || 'Approver'),
+                  Decision_Reason: String(decisionReason || 'N/A'),
+                },
+                entity: { type: 'requisition', id, link: '/requisitions' },
+                origin: request.headers.get('origin') || undefined,
+              }).catch(() => null);
+            }
+          } catch { /* non-fatal */ }
         }
 
         // Notify Finance when HR approves

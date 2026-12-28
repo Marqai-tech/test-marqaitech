@@ -140,6 +140,21 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         sms: '3Boxes HRMS: Budget approval needed for requisition "{{Requisition_Title}}".',
       },
       {
+        // BUG-REC-008 (2026-12-28): when Finance (or any approver tier)
+        // rejects or returns a requisition, HR is notified with the reason —
+        // not just the requester — so HR can follow up with the requester.
+        eventKey: 'recruitment.requisition.hr_decision',
+        name: 'Job Requisition — Approver Decision (Rejection / Return) to HR',
+        description: 'Finance or another approver rejects/returns a requisition → HR is notified with the reason.',
+        defaultChannels: ['in_app', 'email'],
+        recipients: 'HR / Admin approvers',
+        placeholders: [...STD, 'Requisition_Title', 'Department', 'Decision_By', 'Decision_Reason'],
+        subject: 'Requisition {{Requisition_Title}} — approver decision taken',
+        body: 'Hi {{Recipient_Name}},\n\nThe requisition "{{Requisition_Title}}" ({{Department}}) was acted on by {{Decision_By}}.\n\nReason: {{Decision_Reason}}\n\nPlease coordinate with the requester on the next steps.',
+        slack: '↩ *Requisition decision:* {{Requisition_Title}} — {{Decision_By}}. Reason: {{Decision_Reason}}',
+        sms: '3Boxes HRMS: Requisition "{{Requisition_Title}}" was acted on by {{Decision_By}}.',
+      },
+      {
         eventKey: 'recruitment.candidate.applied',
         name: 'New Candidate Applied',
         description: 'Recruiter is alerted when a candidate applies to a job.',

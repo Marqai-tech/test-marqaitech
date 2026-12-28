@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "paths": { "@/*": ["./src/*"] }
+  },
+  "include": [
+    "src/app/(dashboard)/requisitions/page.tsx",
+    "src/app/api/requisitions/route.ts",
+    "src/app/api/requisitions/[id]/route.ts",
+    "src/lib/db.ts",
+    "src/lib/tenant-db.ts",
+    "src/lib/notification-events.ts",
+    "src/lib/notification-center.ts"
+  ],
+  "exclude": ["node_modules"]
+}
