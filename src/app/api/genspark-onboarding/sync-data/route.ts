@@ -277,12 +277,17 @@ export async function GET(req: NextRequest) {
             },
           }).catch(() => [])
         : [];
-      const linked = (linkedAll as Array<any>).filter((e: any) => !companyId || !e.companyId || e.companyId === companyId);
+      // NOTE: no company-scoping drop — the onboarding module is tenant-wide
+      // (the state endpoint likewise lists onboardings across companies); the
+      // ?companyId= context from the UI must not hide joiners whose Employee
+      // row belongs to another company entity, or the Ready-to-Onboard queue
+      // silently loses preboarding-complete joiners.
+      const linked = linkedAll as Array<any>;
       const linkedById = new Map(linked.map((e: any) => [e.id, e]));
       joinersOut = pcs
         .map((p: any) => {
           const emp = linkedById.get(p.employeeId) as any;
-          if (!emp) return null; // employee belongs to another company — skip
+          if (!emp) return null; // employee row missing — skip
           let portalEmail: string | null = null;
           let portalPhone: string | null = null;
           try {
