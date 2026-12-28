@@ -143,7 +143,7 @@ export async function GET(request: NextRequest) {
        LEFT JOIN "Company" c ON c."id" = e."companyId"
        LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"
          LEFT JOIN "PreboardingCandidate" pbc ON pbc."id" = e."preboardingCandidateId"
-         LEFT JOIN "Employee" b ON b."id" = pbc."buddyEmployeeId"
+         LEFT JOIN "Employee" b ON b."id" = COALESCE(pbc."buddyEmployeeId", e."buddyEmployeeId")
          LEFT JOIN "OnboardingClosure" oc ON oc."employeeId" = e."id"
         WHERE e."status" = 'active'
           AND (pbc."id" IS NOT NULL OR EXISTS (SELECT 1 FROM "OnboardingTask" t WHERE t."employeeId" = e."id"))
@@ -243,7 +243,46 @@ export async function GET(request: NextRequest) {
         ORDER BY pbc."joiningDate" ASC NULLS LAST LIMIT 50`,
     ).catch(() => [])) as Array<{ id: string; candidateName: string; candidateEmail: string; candidatePhone: string | null; jobTitle: string | null; joiningDate: string | Date | null; offerDate: string | Date | null; offeredSalary: number | null; status: string; dept: string | null }>;
 
-    /* ── 8. Compose the store shape ── */
+    /* ── 8. Structured audit history (Activity Log + hold/withdraw reasons) ──
+       list-actions writes AuditLog rows with targetEmployeeId set and a JSON
+       details payload; replay the newest ones as the onboarding history. */
+    const auditRows = empIds.length
+      ? (await db.$queryRawUnsafe(
+          `SELECT "targetEmployeeId", "action", "details", "createdAt"
+             FROM "AuditLog"
+            WHERE "targetEmployeeId" = ANY($1::text[]) AND "action" LIKE 'ONBOARDING%'
+            ORDER BY "createdAt" ASC LIMIT 500`,
+          empIds,
+        ).catch(() => [])) as Array<{ targetEmployeeId: string; action: string; details: string | null; createdAt: Date }>
+      : [];
+    const HIST_LABEL: Record<string, (d: Record<string, unknown>) => string> = {
+      ONBOARDING_TASK_ADDED: d => `Task added: ${d.title || ''} → ${d.assignee || d.owner || 'assignee'}`,
+      ONBOARDING_REMINDER_SENT: d => `Reminder sent for pending items${d.emailSent ? ' (email dispatched)' : ''}`,
+      ONBOARDING_STATUS_SET: d => `Status changed to ${d.status === 'on_hold' ? 'On Hold' : d.status === 'cancelled' ? 'Withdrawn' : 'Active (resumed)'}${d.reason ? ' — ' + d.reason : ''}`,
+      ONBOARDING_TARGET_EXTENDED: d => `Target completion extended to ${d.to} — ${d.reason}`,
+      ONBOARDING_TEAM_ASSIGNED: d => `Team updated: ${d.changes || ''}${d.note ? ' — ' + d.note : ''}`,
+    };
+    const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const stamp = (d: Date) => {
+      const dt = new Date(d);
+      return isNaN(dt.getTime()) ? '' : `${String(dt.getDate()).padStart(2, '0')} ${MON[dt.getMonth()]} ${dt.getFullYear()}, ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+    };
+    const historyBy = new Map<string, Array<{ ts: string; by: string; a: string }>>();
+    const holdReasonBy = new Map<string, { status: string; reason: string }>();
+    for (const r of auditRows) {
+      let d: Record<string, unknown> = {};
+      try { d = r.details ? JSON.parse(r.details) : {}; } catch { d = {}; }
+      const label = HIST_LABEL[r.action]?.(d) || String(r.action || '').replace(/^ONBOARDING_/, '').replace(/_/g, ' ').toLowerCase();
+      const entry = { ts: stamp(r.createdAt), by: String(d.by || 'HR Admin'), a: label };
+      const list = historyBy.get(r.targetEmployeeId) || [];
+      list.push(entry);
+      historyBy.set(r.targetEmployeeId, list);
+      if (r.action === 'ONBOARDING_STATUS_SET') {
+        holdReasonBy.set(r.targetEmployeeId, { status: String(d.status || ''), reason: String(d.reason || '') });
+      }
+    }
+
+    /* ── 9. Compose the store shape ── */
     const today = new Date().toISOString().slice(0, 10);
     const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
@@ -359,14 +398,31 @@ export async function GET(request: NextRequest) {
         itOwner: 'IT Admin',
         tpl: '', tplName: '',
         duration: 90,
-        target: '',
+        target: (() => {
+          // Effective target = furthest OPEN due date, or DOJ + 90 days.
+          const open = empTasks.filter(t => !['completed', 'waived', 'skipped'].includes(String(t.status)));
+          const dues = open.map(t => (t.dueDate ? new Date(t.dueDate).getTime() : 0)).filter(Boolean);
+          const base = new Date(doj).getTime() + 90 * 86400000;
+          return iso(new Date(Math.max(base, ...dues))) || '';
+        })(),
         created: doj,
-        status: String(r.closureStatus || '') === 'closed' || String(r.onboardingStatus || '') === 'completed' ? 'Completed'
-          : String(r.onboardingStatus || '') === 'pending_approval' ? 'Pending Approval' : 'Active',
-        holdReason: '',
+        status: (() => {
+          const ob = String(r.onboardingStatus || '').toLowerCase();
+          if (String(r.closureStatus || '') === 'closed' || ob === 'completed') return 'Completed';
+          if (ob === 'pending_approval') return 'Pending Approval';
+          if (ob === 'on_hold') return 'On Hold';
+          if (ob === 'cancelled') return 'Withdrawn';
+          return 'Active';
+        })(),
+        holdReason: (() => {
+          const h = holdReasonBy.get(r.id);
+          if (!h) return '';
+          if (h.status === 'on_hold' || h.status === 'cancelled') return h.reason;
+          return ''; // resumed / active clears the banner
+        })(),
         recruiter: '', req: '',
         dayOne: { time: '09:30', venue: 'Office – Reception', contact: r.manager || hrName },
-        history: [],
+        history: (historyBy.get(r.id) || []).slice(-30),
         cand: '',
         docs,
         bgv: { status: bgvStatus, vendor: r.bgv && r.bgv !== 'pending' ? 'Preboarding' : '', caseId: '', initiated: '', closed: bgvStatus === 'Clear' ? today : '', checks: bgvChecks, consent: bgvStatus !== 'Not Started', report: bgvStatus === 'Clear' },

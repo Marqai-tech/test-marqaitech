@@ -467,9 +467,13 @@ function ListPage({ s, nav, params }) {
   </div>;
 }
 function ExtendModal({ o, onClose }) {
-  const [d, setD] = useState(addDays(o.target, 15)); const [r, setR] = useState(''); const [e, setE] = useState({});
-  return <Modal title="Extend Target Completion" icon="calendar" w={440} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate({ d, r }, { d: { req: 1, label: 'New date', fn: v => v <= o.target ? 'Must be after current target ' + fmtD(o.target) : '' }, r: { req: 1, label: 'Reason' } }); setE(er); if (Object.keys(er).length) return; OB.extendTarget(o.id, d, r); onClose(); }}>Extend</Btn></>}>
-    <div className="fgrid"><Field label="Current target"><Inp readOnly value={fmtD(o.target)} /></Field><Field label="New target date" req err={e.d}><Inp type="date" value={d} bad={e.d} onChange={x => setD(x.target.value)} /></Field><Field label="Reason" req err={e.r}><TA value={r} onChange={x => setR(x.target.value)} placeholder="e.g. BGV delayed by vendor" /></Field></div>
+  /* Live rows carry a computed target (furthest OPEN due date, else DOJ+90);
+     older/local rows may have none — fall back so the modal never opens on an
+     invalid date (was: addDays('', 15) → NaN). */
+  const cur = o.target && /^\d{4}-\d{2}-\d{2}/.test(o.target) ? o.target : addDays(o.doj || TODAY, 90);
+  const [d, setD] = useState(addDays(cur, 15)); const [r, setR] = useState(''); const [e, setE] = useState({});
+  return <Modal title="Extend Target Completion" icon="calendar" w={440} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate({ d, r }, { d: { req: 1, label: 'New date', fn: v => v <= cur ? 'Must be after current target ' + fmtD(cur) : '' }, r: { req: 1, label: 'Reason' } }); setE(er); if (Object.keys(er).length) return; OB.extendTarget(o.id, d, r); onClose(); }}>Extend</Btn></>}>
+    <div className="fgrid"><Field label="Current target"><Inp readOnly value={fmtD(cur)} /></Field><Field label="New target date" req err={e.d}><Inp type="date" value={d} bad={e.d} onChange={x => setD(x.target.value)} /></Field><Field label="Reason" req err={e.r}><TA value={r} onChange={x => setR(x.target.value)} placeholder="e.g. BGV delayed by vendor" /></Field></div>
   </Modal>;
 }
 

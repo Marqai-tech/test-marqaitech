@@ -6,6 +6,7 @@ import { useState, useEffect, Fragment } from 'react';
 import { TODAY, addDays, diffDays, fmtD, fmtDS, DEPTS, PEOPLE, onbTasks, moduleDone, OB } from './ob-store';
 import { Icon, IconCircle, TONES, Emp, Btn, Pill, Field, Inp, Sel, TA, Toggle, Check, Seg, Tabs, FSel, RowMenu, Modal, Drawer, Confirm, toast, DataTable, PageHead, Kpi2, ExportBtn, validate } from './ob-ui';
 import { activeOnb, onbName } from './ob-pages2';
+import { getAuthHeaders } from '@/lib/token-storage';
 
 /* ===== Manager & Buddy · Follow-up Reviews ===== */
 
@@ -48,14 +49,40 @@ function BuddyPage({ s, params }) {
 }
 function AssignTeamModal({ s, o, onClose }) {
   const [m, setM] = useState(o.manager); const [b, setB] = useState(o.buddy || ''); const [note, setNote] = useState(''); const [e, setE] = useState({});
-  const A = activeOnb(s); const cands = s.buddyPool.filter(x => x.active).map(x => ({ ...x, load: A.filter(y => y.buddy === x.name && y.id !== o.id).length })).sort((a, c) => (c.dept === o.dept) - (a.dept === o.dept) || a.load - c.load);
-  const save = () => { const er = validate({ m, b }, { m: { req: 1, label: 'Reporting manager' }, b: { fn: v => v && v === m ? 'Buddy cannot be the reporting manager' : '' } }); setE(er); if (Object.keys(er).length) return; OB.assignTeam(o.id, m, b, note); onClose(); };
+  const A = activeOnb(s);
+  /* LIVE: real employees (manager options + buddy candidates) from the
+     Employee module via /api/genspark-onboarding/list-actions; falls back to
+     the prototype pools offline. */
+  const [livePool, setLivePool] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/genspark-onboarding/list-actions', { headers: getAuthHeaders() || {}, credentials: 'include' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => { if (alive && j && Array.isArray(j.employees) && j.employees.length) setLivePool(j.employees); })
+      .catch(() => { /* demo pool stays */ });
+    return () => { alive = false; };
+  }, []);
+  const byName = new Map((livePool || []).map(x => [x.name, x.id]));
+  let mgrOptions = livePool
+    ? livePool.filter(x => x.id !== o.empDbId).map(x => ({ value: x.name, label: `${x.name} — ${x.title || x.dept || 'Employee'}${x.isManager ? ' · manager' : ''}` }))
+    : PEOPLE.managers.map(x => ({ value: x.name, label: `${x.name} — ${x.title}` }));
+  /* Native select shows blank for a value missing from the options — keep the
+     current manager visible (e.g. inactive employee not in the live pool). */
+  if (o.manager && !mgrOptions.some(x => x.value === o.manager)) {
+    mgrOptions = [{ value: o.manager, label: `${o.manager} — current` }, ...mgrOptions];
+  }
+  const cands = (livePool
+    ? livePool.filter(x => x.id !== o.empDbId && x.name !== m).map(x => ({ name: x.name, title: x.title, dept: x.dept, cap: 0, load: A.filter(y => y.buddy === x.name && y.id !== o.id).length }))
+    : s.buddyPool.filter(x => x.active && x.name !== m).map(x => ({ ...x, load: A.filter(y => y.buddy === x.name && y.id !== o.id).length }))
+  ).sort((a, c) => (c.dept === o.dept) - (a.dept === o.dept) || a.load - c.load);
+  const save = () => { const er = validate({ m, b }, { m: { req: 1, label: 'Reporting manager' }, b: { fn: v => v && v === m ? 'Buddy cannot be the reporting manager' : '' } }); setE(er); if (Object.keys(er).length) return;
+    OB.assignTeam(o.id, m, b, note, livePool ? { managerDbId: byName.get(m) || '', buddyDbId: b ? (byName.get(b) || '') : '' } : undefined); onClose(); };
   return <Modal title={`Manager & Buddy — ${o.name}`} sub={`${o.title} · ${o.dept} · DOJ ${fmtD(o.doj)}`} icon="users" w={720} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn v="primary" icon="check" onClick={save}>Save & Notify</Btn></>}>
-    <Field label="Reporting Manager" req err={e.m}><Sel value={m} onChange={setM} options={PEOPLE.managers.map(x => ({ value: x.name, label: `${x.name} — ${x.title}` }))} /></Field>
+    <Field label="Reporting Manager" req err={e.m}><Sel value={m} onChange={setM} options={mgrOptions} /></Field>
     <div className="sect-t mt16">Choose a buddy <span className="xs mut" style={{ textTransform: 'none', letterSpacing: 0 }}>· same-department & lower load shown first</span></div>
     {e.b && <div className="note red mb12"><Icon n="alert" s={16} />{e.b}</div>}
-    <div className="grid g3" style={{ maxHeight: 300, overflow: 'auto' }}>{cands.map(x => { const full = x.load >= x.cap; return <div key={x.name} className="card" onClick={() => !full && setB(x.name)} style={{ padding: 11, cursor: full ? 'not-allowed' : 'pointer', opacity: full ? .45 : 1, borderColor: b === x.name ? 'var(--g)' : null, boxShadow: b === x.name ? '0 0 0 3px rgba(21,150,95,.12)' : null }}>
-      <Emp name={x.name} sub={x.title} s={26} /><div className="row mt8 xs" style={{ gap: 5 }}>{x.dept === o.dept ? <Pill tone="green">Same team</Pill> : <span className="tag">{x.dept}</span>}<span className="sp" /><span style={{ color: full ? 'var(--red)' : 'var(--mut)' }}>{x.load}/{x.cap}</span></div></div>; })}</div>
+    <div className="grid g3" style={{ maxHeight: 300, overflow: 'auto' }}>{cands.map(x => { const full = !livePool && x.load >= x.cap; return <div key={x.name} className="card" onClick={() => !full && setB(x.name)} style={{ padding: 11, cursor: full ? 'not-allowed' : 'pointer', opacity: full ? .45 : 1, borderColor: b === x.name ? 'var(--g)' : null, boxShadow: b === x.name ? '0 0 0 3px rgba(21,150,95,.12)' : null }}>
+      <Emp name={x.name} sub={x.title} s={26} /><div className="row mt8 xs" style={{ gap: 5 }}>{x.dept === o.dept ? <Pill tone="green">Same team</Pill> : <span className="tag">{x.dept}</span>}<span className="sp" /><span style={{ color: 'var(--mut)' }}>{livePool ? (x.load ? `${x.load} joiner${x.load > 1 ? 's' : ''}` : 'available') : `${x.load}/${x.cap}`}</span></div></div>; })}</div>
     {b && <button className="lnk mt8" onClick={() => setB('')}>Remove buddy</button>}
     <Field label="Note to manager & buddy" className="mt12"><TA value={note} onChange={x => setNote(x.target.value)} placeholder="Optional — e.g. joiner is relocating from Delhi" /></Field>
   </Modal>;

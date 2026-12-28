@@ -423,6 +423,45 @@ const ME = 'Meera Bansal';
 function hist(o, a, by = ME) { o.history.push({ ts: nowStamp(), by, a }); }
 function notify(d, t, page) { d.notifs.unshift({ id: Math.random(), t, ts: 'Just now', page, read: false }); }
 
+/* ─── LIVE persistence (Onboarding List actions) ────────────────────────
+   List-screen actions must survive a reload, so when the store is in live
+   mode (hydrated from /api/genspark-onboarding/state, which sets live=true
+   and gives every onb row an empDbId) each action ALSO POSTs to
+   /api/genspark-onboarding/list-actions — the endpoint that writes the real
+   HRMS tables (OnboardingTask, Employee.onboardingStatus, assets, audit
+   trail). After the write we re-hydrate from the server so ids, statuses and
+   history stay authoritative. Failures surface as an error toast; the
+   optimistic local change remains visible until the next hydration. */
+async function goPersist(body) {
+  const res = await fetch('/api/genspark-onboarding/list-actions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+    credentials: 'include',
+    body: JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || 'Action failed on the server');
+  return json;
+}
+let _refreshTimer = null;
+function refreshLive() {
+  if (_refreshTimer) return;
+  _refreshTimer = setTimeout(async () => {
+    _refreshTimer = null;
+    try {
+      const res = await fetch('/api/genspark-onboarding/state', { headers: getAuthHeaders(), credentials: 'include' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.onb)) OB.hydrateLive(data);
+    } catch (e) { /* silent — local optimistic state stays */ }
+  }, 500);
+}
+/* The live onb row behind a store id (code) — null in demo mode. */
+function liveRow(id) {
+  const o = _state.onb.find(x => x.id === id);
+  return _state.live && o && o.empDbId ? o : null;
+}
+
 /* ─── REAL cross-user notifications ─────────────────────────────────────
    Pushes an in-app notification (Notification model) to the given employees
    via /api/genspark-onboarding/notify. Fire-and-forget: the module keeps
@@ -533,16 +572,60 @@ const OB = {
   rejectStart(id, r) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'Rejected'; o.holdReason = r; hist(o, 'Onboarding start rejected — ' + r); const c = d.candidates.find(c => c.id === o.cand); if (c) c.status = 'Offer Accepted'; }, 'Request rejected and sent back to recruiter', 'info'); },
   setStatus(id, status, reason) {
     mut(d => { const o = d.onb.find(x => x.id === id); const prev = o.status; o.status = status; o.holdReason = reason || ''; hist(o, `Status changed to ${status === 'Active' ? 'Active (resumed)' : status}${reason ? ' — ' + reason : ''}`); if (status === 'Withdrawn') { d.assets.filter(a => a.to === id).forEach(a => Object.assign(a, { status: 'Available', to: '', ack: '', date: '' })); } }, `Onboarding ${status === 'Active' ? 'resumed' : 'marked ' + status}`);
+    /* LIVE: persist On Hold / Resume / Withdrawn to Employee.onboardingStatus. */
+    const lr = liveRow(id);
+    if (lr) {
+      const map = { 'On Hold': 'on_hold', 'Withdrawn': 'cancelled', 'Active': 'in_progress' };
+      goPersist({ action: 'set-status', employeeDbId: lr.empDbId, status: map[status] || status, reason: reason || '' })
+        .then(j => {
+          const bits = [];
+          if (j.waived) bits.push(`${j.waived} task${j.waived > 1 ? 's' : ''} waived`);
+          if (j.assetsReleased) bits.push(`${j.assetsReleased} asset${j.assetsReleased > 1 ? 's' : ''} released`);
+          if (bits.length) toast(`Saved — ${bits.join(', ')}`, 'ok');
+          refreshLive();
+        })
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
   update(id, patch, msg, h) { mut(d => { const o = d.onb.find(x => x.id === id); Object.assign(o, patch); if (h) hist(o, h); }, msg); },
-  extendTarget(id, date, reason) { mut(d => { const o = d.onb.find(x => x.id === id); o.target = date; hist(o, `Target completion extended to ${fmtD(date)} — ${reason}`); }, 'Target completion date extended'); },
-  remind(ids, what = 'pending items') { mut(d => { ids.forEach(id => { const o = d.onb.find(x => x.id === id); if (o) hist(o, `Reminder sent for ${what}`); }); }, `Reminder sent to ${ids.length} ${ids.length > 1 ? 'people' : 'person'}`); },
+  extendTarget(id, date, reason) { mut(d => { const o = d.onb.find(x => x.id === id); o.target = date; hist(o, `Target completion extended to ${fmtD(date)} — ${reason}`); }, 'Target completion date extended');
+    /* LIVE: shift open task due dates so the furthest one lands on the new target. */
+    const lr = liveRow(id);
+    if (lr) {
+      goPersist({ action: 'extend-target', employeeDbId: lr.empDbId, newTarget: date, reason })
+        .then(j => { if (j.moved) toast(`${j.moved} open task${j.moved > 1 ? 's' : ''} rescheduled by ${j.deltaDays} day${j.deltaDays > 1 ? 's' : ''}`, 'ok'); refreshLive(); })
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
+  remind(ids, what = 'pending items') { mut(d => { ids.forEach(id => { const o = d.onb.find(x => x.id === id); if (o) hist(o, `Reminder sent for ${what}`); }); }, `Reminder sent to ${ids.length} ${ids.length > 1 ? 'people' : 'person'}`);
+    /* LIVE: stamp lastRemindedAt on open tasks + notify the joiner & manager
+       (+ best-effort email). One POST per onboarding, in parallel. */
+    const liveIds = ids.map(id => liveRow(id)).filter(Boolean);
+    if (liveIds.length) {
+      Promise.allSettled(liveIds.map(lr => goPersist({ action: 'remind', employeeDbId: lr.empDbId })))
+        .then(rs => {
+          const failed = rs.filter(r => r.status === 'rejected').length;
+          const emailed = rs.filter(r => r.status === 'fulfilled' && r.value && r.value.emailSent).length;
+          if (failed) toast(`${failed} reminder${failed > 1 ? 's' : ''} failed on the server`, 'error');
+          else if (emailed) toast(`Reminder email sent to ${emailed} joiner${emailed > 1 ? 's' : ''}`, 'ok');
+          refreshLive();
+        });
+    }
+  },
   submitHrReview(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'HR Review'; hist(o, 'Submitted for HR completion review'); }, 'Submitted for HR completion review'); },
   hrClose(id, approve, reason) {
     mut(d => { const o = d.onb.find(x => x.id === id); if (approve) { o.status = 'Completed'; o.closedOn = TODAY; hist(o, 'HR completion review approved — Onboarding Completed. Employee moved to Employee Hub (lifecycle continues).'); } else { o.status = 'Active'; hist(o, 'Returned from HR review — ' + reason); d.tasks.filter(t => t.onb === id && !t.mandatory && t.status !== 'Completed').forEach(t => t.status = 'Returned'); } }, approve ? 'Onboarding closed as Completed 🎉'.replace(' 🎉', '') : 'Returned to task owners', approve ? 'ok' : 'info');
   },
   // tasks
-  addTask(t) { mut(d => { const id = 'TSK-' + String(d.tasks.length + 1).padStart(4, '0'); const o = d.onb.find(x => x.id === t.onb); d.tasks.push({ id, comments: [], done: '', key: '', status: 'Not Started', phase: phaseOf(diffDays(t.due, o.doj)), ...t }); hist(o, `Task added: ${t.title} → ${t.assignee}`); }, 'Task created and assignee notified'); },
+  addTask(t) { mut(d => { const id = 'TSK-' + String(d.tasks.length + 1).padStart(4, '0'); const o = d.onb.find(x => x.id === t.onb); d.tasks.push({ id, comments: [], done: '', key: '', status: 'Not Started', phase: phaseOf(diffDays(t.due, o.doj)), ...t }); hist(o, `Task added: ${t.title} → ${t.assignee}`); }, 'Task created and assignee notified');
+    /* LIVE: create the real OnboardingTask row (+ notify the joiner). */
+    const lr = liveRow(t.onb);
+    if (lr) {
+      goPersist({ action: 'add-task', employeeDbId: lr.empDbId, title: t.title, category: t.cat, owner: t.owner, assignee: t.assignee, dueDate: t.due, notes: t.desc })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
   taskAct(id, act, note) {
     mut(d => {
       const t = d.tasks.find(x => x.id === id); const o = d.onb.find(x => x.id === t.onb);
@@ -618,7 +701,7 @@ const OB = {
   },
   setAtt(sid, oid, v) { mut(d => { const s = d.sessions.find(x => x.id === sid); s.att[oid] = v; }); },
   // buddy
-  assignTeam(id, manager, buddy, note) {
+  assignTeam(id, manager, buddy, note, ids) {
     let notifySpec = null;
     mut(d => {
       const o = d.onb.find(x => x.id === id); const ch = [];
@@ -626,10 +709,23 @@ const OB = {
       o.manager = manager; o.buddy = buddy;
       o.reviews.forEach(r => { if (r.status !== 'Completed') r.reviewer = manager; });
       hist(o, `Team updated: ${ch.join(', ') || 'no change'}${note ? ' — ' + note : ''}`);
-      const ids = empIdsFor(d, [manager, buddy]); if (o.empDbId) ids.push(o.empDbId);
-      if (ids.length) notifySpec = { title: `You are the ${ch.length > 1 ? 'manager & buddy' : ch[0]?.startsWith('manager') ? 'reporting manager' : 'onboarding buddy'} for ${o.name}`, message: `${o.name} (${o.title}, ${o.dept}) joins on ${fmtD(o.doj)}. Manager: ${manager}${buddy ? ' · Buddy: ' + buddy : ''}. ${note || ''}`.trim(), link: '/genspark-onboarding?tab=buddy', category: 'onboarding', employeeIds: [...new Set(ids)] };
+      const ids0 = empIdsFor(d, [manager, buddy]); if (o.empDbId) ids0.push(o.empDbId);
+      if (ids0.length) notifySpec = { title: `You are the ${ch.length > 1 ? 'manager & buddy' : ch[0]?.startsWith('manager') ? 'reporting manager' : 'onboarding buddy'} for ${o.name}`, message: `${o.name} (${o.title}, ${o.dept}) joins on ${fmtD(o.doj)}. Manager: ${manager}${buddy ? ' · Buddy: ' + buddy : ''}. ${note || ''}`.trim(), link: '/genspark-onboarding?tab=buddy', category: 'onboarding', employeeIds: [...new Set(ids0)] };
     }, 'Manager & buddy assignment saved — both have been notified');
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: persist to Employee.reportingManagerId / buddyEmployeeId (+ the
+       preboarding link & open buddy_setup tasks). ids = { managerDbId, buddyDbId }. */
+    const lr = liveRow(id);
+    if (lr) {
+      const payload = { action: 'assign-team', employeeDbId: lr.empDbId };
+      if (ids && ids.managerDbId) payload.managerDbId = ids.managerDbId;
+      if (ids && ids.buddyDbId !== undefined) payload.buddyDbId = ids.buddyDbId || '';
+      if (payload.managerDbId || payload.buddyDbId !== undefined) {
+        goPersist(payload)
+          .then(() => refreshLive())
+          .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+      }
+    }
   },
   savePool(pool) { mut(d => { d.buddyPool = pool; }, 'Buddy pool updated'); },
   logCheckin(c) { mut(d => { d.checkins.unshift({ id: 'CHK-' + (d.checkins.length + 1), ...c }); const o = d.onb.find(x => x.id === c.onb); hist(o, `${c.type} check-in logged by ${c.by}`); const t = d.tasks.find(t => t.onb === c.onb && /buddy check-in/i.test(t.title) && t.status !== 'Completed'); if (t && c.type === 'Buddy') { t.status = 'Completed'; t.done = TODAY; } }, 'Check-in logged'); },
