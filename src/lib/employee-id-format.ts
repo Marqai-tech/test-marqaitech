@@ -142,6 +142,27 @@ export async function generateEmployeeId(
     manualId?: string | null;
   } = {}
 ): Promise<string> {
+  // BUG_432 — the EmployeeCodeSeries (Employee Settings → Employee Code) are
+  // authoritative whenever the tenant has any: this legacy §4.2 generator only
+  // serves tenants without series. The conversion / bulk-import paths that call
+  // it therefore never issue a code that belongs to no series (the MARQ-005
+  // joiners of the bug report), and the atomic allocation keeps the series
+  // counter in sync with the codes actually issued.
+  if (opts.tenantId) {
+    const seriesModel = (db as unknown as { employeeCodeSeries?: { count(args: unknown): Promise<number> } }).employeeCodeSeries;
+    const seriesCount = seriesModel ? await seriesModel.count({ where: { tenantId: opts.tenantId } }).catch(() => 0) : 0;
+    if (seriesCount > 0) {
+      const { nextEmployeeCode } = await import('@/lib/employee-module-rules');
+      const gen = await nextEmployeeCode(db as unknown as Parameters<typeof nextEmployeeCode>[0], opts.tenantId, {
+        employmentType: opts.employmentType || null,
+        // Same department-code derivation as POST /api/employees (name prefix).
+        departmentCode: opts.departmentName ? String(opts.departmentName).slice(0, 3).toUpperCase() : null,
+        manualId: opts.manualId || null,
+      });
+      if (gen?.code) return gen.code;
+      throw new Error('Employee ID could not be generated from the configured series (Employee Settings → Employee Code)');
+    }
+  }
   const config = await loadEmployeeIdFormat(db, opts.tenantId);
   const series = resolveSeries(config, opts.employmentType, opts.departmentName);
 
@@ -214,4 +235,58 @@ export async function validateEmployeeIdUnique(db: PrismaClient, employeeId: str
   if (existing && existing.id !== excludeEmployeeId) {
     throw new Error(`Employee ID "${employeeId}" is already in use`);
   }
+}
+
+// ─── BUG_554 — PF Member ID from the plant's PF sub code ─────────────────
+//
+// Company → Plants carries a "PF Sub Code" per plant (e.g. APHYD1234567000 =
+// region AP · office HYD · establishment 1234567 · extension 000). An EPFO
+// Member ID has the form <region 2 letters>/<establishment 3-8 alphanumerics>/
+// <member number 3-10 digits> — the format validatePFNumber() enforces. Add
+// Employee composes the number as region/establishment/<next free member no>
+// continuing after the numbers already issued for the plant.
+
+export interface PfMemberIdParts {
+  region: string;
+  establishment: string;
+}
+
+/**
+ * Split a plant PF sub code into the EPFO region + establishment parts.
+ * Returns null when the sub code cannot yield a valid Member ID prefix
+ * (needs a 2-letter region followed by at least 3 alphanumerics).
+ */
+export function pfMemberIdParts(pfSubCode?: string | null): PfMemberIdParts | null {
+  const raw = String(pfSubCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const m = raw.match(/^([A-Z]{2})([A-Z]*?)(\d{3,})$/);
+  let region = '';
+  let establishment = '';
+  if (m && m[1] && m[3]) {
+    // "APHYD1234567000" → region AP, establishment 1234567: the 7-digit
+    // establishment code wins over the office-code letters; anything beyond 7
+    // digits is the extension and is dropped.
+    region = m[1];
+    establishment = m[3].length > 7 ? m[3].slice(0, 7) : m[3];
+  } else {
+    const m2 = raw.match(/^([A-Z]{2})([A-Z0-9]{3,})$/);
+    if (!m2) return null;
+    region = m2[1];
+    establishment = m2[2].slice(0, 8);
+  }
+  if (!region || establishment.length < 3) return null;
+  return { region, establishment };
+}
+
+/**
+ * Compose the Member ID for a plant sub code and member number
+ * (e.g. APHYD1234567000 + 12 → "AP/1234567/0012"). `memberNo` null/undefined
+ * yields the empty prefix used by the Add Employee preview ("AP/1234567/…").
+ * Returns null when the sub code cannot yield a valid prefix.
+ */
+export function composePfMemberId(pfSubCode?: string | null, memberNo?: number | null): string | null {
+  const parts = pfMemberIdParts(pfSubCode);
+  if (!parts) return null;
+  const prefix = `${parts.region}/${parts.establishment}/`;
+  if (memberNo == null || !Number.isFinite(memberNo) || memberNo <= 0) return `${prefix}…`;
+  return `${prefix}${String(Math.floor(memberNo)).padStart(4, '0')}`;
 }

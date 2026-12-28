@@ -40,6 +40,151 @@ export interface EmployeeCreationPrefs {
    * Consumers fall back to 'personal' when missing (older rows).
    */
   loginEmailChoice?: 'personal' | 'company' | null;
+  /**
+   * BUG_550 — the role chosen on the form (a Company > Masters > Roles name).
+   * Credentials / invite flows resolve it to an RBAC role key through
+   * resolveEmployeeRole() so a login created later gets the same role.
+   */
+  roleName?: string | null;
+}
+
+// ─── BUG_550 — role resolution (Company roles master → RBAC Role) ──────────
+
+/** Slug a role display name into an RBAC key ("HR Executive" → hr_executive). */
+export function roleKeyFromName(name?: string | null): string {
+  const k = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/^[^a-z]+/, '');
+  return k || 'employee';
+}
+
+/** Built-in RBAC keys behind the reference Company roles master names. */
+const BUILTIN_ROLE_KEYS: Record<string, string> = {
+  superadmin: 'super_admin',
+  superadministrator: 'super_admin',
+  tenantadmin: 'tenant_admin',
+  tenantadministrator: 'tenant_admin',
+  administrator: 'admin',
+  companyadministrator: 'admin',
+  companyhradmin: 'company_hr_admin',
+  hradmin: 'hr_admin',
+  hrhead: 'hrhead',
+  manager: 'manager',
+  employee: 'employee',
+  ceo: 'ceo',
+  recruiter: 'recruiter',
+  recruitmentadmin: 'recruiter_admin',
+  financeadmin: 'finance_admin',
+  finance: 'finance',
+  itadmin: 'it_admin',
+  traveladmin: 'travel_admin',
+  crmadmin: 'crm_admin',
+  security: 'security',
+};
+
+export interface ResolvedEmployeeRole {
+  /** RBAC Role.key written on User.role (always a key the app understands). */
+  key: string;
+  /** The RBAC Role row the chosen name resolved to (null when none exists). */
+  roleId: string | null;
+  roleName: string;
+  /** True when the RBAC Role row was created for a Company roles master name. */
+  created: boolean;
+}
+
+type RoleRow = { id: string; key: string; name: string; status?: string | null; tenantId?: string | null };
+
+/** Loose structural view of the Prisma models this resolver touches. */
+type RoleDb = {
+  role?: {
+    findFirst(args: unknown): Promise<RoleRow | null>;
+    findMany(args: unknown): Promise<RoleRow[]>;
+    create(args: unknown): Promise<RoleRow>;
+  };
+  userRoleAssignment?: { upsert(args: unknown): Promise<unknown> };
+  tenant?: { findUnique(args: unknown): Promise<{ id: string } | null> };
+};
+
+/**
+ * Resolve the Employee Role picked on Add Employee (a Company > Masters > Roles
+ * name, or an RBAC key) to a role that controls access:
+ *   1. an active RBAC Role with that exact key → used as-is;
+ *   2. an active RBAC Role with the same display name (tenant copy wins) → its key;
+ *   3. the built-in key behind the reference master names (Tenant Admin →
+ *      tenant_admin, HR Admin → hr_admin, Manager, Employee …);
+ *   4. otherwise an RBAC Role row is created for the master name (so the tenant
+ *      admin can configure its permissions under Tenant Management → RBAC).
+ * A login created for an unmapped custom role keeps the self-service baseline
+ * ('employee') and receives a UserRoleAssignment for the exact role, so the
+ * chosen role really is on the account without locking the joiner out of ESS.
+ * `opts.assignUserId` (when present) writes that assignment for the user.
+ */
+export async function resolveEmployeeRole(
+  db: RoleDb,
+  roleName: string | null | undefined,
+  tenantId?: string | null,
+  opts: { assignUserId?: string | null; assignedBy?: string | null } = {}
+): Promise<ResolvedEmployeeRole> {
+  const name = String(roleName || '').trim();
+  if (!name) return { key: 'employee', roleId: null, roleName: '', created: false };
+  const norm = (v: string) => v.toLowerCase().replace(/[\s_-]+/g, '');
+  const isActive = (r: RoleRow | null | undefined) => !!r && (!r.status || String(r.status).toLowerCase() === 'active');
+  const finish = async (resolved: ResolvedEmployeeRole): Promise<ResolvedEmployeeRole> => {
+    // UserRoleAssignment for the resolved role (RBAC matrices apply to the
+    // user). Best-effort: never blocks account creation.
+    if (opts.assignUserId && resolved.roleId && db.userRoleAssignment) {
+      try {
+        await db.userRoleAssignment.upsert({
+          where: { userId_roleId_companyId: { userId: String(opts.assignUserId), roleId: resolved.roleId, companyId: null } },
+          create: { userId: String(opts.assignUserId), roleId: resolved.roleId, companyId: null, assignedBy: opts.assignedBy || null },
+          update: {},
+        });
+      } catch { /* assignment is best-effort */ }
+    }
+    return resolved;
+  };
+  const roleModel = (db as RoleDb).role;
+  if (!roleModel) return { key: 'employee', roleId: null, roleName: name, created: false };
+  try {
+    // 1) exact RBAC key
+    const byKey = await roleModel.findFirst({ where: { key: name }, orderBy: [{ level: 'asc' }] }).catch(() => null);
+    if (isActive(byKey)) return finish({ key: byKey!.key, roleId: byKey!.id, roleName: byKey!.name, created: false });
+    // 2) same display name (tenant copy preferred over a global row)
+    const candidates = (await roleModel.findMany({ where: { name: { equals: name, mode: 'insensitive' } }, take: 50 }).catch(() => [] as RoleRow[]))
+      .filter(isActive);
+    const byName = candidates.find(r => r.tenantId && (!tenantId || r.tenantId === tenantId))
+      || candidates.find(r => !r.tenantId)
+      || candidates[0]
+      || null;
+    if (byName) return finish({ key: byName.key, roleId: byName.id, roleName: byName.name, created: false });
+    // 3) built-in key behind the reference master name
+    const builtin = BUILTIN_ROLE_KEYS[norm(name)];
+    if (builtin) {
+      const b = await roleModel.findFirst({ where: { key: builtin } }).catch(() => null);
+      return finish({ key: builtin, roleId: b?.id || null, roleName: name, created: false });
+    }
+    // 4) create the RBAC Role for the master name
+    const key = roleKeyFromName(name);
+    const existingKey = await roleModel.findFirst({ where: { key } }).catch(() => null);
+    if (existingKey) return finish({ key: existingKey.key, roleId: existingKey.id, roleName: name, created: false });
+    let roleTenantId: string | null = tenantId || null;
+    if (roleTenantId && db.tenant) {
+      const t = await db.tenant.findUnique({ where: { id: roleTenantId } }).catch(() => null);
+      if (!t) roleTenantId = null;
+    }
+    try {
+      const created = await roleModel.create({
+        data: { name, key, description: 'Company roles master (Employee Module)', isSystem: false, level: 5, status: 'active', tenantId: roleTenantId },
+      });
+      return finish({ key: 'employee', roleId: created.id, roleName: name, created: true });
+    } catch {
+      return finish({ key: 'employee', roleId: null, roleName: name, created: false });
+    }
+  } catch {
+    return { key: 'employee', roleId: null, roleName: name, created: false };
+  }
 }
 
 const CATEGORY = 'employee';
