@@ -15,24 +15,35 @@
 .obw-ring-meta{font-size:11px;color:#c9e6d6;max-width:170px}
 .obw-ring-meta b{color:#fff;display:block;font-size:12.5px}
 
-/* layout */
-.obw-grid{display:grid;grid-template-columns:236px minmax(0,1fr) 288px;gap:16px;margin-top:16px;align-items:start}
-@media (max-width:1180px){.obw-grid{grid-template-columns:236px minmax(0,1fr)}.obw-rail{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:16px}}
+/* layout — form panel (left) + "Set by HR" rail (right); the stepper sits above
+   the grid as ONE horizontal row (BUG_455), so every step shares the same
+   head / body / footer geometry */
+.obw-grid{display:grid;grid-template-columns:minmax(0,1fr) 288px;gap:16px;margin-top:16px;align-items:start}
+@media (max-width:1180px){.obw-grid{grid-template-columns:minmax(0,1fr)}.obw-rail{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:16px;position:static}}
 @media (max-width:760px){.obw-grid{grid-template-columns:minmax(0,1fr)}.obw-rail{grid-template-columns:1fr}}
 
-/* left steps */
-.obw-steps{background:#fff;border:1px solid var(--bd);border-radius:12px;padding:10px;position:sticky;top:16px}
-.obw-step{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:9px;cursor:pointer;font-size:12.5px;color:#42514c;transition:.12s;border:1px solid transparent}
-.obw-step:hover{background:#f5f8f6}
-.obw-step.on{background:var(--gbg);border-color:var(--gbd);color:#0f2f22;font-weight:600}
-.obw-step .st-ic{width:26px;height:26px;border-radius:8px;flex:none;display:inline-flex;align-items:center;justify-content:center;background:#eef2f0;color:#5c6b66}
-.obw-step.on .st-ic{background:#d1f2df;color:#15803d}
-.obw-step.done .st-ic{background:#d1f2df;color:#16a34a}
-.obw-step .st-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.obw-step .st-opt{font-size:9px;font-weight:700;letter-spacing:.05em;color:#8a6d1f;background:#fdf3d7;border-radius:5px;padding:2px 6px;text-transform:uppercase}
-.obw-step .st-ok{color:#16a34a;flex:none}
-.obw-step .st-dot{width:7px;height:7px;border-radius:50%;background:#cbd5d0;flex:none}
-.obw-step.err .st-ic{background:#fee2e2;color:var(--red)}
+/* ─── horizontal stepper (BUG_455) ───
+   One flex row of status pills with a fixed 8px gap; wraps onto further rows on
+   narrow screens (never "up and down" like the old vertical tab list). Each
+   pill = state icon + "n. Section" + status chip (Done / Saved / Fix needed /
+   Optional / To do — BUG_463). */
+.obw-stepper{display:flex;flex-wrap:wrap;gap:8px;row-gap:8px;margin-top:16px;padding:10px 12px;background:#fff;border:1px solid var(--bd);border-radius:12px;align-items:center}
+.obw-step{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 11px 0 6px;border-radius:999px;border:1px solid var(--bd);background:#fbfdfc;color:#42514c;font-size:12.5px;font-weight:600;cursor:pointer;line-height:1;white-space:nowrap;transition:border-color .12s,background .12s,box-shadow .12s;user-select:none}
+.obw-step:hover{border-color:#c6d0cc;background:#f5f8f6}
+.obw-step:focus-visible{outline:2px solid var(--g);outline-offset:2px}
+.obw-step.on{border-color:var(--g);background:var(--gbg);color:#0f2f22;box-shadow:0 0 0 3px rgba(22,163,74,.12)}
+.obw-step .st-ic{width:24px;height:24px;border-radius:50%;flex:none;display:inline-flex;align-items:center;justify-content:center;background:#eef2f0;color:#5c6b66}
+.obw-step.done .st-ic{background:#16a34a;color:#fff}
+.obw-step.err .st-ic{background:var(--red);color:#fff}
+.obw-step .st-name{flex:none;white-space:nowrap}
+.obw-step .st-chip{flex:none;font-size:9px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;border-radius:5px;padding:2px 6px;background:#eef2f0;color:#6b7a75}
+.obw-step .st-chip.done{background:#d1f2df;color:#15803d}
+.obw-step .st-chip.saved{background:#fdf3d7;color:#8a6d1f}
+.obw-step .st-chip.fix{background:#fee2e2;color:#b91c1c}
+.obw-step .st-chip.opt,.obw-step .st-chip.todo{background:#eef2f0;color:#6b7a75}
+@media (max-width:640px){.obw-step{font-size:12px;height:34px}.obw-step .st-chip{display:none}}
+/* read-only notice above the panel head (BUG_479) */
+.obw-readonly{display:flex;align-items:center;gap:8px;padding:10px 24px;background:#fdf7e7;border-bottom:1px solid #f3e8c8;font-size:12px;color:#7a5a12}
 
 /* middle panel */
 .obw-panel{background:#fff;border:1px solid var(--bd);border-radius:12px;display:flex;flex-direction:column;min-height:520px}
@@ -84,6 +95,8 @@ textarea.obw-inp{height:auto;min-height:76px;padding:10px 12px;resize:vertical}
 .obw-doc .doc-n b{font-size:12.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .obw-doc .doc-n span{font-size:10.5px;color:var(--mu)}
 .obw-doc .doc-del{color:var(--red);cursor:pointer;flex:none}
+/* version badge next to the file name (BUG_468 — v2 after a replace) */
+.obw-doc .doc-n span.doc-ver{margin-left:6px;font-size:9px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;border-radius:4px;padding:1px 5px;background:#eef2f0;color:#5c6b66;vertical-align:middle}
 
 /* review step */
 .obw-rev{border:1px solid var(--bd);border-radius:11px;display:flex;align-items:center;gap:12px;padding:12px 14px;margin-bottom:10px;background:#fff}
@@ -94,6 +107,8 @@ textarea.obw-inp{height:auto;min-height:76px;padding:10px 12px;resize:vertical}
 .obw-rev .rev-st{margin-left:auto;font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;border-radius:5px;padding:3px 8px}
 .obw-rev.done .rev-st{color:#15803d;background:#d1f2df}
 .obw-rev.miss .rev-st{color:#b91c1c;background:#fee2e2}
+/* optional section left blank — neutral, never an error (BUG_367) */
+.obw-rev.opt .rev-st{color:#6b7a75;background:#eef2f0}
 .obw-decl{display:flex;gap:10px;align-items:flex-start;background:#fbfdfc;border:1px solid var(--bd);border-radius:11px;padding:14px;margin-top:16px}
 .obw-decl p{margin:0;font-size:12px;color:#33413c;line-height:1.55}
 

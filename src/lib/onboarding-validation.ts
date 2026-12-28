@@ -16,6 +16,10 @@
  * BUG_459/460/429 — the Documents step has mandatory upload slots (DOCUMENT_SLOTS
  * below). The validator receives the joiner's LIVE document rows through the
  * context argument, so client and server check exactly the same thing.
+ *
+ * BUG_461/468 — the wizard loads a LIGHT document summary (no file bytes) from
+ * /api/employees/onboarding-portal/documents; those rows carry `hasFile`
+ * instead of the data-URL `fileUrl`, and the slot rule below accepts either.
  */
 
 // ─── Validation context ────────────────────────────────────────────────────
@@ -24,6 +28,8 @@ export type DocumentRowLike = {
   type?: string | null;
   status?: string | null;
   fileUrl?: string | null;
+  /** Summary-list rows (BUG_461): true when the Document has a stored file. */
+  hasFile?: boolean;
 };
 
 export interface SectionValidationContext {
@@ -166,7 +172,8 @@ function slotIsUploaded(docs: DocumentRowLike[], slot: DocumentSlot): boolean {
     && d.type === slot.type
     && d.status !== 'archived'
     && d.status !== 'requested'
-    && !!d.fileUrl,
+    // Live rows carry the data-URL fileUrl; summary rows (BUG_461) carry hasFile.
+    && (!!d.fileUrl || d.hasFile === true)
   );
 }
 
@@ -184,6 +191,19 @@ export function experiencedFromSectionData(experienceData: Record<string, any> |
   const filled = employers.filter((r: any) => r && String(r?.company ?? '').trim() !== '');
   if (filled.length === 0) return false;
   return !(experienceData?.isFresher === true || experienceData?.isFresher === 'Yes');
+}
+
+/**
+ * BUG_441/456/506 — normalise a mobile number to the 10-digit Indian form
+ * (strips +91 / 0 prefixes, spaces, dashes). '09187963682' and
+ * '+91 91879 63682' both become '9187963682' so the stored Employee.phone is
+ * what the duplicate check and My Profile show. Returns '' when nothing is left.
+ */
+export function normalizeMobile(v: unknown): string {
+  const digits = String(v ?? '').replace(/\D/g, '');
+  if (/^\d{12}$/.test(digits) && digits.startsWith('91')) return digits.slice(2);
+  if (/^\d{11}$/.test(digits) && digits.startsWith('0')) return digits.slice(1);
+  return digits;
 }
 
 // ─── Field labels (BUG_481 — structured audit rows) ────────────────────────
@@ -421,8 +441,10 @@ export function validateSectionData(
       break;
     }
     case 'family': {
-      const deps = (Array.isArray(data.dependents) ? data.dependents : []).filter(filledRow);
-      deps.forEach((d: any, i: number) => {
+      // Indexes follow the ORIGINAL array (the wizard keys its inline errors by
+      // the row position), so a blank leading row never shifts the messages.
+      (Array.isArray(data.dependents) ? data.dependents : []).forEach((d: any, i: number) => {
+        if (!filledRow(d)) return;
         req(`d${i}-name`, d.name);
         req(`d${i}-gender`, d.gender);
         req(`d${i}-relation`, d.relation);
@@ -431,20 +453,32 @@ export function validateSectionData(
       break;
     }
     case 'experience': {
-      if (data.isFresher === true || data.isFresher === 'Yes') break; // fresher → nothing mandatory
-      const employers = (Array.isArray(data.employers) ? data.employers : []).filter(filledRow);
-      if (!employers.length) { e.employers = 'Add at least one employer, or tick "I am a fresher"'; break; }
-      employers.forEach((r: any, i: number) => {
-        req(`e${i}-company`, r.company);
-        req(`e${i}-industry`, r.industry);
-        req(`e${i}-designation`, r.designation);
-        req(`e${i}-joinDate`, r.joinDate);
-        req(`e${i}-resignDate`, r.resignDate);
-      });
-      const edu = (Array.isArray(data.education) ? data.education : []).filter(filledRow);
-      if (!edu.length) { e.education = 'Add at least one qualification'; break; }
+      const isFresher = data.isFresher === true || data.isFresher === 'Yes';
+      // BUG_464/367 — a fresher skips the EMPLOYER rows only; education is
+      // still mandatory (previously the fresher box switched off every check
+      // and the section was ticked with no qualification at all).
+      const employers = Array.isArray(data.employers) ? data.employers : [];
+      if (!isFresher) {
+        if (!employers.some(filledRow)) {
+          e.employers = 'Add at least one employer, or tick "I am a fresher"';
+        } else {
+          employers.forEach((r: any, i: number) => {
+            if (!filledRow(r)) return;
+            req(`e${i}-company`, r.company);
+            req(`e${i}-industry`, r.industry);
+            req(`e${i}-designation`, r.designation);
+            req(`e${i}-joinDate`, r.joinDate);
+            req(`e${i}-resignDate`, r.resignDate);
+          });
+        }
+      }
+      // Fresher → the (hidden) employer rows are ignored, exactly like
+      // experiencedFromSectionData / buildEmployeeWriteBack do.
+      const education = Array.isArray(data.education) ? data.education : [];
+      if (!education.some(filledRow)) { e.education = 'Add at least one qualification'; break; }
       const now = new Date();
-      edu.forEach((q: any, i: number) => {
+      education.forEach((q: any, i: number) => {
+        if (!filledRow(q)) return;
         req(`q${i}-degree`, q.degree);
         req(`q${i}-institute`, q.institute);
         if (q.institute && !isInstitutionName(q.institute)) {
@@ -522,6 +556,24 @@ export interface DependentWriteRow {
   gender: string | null;
 }
 
+/** An Experience-table row produced by the 'experience' write-back op (BUG_467). */
+export interface ExperienceWriteRow {
+  company: string;
+  designation: string;
+  startDate: Date;
+  endDate: Date | null;
+  isCurrent: boolean;
+  description: string | null;
+}
+
+/** A Qualification-table row produced by the 'experience' write-back op (BUG_467). */
+export interface QualificationWriteRow {
+  degree: string;
+  institution: string;
+  year: number;
+  percentage: number | null;
+}
+
 /**
  * BUG_378 — map submitted onboarding section data onto the Employee record so
  * everything the employee fills shows up in My Profile (HR-side fields stay
@@ -534,6 +586,10 @@ export interface DependentWriteRow {
  * table (delete-existing-then-recreate by the sections route). The op is only
  * included when the submission holds at least one filled row, so a blank /
  * "no dependents" submission can never wipe rows HR added by hand.
+ *
+ * BUG_467 (experience) — the 'experience' case carries the same kind of ops:
+ * `{ experiences: ExperienceWriteRow[], qualifications: QualificationWriteRow[] }`
+ * for the Experience / Qualification tables (same strip-then-sync contract).
  */
 export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, any>): Record<string, unknown> {
   const str = (v: unknown): string | undefined => {
@@ -568,8 +624,9 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
         childrenCount: num(data.childrenCount),
         aadhaarNumber: str(data.aadhaar),
         panNumber: str(data.pan),
-        // BUG_506 — the Personal step now owns the mobile number
-        phone: str(data.mobile),
+        // BUG_506 — the Personal step now owns the mobile number; BUG_441/456 —
+        // stored in the normalised 10-digit form (no leading 0 / +91).
+        phone: (() => { const m = normalizeMobile(data.mobile); return m ? m : undefined; })(),
       };
       const bg = str(data.bloodGroupQuick);
       if (bg) patch.bloodGroup = bg;
@@ -627,6 +684,43 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
         }))
         .filter((d) => d.name !== '' && d.relation !== '');
       return mapped.length > 0 ? { dependents: mapped } : {};
+    }
+    case 'experience': {
+      // BUG_467 — previous employers and qualifications must live in their
+      // dedicated tables (Experience / Qualification, linked to the Employee
+      // with created/updated time), not only in the section JSON. Same contract
+      // as `dependents`: two extra ops the sections route strips before
+      // db.employee.update and syncs delete-existing-then-recreate. Only
+      // non-empty submissions carry them, so a fresher's blank "no employer"
+      // submission can never wipe rows HR added by hand.
+      const isFresher = data.isFresher === true || data.isFresher === 'Yes';
+      const experiences: ExperienceWriteRow[] = isFresher ? [] : (Array.isArray(data.employers) ? data.employers : [])
+        .map((r) => {
+          const start = dt(r?.joinDate) ?? null;
+          const end = dt(r?.resignDate) ?? null;
+          return {
+            company: str(r?.company) ?? '',
+            designation: str(r?.designation) ?? '',
+            startDate: start,
+            endDate: end,
+            isCurrent: !end,
+            description: [str(r?.industry) ? `Industry: ${str(r?.industry)}` : null, str(r?.reason) ? `Reason: ${str(r?.reason)}` : null, str(r?.notes)]
+              .filter(Boolean).join(' · ') || null,
+          };
+        })
+        .filter((x): x is ExperienceWriteRow => x.company !== '' && x.startDate !== null);
+      const qualifications: QualificationWriteRow[] = (Array.isArray(data.education) ? data.education : [])
+        .map((q) => ({
+          degree: str(q?.degree) ?? '',
+          institution: str(q?.institute) ?? str(q?.university) ?? '',
+          year: num(q?.passYear) ?? null,
+          percentage: num(q?.percentage) ?? null,
+        }))
+        .filter((q): q is QualificationWriteRow => q.degree !== '' && q.year !== null);
+      const ops: Record<string, unknown> = {};
+      if (experiences.length > 0) ops.experiences = experiences;
+      if (qualifications.length > 0) ops.qualifications = qualifications;
+      return ops;
     }
     case 'overseas': {
       return {

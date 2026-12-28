@@ -399,7 +399,9 @@ function nextStepFor(key: string): string {
     case 'invitation_sent':
       return 'Open the invitation email and click the secure link to start your profile.';
     case 'profile_in_progress':
-      return 'Finish the 13 profile sections and submit for HR verification.';
+      // BUG_361-365 — the wizard has 8 joiner sections + Review (not "13"), so
+      // the count is deliberately not quoted here.
+      return 'Finish your profile sections in the onboarding portal and submit them for HR verification.';
     case 'submitted_for_verification':
     case 'verification_in_progress':
       return 'HR is verifying each section. You\'ll get a notification if anything needs correction.';

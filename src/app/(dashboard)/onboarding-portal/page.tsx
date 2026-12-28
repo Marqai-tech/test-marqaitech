@@ -37,6 +37,9 @@
  * Bug sheet 429-464 (joiner portal package):
  *   • BUG_431/462 — resubmit after a correction round works (lifecycle edges +
  *     self-heal on the final submit); HR is notified on every final submit.
+ *     BUG_462 (QA v10): invitation_sent → submitted_for_verification is now a
+ *     legal transition, so the first final submit never answers "Invalid
+ *     lifecycle transition".
  *   • BUG_459/460/429 — Documents step has MANDATORY upload slots (PAN, Aadhaar
  *     front + back, cancelled cheque, degree certificate, photo, signed offer
  *     letter; relieving letter + payslips for experienced joiners). Each slot
@@ -44,7 +47,26 @@
  *   • BUG_457 — "Salary account created?" gates the Bank step; the account
  *     number must be unique per tenant.
  *   • BUG_464 — education / identification rules; BUG_441 — DOB < DOJ.
- *   • BUG_458 — Documents step: skeleton loader + error with Retry.
+ *   • BUG_461 — Documents step: skeleton loader + error with Retry, fed by the
+ *     LIGHT /onboarding-portal/documents list (no base64 payloads) — the old
+ *     list carried every file inline, which is why it "loaded" for minutes.
+ *     View streams one file via the signed-link endpoint.
+ *
+ * QA report v10 (WS-portal):
+ *   • BUG_455 — the stepper is ONE horizontal row of status pills above the
+ *     form (wraps on narrow screens), the "Set by HR" rail sits beside every
+ *     step, and head / body / footer spacing is identical on every step.
+ *   • BUG_463 — ticks and the % ring count only ENABLED sections that were
+ *     submitted and not returned for correction — a fresh joiner starts at 0%.
+ *   • BUG_467/468 — every section is persisted (EmployeeProfileSection rows +
+ *     Employee / Dependent / Experience / Qualification write-back, Document +
+ *     EmployeeDocumentVersion rows for uploads) — see the sections API header.
+ *   • BUG_479 — lifecycle `active`: the wizard is read-only for everyone who
+ *     can still open it, the employee is handed off to the ESS dashboard, and
+ *     the sections API refuses saves (403 PORTAL_READ_ONLY).
+ *   • BUG_430 — pdf / jpg / jpeg / png only, checked on type AND extension in
+ *     every picker; BUG_456/506 — Mobile Number (Personal) is 10 digits and
+ *     unique (server 409 "Mobile number already exists", stored normalised).
  *
  * Flow (unchanged contracts):
  *   1. Employee opens /onboarding-portal?token=XXX (or is redirected here
@@ -249,7 +271,7 @@ export default function OnboardingPortalPage() {
   const [invitation, setInvitation] = useState<InvitationResponse | null>(null);
   const [inviteError, setInviteError] = useState<string>('');
   // Heading of the error card — defaults to the token wording, switched for
-  // the "record not found" / "could not load" cases (BUG_458 portal side).
+  // the "record not found" / "could not load" cases (BUG_461 — never an endless loader).
   const [inviteErrorTitle, setInviteErrorTitle] = useState<string>('Invitation link not valid');
   const [sections, setSections] = useState<SectionsResponse | null>(null);
   const [submitStatus, setSubmitStatus] = useState<SubmitStatusResponse | null>(null);
@@ -268,7 +290,7 @@ export default function OnboardingPortalPage() {
         setView('invalid');
         return;
       }
-      // BUG_458 (portal side) — a failed sections GET used to fall through to
+      // BUG_461 — a failed sections GET used to fall through to
       // the wizard with sections = null, which rendered the LoadingScreen
       // forever. Surface the failure with a Retry instead.
       if (!secRes.ok) {
@@ -709,21 +731,39 @@ const KEEP_HANDY = [
 
 // ─── Live document rows of the joiner (Documents step) ─────────────────────
 // Loaded once per wizard mount and reloaded after every upload / remove. A
-// failure is surfaced to the Documents step with a Retry (BUG_458) instead of
+// failure is surfaced to the Documents step with a Retry (BUG_461) instead of
 // being swallowed as an empty list.
-/** Fetch the joiner's document rows — throws with the server message on failure. */
-async function fetchEmployeeDocuments(employeeId: string): Promise<DocumentRowLike[]> {
-  const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
-    headers: getAuthHeaders(),
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    let detail = '';
-    try { detail = String((await res.json())?.error || ''); } catch { detail = ''; }
-    throw new Error(detail || `Request failed (${res.status})`);
+/**
+ * BUG_461 — the Documents step reads the LIGHT summary list
+ * (/onboarding-portal/documents: no file bytes) instead of
+ * /api/employees/[id]/documents, which embedded every upload as a data URL and
+ * kept the step on "Loading documents…" for as long as the files were big.
+ * A stalled request is aborted after 20s and reported as an error with Retry —
+ * never an endless skeleton.
+ */
+const DOCS_REQUEST_TIMEOUT_MS = 20000;
+async function fetchEmployeeDocuments(): Promise<DocumentRowLike[]> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), DOCS_REQUEST_TIMEOUT_MS) : null;
+  try {
+    const res = await fetch(apiUrl('/api/employees/onboarding-portal/documents'), {
+      headers: getAuthHeaders(),
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (!res.ok) {
+      let detail = '';
+      try { detail = String((await res.json())?.error || ''); } catch { detail = ''; }
+      throw new Error(detail || `Request failed (${res.status})`);
+    }
+    const json = await res.json();
+    return Array.isArray(json?.documents) ? json.documents : [];
+  } catch (e) {
+    if (controller?.signal.aborted) throw new Error('The server took too long to respond');
+    throw e instanceof Error ? e : new Error('Network error');
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  const json = await res.json();
-  return Array.isArray(json?.documents) ? json.documents : [];
 }
 
 function useEmployeeDocuments(employeeId: string) {
@@ -735,8 +775,10 @@ function useEmployeeDocuments(employeeId: string) {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      // A different employee (admin previewing another record) → start from a clean skeleton.
+      queueMicrotask(() => { if (!cancelled) { setLoading(true); setError(''); } });
       try {
-        const rows = await fetchEmployeeDocuments(employeeId);
+        const rows = await fetchEmployeeDocuments();
         if (cancelled) return;
         setDocs(rows);
         setError('');
@@ -747,13 +789,13 @@ function useEmployeeDocuments(employeeId: string) {
       }
     })();
     return () => { cancelled = true; };
-  }, [employeeId]);
+  }, [employeeId]); // employeeId only re-runs the own-rows fetch per record
 
   // Silent reload — used after every upload / remove (the slot list stays on screen).
   const reload = useCallback(async () => {
     if (!employeeId) return;
     try {
-      setDocs(await fetchEmployeeDocuments(employeeId));
+      setDocs(await fetchEmployeeDocuments());
       setError('');
     } catch (e) {
       // Keep the last known list — only flag the failure so the step can retry.
@@ -762,7 +804,7 @@ function useEmployeeDocuments(employeeId: string) {
       setLoading(false);
     }
   }, [employeeId]);
-  // Retry (BUG_458) — shows the skeleton again, then reloads. Called from the
+  // Retry (BUG_461) — shows the skeleton again, then reloads. Called from the
   // step's Retry button, never from an effect.
   const retry = useCallback(async () => {
     setLoading(true);
@@ -772,7 +814,7 @@ function useEmployeeDocuments(employeeId: string) {
   return { docs, loading, error, reload, retry };
 }
 
-/** Shape of a Document row as returned by GET /api/employees/[id]/documents. */
+/** Shape of a Document row as returned by GET /api/employees/onboarding-portal/documents. */
 type UploadedDocRow = DocumentRowLike & { id?: string; name?: string; createdAt?: string; uploadedAt?: string };
 
 function OnboardingWizard({
@@ -841,7 +883,7 @@ function OnboardingWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey]);
 
-  // Live document rows of the joiner (Documents step) — BUG_459/458
+  // Live document rows of the joiner (Documents step) — BUG_459/461
   const docState = useEmployeeDocuments(emp.id);
   // BUG_459 — "experienced joiner" = Experience rows on record (server answer)
   // or a filled employer in the Experience data typed so far.
@@ -1021,6 +1063,10 @@ function OnboardingWizard({
   };
 
   const lifecycle = submitStatus?.lifecycleStatus || emp.lifecycleStatus;
+  // BUG_479 — an ACTIVE employee's wizard is a read-only copy (the employee
+  // is normally redirected to the ESS dashboard; admin/HR previewers land here).
+  // Every save / upload control is disabled and the sections API refuses writes.
+  const readOnly = lifecycle === 'active';
 
   return (
     <div className="content-in obw" style={{ paddingBottom: 60 }}>
@@ -1028,11 +1074,20 @@ function OnboardingWizard({
       <div className="obw-hero">
         <div style={{ minWidth: 0 }}>
           <span className="obw-kicker"><Icon name="calendar" size={12} />Onboarding · Joining {fmtDate(emp.dateOfJoining)}</span>
-          <h1>Welcome, {emp.firstName || 'there'}. Let&apos;s complete your profile.</h1>
-          <p>
-            HR has already set up your job details. Fill in the sections below and upload your documents —
-            HR will verify and activate your profile.
-          </p>
+          {readOnly ? (
+            <>
+              <h1>Welcome, {emp.firstName || 'there'}. Your profile is active.</h1>
+              <p>HR verified and activated your profile. This page is a read-only copy of what you submitted — use My Profile for any change.</p>
+            </>
+          ) : (
+            <>
+              <h1>Welcome, {emp.firstName || 'there'}. Let&apos;s complete your profile.</h1>
+              <p>
+                HR has already set up your job details. Fill in the sections below and upload your documents —
+                HR will verify and activate your profile.
+              </p>
+            </>
+          )}
         </div>
         <div className="obw-hero-right">
           <div className="obw-ring">
@@ -1058,41 +1113,57 @@ function OnboardingWizard({
         </div>
       </div>
 
-      <div className="obw-grid">
-        {/* ── Left: step nav ── */}
-        <nav className="obw-steps" aria-label="Onboarding sections">
-          {steps.map((s, i) => {
-            const row = s.key === 'review' ? null : rowFor(s.key);
-            // BUG_431 — needs_correction is not done, even though submittedAt is set
-            const done = s.key === 'review' ? allRequiredDone : isStepDone(s.key);
-            const isOn = s.key === activeKey;
-            const isOpt = s.optional;
-            return (
-              <div
-                key={s.key}
-                className={`obw-step ${isOn ? 'on' : ''} ${done ? 'done' : ''}`}
-                onClick={() => setActiveKey(s.key)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setActiveKey(s.key); }}
-              >
-                <span className="st-ic">
-                  {done && s.key !== 'review'
-                    ? <Icon name="check" size={13} stroke={3} />
-                    : <Icon name={s.icon} size={13} />}
-                </span>
-                <span className="st-name">{i + 1}. {s.name}</span>
-                {isOpt ? <span className="st-opt">Optional</span>
-                  : !done && row?.status !== undefined && row?.status !== 'not_started'
-                    ? <span className="st-opt" style={{ background: '#e0f2fe', color: '#0369a1' }}>Saved</span>
-                    : !done ? <span className="st-dot" style={{ background: isOn ? '#16a34a' : undefined }} /> : null}
-              </div>
-            );
-          })}
-        </nav>
+      {/* ── Stepper — ONE horizontal row of status pills (BUG_455). Every pill
+           carries the section's real state (BUG_463: Done / Saved / Fix needed /
+           Optional / To do), wraps onto a second row on narrow screens and uses
+           the same gap on every step. ── */}
+      <nav className="obw-stepper" aria-label="Onboarding sections">
+        {steps.map((s, i) => {
+          const row = s.key === 'review' ? null : rowFor(s.key);
+          // BUG_431 — needs_correction is not done, even though submittedAt is set
+          const done = s.key === 'review' ? allRequiredDone : isStepDone(s.key);
+          const isOn = s.key === activeKey;
+          const fixNeeded = row?.status === 'needs_correction';
+          const chip: { text: string; cls: 'done' | 'saved' | 'fix' | 'opt' | 'todo' } = s.optional && !done
+            ? { text: 'Optional', cls: 'opt' }
+            : done
+              ? { text: 'Done', cls: 'done' }
+              : fixNeeded
+                ? { text: 'Fix needed', cls: 'fix' }
+                : row?.status && row.status !== 'not_started'
+                  ? { text: 'Saved', cls: 'saved' }
+                  : { text: 'To do', cls: 'todo' };
+          return (
+            <div
+              key={s.key}
+              className={`obw-step ${isOn ? 'on' : ''} ${done ? 'done' : ''} ${fixNeeded ? 'err' : ''}`}
+              onClick={() => setActiveKey(s.key)}
+              role="button"
+              tabIndex={0}
+              aria-current={isOn ? 'step' : undefined}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setActiveKey(s.key); }}
+            >
+              <span className="st-ic">
+                {done && s.key !== 'review'
+                  ? <Icon name="check" size={13} stroke={3} />
+                  : <Icon name={s.icon} size={13} />}
+              </span>
+              <span className="st-name">{i + 1}. {s.name}</span>
+              <span className={`st-chip ${chip.cls}`}>{chip.text}</span>
+            </div>
+          );
+        })}
+      </nav>
 
-        {/* ── Middle: section form ── */}
+      <div className="obw-grid">
+        {/* ── Section form (left) + "Set by HR" rail (right) — same grid on every step ── */}
         <div className="obw-panel">
+          {readOnly && (
+            <div className="obw-readonly" role="status">
+              <Icon name="lock" size={14} />
+              <div><b>Read-only:</b> your profile is active. Use <b>My Profile</b> to request a change.</div>
+            </div>
+          )}
           {activeStep?.key === 'review' ? (
             <>
               <div className="obw-panel-head">
@@ -1108,26 +1179,27 @@ function OnboardingWizard({
                   const docsMissing = s.key === 'documents' && missingDocs.length > 0;
                   const fixNeeded = row?.status === 'needs_correction' || docsMissing;
                   const done = isStepDone(s.key);
-                  // BUG_367 — real per-section status, never a blanket "Completed"
-                  const label = fixNeeded ? 'Fix needed' : done ? 'Completed' : 'Pending';
+                  // BUG_367 — real per-section status, never a blanket "Completed".
+                  // Optional sections (Overseas) never block: blank → "Optional".
+                  const label = fixNeeded ? 'Fix needed' : done ? 'Completed' : s.optional ? 'Optional' : 'Pending / Incomplete';
+                  const detail = fixNeeded
+                    ? docsMissing
+                      ? `Mandatory documents missing — ${missingDocs.map((m) => m.label).join(', ')}`
+                      : 'HR requested corrections — open the section to fix them'
+                    : done
+                      ? `Submitted ${fmtDateTime(row?.submittedAt)}`
+                      : s.optional
+                        ? 'Not filled — optional, you can leave it blank'
+                        : 'Incomplete — open the section and click Save & Continue';
                   return (
-                    <div key={s.key} className={`obw-rev ${fixNeeded ? 'miss' : done ? 'done' : 'miss'}`}>
+                    <div key={s.key} className={`obw-rev ${fixNeeded ? 'miss' : done ? 'done' : s.optional ? 'opt' : 'miss'}`}>
                       <span className="rev-ic"><Icon name={s.icon} size={14} /></span>
                       <div style={{ minWidth: 0 }}>
                         <b>{s.name}</b>
-                        <div className="muted xs">
-                          {fixNeeded
-                            ? docsMissing
-                              ? `Mandatory documents missing — ${missingDocs.map((m) => m.label).join(', ')}`
-                              : 'HR requested corrections — open the section to fix them'
-                            : done
-                              ? `Submitted ${fmtDateTime(row?.submittedAt)}`
-                              : 'Pending — fill this section before submitting'}
-                          {s.optional ? ' · Optional section' : ''}
-                        </div>
+                        <div className="muted xs">{detail}</div>
                       </div>
                       <span className="rev-st">{label}</span>
-                      <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'Edit' : fixNeeded ? 'Fix' : 'Fill'}</Btn>
+                      <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'View' : fixNeeded ? 'Fix' : s.optional ? 'Open' : 'Fill'}</Btn>
                     </div>
                   );
                 })}
@@ -1156,14 +1228,19 @@ function OnboardingWizard({
                   <Icon name="left" size={14} /> Previous
                 </button>
                 <div className="row g8">
-                  <button
-                    className="obw-btn primary"
-                    onClick={() => setShowSubmitConfirm(true)}
-                    disabled={!allRequiredDone || !declared || submittingProfile}
-                    title={!allRequiredDone ? 'Complete all required sections first' : !declared ? 'Accept the declaration first' : ''}
-                  >
-                    <Icon name="send" size={14} /> Submit profile for verification
-                  </button>
+                  {/* BUG_479 — read-only after activation: nothing can be submitted */}
+                  {readOnly ? (
+                    <span className="foot-note">Profile active — nothing to submit.</span>
+                  ) : (
+                    <button
+                      className="obw-btn primary"
+                      onClick={() => setShowSubmitConfirm(true)}
+                      disabled={!allRequiredDone || !declared || submittingProfile}
+                      title={!allRequiredDone ? 'Complete all required sections first' : !declared ? 'Accept the declaration first' : ''}
+                    >
+                      <Icon name="send" size={14} /> Submit profile for verification
+                    </button>
+                  )}
                 </div>
               </div>
             </>
@@ -1218,6 +1295,7 @@ function OnboardingWizard({
                   missingDocs={missingDocs}
                   salaryNotCreated={salaryNotCreated}
                   experienced={experienced}
+                  readOnly={readOnly}
                 />
               </div>
               <div className="obw-foot">
@@ -1229,16 +1307,23 @@ function OnboardingWizard({
                   <Icon name="left" size={14} /> Previous
                 </button>
                 <div className="row g10">
-                  <span className="foot-note">
-                    {activeRow?.draftSavedAt ? `Draft saved ${fmtDateTime(activeRow.draftSavedAt)}` : 'Progress is saved when you continue'}
-                  </span>
-                  <button className="obw-btn" onClick={() => saveSection('draft')} disabled={savingState !== null}>
-                    <Icon name="file" size={14} /> {savingState === 'draft' ? 'Saving…' : 'Save for later'}
-                  </button>
-                  <button className="obw-btn primary" onClick={() => saveSection('submit', true)} disabled={savingState !== null}>
-                    {savingState === 'submit' ? 'Saving…' : activeIdx === steps.length - 2 ? 'Save & Review' : 'Save & Continue'}
-                    {savingState !== 'submit' && <Icon name="right" size={14} />}
-                  </button>
+                  {readOnly ? (
+                    // BUG_479 — read-only after activation: no draft / submit
+                    <span className="foot-note">Profile active — read-only.</span>
+                  ) : (
+                    <>
+                      <span className="foot-note">
+                        {activeRow?.draftSavedAt ? `Draft saved ${fmtDateTime(activeRow.draftSavedAt)}` : 'Progress is saved when you continue'}
+                      </span>
+                      <button className="obw-btn" onClick={() => saveSection('draft')} disabled={savingState !== null}>
+                        <Icon name="file" size={14} /> {savingState === 'draft' ? 'Saving…' : 'Save for later'}
+                      </button>
+                      <button className="obw-btn primary" onClick={() => saveSection('submit', true)} disabled={savingState !== null}>
+                        {savingState === 'submit' ? 'Saving…' : activeIdx === steps.length - 2 ? 'Save & Review' : 'Save & Continue'}
+                        {savingState !== 'submit' && <Icon name="right" size={14} />}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </>
@@ -1370,23 +1455,54 @@ function YesNo({
   );
 }
 
-function FilePick({ label, hint, file, onPick, onClear }: {
-  label: string; hint: string; file?: { name: string } | null; onPick: (f: File) => void; onClear: () => void;
+// ─── Upload guards (BUG_430) ──────────────────────────────────────────────
+// Allowed uploads: pdf / jpg / jpeg / png (documents), jpg / jpeg / png (photo).
+// The file dialog's accept="" is only a hint — a renamed .exe or a .docx pasted
+// in must still be refused, so every picker checks the extension AND the MIME
+// type the browser reports (the server whitelist in the documents API is the
+// final gate).
+const DOCUMENT_EXT_RE = /\.(pdf|jpe?g|png)$/i;
+const DOCUMENT_MIME_RE = /^(image\/(png|jpe?g)|application\/pdf)$/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png)$/i;
+const IMAGE_MIME_RE = /^image\/(png|jpe?g)$/i;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+function uploadTypeError(file: File, imageOnly = false): string | null {
+  const extOk = imageOnly ? IMAGE_EXT_RE.test(file.name || '') : DOCUMENT_EXT_RE.test(file.name || '');
+  const mimeOk = !file.type || (imageOnly ? IMAGE_MIME_RE : DOCUMENT_MIME_RE).test(file.type);
+  if (extOk && mimeOk) return null;
+  return imageOnly ? 'Only JPG or PNG images are accepted' : 'Only PDF, JPG or PNG files are accepted';
+}
+
+function uploadSizeError(file: File): string | null {
+  return file.size > MAX_UPLOAD_BYTES ? 'File too large — maximum 5MB' : null;
+}
+
+function FilePick({ label, hint, file, onPick, onClear, disabled = false }: {
+  label: string; hint: string; file?: { name: string } | null;
+  onPick: (f: File) => void; onClear: () => void; disabled?: boolean;
 }) {
   const id = `fp-${useId()}`; // stable unique id (no Math.random during render)
   return (
     <div className="obw-f wide">
       <label>{label}</label>
-      <input id={id} type="file" accept=".pdf,.jpg,.jpeg,.png" style={{ display: 'none' }}
-        onChange={(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) onPick(f); (e.target as HTMLInputElement).value = ''; }} />
+      <input id={id} type="file" accept=".pdf,.jpg,.jpeg,.png" style={{ display: 'none' }} disabled={disabled}
+        onChange={(e) => {
+          const f = (e.target as HTMLInputElement).files?.[0];
+          (e.target as HTMLInputElement).value = '';
+          if (!f) return;
+          const problem = uploadSizeError(f) || uploadTypeError(f); // BUG_430
+          if (problem) { toast(problem, 'red'); return; }
+          onPick(f);
+        }} />
       {file ? (
         <div className="obw-doc">
           <span className="doc-ic"><Icon name="check" size={15} /></span>
           <div className="doc-n"><b>{file.name}</b><span>Uploaded</span></div>
-          <span className="doc-del" onClick={onClear}><Icon name="trash" size={14} /></span>
+          {disabled ? null : <span className="doc-del" onClick={onClear}><Icon name="trash" size={14} /></span>}
         </div>
       ) : (
-        <label className="obw-upload" htmlFor={id}>
+        <label className="obw-upload" htmlFor={id} style={disabled ? { opacity: 0.6, pointerEvents: 'none' } : undefined}>
           <span className="up-ic"><Icon name="upload" size={15} /></span>
           <div><b>{label}</b><span>{hint}</span></div>
         </label>
@@ -1396,7 +1512,7 @@ function FilePick({ label, hint, file, onPick, onClear }: {
 }
 
 // ─── Profile photo picker (Personal step) — uploads via /api/users/profile ─
-function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: string) => void }) {
+function ProfilePhotoPick({ value, onName, disabled = false }: { value?: string; onName: (name: string) => void; disabled?: boolean }) {
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const id = `pp-${useId()}`; // stable unique id (no Math.random during render)
@@ -1433,12 +1549,13 @@ function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: st
             : <Icon name="user" size={22} />}
         </div>
         <div>
-          <input id={id} type="file" accept=".jpg,.jpeg,.png" style={{ display: 'none' }}
+          <input id={id} type="file" accept=".jpg,.jpeg,.png" style={{ display: 'none' }} disabled={disabled}
             onChange={(e) => {
               const f = (e.target as HTMLInputElement).files?.[0];
               (e.target as HTMLInputElement).value = '';
               if (!f) return;
-              if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
+              const problem = uploadSizeError(f) || uploadTypeError(f, true); // BUG_430 — images only
+              if (problem) { toast(problem, 'red'); return; }
               setBusy(true);
               compress(f)
                 .then(async (dataUrl) => {
@@ -1453,9 +1570,11 @@ function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: st
                 .catch(() => toast('Upload failed', 'red'))
                 .finally(() => setBusy(false));
             }} />
-          <label className="obw-photo-btn" htmlFor={id} style={busy ? { opacity: 0.6, pointerEvents: 'none' } : undefined}>
-            <Icon name="upload" size={13} /> {busy ? 'Uploading…' : 'Upload photo'}
-          </label>
+          {disabled ? null : (
+            <label className="obw-photo-btn" htmlFor={id} style={busy ? { opacity: 0.6, pointerEvents: 'none' } : undefined}>
+              <Icon name="upload" size={13} /> {busy ? 'Uploading…' : 'Upload photo'}
+            </label>
+          )}
           <span className="obw-hint" style={{ marginTop: 6, display: 'block' }}>JPG or PNG · max 200×200px</span>
         </div>
       </div>
@@ -1465,7 +1584,7 @@ function ProfilePhotoPick({ value, onName }: { value?: string; onName: (name: st
 
 function SectionFields({
   step, data, set, emp, employeeId, errors = {},
-  docs = [], docsLoading = false, docsError = '', reloadDocs, retryDocs, missingDocs = [], salaryNotCreated = false, experienced = false,
+  docs = [], docsLoading = false, docsError = '', reloadDocs, retryDocs, missingDocs = [], salaryNotCreated = false, experienced = false, readOnly = false,
 }: {
   step: WizardSectionDef;
   data: Record<string, unknown>;
@@ -1473,7 +1592,7 @@ function SectionFields({
   emp: PortalEmployee;
   employeeId: string;
   errors?: Record<string, string>;
-  // Documents step (BUG_459/458) — live rows, load state and missing slots
+  // Documents step (BUG_459/461) — live rows, load state and missing slots
   docs?: DocumentRowLike[];
   docsLoading?: boolean;
   docsError?: string;
@@ -1484,6 +1603,8 @@ function SectionFields({
   salaryNotCreated?: boolean;
   /** Experienced joiner → relieving letter + payslips are mandatory (BUG_459). */
   experienced?: boolean;
+  /** Lifecycle `active` → every upload control is hidden (BUG_479). */
+  readOnly?: boolean;
 }) {
   const err = errors;
   // Masters wiring — nationality options come from the country master
@@ -1496,7 +1617,7 @@ function SectionFields({
     // BUG_357: no Domicile of Gujarat.  BUG_358: no Driving Licence Number.
     case 'personal': return (
       <div className="obw-fgrid">
-        <ProfilePhotoPick value={data.photoPreview as string | undefined} onName={(n) => set('photoName', n)} />
+        <ProfilePhotoPick value={data.photoPreview as string | undefined} onName={(n) => set('photoName', n)} disabled={readOnly} />
 
         <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Basic Details</div>
         <F f={{ k: 'salutation', label: 'Salutation', type: 'select', options: ['Mr.', 'Mrs.', 'Ms.', 'Dr.'], hint: 'How we address you' }} value={data.salutation} onChange={v => set('salutation', v)} />
@@ -1545,7 +1666,7 @@ function SectionFields({
     case 'address': return <AddressFields data={data} set={set} emp={emp} errors={err} />;
 
     // ── 3. Bank — BUG_360: no UPI ID; BUG_457: "Salary account created?" gate ──
-    case 'bank': return <BankFields data={data} set={set} errors={err} employeeId={employeeId} />;
+    case 'bank': return <BankFields data={data} set={set} errors={err} employeeId={employeeId} readOnly={readOnly} />;
 
     // ── 4. Emergency ──
     case 'emergency': return <RepeatableContacts data={data} set={set} errors={err} />;
@@ -1573,9 +1694,9 @@ function SectionFields({
     );
 
     // ── 7. Experience — employment history + education (reference design) ──
-    case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} errors={err} />;
+    case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} errors={err} readOnly={readOnly} />;
 
-    // ── 8. Documents — BUG_364: no Driving Licence slot; BUG_459/460/458 ──
+    // ── 8. Documents — BUG_364: no Driving Licence slot; BUG_459/460/461 ──
     case 'documents': return (
       <DocumentsFields
         employeeId={employeeId}
@@ -1588,6 +1709,7 @@ function SectionFields({
         errors={err}
         salaryNotCreated={salaryNotCreated}
         experienced={experienced}
+        readOnly={readOnly}
       />
     );
 
@@ -1597,8 +1719,8 @@ function SectionFields({
 }
 
 // ─── Bank — "Salary account created?" gate (BUG_457) ──────────────────────
-function BankFields({ data, set, errors = {}, employeeId }: {
-  data: Record<string, unknown>; set: (k: string, v: unknown) => void; errors?: Record<string, string>; employeeId: string;
+function BankFields({ data, set, errors = {}, employeeId, readOnly = false }: {
+  data: Record<string, unknown>; set: (k: string, v: unknown) => void; errors?: Record<string, string>; employeeId: string; readOnly?: boolean;
 }) {
   // Answer must be explicit — legacy rows without the toggle count as "not answered yet".
   const answered = data.salaryAccountCreated === 'Yes' || data.salaryAccountCreated === 'No';
@@ -1663,7 +1785,7 @@ function BankFields({ data, set, errors = {}, employeeId }: {
       {salaryCreated && (
         <>
           <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Proof</div>
-          <BankProofPick data={data} set={set} employeeId={employeeId} />
+          <BankProofPick data={data} set={set} employeeId={employeeId} disabled={readOnly} />
         </>
       )}
     </div>
@@ -1789,7 +1911,13 @@ function AddressFields({ data, set, emp, errors = {} }: {
 }
 
 // ─── Bank proof upload (cancelled cheque / passbook) ──────────────────────
-function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string }) {
+// Same Document row as the Documents step's "Cancelled cheque" slot
+// (financial / bank_proof) — so the file counts for the mandatory-slot check.
+// The row id is kept in the section data so "clear" removes the Document too
+// (a stale row would otherwise keep the slot "uploaded" after a clear here).
+function BankProofPick({ data, set, employeeId, disabled = false }: {
+  data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string; disabled?: boolean;
+}) {
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -1797,13 +1925,24 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
       reader.onerror = reject;
       reader.readAsDataURL(file);
     });
+  const clear = async () => {
+    set('bankProofName', '');
+    const docId = data.bankProofId ? String(data.bankProofId) : '';
+    set('bankProofId', '');
+    if (!docId) return;
+    try {
+      await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents?docId=${encodeURIComponent(docId)}`), {
+        method: 'DELETE', headers: getAuthHeaders(),
+      });
+    } catch { /* the Documents step still offers Remove */ }
+  };
   return (
     <FilePick
       label="Upload cancelled cheque or passbook first page"
       hint="PDF, PNG, JPG up to 5 MB"
       file={data.bankProofName ? { name: data.bankProofName } : null}
+      disabled={disabled}
       onPick={async (f) => {
-        if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
         try {
           const dataUrl = await fileToDataUrl(f);
           const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
@@ -1811,12 +1950,14 @@ function BankProofPick({ data, set, employeeId }: { data: Record<string, any>; s
             headers: getAuthHeaders(),
             body: JSON.stringify({ name: f.name, fileUrl: dataUrl, category: 'financial', type: 'bank_proof' }),
           });
-          if (!res.ok) { toast('Upload failed', 'red'); return; }
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok) { toast(json.error || 'Upload failed', 'red'); return; }
           set('bankProofName', f.name);
+          if (json?.document?.id) set('bankProofId', String(json.document.id));
           toast('Bank proof uploaded');
         } catch { toast('Upload failed', 'red'); }
       }}
-      onClear={() => set('bankProofName', '')}
+      onClear={clear}
     />
   );
 }
@@ -1934,8 +2075,8 @@ function FamilyFields({ data, set, errors = {} }: { data: Record<string, any>; s
 }
 
 // ─── Experience — employment history + education (reference design) ───────
-function ExperienceFields({ data, set, employeeId, errors = {} }: {
-  data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string; errors?: Record<string, string>;
+function ExperienceFields({ data, set, employeeId, errors = {}, readOnly = false }: {
+  data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string; errors?: Record<string, string>; readOnly?: boolean;
 }) {
   const isFresher = data.isFresher === true || data.isFresher === 'Yes';
   const employers: any[] = Array.isArray(data.employers) && data.employers.length
@@ -2037,8 +2178,8 @@ function ExperienceFields({ data, set, employeeId, errors = {} }: {
                   label="Relieving letter"
                   hint="PDF / JPG / PNG · max 5MB"
                   file={empRow.relieving ? { name: empRow.relieving } : null}
+                  disabled={readOnly}
                   onPick={async (f) => {
-                    if (f.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
                     try {
                       const dataUrl = await fileToDataUrl(f);
                       const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
@@ -2046,7 +2187,8 @@ function ExperienceFields({ data, set, employeeId, errors = {} }: {
                         headers: getAuthHeaders(),
                         body: JSON.stringify({ name: f.name, fileUrl: dataUrl, category: 'qualifications', type: 'experience' }),
                       });
-                      if (!res.ok) { toast('Upload failed', 'red'); return; }
+                      const json = await res.json().catch(() => ({}));
+                      if (!res.ok) { toast(json.error || 'Upload failed', 'red'); return; }
                       updEmp(employers.map((x, j) => j === i ? { ...x, relieving: f.name } : x));
                       toast('Relieving letter uploaded');
                     } catch { toast('Upload failed', 'red'); }
@@ -2145,7 +2287,8 @@ function ExperienceFields({ data, set, employeeId, errors = {} }: {
 // payslips for experienced joiners); once a file is uploaded the slot shows the
 // file name and View / Replace / Remove ONLY — no leftover "Click to upload".
 // BUG_460: two-sided documents (Aadhaar) are two slots, front and back.
-type DocRow = DocumentRowLike & { id?: string; name?: string; createdAt?: string; uploadedAt?: string };
+// BUG_468: the summary rows carry the latest EmployeeDocumentVersion number.
+type DocRow = DocumentRowLike & { id?: string; name?: string; createdAt?: string; uploadedAt?: string; versionNumber?: number };
 
 /** Data URLs cannot be navigated to directly in modern browsers → short-lived blob URL. */
 function dataUrlToBlobUrl(dataUrl: string): string | null {
@@ -2161,25 +2304,45 @@ function dataUrlToBlobUrl(dataUrl: string): string | null {
   }
 }
 
-/** View — open the file in a new tab (PDF viewer / image), never a download. */
-function openDocument(d: { name?: string; fileUrl?: string | null }) {
+/**
+ * View — open the file in a new tab (PDF viewer / image), never a download.
+ *
+ * BUG_461: the Documents step now reads the light summary list (no file bytes),
+ * so the file is streamed through the signed-link endpoint
+ * (…/documents/[docId]/file/link → …/file?token=&exp=) — a browser tab carries
+ * no per-tab Authorization header, exactly the BUG_425/472 pattern the HR
+ * tracker uses. The tab is opened SYNCHRONOUSLY inside the click (a pop-up
+ * blocker only trusts the gesture) and navigated once the link arrives. Falls
+ * back to an inline data URL when a row still carries one.
+ */
+function openDocument(employeeId: string, d: { id?: string; name?: string; fileUrl?: string | null }) {
   const url = String(d?.fileUrl || '');
-  if (!url) { toast('This document has no file attached', 'red'); return; }
-  if (!url.startsWith('data:')) {
-    const w = window.open(url, '_blank', 'noopener,noreferrer');
-    if (!w) toast('Your browser blocked the preview — allow pop-ups for this site', 'red');
-    return;
-  }
-  const blobUrl = dataUrlToBlobUrl(url);
-  if (!blobUrl) { toast('Could not open the file', 'red'); return; }
-  const a = document.createElement('a');
-  a.href = blobUrl;
-  a.target = '_blank';
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+  if (!d.id && !url) { toast('This document has no file attached', 'red'); return; }
+  const w = window.open('', '_blank');
+  if (!w) { toast('Your browser blocked the preview — allow pop-ups for this site', 'red'); return; }
+  w.opener = null;
+  (async () => {
+    try {
+      if (d.id) {
+        const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents/${encodeURIComponent(d.id)}/file/link`), {
+          headers: getAuthHeaders(), cache: 'no-store',
+        });
+        if (res.ok) {
+          const j = await res.json();
+          if (j?.url) { w.location.href = apiUrl(String(j.url)); return; }
+        }
+      }
+      if (url) {
+        const target = url.startsWith('data:') ? dataUrlToBlobUrl(url) : url;
+        if (target) { w.location.href = target; return; }
+      }
+      w.close();
+      toast('Could not open the file', 'red');
+    } catch {
+      w.close();
+      toast('Could not open the file', 'red');
+    }
+  })();
 }
 
 const SKELETON_STYLE = `@keyframes obw-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}`;
@@ -2203,7 +2366,7 @@ function DocumentSkeletonRow() {
 }
 
 function DocumentsFields({
-  employeeId, docs = [], loading = false, error = '', reload, retry, missing = [], errors = {}, salaryNotCreated = false, experienced = false,
+  employeeId, docs = [], loading = false, error = '', reload, retry, missing = [], errors = {}, salaryNotCreated = false, experienced = false, readOnly = false,
 }: {
   employeeId: string;
   docs?: DocumentRowLike[];
@@ -2215,6 +2378,8 @@ function DocumentsFields({
   errors?: Record<string, string>;
   salaryNotCreated?: boolean;
   experienced?: boolean;
+  /** Lifecycle `active` → View only, no upload / replace / remove (BUG_479). */
+  readOnly?: boolean;
 }) {
   const [uploading, setUploading] = useState<string | null>(null);
 
@@ -2230,13 +2395,9 @@ function DocumentsFields({
     docs.filter(d => d.category === slot.category && d.type === slot.type && d.status !== 'requested' && d.status !== 'archived') as DocRow[];
 
   const upload = async (file: File, slot: DocumentSlot) => {
-    if (file.size > 5 * 1024 * 1024) { toast('File too large — maximum 5MB', 'red'); return; }
-    // BUG_430 — instant client-side type feedback (server already whitelists
-    // pdf/jpeg/png; accept="" alone lets unrelated files through).
-    if (file.type && !/^image\/(png|jpe?g)$|^application\/pdf$/.test(file.type)) {
-      toast('Only PDF, JPG or PNG files are accepted', 'red');
-      return;
-    }
+    // BUG_430 — size + type (extension AND MIME) checked before anything is read.
+    const problem = uploadSizeError(file) || uploadTypeError(file);
+    if (problem) { toast(problem, 'red'); return; }
     const key = `${slot.category}/${slot.type}`;
     setUploading(key);
     try {
@@ -2281,11 +2442,17 @@ function DocumentsFields({
       <div className="info-b" style={{ marginBottom: 16 }}>
         <Icon name="upload" size={15} />
         <div>
-          Upload clear copies — PDF, JPG or PNG up to 5MB each. Every document marked <b>Required</b> must be uploaded before you can continue.
-          HR verifies every document before your profile is approved.
+          {readOnly
+            ? <>Read-only copy of the documents you submitted. HR verified every file before your profile was activated.</>
+            : (
+              <>
+                Upload clear copies — PDF, JPG or PNG up to 5MB each. Every document marked <b>Required</b> must be uploaded before you can continue.
+                HR verifies every document before your profile is approved. Replacing a file keeps the earlier version (v1, v2…) on record.
+              </>
+            )}
         </div>
       </div>
-      {/* BUG_458 — a failed fetch is shown with a Retry instead of an empty list */}
+      {/* BUG_461 — a failed fetch is shown with a Retry instead of an empty list */}
       {error && (
         <div className="warn" style={{ marginBottom: 16, alignItems: 'center' }}>
           <Icon name="alert" size={15} />
@@ -2341,6 +2508,7 @@ function DocumentsFields({
                   accept=".pdf,.jpg,.jpeg,.png"
                   style={{ display: 'none' }}
                   id={inputId}
+                  disabled={readOnly}
                   onChange={(e) => {
                     const f = (e.target as HTMLInputElement).files?.[0];
                     if (f) upload(f, slot);
@@ -2348,31 +2516,45 @@ function DocumentsFields({
                   }}
                 />
                 {mine.length > 0 ? (
-                  // Uploaded → file name + View / Replace / Remove only (BUG_460)
+                  // Uploaded → file name + View / Replace / Remove only (BUG_460).
+                  // BUG_479 — read-only after activation: View only.
                   mine.map((d) => (
                     <div className="obw-doc" key={d.id || `${key}-${d.name}`} style={{ marginBottom: 6 }}>
                       <span className="doc-ic"><Icon name="check" size={15} /></span>
                       <div className="doc-n">
-                        <b>{d.name || slot.label}</b>
+                        <b>
+                          {d.name || slot.label}
+                          {Number(d.versionNumber) > 1 ? <span className="doc-ver">v{Number(d.versionNumber)}</span> : null}
+                        </b>
                         <span>Uploaded {fmtDate(d.createdAt || d.uploadedAt)}</span>
                       </div>
                       <div className="row g8" style={{ flex: 'none', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                        <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11 }} onClick={() => openDocument(d)}>
+                        <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11 }} onClick={() => openDocument(employeeId, d)}>
                           <Icon name="eye" size={13} /> View
                         </button>
-                        <label
-                          className="obw-btn ghost"
-                          htmlFor={inputId}
-                          style={{ height: 28, padding: '0 8px', fontSize: 11, cursor: isUploading ? 'wait' : 'pointer', opacity: isUploading ? 0.6 : 1, pointerEvents: isUploading ? 'none' : undefined }}
-                        >
-                          <Icon name="upload" size={13} /> {isUploading ? 'Uploading…' : 'Replace'}
-                        </label>
-                        <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11, color: 'var(--red)' }} onClick={() => remove(String(d.id), String(d.name || slot.label))}>
-                          <Icon name="trash" size={13} /> Remove
-                        </button>
+                        {!readOnly && (
+                          <>
+                            <label
+                              className="obw-btn ghost"
+                              htmlFor={inputId}
+                              style={{ height: 28, padding: '0 8px', fontSize: 11, cursor: isUploading ? 'wait' : 'pointer', opacity: isUploading ? 0.6 : 1, pointerEvents: isUploading ? 'none' : undefined }}
+                            >
+                              <Icon name="upload" size={13} /> {isUploading ? 'Uploading…' : 'Replace'}
+                            </label>
+                            <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11, color: 'var(--red)' }} onClick={() => remove(String(d.id), String(d.name || slot.label))}>
+                              <Icon name="trash" size={13} /> Remove
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   ))
+                ) : readOnly ? (
+                  // Read-only and nothing uploaded → plain "not uploaded" row
+                  <div className="obw-upload" style={{ cursor: 'default', opacity: 0.7 }}>
+                    <span className="up-ic"><Icon name="file" size={15} /></span>
+                    <div><b>Not uploaded</b><span>{hint}</span></div>
+                  </div>
                 ) : (
                   <label
                     className="obw-upload"
