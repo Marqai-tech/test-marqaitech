@@ -348,7 +348,13 @@ export function pickSeries(rows: SeriesRow[], employmentType?: string | null): S
   if (byType) return byType
   const wildcard = rows.find(s => active(s) && seriesAppliesToAll(s.appliesTo))
   if (wildcard) return wildcard
-  return rows.find(s => /^default$/i.test(s.name || '')) || rows[0]
+  // BUG_436 — every type maps to a series or falls back to Default: an ACTIVE
+  // "Default" row first, then any other active row, and only when nothing is
+  // active at all the first row (so a deactivated Default never shadows a
+  // live series).
+  const namedDefault = rows.find(s => active(s) && /^default$/i.test(s.name || ''))
+  if (namedDefault) return namedDefault
+  return rows.find(active) || rows[0]
 }
 
 /** Compose the code string for a series + sequence + department code. */

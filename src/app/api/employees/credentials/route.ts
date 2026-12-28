@@ -174,24 +174,76 @@ async function sendCredentialsEmail(opts: {
  * credentials are created later via this route. New User accounts inherit that
  * role so first-class roles like 'recruiter' survive the two-step
  * Employees → Credentials flow (previously every new login was 'employee').
+ *
+ * BUG_550 — the Add Employee "Employee Role" is now a Company > Masters >
+ * Roles name (e.g. "HR Executive"). It is stored with the employee creation
+ * prefs (roleName) and resolved through resolveEmployeeRole() to the RBAC key
+ * that controls access (+ a UserRoleAssignment for the exact role). The old
+ * audit-regex fallback only captured `[a-z_]+` — "HR Executive" collapsed to
+ * "hr" — so it is kept only for roles stored as plain keys, with a permissive
+ * capture up to the first space / parenthesis.
  */
-async function resolveIntendedRole(db: Record<string, any>, employeeRowId: string, isManagement: boolean): Promise<string> {
+async function resolveIntendedRole(
+  db: Record<string, any>,
+  employeeRowId: string,
+  isManagement: boolean,
+  userAccountId?: string | null,
+  assignedBy?: string | null,
+  tenantIdHint?: string | null,
+): Promise<string> {
   if (isManagement) return 'ceo';
+  let roleName = '';
+  let fallbackKey = '';
   try {
+    const { loadEmployeeCreationPrefs, resolveEmployeeRole } = await import('@/lib/employee-creation-prefs');
+    const prefs = await loadEmployeeCreationPrefs(db as unknown as Parameters<typeof loadEmployeeCreationPrefs>[0], employeeRowId);
+    roleName = String((prefs as { roleName?: string | null } | null)?.roleName || '').trim();
+    if (roleName) {
+      const resolved = await resolveEmployeeRole(
+        db as unknown as Parameters<typeof resolveEmployeeRole>[0],
+        roleName,
+        tenantIdHint || null,
+        { assignUserId: userAccountId || null, assignedBy: assignedBy || null },
+      );
+      return resolved.key;
+    }
     const emp = await db.employee.findUnique({ where: { id: employeeRowId }, select: { employeeId: true } }).catch(() => null);
     if (!emp?.employeeId) return 'employee';
     const audit = await db.auditLog.findFirst({
       where: { action: 'EMPLOYEE_ROLE_SET', details: { contains: emp.employeeId } },
       orderBy: { createdAt: 'desc' },
     }).catch(() => null);
-    const m = audit?.details?.match(/intended role:\s*([a-z_]+)/i);
-    return m?.[1] || 'employee';
+    const m = audit?.details?.match(/intended role:\s*([a-z][a-z0-9_]*)/i);
+    fallbackKey = m?.[1] || 'employee';
   } catch {
-    return 'employee';
+    fallbackKey = 'employee';
   }
+  return fallbackKey || 'employee';
 }
 
 /** GET — list all employees with their login credential status */
+/** BUG_550 - UserRoleAssignment for the stored intended role (never throws). */
+async function assignIntendedRbacRole(
+  db: Record<string, any>,
+  employeeRowId: string,
+  userAccountId: string,
+  assignedBy: string,
+  tenantIdHint: string | null,
+): Promise<void> {
+  try {
+    const { loadEmployeeCreationPrefs, resolveEmployeeRole } = await import('@/lib/employee-creation-prefs');
+    const prefs = await loadEmployeeCreationPrefs(db as unknown as Parameters<typeof loadEmployeeCreationPrefs>[0], employeeRowId);
+    const roleName = String((prefs as { roleName?: string | null } | null)?.roleName || '').trim();
+    if (!roleName) return;
+    await resolveEmployeeRole(
+      db as unknown as Parameters<typeof resolveEmployeeRole>[0],
+      roleName,
+      tenantIdHint || null,
+      { assignUserId: userAccountId, assignedBy },
+    );
+  } catch { /* assignment is best-effort */ }
+}
+
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
@@ -737,11 +789,35 @@ export async function POST(request: Request) {
     for (const emp of batch) {
       const empName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.email || 'Employee';
       const empCode = emp.employeeId || '';
+      // BUG_500 — the account email and the recipient follow the "Send
+      // credentials to" choice saved by Add Employee (default personal): the
+      // personal address first for 'personal', the official (company) address
+      // first for 'company' — the same address the Add Employee invite used.
+      let credsLoginChoice: 'personal' | 'company' = 'personal';
+      try {
+        const { loadEmployeeCreationPrefs } = await import('@/lib/employee-creation-prefs');
+        const prefs = await loadEmployeeCreationPrefs(db as unknown as Parameters<typeof loadEmployeeCreationPrefs>[0], emp.id);
+        credsLoginChoice = (prefs as { loginEmailChoice?: string | null } | null)?.loginEmailChoice === 'company' ? 'company' : 'personal';
+      } catch { /* prefs optional */ }
+      const officialAddr = (emp.email || '').trim();
+      const personalAddr = (emp.personalEmail || '').trim();
       // Login resolves emails case-insensitively in places (Employee-table
       // fallback) but the direct User lookup is exact — store/compare lowercase
       // so the credentials we write here always match what login looks up.
-      const loginEmail = (emp.email || '').toLowerCase();
-      const emailTarget = (emp.email || emp.personalEmail || '').trim();
+      const loginEmail = (credsLoginChoice === 'company'
+        ? (officialAddr || personalAddr)
+        : (personalAddr || officialAddr)).toLowerCase();
+      const emailTarget = loginEmail;
+      // An older account created under the other address (official-first flow)
+      // must be reused, never duplicated: link it before the update path.
+      if (!emp.userId) {
+        for (const alt of [officialAddr, personalAddr]) {
+          const altLower = (alt || '').toLowerCase();
+          if (!altLower) continue;
+          const found = await db.user.findUnique({ where: { email: altLower }, select: { id: true } }).catch(() => null);
+          if (found?.id) { emp.userId = found.id; break; }
+        }
+      }
       try {
         const pwd = password || (loginSecurity ? generatePolicyPassword(loginSecurity) : generateRandomPassword());
         const hashedPwd = await hashPasswordFast(pwd);
@@ -763,11 +839,36 @@ export async function POST(request: Request) {
           // The tenant write is now checked and retried by email before we
           // declare failure; platform mirrors stay best-effort.
           try {
-            await db.user.update({
-              where: { id: emp.userId },
-              data: { password: hashedPwd, status: 'active' },
-            });
+            // BUG_500/534 — the account must live under the address this email
+            // names as the username (the "Send credentials to" choice): when an
+            // older account was created under the other address, re-point it
+            // first (unique on User.email — falls back to the password-only
+            // update when the address is taken by another account).
+            const acct = await db.user.findUnique({ where: { id: emp.userId }, select: { email: true } }).catch(() => null);
+            const rePoint = !!loginEmail && !!acct && String(acct.email || '').toLowerCase() !== loginEmail;
+            if (rePoint) {
+              const taken = await db.user.findFirst({ where: { email: loginEmail, id: { not: emp.userId } }, select: { id: true } }).catch(() => null);
+              if (taken) {
+                // The other address already belongs to a different account —
+                // that account IS this joiner's login: switch to it.
+                emp.userId = taken.id;
+                targetUserId = taken.id;
+              }
+            }
+            try {
+              await db.user.update({
+                where: { id: emp.userId },
+                data: { password: hashedPwd, status: 'active', ...(rePoint ? { email: loginEmail } : {}) },
+              });
+            } catch (rePointErr) {
+              await db.user.update({
+                where: { id: emp.userId },
+                data: { password: hashedPwd, status: 'active' },
+              });
+              console.warn('[Credentials POST] account email re-point skipped (unique address in use):', rePointErr instanceof Error ? rePointErr.message : rePointErr);
+            }
             tenantWritten = true;
+            targetUserId = emp.userId;
           } catch (tenantUpdErr) {
             console.warn(
               `[Credentials POST] tenant user update by id failed for ${empCode || emp.id} — retrying by email:`,
@@ -860,13 +961,16 @@ export async function POST(request: Request) {
               // Task 129 — Management designees default to the CEO role.
               // 2026-12 — otherwise inherit the intended role from the
               // Employees POST audit entry (recruiter, finance_admin, …).
-              role: await resolveIntendedRole(db, emp.id, (emp as { isManagement?: boolean }).isManagement === true),
+              role: await resolveIntendedRole(db, emp.id, (emp as { isManagement?: boolean }).isManagement === true, null, String(decoded.userId || ''), rulesTenantId),
               tenantId: userTenantId,
               status: 'active',
             },
           });
           tenantWritten = true;
           targetUserId = newUser.id;
+          // BUG_550 - RBAC assignment for the intended role (so the Tenant
+          // Management -> RBAC matrices apply to this account). Best-effort.
+          await assignIntendedRbacRole(db, emp.id, newUser.id, String(decoded.userId || ''), rulesTenantId);
           // Link employee to user AND mark credentials as 'invited'
           await db.employee.update({
             where: { id: emp.id },
@@ -1228,6 +1332,8 @@ export async function PUT(request: Request) {
 
     const body = await request.json();
     const { employeeId, email, password, action } = body;
+    // BUG_550 - tenant for the intended-role resolution below
+    const rulesTenantId: string | null = ((decoded as any).tenantId as string) || null;
 
     // ─── Employee Module rules (Login & Security — DB-backed) ───
     // Password resets through PUT follow the same Login & Security policy
@@ -1347,7 +1453,7 @@ export async function PUT(request: Request) {
             // Task 129 — Management designees default to the CEO role.
             // 2026-12 — otherwise inherit the intended role from the
             // Employees POST audit entry (recruiter, finance_admin, …).
-            role: await resolveIntendedRole(db, employeeId, (employee as { isManagement?: boolean }).isManagement === true),
+            role: await resolveIntendedRole(db, employeeId, (employee as { isManagement?: boolean }).isManagement === true, null, String(decoded.userId || ''), rulesTenantId),
             tenantId: userTenantId,
             status: 'active',
           },
@@ -1356,6 +1462,8 @@ export async function PUT(request: Request) {
           where: { id: employeeId },
           data: { userId: newUser.id },
         });
+        // BUG_550 - RBAC assignment for the intended role (best-effort).
+        await assignIntendedRbacRole(db, employeeId, newUser.id, String(decoded.userId || ''), rulesTenantId);
       }
 
       // ─── BUG_534: audit the password reset ───

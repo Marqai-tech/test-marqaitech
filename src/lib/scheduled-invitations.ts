@@ -58,8 +58,16 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
   // sections come from the tenant settings instead of nulls. Loaded once per
   // sweep — this DB is a single tenant's database. Defaults keep the previous
   // behaviour when the settings cannot be read.
-  const tenantRow = await (db as any).tenant.findFirst({ select: { id: true, name: true } }).catch(() => null);
+  const tenantRow = await (db as any).tenant.findFirst({ select: { id: true, name: true, slug: true } }).catch(() => null);
   const tenantName: string = tenantRow?.name || '3Boxes HRMS';
+  // BUG_501 — real, absolute links: the email is opened outside the app, so a
+  // relative "/login" (both env vars unset) is a dead link. Same resolver the
+  // notification centre uses (env → tenant subdomain fallback).
+  let appOrigin = '';
+  try {
+    const { resolveBaseUrl } = await import('@/lib/notification-center');
+    appOrigin = resolveBaseUrl(undefined, tenantRow?.slug || undefined).replace(/\/$/, '');
+  } catch { appOrigin = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').replace(/\/$/, ''); }
   let usernameFormat = 'Employee Code'; // DEFAULT_LOGIN_CREDENTIALS.usernameFormat
   let loginCredTempValidity: string | null = null;
   let inviteSections: string[] | null = null;
@@ -106,7 +114,7 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
         }
       } catch { /* non-fatal */ }
 
-      const origin = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '';
+      const origin = appOrigin;
       const loginUrl = `${origin || ''}/login`;
       const onboardingLink = `${origin || ''}/onboarding-portal?token=${inv.token}`;
       // BUG_501 — honest validity: the invitation's own remaining validity; the
@@ -130,53 +138,106 @@ export async function processScheduledInvitations(db: PrismaClient | any): Promi
       });
       const subject = INVITATION_EMAIL_SUBJECT(tenantName);
 
+      // BUG_483 — same provider chain as every other invite path
+      // (sendInvitationEmail: Resend → tenant SMTP fallback, Resend sandbox
+      // "success" counted as a failure). The old inline fallback passed an
+      // EMPTY tenant id, so the tenant's own SMTP could never be loaded.
       let emailSent = false;
       let emailError: string | undefined;
       try {
-        const { sendEmail } = await import('@/lib/email');
-        const r = await sendEmail({ to, subject, html });
-        // Honesty fix: Resend-sandbox "success" only reaches the Resend account
-        // owner — the joiner never gets the mail. Count it as failed.
-        const sandboxFallback = Boolean(r.usedFallbackFrom);
-        emailSent = r.success && !sandboxFallback;
-        if (!r.success) emailError = r.error || 'Email service failed to deliver';
-        else if (sandboxFallback) emailError = r.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
+        const { sendInvitationEmail } = await import('@/lib/invitation-sender');
+        const delivery = await sendInvitationEmail(
+          db as unknown as Parameters<typeof sendInvitationEmail>[0],
+          tenantRow?.id || '',
+          { to, subject, html },
+        );
+        emailSent = delivery.emailSent;
+        emailError = delivery.emailError;
       } catch (e: any) {
         emailError = e?.message || 'Email send threw';
       }
-      if (!emailSent) {
-        try {
-          const { sendTenantEmail } = await import('@/lib/notification-channels');
-          const alt = await sendTenantEmail(db, '', { to, subject, html });
-          const altSandbox = Boolean(alt.usedFallbackFrom);
-          emailSent = alt.success && !altSandbox;
-          if (!alt.success) emailError = alt.error || emailError;
-          else if (altSandbox) emailError = alt.sandboxWarning || emailError;
-        } catch { /* keep primary error */ }
-      }
 
-      // Mark sent + wipe the encrypted password (send-once semantics).
+      // BUG_483 / BUG_400 — the invitation row, the employee's credentials
+      // status, the audit row and the HR alert all follow the REAL delivery
+      // result (same contract as dispatchEmployeeInvitation): a delivered email
+      // is 'sent' / 'invited' / EMPLOYEE_INVITATION_SENT; a failed one is
+      // 'failed' / 'invite_failed' / EMPLOYEE_INVITATION_FAILED + an in-app
+      // alert, so New Joiners never shows "Sent" for a mail that never went
+      // out. The encrypted password is wiped either way (send-once semantics;
+      // HR re-invites from New Joiners to issue a new one).
       await (db as any).employeeInvitation.update({
         where: { id: inv.id },
         data: {
-          status: 'sent',
-          sentAt: new Date(),
+          status: emailSent ? 'sent' : 'failed',
+          sentAt: emailSent ? new Date() : null,
           deliveryStatus: emailSent ? 'delivered' : 'failed',
           deliveryError: emailSent ? null : (emailError || 'Email delivery failed'),
           scheduledPwdEnc: null,
         },
-      });
-
-      // Audit (best effort)
-      await (db as any).auditLog.create({
-        data: {
-          userId: inv.sentById || 'system',
-          action: 'EMPLOYEE_INVITATION_SENT',
-          module: 'employees',
-          details: `Scheduled invitation sent to ${to} (was scheduled for ${new Date(inv.scheduledFor).toISOString()})${emailSent ? '' : ` — delivery failed: ${emailError}`}`,
-          targetEmployeeId: emp?.id || undefined,
-        },
       }).catch(() => null);
+      try {
+        const empName = `${emp?.firstName || ''} ${emp?.lastName || ''}`.trim() || to;
+        if (emailSent) {
+          await (db as any).employee.update({
+            where: { id: emp.id },
+            data: { credentialsStatus: 'invited', credentialsInvitedAt: new Date() },
+          }).catch(() => null);
+        } else {
+          const prev = await (db as any).employee.findUnique({ where: { id: emp.id }, select: { credentialsStatus: true } }).catch(() => null);
+          await (db as any).employee.update({
+            where: { id: emp.id },
+            data: { credentialsStatus: 'invite_failed' },
+          }).catch(() => null);
+          try {
+            if (tenantRow?.id) {
+              const { createNotification } = await import('@/lib/notifications');
+              const hrUsers = await (db as any).user.findMany({
+                where: { role: { in: ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin', 'company_hr_admin'] }, status: 'active' },
+                select: { id: true },
+                take: 50,
+              });
+              for (const hrUser of hrUsers) {
+                await createNotification({
+                  tenantId: String(tenantRow.id),
+                  userId: hrUser.id,
+                  title: 'Scheduled invitation email failed',
+                  message: `The scheduled invitation email to ${empName} (${to}) could NOT be delivered${emailError ? `: ${emailError}` : ''}. Fix the sending domain / tenant SMTP, then use Resend on New Joiners & Invites.`,
+                  type: 'error',
+                  category: 'alert',
+                  link: '/employees/joiners',
+                });
+              }
+            }
+          } catch { /* alert is best-effort */ }
+          await (db as any).auditLog.create({
+            data: {
+              userId: inv.sentById || 'system',
+              action: 'EMPLOYEE_INVITATION_FAILED',
+              module: 'employees',
+              details: `Scheduled invitation to ${to} (was scheduled for ${new Date(inv.scheduledFor).toISOString()}) FAILED${emailError ? `: ${emailError}` : ''}`,
+              targetEmployeeId: emp?.id || undefined,
+              fieldName: 'credentialsStatus',
+              oldValue: prev?.credentialsStatus || null,
+              newValue: 'invite_failed',
+              reason: emailError || 'Email delivery failed',
+            },
+          }).catch(() => null);
+        }
+      } catch { /* non-fatal bookkeeping */ }
+
+      // Audit (best effort) — the SENT row only on a real delivery; the
+      // FAILED row above already covers the other outcome.
+      if (emailSent) {
+        await (db as any).auditLog.create({
+          data: {
+            userId: inv.sentById || 'system',
+            action: 'EMPLOYEE_INVITATION_SENT',
+            module: 'employees',
+            details: `Scheduled invitation sent to ${to} (was scheduled for ${new Date(inv.scheduledFor).toISOString()})`,
+            targetEmployeeId: emp?.id || undefined,
+          },
+        }).catch(() => null);
+      }
 
       if (emailSent) result.sent += 1;
       else { result.failed += 1; result.errors.push(`${to}: ${emailError}`); }
