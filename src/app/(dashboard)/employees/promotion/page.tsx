@@ -254,6 +254,12 @@ export default function PromotionPage() {
     }
   }, []);
 
+  // Proposed role — the user's explicit choice for THIS employee, else the
+  // level-based suggestion (derive-during-render; no sync setState in effects).
+  // Declared before fetchDetail so the callback's setRoleChoice reference is
+  // not a use-before-declaration (eslint react-hooks).
+  const [roleChoice, setRoleChoice] = useState<{ emp: string; role: string } | null>(null);
+
   const fetchDetail = useCallback(async (id: string) => {
     setEmpLoading(true);
     try {
@@ -378,9 +384,6 @@ export default function PromotionPage() {
   );
   const suggestedRole = useMemo(() => higherDesignations[0]?.title || '', [higherDesignations]);
 
-  // Proposed role — the user's explicit choice for THIS employee, else the
-  // level-based suggestion (derive-during-render; no sync setState in effects).
-  const [roleChoice, setRoleChoice] = useState<{ emp: string; role: string } | null>(null);
   const effectiveRole = roleChoice && roleChoice.emp === activeEmpId ? roleChoice.role : suggestedRole;
 
   const roleOptions = useMemo(() => {
