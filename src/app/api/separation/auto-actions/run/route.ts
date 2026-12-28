@@ -1,0 +1,410 @@
+/**
+ * Exit Auto-actions runner — Notice Period Tracker (BUG_541)
+ *
+ *   POST|GET /api/separation/auto-actions/run[?secret=<CRON_SECRET>]
+ *
+ *   Admin JWT   → runs for the caller's tenant only (triggered by the tracker)
+ *   CRON secret → sweeps every active tenant (daily cron / manual trigger)
+ *
+ * For every approved resignation the tenant's auto-actions (Setting
+ * employee/exit_auto_actions, merged with the per-exit override on the row) are
+ * applied, each once and logged on the row (Resignation.autoRun JSONB):
+ *
+ *   1. remindOwners    — notify the configured step owners when a clearance
+ *                        step is due within N days (default 2) or overdue
+ *   2. itRevocation     — on the last working day: notify IT/HR and deactivate
+ *                        the login (Login Credentials > disable on LWD)
+ *   3. startFnf        — once every clearance step is done, create the pending
+ *                        Full & Final settlement record
+ *   4. raiseBackfill   — once the exit is approved, raise a Replacement
+ *                        requisition in Recruitment for the same position
+ */
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, getPlatformDb, getDbForTenantById } from '@/lib/tenant-db';
+import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { createNotification } from '@/lib/notifications';
+import { getEmpModuleRules } from '@/lib/employee-module-rules';
+import {
+  clearanceStatusOf,
+  effectiveExitAutoActions,
+  matchStepOwnerUsers,
+  normalizeExitAutoActions,
+  parseExitAutoRunLog,
+  parseExitChecklist,
+  parseJsonObject,
+  addUtcDays,
+  EXIT_AUTO_ACTIONS_KEY,
+  EXIT_AUTO_ACTIONS_DEFAULT,
+  RESIGNATION_SYNC_STATEMENTS,
+} from '@/lib/notice-period';
+import type { ExitAutoActions, ExitAutoRunLog, ExitChecklistStep } from '@/lib/notice-period';
+
+const CRON_SECRET = process.env.CRON_SECRET || '3boxes-hrms-cron-2026';
+const RUN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
+const DAY_MS = 86400000;
+
+function cors() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  };
+}
+
+export async function OPTIONS() { return NextResponse.json({}, { headers: cors() }); }
+
+function utcDay(d: Date): number {
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function todayUtc(): Date {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+}
+
+function fmtDay(v: string | Date | null | undefined): string {
+  if (!v) return '—';
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
+interface ExitRow {
+  id: string;
+  employeeId: string;
+  employeeName: string | null;
+  employeeCode: string | null;
+  designation: string | null;
+  department: string | null;
+  status: string;
+  resignationDate: string | null;
+  lastWorkingDate: string | null;
+  exitChecklist: unknown;
+  autoActions: unknown;
+  autoRun: unknown;
+  reportingManagerId: string | null;
+  employeeUserId: string | null;
+  companyId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+  designationId: string | null;
+  employeeType: string | null;
+  desigTitle: string | null;
+}
+
+interface OwnerRow {
+  employeeId: string;
+  userId: string | null;
+  role: string | null;
+  designation: string | null;
+  department: string | null;
+}
+
+async function readTenantDefaults(db: any, tenantId: string | null): Promise<ExitAutoActions> {
+  if (!tenantId) return { ...EXIT_AUTO_ACTIONS_DEFAULT };
+  try {
+    const row = await db.setting.findFirst({ where: { category: 'employee', key: EXIT_AUTO_ACTIONS_KEY, tenantId } });
+    if (!row) return { ...EXIT_AUTO_ACTIONS_DEFAULT };
+    return normalizeExitAutoActions(JSON.parse(row.value));
+  } catch {
+    return { ...EXIT_AUTO_ACTIONS_DEFAULT };
+  }
+}
+
+async function generateRequisitionId(db: any): Promise<string> {
+  try {
+    const lastReq = await db.requisition.findFirst({ orderBy: { createdAt: 'desc' }, select: { requisitionId: true } });
+    let nextNum = 1;
+    if (lastReq?.requisitionId) {
+      const match = String(lastReq.requisitionId).match(/REQ-(\d+)/);
+      if (match) nextNum = parseInt(match[1], 10) + 1;
+    }
+    return `REQ-${nextNum.toString().padStart(4, '0')}`;
+  } catch {
+    return `REQ-${Date.now().toString().slice(-6)}`;
+  }
+}
+
+/** Employment-type label used by Requisition.employmentType. */
+function requisitionEmploymentType(employeeType: string | null): string {
+  const v = String(employeeType || '').toLowerCase().replace(/[\s_-]+/g, '-');
+  if (['full-time', 'part-time', 'contract', 'internship'].includes(v)) return v;
+  if (v === 'full_time' || v === 'permanent') return 'full-time';
+  if (v === 'part_time') return 'part-time';
+  if (v === 'intern' || v === 'internship') return 'internship';
+  if (v === 'contract' || v === 'consultant') return 'contract';
+  return 'full-time';
+}
+
+/**
+ * BUG_541 (4) — raise a backfill (Replacement) requisition in Recruitment for
+ * the exiting employee's position. Returns the requisition id, or null when the
+ * employee has no company/department (the requisition needs both) or one
+ * already exists for this employee.
+ */
+async function raiseBackfill(db: any, row: ExitRow): Promise<string | null> {
+  const existing = (await db.$queryRawUnsafe(
+    `SELECT "id" FROM "Requisition" WHERE "replacementEmployeeId"=$1 LIMIT 1`,
+    row.employeeId,
+  ).catch(() => []) as Array<{ id: string }>);
+  if (existing.length) return existing[0].id;
+  if (!row.companyId || !row.departmentId) return null;
+  try {
+    for (const sql of [
+      `ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "positionTitle" TEXT`,
+      `ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`,
+    ]) {
+      try { await db.$executeRawUnsafe(sql); } catch { /* exists */ }
+    }
+    const id = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const requisitionId = await generateRequisitionId(db);
+    const lwd = row.lastWorkingDate ? new Date(row.lastWorkingDate) : null;
+    const expectedJoining = lwd && !isNaN(lwd.getTime()) ? addUtcDays(lwd, 30) : null;
+    const managerUser = row.reportingManagerId
+      ? ((await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, row.reportingManagerId).catch(() => []) as Array<{ userId: string | null }>))[0]?.userId || null
+      : null;
+    const title = row.desigTitle || row.designation || 'Backfill position';
+    await db.$executeRawUnsafe(
+      `INSERT INTO "Requisition" ("id","requisitionId","companyId","branchId","departmentId","designationId","hiringManagerId",
+         "positionType","replacementEmployeeId","numberOfOpenings","employmentType","priority","expectedJoiningDate",
+         "approvalStatus","status","positionTitle","reason","createdAt","updatedAt")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'replacement',$8,1,$9,'high',$10,'pending','open',$11,$12,NOW(),NOW())`,
+      id, requisitionId, row.companyId, row.branchId || null, row.departmentId, row.designationId || null, managerUser,
+      row.employeeId, requisitionEmploymentType(row.employeeType),
+      expectedJoining ? expectedJoining.toISOString() : null,
+      title,
+      `Backfill for ${row.employeeName || row.employeeCode || row.employeeId} — resignation approved, LWD ${fmtDay(row.lastWorkingDate)}`,
+    );
+    try {
+      await db.auditLog.create({ data: { userId: null, action: 'AUTO_BACKFILL_REQUISITION', module: 'requisitions', details: `Raised backfill requisition ${requisitionId} for ${row.employeeCode || row.employeeId} (resignation ${row.id})` } });
+    } catch { /* non-critical */ }
+    return id;
+  } catch (err) {
+    console.warn('[ExitAutoActions] backfill failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/** BUG_541 (2) — IT access revocation on the last working day. */
+async function revokeItAccess(db: any, tenantId: string, row: ExitRow, notify: (uid: string, title: string, message: string, type: 'info' | 'warning' | 'error') => Promise<void>, disableOnLwd: boolean, itUsers: string[]): Promise<void> {
+  const name = row.employeeName || row.employeeCode || row.employeeId;
+  const hrUsers = (await db.user.findMany({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'admin'] }, status: 'active' }, select: { id: true }, take: 10 }).catch(() => []) as Array<{ id: string }>).map((u) => u.id);
+  const recipients = new Set<string>([...itUsers, ...hrUsers]);
+  if (row.employeeUserId) recipients.add(row.employeeUserId);
+  for (const uid of recipients) {
+    await notify(uid, 'IT access revocation due — last working day', `${name}${row.employeeCode ? ` (${row.employeeCode})` : ''} is on the last working day today (${fmtDay(row.lastWorkingDate)}). Disable email, system and asset access per the exit checklist.`, 'warning');
+  }
+  let deactivated = false;
+  if (disableOnLwd && row.employeeUserId) {
+    try {
+      await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId);
+      deactivated = true;
+    } catch { /* non-critical */ }
+  }
+  try {
+    await db.auditLog.create({ data: { userId: null, action: 'EXIT_IT_ACCESS_REVOKED', module: 'employees', details: JSON.stringify({ resignationId: row.id, employeeId: row.employeeId, lastWorkingDate: row.lastWorkingDate, loginDeactivated: deactivated }) } });
+  } catch { /* non-critical */ }
+}
+
+/** BUG_541 (3) — start F&F once every clearance step is done. */
+async function startFnf(db: any, tenantId: string, row: ExitRow, notify: (uid: string, title: string, message: string, type: 'info' | 'warning' | 'error') => Promise<void>): Promise<string | null> {
+  try {
+    const existing = await db.fNFCalculation.findFirst({ where: { employeeId: row.employeeId }, select: { id: true } });
+    if (existing) return existing.id;
+    const created = await db.fNFCalculation.create({
+      data: {
+        employeeId: row.employeeId,
+        status: 'pending',
+        remarks: 'Auto-started by exit auto-actions — every clearance step is done',
+        lwdDate: row.lastWorkingDate ? new Date(row.lastWorkingDate) : null,
+        clearanceCleared: true,
+      },
+    });
+    const payrollUsers = (await db.user.findMany({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'admin', 'finance_admin'] }, status: 'active' }, select: { id: true }, take: 10 }).catch(() => []) as Array<{ id: string }>).map((u) => u.id);
+    for (const uid of payrollUsers) {
+      await notify(uid, 'F&F started — clearance complete', `${row.employeeName || row.employeeCode || row.employeeId}: all clearance steps are done. A pending Full & Final settlement was created (${created.id}).`, 'info');
+    }
+    return created.id;
+  } catch (err) {
+    console.warn('[ExitAutoActions] F&F start failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+async function sweepTenant(db: any, tenantId: string): Promise<Record<string, number>> {
+  const counts = { scanned: 0, remindersSent: 0, itRevoked: 0, fnfStarted: 0, backfillsRaised: 0, logsUpdated: 0 };
+  for (const sql of RESIGNATION_SYNC_STATEMENTS) {
+    try { await db.$executeRawUnsafe(sql); } catch { /* exists */ }
+  }
+  const defaults = await readTenantDefaults(db, tenantId);
+  const rows = (await db.$queryRawUnsafe(
+    `SELECT r."id", r."employeeId", r."employeeName", r."employeeCode", r."designation", r."department", r."status",
+            r."resignationDate", r."lastWorkingDate", r."exitChecklist", r."autoActions", r."autoRun",
+            e."reportingManagerId", e."userId" AS "employeeUserId", e."companyId", e."branchId", e."departmentId",
+            e."designationId", e."employeeType", des."title" AS "desigTitle"
+       FROM "Resignation" r
+       LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+       LEFT JOIN "Designation" des ON des."id" = e."designationId"
+      WHERE r."status" IN ('approved','notice_period')
+      ORDER BY r."createdAt" ASC
+      LIMIT 300`,
+  ).catch(() => []) as ExitRow[]);
+
+  const today = todayUtc().getTime();
+  let loginRules: { disableOnLwd: boolean } = { disableOnLwd: true };
+  try {
+    loginRules = (await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], tenantId)).loginCredentials as unknown as { disableOnLwd: boolean };
+  } catch { /* defaults */ }
+
+  // Owner candidates — linked users with designation / department (tenant-scoped).
+  const ownerRows = (await db.$queryRawUnsafe(
+    `SELECT e."id" AS "employeeId", e."userId", u."role", des."title" AS "designation", d."name" AS "department"
+       FROM "Employee" e
+       LEFT JOIN "User" u ON u."id" = e."userId"
+       LEFT JOIN "Designation" des ON des."id" = e."designationId"
+       LEFT JOIN "Department" d ON d."id" = e."departmentId"
+      WHERE e."userId" IS NOT NULL AND e."userId" <> ''
+        AND ($1::text IS NULL OR u."tenantId" = $1::text)
+      LIMIT 600`,
+    tenantId || null,
+  ).catch(() => []) as OwnerRow[]);
+  const itUsers = matchStepOwnerUsers('IT Admin', ownerRows.map((r) => ({
+    userId: String(r.userId || ''), role: r.role, designation: r.designation, department: r.department,
+  })));
+
+  const notify = async (uid: string, title: string, message: string, type: 'info' | 'warning' | 'error') => {
+    if (!uid || !tenantId) return;
+    await createNotification({ tenantId, userId: uid, title, message, type, category: 'workflow', link: '/employees/notice-period' }).catch(() => null);
+  };
+
+  for (const row of rows) {
+    counts.scanned++;
+    const effective = effectiveExitAutoActions(defaults, parseJsonObject(row.autoActions));
+    const log: ExitAutoRunLog = parseExitAutoRunLog(row.autoRun);
+    let logChanged = false;
+    const name = row.employeeName || row.employeeCode || row.employeeId;
+
+    // (4) backfill requisition in Recruitment
+    if (effective.raiseBackfill && !log.backfillRequisitionId) {
+      const reqId = await raiseBackfill(db, row);
+      if (reqId) {
+        log.backfillRequisitionId = reqId;
+        log.backfillRaisedAt = new Date().toISOString();
+        logChanged = true;
+        counts.backfillsRaised++;
+      }
+    }
+
+    // (2) IT access revocation on the last working day
+    if (effective.itRevocation && !log.itRevokedAt && row.lastWorkingDate) {
+      const lwdDay = utcDay(new Date(row.lastWorkingDate));
+      if (!isNaN(lwdDay) && lwdDay <= today) {
+        await revokeItAccess(db, tenantId, row, notify, loginRules.disableOnLwd !== false, itUsers);
+        log.itRevokedAt = new Date().toISOString();
+        logChanged = true;
+        counts.itRevoked++;
+      }
+    }
+
+    // (3) F&F once every clearance step is done
+    const steps: ExitChecklistStep[] = parseExitChecklist(row.exitChecklist);
+    if (effective.startFnf && !log.fnfStartedAt && steps.length > 0 && clearanceStatusOf(steps) === 'completed') {
+      const fnfId = await startFnf(db, tenantId, row, notify);
+      if (fnfId) {
+        log.fnfStartedAt = new Date().toISOString();
+        logChanged = true;
+        counts.fnfStarted++;
+      }
+    }
+
+    // (1) remind step owners before the due date (and once when overdue)
+    if (effective.remindOwners && steps.length > 0 && row.status === 'approved') {
+      const windowEnd = today + Math.max(0, effective.remindBeforeDays) * DAY_MS;
+      const reminded = { ...(log.remindedSteps || {}) };
+      for (const step of steps) {
+        if (step.done || !step.dueDate || reminded[step.item]) continue;
+        const dueDay = utcDay(new Date(step.dueDate));
+        if (isNaN(dueDay) || dueDay > windowEnd) continue;
+        const daysLeft = Math.round((dueDay - today) / DAY_MS);
+        const overdue = daysLeft < 0;
+        const recipients = new Set<string>();
+        if (step.owner) {
+          for (const uid of matchStepOwnerUsers(step.owner, ownerRows.map((r) => ({
+            userId: String(r.userId || ''),
+            role: r.role,
+            designation: r.designation,
+            department: r.department,
+            isReportingManager: Boolean(row.reportingManagerId && r.employeeId === row.reportingManagerId),
+            isSelf: r.employeeId === row.employeeId,
+          })))) recipients.add(uid);
+        }
+        try {
+          const hrUsers = (await db.user.findMany({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin'] }, status: 'active' }, select: { id: true }, take: 5 }).catch(() => []) as Array<{ id: string }>).map((u) => u.id);
+          for (const uid of hrUsers) recipients.add(uid);
+        } catch { /* non-critical */ }
+        for (const uid of recipients) {
+          await notify(
+            uid,
+            overdue ? `Overdue clearance step — ${name}` : `Clearance step due ${daysLeft === 0 ? 'today' : `in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`} — ${name}`,
+            `"${step.item}"${step.owner ? ` (owner: ${step.owner})` : ''} for ${name}${row.employeeCode ? ` (${row.employeeCode})` : ''} is due ${fmtDay(step.dueDate)}. Mark it done in the Notice Period Tracker.`,
+            overdue ? 'error' : 'warning',
+          );
+          counts.remindersSent++;
+        }
+        reminded[step.item] = new Date().toISOString();
+        log.remindedSteps = reminded;
+        logChanged = true;
+      }
+    }
+
+    if (logChanged) {
+      await db.$executeRawUnsafe(`UPDATE "Resignation" SET "autoRun"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`, JSON.stringify(log), row.id).catch(() => null);
+      counts.logsUpdated++;
+    }
+  }
+  return counts;
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const searchParams = new URL(request.url).searchParams;
+    const bearer = request.headers.get('authorization');
+    const bearerToken = bearer?.startsWith('Bearer ') ? bearer.slice(7).trim() : null;
+    const isCron = (searchParams.get('secret') === CRON_SECRET && Boolean(CRON_SECRET)) || bearerToken === CRON_SECRET;
+
+    if (!isCron) {
+      // Admin/manager JWT — single tenant
+      const token = getTokenFromHeaders(request);
+      const decoded = token ? await verifyToken(token) : null;
+      if (!decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: cors() });
+      if (!RUN_ROLES.includes(String(decoded.role || ''))) {
+        return NextResponse.json({ error: 'Only HR, admin or a manager can run the exit auto-actions.' }, { status: 403, headers: cors() });
+      }
+      const db = await getDb(request);
+      const counts = await sweepTenant(db, (decoded.tenantId as string) || null);
+      return NextResponse.json({ success: true, mode: 'tenant', ...counts, ranAt: new Date().toISOString() }, { headers: cors() });
+    }
+
+    // CRON secret — every active tenant (same pattern as the other sweeps)
+    const platformDb = getPlatformDb();
+    const tenants = await platformDb.tenant.findMany({ where: { status: 'active' }, select: { id: true } });
+    const results: Array<{ tenantId: string; ok: boolean; counts?: Record<string, number>; error?: string }> = [];
+    for (const tenant of tenants) {
+      try {
+        const db = await getDbForTenantById(tenant.id);
+        const counts = await sweepTenant(db, tenant.id);
+        results.push({ tenantId: tenant.id, ok: true, counts });
+      } catch (e) {
+        results.push({ tenantId: tenant.id, ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    return NextResponse.json({ success: results.every((r) => r.ok), mode: 'all-tenants', results, ranAt: new Date().toISOString() }, { headers: cors() });
+  } catch (error) {
+    console.error('[ExitAutoActions] run failed:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: cors() });
+  }
+}
+
+export async function GET(request: NextRequest) {
+  return POST(request);
+}
