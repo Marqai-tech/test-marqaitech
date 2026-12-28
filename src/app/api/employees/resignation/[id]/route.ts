@@ -176,7 +176,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     // BUG_544 — notice-period start policy (per tenant, Auto-actions card)
     const exitAuto: ExitAutoActions = normalizeExitAutoActions(
-      await loadEmployeeSetting<Partial<ExitAutoActions>>(db as Record<string, unknown>, request, EXIT_AUTO_ACTIONS_KEY, { ...EXIT_AUTO_ACTIONS_DEFAULT }).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT })),
+      await loadEmployeeSetting<Partial<ExitAutoActions>>(db as unknown as Record<string, unknown>, request, EXIT_AUTO_ACTIONS_KEY, { ...EXIT_AUTO_ACTIONS_DEFAULT }).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT })),
     );
 
     const history = Array.isArray(resignation.approvalHistory)

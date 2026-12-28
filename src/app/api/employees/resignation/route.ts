@@ -101,7 +101,7 @@ export async function GET(request: Request) {
     const buyoutAllowed = pnSection ? pnSection.buyout !== false : true;
     const earlyReleaseAllowed = pnSection ? pnSection.earlyRelease !== false : true;
     // BUG_544 — notice-period start policy (per tenant, see Auto-actions card)
-    const exitAuto = await loadExitAutoActions(db as Record<string, unknown>, request).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT }));
+    const exitAuto = await loadExitAutoActions(db as unknown as Record<string, unknown>, request).catch(() => ({ ...EXIT_AUTO_ACTIONS_DEFAULT }));
 
     const { searchParams } = new URL(request.url);
     // BUG_540 — the Notice Period Tracker asks for tracker=1: only complete

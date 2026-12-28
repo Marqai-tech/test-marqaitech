@@ -67,7 +67,7 @@ function asChecklist(raw: unknown): ChecklistItem[] {
     .map((e) => {
       const step: ChecklistItem = { item: e.item, done: Boolean(e.done) };
       for (const key of ['owner', 'when', 'dueDate', 'completedAt', 'completedBy'] as const) {
-        const v = (e as Record<string, unknown>)[key];
+        const v = (e as unknown as Record<string, unknown>)[key];
         if (typeof v === 'string' && v) step[key] = v;
       }
       return step;

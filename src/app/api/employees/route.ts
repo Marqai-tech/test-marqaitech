@@ -2457,11 +2457,18 @@ export async function POST(request: Request) {
           // Tenant Management → RBAC matrices apply to this account). Best-effort.
           if (userAccount && roleResolution.roleId) {
             try {
-              await db.userRoleAssignment.upsert({
-                where: { userId_roleId_companyId: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null } },
-                create: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null, assignedBy: decodedUserId || null },
-                update: {},
+              // findFirst + create instead of a compound-unique upsert: the
+              // compound key carries a nullable companyId, which the typed
+              // unique input cannot express as null.
+              const alreadyAssigned = await db.userRoleAssignment.findFirst({
+                where: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null },
+                select: { id: true },
               });
+              if (!alreadyAssigned) {
+                await db.userRoleAssignment.create({
+                  data: { userId: userAccount.id, roleId: roleResolution.roleId, companyId: null, assignedBy: decodedUserId || null },
+                });
+              }
             } catch { /* assignment is best-effort */ }
           }
           // Link user to employee

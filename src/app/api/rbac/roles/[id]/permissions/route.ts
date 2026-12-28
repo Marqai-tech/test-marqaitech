@@ -259,10 +259,10 @@ export async function PUT(
     // Two accepted shapes: the explicit list of { permissionId, granted } rows
     // (Role & Permission Settings screen) or the compact matrix
     // { moduleActions: { employees: ['view','edit'] } } written by the Roles master.
-    let { permissions, dataScope } = body as {
+    const { dataScope } = body as { dataScope?: string };
+    let { permissions } = body as {
       permissions?: Array<{ permissionId: string; granted: boolean }>;
       moduleActions?: Record<string, string[]>;
-      dataScope?: string;
     };
     if (!Array.isArray(permissions) && body.moduleActions && typeof body.moduleActions === 'object') {
       permissions = await moduleActionsToPermissions(db, body.moduleActions);

@@ -156,7 +156,7 @@ export async function GET(req: NextRequest) {
 
     // Augment each company with its employee count using a single groupBy
     // query (much more efficient than N+1 separate counts).
-    let employeeCountByCompany: Record<string, number> = {};
+    const employeeCountByCompany: Record<string, number> = {};
     if (companies.length > 0) {
       const companyIds = companies.map((c) => c.id);
       try {

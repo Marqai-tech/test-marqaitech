@@ -178,7 +178,7 @@ export async function GET(request: Request) {
     // Every tier is resolved to the person who acts on it where that is
     // deterministic (reporting manager, a named user / employee); role tiers
     // (HR Admin, Tenant Admin…) keep their role label.
-    let approvers: { approverType: string; approverName: string; approverLabel: string; resolvedName: string | null }[] = [];
+    const approvers: { approverType: string; approverName: string; approverLabel: string; resolvedName: string | null }[] = [];
     try {
       const cfg = await loadWorkflowConfig(db as unknown as Record<string, any>, request, 'update_profile');
       const tiers: WorkflowTier[] = cfg?.tiers?.length ? cfg.tiers : (WORKFLOW_SEEDS.update_profile as WorkflowTier[]);
@@ -498,7 +498,7 @@ export async function GET(request: Request) {
       {
         key: 'contact', label: 'Contact & Address',
         missing: ([
-          ['Mobile number', emp.phone], ['Address', emp.address || emp.currentAddress || addressSec.permAddress1],
+          ['Mobile number', emp.phone], ['Address', emp.address || (emp as Record<string, unknown>).currentAddress || addressSec.permAddress1],
         ] as [string, any][]).filter(([, v]) => !filled(v)).map(([l]) => l),
       },
       {

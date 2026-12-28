@@ -36,7 +36,7 @@ export async function OPTIONS() {
 /** Create the Roles & Access module + its actions when missing (best effort). Not a route export. */
 async function ensureRbacModule(db: any): Promise<void> {
   try {
-    const module = await db.module.upsert({
+    const rbacModule = await db.module.upsert({
       where: { key: RBAC_MODULE_KEY },
       create: { key: RBAC_MODULE_KEY, name: 'Roles & Access', description: 'Role master, permission matrix and data scope', category: 'Admin', icon: 'ShieldCheck', sortOrder: 36 },
       update: {},
@@ -44,8 +44,8 @@ async function ensureRbacModule(db: any): Promise<void> {
     for (const action of [...RBAC_ACTIONS, 'manage'] as string[]) {
       try {
         await db.permission.upsert({
-          where: { moduleId_action: { moduleId: module.id, action } },
-          create: { moduleId: module.id, action, description: action === 'manage' ? 'Create / edit / delete roles and their permission matrix' : `${action} roles and access` },
+          where: { moduleId_action: { moduleId: rbacModule.id, action } },
+          create: { moduleId: rbacModule.id, action, description: action === 'manage' ? 'Create / edit / delete roles and their permission matrix' : `${action} roles and access` },
           update: {},
         });
       } catch { /* concurrent seed */ }

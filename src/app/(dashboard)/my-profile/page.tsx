@@ -1063,7 +1063,7 @@ function PoliciesTab({ policies, me, api }: any) {
     const raw = api?.employee?.leavePolicyIds;
     const ids: string[] = typeof raw === 'string' ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
     for (const id of ids) {
-      const opt = (api?.options?.leavePolicies || []).find((p) => p.id === id);
+      const opt = (api?.options?.leavePolicies || []).find((p: { id: string; title?: string; name?: string }) => p.id === id);
       const nm = opt?.title || opt?.name;
       if (nm && !leaveNames.includes(nm)) leaveNames.push(nm);
     }

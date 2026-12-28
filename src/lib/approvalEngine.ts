@@ -352,7 +352,7 @@ async function notifyUsers(
 ): Promise<void> {
   const unique = [...new Set(userIds.filter(Boolean))];
   if (!unique.length || (!opts.notifyInApp && !opts.notifyEmail)) return;
-  let emails = new Map<string, string>();
+  const emails = new Map<string, string>();
   if (opts.notifyEmail) {
     try {
       const users = await db.user.findMany({ where: { id: { in: unique }, status: 'active' }, select: { id: true, email: true } });

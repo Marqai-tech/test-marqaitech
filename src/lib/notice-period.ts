@@ -330,7 +330,7 @@ export function parseExitChecklist(raw: unknown): ExitChecklistStep[] {
     })
     .map((it) => {
       const step: ExitChecklistStep = { item: it.item, done: Boolean(it.done) };
-      const rec = it as Record<string, unknown>;
+      const rec = it as unknown as Record<string, unknown>;
       for (const key of ['owner', 'when', 'dueDate', 'completedAt', 'completedBy'] as const) {
         const v = rec[key];
         if (typeof v === 'string' && v) step[key] = v;

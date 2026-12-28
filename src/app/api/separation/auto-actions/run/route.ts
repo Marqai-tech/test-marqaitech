@@ -381,7 +381,8 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Only HR, admin or a manager can run the exit auto-actions.' }, { status: 403, headers: cors() });
       }
       const db = await getDb(request);
-      const counts = await sweepTenant(db, (decoded.tenantId as string) || null);
+      if (!decoded.tenantId) return NextResponse.json({ error: 'Tenant context missing' }, { status: 400, headers: cors() });
+      const counts = await sweepTenant(db, String(decoded.tenantId));
       return NextResponse.json({ success: true, mode: 'tenant', ...counts, ranAt: new Date().toISOString() }, { headers: cors() });
     }
 

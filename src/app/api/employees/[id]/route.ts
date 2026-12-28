@@ -654,7 +654,7 @@ export async function GET(
           }));
         }
       } catch { /* table optional */ }
-      let approvers: Array<Record<string, unknown>> = [];
+      const approvers: Array<Record<string, unknown>> = [];
       try {
         const cfg = await loadWorkflowConfig(db as unknown as Record<string, any>, request, 'update_profile');
         const tiers: WorkflowTier[] = cfg?.tiers?.length ? cfg.tiers : (WORKFLOW_SEEDS.update_profile as WorkflowTier[]);
