@@ -95,6 +95,50 @@ export async function tenantDisplayName(db: Db, tenantId?: string | null): Promi
   }
 }
 
+/** Minimal HTML escaping for the manager FYI body (BUG_505 copy-to-manager). */
+function escHtml(v: unknown): string {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/**
+ * BUG_505 — "Send a copy to the reporting manager" (Settings → Login
+ * Credentials): after a REAL invitation delivery the reporting manager gets a
+ * short FYI "Invitation sent to <employee>" — username shown, password
+ * deliberately NOT included. Best-effort: returns whether the copy delivered.
+ * Shared by POST /api/employees (Create & Send Invite) so both paths send the
+ * same note.
+ */
+export async function sendManagerInviteCopy(params: {
+  manager: { email?: string | null; personalEmail?: string | null; firstName?: string | null; lastName?: string | null } | null | undefined;
+  employee: { employeeId?: string | null; firstName?: string | null; lastName?: string | null };
+  loginEmail: string;
+  username: string;
+  tenantName: string;
+  sentByName: string | null;
+}): Promise<boolean> {
+  const mgrEmail = String(params.manager?.email || '').trim() || String(params.manager?.personalEmail || '').trim();
+  if (!mgrEmail) return false;
+  try {
+    const { sendEmail } = await import('@/lib/email');
+    const empName = `${params.employee.firstName || ''} ${params.employee.lastName || ''}`.trim();
+    const mgrName = [params.manager?.firstName, params.manager?.lastName].filter(Boolean).join(' ') || 'there';
+    const copyHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f8fafc;font-family:'Segoe UI',Tahoma,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;padding:32px 0;"><tr><td align="center">
+<table width="560" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;border:1px solid #e2e8f0;padding:28px;">
+<tr><td>
+<p style="margin:0 0 4px;font-size:18px;color:#0f172a;font-weight:700;">Hi ${escHtml(mgrName)},</p>
+<p style="margin:12px 0;font-size:14px;color:#334155;line-height:1.6;">The HRMS login invitation for <strong>${escHtml(empName)}</strong>${params.employee.employeeId ? ` (${escHtml(params.employee.employeeId)})` : ''} was sent to <strong>${escHtml(params.loginEmail)}</strong>.</p>
+<p style="margin:12px 0;font-size:14px;color:#334155;line-height:1.6;">Username shown in the email: <strong style="font-family:monospace;">${escHtml(params.username)}</strong><br/>This copy is for your records — the temporary password is deliberately NOT included. The employee changes the password at first login.</p>
+<p style="margin:16px 0 0;font-size:12px;color:#64748b;">Sent by ${escHtml(params.sentByName || 'HR')} &middot; ${escHtml(params.tenantName)} HRMS</p>
+</td></tr></table></td></tr></table></body></html>`;
+    const copy = await sendEmail({ to: mgrEmail, subject: `Invitation sent to ${empName || 'a new joiner'}`, html: copyHtml });
+    return !!(copy.success && !copy.usedFallbackFrom);
+  } catch (err) {
+    console.warn('[invitation-sender] manager copy email failed (non-fatal):', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
 export interface EmployeeInvitationDispatch {
   db: Db;
   tenantId?: string | null;
@@ -191,9 +235,15 @@ export async function dispatchEmployeeInvitation(o: EmployeeInvitationDispatch):
     });
 
     const delivery = await sendInvitationEmail(db, o.tenantId || '', { to: o.loginEmail, subject: INVITATION_EMAIL_SUBJECT(tenantName), html });
+    // BUG_483 — the invitation row carries the REAL outcome: 'sent' only on a
+    // confirmed delivery, 'failed' (no sentAt) when the email did not go out,
+    // so New Joiners / the invitation history never read "Sent" for a mail
+    // the joiner never received.
     await db.employeeInvitation.update({
       where: { token },
-      data: { status: 'sent', sentAt: new Date(), deliveryStatus: delivery.emailSent ? 'delivered' : 'failed', deliveryError: delivery.emailError || null },
+      data: delivery.emailSent
+        ? { status: 'sent', sentAt: new Date(), deliveryStatus: 'delivered', deliveryError: null }
+        : { status: 'failed', sentAt: null, deliveryStatus: 'failed', deliveryError: delivery.emailError || null },
     }).catch(() => { /* non-fatal */ });
 
     let lifecycleMoved = false;

@@ -41,9 +41,11 @@ export async function POST(request: Request) {
     // same invite sections (and complete-by date) the joiner got at first send.
     let usernameFormat = 'Employee Code'; // DEFAULT_LOGIN_CREDENTIALS.usernameFormat
     let inviteSections: string[] | null = null;
+    let tempValidity: string | null = null; // BUG_501 — validity note of the original email
     if (tenantId) {
       const rules = await getEmpModuleRules(db, tenantId);
       usernameFormat = String(rules.loginCredentials?.usernameFormat || 'Employee Code');
+      tempValidity = (rules.loginCredentials as { tempValidity?: string | null } | undefined)?.tempValidity || null;
       inviteSections = Array.isArray(rules.invite?.sections) ? rules.invite.sections : null;
       const deny = empDenyReason(rules, String(auth.role ?? ''), 'Employee Profile', 'Create');
       if (deny) return NextResponse.json({ error: deny }, { status: 403 });
@@ -107,18 +109,14 @@ export async function POST(request: Request) {
       emailTarget: emailTargetResolved || undefined,
     });
 
-    // Mark invitation as sent
-    await db.employeeInvitation.update({
-      where: { token },
-      data: { status: 'sent', sentAt: new Date(), deliveryStatus: 'queued' },
-    });
-
     // ─── EMAIL DELIVERY FIX (user bug report: "adding a new employee does not
     // send the email"). This route historically NEVER emailed anyone — it only
     // marked deliveryStatus 'queued' and returned the link (no queue consumer
     // existed), so HR's "Resend Invitation" silently delivered nothing. It now
-    // actually dispatches the invitation email through the same provider chain
-    // as the Add Employee flow and records an honest delivery result.
+    // dispatches through the SHARED sender chain (BUG_483: sendInvitationEmail —
+    // Resend → tenant SMTP fallback, sandbox "success" counted as a failure,
+    // exactly like POST /api/employees and New Joiners → Send Invites) and the
+    // invitation row only reads 'sent' once the provider confirmed delivery.
     let emailSent = false;
     let emailError: string | undefined;
     const origin = new URL(request.url).origin;
@@ -142,81 +140,46 @@ export async function POST(request: Request) {
           employeeId: employee.employeeId,
           username, // BUG_504 — employee code or login email per Username Format
           // No tempPassword here — the temporary credentials were shared once
-          // (Add Employee "Send now") and are never re-emailed. The joiner gets
+          // (Add Employee "Send now" / New Joiners → Send Invites re-issues them)
+          // and are never re-emailed by this link-only resend. The joiner gets
           // the onboarding link + login URL and can use "Forgot Password".
           onboardingLink,
           loginUrl,
           credentialExpiryDays: inviteExpiry,
+          tempValidity: tempValidity || null, // BUG_501 — same validity note as the original
           sections: inviteSections, // BUG_501 — same sections as the original send
           completeBy: completeByLabel, // BUG_501 — same complete-by as the original send
         });
         const inviteSubject = INVITATION_EMAIL_SUBJECT(tenantName);
-
-        try {
-          const { sendEmail } = await import('@/lib/email');
-          const result = await sendEmail({
-            to: emailTargetResolved,
-            subject: inviteSubject,
-            html: emailHtml,
-          });
-          // Honesty fix: the Resend sandbox only delivers to the Resend account
-          // owner — usedFallbackFrom success must NOT count as delivered.
-          const sandboxFallback = Boolean(result.usedFallbackFrom);
-          emailSent = result.success && !sandboxFallback;
-          if (!result.success) {
-            emailError = result.error || 'Email service failed to deliver';
-            if (result.sandboxWarning) emailError += ' — ' + result.sandboxWarning;
-          } else if (sandboxFallback) {
-            emailError = result.sandboxWarning
-              || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
-          }
-        } catch (primaryErr) {
-          console.warn('[invitations POST] primary sendEmail threw:', primaryErr);
+        const { sendInvitationEmail } = await import('@/lib/invitation-sender');
+        const delivery = await sendInvitationEmail(
+          db as unknown as Parameters<typeof sendInvitationEmail>[0],
+          tenantId || '',
+          { to: emailTargetResolved, subject: inviteSubject, html: emailHtml },
+        );
+        emailSent = delivery.emailSent;
+        emailError = delivery.emailError;
+        if (delivery.usedFallbackFrom && !emailError) {
+          emailError = delivery.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
         }
-
-        // Tenant-branded channel fallback when the primary did not deliver.
-        if (!emailSent) {
-          try {
-            const { sendTenantEmail } = await import('@/lib/notification-channels');
-            const alt = await sendTenantEmail(db, tenantId || '', {
-              to: emailTargetResolved,
-              subject: INVITATION_EMAIL_SUBJECT(tenantName),
-              html: buildInvitationEmailHtml({
-                tenantName,
-                firstName: employee.firstName,
-                lastName: employee.lastName,
-                employeeId: employee.employeeId,
-                username,
-                onboardingLink,
-                loginUrl,
-                credentialExpiryDays: inviteExpiry,
-                sections: inviteSections,
-                completeBy: completeByLabel,
-              }),
-            });
-            const altSandbox = Boolean(alt.usedFallbackFrom);
-            if (alt.success && !altSandbox) {
-              emailSent = true;
-              emailError = undefined;
-            } else if (!emailError) {
-              emailError = alt.error || (altSandbox ? alt.sandboxWarning : undefined) || 'Email delivery failed';
-            }
-          } catch { /* keep the primary error */ }
-        }
-      } catch (buildErr) {
-        console.error('[invitations POST] email build/send failed:', buildErr);
-        emailError = 'Email sending failed';
+      } catch (sendErr) {
+        console.error('[invitations POST] email send failed:', sendErr);
+        emailError = sendErr instanceof Error ? sendErr.message : 'Email sending failed';
       }
 
+      // BUG_483 — 'sent' only on a confirmed delivery; 'failed' otherwise.
       await db.employeeInvitation.update({
         where: { token },
-        data: {
-          deliveryStatus: emailSent ? 'delivered' : 'failed',
-          deliveryError: emailError || null,
-        },
+        data: emailSent
+          ? { status: 'sent', sentAt: new Date(), deliveryStatus: 'delivered', deliveryError: null }
+          : { status: 'failed', sentAt: null, deliveryStatus: 'failed', deliveryError: emailError || null },
       }).catch(() => { /* non-fatal */ });
     } else {
       emailError = 'No email address on the employee record — nothing was sent';
+      await db.employeeInvitation.update({
+        where: { token },
+        data: { status: 'failed', sentAt: null, deliveryStatus: 'failed', deliveryError: emailError },
+      }).catch(() => { /* non-fatal */ });
     }
     // ─── BUG_483 — lifecycle + credentials follow the REAL delivery result ───
     // (mirrors dispatchEmployeeInvitation so every invite path behaves the
@@ -346,9 +309,12 @@ export async function GET(request: Request) {
         return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403 });
       }
       await ensureSchemaSynced();
+      // BUG_400 — expiresAt / scheduledFor travel with the delivery info so the
+      // New Joiners page can show Pending (scheduled, not yet mailed) and
+      // Expired (link window over, never accepted) states next to Sent / Failed.
       const invites = await db.employeeInvitation.findMany({
         orderBy: { createdAt: 'desc' },
-        select: { employeeId: true, status: true, deliveryStatus: true, deliveryError: true, sentAt: true, inviteCount: true },
+        select: { employeeId: true, status: true, deliveryStatus: true, deliveryError: true, sentAt: true, inviteCount: true, expiresAt: true, scheduledFor: true },
         take: 2000,
       });
       const byEmployee: Record<string, {
@@ -357,6 +323,8 @@ export async function GET(request: Request) {
         deliveryError: string | null;
         sentAt: Date | null;
         inviteCount: number;
+        expiresAt?: Date | null;
+        scheduledFor?: Date | null;
       }> = {};
       for (const inv of invites) {
         if (byEmployee[inv.employeeId]) continue; // rows arrive newest-first
@@ -366,6 +334,8 @@ export async function GET(request: Request) {
           deliveryError: inv.deliveryError || null,
           sentAt: inv.sentAt || null,
           inviteCount: inv.inviteCount || 0,
+          expiresAt: inv.expiresAt || null,
+          scheduledFor: inv.scheduledFor || null,
         };
       }
       return NextResponse.json({ byEmployee });
