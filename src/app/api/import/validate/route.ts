@@ -4,7 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import {
   baseFields, FORMAT, parseImportDate, condMet, condText, fieldByKey,
   FIELD_TO_DB, normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
-  autoCodesEnabled, manualEmployeeIdError, MANUAL_ID_FIX, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
+  autoCodesEnabled, manualEmployeeIdNotice, MANUAL_ID_FIX, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
   DEMO_SHIFTS, DEFAULT_MASTERS,
   type ImportField,
 } from '@/lib/import-schema';
@@ -48,9 +48,9 @@ export async function OPTIONS() {
 //     "Auto" / "Automatic" / "System generated" in the cell counts as blank.
 //   • BUG_399 — Employee Settings drive the Employee ID rules: Bulk Operations
 //     → "Auto-generate employee codes for blank rows" OFF makes a blank cell an
-//     error; a typed ID must be allowed by the series (Allow manual override),
-//     exactly like Add Employee's create API. Dropdowns are checked against the
-//     live Employee Configuration masters / Attendance shifts / Tenant roles.
+//     error; a typed ID outside Employee Code's "Allow manual override" is a
+//     WARNING (only a malformed ID is an error — BUG_395). Dropdowns are checked
+//     against the live Employee Configuration masters / Attendance shifts / roles.
 //   • Update mode (BUG_507): rows match by Employee ID (any existing ID —
 //     legacy codes included), an existing record is the row to UPDATE, and a
 //     value that is unchanged against the record skips every check, so a file
@@ -582,17 +582,17 @@ export async function POST(req: NextRequest) {
 
       // ── BUG_395/399 — Employee ID policy from Employee Settings (new mode) ──
       // A blank cell auto-generates only while Bulk Operations → "Auto-generate
-      // employee codes for blank rows" is ON; a TYPED id must be allowed by the
-      // series ("Allow manual override") — the same rule Add Employee's create
-      // API applies. A malformed id gets the format error from the loop above
-      // and nothing else.
+      // employee codes for blank rows" is ON (an error when OFF). A TYPED id is
+      // only an ERROR when malformed (format check in the loop above); when
+      // Employee Code does not allow manual IDs it is reported as a WARNING so
+      // HR sees the setting without losing the row.
       if (mode === 'new') {
         const idTypeKey = employeeTypeToDb(String(rec.employmentType || rec.employeeType || '')) || null;
         if (!empIdRaw) {
           if (!autoCodes) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Error', value: String(rec.employeeId || ''), error: AUTO_CODES_OFF_ERROR, fix: AUTO_CODES_OFF_FIX });
         } else if (FORMAT.empid.re.test(empIdRaw)) {
-          const idErr = manualEmployeeIdError(empRules?.employeeCode?.manual !== false, pickSeries(seriesRows, idTypeKey), empIdRaw);
-          if (idErr) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Error', value: empIdRaw, error: idErr, fix: MANUAL_ID_FIX });
+          const notice = manualEmployeeIdNotice(empRules?.employeeCode?.manual !== false, pickSeries(seriesRows, idTypeKey), empIdRaw);
+          if (notice) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Warning', value: empIdRaw, error: notice, fix: MANUAL_ID_FIX });
         }
       }
 

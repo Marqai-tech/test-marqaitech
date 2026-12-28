@@ -242,10 +242,10 @@ function employeesWorkbook(sample: boolean, live: LiveLookups, bundle: ImportSch
     : 'Employee ID: REQUIRED in every row — "Auto-generate employee codes for blank rows" is OFF in Employee Settings → Bulk Operations.';
   const manualRule = bundle.settings.manualIds
     ? ' A typed ID is accepted when the series allows manual override (Employee Settings → Employee Code) and follows the configured format.'
-    : ' Manual IDs are disabled in Employee Settings → Employee Code (Allow manual override is OFF) — leave the cell blank.';
+    : ' Employee Settings → Employee Code has "Allow manual override" OFF — leave the cell blank (typed IDs are reported with a warning).';
   const partialRule = bundle.settings.validateFirst
-    ? ' Employee Settings → Bulk Operations requires every row to pass validation before anything is saved (no partial import).'
-    : ' Rows with errors can be downloaded as a validation report and the valid rows imported (partial import).';
+    ? 'Employee Settings → Bulk Operations → "Validate all rows before committing" is ON: fix every row before importing. Rows with errors can be downloaded as a validation report; the valid rows can still be imported as a partial import.'
+    : 'Rows with errors can be downloaded as a validation report and the valid rows imported (partial import).';
   const instr: unknown[][] = [
     ['EMPLOYEE BULK IMPORT — INSTRUCTIONS'],
     [''],

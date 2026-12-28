@@ -8,7 +8,7 @@ import { dispatchEmployeeInvitation } from '@/lib/invitation-sender';
 import {
   FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
   normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
-  autoCodesEnabled, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX, MANUAL_ID_FIX,
+  autoCodesEnabled, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
   type ImportField,
 } from '@/lib/import-schema';
 import { recordBatch, nextBatchId, readBatches } from '../batch/route';
@@ -114,10 +114,10 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
     // exactly like the legacy multipart path below — against the operation the
     // HR runs: Add New → the "Import" card, Update Existing → the "Update"
     // card (each has its own enabled / max rows). "Validate all rows before
-    // committing" ON forbids a partial import (rows with errors must be fixed).
+    // committing" is surfaced by the UI as a warning on partial imports
+    // (BUG_398 — valid rows stay importable; the error report lists the rest).
     const bulkOps = empRules?.bulkOperations || null;
     const autoCodes = autoCodesEnabled(bulkOps);
-    const validateFirst = bulkOps?.validateFirst !== false;
     if (bulkOps) {
       const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase();
       if (mode === 'update') {
@@ -135,12 +135,6 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       } else {
         const guardErr = bulkImportGuard(bulkOps, records.length, ext || '.xlsx');
         if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
-      }
-      if (validateFirst && selected && selected.length < allRecords.length) {
-        return NextResponse.json(
-          { error: 'Employee Settings → Bulk Operations requires every row to pass validation before anything is saved ("Validate all rows before committing" is ON) — fix the rows in the validation report and import the whole file. Partial import is not allowed.' },
-          { status: 400, headers: corsHeaders() },
-        );
       }
     }
     // ── BUG_402 — invitations follow the HR's explicit choice on the Import
@@ -382,6 +376,10 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       if (e?.code === 'P2002' || /unique constraint/i.test(msg)) {
         return 'Duplicate record — an employee with the same Employee ID, email or mobile number already exists';
       }
+      // Prisma "Argument `departmentId` is missing" (a row that skipped validation) → plain HR text
+      if (/argument .*?(missing|required)|missing required/i.test(msg)) {
+        return 'Required master data is missing for this row — Department, Designation, Branch / Work Location and Date of Joining must be filled for a new employee';
+      }
       return msg;
     };
 
@@ -622,10 +620,10 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           // BUG_395/396 — "Auto" / "Automatic" / "System generated" counts as
           // blank: the series assigns the next code, never the literal text.
           // BUG_399 — blank cells auto-generate only while Bulk Operations →
-          // "Auto-generate employee codes for blank rows" is ON; a TYPED id goes
-          // through the SAME series engine as Add Employee (nextEmployeeCode with
-          // manualId enforces the series' "Allow manual override" + uniqueness),
-          // falling back to a plain uniqueness check when no series exists.
+          // "Auto-generate employee codes for blank rows" is ON; a TYPED id is
+          // kept as typed (uniqueness-checked) — Employee Code's "Allow manual
+          // override" is reported as a warning by the Validate step (BUG_395),
+          // never a blocker here.
           let employeeId = normalizeEmployeeIdCell(rec.employeeId);
           if (!employeeId && !autoCodes) throw new Error(`${AUTO_CODES_OFF_ERROR}. ${AUTO_CODES_OFF_FIX}`);
           // The series composer inserts the department CODE (e.g. "SD") when the
@@ -637,26 +635,9 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           }
           let gen: CodeGenResult | null = null;
           if (employeeId) {
-            if (empRules?.employeeCode && empRules.employeeCode.manual === false) {
-              throw new Error(`Manual Employee ID "${employeeId}" is not allowed — "Allow manual override" is OFF in Employee Settings → Employee Code. ${MANUAL_ID_FIX}`);
-            }
-            try {
-              gen = await nextEmployeeCode(db, tenantId, {
-                employmentType: empTypeKey || null,
-                departmentCode: deptCode,
-                manualId: employeeId,
-              });
-            } catch (manualErr) {
-              // the series forbids manual codes / the id is taken — the same
-              // message Add Employee's create API returns, with the fix attached
-              throw new Error(`${(manualErr as Error)?.message || 'Manual Employee ID rejected'}. ${MANUAL_ID_FIX}`);
-            }
-            if (gen?.code) employeeId = gen.code;
-            else {
-              // no series configured for this tenant — plain uniqueness check
-              const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
-              if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
-            }
+            const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
+            if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
+            // typed / legacy code that belongs to a series → keep its pointer in sync
             await syncSeriesPointer(employeeId);
           } else {
             // BUG_395/396 + BUG_432 — generate from the configured Employee Code

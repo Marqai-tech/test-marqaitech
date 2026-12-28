@@ -359,12 +359,13 @@ export default function BulkImportPage() {
     () => (validateResult ? validateResult.results.filter((r) => (r.issues || []).some((i) => i.sev === 'Error')).length : 0),
     [validateResult],
   );
-  // BUG_399 — Employee Settings → Bulk Operations → "Validate all rows before
-  // committing" ON: no partial import — every row must pass before anything is saved
-  const partialAllowed = schema?.settings?.validateFirst !== true;
+  // BUG_398/399 — Employee Settings → Bulk Operations → "Validate all rows
+  // before committing" is a recommendation the UI surfaces as a warning on a
+  // partial import; the valid rows stay importable (error report lists the rest)
+  const validateFirst = schema?.settings?.validateFirst === true;
   // rows that will really be sent (valid-rows-only → rows without errors)
   const importableCount = validateResult
-    ? (partialAllowed && validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
+    ? (validOnly ? validateResult.results.length - errorRowCount : validateResult.results.length)
     : 0;
 
   // ── Data loaders ──
@@ -580,9 +581,9 @@ export default function BulkImportPage() {
 
   const runImport = async () => {
     if (!validateResult || !file) return;
-    // BUG_399 — validate-first (Employee Settings) means only a complete,
-    // error-free file is imported; otherwise HR's "valid rows only" choice
-    const rowsOnly = validOnly || !partialAllowed;
+    // BUG_398 — "Import valid rows only" sends the error-free rows (partial
+    // import); the rows with errors are reported and can be re-uploaded later
+    const rowsOnly = validOnly;
     const selected = rowsOnly
       ? validateResult.results.filter((r) => !(r.issues || []).some((i) => i.sev === 'Error')).map((r) => r.row)
       : null;
@@ -612,8 +613,7 @@ export default function BulkImportPage() {
   const canProceed = (s: number): boolean => {
     if (s === 0) return !!file;
     if (s === 1) return mappedCount > 0 && records.length > 0;
-    // BUG_399 — with validate-first ON, rows with errors block the Import step
-    if (s === 2) return !!validateResult && importableCount > 0 && (partialAllowed || errorRowCount === 0);
+    if (s === 2) return !!validateResult && importableCount > 0;
     return true;
   };
 
@@ -772,7 +772,7 @@ export default function BulkImportPage() {
           : schema?.settings?.autoCodes === false
             ? 'REQUIRED in every row — "Auto-generate employee codes for blank rows" is OFF in Employee Settings → Bulk Operations'
             : schema?.settings?.manualIds === false
-              ? 'Leave Employee ID blank in the file — the next ID from the Employee Settings series is assigned. Manual IDs are disabled in Employee Settings → Employee Code'
+              ? 'Leave Employee ID blank in the file — the next ID from the Employee Settings series is assigned. Employee Settings → Employee Code has "Allow manual override" OFF, so typed IDs are imported with a warning'
               : 'Leave Employee ID blank (or type Auto) in the file to auto-generate the next ID from the Employee ID series in Employee Settings'}>
           <div className="locked"><Icon name="lock" size={13} /><span>{mode === 'update' ? 'Match by Employee ID' : schema?.settings?.autoCodes === false ? 'Manual IDs only (settings)' : 'Auto-generate from series'}</span></div>
         </Field>
@@ -957,21 +957,20 @@ export default function BulkImportPage() {
         )}
         <div className="row g8 mt16" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
           <Btn icon="download" onClick={downloadValidationReport} disabled={!validateResult}>Download Validation Report</Btn>
-          {/* BUG_398/399 — partial import ("valid rows only") follows Employee
-              Settings → Bulk Operations → "Validate all rows before committing" */}
-          {partialAllowed
-            ? <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
-            : (
-              <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '8px 12px', fontSize: 12 }}>
-                <b>Validate-first is ON</b> in Employee Settings → Bulk Operations: every row must pass before anything is saved (no partial import).{errorRowCount > 0 ? ` Fix the ${errorRowCount} row${errorRowCount === 1 ? '' : 's'} with errors to continue.` : ''}
-              </div>
-            )}
+          <Check label="Import valid rows only" on={validOnly} onChange={(v: boolean) => setValidOnly(v)} />
         </div>
+        {/* BUG_399 — Employee Settings → Bulk Operations → "Validate all rows before
+            committing": surfaced as a warning (valid rows stay importable — BUG_398) */}
+        {validateFirst && errorRowCount > 0 && validateResult && (
+          <div style={{ border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', borderRadius: 8, padding: '8px 12px', fontSize: 12, marginTop: 10 }}>
+            <b>Employee Settings → Bulk Operations → &quot;Validate all rows before committing&quot; is ON</b>: the recommendation is to fix every row before importing. {validOnly ? `${errorRowCount} row${errorRowCount === 1 ? '' : 's'} with errors will be skipped (partial import of ${importableCount}).` : `All ${validateResult.results.length} rows will be attempted and the ${errorRowCount} with errors will fail.`} Download the validation report, correct the listed rows and re-upload them.
+          </div>
+        )}
         {validateResult && (
           <div className="muted xs mt16">
-            {partialAllowed && validOnly
+            {validOnly
               ? `${importableCount} of ${validateResult.results.length} rows will be imported (rows with errors are skipped — partial import). Fix the skipped rows with the Download Validation Report button and re-upload them.`
-              : `All ${validateResult.results.length} rows will be attempted — rows with errors are reported in Import History${partialAllowed ? '' : ' (validate-first is ON in Employee Settings)'}.`}
+              : `All ${validateResult.results.length} rows will be attempted — rows with errors will be reported in Import History.`}
           </div>
         )}
       </>
@@ -999,7 +998,7 @@ export default function BulkImportPage() {
                 {mode === 'new'
                   ? 'Employee IDs: blank or "Auto" cells are filled from the Employee Settings series (previewed in Validate). Invitations: a login account (personal email, Employee Role column) is created for every new row and the invitation email — onboarding link + temporary password per Employee Settings → Invite — follows the choice below. With "records only", no email is sent and the generated credentials are listed for hand-over.'
                   : 'Employees are matched by Employee ID; only the columns you changed are applied and audit-logged with the batch ID. Unchanged rows are reported as unchanged.'}
-                {' '}{(validOnly || !partialAllowed) ? (partialAllowed ? 'Rows with errors are skipped (partial import).' : 'Employee Settings → Bulk Operations has "Validate all rows before committing" ON: every row passed and will be imported.') : 'Rows with errors will be reported in Import History.'}
+                {' '}{validOnly ? 'Rows with errors are skipped (partial import).' : 'Rows with errors will be reported in Import History.'}
               </div>
               {mode === 'new' && previewRows.length > 0 && (
                 <div className="muted xs" style={{ marginTop: 6 }}>

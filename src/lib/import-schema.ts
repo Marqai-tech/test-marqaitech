@@ -700,15 +700,15 @@ export function autoCodesEnabled(bulk: { autoCodes?: boolean } | null | undefine
 }
 
 /**
- * BUG_395/399 — a TYPED (manual) Employee ID follows Employee Settings →
- * Employee Code exactly like Add Employee: the section's "Allow manual
- * override" switch decides whether HR may type an ID at all (the form hides the
- * option when OFF), and the series' own "Allow manual override" flag is what
- * Add Employee's create API enforces through nextEmployeeCode({ manualId }).
- * Returns the error text when the typed ID is not allowed, else null. Blank
- * cells and update-mode match keys are never checked (new-mode typed IDs only).
+ * BUG_395/399 — a TYPED (manual) Employee ID is reported (as a WARNING, never
+ * a blocker — BUG_395: only a malformed ID is an error) when Employee Settings
+ * → Employee Code does not allow manual IDs: the section's "Allow manual
+ * override" switch hides the option in Add Employee, and the series' own
+ * "Allow manual override" flag is what Add Employee's create API enforces.
+ * Returns the message when the typed ID is outside the settings, else null.
+ * Blank cells and update-mode match keys are never checked.
  */
-export function manualEmployeeIdError(
+export function manualEmployeeIdNotice(
   sectionManualAllowed: boolean,
   series: Pick<SeriesRow, 'name' | 'allowManual'> | null,
   manualId: string | null | undefined,
@@ -716,10 +716,10 @@ export function manualEmployeeIdError(
   const id = String(manualId || '').trim();
   if (!id) return null;
   if (!sectionManualAllowed) {
-    return `Manual Employee ID "${id}" is not allowed — "Allow manual override" is OFF in Employee Settings → Employee Code`;
+    return `Manual Employee ID "${id}" — "Allow manual override" is OFF in Employee Settings → Employee Code, so Add Employee would not let HR type an ID`;
   }
   if (series && series.allowManual !== true) {
-    return `Manual Employee ID "${id}" is not allowed — the "${series.name}" series has "Allow manual override" OFF (Employee Settings → Employee Code)`;
+    return `Manual Employee ID "${id}" — the "${series.name}" series has "Allow manual override" OFF (Employee Settings → Employee Code), so Add Employee would not let HR type an ID`;
   }
   return null;
 }
@@ -764,7 +764,7 @@ export interface ImportSettings {
   autoCodes: boolean;
   /** Bulk Operations → Send invites automatically after import (BUG_402) */
   autoInvite: boolean;
-  /** Bulk Operations → Validate all rows before committing (no partial import) */
+  /** Bulk Operations → Validate all rows before committing (UI surfaces it as a warning on partial imports) */
   validateFirst: boolean;
   /** Bulk Operations card: Import enabled + max rows per batch */
   importEnabled: boolean;
