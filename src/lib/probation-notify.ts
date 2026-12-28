@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed notification lib: tenant Prisma handle and review JSON payloads are consumed as any (same pattern as the sibling probation files) */
 /**
  * Probation Review — Notification & Email Workflow helper (Task 93)
  *
@@ -144,7 +145,7 @@ export async function runProbationAlerts(
         if (r.email) {
           try {
             const html = await buildBrandedEmailForTenant(tenantId, { title, bodyText: message });
-            emailStatus = (await sendTenantEmail(db, tenantId, { to: r.email, subject: title, html })).success ? 'sent' : 'failed';
+            emailStatus = (await sendTenantEmail(db as any, tenantId, { to: r.email, subject: title, html })).success ? 'sent' : 'failed';
             if (emailStatus === 'sent') emails += 1;
           } catch { emailStatus = 'failed'; }
         }
@@ -281,10 +282,115 @@ export async function runProbationAlerts(
         console.warn('[ProbationNotify] alert run skipped one review:', (e as Error)?.message);
       }
     }
+
+    /* ─── BUG_488/BUG_489 — employees on probation WITHOUT an active review row
+       (the tracker's synthesised rows: imported / archived / never auto-created)
+       get the same reminder / overdue / escalation alerts. Their clock is the
+       joining date + the configured probation months (the same rule the list
+       API uses), and the one-per-stage flags live in a per-employee tenant
+       Setting row because there is no review JSON to carry them. ─── */
+    try {
+      const cfgMonths = Number(settings?.months) || 6;
+      const reviewless = await db.$queryRawUnsafe(
+        `SELECT e."id", e."firstName", e."lastName", e."employeeId", e."email", e."userId", e."reportingManagerId", e."dateOfJoining",
+                d."name" AS "deptName", ds."title" AS "desgTitle",
+                mgr."userId" AS "mgrUserId"
+         FROM "Employee" e
+         LEFT JOIN "Department" d ON d."id" = e."departmentId"
+         LEFT JOIN "Designation" ds ON ds."id" = e."designationId"
+         LEFT JOIN "Employee" mgr ON mgr."id" = e."reportingManagerId"
+         WHERE e."employeeStatus" = 'probation'
+           AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW()
+           AND e."status" NOT IN ('terminated', 'resigned')
+           AND NOT EXISTS (
+             SELECT 1 FROM "PerformanceReview" pr
+             WHERE pr."employeeId" = e."id" AND pr."reviewCycle" = 'Probation' AND pr."status" IN ('pending', 'in_progress')
+           )
+         ORDER BY e."dateOfJoining" ASC LIMIT 100`,
+      ) as Array<Record<string, any>>;
+      if (reviewless.length) {
+        // Alert flags per employee — Setting(category 'probation_alerts', key
+        // 'reviewless_<employeeId>') so a row is alerted once per stage.
+        const flagRows: Array<{ key: string; value: string }> = await (db.setting.findMany({
+          where: { tenantId, category: 'probation_alerts', key: { startsWith: 'reviewless_' } },
+          select: { key: true, value: true },
+        }) as Promise<Array<{ key: string; value: string }>>).catch(() => []);
+        const flags = new Map<string, Record<string, any>>(flagRows.map(r => [r.key, safeJson(r.value)]));
+        const saveFlags = async (employeeId: string, f: Record<string, any>) => {
+          flags.set(`reviewless_${employeeId}`, f);
+          const value = JSON.stringify(f);
+          try {
+            const existing = await db.setting.findFirst({ where: { tenantId, category: 'probation_alerts', key: `reviewless_${employeeId}` }, select: { id: true } });
+            if (existing) await db.setting.update({ where: { id: existing.id }, data: { value } });
+            else await db.setting.create({ data: { tenantId, category: 'probation_alerts', key: `reviewless_${employeeId}`, value, dataType: 'json', description: 'Probation reminder / overdue / escalation flags for an employee on probation without an active review' } });
+          } catch { /* flags are best-effort — a repeat alert is harmless */ }
+        };
+        for (const e of reviewless) {
+          try {
+            const join = new Date(e.dateOfJoining);
+            if (isNaN(join.getTime()) || join > now) continue;
+            const end = new Date(join);
+            end.setMonth(end.getMonth() + cfgMonths);
+            const daysUntilEnd = Math.ceil((end.getTime() - now.getTime()) / 86400000);
+            const overdueDays = Math.max(0, -daysUntilEnd);
+            const empName = `${e.firstName || ''} ${e.lastName || ''}`.trim() || 'Unknown';
+            const empCode = e.employeeId || '—';
+            const roleText = `${e.desgTitle || '—'}, ${e.deptName || '—'}`;
+            const endDateText = end.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+            const f = flags.get(`reviewless_${e.id}`) || {};
+            // Recipients: tier-1 approvers of the configured chain, the reporting manager, HR fallback.
+            const recipientMap = new Map<string, AlertRecipient>();
+            try {
+              const approvers = tiers.length ? await resolveProbationTierRecipients(db, tiers, 1, e.id) : [];
+              for (const a of approvers) if (a.userId && !recipientMap.has(a.userId)) recipientMap.set(a.userId, { userId: a.userId, email: await emailOf(a.userId) });
+            } catch { /* fall back to HR */ }
+            if (e.mgrUserId && !recipientMap.has(e.mgrUserId)) recipientMap.set(e.mgrUserId, { userId: e.mgrUserId, email: await emailOf(e.mgrUserId) });
+            if (!recipientMap.size) for (const u of hrUsers) recipientMap.set(u.id, { userId: u.id, email: u.email });
+            const recipients = [...recipientMap.values()];
+            const noReviewText = 'no probation review has been started for them yet — open Probation Management and run the evaluation';
+            if (overdueDays > reminderDays && !f.escalatedAt) {
+              const escalateToHeads = /escalate/i.test(noAction);
+              const heads = escalateToHeads && hrHeadUsers.length ? hrHeadUsers : hrUsers;
+              const title = `Escalated: Probation Overdue, No Review Started — ${empName}`;
+              const message = `${noAction}: Employee ${empName} (${empCode}) — ${roleText} — probation ended on ${endDateText}, now ${overdueDays} days overdue (escalation threshold: ${reminderDays} days per Probation & Notice settings) and ${noReviewText}. Please take a decision (confirm/extend/reject) immediately.`;
+              const entries = await sendAlert(heads.map(u => ({ userId: u.id, email: u.email })), title, message, 'probation_escalated');
+              result.escalated += 1;
+              result.emails += entries.filter(x => x.emailStatus === 'sent').length;
+              await saveFlags(e.id, { escalatedAt: now.toISOString(), escalatedTo: noAction, alertSentOverdue: 'true', alertSentReviewReminder: 'true', lastAlertDate: now.toISOString(), lastAlertType: 'escalated', history: entries });
+            } else if (daysUntilEnd <= 0 && !f.alertSentOverdue) {
+              const title = `OVERDUE: Probation Period Ended — ${empName}`;
+              const message = `OVERDUE: Employee ${empName} (${empCode}) — ${roleText} — probation period ended on ${endDateText} (${overdueDays} day${overdueDays === 1 ? '' : 's'} ago) and ${noReviewText}. Please run the evaluation and take a decision now.`;
+              const entries = await sendAlert(recipients, title, message, 'probation_overdue');
+              result.overdue += 1;
+              result.emails += entries.filter(x => x.emailStatus === 'sent').length;
+              await saveFlags(e.id, { ...f, alertSentOverdue: 'true', lastAlertDate: now.toISOString(), lastAlertType: 'overdue', history: entries });
+            } else if (daysUntilEnd > 0 && daysUntilEnd <= reminderDays && !f.alertSentReviewReminder) {
+              const title = `Probation Review Due in ${daysUntilEnd} Day${daysUntilEnd === 1 ? '' : 's'} — ${empName}`;
+              const message = `Employee ${empName} (${empCode}) — ${roleText} — probation ends on ${endDateText}, within the ${reminderDays}-day review reminder window (Probation & Notice settings), and ${noReviewText}. Ratings are mandatory before a decision can be submitted.`;
+              const entries = await sendAlert(recipients, title, message, 'probation_review_reminder');
+              result.reminders += 1;
+              result.emails += entries.filter(x => x.emailStatus === 'sent').length;
+              await saveFlags(e.id, { ...f, alertSentReviewReminder: 'true', lastAlertDate: now.toISOString(), lastAlertType: 'review_reminder', history: entries });
+            }
+          } catch (e1) {
+            console.warn('[ProbationNotify] review-less alert skipped for', e?.id, ':', (e1 as Error)?.message);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[ProbationNotify] review-less alert pass skipped:', (e as Error)?.message);
+    }
   } catch (e) {
     console.warn('[ProbationNotify] alert run failed:', (e as Error)?.message);
   }
   return result;
+}
+
+function safeJson(v: unknown): Record<string, any> {
+  try {
+    const p = typeof v === 'string' ? JSON.parse(v) : v;
+    return p && typeof p === 'object' && !Array.isArray(p) ? (p as Record<string, any>) : {};
+  } catch { return {}; }
 }
 
 const fmtDate = (d: Date | string | null | undefined): string => {

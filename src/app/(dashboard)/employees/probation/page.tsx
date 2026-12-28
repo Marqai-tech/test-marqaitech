@@ -101,6 +101,10 @@ function canActOnTier(role: string, userId: string | undefined, tierUserIds: str
   const type = String(tierType || '');
   if (type === 'hr_admin' || type === 'hr_head') return HR_ACTING_ROLES.includes(role);
   if (type === 'tenant_admin' || type === 'ceo') return TENANT_ADMIN_ROLES.includes(role);
+  // BUG_490 — a reporting-manager tier with NO resolvable manager (employee
+  // without a reporting manager / manager without a login) falls back to the
+  // HR audience, mirroring the server gate — the review never dead-ends.
+  if (type === 'reporting_manager' && Array.isArray(tierUserIds) && tierUserIds.length === 0) return HR_ACTING_ROLES.includes(role);
   if (type === 'reporting_manager' || type === 'specific_user' || type === 'specific_employee' || !type) {
     return !!userId && !!tierUserIds && tierUserIds.includes(userId);
   }
@@ -304,9 +308,11 @@ export default function ProbationPage() {
         setComments(p.reviewComments || '');
         // BUG_490/494 — an open review that already moved through a tier keeps
         // its stored recommendation; an extended (finalized) review being
-        // re-opened starts from the outcome the reviewer picked (Confirm).
+        // re-opened starts a FRESH evaluation (Confirm by default — the earlier
+        // extension belongs to the previous cycle).
         const dec = String(p.decision || '').toLowerCase();
-        const reopened = dec === 'pending' && ['pending', 'in_progress'].includes(String(p.status || '').toLowerCase());
+        const stRaw = String(p.status || '').toLowerCase();
+        const reopened = dec === 'pending' || (dec === 'extend' && stRaw === 'in_progress');
         setOutcome(reopened ? 'Confirm' : dec === 'extend' ? 'Extend Probation' : ['rejected', 'terminate', 'terminated'].includes(dec) ? 'Terminate' : 'Confirm');
         setConfirmDate(p.effectiveDate ? isoDateOf(p.effectiveDate) : (cfg?.confirmationMode === 'manual' ? '' : isoDateOf(p.endDate) || todayIsoDate()));
         if (Number(p.extensionPeriod) > 0) setExtendBy(`${Number(p.extensionPeriod)} month${Number(p.extensionPeriod) === 1 ? '' : 's'}`);
@@ -560,7 +566,7 @@ export default function ProbationPage() {
               { k: 'stg', h: 'Stage', r: (r: any) => (
                 <div style={{ lineHeight: 1.3 }}>
                   <div className={r.escalated ? 'strong' : ''} style={{ fontSize: 12 }}>{r.stageLabel}{r.tierTotal > 1 && r.active ? ` (${r.tierIndex}/${r.tierTotal})` : ''}</div>
-                  {r.escalated && <div className="xs" style={{ color: '#b91c1c' }}>Escalated per "{cfg?.noAction || 'Escalate to HR head'}"</div>}
+                  {r.escalated && <div className="xs" style={{ color: '#b91c1c' }}>Escalated per &quot;{cfg?.noAction || 'Escalate to HR head'}&quot;</div>}
                 </div>
               ) },
               // BUG_494 — actions follow the configured chain: only the CURRENT
@@ -573,10 +579,10 @@ export default function ProbationPage() {
                   {isHrAdmin && r.active && r.st !== 'not_started' && <Btn small disabled={actionLoading} onClick={() => archiveReview(r)}>Archive</Btn>}
                   {r.canAct && !r.extLimitReached && ['Pending', 'Overdue', 'Extended'].includes(r.s) && <Btn small disabled={actionLoading} onClick={() => openEvaluation(r, 'Extend Probation')}>Extend</Btn>}
                   {r.canAct && (() => {
-                    // A review that already carries a tier decision is "resolved"
-                    // (the stored recommendation is loaded); a fresh evaluation is
-                    // "confirmed" from the form.
-                    const inChain = r.active && r.st !== 'not_started' && (r.raw?.tierDecisions?.length > 0 || r.raw?.hrActionDate);
+                    // A pending review that already carries a tier decision is "resolved"
+                    // (the stored recommendation is loaded); a fresh evaluation — or a
+                    // re-opened extension (BUG_490) — is "confirmed" from the form.
+                    const inChain = r.active && r.st === 'pending' && (r.raw?.tierDecisions?.length > 0 || r.raw?.hrActionDate);
                     return (
                       <Btn small variant="primary" icon="check" disabled={actionLoading}
                         onClick={() => openEvaluation(r, inChain ? undefined : 'Confirm')}>

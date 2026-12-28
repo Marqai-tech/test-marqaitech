@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
-import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate, resolveProbationTiers, countProbationExtensions } from '@/lib/probation-workflow';
+import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate, resolveProbationTiers, countProbationExtensions, loadProbationNoticeSettings, PROBATION_RATING_CRITERIA } from '@/lib/probation-workflow';
 import { getEmpModuleRules, probationForType } from '@/lib/employee-module-rules';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
@@ -288,6 +288,27 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const improvementsColumn = typeof body.improvements === 'string' && body.improvements.trim() ? cleanProbationComment(body.improvements) : null;
     const ratingColumnValue = bodyRatings.length ? averageProbationRating(bodyRatings) : null;
 
+    // ─── BUG_491/BUG_494 — the evaluation form is mandatory when the Probation &
+    // Notice settings mark it so: every one of the seven criteria must be rated
+    // on the review (stored earlier or submitted now) before a decision can be
+    // taken. The tracker validates the same rule client-side; this is the
+    // server-side guarantee (ratings are editable until submission).
+    try {
+      const formSettings = await loadProbationNoticeSettings(db, String((decoded as any).tenantId ?? '') || null);
+      if (formSettings?.reviewFormRequired !== false) {
+        const rated = new Set<string>();
+        for (const r of sanitizeProbationRatings(probationData.ratings)) rated.add(r.criterion);
+        for (const r of bodyRatings) rated.add(r.criterion);
+        const missing = PROBATION_RATING_CRITERIA.filter(c => !rated.has(c));
+        if (missing.length) {
+          return NextResponse.json({
+            error: `Probation review form is mandatory (Probation & Notice settings). Rate all criteria before submitting — missing: ${missing.join(', ')}.`,
+            missingCriteria: missing,
+          }, { status: 400, headers: corsHeaders() });
+        }
+      }
+    } catch { /* settings optional — never block a decision on a config read */ }
+
     // ─── BUG_478/#7d — probation start/period edits sync Employee.dateOfJoining ───
     // When the PATCH moves the probation start date, the employee's joining
     // date is synced so tenure/probation records stay consistent.
@@ -423,6 +444,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       // Permission gate for the current tier
       let allowed = isMDAdmin || resolved.userIds.includes(String(decoded.userId));
       if (!allowed && currentTierDef.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole)) allowed = true;
+      // BUG_490 — a reporting-manager tier that resolves to NOBODY (the employee
+      // has no reporting manager, or the manager has no user account) must not
+      // park the review forever: HR admins act as the fallback audience there.
+      if (!allowed && currentTierDef.approverType === 'reporting_manager' && !resolved.userIds.length && isHRAdmin) allowed = true;
       if (!allowed) {
         return NextResponse.json({
           error: `This probation review is waiting for approval from: ${resolved.label}. You are not an approver at this stage.`,
@@ -764,6 +789,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           try {
             await db.notification.create({
               data: {
+                tenantId: String((decoded as any).tenantId),
                 userId: hr.id,
                 title: `Probation Decision Finalized — ${empName}`,
                 message: `The probation approval chain has completed for ${empName}.\n\nFinal Decision: ${decisionLabel}\nComments: ${comments || 'No comments'}`,
@@ -771,7 +797,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
                 category: 'probation_completed',
                 isRead: false,
                 isEmailSent: false,
-                actionUrl: '/employees/probation',
+                link: '/employees/probation',
               },
             }).catch(() => null);
           } catch { /* non-critical */ }
@@ -849,6 +875,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           try {
             await db.notification.create({
               data: {
+                tenantId: String((decoded as any).tenantId),
                 userId: md.id,
                 title: `Probation Review Needs Your Final Approval — ${empName}`,
                 message: `HR has submitted their decision for ${empName}'s probation review.\n\nHR Decision: ${decisionLabel}\nHR Comments: ${comments || 'No comments'}\n\nPlease review and provide your final confirmation.`,
@@ -856,7 +883,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
                 category: 'probation_md_review',
                 isRead: false,
                 isEmailSent: false,
-                actionUrl: '/employees/probation',
+                link: '/employees/probation',
               },
             }).catch(() => null);
           } catch { /* non-critical */ }
@@ -1020,6 +1047,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           try {
             await db.notification.create({
               data: {
+                tenantId: String((decoded as any).tenantId),
                 userId: hr.id,
                 title: `Probation Decision Finalized — ${empName}`,
                 message: `MD/Admin has finalized the probation decision for ${empName}.\n\nFinal Decision: ${decisionLabel}\nMD Comments: ${comments || 'No comments'}\n\nThe employee's status has been updated accordingly.`,
@@ -1027,7 +1055,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
                 category: 'probation_completed',
                 isRead: false,
                 isEmailSent: false,
-                actionUrl: '/employees/probation',
+                link: '/employees/probation',
               },
             }).catch(() => null);
           } catch { /* non-critical */ }

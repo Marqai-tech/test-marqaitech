@@ -234,18 +234,26 @@ export async function GET(request: Request) {
       const st = String(review.status || 'pending').toLowerCase();
       const active = ['pending', 'in_progress'].includes(st);
       const stage = String(probationData.workflowStage || 'hr_review');
+      const stageDone = stage === 'completed';
+      // BUG_490 — a review finalized as an EXTENSION (status in_progress, stage
+      // completed) is re-openable: it acts at TIER 1 of the chain again, so the
+      // UI gates Confirm/Extend on the first tier's approvers, not on the tier
+      // that finalized the earlier cycle.
+      const reopened = active && stageDone && String(probationData.decision || '').toLowerCase() === 'extend';
       const tierIndex = Math.min(Math.max(1, Number(probationData.tierIndex) || (stage === 'hr_review' ? 1 : stage.startsWith('tier_') ? Number(stage.slice(5)) || 1 : 1)), Math.max(1, tiers.length));
       const currentTier = tiers[tierIndex - 1] || null;
       const stageLabel = !active
         ? 'Completed'
-        : tiers.length > 1
-          ? `Awaiting ${currentTier?.approverName || currentTier?.approverType || 'approver'} (tier ${tierIndex} of ${tiers.length})`
-          : `Awaiting ${currentTier?.approverName || 'approver'}`;
+        : reopened
+          ? `Extended — open for re-evaluation${tiers.length ? ` (${tiers[0]?.approverName || 'approver'} evaluates first)` : ''}`
+          : tiers.length > 1
+            ? `Awaiting ${currentTier?.approverName || currentTier?.approverType || 'approver'} (tier ${tierIndex} of ${tiers.length})`
+            : `Awaiting ${currentTier?.approverName || 'approver'}`;
       // Resolved audience of the tier that acts NEXT (for the client's canAct
       // gate): the current tier of an open review, or tier 1 of a fresh
       // re-evaluation when the previous review is finalized but the employee is
       // still on probation. The server PATCH gate stays authoritative.
-      const actTierIdx = active ? tierIndex : 1;
+      const actTierIdx = active && !reopened ? tierIndex : 1;
       const actTier = tiers[actTierIdx - 1] || null;
       const currentTierUserIds: string[] = [];
       if (actTier) {
@@ -407,7 +415,10 @@ export async function GET(request: Request) {
     // response (the cron endpoint may not be scheduled for this tenant). ───
     if (searchParams.get('alerts') === '1' && tenantId) {
       try {
-        const { after } = await import('next');
+        // `after` is exported from next/server (Next ≥ 15.1); the import is
+        // dynamic so older runtimes fall back to the bounded inline run below.
+        const { after } = await import('next/server');
+        if (typeof after !== 'function') throw new Error('after() unavailable');
         after(async () => {
           const { runProbationAlerts } = await import('@/lib/probation-notify');
           await runProbationAlerts(db as any, tenantId, { request });
@@ -532,7 +543,7 @@ export async function POST(request: Request) {
         { status: 400, headers: corsHeaders() }
       );
     }
-    const { validateEffectiveDate, appendProbationHistory, sanitizeProbationRatings, averageProbationRating, PROBATION_RATING_CRITERIA } = await import('@/lib/probation-workflow');
+    const { validateEffectiveDate, appendProbationHistory, sanitizeProbationRatings, averageProbationRating, PROBATION_RATING_CRITERIA, loadProbationNoticeSettings } = await import('@/lib/probation-workflow');
     const effectiveDateError = validateEffectiveDate(effectiveDate, employee.dateOfJoining);
     if (effectiveDateError) {
       return NextResponse.json({ error: effectiveDateError }, { status: 400, headers: corsHeaders() });
@@ -543,9 +554,11 @@ export async function POST(request: Request) {
     // Notice settings mark the review form mandatory, every criterion must be
     // rated before the review can be submitted.
     const ratingList = sanitizeProbationRatings(ratings);
-    const empRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null);
-    const pnCfg = empRules?.probationNotice || null;
-    if (pnCfg?.reviewFormRequired) {
+    // BUG_494 — the same merged Probation & Notice settings the [id] PATCH route
+    // enforces (defaults included), so a review can never be created without
+    // the mandatory ratings and then fail its own tier-1 auto-advance.
+    const pnCfg = await loadProbationNoticeSettings(db, String((decoded as any).tenantId ?? '') || null);
+    if (pnCfg?.reviewFormRequired !== false) {
       const missingCriteria = PROBATION_RATING_CRITERIA.filter((c) => !ratingList.some((r) => r.criterion === c));
       if (missingCriteria.length) {
         return NextResponse.json(
@@ -951,6 +964,7 @@ export async function POST(request: Request) {
         const { PATCH } = await import('./[id]/route');
         const patchReq = new Request(request.url, { method: 'PATCH', headers: request.headers, body: JSON.stringify(patchBody) });
         const patchRes = await PATCH(patchReq, { params: Promise.resolve({ id: (review as any).id }) });
+        if (!patchRes) throw new Error('probation [id] PATCH returned no response');
         const patchData: any = await patchRes.json().catch(() => ({}));
         if (patchRes.ok) {
           advanced = { message: patchData?.message || null, probation: patchData?.probation || null };

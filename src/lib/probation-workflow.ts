@@ -252,6 +252,83 @@ async function ensureDocumentWorkflowColumns(db: any) {
   for (const statement of statements) await db.$executeRawUnsafe(statement);
 }
 
+/**
+ * BUG_493 — leave policy switch on confirmation. Leave Setup policy cards
+ * (LeavePolicyRule) carry employee-status eligibility (`empStatusJson`, e.g.
+ * ["Probation"] / ["Confirmed"]); the apply-leave resolver evaluates that
+ * eligibility live against Employee.employeeStatus, so the status flip above
+ * already moves the employee from the probation card(s) to the confirmed
+ * card(s). This step makes the switch explicit and auditable:
+ *   • lists the cards that applied before (as probation) and after (as confirmed)
+ *   • when the employee record holds EXPLICIT card assignments
+ *     (Employee.leavePolicyIds, the Policies tab) that no longer apply, swaps
+ *     them for the best confirmed-eligible card through the shared policy
+ *     assignment helper (same storage as /api/employees/[id]/policies)
+ * Returns readable audit lines; never throws.
+ */
+export async function switchLeavePolicyOnConfirmation(db: any, params: {
+  employeeId: string; tenantId: string; actorId: string | null; reviewId: string;
+}): Promise<string[]> {
+  const lines: string[] = [];
+  try {
+    const emp = await db.employee.findUnique({
+      where: { id: params.employeeId },
+      select: { id: true, companyId: true, employeeType: true, branchId: true, departmentId: true, gender: true, employeeStatus: true },
+    });
+    if (!emp) return lines;
+    const { matchesEmployee } = await import('@/lib/leave-policy-resolver');
+    let rules: Array<Record<string, any>> = [];
+    try {
+      rules = await db.$queryRawUnsafe(
+        `SELECT r."id", r."name", r."employmentType", r."branchId", r."departmentId", r."genderApplicability", r."employeeIds", r."empStatusJson"
+           FROM "LeavePolicyRule" r
+          WHERE r."status" = 'active' AND r."companyId" = $1
+          ORDER BY r."priority" DESC NULLS LAST, r."createdAt" ASC`,
+        emp.companyId,
+      );
+    } catch { /* rule table optional */ }
+    if (!rules.length) return lines;
+    const scopeOf = (r: Record<string, any>) => ({
+      employmentType: r.employmentType, branchId: r.branchId, departmentId: r.departmentId,
+      genderApplicability: r.genderApplicability, employeeIds: r.employeeIds, empStatusJson: r.empStatusJson,
+    });
+    const matchesNow = (r: Record<string, any>) => matchesEmployee(emp, scopeOf(r)).match;
+    // Only status-restricted cards make the switch visible.
+    const statusScoped = rules.filter(r => { try { return Array.isArray(JSON.parse(r.empStatusJson || 'null')) && JSON.parse(r.empStatusJson).length > 0; } catch { return false; } });
+    if (statusScoped.length) {
+      const beforeScoped = statusScoped.filter(r => matchesEmployee({ ...emp, employeeStatus: 'probation' }, scopeOf(r)).match).map(r => r.name);
+      const afterScoped = statusScoped.filter(matchesNow).map(r => r.name);
+      lines.push(`Leave policy eligibility switched with the status (Probation → Confirmed): ${beforeScoped.join(', ') || 'none'} → ${afterScoped.join(', ') || 'none'}`);
+    }
+    // Explicit card assignments that no longer apply are swapped for the best
+    // confirmed-eligible card (same storage as the employee Policies tab).
+    let explicitIds: string[] = [];
+    try {
+      const rows = await db.$queryRawUnsafe(`SELECT "leavePolicyIds" FROM "Employee" WHERE "id" = $1`, emp.id) as Array<{ leavePolicyIds: string | null }>;
+      const parsed = JSON.parse(rows?.[0]?.leavePolicyIds || '[]');
+      if (Array.isArray(parsed)) explicitIds = parsed.map(String).filter(Boolean);
+    } catch { /* no explicit assignments */ }
+    const stale = explicitIds.filter(id => { const r = rules.find(x => x.id === id); return r && !matchesNow(r); });
+    if (stale.length) {
+      const replacement = rules.find(r => matchesNow(r) && !explicitIds.includes(r.id) && (r.empStatusJson || '').toLowerCase().includes('confirmed')) || rules.find(r => matchesNow(r) && !explicitIds.includes(r.id));
+      const nextIds = explicitIds.filter(id => !stale.includes(id));
+      if (replacement) nextIds.push(replacement.id);
+      const { assignEmployeePolicies } = await import('@/lib/transfer-policies');
+      await assignEmployeePolicies(db, emp.id, { leavePolicyIds: JSON.stringify(nextIds) });
+      const staleNames = stale.map(id => (rules.find(r => r.id === id)?.name) || id).join(', ');
+      lines.push(`Explicit leave policy assignment updated on confirmation: ${staleNames} → ${replacement ? replacement.name : 'no confirmed-eligible card configured (scope-matched cards apply automatically)'}`);
+      await writeAuditLog(db, {
+        userId: params.actorId, action: 'PROBATION_CONFIRMED', module: 'employees', targetEmployeeId: emp.id,
+        section: 'job', fieldName: 'leavePolicyIds', oldValue: JSON.stringify(explicitIds), newValue: JSON.stringify(nextIds),
+        details: `Leave policy cards switched on probation confirmation (review ${params.reviewId}): ${staleNames} → ${replacement?.name || 'scope-matched'}.`,
+      }).catch(() => null);
+    }
+  } catch (e) {
+    console.warn('[probation-workflow] leave policy switch skipped:', e instanceof Error ? e.message : e);
+  }
+  return lines;
+}
+
 export async function applyFinalProbationDecision(params: {
   db: any;
   tenantId: string;
@@ -289,7 +366,10 @@ export async function applyFinalProbationDecision(params: {
   const dateError = validateEffectiveDate(effectiveDate, employee.dateOfJoining);
   if (dateError) throw new Error(dateError);
 
-  const decision = params.action === 'approve'
+  // Typed as a plain string so the terminate branch below (kept for the
+  // explicit terminate decision — not produced by the tracker today) stays a
+  // complete state machine for the type-checker.
+  const decision: string = params.action === 'approve'
     ? 'confirm'
     : params.action === 'extend'
       ? 'extend'
@@ -354,6 +434,12 @@ export async function applyFinalProbationDecision(params: {
         details: `Employee confirmed via probation review ${reviewId} (effective ${new Date(effectiveDate).toLocaleDateString('en-IN')}).`,
       });
     } catch { /* audit non-critical */ }
+    // BUG_493 — the leave policy switches from the probation card(s) to the
+    // confirmed card(s) with the status (eligibility is evaluated live by the
+    // leave resolver); explicit card assignments are swapped + audited here.
+    try {
+      data.leavePolicySwitch = await switchLeavePolicyOnConfirmation(db, { employeeId, tenantId, actorId: params.actorId, reviewId });
+    } catch { /* policy switch is best-effort — confirmation already applied */ }
     // BUG_493 — post-confirmation notice period comes from the Probation &
     // Notice settings (Configuration & Settings): noticeAfter for the
     // employee's employment type, managersNotice when they are management.
@@ -515,6 +601,7 @@ export async function applyFinalProbationDecision(params: {
       noticePeriodDays: decision === 'confirm' ? data.noticePeriodDaysApplied ?? null : null,
       confirmationLetterDocumentId: data.confirmationLetter || null,
       confirmationLetterRowId: data.confirmationLetterRowId || null,
+      leavePolicySwitch: Array.isArray(data.leavePolicySwitch) ? data.leavePolicySwitch : [],
       autoLetterSetting: settings?.autoLetter !== false,
       inApp: inAppResult ? 'sent' : 'skipped', email: emailResult?.success ? 'sent' : (employee.email ? 'failed' : 'skipped'),
       timestamp: new Date().toISOString(),
