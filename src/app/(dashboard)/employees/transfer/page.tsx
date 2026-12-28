@@ -173,23 +173,48 @@ export default function TransferPage() {
   const parsed = selectedEmpOpt ? parseOption(selectedEmpOpt) : null;
   // BUG_316 — the picker offers ACTIVE employees only: the server list when it
   // answered, otherwise the client-side mirror of the same rule.
-  const moveCandidates = useMemo(
-    () => (eligible.length ? eligible : employees.filter((e: any) => isMoveEligibleEmployee(e))),
-    [eligible, employees],
-  );
+  // BUG-TRANSFER-PICKER-NULL — the server eligible rows come shaped
+  // {id, code, name, designation, department, branch, salary, dateOfJoining}
+  // while the /api/employees rows are {firstName, lastName, employeeId, …}.
+  // The old mapping read only the second shape, so every server row produced
+  // an empty label (" · <id>") that was filtered out — the Select Employee
+  // dropdown rendered nothing on tenants whose DB returns the eligible list.
+  // Normalize BOTH shapes into one enriched row so every consumer below
+  // (options, selection matcher, panels, submit payload) keeps working.
+  const moveCandidates = useMemo(() => {
+    const src = eligible.length ? eligible : employees.filter((e: any) => isMoveEligibleEmployee(e));
+    return src.map((e: any) => {
+      const nm = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim() || String(e.name || '').trim();
+      const code = String(e.employeeId || e.code || '').trim();
+      const wrap = (v: any, key: string) => {
+        if (v && typeof v === 'object') return v;
+        if (!v) return v;
+        return { [key]: String(v) };
+      };
+      return {
+        ...e,
+        firstName: nm,
+        lastName: '',
+        employeeId: code || (e.id || ''),
+        designation: wrap(e.designation, 'title'),
+        department: wrap(e.department, 'name'),
+        branch: wrap(e.branch, 'name'),
+      };
+    }).filter((e: any) => !!e.id);
+  }, [eligible, employees]);
   const empOptions = useMemo(
-    () => moveCandidates.map((e: any) => `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim() + ' · ' + (e.employeeId || e.id || '')).filter((x: string) => !x.startsWith(' · ')),
+    () => moveCandidates.map((e: any) => `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim() + ' · ' + (e.employeeId || e.code || e.id || '')).filter((x: string) => !x.startsWith(' · ')),
     [moveCandidates],
   );
   const selectedEmp = parsed
     ? (moveCandidates.find((e: any) => {
-        const eid = e.employeeId || e.id || '';
-        const ename = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim();
+        const eid = String(e.employeeId || e.code || e.id || '');
+        const ename = `${(e.firstName || '').trim()} ${(e.lastName || '').trim()}`.trim() || String(e.name || '').trim();
         return (parsed.id && eid === parsed.id) || (parsed.name && ename === parsed.name);
       }) || null)
     : null;
 
-  const selName = selectedEmp ? `${(selectedEmp.firstName || '').trim()} ${(selectedEmp.lastName || '').trim()}`.trim() : '';
+  const selName = selectedEmp ? `${(selectedEmp.firstName || '').trim()} ${(selectedEmp.lastName || '').trim()}`.trim() || String(selectedEmp.name || '').trim() : '';
 
   // Full employee record (grade / salary live in extra DB columns returned by
   // the detail API, not by the list endpoint).

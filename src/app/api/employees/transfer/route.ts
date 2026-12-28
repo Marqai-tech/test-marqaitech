@@ -962,7 +962,24 @@ export async function GET(request: Request) {
        status active + joined (DOJ <= today) + NO pending/approved (or
        processing) Termination and NO pending/approved/notice-period
        Resignation (NOT EXISTS — separated staff never appear as movable
-       people). The page falls back to a client-side filter of the same rule. */
+       people). The page falls back to a client-side filter of the same rule.
+       BUG-TRANSFER-PICKER-NULL — on databases without the Termination or
+       Resignation tables (Postgres 42P01) the query threw and the catch
+       silently delivered an EMPTY eligible list, so the picker could render
+       nothing. Detect that case and retry the same rule without the
+       separation NOT EXISTS clauses instead of giving up. */
+    const mapEligRows = (rows: Array<Record<string, unknown>> | null | undefined) => (rows || []).map((e) => ({
+      id: e.id,
+      code: e.code || '',
+      name: `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim(),
+      designation: e.designation || '',
+      designationLevel: e.designationLevel ?? null,
+      department: e.department || '',
+      branch: e.branch || '',
+      salary: e.salary != null ? Number(e.salary) : null,
+      dateOfJoining: e.dateOfJoining,
+      employeeStatus: e.employeeStatus || '',
+    }));
     try {
       const eligRows = await db.$queryRawUnsafe(
         `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."dateOfJoining", e."salary", e."employeeStatus",
@@ -979,19 +996,32 @@ export async function GET(request: Request) {
          ORDER BY e."firstName" ASC, e."lastName" ASC
          LIMIT 500`,
       ) as Array<Record<string, unknown>>;
-      responseExtras.eligibleEmployees = (eligRows || []).map((e) => ({
-        id: e.id,
-        code: e.code || '',
-        name: `${String(e.firstName || '').trim()} ${String(e.lastName || '').trim()}`.trim(),
-        designation: e.designation || '',
-        designationLevel: e.designationLevel ?? null,
-        department: e.department || '',
-        branch: e.branch || '',
-        salary: e.salary != null ? Number(e.salary) : null,
-        dateOfJoining: e.dateOfJoining,
-        employeeStatus: e.employeeStatus || '',
-      }));
-    } catch { responseExtras.eligibleEmployees = []; }
+      responseExtras.eligibleEmployees = mapEligRows(eligRows);
+    } catch (err) {
+      const msg = String((err as any)?.message || '');
+      const pgCode = String((err as any)?.meta?.code || (err as any)?.code || '');
+      if (pgCode.includes('42P01') || msg.includes('42P01') || /relation "(Termination|Resignation)" does not exist/i.test(msg)) {
+        try {
+          const rows2 = await db.$queryRawUnsafe(
+            `SELECT e."id", e."employeeId" AS "code", e."firstName", e."lastName", e."dateOfJoining", e."salary", e."employeeStatus",
+                    d."name" AS "department", des."title" AS "designation", des."level" AS "designationLevel", b."name" AS "branch"
+             FROM "Employee" e
+             LEFT JOIN "Department" d ON d."id" = e."departmentId"
+             LEFT JOIN "Designation" des ON des."id" = e."designationId"
+             LEFT JOIN "Branch" b ON b."id" = e."branchId"
+             WHERE e."status" = 'active'
+               AND (e."dateOfJoining" IS NULL OR e."dateOfJoining" <= NOW())
+               AND (e."employeeStatus" IS NULL OR e."employeeStatus" NOT IN ('terminated','resigned','exited','relieved'))
+             ORDER BY e."firstName" ASC, e."lastName" ASC
+             LIMIT 500`,
+          ) as Array<Record<string, unknown>>;
+          responseExtras.eligibleEmployees = mapEligRows(rows2);
+        } catch { responseExtras.eligibleEmployees = []; }
+      } else {
+        console.error('[Transfer GET] eligible employees query failed:', err);
+        responseExtras.eligibleEmployees = [];
+      }
+    }
 
     /* ─── Recent transfers list (+ engine approval status, BUG_522) ─── */
     const conditions: string[] = [];
