@@ -27,6 +27,11 @@ import {
 import { saveEmployeeCreationPrefs, profileCompletionDueDate, resolveEmployeeRole } from '@/lib/employee-creation-prefs';
 // BUG_554 — PF Member ID composed from the selected plant's PF sub code.
 import { pfMemberIdParts, composePfMemberId } from '@/lib/employee-id-format';
+// BUG_318 (CTC capture at Add Employee) — the form's Annual CTC (+ default
+// component breakdown) is persisted through the shared compensation lib, which
+// writes the EmployeeCompensation row and keeps the legacy Employee.salary
+// column (read by Transfer / Promotion and the employee list) in sync.
+import { upsertCompensation } from '@/lib/employee-compensation';
 
 function generateRandomPassword(length = 12): string {
   const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -2081,6 +2086,47 @@ export async function POST(request: Request) {
         console.warn('[Employees POST] experience/skill/dependent/achievement rows update failed:', rowsErr);
       }
 
+      // ─── BUG_318 (CTC capture at Add Employee) — persist the Annual CTC the
+      // form now captures (HR's report: CTC was nowhere capturable, so the
+      // Transfer page showed ₹0). BEST-EFFORT: a compensation failure must
+      // never fail the employee creation — log it and surface a warning in the
+      // response instead. upsertCompensation writes the EmployeeCompensation
+      // row (source 'add_employee', effective from the joining date, with the
+      // form's ctcComponents breakdown when sent) and keeps the legacy
+      // Employee.salary column in sync — the column the Transfer / Promotion
+      // pages and the employee list actually read.
+      let compensationWarning: string | null = null;
+      const addEmployeeCtc = Number(body.ctc);
+      if (Number.isFinite(addEmployeeCtc) && addEmployeeCtc > 0) {
+        try {
+          const compRow = await upsertCompensation(db as unknown as Parameters<typeof upsertCompensation>[0], {
+            employeeId: employee.id,
+            ctc: addEmployeeCtc,
+            components: body.ctcComponents ?? undefined,
+            effectiveFrom: body.dateOfJoining || null,
+            source: 'add_employee',
+            createdById: decodedUserId,
+          });
+          // Future DOJ: the lib syncs Employee.salary only when the new row
+          // starts today or earlier (that is when it closes a previous row).
+          // A joiner whose DOJ is still ahead must show the real CTC on
+          // Transfer / Promotion right away too, so sync the column here as
+          // well (best-effort — the compensation row stays authoritative).
+          const effFrom = compRow?.effectiveFrom ? new Date(compRow.effectiveFrom as string | Date) : null;
+          if (effFrom && !isNaN(effFrom.getTime()) && effFrom.getTime() > Date.now()) {
+            try {
+              await db.employee.update({
+                where: { id: employee.id },
+                data: { salary: addEmployeeCtc, salaryCurrency: 'INR' },
+              });
+            } catch { /* salary column may not exist on a legacy tenant — non-fatal */ }
+          }
+        } catch (compErr) {
+          compensationWarning = `Employee saved, but the Annual CTC could not be recorded: ${(compErr as Error)?.message || 'unknown error'}`;
+          console.warn('[Employees POST] BUG_318 compensation upsert failed (non-fatal):', compErr);
+        }
+      }
+
       if (isAuthed && decodedUserId) {
         try {
           await db.auditLog.create({
@@ -2802,6 +2848,10 @@ export async function POST(request: Request) {
           employee,
           employeeId: employee.employeeId, // BUG-15/16: explicitly include employeeId for the frontend
           employeeDbId: employee.id, // internal DB ID
+          // BUG_318 (CTC capture at Add Employee) — present only when the
+          // best-effort compensation save failed; employee creation itself
+          // always succeeds at this point.
+          ...(compensationWarning ? { compensationWarning } : {}),
           ...(invitationResult ? {
             invitation: invitationResult,
             // BUG_483 — the message names the real outcome: a failed provider

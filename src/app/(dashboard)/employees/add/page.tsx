@@ -23,6 +23,11 @@ import { buildInvitationEmailPreview } from '@/lib/invitation-email';
 // helpers shared with POST /api/employees, which issues the real number).
 import { composePfMemberId } from '@/lib/employee-id-format';
 import { profileCompletionDueDate, PROFILE_COMPLETION_DUE_OPTIONS } from '@/lib/employee-creation-prefs';
+// BUG_318 (CTC capture at Add Employee) — the Annual CTC breakdown is derived
+// with the shared compensation lib's default structure (Basic / HRA /
+// Employer PF / Special allowance) so the form and the compensation API agree,
+// and ₹ formatting matches the rest of the product (Transfer / Promotion).
+import { defaultComponentsFromCtc, formatInrCtc } from '@/lib/employee-compensation';
 // Company Mapping — the Company field is AUTO-BOUND to the header
 // CompanySwitcher (companyContextStore hydrated from /api/me/context): it
 // mirrors whatever the switcher currently shows, and the shown company is
@@ -115,6 +120,12 @@ const INIT: FormState = {
   // switcher context at save time and sent as payload.companyId.
   mgr: '', branch: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
+  // BUG_318 (CTC capture at Add Employee) — the Annual CTC (₹ / year) entered
+  // in the Employment Information card (optional but recommended). Sent as
+  // `ctc` (+ `ctcComponents`) and persisted through upsertCompensation
+  // (source 'add_employee') right after the employee row is created. Being an
+  // INIT key it flows into Save Draft payloads and back on Resume.
+  ctc: '',
   contractor: '', contractStart: '', contractEnd: '', traineeEnd: '', probDays: '',
   punch: true, transport: '', bus: false, pickup: '', stay: false, qtr: '', room: '', entry: '', exit: '',
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
@@ -615,6 +626,25 @@ export default function AddEmployeePage() {
   const esiHasNonDigits = esiRaw.length > 0 && esiDigits.length !== esiRaw.length;
   const esiInvalid = esiTooLong || esiHasNonDigits;
 
+  // ─── BUG_318 (CTC capture at Add Employee) — Annual CTC parsing/validation.
+  // Optional but recommended: QA's report is that CTC was NOWHERE capturable,
+  // so the Transfer / Promotion pages showed ₹0. Employee Configuration →
+  // Profile Fields has no CTC/Salary entry that could mandate it, so — like
+  // the other unsettable-at-creation optional fields — it never joins the
+  // mandatory counter; an INVALID non-empty entry (not a positive number)
+  // blocks the save with an inline error. Commas / ₹ pasted in are tolerated.
+  // The breakdown is the auto-derived default structure from the shared lib
+  // (defaultComponentsFromCtc), so it always sums to the total — exactly what
+  // the compensation API validates.
+  const [showCtcBreak, setShowCtcBreak] = useState(false);
+  const ctcRaw = String(f.ctc || '').trim();
+  const ctcNum = Number(ctcRaw.replace(/[\s,₹]/g, ''));
+  const ctcInvalid = ctcRaw !== '' && (!Number.isFinite(ctcNum) || ctcNum <= 0);
+  const ctcComponents = useMemo(
+    () => (Number.isFinite(ctcNum) && ctcNum > 0 ? defaultComponentsFromCtc(ctcNum) : null),
+    [ctcNum],
+  );
+
   // BUG_456 — inline server-side error (duplicate mobile number / same-name
   // employee). Shown next to the field it concerns, not only as a toast.
   const [apiError, setApiError] = useState<string | null>(null);
@@ -659,7 +689,8 @@ export default function AddEmployeePage() {
   const hrManualPassword = String(loginCfg?.initialPassword || '').toLowerCase().includes('manual');
   const tempPasswordRequired = hrManualPassword && f.invite !== 'later';
   const tempPasswordMissing = tempPasswordRequired && !String(f.tempPassword || '').trim();
-  const valid = !missing.length && emailFmt && !mobileLenErr && !mobileMissing && !companyEmailMissing && !tempPasswordMissing;
+  // BUG_318 — an invalid (non-positive / non-numeric) Annual CTC blocks the save.
+  const valid = !missing.length && emailFmt && !mobileLenErr && !mobileMissing && !companyEmailMissing && !tempPasswordMissing && !ctcInvalid;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -1000,6 +1031,15 @@ export default function AddEmployeePage() {
         grade: f.grade,
         skill: f.skill,
         isHOD: f.hod,
+        // BUG_318 (CTC capture at Add Employee) — the Annual CTC + its default
+        // component breakdown. The POST handler persists them through
+        // upsertCompensation (source 'add_employee') after the employee row is
+        // created, keeping the legacy Employee.salary column (which Transfer /
+        // Promotion and the employee list read) in sync. Omitted entirely when
+        // HR left the field empty.
+        ...(Number.isFinite(ctcNum) && ctcNum > 0
+          ? { ctc: ctcNum, ctcComponents: ctcComponents ?? undefined }
+          : {}),
         // Bug sheet issue 1 — Notice Period from Employee Configuration
         // (Settings → Probation & Notice), per employment type.
         noticePeriodDays: noticeRowForType ? Number(noticeRowForType.noticeAfter) || undefined : undefined,
@@ -1091,6 +1131,11 @@ export default function AddEmployeePage() {
       // BUG-15/16: Use the actual saved employee ID from the API response
       const savedEmployeeId = data.employeeId || data.employee?.employeeId || empId;
       const savedEmployeeDbId = data.employeeDbId || data.employee?.id || null;
+
+      // BUG_318 (CTC capture at Add Employee) — the CTC save is best-effort on
+      // the server: when it failed the response carries a warning so HR knows
+      // why Transfer / Promotion may still show the old (₹0) value.
+      if (data.compensationWarning) toast(data.compensationWarning, 'red');
 
       // BUG-20: For 'Save & Add Another', confirm the save before resetting
       if (mode === 'another') {
@@ -1354,6 +1399,44 @@ export default function AddEmployeePage() {
                 <Err show={bad('skill')}>Required</Err>
               </Field>
               <TglF label="Head of Department (HOD)" value={f.hod} onChange={set('hod')} on="Yes — HOD" off="No" />
+              {/* BUG_318 (CTC capture at Add Employee) — the Annual CTC is
+                  captured at creation (optional but recommended — until now it
+                  was nowhere capturable, so Transfer / Promotion showed ₹0).
+                  The expander shows the auto-derived breakdown (Basic / HRA /
+                  Employer PF / Special allowance) that is sent with the
+                  payload; it always sums to the total. Editing later happens
+                  via the employee's Compensation (PUT /api/employees/{id}/compensation). */}
+              <Field
+                label="Annual CTC (₹ / year)"
+                span={3}
+                hint={ctcInvalid
+                  ? undefined
+                  : ctcNum > 0
+                    ? `${formatInrCtc(ctcNum)} per year · breakdown derived automatically — editable later via the employee's Compensation`
+                    : 'Recommended — drives Transfer / Promotion and the employee list. Leave empty only when the CTC is not decided yet.'}
+              >
+                <div className="row g8" style={{ alignItems: 'center' }}>
+                  <input
+                    className={`inp ${ctcInvalid ? 'err' : ''}`}
+                    style={{ maxWidth: 240 }}
+                    value={f.ctc}
+                    onChange={ev('ctc')}
+                    inputMode="numeric"
+                    placeholder="e.g. 600000 (₹ / year)"
+                  />
+                  {ctcNum > 0 && (
+                    <Btn small variant="ghost" icon={showCtcBreak ? 'down' : 'right'} onClick={() => setShowCtcBreak(!showCtcBreak)}>
+                      {showCtcBreak ? 'Hide breakdown' : 'View breakdown'}
+                    </Btn>
+                  )}
+                </div>
+                {ctcInvalid && <span className="ferr"><Icon name="alert" size={11} />Enter a positive number — annual cost to company in ₹ (e.g. 600000 for ₹6,00,000)</span>}
+                {ctcNum > 0 && showCtcBreak && ctcComponents && (
+                  <div className="cfg-sum" style={{ marginTop: 8 }}>
+                    {ctcComponents.map(c => <span key={c.component}><em>{c.component}</em>{formatInrCtc(c.annual)} · {formatInrCtc(c.monthly || 0)}/mo</span>)}
+                  </div>
+                )}
+              </Field>
               {/* BUG_465 — Reporting Manager is mandatory: every current employee
                   is a candidate (dedicated read endpoint, no page limit). The
                   placeholder is NEVER a selectable value, so the mandatory
