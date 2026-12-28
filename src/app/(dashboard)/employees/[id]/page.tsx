@@ -13,18 +13,44 @@ import { useAuthStore } from '@/store/authStore';
 import {
   bankSalaryAccountNotCreated,
   experiencedFromSectionData,
-  summarizeRequiredDocumentSlots,
+  requiredDocumentSlots,
+  type DocumentSlot,
 } from '@/lib/onboarding-validation';
 import '../emp-styles.css';
 import '../emp-me-styles.css';
 
-// BUG_438 — aligned with My Profile: Overseas (section JSON), Emergency and
-// Policies & Assignments were missing from the HR view; same details, only
-// edit rights differ.
+// BUG_438 — the HR Employee view shows the SAME sections as the employee's My
+// Profile (Personal, Job & Employment, Contact & Address, Emergency, Family &
+// Dependents, Bank, Education, Experience, Overseas, Documents, Policies &
+// Assignments, Assets); only edit rights differ.
 const PF_TABS = [
-  'Overview', 'Personal', 'Job & Employment', 'Contact & Family', 'Emergency', 'Bank & Identification',
-  'Experience & Education', 'Overseas', 'Documents', 'Policies & Assignments', 'Assets',
+  'Overview', 'Personal', 'Job & Employment', 'Contact & Address', 'Emergency', 'Family & Dependents',
+  'Bank', 'Education', 'Experience', 'Overseas', 'Documents', 'Policies & Assignments', 'Assets',
 ];
+
+// BUG_373 — payload of GET /api/employees/[id]/policies (scope-resolved attendance rules + mapped policies)
+interface PoliciesApiPayload {
+  employee?: { leavePolicyIds?: string | null };
+  options?: { leavePolicies?: { id: string; title?: string; name?: string }[] };
+  attendanceRules?: { resolved?: { name?: string } | null; source?: string | null } | null;
+  mapped?: {
+    leavePolicy?: { id: string; title?: string } | null;
+    attendancePolicy?: { id: string; title?: string } | null;
+    travelPolicy?: { id: string; title?: string } | null;
+    salaryStructure?: { id: string; name?: string } | null;
+  };
+}
+
+/** BUG_476 — the uploaded rows backing a required slot (legacy single 'aadhaar' covers both sides). */
+function slotDocs(slot: DocumentSlot, documents: any[]): any[] {
+  return (documents || []).filter((d) => {
+    if (!d || d.status === 'requested' || d.status === 'archived') return false;
+    const t = String(d.type || '').toLowerCase();
+    const st = slot.type.toLowerCase();
+    if (st === 'aadhaar_front' || st === 'aadhaar_back') return t === st || t === 'aadhaar';
+    return t === st || t === slot.key.toLowerCase();
+  });
+}
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -205,6 +231,9 @@ export default function EmployeeDetailPage() {
   const [editForm, setEditForm] = useState<Record<string, any>>({});
   const [saving, setSaving] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
+  // BUG_373 — Policies & Assignments tab reads the same HR mapping endpoint as
+  // the Policies & Assignments page (scope-resolved attendance rule + mapped policies).
+  const [policiesApi, setPoliciesApi] = useState<PoliciesApiPayload | null>(null);
 
   const { departments: deptObjs, branches: branchObjs, designations: desigObjs } = useCompanyOptionsWithIds();
   const { employees: allEmployees } = useEmployeeOptions();
@@ -248,6 +277,18 @@ export default function EmployeeDetailPage() {
   // (legitimate synchronous setState from the loader, see react-hooks rule).
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { fetchEmp(); }, [fetchEmp]);
+
+  // BUG_373 — policies mapping for this employee (read-only); policiesTick is bumped after a save.
+  const [policiesTick, setPoliciesTick] = useState(0);
+  useEffect(() => {
+    if (!empId) return;
+    let cancelled = false;
+    fetch(apiUrl(`/api/employees/${empId}/policies`), { headers: getAuthHeaders(), cache: 'no-store' })
+      .then(r => r.json())
+      .then(d => { if (!cancelled) setPoliciesApi(d?.data || d || null); })
+      .catch(() => { if (!cancelled) setPoliciesApi(null); });
+    return () => { cancelled = true; };
+  }, [empId, policiesTick]);
 
   // ─── Profile photo: upload parks in avatarPending, then the same
   // admin/HR approves it immediately (audit trail kept, photo goes live
@@ -394,6 +435,7 @@ export default function EmployeeDetailPage() {
       setEditing(false);
       setEditForm({});
       fetchEmp(); // refresh
+      setPoliciesTick((t) => t + 1); // BUG_373 — policies may have changed
     } catch (e: any) { toast(`Error: ${e.message}`, 'red'); }
     finally { setSaving(false); }
   };
@@ -522,14 +564,9 @@ export default function EmployeeDetailPage() {
     const d: unknown = sec?.data;
     return d && typeof d === 'object' && !Array.isArray(d) ? d as Record<string, unknown> : null;
   };
-  // Documents tab summary — same slot spec the ESS dashboard uses.
-  const docSlotSummary = summarizeRequiredDocumentSlots(
-    Array.isArray(emp.documents) ? emp.documents : [],
-    {
-      experienced: experiencedFromSectionData(profileSectionData('experience')),
-      salaryAccountNotCreated: bankSalaryAccountNotCreated(profileSectionData('bank')),
-    },
-  );
+  // BUG_475/476 — required-document slots are computed inside the Documents tab (same spec as the ESS dashboard).
+  // BUG_370/438 — probation window + finalized outcome (payload built by the API)
+  const probation = ((emp as any).probation || null) as Record<string, any> | null;
 
   return (
     <div className="content-in">
@@ -762,6 +799,12 @@ export default function EmployeeDetailPage() {
               <div><dt>Skill</dt><dd>{emp.skill || '—'}</dd></div>
               <div><dt>Employee Sub Type</dt><dd>{emp.employeeSubType || emp.subType || '—'}</dd></div>
               <div><dt>Company / Legal Entity</dt><dd>{(emp as any).company?.name || (emp as any).companyMappings?.[0]?.company?.name || (emp as any).companyName || '—'}</dd></div>
+              <div><dt>Sub Department</dt><dd>{emp.subDept || '—'}</dd></div>
+              <div><dt>Work Mode</dt><dd>{emp.workMode ? String(emp.workMode).charAt(0).toUpperCase() + String(emp.workMode).slice(1) : '—'}</dd></div>
+              <div><dt>Plant / Posting</dt><dd>{[emp.plant, emp.posting].filter(Boolean).join(' · ') || '—'}</dd></div>
+              <div><dt>Cost Centre</dt><dd>{emp.costCenter || '—'}</dd></div>
+              <div><dt>Shift</dt><dd>{emp.shift || '—'}</dd></div>
+              <div><dt>Notice Period (days)</dt><dd>{emp.noticePeriodDays ?? '—'}</dd></div>
               <div><dt>Branch</dt><dd>{branch}</dd></div>
               <div><dt>Reporting Manager</dt><dd>{mgr}</dd></div>
               <div><dt>Date of Joining</dt><dd>{fmtDate(emp.dateOfJoining)}</dd></div>
@@ -775,40 +818,65 @@ export default function EmployeeDetailPage() {
         </div>
       )}
 
-      {/* ─── Personal tab ─── */}
+      {/* ─── Personal tab (BUG_438 — same blocks as My Profile: Basic, Additional, Identity; BUG_439 — no Blood Group) ─── */}
       {tab === 'Personal' && (
-        <PS icon="user" title="Personal Details" cols={2}
+        <>
+        <PS icon="user" title="Basic Details" cols={2}
           onEdit={handleEdit} locked={!canEdit}
           fields={[
+            ['Salutation', emp.salutation || '—'],
             ['First Name', emp.firstName || '—', canEdit ? undefined : 'lock'],
-            ['Last Name', emp.lastName || '—', canEdit ? undefined : 'lock'],
             ['Middle Name', emp.middleName || '—'],
-            ['Date of Birth', fmtDate(emp.dateOfBirth), canEdit ? 'hr' : 'lock'],
+            ['Last Name', emp.lastName || '—', canEdit ? undefined : 'lock'],
+            ['Date of Birth', fmtDate(emp.dateOfBirth), 'hr'],
             ['Gender', emp.gender || '—'],
             ['Marital Status', emp.maritalStatus || '—', 'hr'],
             ['Nationality', emp.nationality || '—', 'hr'],
+            ['Religion', emp.religion || '—'],
             // BUG_439 — Blood Group is Health data; Health was removed from onboarding
-            ['Father\'s Name', emp.fatherName || '—'],
-            ['Mother\'s Name', emp.motherName || '—'],
-            ['Spouse Name', emp.spouseName || '—'],
             ['Physically Challenged', emp.physicallyChallenged || 'No'],
           ]}
         />
+        <PS icon="users" title="Additional Details" cols={2}
+          onEdit={handleEdit} locked={!canEdit}
+          sub="From Add Employee / Edit Employee and the onboarding Personal section"
+          fields={[
+            ['Father / Husband Name', emp.fatherName || '—'],
+            ['Mother\'s Name', emp.motherName || '—'],
+            ['Spouse Name', emp.spouseName || '—'],
+            ['No. of Children', emp.childrenCount ?? '—'],
+            ['Languages Known', emp.languagesKnown || '—'],
+            ['Hobbies', emp.hobbies || '—'],
+          ]}
+        />
+        <PS icon="idcard" title="Identity" cols={2}
+          onEdit={handleEdit} locked={!canEdit}
+          sub="Masked — use the eye icon to reveal"
+          fields={[
+            ['Aadhaar Number', emp.aadhaarNumber || '—', 'hr', { mask: emp.aadhaarNumber ? 'XXXX XXXX ' + String(emp.aadhaarNumber).slice(-4) : undefined, mono: true }],
+            ['PAN Number', emp.panNumber || '—', 'hr', { mono: true }],
+            ['Passport Number', emp.passportNumber || '—', 'hr', { mono: true }],
+            ['Tax ID', emp.taxId || '—'],
+          ]}
+        />
+        </>
       )}
 
-      {/* ─── Job & Employment tab ─── */}
+      {/* ─── Job & Employment tab (BUG_438 — identical blocks to My Profile) ─── */}
       {tab === 'Job & Employment' && (
         <>
         <PS icon="briefcase" title="Employment Details" cols={2}
           onEdit={handleEdit} locked={!canEdit}
           fields={[
-            ['Employee ID', emp.employeeId || '—', 'lock'],
+            ['Employee ID', emp.employeeId || '—', 'lock', { mono: true }],
             ['Date of Joining', fmtDate(emp.dateOfJoining), 'lock'],
-            ['Employment Type', emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—', 'hr'],
-            ['Employment Status', emp.employeeStatus || emp.status || 'active', 'hr'],
+            ['Company / Legal Entity', (emp as any).company?.name || (emp as any).companyMappings?.[0]?.company?.name || '—', 'lock'],
             ['Department', dept, 'hr'],
             ['Sub Department', emp.subDept || '—', 'hr'],
             ['Designation', desig, 'hr'],
+            ['Employment Type', emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—', 'hr'],
+            ['Employment Status', prettyKey(emp.employeeStatus || emp.status || 'active'), 'hr'],
+            ['Work Mode', emp.workMode ? String(emp.workMode).charAt(0).toUpperCase() + String(emp.workMode).slice(1) : '—', 'hr'],
             ['Branch / Location', branch, 'hr'],
             ['Plant', emp.plant || '—', 'hr'],
             ['Posting At', emp.posting || '—', 'hr'],
@@ -818,45 +886,110 @@ export default function EmployeeDetailPage() {
             ['Skill Level', emp.skill || '—'],
             ['Cost Centre', emp.costCenter || '—'],
             ['Shift', emp.shift || '—'],
-            ['Notice Period (days)', emp.noticePeriodDays || '30'],
+            ['Notice Period (days)', emp.noticePeriodDays ?? '—'],
             ['Login Role', role, 'hr'],
             ['Is Management', emp.isManagement ? 'Yes' : 'No'],
           ]}
         />
-        {/* BUG_438 — tenure / probation + reporting & approver info, as on My Profile */}
+        {/* BUG_370/438 — tenure / probation window + finalized outcome + reporting & approver info, as on My Profile */}
         <div className="pf-2">
-          <PS icon="clock" title="Tenure, Probation & Contract" locked cols={1} sub="Derived from the Date of Joining and employment status on record"
+          <PS icon="clock" title="Tenure, Probation & Contract" locked cols={1} sub="Derived from the Date of Joining, the probation review HR opened and the employment type on record"
             fields={[
               ['Tenure', tenureFrom(emp.dateOfJoining), 'lock'],
               ['Probation', String(emp.employeeStatus || '').toLowerCase() === 'probation' ? 'In probation' : empStatusLabel(emp.employeeStatus), 'lock'],
+              ['Probation period', probation?.probationPeriod ? `${probation.probationPeriod} month${Number(probation.probationPeriod) !== 1 ? 's' : ''}${Number(probation?.extensionPeriod) ? ` + ${probation.extensionPeriod} month${Number(probation.extensionPeriod) !== 1 ? 's' : ''} extension` : ''}` : '—', 'lock'],
+              ['Probation start date', probation && !probation.outcome ? fmtDate(probation.probationStart || emp.dateOfJoining) : '—', 'lock'],
+              ['Probation end / confirmation date', probation && !probation.outcome ? fmtDate(probation.probationEnd || probation.plannedConfirmationDate) : '—', 'lock'],
               ['Contract type', prettyKey(emp.employeeType), 'lock'],
               ['Source of hire', emp.sourceOfHire || '—', 'lock'],
             ]}
-          />
+          >
+            {probation?.outcome && (
+              <div style={{ marginTop: 10, border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'grid', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <b style={{ fontSize: 13 }}>Probation outcome</b>
+                  <Badge tone={String(probation.outcome) === 'extend' ? 'purple' : ['rejected', 'terminate', 'terminated'].includes(String(probation.outcome)) ? 'red' : 'green'}>
+                    {String(probation.outcome) === 'extend' ? 'Extended' : ['rejected', 'terminate', 'terminated'].includes(String(probation.outcome)) ? 'Terminated' : 'Confirmed'}
+                  </Badge>
+                </div>
+                <div className="muted xs">
+                  {probation.effectiveDate ? <>Effective {fmtDate(probation.effectiveDate)}</> : null}
+                  {probation.confirmedOn ? <> · Confirmed on {fmtDate(probation.confirmedOn)}</> : null}
+                  {probation.probationPeriod ? <> · Period {probation.probationPeriod} month{Number(probation.probationPeriod) !== 1 ? 's' : ''}</> : null}
+                  {probation.probationEnd ? <> · Ended {fmtDate(probation.probationEnd)}</> : null}
+                </div>
+                {Array.isArray(probation.ratings) && probation.ratings.length > 0 && (
+                  <div style={{ display: 'grid', gap: 4 }}>
+                    {probation.ratings.map((r: { criterion: string; score: number }, i: number) => (
+                      <div key={`${r.criterion}-${i}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                        <span>{r.criterion}</span>
+                        <b>{r.score}/5</b>
+                      </div>
+                    ))}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, borderTop: '1px solid var(--bd2)', paddingTop: 4 }}>
+                      <span className="muted">Average</span>
+                      <b>{probation.averageScore || '—'}/5</b>
+                    </div>
+                  </div>
+                )}
+                {probation.strengths ? <div style={{ fontSize: 12.5 }}><b>Strengths: </b><span className="muted">{String(probation.strengths)}</span></div> : null}
+                {probation.improvements ? <div style={{ fontSize: 12.5 }}><b>Areas of improvement: </b><span className="muted">{String(probation.improvements)}</span></div> : null}
+              </div>
+            )}
+          </PS>
           <PS icon="shield" title="Reporting & Approvers" locked cols={1} sub="Set by HR — drives approvals and escalation">
             {(!(emp.dottedManagers || []).length && !(emp.approvers || []).length && !(emp.directReports || []).length) ? (
-              <div className="info-b"><Icon name="info" size={15} /><div>No approver chain configured yet — requests currently go straight to HR.</div></div>
+              <div className="info-b"><Icon name="info" size={15} /><div>No reporting manager or approver chain assigned yet — requests currently go straight to HR.</div></div>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
+                {/* BUG_372 — the solid-line manager first, exactly like My Profile */}
+                <div style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 13 }}>{mgr}</b>
+                    <div className="muted xs">Reporting manager · {[emp.reportingManager?.designation?.title, emp.reportingManager?.employeeId].filter(Boolean).join(' · ') || 'direct manager on record'}</div>
+                  </div>
+                  <Badge tone="green">Primary approver</Badge>
+                </div>
                 {(emp.dottedManagers || []).map((d: { name?: string; managerType?: string; notes?: string }, i: number) => (
                   <div key={`dm-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px' }}>
                     <b style={{ fontSize: 13 }}>{d.name || '—'}</b>
                     <div className="muted xs">{d.managerType === 'dotted' ? 'Dotted-line / functional manager' : (d.managerType || 'Manager')}{d.notes ? ` · ${d.notes}` : ''}</div>
                   </div>
                 ))}
-                {(emp.approvers || []).map((a: { approverName?: string; approverType?: string }, i: number) => (
-                  <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <b style={{ fontSize: 13 }}>Approval tier {i + 1}</b>
-                    <div className="muted xs">{a.approverName || '—'} · {String(a.approverType || '').replace(/_/g, ' ')}</div>
+                {(emp.approvers || []).map((a: { approverName?: string; approverType?: string; approverLabel?: string; resolvedName?: string | null }, i: number) => (
+                  <div key={`ap-${i}`} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <b style={{ fontSize: 13 }}>Approval tier {i + 1} · {a.approverLabel || String(a.approverType || '').replace(/_/g, ' ')}</b>
+                    <div className="muted xs">{a.resolvedName || a.approverName || '—'}</div>
                   </div>
                 ))}
                 {(emp.directReports || []).length > 0 && (
-                  <div className="muted xs"><b>Direct reports:</b> {(emp.directReports || []).map((r: { firstName?: string; lastName?: string }) => `${r.firstName || ''} ${r.lastName || ''}`.trim()).filter(Boolean).join(', ')}</div>
+                  <div className="muted xs"><b>Direct reports:</b> {(emp.directReports || []).map((r: { name?: string; firstName?: string; lastName?: string }) => r.name || `${r.firstName || ''} ${r.lastName || ''}`.trim()).filter(Boolean).join(', ')}</div>
                 )}
               </div>
             )}
           </PS>
         </div>
+        {/* BUG_370/438 — company mapping (EmployeeCompanyMapping rows), as on My Profile */}
+        <PS icon="building" title="Company Mapping" locked sub="Companies / business units this employee is mapped to">
+          {(emp.companyMappings && emp.companyMappings.length > 0) ? (
+            <div style={{ display: 'grid', gap: 8 }}>
+              {(emp.companyMappings as any[]).map((m: any) => (
+                <div key={m.id} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 13 }}>{m.company?.name || '—'}</b>
+                    <div className="muted xs">{[m.designation?.title, m.department?.name, m.branch?.name, m.employeeCode].filter(Boolean).join(' · ') || '—'}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    {m.isPrimary && <Badge tone="green">Primary</Badge>}
+                    <Badge tone="blue">{m.status || 'active'}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="info-b"><Icon name="info" size={15} /><div>No additional company mappings on record.</div></div>
+          )}
+        </PS>
         </>
       )}
 
@@ -915,59 +1048,94 @@ export default function EmployeeDetailPage() {
         );
       })()}
 
-      {/* ─── Policies & Assignments tab (BUG_438 — same source as My Profile) ─── */}
-      {tab === 'Policies & Assignments' && (
-        <PS icon="file" title="Policies & Assignments" locked sub="Assigned by HR — read-only">
-          <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
-            <FV label="Leave Policy" value={emp.policies?.leave?.name || '—'} kind="lock" sub={emp.policies?.leave ? 'Assigned by HR' : 'No policy assigned'} />
-            <FV label="Attendance / Shift Policy" value={emp.policies?.attendance?.name || '—'} kind="lock" sub={emp.policies?.attendance ? 'Assigned by HR' : 'No policy assigned'} />
-            <FV label="Salary Structure" value={emp.policies?.salaryStructure?.name || '—'} kind="lock" sub={emp.policies?.salaryStructure ? 'Assigned by HR' : 'No structure assigned'} />
-            <FV label="Shift" value={emp.shift || '—'} kind="lock" sub="From the employee record" />
-          </dl>
-        </PS>
-      )}
+      {/* ─── Policies & Assignments tab (BUG_438/373 — same rows as My Profile: rule ids + scope-resolved attendance + mapped documents) ─── */}
+      {tab === 'Policies & Assignments' && (() => {
+        const pol = (emp.policies || {}) as { leave?: { id: string; name: string; kind?: string }[]; attendance?: { name: string; kind?: string } | null; travel?: { name: string } | null; salaryStructure?: { name: string } | null };
+        const leaveNames: string[] = (Array.isArray(pol.leave) ? pol.leave : []).map((p) => p?.name).filter(Boolean);
+        const docLeave = policiesApi?.mapped?.leavePolicy?.title || null;
+        if (docLeave && !leaveNames.includes(docLeave)) leaveNames.push(docLeave);
+        try {
+          const raw = policiesApi?.employee?.leavePolicyIds;
+          const ids: string[] = typeof raw === 'string' ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
+          for (const id of ids) {
+            const opt = (policiesApi?.options?.leavePolicies || []).find((p) => p.id === id);
+            const nm = opt?.title || opt?.name;
+            if (nm && !leaveNames.includes(nm)) leaveNames.push(nm);
+          }
+        } catch { /* not JSON */ }
+        const resolvedAttendance = policiesApi?.attendanceRules?.resolved?.name || null;
+        const attendanceRule = pol.attendance?.name || resolvedAttendance || policiesApi?.mapped?.attendancePolicy?.title || null;
+        const attendanceSub = pol.attendance?.kind
+          || (resolvedAttendance ? (policiesApi?.attendanceRules?.source ? `Resolved from attendance policy scope (${String(policiesApi.attendanceRules.source).replace(/_/g, ' ')})` : 'Resolved from attendance policy scope') : null)
+          || (policiesApi?.mapped?.attendancePolicy ? 'Assigned by HR' : null);
+        const travel = pol.travel?.name || policiesApi?.mapped?.travelPolicy?.title || null;
+        const salary = pol.salaryStructure?.name || policiesApi?.mapped?.salaryStructure?.name || null;
+        const rows: [string, string, string][] = [
+          ['Leave Policy', leaveNames.length ? leaveNames.join(', ') : '—', leaveNames.length ? 'Assigned by HR' : 'No policy assigned'],
+          ['Attendance / Shift Policy', attendanceRule || '—', attendanceSub || 'No policy assigned'],
+          ['Travel Policy', travel || '—', travel ? 'Assigned by HR' : 'No policy assigned'],
+          ['Salary Structure', salary || '—', salary ? 'Assigned by HR' : 'No structure assigned'],
+          ['Shift', emp.shift || '—', 'From the employee record'],
+        ];
+        return (
+          <PS icon="file" title="Policies & Assignments" locked sub="Assigned by HR — read-only">
+            <dl className="fv-grid" style={{ gridTemplateColumns: 'repeat(2,minmax(0,1fr))', margin: 0 }}>
+              {rows.map(([l, v, sub]) => <FV key={l} label={l} value={v} kind="lock" sub={sub} />)}
+            </dl>
+          </PS>
+        );
+      })()}
 
-      {/* ─── Contact & Family tab ─── */}
-      {tab === 'Contact & Family' && (
+      {/* ─── Contact & Address tab (BUG_438 — same rows as My Profile) ─── */}
+      {tab === 'Contact & Address' && (
         <>
-          <PS icon="phone" title="Contact & Address" cols={2}
+          <PS icon="phone" title="Contact" cols={2}
             onEdit={handleEdit} locked={!canEdit}
             fields={[
               ['Official Email', emp.email || '—', 'lock'],
               ['Personal Email', emp.personalEmail || '—'],
               ['Mobile Number', emp.phone || '—'],
               ['Alternate Mobile', emp.alternatePhone || '—'],
+              ['Work Phone', emp.workPhone || '—'],
+              ['LinkedIn', emp.linkedinUrl || '—'],
+            ]}
+          />
+          <PS icon="building" title="Address" cols={2}
+            onEdit={handleEdit} locked={!canEdit}
+            sub="Current address is written back from the onboarding Address section when it differs from the permanent one"
+            fields={[
               // BUG_475 — Permanent (emp.address, written back from the
               // onboarding Address section) and Current (emp.currentAddress)
               // are separate rows; the old view merged current||permanent so
               // the permanent address was invisible whenever a current one
               // existed.
-              ['Permanent Address', emp.address || '—'],
-              ['Current Address', emp.currentAddress || '—'],
+              ['Permanent Address', emp.address || '—', null, { span: true }],
               ['Permanent City', emp.city || '—'],
               ['Permanent State', emp.state || '—'],
               ['Permanent PIN Code', emp.zipCode || '—'],
+              ['Current Address', emp.currentAddress || (emp.address ? 'Same as permanent address' : '—'), null, { span: true }],
               ['Current City', emp.currentCity || '—'],
               ['Current State', emp.currentState || '—'],
               ['Current PIN Code', emp.currentZipCode || '—'],
               ['Country', emp.country || 'India'],
-              ['Emergency Contact Name', emp.emergencyContactName || '—'],
-              ['Emergency Contact Phone', emp.emergencyContactPhone || '—'],
-              ['Emergency Contact Relation', emp.emergencyContactRelation || '—'],
             ]}
           />
-          {/* Family members — the Dependent table first (BUG_475 write-back
-              keeps it in sync with the onboarding family section), falling
-              back to the section JSON when the rows have not been synced yet
-              (existing joiners submitted before the write-back existed).
-              Never a placeholder "Dependent 1 —" row. */}
+        </>
+      )}
+
+      {/* ─── Family & Dependents tab (BUG_438/475 — every dependant, never a placeholder row) ─── */}
+      {tab === 'Family & Dependents' && (
           <PS icon="users" title="Family & Dependents" locked={!canEdit}
-            sub="From the onboarding Family section and the employee record">
+            sub="Dependent rows HR added or written back from onboarding, plus the onboarding Family section">
             {(() => {
-              const depRows: Array<{ name: string; relation: string; gender: string; dob: string; occupation: string }> = [];
-              const pushDep = (d: DependentLike) => {
+              const depRows: Array<{ name: string; relation: string; gender: string; dob: string; occupation: string; illness: string | null; source: string }> = [];
+              const seen = new Set<string>();
+              const pushDep = (d: DependentLike, source: string) => {
                 const nm = String(d?.name ?? '').trim();
                 if (!nm) return;
+                const key = `${nm}|${String(d.relation ?? d.relationship ?? '').trim()}`.toLowerCase();
+                if (seen.has(key)) return;
+                seen.add(key);
                 const dobRaw = d.dateOfBirth ?? d.dob;
                 depRows.push({
                   name: nm,
@@ -975,15 +1143,18 @@ export default function EmployeeDetailPage() {
                   gender: String(d.gender ?? '').trim() || '—',
                   dob: dobRaw ? fmtDate(dobRaw as string) : '—',
                   occupation: String(d.occupation ?? '').trim() || '—',
+                  illness: String((d as Record<string, unknown>)?.illness ?? '').trim() || null,
+                  source,
                 });
               };
-              if (Array.isArray(emp.dependents) && emp.dependents.length) {
-                (emp.dependents as unknown as DependentLike[]).forEach(pushDep);
-              } else {
-                const fam = profileSectionData('family');
-                const deps = fam && Array.isArray(fam.dependents) ? fam.dependents : [];
-                (deps as DependentLike[]).forEach(pushDep);
+              // BUG_475 — BOTH sources: the Dependent table first (write-back keeps it in
+              // sync), then the section JSON for rows the table has not synced yet.
+              if (Array.isArray(emp.dependents)) {
+                (emp.dependents as unknown as DependentLike[]).forEach((d) => pushDep(d, 'record'));
               }
+              const fam = profileSectionData('family');
+              const deps = fam && Array.isArray(fam.dependents) ? fam.dependents : [];
+              (deps as DependentLike[]).forEach((d) => pushDep(d, 'onboarding'));
               if (depRows.length === 0) {
                 return (
                   <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No dependents added. Anything recorded in the onboarding Family section or by HR appears here.</div></div>
@@ -996,42 +1167,90 @@ export default function EmployeeDetailPage() {
                       <div>
                         <b style={{ fontSize: 13 }}>{d.name}</b>
                         <div className="muted xs">{[d.relation !== '—' ? d.relation : null, d.gender !== '—' ? d.gender : null, d.occupation !== '—' ? d.occupation : null].filter(Boolean).join(' · ') || '—'}</div>
+                        {d.illness ? <div className="muted xs">Major illness: {d.illness}</div> : null}
                       </div>
-                      <span className="xs">DOB {d.dob}</span>
+                      <div className="xs" style={{ textAlign: 'right' }}>
+                        <div>DOB {d.dob}</div>
+                        <div className="muted xs">{d.source === 'onboarding' ? 'From onboarding' : 'On record'}</div>
+                      </div>
                     </div>
                   ))}
                 </div>
               );
             })()}
           </PS>
-        </>
       )}
 
-      {/* ─── Bank & Identification tab (BUG_439: statutory fields removed) ─── */}
-      {tab === 'Bank & Identification' && (
+      {/* ─── Bank tab (BUG_438 — same rows as My Profile; BUG_439/376 — no Statutory, no UPI ID) ─── */}
+      {tab === 'Bank' && (
         <>
-          <PS icon="briefcase" title="Bank Account" cols={2}
+          <PS icon="briefcase" title="Salary Account" cols={2}
             onEdit={handleEdit} locked={!canEdit}
+            sub="Account number is masked — use the eye icon to reveal"
             fields={[
-              ['Account Holder Name', emp.accountHolderName || emp.bankAccountHolderName || emp.firstName || '—', 'hr'],
+              ['Account Holder Name', emp.accountHolderName || emp.bankAccountHolderName || '—', 'hr'],
               ['Bank Name', emp.bankName || '—', 'hr'],
-              ['Account Number', emp.bankAccountNo || '—', 'hr', { mask: emp.bankAccountNo ? 'XXXX XXXX ' + String(emp.bankAccountNo).slice(-4) : undefined }],
-              ['IFSC Code', emp.bankIfscCode || '—', 'hr'],
-              ['Account Type', emp.accountType || emp.bankAccountType || '—'],
-            ]}
-          />
-          <PS icon="file" title="Identification" cols={2}
-            onEdit={handleEdit} locked={!canEdit}
-            fields={[
-              ['PAN Number', emp.panNumber || '—', 'hr'],
-              ['Aadhaar Number', emp.aadhaarNumber || '—', 'hr', { mask: emp.aadhaarNumber ? 'XXXX XXXX ' + String(emp.aadhaarNumber).slice(-4) : undefined }],
+              ['Account Type', emp.accountType || emp.bankAccountType || '—', 'hr'],
+              ['Account Number', emp.bankAccountNo || '—', 'hr', { mask: emp.bankAccountNo ? 'XXXX XXXX ' + String(emp.bankAccountNo).slice(-4) : undefined, mono: true }],
+              ['IFSC Code', emp.bankIfscCode || '—', 'hr', { mono: true }],
             ]}
           />
         </>
       )}
 
-      {/* ─── Experience & Education tab ─── */}
-      {tab === 'Experience & Education' && (
+      {/* ─── Education tab (BUG_438 — qualification rows + onboarding section, as My Profile) ─── */}
+      {tab === 'Education' && (
+        <>
+          <PS icon="list" title="Highest Qualification (summary)" cols={2}
+            onEdit={handleEdit} locked={!canEdit}
+            fields={[
+              ['Highest Qualification', emp.highestQualification || '—'],
+              ['Specialization', emp.specialization || '—'],
+              ['Institute / University', emp.institute || '—'],
+              ['Year of Passing', emp.yearOfPassing || '—'],
+              ['Score (% / CGPA)', emp.score || '—'],
+            ]}
+          />
+          {(() => {
+            const rows: any[] = [];
+            const seen = new Set<string>();
+            (Array.isArray(emp.qualifications) ? emp.qualifications as any[] : []).forEach((q) => {
+              const key = `${q?.degree}|${q?.institution}|${q?.year ?? ''}`.toLowerCase();
+              if (seen.has(key)) return;
+              seen.add(key);
+              rows.push({ degree: q?.degree, subject: q?.certificate || '', institute: q?.institution || '', year: q?.year != null ? String(q.year) : '', percentage: q?.percentage != null ? String(q.percentage) : '', source: 'record' });
+            });
+            const exp = profileSectionData('experience');
+            (Array.isArray(exp?.education) ? exp!.education as any[] : []).filter((q) => String(q?.degree ?? '').trim() !== '').forEach((q) => {
+              const key = `${q.degree}|${q.institute || q.institution || ''}|${q.passYear || ''}`.toLowerCase();
+              if (seen.has(key)) return;
+              seen.add(key);
+              rows.push({ degree: q.degree, subject: q.subject || '', institute: q.institute || q.university || q.institution || '', year: q.passYear || '', percentage: q.percentage ? `${q.percentage}%` : '', division: q.division || '', month: q.passMonth || '', source: 'onboarding' });
+            });
+            if (rows.length === 0) {
+              return <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No qualifications recorded.</div></div>;
+            }
+            return (
+              <PS icon="idcard" title="Education History" locked={!canEdit} sub="Qualification rows and the onboarding Education entries">
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {rows.map((q, i) => (
+                    <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <b style={{ fontSize: 13 }}>{q.degree || '—'}{q.subject ? ` — ${q.subject}` : ''}</b>
+                        <div className="muted xs">{q.institute || '—'}{q.source === 'onboarding' ? ' · from onboarding' : ''}</div>
+                      </div>
+                      <div className="muted xs">{[q.month, q.year, q.division, q.percentage].filter(Boolean).join(' · ') || '—'}</div>
+                    </div>
+                  ))}
+                </div>
+              </PS>
+            );
+          })()}
+        </>
+      )}
+
+      {/* ─── Experience tab (BUG_438 — experience rows + onboarding section, as My Profile) ─── */}
+      {tab === 'Experience' && (
         <>
           <PS icon="clock" title="Experience Summary" cols={2}
             onEdit={handleEdit} locked={!canEdit}
@@ -1039,64 +1258,115 @@ export default function EmployeeDetailPage() {
               ['Previous Company', emp.previousCompany || emp.previousEmployer1 || '—'],
               ['Previous Designation', emp.previousDesignation || emp.previousDesignation1 || '—'],
               ['Previous Employment Period', emp.previousEmploymentPeriod || emp.previousDuration1 || '—'],
-              ['Total Experience (yrs)', emp.totalExperience || '—'],
-              ['Highest Qualification', emp.highestQualification || '—'],
-              ['Specialization', emp.specialization || '—'],
-              ['Institute / University', emp.institute || '—'],
-              ['Year of Passing', emp.yearOfPassing || '—'],
-              ['Score (% / CGPA)', emp.score || '—'],
+              ['Total Experience', emp.totalExperience || '—'],
               ['Skills', emp.skills || emp.interests || '—'],
             ]}
           />
-          {/* Structured rows — the onboarding wizard stores experience &
-              education here; previously only the (often empty) summary columns
-              were shown, so everything the joiner filled appeared as '—'. */}
-          {Array.isArray(emp.experiences) && emp.experiences.length > 0 && (
-            <PS icon="briefcase" title="Employment History" cols={1} locked={!canEdit}
-              fields={(emp.experiences as any[]).map((x: any, i: number) => [
-                x?.company || `Employer ${i + 1}`,
-                [x?.designation,
-                  [x?.startDate ? fmtDate(x.startDate) : null, (x?.endDate ? fmtDate(x.endDate) : (x?.isCurrent ? 'Present' : null))].filter(Boolean).join(' – ')]
-                  .filter(Boolean).join(' · '),
-              ]) as any}
-            />
-          )}
-          {Array.isArray(emp.qualifications) && emp.qualifications.length > 0 && (
-            <PS icon="list" title="Education History" cols={1} locked={!canEdit}
-              fields={(emp.qualifications as any[]).map((q: any, i: number) => [
-                q?.degree || `Qualification ${i + 1}`,
-                [q?.institution, q?.year != null ? String(q.year) : null, q?.percentage != null ? String(q.percentage) : null]
-                  .filter(Boolean).join(' · '),
-              ]) as any}
-            />
-          )}
+          {(() => {
+            const exp = profileSectionData('experience');
+            const isFresher = exp?.isFresher === true || exp?.isFresher === 'Yes';
+            const rows: any[] = [];
+            const seen = new Set<string>();
+            (Array.isArray(emp.experiences) ? emp.experiences as any[] : []).forEach((x) => {
+              const key = `${x?.company}|${x?.designation || ''}|${x?.startDate || ''}`.toLowerCase();
+              if (seen.has(key)) return;
+              seen.add(key);
+              rows.push({ company: x?.company || '', designation: x?.designation || '', industry: '', reason: x?.description || '', joinDate: x?.startDate || null, resignDate: x?.endDate || null, isCurrent: !!x?.isCurrent, source: 'record' });
+            });
+            (Array.isArray(exp?.employers) ? exp!.employers as any[] : []).filter((r) => String(r?.company ?? '').trim() !== '').forEach((r) => {
+              const key = `${r.company}|${r.designation || ''}|${r.joinDate || ''}`.toLowerCase();
+              if (seen.has(key)) return;
+              seen.add(key);
+              rows.push({ company: r.company, designation: r.designation || '', industry: r.industry || '', reason: r.reason || '', joinDate: r.joinDate || null, resignDate: r.resignDate || null, isCurrent: !!r.isCurrent, relieving: r.relieving || '', source: 'onboarding' });
+            });
+            if (isFresher) {
+              return <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>Marked as a fresher in onboarding — no previous employment history.</div></div>;
+            }
+            if (rows.length === 0) {
+              return <div className="info-b" style={{ marginTop: 8 }}><Icon name="info" size={15} /><div>No previous employers recorded.</div></div>;
+            }
+            return (
+              <PS icon="briefcase" title="Employment History" locked={!canEdit} sub="Experience rows and the onboarding Employment entries">
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {rows.map((r, i) => (
+                    <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <b style={{ fontSize: 13 }}>{r.company || '—'}</b>
+                        <div className="muted xs">{[r.designation, r.industry].filter(Boolean).join(' · ')}{r.source === 'onboarding' ? ' · from onboarding' : ''}</div>
+                        {r.reason ? <div className="muted xs">Reason for leaving: {r.reason}</div> : null}
+                      </div>
+                      <div className="muted xs">
+                        {[r.joinDate ? fmtDate(r.joinDate) : '', (r.resignDate ? fmtDate(r.resignDate) : (r.isCurrent ? 'Present' : ''))].filter(Boolean).join(' → ') || '—'}
+                        {r.relieving ? <div>Relieving letter: {r.relieving}</div> : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </PS>
+            );
+          })()}
         </>
       )}
 
-      {/* ─── Documents tab ─── */}
-      {tab === 'Documents' && (
-        <Card title="Documents" sub={docSlotSummary.required > 0
-          ? `Uploaded documents for this employee · Required ${docSlotSummary.required} · Uploaded ${docSlotSummary.uploaded}`
-          : 'Uploaded documents for this employee'}>
-          {(emp.documents && emp.documents.length > 0) ? (
-            <div className="dcards">
-              {(emp.documents as any[]).map((d: any) => (
-                <div key={d.id} className="dcard">
-                  <div className="dcard-t"><span className="dthumb file"><Icon name="file" size={16} /></span>
-                    <div><b>{d.name || d.type || 'Document'}</b><span>{fmtDate(d.createdAt || d.uploadedAt)}</span></div></div>
-                  <div className="dcard-f"><Badge tone="green">Uploaded</Badge></div>
+      {/* ─── Documents tab (BUG_476 — the required checklist with versions, exact X/Y; BUG_438 — same list as My Profile) ─── */}
+      {tab === 'Documents' && (() => {
+        const docs = Array.isArray(emp.documents) ? emp.documents as any[] : [];
+        const required = requiredDocumentSlots({
+          experienced: experiencedFromSectionData(profileSectionData('experience')),
+          salaryAccountNotCreated: bankSalaryAccountNotCreated(profileSectionData('bank')),
+        });
+        const uploadedCount = required.filter((s) => slotDocs(s, docs).length > 0).length;
+        const missingLabels = required.filter((s) => slotDocs(s, docs).length === 0).map((s) => s.label);
+        const requestedByHr = docs.filter((d) => d.status === 'requested');
+        const toneOf = (s: string) => (s === 'verified' ? 'green' : s === 'needs_correction' ? 'red' : 'blue');
+        const statusLabel = (s: string) => (s === 'active' ? 'Submitted' : prettyKey(s || 'active'));
+        return (
+          <Card title="Required Documents" sub={`${uploadedCount} of ${required.length} required document${required.length !== 1 ? 's' : ''} uploaded${missingLabels.length ? ` · missing: ${missingLabels.join(', ')}` : ''}`}>
+            <div style={{ display: 'grid', gap: 8 }}>
+              {required.map((slot) => {
+                const rows = slotDocs(slot, docs);
+                return (
+                  <div key={slot.key} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0 }}>
+                      <b style={{ fontSize: 13 }}>{slot.label}</b>
+                      <div className="muted xs">{slot.note}</div>
+                      {rows.map((d) => (
+                        <div key={d.id} className="row g8" style={{ marginTop: 6, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' }}>
+                          <Icon name="file" size={14} />
+                          <span>{d.name}</span>
+                          <Badge tone="blue">v{d.versions?.[0]?.versionNumber ?? 1}</Badge>
+                          <span className="muted xs">{fmtDate(d.uploadedAt || d.createdAt)}</span>
+                          <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
+                          {Array.isArray(d.versions) && d.versions.length > 1 && (
+                            <span className="muted xs">versions: {d.versions.map((v: any) => `v${v.versionNumber}${v.status === 'superseded' ? ' (superseded)' : v.status === 'needs_correction' ? ' (needs re-upload)' : ''}`).join(', ')}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    {rows.length === 0 ? <Badge tone="red">Not uploaded</Badge> : <Badge tone="green">Uploaded</Badge>}
+                  </div>
+                );
+              })}
+            </div>
+            {requestedByHr.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div className="dcat">Requested from employee (awaiting upload)</div>
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {requestedByHr.map((d) => (
+                    <div key={d.id} style={{ border: '1px solid #f3e8c8', background: '#fdf7e7', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <b style={{ fontSize: 13 }}>{d.name}</b>
+                        {d.description ? <div className="muted xs">{d.description}</div> : null}
+                      </div>
+                      <Badge tone="amber">Requested</Badge>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-st">
-              <Icon name="file" size={26} style={{ opacity: 0.4, marginBottom: 8 }} />
-              <div>No documents uploaded yet.</div>
-              <div className="muted xs">Documents uploaded by the employee in ESS appear here.</div>
-            </div>
-          )}
-        </Card>
-      )}
+              </div>
+            )}
+          </Card>
+        );
+      })()}
 
       {/* ─── BUG_421 — Verification & Remarks (EmployeeSectionVerification rows) ─── */}
       {tab === 'Documents' && (

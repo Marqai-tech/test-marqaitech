@@ -11,6 +11,10 @@ import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { EXTRA_PROFILE_KEYS, ensureEmployeeProfileColumns } from '@/lib/employee-profile-columns';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
 import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
+// BUG_372/438 — the HR-configured update_profile approval tiers, resolved to the acting person
+import { loadWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, APPROVER_TYPE_LABELS, type WorkflowTier } from '@/lib/approverResolve';
+// BUG_476 — required-document slot summary (same numbers as the ESS dashboard / My Profile)
+import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import type { PrismaClient } from '@prisma/client';
 
@@ -330,7 +334,13 @@ async function fetchOptionalRelations(db: PrismaClient, employeeId: string, comp
         return (db as any).employeeSkill?.findMany?.({ where: { employeeId } }) ?? [];
       } catch { return []; }
     }],
-    ['documents', () => db.document.findMany({ where: { employeeId } })],
+    // BUG_476 — every document with its version rows (the Documents tab shows
+    // "vN" per upload); archived rows never surface.
+    ['documents', () => db.document.findMany({
+      where: { employeeId, status: { not: 'archived' } },
+      orderBy: { createdAt: 'desc' },
+      include: { versions: { orderBy: { versionNumber: 'desc' }, select: { id: true, versionNumber: true, fileName: true, uploadedByName: true, status: true, createdAt: true } } },
+    })],
     ['assetAssignments', () => db.assetAssignment.findMany({
       where: { employeeId },
       include: { asset: true },
@@ -562,6 +572,8 @@ export async function GET(
       const aux = db as unknown as {
         employeeSectionVerification?: { findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>> };
         leavePolicyRule?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
+        attendancePolicyRule?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
+        policy?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
         attendancePolicyConfig?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
         salaryStructure?: { findUnique: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null> };
         dottedLineManager?: { findMany: (args: Record<string, unknown>) => Promise<Array<{ managerId: string; managerType?: string | null; notes?: string | null; manager?: { firstName?: string | null; lastName?: string | null } | null }>> };
@@ -577,30 +589,55 @@ export async function GET(
         sectionVerifications = Array.isArray(vRows) ? vRows : [];
       } catch { /* table optional */ }
 
-      // BUG_438 — Policies & assignments (same source as /api/my-profile):
-      // leave / attendance / salary-structure policies HR assigned to the employee.
-      const policies: Record<string, unknown> = { leave: null, attendance: null, salaryStructure: null };
+      // BUG_438/373 — Policies & assignments (same source as /api/my-profile):
+      // Add Employee stores LeavePolicyRule / AttendancePolicyRule ids on the
+      // Employee columns; the Policies module and Bulk Policy Mapping may store
+      // Policy document ids (leavePolicyIds = multi-select JSON column). Each id
+      // is resolved against both models so HR sees what was really assigned.
+      type PolicyRef = { id: string; name: string; kind: string };
+      const policies: { leave: PolicyRef[]; attendance: PolicyRef | null; travel: PolicyRef | null; salaryStructure: PolicyRef | null } = {
+        leave: [], attendance: null, travel: null, salaryStructure: null,
+      };
+      const resolvePolicyRef = async (id: string, category: 'leave' | 'attendance' | 'travel'): Promise<PolicyRef | null> => {
+        try {
+          if (category === 'leave') {
+            const rule = await aux.leavePolicyRule?.findUnique({ where: { id }, select: { id: true, name: true } });
+            if (rule?.id) return { id: String(rule.id), name: String(rule.name), kind: 'Leave policy rule' };
+          } else {
+            const rule = await aux.attendancePolicyRule?.findUnique({ where: { id }, select: { id: true, name: true } });
+            if (rule?.id) return { id: String(rule.id), name: String(rule.name), kind: 'Attendance policy rule' };
+            const cfgRow = await aux.attendancePolicyConfig?.findUnique({ where: { id }, select: { id: true, name: true } });
+            if (cfgRow?.id) return { id: String(cfgRow.id), name: String(cfgRow.name), kind: 'Attendance policy' };
+          }
+          const doc = await aux.policy?.findUnique({ where: { id }, select: { id: true, title: true } });
+          if (doc?.id) return { id: String(doc.id), name: String(doc.title), kind: 'Policy document' };
+        } catch { /* model optional */ }
+        return null;
+      };
       try {
-        if (employee.leavePolicyId) {
-          const p = await aux.leavePolicyRule?.findUnique({ where: { id: employee.leavePolicyId }, select: { id: true, name: true } });
-          if (p) policies.leave = p;
+        const leaveIds = new Set<string>();
+        if (employee.leavePolicyId) leaveIds.add(String(employee.leavePolicyId));
+        try {
+          const rows = await db.$queryRawUnsafe(`SELECT "leavePolicyIds" FROM "Employee" WHERE "id" = $1 LIMIT 1`, employee.id) as Array<{ leavePolicyIds: string | null }>;
+          const raw = Array.isArray(rows) ? rows[0]?.leavePolicyIds : null;
+          const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (Array.isArray(parsed)) for (const id of parsed) if (id) leaveIds.add(String(id));
+        } catch { /* runtime column optional */ }
+        for (const id of leaveIds) {
+          const ref = await resolvePolicyRef(id, 'leave');
+          if (ref && !policies.leave.some((p) => p.id === ref.id)) policies.leave.push(ref);
         }
-      } catch { /* optional */ }
-      try {
-        if (employee.attendancePolicyId) {
-          const p = await aux.attendancePolicyConfig?.findUnique({ where: { id: employee.attendancePolicyId }, select: { id: true, name: true } });
-          if (p) policies.attendance = p;
-        }
-      } catch { /* optional */ }
-      try {
+        if (employee.attendancePolicyId) policies.attendance = await resolvePolicyRef(String(employee.attendancePolicyId), 'attendance');
+        if (employee.travelPolicyId) policies.travel = await resolvePolicyRef(String(employee.travelPolicyId), 'travel');
         if (employee.salaryStructureId) {
           const p = await aux.salaryStructure?.findUnique({ where: { id: employee.salaryStructureId }, select: { id: true, name: true } });
-          if (p) policies.salaryStructure = p;
+          if (p?.id) policies.salaryStructure = { id: String(p.id), name: String(p.name), kind: 'Salary structure' };
         }
       } catch { /* optional */ }
 
-      // BUG_438 — Reporting & approver info for the Job tab (dotted-line
-      // managers, the HR-configured update_profile tiers, direct reports).
+      // BUG_438/372 — Reporting & approver info for the Job tab (dotted-line
+      // managers, the HR-configured update_profile tiers resolved to the acting
+      // person, direct reports).
       let dottedManagers: Array<Record<string, unknown>> = [];
       try {
         const rows = await aux.dottedLineManager?.findMany({
@@ -619,28 +656,122 @@ export async function GET(
       } catch { /* table optional */ }
       let approvers: Array<Record<string, unknown>> = [];
       try {
-        const tenantId = (__gateDecoded as { tenantId?: string } | null)?.tenantId || '';
-        if (tenantId) {
-          const cfgRow = await aux.employeeWorkflowConfig?.findFirst({
-            where: { tenantId, workflowType: 'update_profile', isActive: true },
-            orderBy: { updatedAt: 'desc' },
-          });
-          if (cfgRow?.config) {
-            const cfg = JSON.parse(cfgRow.config) as { tiers?: Array<{ approverType?: string; approverName?: string }> };
-            if (Array.isArray(cfg.tiers)) {
-              approvers = cfg.tiers.map((t) => ({ approverType: t.approverType, approverName: t.approverName || String(t.approverType || '').replace(/_/g, ' ') }));
+        const cfg = await loadWorkflowConfig(db as unknown as Record<string, any>, request, 'update_profile');
+        const tiers: WorkflowTier[] = cfg?.tiers?.length ? cfg.tiers : (WORKFLOW_SEEDS.update_profile as WorkflowTier[]);
+        const userNames = new Map<string, string | null>();
+        for (const t of tiers) {
+          const approverType = String(t.approverType || '');
+          let resolvedName: string | null = null;
+          try {
+            if (approverType === 'specific_user' || approverType === 'specific_employee') {
+              const r = await resolveTierApprovers(db as unknown as Record<string, any>, t, employee.id);
+              const uid = r.userIds[0];
+              if (uid) {
+                if (!userNames.has(uid)) {
+                  const u = await db.user.findUnique({ where: { id: uid }, select: { name: true, email: true } }).catch(() => null);
+                  userNames.set(uid, u?.name || u?.email || null);
+                }
+                resolvedName = userNames.get(uid) || t.approverName || null;
+              }
             }
+          } catch { resolvedName = null; }
+          if (approverType === 'reporting_manager') {
+            const mgr = (employee as { reportingManager?: { firstName?: string | null; lastName?: string | null } | null }).reportingManager;
+            resolvedName = mgr ? `${mgr.firstName || ''} ${mgr.lastName || ''}`.trim() : null;
           }
+          approvers.push({
+            approverType,
+            approverName: t.approverName || resolvedName || APPROVER_TYPE_LABELS[t.approverType] || approverType,
+            approverLabel: APPROVER_TYPE_LABELS[t.approverType] || approverType.replace(/_/g, ' '),
+            resolvedName,
+          });
         }
       } catch { /* config optional */ }
       let directReports: Array<Record<string, unknown>> = [];
       try {
-        directReports = await db.employee.findMany({
+        const reportRows = await db.employee.findMany({
           where: { reportingManagerId: employee.id, status: 'active' },
-          select: { id: true, firstName: true, lastName: true, employeeId: true },
+          select: { id: true, firstName: true, lastName: true, employeeId: true, designation: { select: { title: true } } },
           take: 20,
         });
+        directReports = reportRows.map((r) => ({
+          id: r.id, name: `${r.firstName || ''} ${r.lastName || ''}`.trim(), employeeId: r.employeeId, designation: r.designation?.title || null,
+        }));
       } catch { /* optional */ }
+
+      // BUG_370/492 — probation window + finalized outcome, exactly like /api/my-profile
+      // (a pending review exposes start / period / end date only).
+      let probation: Record<string, unknown> | null = null;
+      try {
+        const { parseProbationData, sanitizeProbationRatings, averageProbationRating } = await import('@/lib/probation-workflow');
+        const review = await (db as any).performanceReview.findFirst({
+          where: { employeeId: employee.id, reviewCycle: 'Probation' },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (review) {
+          const pd = parseProbationData(review.comments);
+          const startIso = pd.probationStartDate || (employee.dateOfJoining ? new Date(employee.dateOfJoining as string).toISOString() : null);
+          let endIso: string | null = pd.probationEndDate || null;
+          if (startIso && !endIso && (Number(pd.probationPeriod) || 0) > 0) {
+            try {
+              const end = new Date(startIso);
+              end.setMonth(end.getMonth() + Number(pd.probationPeriod) + Number(pd.extensionPeriod || 0));
+              endIso = end.toISOString();
+            } catch { /* invalid dates */ }
+          }
+          const decision = String(pd.decision || '').toLowerCase();
+          const finalized = ['completed', 'approved'].includes(String(review.status || '').toLowerCase());
+          const ratings = sanitizeProbationRatings(pd.ratings);
+          probation = finalized
+            ? {
+              status: review.status,
+              outcome: decision || 'confirm',
+              effectiveDate: pd.effectiveDate || (review.reviewDate ? new Date(review.reviewDate).toISOString() : null),
+              probationStart: startIso,
+              probationEnd: pd.revisedEndDate || endIso,
+              probationPeriod: Number(pd.probationPeriod) || 0,
+              ratings,
+              averageScore: averageProbationRating(ratings) || Number(review.overallRating) || 0,
+              strengths: review.strengths || pd.strengths || null,
+              improvements: review.improvements || pd.improvements || null,
+              confirmedOn: decision === 'confirm' ? (pd.effectiveDate || (review.reviewDate ? new Date(review.reviewDate).toISOString() : null)) : null,
+            }
+            : {
+              status: review.status || 'pending',
+              outcome: null,
+              probationStart: startIso,
+              probationEnd: pd.revisedEndDate || endIso,
+              probationPeriod: Number(pd.probationPeriod) || 0,
+              extensionPeriod: Number(pd.extensionPeriod) || 0,
+              plannedConfirmationDate: pd.effectiveDate || pd.revisedEndDate || endIso,
+            };
+        }
+      } catch { /* probation payload optional */ }
+
+      // BUG_476 — exact required-vs-uploaded document count (shared slot spec; no Driving Licence)
+      const secDataOf = (key: string): Record<string, any> | null => {
+        const sec = profileSections.find((x) => x.sectionKey === key);
+        const d = sec?.data;
+        return d && typeof d === 'object' ? d as Record<string, any> : null;
+      };
+      const docRows = Array.isArray(employee.documents) ? employee.documents as Array<Record<string, any>> : [];
+      const requiredSlots: DocumentSlot[] = requiredDocumentSlots({
+        experienced: experiencedFromSectionData(secDataOf('experience')),
+        salaryAccountNotCreated: bankSalaryAccountNotCreated(secDataOf('bank')),
+      });
+      const countedDocs = docRows.filter((d) => String(d.status || '') !== 'requested');
+      const docTypeSet = new Set(countedDocs.map((d) => String(d.type || '').toLowerCase()));
+      const slotUploaded = (slot: DocumentSlot): boolean => {
+        const t = slot.type.toLowerCase();
+        if (t === 'aadhaar_front' || t === 'aadhaar_back') return docTypeSet.has(t) || docTypeSet.has('aadhaar');
+        return docTypeSet.has(t) || docTypeSet.has(slot.key.toLowerCase());
+      };
+      const uploadedRequired = requiredSlots.filter(slotUploaded).length;
+      const documentsSummary = {
+        required: requiredSlots.length,
+        uploaded: uploadedRequired,
+        missing: requiredSlots.filter((s) => !slotUploaded(s)).map((s) => s.label),
+      };
 
       employee = {
         ...employee,
@@ -650,6 +781,8 @@ export async function GET(
         dottedManagers,
         approvers,
         directReports,
+        probation,
+        documentsSummary,
       };
 
       console.log(`[Employee GET] Found employee: ${employee.employeeId} (${employee.firstName} ${employee.lastName})`);
