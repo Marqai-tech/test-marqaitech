@@ -39,7 +39,8 @@ function normalizeOptions(raw: unknown): {
     allowDelegation: o.allowDelegation === undefined ? true : Boolean(o.allowDelegation),
     notifyEmail: o.notifyEmail === undefined ? true : Boolean(o.notifyEmail),
     notifyInApp: o.notifyInApp === undefined ? true : Boolean(o.notifyInApp),
-    proxyTimeoutHours: Number(o.proxyTimeoutHours) > 0 ? Math.min(8760, Math.round(Number(o.proxyTimeoutHours))) : 48,
+    // decimals allowed (0.25 = 15 minutes) so the escalation window can be tested quickly
+    proxyTimeoutHours: Number(o.proxyTimeoutHours) > 0 ? Math.min(8760, Number(o.proxyTimeoutHours)) : 48,
   };
 }
 
@@ -99,7 +100,10 @@ export async function POST(req: NextRequest) {
     if (!isAdmin) return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders() });
     if (!auth.tenantId) return NextResponse.json({ error: 'Tenant context missing' }, { status: 400, headers: corsHeaders() });
 
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid request body — send the workflow as JSON' }, { status: 400, headers: corsHeaders() });
+    }
     const { workflowType, name, description, tiers, fieldSensitivity } = body;
     // BUG_525 — options persist alongside tiers so the engine + settings page
     // reload with the saved values.
@@ -112,25 +116,32 @@ export async function POST(req: NextRequest) {
     if (!VALID_TYPES.includes(workflowType)) {
       return NextResponse.json({ error: `workflowType must be one of: ${VALID_TYPES.join(', ')}` }, { status: 400, headers: corsHeaders() });
     }
+    // BUG_526 — validate every level before touching the database: no empty
+    // level, a known approver type, and a selected user / employee where the
+    // type requires one.
     if (!Array.isArray(tiers) || tiers.length === 0) {
-      return NextResponse.json({ error: 'At least one approval tier is required' }, { status: 400, headers: corsHeaders() });
+      return NextResponse.json({ error: 'At least one approval level is required — add a level before saving' }, { status: 400, headers: corsHeaders() });
     }
     if (tiers.length > 6) {
-      return NextResponse.json({ error: 'A maximum of 6 approval tiers is supported' }, { status: 400, headers: corsHeaders() });
+      return NextResponse.json({ error: 'A maximum of 6 approval levels is supported' }, { status: 400, headers: corsHeaders() });
     }
 
-    // Validate + normalize tiers
+    // Validate + normalize tiers (lookups happen outside the transaction)
     const cleanTiers: WorkflowTier[] = [];
+    const alternateAudits: string[] = [];
     for (const [idx, t] of tiers.entries()) {
-      const approverType = String(t?.approverType || '');
+      const approverType = String(t?.approverType || '').trim();
+      if (!approverType) {
+        return NextResponse.json({ error: `Level ${idx + 1}: select an approver for this level (the level cannot be empty)` }, { status: 400, headers: corsHeaders() });
+      }
       if (!VALID_APPROVER_TYPES.includes(approverType)) {
-        return NextResponse.json({ error: `Invalid approverType: ${approverType}. Valid: ${VALID_APPROVER_TYPES.join(', ')}` }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: `Level ${idx + 1}: invalid approver type "${approverType}". Valid: ${VALID_APPROVER_TYPES.join(', ')}` }, { status: 400, headers: corsHeaders() });
       }
       if (approverType === 'specific_user' && !t?.approverUserId) {
-        return NextResponse.json({ error: `Tier ${idx + 1}: "Specific User" requires a selected approver` }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: `Level ${idx + 1}: "Specific User" requires a selected approver` }, { status: 400, headers: corsHeaders() });
       }
       if (approverType === 'specific_employee' && !t?.employeeId) {
-        return NextResponse.json({ error: `Tier ${idx + 1}: "Specific Employee" requires a selected employee` }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: `Level ${idx + 1}: "Specific Employee" requires a selected employee` }, { status: 400, headers: corsHeaders() });
       }
       // Alternate approver justification
       let empDesignationId: string | null = null;
@@ -140,12 +151,13 @@ export async function POST(req: NextRequest) {
         try {
           const emp = await db.employee.findUnique({ where: { id: String(t.employeeId) }, select: { id: true, firstName: true, lastName: true, designationId: true, designation: { select: { title: true } } } });
           if (emp) { empDesignationId = emp.designationId; empDesignationName = emp.designation?.title || null; empName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim(); }
-        } catch {}
+          else return NextResponse.json({ error: `Level ${idx + 1}: the selected employee no longer exists` }, { status: 400, headers: corsHeaders() });
+        } catch { /* lookup failures are tolerated — the justification gate below stays */ }
       }
       const tierDesignationId = t?.designationId ? String(t.designationId) : null;
       const isAlternate = approverType === 'specific_employee' && tierDesignationId && empDesignationId && tierDesignationId !== empDesignationId;
       if (isAlternate && !t?.alternateApproverReason?.trim()) {
-        return NextResponse.json({ error: `Tier ${idx + 1}: Employee "${empName}" has designation "${empDesignationName}" which doesn't match the default. "Reason for Selecting Alternate Approver" is mandatory.` }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: `Level ${idx + 1}: Employee "${empName}" has designation "${empDesignationName}" which doesn't match the default. "Reason for Selecting Alternate Approver" is mandatory.` }, { status: 400, headers: corsHeaders() });
       }
       cleanTiers.push({
         approverType: approverType as WorkflowTier['approverType'],
@@ -159,11 +171,9 @@ export async function POST(req: NextRequest) {
         alternateApproverAssignedBy: isAlternate ? auth.userId : (t?.alternateApproverAssignedBy || null),
         alternateApproverAssignedAt: isAlternate ? new Date().toISOString() : (t?.alternateApproverAssignedAt || null),
       });
-    }
-    // Audit log for alternate approver assignments
-    for (const tier of cleanTiers) {
-      if (tier.alternateApproverReason && tier.employeeId) {
-        try { await db.auditLog.create({ data: { userId: auth.userId, action: 'ALTERNATE_APPROVER_ASSIGNED', module: 'employees', details: `Workflow: ${workflowType}, Employee: ${tier.employeeName} (${tier.employeeId}), Reason: ${tier.alternateApproverReason}` } }); } catch {}
+      // Audit log for alternate approver assignments (written inside the save transaction)
+      if (isAlternate && t?.employeeId) {
+        alternateAudits.push(`Workflow: ${workflowType}, Employee: ${empName} (${t.employeeId}), Reason: ${sanitizeMultiLineText(String(t.alternateApproverReason), 2000)}`);
       }
     }
 
@@ -183,54 +193,75 @@ export async function POST(req: NextRequest) {
       ...(workflowType === 'update_profile' && fieldSensitivity && typeof fieldSensitivity === 'object' ? { fieldSensitivity } : {}),
     });
 
-    // Upsert: one config per type per tenant. The lookup must NOT filter on
-    // isActive — otherwise a row saved as Draft would be abandoned and a new
-    // active row created on every subsequent save.
+    // BUG_526 — ONE transaction: the alternate-approver audit entries, the
+    // config upsert (levels + options + active state) and the WORKFLOW_SAVED
+    // audit entry either all land or none does — a failed save never leaves
+    // a half-written workflow behind.
+    const savedName = name ? sanitizeMultiLineText(String(name), 150) : null;
+    const savedDescription = description !== undefined ? sanitizeMultiLineText(String(description || ''), 500) : null;
     const existing = existingBeforeUpsert;
-
-    let saved;
-    if (existing) {
-      saved = await (db as any).employeeWorkflowConfig?.update({
-        where: { id: existing.id },
-        data: {
-          config: configJson,
-          name: name ? sanitizeMultiLineText(String(name), 150) : existing.name,
-          description: description !== undefined ? sanitizeMultiLineText(String(description || ''), 500) : existing.description,
-          ...(isActive !== undefined ? { isActive } : {}),
-        },
+    let saved: Record<string, unknown> | null = null;
+    let finalActive = false;
+    try {
+      await db.$transaction(async (tx: any) => {
+        for (const details of alternateAudits) {
+          await tx.auditLog.create({ data: { userId: auth.userId, action: 'ALTERNATE_APPROVER_ASSIGNED', module: 'employees', details } });
+        }
+        // Upsert: one config per type per tenant. The lookup must NOT filter on
+        // isActive — otherwise a row saved as Draft would be abandoned and a new
+        // active row created on every subsequent save.
+        if (existing) {
+          saved = await tx.employeeWorkflowConfig.update({
+            where: { id: existing.id },
+            data: {
+              config: configJson,
+              ...(savedName ? { name: savedName } : {}),
+              ...(savedDescription !== null ? { description: savedDescription } : {}),
+              ...(isActive !== undefined ? { isActive } : {}),
+            },
+          });
+        } else {
+          saved = await tx.employeeWorkflowConfig.create({
+            data: {
+              tenantId: auth.tenantId,
+              workflowType,
+              isActive: isActive === undefined ? true : isActive,
+              name: savedName || (workflowType === 'update_profile' ? 'Profile Update Approval Workflow' : workflowType === 'employee_activation' ? 'Employee Activation Approval Workflow' : workflowType === 'resignation' ? 'Resignation Approval Workflow' : workflowType === 'probation_confirmation' ? 'Probation Confirmation Approval Workflow' : workflowType === 'termination' ? 'Termination Approval Workflow' : 'Approval Workflow'),
+              description: savedDescription,
+              config: configJson,
+            },
+          });
+        }
+        finalActive = Boolean(saved?.isActive ?? (isActive === undefined ? (existingBeforeUpsert as { isActive?: boolean } | null)?.isActive ?? true : isActive));
+        // Audit trail for every workflow save (levels + active state)
+        await tx.auditLog.create({
+          data: {
+            userId: auth.userId,
+            action: 'WORKFLOW_SAVED',
+            module: 'employees',
+            details: `Workflow ${workflowType} saved — ${cleanTiers.length} level${cleanTiers.length === 1 ? '' : 's'} (${cleanTiers.map((t) => t.approverName || t.approverType).join(' → ')}), active: ${finalActive}, options: skipIfRequester=${options.skipIfRequester}, allowDelegation=${options.allowDelegation}, email=${options.notifyEmail}, inApp=${options.notifyInApp}, proxyTimeoutHours=${options.proxyTimeoutHours}`,
+          },
+        });
       });
-    } else {
-      saved = await (db as any).employeeWorkflowConfig?.create({
-        data: {
-          tenantId: auth.tenantId,
-          workflowType,
-          isActive: isActive === undefined ? true : isActive,
-          name: name ? sanitizeMultiLineText(String(name), 150) : (workflowType === 'update_profile' ? 'Profile Update Approval Workflow' : workflowType === 'employee_activation' ? 'Employee Activation Approval Workflow' : workflowType === 'resignation' ? 'Resignation Approval Workflow' : workflowType === 'probation_confirmation' ? 'Probation Confirmation Approval Workflow' : workflowType === 'termination' ? 'Termination Approval Workflow' : 'Approval Workflow'),
-          description: description ? sanitizeMultiLineText(String(description), 500) : null,
-          config: configJson,
-        },
-      });
+    } catch (txErr: any) {
+      console.error('Employee workflow config POST transaction error:', txErr);
+      // BUG_526 — surface the REAL error so the toast is not a generic failure.
+      const code = String(txErr?.code || '');
+      const firstLine = String(txErr?.message || '').split('\n').find((l) => l.trim() && !/^\s*at\s/.test(l.trim())) || '';
+      const message = code === 'P2002' ? 'A workflow for this request type already exists — reload and edit it instead'
+        : code === 'P2034' || /transaction|deadlock|conflict/i.test(firstLine) ? 'The workflow is being updated by someone else — retry in a moment'
+          : /Invalid `prisma\.|Argument|Unknown arg|Unknown field/i.test(firstLine) ? 'Workflow save failed — the configuration is not compatible with the stored schema'
+            : (firstLine || 'Failed to save workflow config').slice(0, 300);
+      return NextResponse.json({ error: message }, { status: 500, headers: corsHeaders() });
     }
 
-    // BUG_526 — audit trail for every workflow save (levels + active state).
-    try {
-      const finalActive = isActive !== undefined ? Boolean(isActive) : Boolean((existingBeforeUpsert as { isActive?: boolean } | null)?.isActive ?? true);
-      await db.auditLog.create({
-        data: {
-          userId: auth.userId,
-          action: 'WORKFLOW_SAVED',
-          module: 'employees',
-          details: `Workflow ${workflowType} saved — ${cleanTiers.length} levels, active: ${finalActive}`,
-        },
-      });
-    } catch { /* audit is non-critical */ }
-
     return NextResponse.json({
-      config: { ...saved, config: undefined, parsedConfig: { ...priorParsed, tiers: cleanTiers, options } },
-      message: 'Approval workflow saved',
+      config: { ...(saved || {}), config: undefined, parsedConfig: { ...priorParsed, tiers: cleanTiers, options } },
+      message: finalActive ? 'Approval workflow saved and active' : 'Approval workflow saved as Draft',
     }, { headers: corsHeaders() });
-  } catch (error) {
+  } catch (error: any) {
     console.error('Employee workflow config POST error:', error);
-    return NextResponse.json({ error: 'Failed to save workflow config' }, { status: 500, headers: corsHeaders() });
+    const message = error instanceof Error && error.message ? error.message.slice(0, 300) : 'Failed to save workflow config';
+    return NextResponse.json({ error: message }, { status: 500, headers: corsHeaders() });
   }
 }

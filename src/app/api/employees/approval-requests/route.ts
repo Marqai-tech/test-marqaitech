@@ -7,32 +7,37 @@
  * GET
  *   ?view=inbox (default)   — engine.listPendingForApprover: requests waiting at
  *                             their CURRENT level for me (direct approver, or the
- *                             active proxy of one)
- *   ?view=history           — engine.listRequestHistory with filters
- *                             (?requestType= & ?status= & ?limit=) — requestNo
- *                             follows REQ-001, REQ-002 … per tenant
- *   ?requestNo=REQ-001      — a single request (approver / proxy / requester /
+ *                             proxy the level was moved to — BUG_524)
+ *   ?view=history           — BUG_527: EVERY request of the tenant in one list:
+ *                             engine requests (ApprovalRequest) + the legacy
+ *                             lifecycle records (transfer / termination /
+ *                             resignation / probation / profile update /
+ *                             activation) rebuilt with per-level steps from
+ *                             their tier snapshots and decision history. Filters:
+ *                             ?requestType= & ?status= & ?limit=. Every request
+ *                             carries a REQ-001, REQ-002 … number per tenant.
+ *   ?requestNo=REQ-001      — a single engine request (approver / proxy / requester /
  *                             admin override only)
  *
- * Every returned request is enriched with a human-readable subject:
- *   refTable 'transfer'              → Transfer row (employee name + code, depts)
- *   update-request rows              → EmployeeUpdateRequest (employee name)
- *   anything else                    → meta.label, else the type label
- * Raw database ids and JSON blobs are never surfaced (BUG_527).
+ * Every returned request is enriched with a human-readable subject and names
+ * (approver / decider). Raw database ids and JSON blobs are never surfaced.
  *
  * POST { action: 'decide', requestNo, decision: 'approved' | 'rejected', comments }
- *   Verifies the caller is the CURRENT-level approver, an active proxy of one,
- *   or an override admin (super_admin / tenant_admin / ceo), then delegates to
- *   the engine's decideApprovalStep — sequential advance on approve, the chain
- *   stops on reject, notifications fire per the workflow options.
+ *   Verifies the caller is the CURRENT-level approver, an active proxy of one
+ *   (while the workflow allows delegation), or an override admin
+ *   (super_admin / tenant_admin / ceo), then delegates to the engine's
+ *   decideApprovalStep — sequential advance on approve, the chain stops on
+ *   reject, notifications fire per the workflow options.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { loadUserApprovalScopes } from '@/lib/approvalScopes';
+import { loadActiveWorkflowTiers, loadUserApprovalScopes } from '@/lib/approvalScopes';
+import type { WorkflowTier } from '@/lib/approverResolve';
+import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import {
-  listPendingForApprover, listRequestHistory, getRequestByNo, decideApprovalStep,
-  type ApprovalRequestInfo,
+  listPendingForApprover, listRequestHistory, getRequestByNo, decideApprovalStep, activeProxiesFor, refRequestNos,
+  APPROVAL_REQUEST_LABELS, defaultWorkflowOptions, type ApprovalRequestInfo, type ApprovalStepInfo,
 } from '@/lib/approvalEngine';
 
 function corsHeaders() {
@@ -50,14 +55,7 @@ export async function OPTIONS() {
 const OVERRIDE_ROLES = ['super_admin', 'tenant_admin', 'ceo'];
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
-const ENGINE_TYPE_LABELS: Record<string, string> = {
-  transfer: 'Transfer',
-  update_profile: 'Profile Update',
-  probation_confirmation: 'Probation Confirmation',
-  termination: 'Termination',
-  resignation: 'Resignation',
-  employee_activation: 'Employee Activation',
-};
+const ENGINE_TYPE_LABELS = APPROVAL_REQUEST_LABELS;
 
 /* ─── Human-readable subject (BUG_527) ─────────────────────────────── */
 
@@ -99,9 +97,11 @@ async function resolveSubject(db: any, q: ApprovalRequestInfo): Promise<{ subjec
     }
   } catch { /* fall through to meta.label */ }
   if (!subject) {
-    const metaLabel = q.meta && typeof q.meta === 'object' && (q.meta as Record<string, unknown>).label
-      ? String((q.meta as Record<string, unknown>).label) : null;
+    const meta = (q.meta && typeof q.meta === 'object' ? (q.meta as Record<string, unknown>) : {});
+    const metaLabel = meta.label ? String(meta.label) : null;
     subject = metaLabel || ENGINE_TYPE_LABELS[q.requestType] || q.requestType;
+    // legacy rows carry a short detail (type / date) next to the subject
+    if (meta.detail) subjectSub = String(meta.detail);
   }
   return { subject, subjectSub };
 }
@@ -135,26 +135,352 @@ async function enrichRequests(db: any, requests: ApprovalRequestInfo[]): Promise
   }
 }
 
-/* ─── Proxy check (mirrors the engine's activeProxiesFor semantics) ── */
+/* ─── BUG_527 — legacy lifecycle records as approval requests ─────────
+   The employee lifecycle routes (termination / resignation / probation /
+   profile update / activation) run their own per-tier decisions on their own
+   tables. Approval History rebuilds them in the engine's shape — per-level
+   steps with approver, decision, comments and date — so every request of the
+   tenant is listed with its status and current level, numbered REQ-nnn. */
 
-async function isActiveProxyFor(db: any, tenantId: string, principalIds: string[], requestType: string, proxyUserId: string): Promise<boolean> {
-  if (!principalIds.length) return false;
+function jsonbValue(v: unknown): unknown {
+  if (typeof v === 'string') { try { return JSON.parse(v); } catch { return null; } }
+  return v;
+}
+
+function parseTiers(v: unknown): WorkflowTier[] {
+  const val = jsonbValue(v);
+  return Array.isArray(val) ? (val as WorkflowTier[]).filter((t) => t && t.approverType) : [];
+}
+
+function iso(v: unknown): string | null {
+  if (!v) return null;
+  const d = new Date(v as Date);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function emptyStep(levelNo: number, tier: WorkflowTier | undefined): ApprovalStepInfo {
+  return {
+    levelNo,
+    approverType: String(tier?.approverType || ''),
+    approverLabel: String(tier?.approverName || tier?.approverType || `Level ${levelNo}`),
+    approverUserIds: [],
+    status: 'waiting',
+    decidedAt: null,
+    decidedBy: null,
+    comments: null,
+    viaProxy: false,
+    pendingSince: null,
+    proxyUserIds: [],
+    escalatedToProxyAt: null,
+    escalationReason: null,
+  };
+}
+
+interface LegacyDecision { levelNo?: number; userId?: string | null; at?: string | null; comments?: string | null; reject?: boolean }
+
+/** Build steps from a tier chain + the decisions recorded on the record. */
+function stepsFromDecisions(tiers: WorkflowTier[], decisions: LegacyDecision[]): ApprovalStepInfo[] {
+  const steps = tiers.map((t, i) => emptyStep(i + 1, t));
+  let rejectedAt = -1;
+  for (const d of decisions) {
+    const idx = (d.levelNo ? d.levelNo - 1 : steps.findIndex((s) => s.status === 'waiting'));
+    if (idx < 0 || idx >= steps.length) continue;
+    steps[idx] = { ...steps[idx], status: d.reject ? 'rejected' : 'approved', decidedAt: d.at || null, decidedBy: d.userId || null, comments: d.comments || null };
+    if (d.reject) { rejectedAt = idx; break; }
+  }
+  const firstWaiting = steps.findIndex((s) => s.status === 'waiting');
+  if (rejectedAt < 0 && firstWaiting >= 0) steps[firstWaiting] = { ...steps[firstWaiting], status: 'pending' };
+  return steps;
+}
+
+function legacyRequest(partial: Partial<ApprovalRequestInfo> & Pick<ApprovalRequestInfo, 'id' | 'requestType' | 'refTable' | 'refId' | 'steps'>): ApprovalRequestInfo {
+  const steps = partial.steps;
+  const decided = steps.filter((s) => s.status === 'approved').length;
+  const rejectedIdx = steps.findIndex((s) => s.status === 'rejected');
+  const pendingIdx = steps.findIndex((s) => s.status === 'pending');
+  const currentLevel = rejectedIdx >= 0 ? rejectedIdx + 1 : pendingIdx >= 0 ? pendingIdx + 1 : Math.max(1, decided || steps.length);
+  return {
+    id: partial.id,
+    requestNo: '',
+    tenantId: partial.tenantId || '',
+    requestType: partial.requestType,
+    refTable: partial.refTable,
+    refId: partial.refId,
+    requesterUserId: partial.requesterUserId ?? null,
+    requesterEmployeeId: partial.requesterEmployeeId ?? null,
+    currentLevel,
+    totalLevels: Math.max(1, steps.length),
+    status: partial.status ?? 'in_progress',
+    options: defaultWorkflowOptions(),
+    meta: partial.meta ?? null,
+    createdAt: partial.createdAt || new Date().toISOString(),
+    updatedAt: partial.updatedAt || partial.createdAt || new Date().toISOString(),
+    steps,
+  };
+}
+
+function mapStatus(raw: string | undefined, pendingWords: string[], approvedWords: string[], rejectedWords: string[], cancelledWords: string[]): ApprovalRequestInfo['status'] {
+  const s = String(raw || '').toLowerCase();
+  if (s && cancelledWords.some((w) => s.includes(w))) return 'cancelled';
+  if (rejectedWords.some((w) => s.includes(w))) return 'rejected';
+  if (approvedWords.some((w) => s.includes(w))) return 'approved';
+  if (pendingWords.some((w) => s.includes(w)) || !s) return 'in_progress';
+  return 'in_progress';
+}
+
+async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequestInfo[]> {
+  const out: ApprovalRequestInfo[] = [];
+  const activeCfg = async (type: string): Promise<WorkflowTier[]> => (await loadActiveWorkflowTiers(db as any, tenantId, type).catch(() => null)) || [];
+
+  // ── Termination ── approvalTiers snapshot + approvalHistory decisions
   try {
     const rows = (await db.$queryRawUnsafe(
-      `SELECT "requestTypes" FROM "ApprovalProxy"
-        WHERE "tenantId" = $1 AND "active" = true AND "proxyUserId" = $2
-          AND "principalUserId" = ANY($3::text[])
-          AND ("fromDate" IS NULL OR "fromDate" <= NOW())
-          AND ("toDate" IS NULL OR "toDate" >= NOW())`,
-      tenantId, proxyUserId, principalIds,
-    )) as Array<Record<string, unknown>>;
+      `SELECT r.*, e."userId" AS "employeeUserId", e."firstName", e."lastName", e."employeeId" AS "empCode"
+         FROM "Termination" r LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+        ORDER BY r."createdAt" DESC LIMIT 200`,
+    )) as any[];
+    const cfgTiers = await activeCfg('termination');
+    const list: ApprovalRequestInfo[] = [];
     for (const r of rows) {
-      const types = Array.isArray(r.requestTypes) ? (r.requestTypes as string[]) : [];
-      if (types.length && !types.includes(requestType)) continue;
-      return true;
+      const history = (jsonbValue(r.approvalHistory) as Array<Record<string, unknown>> | null) || [];
+      const decisions: LegacyDecision[] = [];
+      for (const h of history) {
+        const a = String(h.action || '').toLowerCase();
+        if (a === 'approved' || a === 'approve') decisions.push({ levelNo: Number(h.tier) || undefined, userId: h.userId ? String(h.userId) : null, at: iso(h.at as Date), comments: null });
+        else if (a === 'rejected' || a === 'reject') decisions.push({ levelNo: Number(h.tier) || undefined, userId: h.userId ? String(h.userId) : null, at: iso(h.at as Date), comments: h.reason ? String(h.reason) : null, reject: true });
+      }
+      const tiers = parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : cfgTiers;
+      const steps = stepsFromDecisions(tiers, decisions);
+      const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+      list.push(legacyRequest({
+        id: `termination:${r.id}`, requestType: 'termination', refTable: 'termination', refId: String(r.id), tenantId,
+        requesterUserId: r.submittedById ? String(r.submittedById) : null, requesterEmployeeId: r.employeeId,
+        status: mapStatus(r.status, ['pending'], ['approved', 'completed', 'processing'], ['rejected'], ['cancelled', 'withdrawn']),
+        createdAt: iso(r.createdAt) || undefined, updatedAt: iso(r.updatedAt) || undefined,
+        meta: { legacy: true, label: name ? `${name}${r.empCode ? ` (${r.empCode})` : ''}` : 'Termination', detail: r.terminationType ? `${r.terminationType} · ${iso(r.terminationDate)?.slice(0, 10) || ''}` : '' },
+        steps,
+      }));
     }
-    return false;
-  } catch { return false; }
+    const nos = await refRequestNos(db as any, tenantId, 'termination', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (termination):', e); }
+
+  // ── Resignation ── approvalTiers snapshot + approvalHistory (approve/reject)
+  try {
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT r.*, e."firstName", e."lastName", e."employeeId" AS "empCode"
+         FROM "Resignation" r LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+        ORDER BY r."createdAt" DESC LIMIT 200`,
+    )) as any[];
+    const cfgTiers = await activeCfg('resignation');
+    const list: ApprovalRequestInfo[] = [];
+    for (const r of rows) {
+      const history = (jsonbValue(r.approvalHistory) as Array<Record<string, unknown>> | null) || [];
+      const decisions: LegacyDecision[] = [];
+      for (const h of history) {
+        const a = String(h.action || '').toLowerCase();
+        if (a === 'approved' || a === 'approve') decisions.push({ userId: h.actorId ? String(h.actorId) : null, at: iso(h.decisionDate as Date), comments: h.comments ? String(h.comments) : null });
+        else if (a === 'rejected' || a === 'reject') decisions.push({ userId: h.actorId ? String(h.actorId) : null, at: iso(h.decisionDate as Date), comments: h.comments ? String(h.comments) : null, reject: true });
+      }
+      const tiers = parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : cfgTiers;
+      const steps = stepsFromDecisions(tiers, decisions);
+      const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+      list.push(legacyRequest({
+        id: `resignation:${r.id}`, requestType: 'resignation', refTable: 'resignation', refId: String(r.id), tenantId,
+        requesterUserId: r.submittedById ? String(r.submittedById) : null, requesterEmployeeId: r.employeeId,
+        status: mapStatus(r.status, ['pending'], ['approved'], ['rejected'], ['cancelled', 'withdrawn']),
+        createdAt: iso(r.createdAt) || undefined, updatedAt: iso(r.updatedAt) || undefined,
+        meta: { legacy: true, label: name ? `${name}${r.empCode ? ` (${r.empCode})` : ''}` : 'Resignation', detail: iso(r.resignationDate)?.slice(0, 10) || '' },
+        steps,
+      }));
+    }
+    const nos = await refRequestNos(db as any, tenantId, 'resignation', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (resignation):', e); }
+
+  // ── Probation (PerformanceReview) ── tiers + tierDecisions in comments JSON
+  try {
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT pr.*, e."firstName", e."lastName", e."employeeId" AS "empCode"
+         FROM "PerformanceReview" pr LEFT JOIN "Employee" e ON e."id" = pr."employeeId"
+        WHERE pr."reviewCycle" = 'Probation' ORDER BY pr."createdAt" DESC LIMIT 200`,
+    )) as any[];
+    let cfgTiers = await activeCfg('probation_confirmation');
+    try {
+      const rules = await getEmpModuleRules(db as any, tenantId);
+      const confirmBy = String(rules?.probationNotice?.confirmBy || '').trim();
+      const presets: Record<string, WorkflowTier[]> = {
+        'Manager + HR': [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }, { approverType: 'hr_admin', approverName: 'HR Admin' }],
+        'Manager': [{ approverType: 'reporting_manager', approverName: 'Reporting Manager' }],
+        'HR': [{ approverType: 'hr_admin', approverName: 'HR Admin' }],
+      };
+      if (presets[confirmBy]) cfgTiers = presets[confirmBy];
+    } catch { /* config tiers stay */ }
+    const list: ApprovalRequestInfo[] = [];
+    for (const r of rows) {
+      let data: Record<string, unknown> = {};
+      try { if (typeof r.comments === 'string' && r.comments.trim().startsWith('{')) data = JSON.parse(r.comments); } catch { /* plain comment */ }
+      const tierDecisions = Array.isArray(data.tierDecisions) ? (data.tierDecisions as Array<Record<string, unknown>>) : [];
+      const tiers = cfgTiers;
+      const steps = tiers.map((t, i) => emptyStep(i + 1, t));
+      let rejected = false;
+      for (const d of tierDecisions) {
+        const idx = Math.max(0, Math.min((Number(d.tier) || 1) - 1, steps.length - 1));
+        const action = String(d.action || '').toLowerCase();
+        rejected = action === 'reject' || action === 'terminate';
+        steps[idx] = { ...steps[idx], status: rejected ? 'rejected' : 'approved', decidedAt: iso(d.at as Date), decidedBy: d.by ? String(d.by) : null, comments: d.comments ? String(d.comments) : null, approverLabel: String(d.approverName || steps[idx].approverLabel) };
+        if (rejected) break;
+      }
+      if (!rejected) {
+        const firstWaiting = steps.findIndex((s) => s.status === 'waiting');
+        if (firstWaiting >= 0) steps[firstWaiting] = { ...steps[firstWaiting], status: 'pending' };
+      }
+      const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+      const extended = String(r.status) === 'extended';
+      const status: ApprovalRequestInfo['status'] = rejected ? 'rejected' : ['confirmed', 'completed'].includes(String(r.status)) ? 'approved' : 'in_progress';
+      list.push(legacyRequest({
+        id: `probation:${r.id}`, requestType: 'probation_confirmation', refTable: 'probation', refId: String(r.id), tenantId,
+        requesterUserId: r.reviewerId ? String(r.reviewerId) : null, requesterEmployeeId: r.employeeId,
+        status: extended && !rejected ? 'in_progress' : status,
+        createdAt: iso(r.createdAt) || undefined, updatedAt: iso(r.updatedAt) || undefined,
+        meta: { legacy: true, label: name ? `${name}${r.empCode ? ` (${r.empCode})` : ''}` : 'Probation review', detail: data.probationStartDate ? `Probation from ${String(data.probationStartDate).slice(0, 10)}` : '', decision: data.decision || null },
+        steps,
+      }));
+    }
+    const nos = await refRequestNos(db as any, tenantId, 'probation', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (probation):', e); }
+
+  // ── Profile update requests — approvalSteps rows bound at creation
+  try {
+    const rows = await db.employeeUpdateRequest?.findMany({
+      include: { approvalSteps: { orderBy: { tier: 'asc' } as const }, employee: { select: { firstName: true, lastName: true, employeeId: true } } },
+      orderBy: { requestedAt: 'desc' },
+      take: 200,
+    }) || [];
+    const list: ApprovalRequestInfo[] = [];
+    for (const r of rows) {
+      const stepRows = Array.isArray(r.approvalSteps) ? r.approvalSteps : [];
+      const steps: ApprovalStepInfo[] = stepRows.map((s: any) => {
+        const raw = String(s.status || 'pending');
+        const st = raw === 'auto_approved' ? 'approved' : (['pending', 'approved', 'rejected', 'skipped'].includes(raw) ? raw : 'pending');
+        return {
+          levelNo: Number(s.tier) || 1,
+          approverType: String(s.approverType || ''),
+          approverLabel: String(s.approverName || s.approverType || `Level ${s.tier}`),
+          approverUserIds: s.approverUserId ? [String(s.approverUserId)] : [],
+          status: st as ApprovalStepInfo['status'],
+          decidedAt: st === 'pending' ? null : iso(s.actedAt),
+          decidedBy: st === 'approved' || st === 'rejected' ? (s.approverUserId ? String(s.approverUserId) : null) : null,
+          comments: s.comments ? String(s.comments) : null,
+          viaProxy: false,
+          pendingSince: null,
+          proxyUserIds: [],
+          escalatedToProxyAt: null,
+          escalationReason: null,
+        };
+      });
+      const name = `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim();
+      const stepStatus = mapStatus(r.status, ['pending', 'resubmitted'], ['applied', 'approved'], ['rejected'], ['cancelled', 'admin']);
+      list.push(legacyRequest({
+        id: `update_request:${r.id}`, requestType: 'update_profile', refTable: 'employeeupdaterequest', refId: String(r.id), tenantId,
+        requesterUserId: r.requestedById ? String(r.requestedById) : null, requesterEmployeeId: r.employeeId,
+        status: steps.some((s) => s.status === 'rejected') ? 'rejected' : stepStatus,
+        createdAt: iso(r.requestedAt) || undefined, updatedAt: iso(r.approvedAt) || iso(r.appliedAt) || iso(r.requestedAt) || undefined,
+        meta: { legacy: true, label: name || 'Profile update', fieldLabel: r.fieldLabel || null },
+        steps,
+      }));
+    }
+    const nos = await refRequestNos(db as any, tenantId, 'update_request', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (profile update):', e); }
+
+  // ── Employee activation — one chain per employee (EmployeeActivationApproval tiers)
+  try {
+    const rows = await (db as any).employeeActivationApproval?.findMany({
+      orderBy: [{ employeeId: 'asc' }, { tier: 'asc' }],
+      take: 500,
+      include: { employee: { select: { firstName: true, lastName: true, employeeId: true } } },
+    }) || [];
+    const byEmp = new Map<string, any[]>();
+    for (const r of rows) {
+      const list = byEmp.get(String(r.employeeId)) || [];
+      list.push(r);
+      byEmp.set(String(r.employeeId), list);
+    }
+    const list: ApprovalRequestInfo[] = [];
+    for (const [empId, chain] of byEmp) {
+      const first = chain[0];
+      const steps: ApprovalStepInfo[] = chain.map((r: any) => {
+        const raw = String(r.status || 'pending');
+        const st = raw === 'auto_approved' ? 'approved' : (['pending', 'approved', 'rejected', 'skipped'].includes(raw) ? raw : 'pending');
+        return {
+          levelNo: Number(r.tier) || 1,
+          approverType: String(r.approverType || ''),
+          approverLabel: String(r.approverName || r.approverType || `Level ${r.tier}`),
+          approverUserIds: r.approverUserId ? [String(r.approverUserId)] : [],
+          status: st as ApprovalStepInfo['status'],
+          decidedAt: st === 'pending' ? null : iso(r.actedAt),
+          decidedBy: st === 'approved' || st === 'rejected' ? (r.actorUserId ? String(r.actorUserId) : null) : null,
+          comments: r.comments ? String(r.comments) : null,
+          viaProxy: false,
+          pendingSince: null,
+          proxyUserIds: [],
+          escalatedToProxyAt: null,
+          escalationReason: null,
+        };
+      });
+      const name = `${first?.employee?.firstName || ''} ${first?.employee?.lastName || ''}`.trim();
+      const status: ApprovalRequestInfo['status'] = steps.some((s) => s.status === 'rejected') ? 'rejected' : steps.every((s) => s.status !== 'pending') ? 'approved' : 'in_progress';
+      list.push(legacyRequest({
+        id: `employee_activation:${empId}`, requestType: 'employee_activation', refTable: 'employee_activation', refId: String(empId), tenantId,
+        requesterUserId: null, requesterEmployeeId: String(empId),
+        status,
+        createdAt: iso(first?.createdAt) || undefined, updatedAt: iso(chain[chain.length - 1]?.createdAt) || undefined,
+        meta: { legacy: true, label: name || 'Employee activation' },
+        steps,
+      }));
+    }
+    const nos = await refRequestNos(db as any, tenantId, 'employee_activation', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (activation):', e); }
+
+  // ── Legacy transfers (promotions / rows that never entered the engine)
+  try {
+    // r.* keeps the query valid on tenants whose Transfer table still lacks
+    // the lazily-added requestNo column (no such column → legacy row).
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT r.*, e."firstName", e."lastName", e."employeeId" AS "empCode"
+         FROM "Transfer" r LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+        ORDER BY r."createdAt" DESC LIMIT 300`,
+    )) as any[];
+    const cfgTiers = await activeCfg('transfer');
+    const list: ApprovalRequestInfo[] = [];
+    for (const r of rows.filter((x: any) => !x.requestNo)) {
+      const history = (jsonbValue(r.approvalHistory) as Array<Record<string, unknown>> | null) || [];
+      const decisions: LegacyDecision[] = [];
+      for (const h of history) {
+        const a = String(h.action || '').toLowerCase();
+        if (a === 'approved' || a === 'approve') decisions.push({ levelNo: Number(h.tier) || undefined, userId: h.actorId ? String(h.actorId) : null, at: iso(h.decisionDate as Date), comments: null });
+        else if (a === 'rejected' || a === 'reject') decisions.push({ levelNo: Number(h.tier) || undefined, userId: h.actorId ? String(h.actorId) : null, at: iso(h.decisionDate as Date), comments: h.rejectionReason ? String(h.rejectionReason) : null, reject: true });
+      }
+      const tiers = parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : cfgTiers;
+      const steps = stepsFromDecisions(tiers, decisions);
+      const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+      list.push(legacyRequest({
+        id: `transfer:${r.id}`, requestType: 'transfer', refTable: 'transfer', refId: String(r.id), tenantId,
+        requesterUserId: r.submittedById ? String(r.submittedById) : null, requesterEmployeeId: r.employeeId,
+        status: mapStatus(r.status, ['pending'], ['approved', 'completed'], ['rejected'], ['cancelled']),
+        createdAt: iso(r.createdAt) || undefined, updatedAt: iso(r.updatedAt) || undefined,
+        meta: { legacy: true, label: name ? `${name}${r.empCode ? ` (${r.empCode})` : ''}` : 'Transfer', detail: r.promotionDetails ? 'Promotion' : '' },
+        steps,
+      }));
+    }
+    const nos = await refRequestNos(db as any, tenantId, 'transfer', list.map((q) => q.refId));
+    for (const q of list) out.push({ ...q, requestNo: nos.get(q.refId) || '' });
+  } catch (e) { console.error('approval-requests history (legacy transfers):', e); }
+
+  return out;
 }
 
 /* ─── Decide (shared contract with POST /api/employees/my-approvals) ── */
@@ -180,10 +506,9 @@ async function decideEngineRequest(
   if (!step) return { ok: false, status: 409, error: `No pending approval level on request ${args.requestNo}` };
 
   const isMember = step.approverUserIds.includes(auth.userId);
-  let viaProxy = false;
-  if (!isMember) {
-    viaProxy = await isActiveProxyFor(db, auth.tenantId, step.approverUserIds, reqInfo.requestType, auth.userId);
-  }
+  // BUG_524/525 — proxies act only while the workflow allows delegation.
+  const viaProxy = !isMember && reqInfo.options.allowDelegation !== false
+    && (await activeProxiesFor(db as any, auth.tenantId, step.approverUserIds, reqInfo.requestType)).includes(auth.userId);
   const override = !isMember && !viaProxy && OVERRIDE_ROLES.includes(auth.role);
   if (!isMember && !viaProxy && !override) {
     return { ok: false, status: 403, error: 'You are not the approver for the current level of this request' };
@@ -225,25 +550,33 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ requests }, { headers: corsHeaders() });
     }
 
-    // Full audit trail — REQ-xxx with per-step rows (BUG_527).
+    // Full audit trail — every request of the tenant, REQ-nnn, per-step rows (BUG_527).
     if (view === 'history') {
+      // Approvers and HR / admin roles may open the audit trail; nobody else.
       const scopes = await loadUserApprovalScopes(db as any, {
         userId: auth.userId, role: auth.role, tenantId: auth.tenantId,
       });
-      if (!scopes.isApprover) return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders() });
+      if (!scopes.isApprover && !ADMIN_ROLES.includes(auth.role)) return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders() });
 
       const requestType = url.searchParams.get('requestType') || undefined;
       const status = url.searchParams.get('status') || undefined;
       const limit = Math.min(300, Number(url.searchParams.get('limit')) || 100);
       let requests: ApprovalRequestInfo[] = [];
       try {
-        requests = await listRequestHistory(db as any, auth.tenantId, {
-          ...(requestType ? { requestType } : {}),
-          ...(status ? { status } : {}),
-          limit,
-        });
-      } catch { requests = []; }
-      await enrichRequests(db, requests);
+        const engineRequests = await listRequestHistory(db as any, auth.tenantId, { limit: 200 });
+        // BUG_527 — the legacy lifecycle records join the same list so the
+        // history shows EVERY request, not only engine-driven transfers.
+        const legacy = await legacyHistory(db as any, auth.tenantId);
+        requests = [...engineRequests, ...legacy];
+        if (requestType) requests = requests.filter((q) => q.requestType === requestType);
+        if (status) requests = requests.filter((q) => q.status === status);
+        requests.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        requests = requests.slice(0, limit);
+        await enrichRequests(db, requests);
+      } catch (e) {
+        console.error('approval-requests history error:', e);
+        requests = [];
+      }
       return NextResponse.json({ requests }, { headers: corsHeaders() });
     }
 
@@ -257,7 +590,7 @@ export async function GET(req: NextRequest) {
       const allowed = ADMIN_ROLES.includes(auth.role)
         || q.requesterUserId === auth.userId
         || q.steps.some((s) => s.approverUserIds.includes(auth.userId))
-        || await isActiveProxyFor(db, auth.tenantId, cur ? cur.approverUserIds : [], q.requestType, auth.userId);
+        || (q.options.allowDelegation !== false && cur ? (await activeProxiesFor(db as any, auth.tenantId, cur.approverUserIds, q.requestType)).includes(auth.userId) : false);
       if (!allowed) return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders() });
       await enrichRequests(db, [q]);
       return NextResponse.json({ request: q }, { headers: corsHeaders() });

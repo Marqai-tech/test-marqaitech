@@ -130,6 +130,14 @@ export async function ensureWorkflowConfig(
   try {
     const auth = await getAuthInfo(req);
     if (!auth?.tenantId) return null;
+    // BUG_525 — a workflow saved as Draft (isActive=false) is NOT seeded over:
+    // the process stays blocked ("use the default" applies only when HR never
+    // configured the type at all), so the Draft state is never duplicated.
+    const savedAny = await db.employeeWorkflowConfig?.findFirst({
+      where: { tenantId: auth.tenantId, workflowType },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (savedAny) return null;
     const tiers = WORKFLOW_SEEDS[workflowType] || WORKFLOW_SEEDS['update_profile'];
     const config = workflowType === 'probation_confirmation'
       ? { tiers, actionRules: PROBATION_RULE_SEED, extension: { enabled: true, maxMonths: 12, defaultMonths: 3 } }
