@@ -193,9 +193,11 @@ export default function EmployeeProxyManagementPage() {
         <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 14px', fontSize: 12.5, color: '#166534', display: 'flex', gap: 8, alignItems: 'flex-start' }}>
           <Icon name="info" size={14} style={{ marginTop: 2 }} />
           <span>
-            <b>While a delegation is active</b> the proxy receives the principal&apos;s pending approval requests in their
-            <b> My Approvals</b> inbox and can approve or reject on their behalf — every decision is recorded with a
+            <b>When an approver is on approved leave or does not act within the workflow&apos;s proxy timeout</b> (Approval
+            Workflow &gt; Options) their pending level <b>moves to the proxy</b>: it appears in the proxy&apos;s <b>My Approvals</b>, the
+            hand-over is written to the audit log and the proxy is notified. Every proxy decision is recorded with a
             <b> &quot;via proxy&quot;</b> badge. Leave the request-type selection empty to cover all request types; date bounds are optional.
+            Delegations apply only to workflows with <b>Allow delegation</b> switched on.
           </span>
         </div>
       </Card>
