@@ -4,10 +4,12 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import {
   baseFields, FORMAT, parseImportDate, condMet, condText, fieldByKey,
   FIELD_TO_DB, normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
+  autoCodesEnabled, manualEmployeeIdError, MANUAL_ID_FIX, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX,
+  DEMO_SHIFTS, DEFAULT_MASTERS,
   type ImportField,
 } from '@/lib/import-schema';
 import {
-  pickSeries, composeCode, nextSeqFor, highestIssuedNumberFor, type SeriesRow,
+  pickSeries, composeCode, nextSeqFor, highestIssuedNumberFor, getEmpModuleRules, type SeriesRow,
 } from '@/lib/employee-module-rules';
 
 function corsHeaders() {
@@ -44,6 +46,11 @@ export async function OPTIONS() {
 //   • Employee ID preview (BUG_396): a blank ID in new mode returns the code
 //     the series will assign, WITHOUT consuming the running number. BUG_395 —
 //     "Auto" / "Automatic" / "System generated" in the cell counts as blank.
+//   • BUG_399 — Employee Settings drive the Employee ID rules: Bulk Operations
+//     → "Auto-generate employee codes for blank rows" OFF makes a blank cell an
+//     error; a typed ID must be allowed by the series (Allow manual override),
+//     exactly like Add Employee's create API. Dropdowns are checked against the
+//     live Employee Configuration masters / Attendance shifts / Tenant roles.
 //   • Update mode (BUG_507): rows match by Employee ID (any existing ID —
 //     legacy codes included), an existing record is the row to UPDATE, and a
 //     value that is unchanged against the record skips every check, so a file
@@ -148,6 +155,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: `File has ${records.length} rows — maximum is 5,000 per import` }, { status: 400, headers: corsHeaders() });
     }
 
+    // ── BUG_399 — Employee Settings the validation acts on ──
+    // Bulk Operations → "Auto-generate employee codes for blank rows" decides
+    // whether a blank Employee ID cell is auto-filled (BUG_395) or required.
+    let empRules: Awaited<ReturnType<typeof getEmpModuleRules>> | null = null;
+    try {
+      empRules = await getEmpModuleRules(db, tenantId);
+    } catch { /* settings optional — defaults (auto codes ON) stand */ }
+    const autoCodes = autoCodesEnabled(empRules?.bulkOperations);
+
     // ── Fields to validate: schema overrides when sent, base registry otherwise ──
     const flatFields: (ImportField & { section: string })[] = schemaSections.length
       ? schemaSections.flatMap((s) => s.fields.map((f) => ({ ...f, section: s.title })))
@@ -161,7 +177,7 @@ export async function POST(req: NextRequest) {
       db.department.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true, code: true } }),
       db.designation.findMany({
         where: { department: { company: TENANT_COMPANY }, status: 'active' },
-        select: { id: true, title: true, departmentId: true, department: { select: { name: true } } },
+        select: { id: true, title: true, level: true, departmentId: true, department: { select: { name: true } } },
       }),
       db.branch.findMany({ where: { company: TENANT_COMPANY, status: 'active' }, select: { id: true, name: true, companyId: true } }),
       db.employee.findMany({
@@ -190,6 +206,41 @@ export async function POST(req: NextRequest) {
       leavePolicies: refs.leavePolicies,
       attendancePolicies: refs.attendancePolicies,
     };
+
+    // ── BUG_399 — live Employee Configuration masters (employment types,
+    // employee sub types, sub departments, grades), Attendance → Shifts and the
+    // Tenant Management roles back the "static" dropdowns, so a row is checked
+    // against exactly what Add Employee offers even when the client sent an
+    // older / no masters map (the client list is merged in, never the only
+    // source). ──
+    const configNames = async (type: string): Promise<string[]> => {
+      try {
+        const rows = await db.employeeMasterItem.findMany({
+          where: { type, status: 'active' },
+          select: { name: true },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          take: 500,
+        });
+        return [...new Set(rows.map((r) => r.name).filter(Boolean))];
+      } catch { return []; }
+    };
+    const [liveEmpTypes, liveSubTypes, liveSubDepts, liveGrades, liveShifts, liveRoles] = await Promise.all([
+      configNames('employment_type'), configNames('employee_sub_type'), configNames('sub_department'), configNames('grade'),
+      db.shift.findMany({ where: { company: { companyGroup: { tenantId } }, status: 'active' }, select: { name: true }, orderBy: { name: 'asc' }, take: 300 }).then((r) => r.map((s) => s.name)).catch(() => [] as string[]),
+      db.role.findMany({ where: { OR: [{ tenantId }, { tenantId: null }], status: 'active' }, select: { key: true, name: true }, take: 300 }).then((r) => [...r.map((x) => x.name), ...r.map((x) => x.key)]).catch(() => [] as string[]),
+    ]);
+    // Grades page derives the grade master from designation levels — mirror it.
+    const gradeCodeOf = (level: number): string => (level <= 1 ? 'E1' : level === 2 ? 'E2' : level === 3 ? 'E3' : level >= 4 ? 'M1' : `L${level}`);
+    const LIVE_STATIC: Record<string, string[]> = {
+      employeeTypes: liveEmpTypes,
+      employeeSubtypes: liveSubTypes,
+      subdepartments: [...new Set([...designations.map((d) => d.department?.name).filter(Boolean) as string[], ...liveSubDepts])],
+      grades: [...new Set([...designations.map((d) => gradeCodeOf(Number(d.level) || 1)), ...liveGrades])].sort(),
+      shifts: liveShifts.length ? liveShifts : [...DEMO_SHIFTS],
+      employeeRoles: liveRoles,
+    };
+    const clientMasters: Record<string, string[]> = body.masters && typeof body.masters === 'object' ? body.masters : {};
+    const staticOptions = (src: string): string[] => [...new Set([...(DEFAULT_MASTERS[src] || []), ...(LIVE_STATIC[src] || []), ...(clientMasters[src] || [])].map((s) => String(s || '').trim()).filter(Boolean))];
 
     // ── Existing employees for duplicate detection / update diffing ──
     // BUG_428/456 — the lookup covers Employee ID, BOTH emails and the mobile
@@ -500,8 +551,9 @@ export async function POST(req: NextRequest) {
               });
             }
           } else {
-            // static master — fuzzy match against the list sent by the schema
-            const opts = (body.masters?.[f.src] || []) as string[];
+            // static / configuration master — live Employee Configuration names
+            // + the list sent by the schema (BUG_399)
+            const opts = staticOptions(f.src);
             if (opts.length) {
               const hit = opts.find((o) => normFull(o) === normFull(v));
               if (!hit) {
@@ -525,6 +577,22 @@ export async function POST(req: NextRequest) {
               error: ref.err, fix: 'Use an existing employee name or "Name (Employee ID)"',
             });
           }
+        }
+      }
+
+      // ── BUG_395/399 — Employee ID policy from Employee Settings (new mode) ──
+      // A blank cell auto-generates only while Bulk Operations → "Auto-generate
+      // employee codes for blank rows" is ON; a TYPED id must be allowed by the
+      // series ("Allow manual override") — the same rule Add Employee's create
+      // API applies. A malformed id gets the format error from the loop above
+      // and nothing else.
+      if (mode === 'new') {
+        const idTypeKey = employeeTypeToDb(String(rec.employmentType || rec.employeeType || '')) || null;
+        if (!empIdRaw) {
+          if (!autoCodes) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Error', value: String(rec.employeeId || ''), error: AUTO_CODES_OFF_ERROR, fix: AUTO_CODES_OFF_FIX });
+        } else if (FORMAT.empid.re.test(empIdRaw)) {
+          const idErr = manualEmployeeIdError(empRules?.employeeCode?.manual !== false, pickSeries(seriesRows, idTypeKey), empIdRaw);
+          if (idErr) issues.push({ field: 'Employee ID', type: 'Settings', sev: 'Error', value: empIdRaw, error: idErr, fix: MANUAL_ID_FIX });
         }
       }
 

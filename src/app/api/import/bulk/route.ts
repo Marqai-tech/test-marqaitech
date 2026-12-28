@@ -2,12 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
-import { getEmpModuleRules, bulkImportGuard, probationForType, nextEmployeeCode, generatePolicyPassword, type CodeGenResult } from '@/lib/employee-module-rules';
+import { getEmpModuleRules, bulkImportGuard, bulkOpConfig, probationForType, nextEmployeeCode, generatePolicyPassword, type CodeGenResult } from '@/lib/employee-module-rules';
 import { generateEmployeeId } from '@/lib/employee-id-format';
 import { dispatchEmployeeInvitation } from '@/lib/invitation-sender';
 import {
   FIELD_TO_DB, parseImportDate, baseFields, fmtImportDate,
   normalizeEmployeeIdCell, employeeTypeToDb, employeeTypeToLabel,
+  autoCodesEnabled, AUTO_CODES_OFF_ERROR, AUTO_CODES_OFF_FIX, MANUAL_ID_FIX,
   type ImportField,
 } from '@/lib/import-schema';
 import { recordBatch, nextBatchId, readBatches } from '../batch/route';
@@ -110,11 +111,37 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
 
     // ── BUG_399/402 — Bulk Operations settings apply to the JSON flow too ──
     // Enabled toggle, per-op row limit and allowed file types are enforced
-    // exactly like the legacy multipart path below.
-    if (empRules) {
+    // exactly like the legacy multipart path below — against the operation the
+    // HR runs: Add New → the "Import" card, Update Existing → the "Update"
+    // card (each has its own enabled / max rows). "Validate all rows before
+    // committing" ON forbids a partial import (rows with errors must be fixed).
+    const bulkOps = empRules?.bulkOperations || null;
+    const autoCodes = autoCodesEnabled(bulkOps);
+    const validateFirst = bulkOps?.validateFirst !== false;
+    if (bulkOps) {
       const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase();
-      const guardErr = bulkImportGuard(empRules.bulkOperations, records.length, ext || '.xlsx');
-      if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+      if (mode === 'update') {
+        const op = bulkOpConfig(bulkOps, 'update');
+        if (!op || !op.enabled) {
+          return NextResponse.json({ error: 'Bulk update is disabled in Employee Settings → Bulk Operations' }, { status: 400, headers: corsHeaders() });
+        }
+        if (op.maxRows > 0 && records.length > op.maxRows) {
+          return NextResponse.json({ error: `Bulk update is limited to ${op.maxRows} rows per file (Bulk Operations settings) — the file has ${records.length}` }, { status: 400, headers: corsHeaders() });
+        }
+        const allowedTypes = String(bulkOps.fileTypes || '.xlsx, .csv').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+        if (allowedTypes.length && !allowedTypes.some((t) => (ext || '.xlsx').endsWith(t))) {
+          return NextResponse.json({ error: `File type not allowed. Allowed types: ${bulkOps.fileTypes}` }, { status: 400, headers: corsHeaders() });
+        }
+      } else {
+        const guardErr = bulkImportGuard(bulkOps, records.length, ext || '.xlsx');
+        if (guardErr) return NextResponse.json({ error: guardErr }, { status: 400, headers: corsHeaders() });
+      }
+      if (validateFirst && selected && selected.length < allRecords.length) {
+        return NextResponse.json(
+          { error: 'Employee Settings → Bulk Operations requires every row to pass validation before anything is saved ("Validate all rows before committing" is ON) — fix the rows in the validation report and import the whole file. Partial import is not allowed.' },
+          { status: 400, headers: corsHeaders() },
+        );
+      }
     }
     // ── BUG_402 — invitations follow the HR's explicit choice on the Import
     // step ("Create employee records and send invitations" / "…only"), falling
@@ -358,6 +385,28 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
       return msg;
     };
 
+    // ── Add Employee parity ("Keep the code-series pointer in sync"): when a
+    // typed / legacy code belongs to one of the tenant's series, advance that
+    // series' lastIssuedNumber so Employee Settings never shows an
+    // already-issued code as "next". Best-effort, never fatal.
+    const syncSeriesPointer = async (code: string): Promise<void> => {
+      try {
+        const rows = await db.employeeCodeSeries.findMany({ where: { tenantId } }).catch(() => [] as { id: string; prefix: string | null; separator: string | null; lastIssuedNumber: number | null }[]);
+        for (const s of rows || []) {
+          if (!s?.prefix || !code.startsWith(s.prefix)) continue;
+          const sep = s.separator || '-';
+          const rest = code.slice(s.prefix.length);
+          if (sep && !rest.startsWith(sep)) continue;
+          const m = rest.match(/(\d+)\s*$/);
+          if (!m) continue;
+          const num = parseInt(m[1], 10);
+          if (Number.isFinite(num) && num > (s.lastIssuedNumber ?? 0)) {
+            await db.employeeCodeSeries.update({ where: { id: s.id }, data: { lastIssuedNumber: num, lastIssuedCode: code } }).catch(() => null);
+          }
+        }
+      } catch { /* pointer sync is best-effort */ }
+    };
+
     // ── BUG_399/402 — invitation for a freshly created login account ──
     // Full lifecycle (token + invitation_sent + shared template email); the
     // invite is counted ONLY when a provider really delivered it.
@@ -572,21 +621,48 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
           // Settings series (config-driven, exactly like Add Employee).
           // BUG_395/396 — "Auto" / "Automatic" / "System generated" counts as
           // blank: the series assigns the next code, never the literal text.
+          // BUG_399 — blank cells auto-generate only while Bulk Operations →
+          // "Auto-generate employee codes for blank rows" is ON; a TYPED id goes
+          // through the SAME series engine as Add Employee (nextEmployeeCode with
+          // manualId enforces the series' "Allow manual override" + uniqueness),
+          // falling back to a plain uniqueness check when no series exists.
           let employeeId = normalizeEmployeeIdCell(rec.employeeId);
+          if (!employeeId && !autoCodes) throw new Error(`${AUTO_CODES_OFF_ERROR}. ${AUTO_CODES_OFF_FIX}`);
+          // The series composer inserts the department CODE (e.g. "SD") when the
+          // series has "Include Department Code" ON — the same value Add Employee passes.
+          let deptCode: string | null = null;
+          if (departmentId) {
+            const dep = departments.find((d) => d.id === departmentId);
+            deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
+          }
+          let gen: CodeGenResult | null = null;
           if (employeeId) {
-            const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
-            if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
+            if (empRules?.employeeCode && empRules.employeeCode.manual === false) {
+              throw new Error(`Manual Employee ID "${employeeId}" is not allowed — "Allow manual override" is OFF in Employee Settings → Employee Code. ${MANUAL_ID_FIX}`);
+            }
+            try {
+              gen = await nextEmployeeCode(db, tenantId, {
+                employmentType: empTypeKey || null,
+                departmentCode: deptCode,
+                manualId: employeeId,
+              });
+            } catch (manualErr) {
+              // the series forbids manual codes / the id is taken — the same
+              // message Add Employee's create API returns, with the fix attached
+              throw new Error(`${(manualErr as Error)?.message || 'Manual Employee ID rejected'}. ${MANUAL_ID_FIX}`);
+            }
+            if (gen?.code) employeeId = gen.code;
+            else {
+              // no series configured for this tenant — plain uniqueness check
+              const dup = await db.employee.findUnique({ where: { employeeId } }).catch(() => null);
+              if (dup) throw new Error(`Employee ID "${employeeId}" is already in use`);
+            }
+            await syncSeriesPointer(employeeId);
           } else {
             // BUG_395/396 + BUG_432 — generate from the configured Employee Code
             // series (same engine as Add Employee). The old path called the
             // legacy MARQ generator whose settings key is never written, so
             // imported joiners got MARQ-00X codes outside any configured series.
-            let deptCode: string | null = null;
-            if (departmentId) {
-              const dep = departments.find((d) => d.id === departmentId);
-              deptCode = dep?.code || (dep?.name ? String(dep.name).slice(0, 3).toUpperCase() : null);
-            }
-            let gen: CodeGenResult | null = null;
             try {
               gen = await nextEmployeeCode(db, tenantId, {
                 employmentType: empTypeKey || null,
