@@ -131,7 +131,8 @@ export default function MyApprovalsPage() {
           const emp = r.employee || {};
           const pend = (r.approvalSteps || []).filter((s: any) => s.status === 'pending').sort((a: any, b: any) => (a.tier || 0) - (b.tier || 0));
           all.push({
-            id: r.id || 'UR-' + Math.random().toString(36).slice(2, 8),
+            // BUG_527 — readable REQ-nnn reference; the raw id stays on raw.id for the decision call
+            id: r.requestNo || r.id || 'UR-' + Math.random().toString(36).slice(2, 8),
             type: 'Profile Update',
             status: r.status || 'Pending',
             empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
@@ -160,7 +161,7 @@ export default function MyApprovalsPage() {
         (d.probations || []).forEach((r: any) => {
           const emp = r.employee || {};
           all.push({
-            id: r.id || 'PB-' + Math.random().toString(36).slice(2, 8),
+            id: r.requestNo || r.id || 'PB-' + Math.random().toString(36).slice(2, 8),
             type: r.status === 'extended' ? 'Probation Extension' : 'Probation Confirmation',
             status: r.status === 'pending' ? 'Pending' : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || r.employeeName || '—',
@@ -171,8 +172,13 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt),
             summary: [['Start', fmtDate(r.startDate || r.probationStart)], ['End', fmtDate(r.endDate || r.probationEnd)], ['Period', (r.probationPeriod ? r.probationPeriod + ' months' : '—')]],
             reason: r.recommendation || r.notes || '—',
-            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-            curLevel: r.status === 'pending' || r.status === 'in_progress' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+              // ApprovalDetail prefixes the timeline with "Level N:" itself
+              name: c.approverName || 'Approver',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+            })),
+            // BUG_523 — the queue bucket comes from the server (current tier audience)
+            curLevel: (r.status === 'pending' || r.status === 'in_progress') ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
             raw: r,
             apiType: 'probation',
           });
@@ -180,7 +186,7 @@ export default function MyApprovalsPage() {
         // Transfer
         (d.transfers || []).forEach((r: any) => {
           all.push({
-            id: r.id || 'TR-' + Math.random().toString(36).slice(2, 8),
+            id: r.requestNo || r.id || 'TR-' + Math.random().toString(36).slice(2, 8),
             type: 'Transfer',
             status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
@@ -191,8 +197,12 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt || r.transferDate),
             summary: [['From', r.currentDepartment || r.department || '—'], ['To', r.newDepartment || '—'], ['Effective', fmtDate(r.transferDate || r.effectiveDate)]],
             reason: r.reason || r.transferReason || '—',
-            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-            curLevel: r.status === 'pending' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+              name: c.approverName || 'Approver',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+            })),
+            // BUG_523 — the queue bucket comes from the server (current tier audience)
+            curLevel: r.status === 'pending' ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
             raw: r,
             apiType: 'transfer',
           });
@@ -200,7 +210,7 @@ export default function MyApprovalsPage() {
         // Termination
         (d.terminations || []).forEach((r: any) => {
           all.push({
-            id: r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
+            id: r.requestNo || r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
             type: 'Termination',
             status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
@@ -211,8 +221,12 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt || r.terminationDate),
             summary: [['Type', r.terminationType || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)]],
             reason: r.detailedReason || r.reasonCategory || '—',
-            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-            curLevel: r.status === 'pending' ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+              name: c.approverName || 'Approver',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+            })),
+            // BUG_523 — the queue bucket comes from the server (current tier audience)
+            curLevel: r.status === 'pending' ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
             raw: r,
             apiType: 'termination',
           });
@@ -220,7 +234,7 @@ export default function MyApprovalsPage() {
         // Resignation
         (d.resignations || []).forEach((r: any) => {
           all.push({
-            id: r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
+            id: r.requestNo || r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
             type: 'Resignation',
             status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
@@ -231,8 +245,12 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt || r.resignationDate),
             summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)]],
             reason: r.detailedReason || r.reasonCategory || '—',
-            stages: [{ name: 'HR Review', approvers: [{ name: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }] }],
-            curLevel: (r.status === 'pending' || r.status === 'pending_approval') ? Math.max(0, Number(r.currentTierIndex || 0)) : 0,
+            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+              name: c.approverName || 'Approver',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+            })),
+            // BUG_523 — the queue bucket comes from the server (current tier audience)
+            curLevel: (r.status === 'pending' || r.status === 'pending_approval') ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
             raw: r,
             apiType: 'resignation',
           });
@@ -243,7 +261,7 @@ export default function MyApprovalsPage() {
           const emp = r.employee || {};
           const status = r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending';
           all.push({
-            id: r.id || 'ACT-' + Math.random().toString(36).slice(2, 8),
+            id: r.requestNo || r.id || 'ACT-' + Math.random().toString(36).slice(2, 8),
             type: 'Employee Activation',
             status,
             empName: r.employeeName || `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
@@ -269,6 +287,11 @@ export default function MyApprovalsPage() {
         // actionable now, so curLevel stays 0 ("Assigned to me").
         (d.engineRequests || []).forEach((q: any) => {
           const label = q.typeLabel || ENGINE_LABELS[q.requestType] || q.requestType;
+          // BUG_524 — the current level may have been moved to a proxy (timeout / leave)
+          const curStep = (q.steps || []).find((s: any) => s.levelNo === q.currentLevel) || null;
+          const escalation = curStep?.escalatedToProxyAt
+            ? `Moved to proxy at ${fmtDateTime(curStep.escalatedToProxyAt)}${curStep.escalationReason ? ` — ${curStep.escalationReason}` : ''}`
+            : null;
           all.push({
             id: q.requestNo,
             type: label,
@@ -285,11 +308,12 @@ export default function MyApprovalsPage() {
               ['Type', label],
               ['Started', fmtDate(q.createdAt)],
             ],
-            reason: (q.meta && (q.meta.reason || q.meta.label)) || '—',
+            reason: [escalation, (q.meta && (q.meta.reason || q.meta.label)) || '—'].filter(Boolean).join(' · '),
+            actingAsProxy: !!q.viaProxyInbox,
             stages: (q.steps || []).map((s: any) => ({
               // ApprovalDetail prefixes the timeline with "Level N:" itself
               name: s.approverLabel || 'Approver',
-              approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '', viaProxy: !!s.viaProxy }],
+              approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '', viaProxy: !!s.viaProxy, escalation: s.escalatedToProxyAt ? `moved to proxy · ${fmtDateTime(s.escalatedToProxyAt)}` : '' }],
             })),
             curLevel: 0,
             raw: q,
@@ -547,12 +571,20 @@ function ApprovalDetail({ item, onApprove, onReject }: any) {
         <Section title="Reason / Justification">
           <div style={{ padding: 12, background: '#f8fafc', borderRadius: 8, fontStyle: 'italic', fontSize: 13, color: '#475569' }}>{r.reason}</div>
         </Section>
+        {/* BUG_524 — the pending level was moved to a proxy (timeout / approver on leave) */}
+        {r.actingAsProxy && (
+          <div style={{ marginTop: 12, background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#92400e', display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Icon name="info" size={14} />
+            <span><b>Routed to you as proxy</b> — the assigned approver did not act in time or is on leave. Your decision is recorded as made via proxy and logged in Approval History.</span>
+          </div>
+        )}
         {/* Actions */}
         {r.status === 'Pending' && (
           <div style={{ marginTop: 16 }}>
             {!mode ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span className="muted xs">You are the current approver</span>
+                {/* BUG_524 — proxy rows say whose approval is being acted on */}
+                <span className="muted xs">{r.actingAsProxy ? `You are acting as proxy for ${(r.raw?.steps || []).find((s: any) => s.levelNo === r.raw?.currentLevel)?.approverLabel || 'the assigned approver'}` : 'You are the current approver'}</span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <Btn icon="x" onClick={() => setMode('reject')}>Reject</Btn>
                   <Btn variant="primary" icon="check" onClick={() => setMode('approve')}>Approve</Btn>
@@ -585,7 +617,7 @@ function ApprovalDetail({ item, onApprove, onReject }: any) {
       <Card title="Approval chain" sub={`${r.stages.length} level${r.stages.length !== 1 ? 's' : ''}`}>
         <Timeline items={r.stages.map((s: any, i: number) => ({
           t: `Level ${i + 1}: ${s.name}`,
-          s: s.approvers.map((a: any) => `${a.name} · ${a.status}`).join(', '),
+          s: s.approvers.map((a: any) => `${a.name} · ${a.status}${a.viaProxy ? ' (via proxy)' : ''}${a.escalation ? ` — ${a.escalation}` : ''}`).join(', '),
           state: s.approvers.some((a: any) => a.status === 'pending') ? (i === r.curLevel ? 'cur' : '') : (s.approvers.every((a: any) => a.status === 'approved') ? 'done' : ''),
         }))} />
       </Card>
