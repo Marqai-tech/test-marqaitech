@@ -14,8 +14,13 @@ import { useCompanyData, apiFetch } from '@/components/company/useCompanyData';
 import { COMPANY_MASTERS, ENTITY_CARDS, REAL_TABLE_MASTERS, MASTER_GROUPS } from '@/components/company/masters-config';
 import { CoIcon } from '@/components/company/co-icons';
 import { CoPageH, CoSearchIn } from '@/components/company/co-ui';
+import { useAuthStore } from '@/store/authStore';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 
 export default function MastersHubPage() {
+  const { user } = useAuthStore();
+  const isSuperAdmin = (user?.role || 'employee').toLowerCase() === 'super_admin';
+  const { selectedTenantId } = useCompanyContextStore();
   const { companies, plants, branches, departments, designations } = useCompanyData({
     modules: ['companies', 'plants', 'branches', 'departments', 'designations'],
   });
@@ -27,12 +32,21 @@ export default function MastersHubPage() {
     const out: Record<string, number | null> = {};
     await Promise.all(COMPANY_MASTERS.map(async (m) => {
       try {
+        // BUG_549/550 — the Roles master is the RBAC Role table (same source as
+        // the Add Employee role dropdown), not the generic master list.
+        if (m.key === 'role') {
+          const q = new URLSearchParams();
+          if (isSuperAdmin && selectedTenantId) q.set('tenantId', selectedTenantId);
+          const r = await apiFetch<{ roles: unknown[] }>(`/api/rbac/roles?${q}`);
+          out[m.key] = (r.roles || []).length;
+          return;
+        }
         const res = await apiFetch<{ items: Array<{ id: string }> }>(`/api/employee-masters?type=${m.apiType}`);
         out[m.key] = (res.items || []).length;
       } catch { out[m.key] = null; }
     }));
     setMasterCounts(out);
-  }, []);
+  }, [isSuperAdmin, selectedTenantId]);
 
   useEffect(() => { loadCounts(); }, [loadCounts]);
 

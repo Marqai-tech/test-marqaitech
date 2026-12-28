@@ -1,7 +1,17 @@
 import { NextResponse } from 'next/server';
-import { getDb, getPlatformDb } from '@/lib/tenant-db';
+import { getDb } from '@/lib/tenant-db';
 import { resolveAuthenticatedUser } from '@/lib/auth-resolve';
 import { ensureRecruitmentTabPermissions } from '@/lib/recruitment-tabs';
+import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
+import {
+  DATA_SCOPES,
+  moduleActionsToPermissions,
+  readRoleDataScope,
+  requireRbacAdmin,
+  roleUsageCounts,
+  writeRoleDataScope,
+} from '../../_lib/require-permission';
+import { canManageRoleTenant, isSharedDb } from '../../_lib/tenant-scope';
 
 function corsHeaders() {
   return {
@@ -16,18 +26,23 @@ export async function OPTIONS() {
 }
 
 // GET /api/rbac/roles/[id]/permissions - Get all permissions for a role
+// (matrix input for Company > Masters > Roles — BUG_549; includes the role's
+// real user count and data scope)
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { user, db } = await resolveAuthenticatedUser(request);
+    const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
       return NextResponse.json(
         { error: 'User not found' },
         { status: 404, headers: corsHeaders() }
       );
     }
+    // BUG_545 — canonical tenant router (see roles/route.ts)
+    const db = await getDb(request);
+    const shared = isSharedDb(db);
 
     const { id: roleId } = await params;
 
@@ -42,8 +57,8 @@ export async function GET(
       );
     }
 
-    // Non-super-admin can only view permissions for roles in their tenant
-    if (user.role !== 'super_admin' && role.tenantId && role.tenantId !== user.tenantId) {
+    // Non-super-admin can only view permissions for roles in their tenant (shared DB)
+    if (!canManageRoleTenant(user.role, role.tenantId, user.tenantId, shared) && role.tenantId) {
       return NextResponse.json(
         { error: 'Access denied' },
         { status: 403, headers: corsHeaders() }
@@ -131,6 +146,10 @@ export async function GET(
       },
     });
 
+    const usage = (await roleUsageCounts(db, [fullRole || role], shared ? user.tenantId : null, user.role === 'super_admin'))[roleId];
+    const used = usage?.used ?? (fullRole?._count.userRoles || 0);
+    const dataScope = await readRoleDataScope(db, roleId);
+
     return NextResponse.json(
       {
         role: {
@@ -161,10 +180,15 @@ export async function GET(
           tenant: fullRole?.tenant || null,
           company: fullRole?.company || null,
           _count: { userRoles: fullRole?._count.userRoles || 0 },
+          userCount: used,
+          used,
+          legacyUserCount: usage?.legacy ?? 0,
+          dataScope,
           createdAt: role.createdAt,
           updatedAt: role.updatedAt,
         },
         modules: modulesWithPermissions,
+        dataScopes: DATA_SCOPES,
         summary: {
           totalPermissions: allModules.reduce((acc, m) => acc + m.permissions.length, 0),
           grantedCount: grantedPermissionIds.size,
@@ -191,7 +215,6 @@ export async function PUT(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = await getDb(request);
   try {
     const { user } = await resolveAuthenticatedUser(request);
     if (!user) {
@@ -200,14 +223,16 @@ export async function PUT(
         { status: 404, headers: corsHeaders() }
       );
     }
+    // BUG_545 — canonical tenant router (see roles/route.ts)
+    const db = await getDb(request);
+    const shared = isSharedDb(db);
 
-    // Only super_admin and tenant_admin can modify permissions
-    if (user.role !== 'super_admin' && (user.role !== 'tenant_admin' && user.role !== 'ceo')) {
-      return NextResponse.json(
-        { error: 'Insufficient permissions to modify role permissions' },
-        { status: 403, headers: corsHeaders() }
-      );
-    }
+    // BUG_551 — permission-driven guard (deny by default, logged)
+    const deny = await requireRbacAdmin(db, user, { request, corsHeaders: corsHeaders() });
+    if (deny) return deny;
+
+    const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
+    if (tenantBlock) return tenantBlock;
 
     const { id: roleId } = await params;
 
@@ -222,20 +247,26 @@ export async function PUT(
       );
     }
 
-    // Tenant admin can only modify permissions for roles within their tenant
-    if ((user.role === 'tenant_admin' || user.role === 'ceo')) {
-      if (role.tenantId !== user.tenantId && role.tenantId !== null) {
-        return NextResponse.json(
-          { error: 'Cannot modify permissions for roles outside your tenant' },
-          { status: 403, headers: corsHeaders() }
-        );
-      }
+    // Tenant boundary (BUG_545 — the database is the boundary on a dedicated tenant DB)
+    if (!canManageRoleTenant(user.role, role.tenantId, user.tenantId, shared)) {
+      return NextResponse.json(
+        { error: 'Cannot modify permissions for roles outside your tenant' },
+        { status: 403, headers: corsHeaders() }
+      );
     }
 
     const body = await request.json();
-    const { permissions } = body as {
-      permissions: Array<{ permissionId: string; granted: boolean }>;
+    // Two accepted shapes: the explicit list of { permissionId, granted } rows
+    // (Role & Permission Settings screen) or the compact matrix
+    // { moduleActions: { employees: ['view','edit'] } } written by the Roles master.
+    let { permissions, dataScope } = body as {
+      permissions?: Array<{ permissionId: string; granted: boolean }>;
+      moduleActions?: Record<string, string[]>;
+      dataScope?: string;
     };
+    if (!Array.isArray(permissions) && body.moduleActions && typeof body.moduleActions === 'object') {
+      permissions = await moduleActionsToPermissions(db, body.moduleActions);
+    }
 
     if (!Array.isArray(permissions)) {
       return NextResponse.json(
@@ -312,6 +343,18 @@ export async function PUT(
       });
     }
 
+    // BUG_549 — data scope saved alongside the matrix when provided
+    if (typeof dataScope === 'string' && dataScope) {
+      if (!(DATA_SCOPES as readonly string[]).includes(dataScope)) {
+        return NextResponse.json(
+          { error: `Invalid dataScope. Must be one of: ${DATA_SCOPES.join(', ')}` },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+      await writeRoleDataScope(db, roleId, dataScope as (typeof DATA_SCOPES)[number], user.id);
+    }
+    const savedScope = await readRoleDataScope(db, roleId);
+
     return NextResponse.json(
       {
         success: true,
@@ -321,6 +364,7 @@ export async function PUT(
           name: role.name,
           key: role.key,
         },
+        dataScope: savedScope,
         permissionsByModule: Object.values(permissionsByModule),
         totalGranted: updatedPermissions.filter((p) => p.granted).length,
         totalDenied: updatedPermissions.filter((p) => !p.granted).length,
