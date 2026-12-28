@@ -48,6 +48,15 @@ const DEPT_COLORS: Record<string, string> = {
 };
 const FALLBACK_DEPT_COLORS = ['#475569', '#059669', '#d97706', '#e11d48', '#0891b2', '#7c3aed', '#2563eb'];
 
+// BUG_377/439 — Health (blood group) and Statutory were removed from onboarding,
+// so the dashboard's profile-completeness views (section health, "Incomplete"
+// filter, the employee drawer checklist) count only the sections that remain.
+const DNA_ALL: { name: string; i: number }[] = SECTION_NAMES.map((name: string, i: number) => ({ name, i }));
+const DNA_SECTIONS = DNA_ALL.filter((s) => !['Health', 'Statutory'].includes(s.name));
+const DNA_REQUIRED = DNA_SECTIONS.filter((s) => s.i < 7);
+const DNA_OPTIONAL = DNA_SECTIONS.filter((s) => s.i >= 7);
+const dnaIncomplete = (dna: string): boolean => DNA_REQUIRED.some((s) => (dna || '')[s.i] === '0');
+
 // ─── computeDNA: 13-char string from employee fields ───────────────────────
 // 0-6 required, 7-12 optional. '1' = section filled, '0' = missing.
 function computeDNA(e: any): string {
@@ -347,11 +356,11 @@ function buildPipeline(employees: any[]): any[] {
 }
 
 function buildSectionHealth(employees: any[]): any[] {
-  const required = SECTION_NAMES.slice(0, 7);
-  return required.map((k, i) => {
-    const filled = employees.filter((e) => (e.dna || '')[i] === '1').length;
+  // BUG_377/439 — only the remaining required sections (no Health / Statutory)
+  return DNA_REQUIRED.map((s) => {
+    const filled = employees.filter((e) => (e.dna || '')[s.i] === '1').length;
     const v = employees.length ? Math.round((filled / employees.length) * 100) : 0;
-    return { k, v };
+    return { k: s.name, v };
   });
 }
 
@@ -593,7 +602,7 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
     const doj = e._raw?.dateOfJoining ? new Date(e._raw.dateOfJoining) : null;
     return doj && doj >= monthAgo;
   });
-  const incomplete = employees.filter((e: any) => e.dna.slice(0, 7).includes('0'));
+  const incomplete = employees.filter((e: any) => dnaIncomplete(e.dna));
   const exited = employees.filter((e: any) => e.status === 'Inactive');
   const attritionRate = total ? ((exited.length / total) * 100).toFixed(1) : '0.0';
   const lastMonthCount = trend.headcount[trend.headcount.length - 2] || 0;
@@ -929,7 +938,7 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
 
   function match(e: any, k: string) {
     if (k === 'All') return true;
-    if (k === 'Incomplete') return e.dna.slice(0, 7).includes('0');
+    if (k === 'Incomplete') return dnaIncomplete(e.dna);
     if (k === 'No login') return e.login === 'None' || e.login === 'Expired';
     return e.status === k;
   }
@@ -1178,9 +1187,11 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
   const [emailNotify, setEmailNotify] = useState(true);
   const [forceChange, setForceChange] = useState(true);
   if (!emp) return null;
-  const names = SECTION_NAMES;
-  const req = emp.dna.slice(0, 7).split('').filter((x: string) => x === '1').length;
-  const opt = emp.dna.slice(7).split('').filter((x: string) => x === '1').length;
+  // BUG_377/439 — completeness over the remaining sections only (no Health / Statutory)
+  const names = DNA_SECTIONS;
+  const req = DNA_REQUIRED.filter((s) => (emp.dna || '')[s.i] === '1').length;
+  const opt = DNA_OPTIONAL.filter((s) => (emp.dna || '')[s.i] === '1').length;
+  const requiredIdx = new Set(DNA_REQUIRED.map((s) => s.i));
   // BUG_534 — show the username the employee will actually log in with. The
   // old value was a fabricated `firstname@techcorp.com`. Login accepts the
   // employee code OR the official email (per the Username Format setting),
@@ -1286,22 +1297,23 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12 }}>
             <ProfileDNA dna={emp.dna} big />
             <div style={{ fontSize: 12, color: 'var(--mute)' }}>
-              <b style={{ color: 'var(--ink)', fontSize: 15 }}>{req}/7</b> required
+              <b style={{ color: 'var(--ink)', fontSize: 15 }}>{req}/{DNA_REQUIRED.length}</b> required
               <br />
-              <b style={{ color: 'var(--ink)' }}>{opt}/6</b> optional
+              <b style={{ color: 'var(--ink)' }}>{opt}/{DNA_OPTIONAL.length}</b> optional
             </div>
           </div>
           <div className="sec-list">
-            {names.map((n: string, i: number) => {
+            {names.map(({ name, i }) => {
               const ok = emp.dna[i] === '1';
+              const isReq = requiredIdx.has(i);
               return (
                 <div
-                  key={n}
-                  className={'sec-chip ' + (ok ? 'ok' : 'miss' + (i < 7 ? ' req' : ''))}
+                  key={name}
+                  className={'sec-chip ' + (ok ? 'ok' : 'miss' + (isReq ? ' req' : ''))}
                 >
-                  <Icon name={ok ? 'check' : i < 7 ? 'alert' : 'plus'} size={13} />
-                  {n}
-                  {i >= 7 && (
+                  <Icon name={ok ? 'check' : isReq ? 'alert' : 'plus'} size={13} />
+                  {name}
+                  {!isReq && (
                     <span style={{ marginLeft: 'auto', fontSize: 10, opacity: 0.7 }}>opt</span>
                   )}
                 </div>

@@ -85,10 +85,14 @@ export function flattenSectionData(sectionKey: string, data: AnyRec): AnyRec {
         ['spouseName', data.spouseName],
         ['aadhaarNumber', data.aadhaar],
         ['panNumber', data.pan],
-        ['bloodGroup', data.bloodGroup ?? data.bloodGroupQuick],
+        // BUG_506/378 — the Personal step owns the mobile number (the Address
+        // step no longer carries it); it still backs up the Employee.phone column.
+        ['phone', data.mobile],
         ['taxId', data.taxId],
       ];
       for (const [k, v] of direct) { const s = str(v); if (s) out[k] = s; }
+      // BUG_376 — bloodGroup (Health) is a removed onboarding field and is never
+      // hydrated onto the record; nothing in My Profile / the HR view reads it.
       if (data.dob) { const d = new Date(String(data.dob)); if (!isNaN(d.getTime())) out.dateOfBirth = d.toISOString(); }
       const kids = Number(data.childrenCount);
       if (!isNaN(kids) && kids > 0) out.childrenCount = kids;
@@ -123,8 +127,8 @@ export function flattenSectionData(sectionKey: string, data: AnyRec): AnyRec {
         ['accountType', data.accountType],
         ['bankAccountNo', data.accountNumber],
         ['bankIfscCode', data.ifsc],
-        ['upiId', data.upiId],
       ];
+      // BUG_376 — upiId is a removed onboarding field (never shown, never hydrated).
       for (const [k, v] of fields) { const s = str(v); if (s) out[k] = s; }
       break;
     }
