@@ -13,6 +13,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  punchesPerQr,
   permissionSelfiePlan,
   QR_POLICY_DEFAULTS,
   coerceQrPolicyValue,
@@ -115,4 +116,35 @@ test('permissionSelfiePlan (2026-12-24 selfie fallback): enrolled → verify aga
   assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 0 }), 'capture_reference');
   assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 1 }), 'verify_first_punch');
   assert.equal(permissionSelfiePlan({ selfieRequired: true, hasEnrollment: false, usedCount: 2 }), 'verify_first_punch');
+});
+
+test('scanRoleFor (2026-12-28 punches-per-QR): punches alternate OUT→IN→OUT→IN beyond the 2nd punch', () => {
+  // default 2-punch behaviour must stay identical
+  assert.equal(scanRoleFor('short_permission', 2, 1), 'out');
+  assert.equal(scanRoleFor('short_permission', 2, 2), 'in');
+  assert.equal(scanRoleFor('visitor_pass', 2, 1), 'entry');
+  assert.equal(scanRoleFor('visitor_pass', 2, 2), 'exit');
+  // admin sets 4 punches: out → in → out → in (visitor: entry → exit → entry → exit)
+  assert.equal(scanRoleFor('short_permission', 4, 1), 'out');
+  assert.equal(scanRoleFor('short_permission', 4, 2), 'in');
+  assert.equal(scanRoleFor('short_permission', 4, 3), 'out');
+  assert.equal(scanRoleFor('short_permission', 4, 4), 'in');
+  assert.equal(scanRoleFor('visitor_pass', 4, 3), 'entry');
+  assert.equal(scanRoleFor('visitor_pass', 4, 4), 'exit');
+  assert.equal(scanRoleFor('gate_pass', 3, 3), 'out', 'a 3-punch pass alternates out → in → out');
+  // single-punch passes are unchanged
+  assert.equal(scanRoleFor('temp_login', 1, 1), 'single');
+});
+
+test('punchesPerQr: admin-set punch count per QR — default 2, clamped 1–10, junk → default', () => {
+  assert.equal(punchesPerQr(undefined), 2, 'absent → default 2 (first + second punch)');
+  assert.equal(punchesPerQr(null), 2);
+  assert.equal(punchesPerQr(0), 2, 'zero means "not set" → default');
+  assert.equal(punchesPerQr(-3), 2);
+  assert.equal(punchesPerQr('nonsense'), 2);
+  assert.equal(punchesPerQr(1), 1, 'single-punch QR is allowed');
+  assert.equal(punchesPerQr(3), 3);
+  assert.equal(punchesPerQr('5'), 5, 'numeric strings accepted');
+  assert.equal(punchesPerQr(4.7), 5, 'rounded');
+  assert.equal(punchesPerQr(99), 10, 'capped at 10');
 });

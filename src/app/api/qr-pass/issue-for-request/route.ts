@@ -39,6 +39,7 @@ import {
   visitorSelfieProofEnabled,
 } from '@/lib/qr-pass-policy';
 import { resolveQrSource, visitorsFromGatepass, ttlSecondsFromValidity, type QrSourceType } from '@/lib/qr-pass-source';
+import { punchesPerQr } from '@/lib/qr-pass-policy';
 
 export { OPTIONS };
 
@@ -77,12 +78,14 @@ export async function POST(request: Request) {
       return fail('Provide exactly one of permissionId, gatepassId or requestId', 422);
     }
     const validityMinutes = Number(body.validityMinutes) > 0 ? Math.round(Number(body.validityMinutes)) : undefined;
+   // 2026-12-28: how many punches this QR may record (admin option, default 2)
+   const punches = punchesPerQr(body.punches);
     const policy = await loadPolicy(db);
     const tenantId = (user.tenantId as string) || null;
 
-    if (source.sourceType === 'hourly_permission') return issueForPermission(db, source, body, { validityMinutes, policy, user, tenantId });
-    if (source.sourceType === 'gatepass') return issueForGatepass(db, source, body, { validityMinutes, policy, user, tenantId });
-    return issueForAttendanceRequest(db, source, body, { validityMinutes, policy, user, tenantId });
+    if (source.sourceType === 'hourly_permission') return issueForPermission(db, source, body, { validityMinutes, punches, policy, user, tenantId });
+    if (source.sourceType === 'gatepass') return issueForGatepass(db, source, body, { validityMinutes, punches, policy, user, tenantId });
+    return issueForAttendanceRequest(db, source, body, { validityMinutes, punches, policy, user, tenantId });
   } catch (e: unknown) {
     console.error('[qr-pass issue-for-request]', e);
     return fail(e instanceof Error ? e.message : 'Failed to issue QR pass for request', 500);
@@ -93,7 +96,7 @@ export async function POST(request: Request) {
  * S1 — HourlyPermission row (the /attendance/permission screen)
  * ─────────────────────────────────────────────────────────────────────── */
 async function issueForPermission(db: any, source: { id: string }, _body: Record<string, unknown>, ctx: any) {
-  const { validityMinutes, policy, user, tenantId } = ctx;
+  const { validityMinutes, punches, policy, user, tenantId } = ctx;
   const row = await db.hourlyPermission.findUnique({
     where: { id: source.id },
     include: { employee: { select: { id: true, firstName: true, lastName: true, userId: true, branchId: true } } },
@@ -111,10 +114,10 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
   }
   // one live pass per permission — surface the existing one instead
   const existing = await db.qrPass.findFirst({
-    where: { requestId: source.id, sourceType: 'hourly_permission', revokedAt: null, expiresAt: { gt: new Date() } },
+    where: { requestId: source.id, sourceType: 'hourly_permission', revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
     orderBy: { createdAt: 'desc' },
   });
-  if (existing) {
+  if (existing && (existing as any).usedCount < (existing as any).maxUses) {
     return ok({
       exists: true,
       pass: {
@@ -142,7 +145,7 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
       issuedBy: user.userId || user.id || null,
       issuedTo: employeeName,
       branchId: row.employee.branchId || null,
-      maxUses: 2, // OUT at the gate + IN on return
+      maxUses: punches, // admin-set punch count (default 2: OUT at the gate + IN on return)
       usedCount: 0,
       expiresAt,
       selfieRequired: permissionQrNeedsSelfie(policy),
@@ -165,7 +168,7 @@ async function issueForPermission(db: any, source: { id: string }, _body: Record
  * S2 — visitor/contractor Gatepass row (the /attendance/gatepass screen)
  * ─────────────────────────────────────────────────────────────────────── */
 async function issueForGatepass(db: any, source: { id: string }, body: Record<string, unknown>, ctx: any) {
-  const { validityMinutes, policy, user, tenantId } = ctx;
+  const { validityMinutes, punches, policy, user, tenantId } = ctx;
   const row = await db.gatepass.findUnique({
     where: { id: source.id },
     include: { employee: { select: { id: true, firstName: true, lastName: true, userId: true, branchId: true } } },
@@ -207,7 +210,7 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
 
   for (const v of visitorList) {
     const live = await db.qrPass.findFirst({
-      where: { requestId: source.id, sourceType: 'gatepass', visitorName: v.name, revokedAt: null, expiresAt: { gt: new Date() } },
+      where: { requestId: source.id, sourceType: 'gatepass', visitorName: v.name, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
     });
     if (live) {
       // already issued for this visitor — keep it (revoke to re-issue)
@@ -232,7 +235,7 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
         issuedBy: user.userId || user.id || null,
         issuedTo: v.name,
         branchId: row.employee.branchId || null,
-        maxUses: 2, // entry (selfie captured) + exit (selfie compared)
+        maxUses: punches, // admin-set punch count (default 2: entry selfie captured + exit selfie compared)
         usedCount: 0,
         expiresAt,
         selfieRequired: selfieProof,
@@ -242,7 +245,7 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
     out.push({
       visitorName: v.name, token: raw,
       qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
-      expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: 2,
+      expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: punches,
     });
   }
   await notify(db, row.employee.userId, tenantId, 'Visitor QR passes issued',
@@ -258,7 +261,7 @@ async function issueForGatepass(db: any, source: { id: string }, body: Record<st
  * behaviour, now tagged sourceType 'attendance_request'
  * ─────────────────────────────────────────────────────────────────────── */
 async function issueForAttendanceRequest(db: any, source: { id: string }, _body: Record<string, unknown>, ctx: any) {
-  const { validityMinutes, policy, user, tenantId } = ctx;
+  const { validityMinutes, punches, policy, user, tenantId } = ctx;
   const requestId = source.id;
   const reqRow = await db.attendanceRequest.findUnique({
     where: { id: requestId },
@@ -281,7 +284,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
       );
     }
     const existing = await db.qrPass.findFirst({
-      where: { requestId, sourceType: 'attendance_request', purpose: 'short_permission', revokedAt: null, expiresAt: { gt: new Date() } },
+      where: { requestId, sourceType: 'attendance_request', purpose: 'short_permission', revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
       orderBy: { createdAt: 'desc' },
     });
     if (existing) {
@@ -308,7 +311,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
         issuedBy: user.userId || user.id || null,
         issuedTo: employeeName,
         branchId: reqRow.employee.branchId || null,
-        maxUses: 2,
+        maxUses: punches,
         usedCount: 0,
         expiresAt,
         selfieRequired: permissionQrNeedsSelfie(policy),
@@ -339,7 +342,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
     const out: IssuedOut[] = [];
     for (const v of visitorList) {
       const live = await db.qrPass.findFirst({
-        where: { requestId, sourceType: 'attendance_request', visitorName: v.name, revokedAt: null, expiresAt: { gt: new Date() } },
+        where: { requestId, sourceType: 'attendance_request', visitorName: v.name, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
       });
       if (live) {
         out.push({
@@ -363,7 +366,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
           issuedBy: user.userId || user.id || null,
           issuedTo: v.name,
           branchId: reqRow.employee.branchId || null,
-          maxUses: 2,
+          maxUses: punches,
           usedCount: 0,
           expiresAt,
           selfieRequired: selfieProof,
@@ -373,7 +376,7 @@ async function issueForAttendanceRequest(db: any, source: { id: string }, _body:
       out.push({
         visitorName: v.name, token: raw,
         qrSvg: await QRCode.toString(buildQrPayload(raw), qrCodeOptions()),
-        expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: 2,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null, selfieRequired: selfieProof, maxUses: punches,
       });
     }
     await notify(db, reqRow.employee.userId, tenantId, 'Visitor QR passes issued',

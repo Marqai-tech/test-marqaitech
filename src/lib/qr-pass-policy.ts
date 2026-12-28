@@ -160,8 +160,22 @@ export function scanRoleFor(
   usedCountAfterUpdate: number,
 ): 'entry' | 'exit' | 'out' | 'in' | 'single' {
   if (maxUses <= 1) return 'single';
-  if (purpose === 'visitor_pass') return usedCountAfterUpdate <= 1 ? 'entry' : 'exit';
-  return usedCountAfterUpdate <= 1 ? 'out' : 'in';
+  // 2026-12-28 punches-per-QR: beyond the default 2, punches keep
+  // alternating (OUT → IN → OUT → IN / entry → exit → entry → exit).
+  const odd = usedCountAfterUpdate % 2 === 1;
+  if (purpose === 'visitor_pass') return odd ? 'entry' : 'exit';
+  return odd ? 'out' : 'in';
+}
+
+/**
+ * Punches per QR (2026-12-28 request): the admin decides how many punches a
+ * generated QR may record. Default 2 (first punch + second punch — either
+ * in→out or out→in); clamped to 1–10. Anything unset or junk → the default.
+ */
+export function punchesPerQr(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return 2;
+  return Math.min(10, Math.max(1, Math.round(n)));
 }
 
 /** S2: an extension request may only be (re)filed when no other one is pending. */

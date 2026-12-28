@@ -71,6 +71,8 @@ export default function SourceQrPanel({
   }, []);
 
   const [genMinutes, setGenMinutes] = useState('');
+  // 2026-12-28: how many punches the generated QR may record (default 2)
+  const [genPunches, setGenPunches] = useState('2');
   const [genBusy, setGenBusy] = useState(false);
   const [tokens, setTokens] = useState<Record<string, string>>({});
   const [lightbox, setLightbox] = useState<{ id: string; token: string; title: string; subtitle: string; selfie: boolean } | null>(null);
@@ -85,6 +87,7 @@ export default function SourceQrPanel({
         body: JSON.stringify({
           [SOURCE_KEY[sourceType]]: sourceId,
           validityMinutes: genMinutes ? Number(genMinutes) : undefined,
+          punches: genPunches ? Number(genPunches) : undefined,
         }),
       });
       const data = await res.json();
@@ -100,7 +103,7 @@ export default function SourceQrPanel({
       }
     } catch { toast.error('Could not issue QR'); }
     finally { setGenBusy(false); }
-  }, [sourceId, sourceType, mode, genMinutes, onRefresh]);
+  }, [sourceId, sourceType, mode, genMinutes, genPunches, onRefresh]);
 
   /* Show-QR: fetch a FRESH rotated token, then open the enlarged lightbox. */
   const showQr = useCallback(async (pass: QrPassLite) => {
@@ -180,6 +183,13 @@ export default function SourceQrPanel({
               placeholder="validity (min) — empty = no time limit"
               className="w-52 px-2 py-1 rounded-lg border border-violet-200 text-[11px] font-mono bg-white"
             />
+            <input
+              type="number" min="1" max="10" value={genPunches}
+              onChange={e => setGenPunches(e.target.value)}
+              title="How many punches this QR may record (default 2 — first punch captures the selfie, later punches verify against it)"
+              placeholder="punches"
+              className="w-24 px-2 py-1 rounded-lg border border-violet-200 text-[11px] font-mono bg-white"
+            />
             <button onClick={() => void generate()} disabled={genBusy}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-bold disabled:opacity-50">
               <FiAperture className="w-3 h-3" /> {genBusy ? 'Issuing…' : mode === 'visitor' ? 'Generate visitor QRs' : 'Generate QR'}
@@ -235,11 +245,11 @@ export default function SourceQrPanel({
               <p className="text-[10px] text-slate-500">
                 {p.revokedAt ? 'revoked'
                   : spent
-                    ? `expired — both punches used (${p.usedCount}/${p.maxUses})`
+                    ? `expired — all ${p.maxUses} punch(es) used (${p.usedCount}/${p.maxUses})`
                     : dead ? 'expired'
                     : timed
-                      ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`
-                      : `no time limit · scans ${p.usedCount}/${p.maxUses} · expires after ${mode === 'visitor' ? 'entry + exit' : 'OUT + IN'} punches`}
+                      ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · punches ${p.usedCount}/${p.maxUses}`
+                      : `no time limit · punches ${p.usedCount}/${p.maxUses} · closes after ${p.maxUses === 1 ? 'the punch' : `punch ${p.maxUses}`}`}
               </p>
             </div>
             {!dead && !spent && (

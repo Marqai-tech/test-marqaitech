@@ -405,6 +405,7 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
   onRefresh: () => void;
 }) {
   const [genMinutes, setGenMinutes] = useState('');
+  const [genPunches, setGenPunches] = useState('2'); // 2026-12-28: punches per QR (default 2)
   const [genBusy, setGenBusy] = useState(false);
   const [policyNote, setPolicyNote] = useState<string | null>(null);
   const [tokens, setTokens] = useState<Record<string, string>>({});
@@ -431,6 +432,7 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
         body: JSON.stringify({
           requestId: request.id,
           validityMinutes: genMinutes ? Number(genMinutes) : undefined,
+          punches: genPunches ? Number(genPunches) : undefined,
         }),
       });
       const data = await res.json();
@@ -523,6 +525,13 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
             placeholder="validity (min) — empty = no time limit"
             className="w-40 px-2.5 py-1.5 rounded-lg border border-violet-200 text-xs font-mono bg-white"
           />
+          <input
+            type="number" min="1" max="10" value={genPunches}
+            onChange={e => setGenPunches(e.target.value)}
+            title="How many punches this QR may record (default 2 — first punch captures the selfie, later punches verify against it)"
+            placeholder="punches"
+            className="w-20 px-2.5 py-1.5 rounded-lg border border-violet-200 text-xs font-mono bg-white"
+          />
           <button onClick={generate} disabled={genBusy}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 text-white text-xs font-bold disabled:opacity-50">
             <FiAperture className="w-3.5 h-3.5" /> {isVisitor ? 'Generate visitor QRs' : 'Generate QR'}
@@ -560,10 +569,10 @@ function RequestQrPanel({ request, passes, isAdmin, nowSec, onRefresh }: {
               </p>
               <p className="text-[11px] text-slate-500">
                 {p.revokedAt ? 'revoked'
-                  : spent ? `expired — both punches used (${p.usedCount}/${p.maxUses})`
+                  : spent ? `expired — all ${p.maxUses} punch(es) used (${p.usedCount}/${p.maxUses})`
                   : dead ? 'expired'
-                  : timed ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · scans ${p.usedCount}/${p.maxUses}`
-                  : `no time limit · scans ${p.usedCount}/${p.maxUses} · expires after ${isVisitor ? 'entry + exit' : 'OUT + IN'} punches`}
+                  : timed ? `expires in ${Math.floor(left / 60)}m ${left % 60}s · punches ${p.usedCount}/${p.maxUses}`
+                  : `no time limit · punches ${p.usedCount}/${p.maxUses} · closes after ${p.maxUses === 1 ? 'the punch' : `punch ${p.maxUses}`}`}
               </p>
             </div>
 
