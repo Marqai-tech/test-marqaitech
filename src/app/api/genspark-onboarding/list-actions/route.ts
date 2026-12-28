@@ -325,13 +325,17 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
       ).catch(() => [])) as Array<{ dueDate: Date | null }>;
       const dojDate = emp.doj ? new Date(emp.doj) : new Date();
       const baseline = new Date(dojDate.getTime() + 90 * DAY);
-      const current = openRows[0]?.dueDate && new Date(openRows[0].dueDate) > baseline
-        ? new Date(openRows[0].dueDate)
-        : baseline;
+      const maxDue = openRows[0]?.dueDate ? new Date(openRows[0].dueDate) : null;
+      const current = maxDue && maxDue > baseline ? maxDue : baseline;
       if (nt.getTime() <= current.getTime()) {
         return goErr(`New target must be after the current target ${iso(current)}`);
       }
-      const deltaDays = Math.round((nt.getTime() - current.getTime()) / DAY);
+      /* Shift from the FURTHEST OPEN DUE DATE (not the DOJ+90 baseline) so the
+         furthest task lands exactly on the new target after the move. When no
+         open task carries a due date there is nothing to rebase — fall back to
+         the baseline delta (moved will be 0 anyway). */
+      const shiftBase = maxDue ? maxDue.getTime() : baseline.getTime();
+      const deltaDays = Math.round((nt.getTime() - shiftBase) / DAY);
 
       const moved = await db.$executeRawUnsafe(
         `UPDATE "OnboardingTask"

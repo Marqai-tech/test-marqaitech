@@ -439,7 +439,12 @@ export async function GET(request: NextRequest) {
       const doj = emp ? iso(emp.dateOfJoining) : today;
       const due = iso(t.dueDate) || doj;
       const owner = ownerOf(t.ownerRole, t.category);
-      const assignee = owner === 'Reporting Manager' ? (emp?.manager || hrName) : owner === 'Buddy' ? (emp?.buddy || '(Buddy – unassigned)') : owner === 'New Joiner' ? [emp?.firstName, emp?.lastName].filter(Boolean).join(' ').trim() : hrName;
+      const assignee = owner === 'Reporting Manager' ? (emp?.manager || hrName)
+        : owner === 'Buddy' ? (emp?.buddy || '(Buddy – unassigned)')
+        : owner === 'New Joiner' ? [emp?.firstName, emp?.lastName].filter(Boolean).join(' ').trim()
+        : owner === 'IT' ? 'IT Admin'
+        : owner === 'Payroll' ? 'Payroll Admin'
+        : hrName;
       return {
         id: t.id,
         onb: codeOf(t.employeeId),
