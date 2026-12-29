@@ -31,9 +31,24 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 // BUG_310 — readable running request numbers (PRM-001) on every promotion row.
 import { nextRequestNumber } from '@/lib/request-numbering';
-// BUG_318 — CTC persistence through the shared compensation service.
+// HRMS_BUG_572/588 — designation level ↔ grade mapping + server-side move rule.
+import { designationGradeName } from '@/lib/transfer-move-rules';
+import { validateDesignationMove } from '@/lib/move-validation';
+import { APPROVER_TYPE_LABELS } from '@/lib/approverResolve';
+// HRMS_BUG_575/589 — shared side effects (employee record, CTC, growth history) +
+// the engine-decision sync; details parsing lives with them so every writer agrees.
 import {
-  upsertCompensation,
+  approvePromotion,
+  markPromotionRejected,
+  loadPromotionRow,
+  syncPromotionFromEngine,
+  type PromotionDetails as Details,
+  parsePromotionDetails as parseDetails,
+  parsePromotionComponents as parseComponents,
+} from '@/lib/promotion-effects';
+// BUG_318 — CTC persistence through the shared compensation service
+// (upsertCompensation itself is called from promotion-effects.ts).
+import {
   defaultComponentsFromCtc,
   normalizeComponents,
   type CompensationComponent,
@@ -78,27 +93,6 @@ function num(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-type Details = {
-  promotionType?: string;
-  toLevel?: string;
-  fromLevel?: string;
-  toBranch?: string;
-  fromBranch?: string;
-  toManagerName?: string;
-  fromManagerName?: string;
-  hikePercent?: number;
-  currentCtc?: number;
-  revisedCtc?: number;
-  probation?: string;
-  arrears?: string;
-  justification?: string;
-  responsibilities?: string;
-  rating?: string;
-  comments?: string;
-  rejectedBy?: string;
-  proposedComponents?: CompensationComponent[] | null;
-};
-
 /**
  * BUG_310/318/319 — runtime columns on the Promotion row (additive DDL, same
  * pattern as the Transfer route):
@@ -106,8 +100,9 @@ type Details = {
  *   currentCtc          — CTC at proposal time (NUMERIC)
  *   proposedCtc         — revised CTC (NUMERIC)
  *   proposedComponents  — the salary-structure table (JSONB) for the letter
- *   letterStatus        — none | generated | sent | failed
+ *   letterStatus        — none | generated | sent | delivered | failed
  *   letterSentAt        — when the letter was emailed to the employee
+ *   letterDeliveredAt   — HRMS_BUG_574 — when the employee opened the letter
  *   letterId            — Letter row produced on send (documents copy)
  *   letterError         — last delivery error (retry UI)
  */
@@ -121,6 +116,7 @@ const PROMOTION_DDL = [
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterSentAt" TIMESTAMP(3)`,
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterId" TEXT`,
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterError" TEXT`,
+  `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterDeliveredAt" TIMESTAMP(3)`,
 ];
 
 async function ensurePromotionSchema(db: { $executeRawUnsafe: (sql: string) => Promise<unknown> }): Promise<void> {
@@ -129,28 +125,10 @@ async function ensurePromotionSchema(db: { $executeRawUnsafe: (sql: string) => P
   }
 }
 
-function parseDetails(raw: unknown): Details {
-  if (!raw) return {};
-  if (typeof raw === 'object') return raw as Details;
-  try {
-    return JSON.parse(String(raw)) as Details;
-  } catch {
-    return {};
-  }
-}
-
-/** JSONB cells can arrive as strings (raw driver variance) — parse first. */
-function parseComponents(raw: unknown): CompensationComponent[] | null {
-  if (typeof raw === 'string') {
-    try { return normalizeComponents(JSON.parse(raw)); } catch { return null; }
-  }
-  return normalizeComponents(raw);
-}
-
 const EMP_SELECT = `
   e."id", e."employeeId" AS "code", e."firstName", e."lastName",
   e."dateOfJoining", e."salary", e."salaryCurrency", e."status", e."employeeStatus",
-  e."grade", e."createdAt",
+  e."grade", e."createdAt", e."departmentId", e."designationId",
   d."name" AS "department", des."title" AS "designation", des."level" AS "designationLevel",
   b."name" AS "branch",
   m."firstName" AS "mgrFirst", m."lastName" AS "mgrLast"`;
@@ -161,10 +139,12 @@ const EMP_JOINS = `
   LEFT JOIN "Branch" b ON b."id" = e."branchId"
   LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId"`;
 
-/** L-label for a designation level Int (1 = top like the reference ladder). */
+/** Grade label for a designation level Int — the Designations master ladder
+ *  (1 = Junior, 2 = Mid, 3 = Senior, 4+ = Manager → E1/E2/E3/M1), the same
+ *  mapping Company → Grades uses (HRMS_BUG_572/588; the old helper read
+ *  'level 1 = top', the opposite of the master). */
 function levelLabel(level: unknown): string {
-  const n = Number(level);
-  return Number.isFinite(n) && n >= 1 && n <= 9 ? `L${n}` : 'L3';
+  return designationGradeName(Number.isFinite(Number(level)) ? Number(level) : null);
 }
 
 async function actorName(db: Awaited<ReturnType<typeof getDb>>, userId: string): Promise<string> {
@@ -181,9 +161,9 @@ export async function GET(request: Request) {
   try {
     const auth = await getAuthInfo(request);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
-    if (!READ_ROLES.includes(auth.role)) {
-      return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
-    }
+    // HR roles read everything; the employee-facing letter view (?letterOf=)
+    // below is the one mode open to every signed-in user for their OWN row.
+    const canReadAll = READ_ROLES.includes(auth.role);
 
     // Runtime columns (details / requestNo / CTC / letter state) — lazily added.
     try {
@@ -192,6 +172,57 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const employeeId = (searchParams.get('employeeId') || '').trim();
+
+    /* ─── HRMS_BUG_574 — ?letterOf=<promotionId>: the employee-facing letter ───
+       Opened from the 'Promotion letter' notification / email link. Any signed-in
+       user may read it, but only for their OWN promotion row (HR roles read all).
+       When the employee opens a sent letter the row moves to 'delivered' with a
+       date (letterStatus / letterDeliveredAt). */
+    const letterOf = (searchParams.get('letterOf') || '').trim();
+    if (letterOf) {
+      if (!canReadAll) {
+        const own = await db.$queryRawUnsafe(
+          `SELECT 1 FROM "Promotion" p JOIN "Employee" e ON e."id" = p."employeeId"
+            WHERE p."id" = $1 AND e."userId" = $2 LIMIT 1`,
+          letterOf, String(auth.userId || ''),
+        ).catch(() => []) as unknown[];
+        if (!own?.length) return NextResponse.json({ error: 'Promotion letter not found' }, { status: 404, headers: corsHeaders() });
+      }
+      const rows = await db.$queryRawUnsafe(
+        `SELECT "id", "employeeId", "letterId", "letterStatus", "letterSentAt", "letterDeliveredAt", "toDesignation", "fromDesignation"
+           FROM "Promotion" WHERE "id" = $1 LIMIT 1`, letterOf,
+      ) as Array<Record<string, unknown>>;
+      const p = rows?.[0];
+      if (!p?.letterId) return NextResponse.json({ error: 'No promotion letter has been issued for this request yet' }, { status: 404, headers: corsHeaders() });
+      const lRows = await db.$queryRawUnsafe(
+        `SELECT "id", "title", "content", "status" FROM "Letter" WHERE "id" = $1 LIMIT 1`, String(p.letterId),
+      ) as Array<Record<string, unknown>>;
+      const l = lRows?.[0];
+      if (!l) return NextResponse.json({ error: 'Letter not found' }, { status: 404, headers: corsHeaders() });
+
+      let status = str(p.letterStatus) || 'generated';
+      let deliveredAt = p.letterDeliveredAt ? iso(p.letterDeliveredAt) : null;
+      if (!canReadAll && status === 'sent') {
+        const now = new Date();
+        await db.$executeRawUnsafe(
+          `UPDATE "Promotion" SET "letterStatus" = 'delivered', "letterDeliveredAt" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+          now, letterOf,
+        ).catch(() => undefined);
+        status = 'delivered';
+        deliveredAt = now.toISOString();
+      }
+      return NextResponse.json({
+        letter: {
+          id: str(l.id), promotionId: letterOf, title: str(l.title), content: str(l.content),
+          letterStatus: status, sentAt: iso(p.letterSentAt), deliveredAt,
+          fromDesignation: str(p.fromDesignation), toDesignation: str(p.toDesignation),
+        },
+      }, { headers: corsHeaders() });
+    }
+
+    if (!canReadAll) {
+      return NextResponse.json({ error: 'Forbidden — insufficient role' }, { status: 403, headers: corsHeaders() });
+    }
 
     // ─── Detail mode — employee current record + history ───
     if (employeeId) {
@@ -222,6 +253,7 @@ export async function GET(request: Request) {
         currentCtc?: unknown;
         letterStatus?: string | null;
         letterSentAt?: Date | null;
+        letterDeliveredAt?: Date | null;
       };
       let history: PromoRow[] = [];
       try {
@@ -231,7 +263,7 @@ export async function GET(request: Request) {
         history = (await db.$queryRawUnsafe(
           `SELECT p."id", p."fromDesignation", p."toDesignation", p."fromDepartment", p."toDepartment",
                   p."effectiveDate", p."salaryChange", p."reason", p."status", p."approvedBy", p."approvedAt",
-                  p."details", p."requestNo", p."proposedCtc", p."currentCtc", p."letterStatus", p."letterSentAt"
+                  p."details", p."requestNo", p."proposedCtc", p."currentCtc", p."letterStatus", p."letterSentAt", p."letterDeliveredAt"
            FROM "Promotion" p WHERE p."employeeId" = $1
            ORDER BY p."effectiveDate" DESC NULLS LAST LIMIT 25`,
           employeeId,
@@ -266,6 +298,8 @@ export async function GET(request: Request) {
           // the page can list HIGHER designations only.
           designationLevel: Number.isFinite(Number(emp.designationLevel)) ? Number(emp.designationLevel) : null,
           department: str(emp.department) || null,
+          // HRMS_BUG_588 — master department id: the next rung is preferred from here.
+          departmentId: emp.departmentId ? str(emp.departmentId) : null,
           branch: str(emp.branch) || null,
           managerName,
           salary: compCtc ?? currentSalary, // BUG_318 — real CTC, never ₹0
@@ -296,6 +330,7 @@ export async function GET(request: Request) {
             proposedComponents: det.proposedComponents || null,
             letterStatus: p.letterStatus || null, // BUG_319
             letterSentAt: iso(p.letterSentAt),
+            letterDeliveredAt: iso(p.letterDeliveredAt), // HRMS_BUG_574
           };
         }),
       }, { headers: corsHeaders() });
@@ -321,7 +356,7 @@ export async function GET(request: Request) {
       pending = await db.promotion.count({ where: { status: 'pending' } }).catch(() => 0);
       const rawPipeline = await db.$queryRawUnsafe(
         `SELECT p."id", p."fromDesignation", p."toDesignation", p."salaryChange", p."status", p."effectiveDate", p."details",
-                p."requestNo", p."proposedCtc", p."currentCtc", p."letterStatus", p."letterSentAt",
+                p."requestNo", p."proposedCtc", p."currentCtc", p."letterStatus", p."letterSentAt", p."letterDeliveredAt",
                 e."firstName", e."lastName", e."employeeId" AS "code"
          FROM "Promotion" p
          LEFT JOIN "Employee" e ON e."id" = p."employeeId"
@@ -393,6 +428,38 @@ export async function GET(request: Request) {
       return d ? new Date(d).getTime() >= ackCutoff : false;
     }).length;
 
+    /* ─── HRMS_BUG_575 — the CONFIGURED Promotion workflow for the Approval flow
+       panel (same contract as the Transfer API) + the live engine chain per
+       pending row. A pending row whose chain already completed from My
+       Approvals is synced here too (self-heal should the decision hook have
+       failed) so the pipeline never shows a finished promotion as pending. */
+    const tenantIdNow = String(auth.tenantId || '');
+    let approvalFlow: { configured: boolean; tiers: Array<{ label: string; approverType: string }>; options: unknown } = { configured: false, tiers: [], options: null };
+    try {
+      const wf = await getActiveWorkflow(db, tenantIdNow, 'promotion');
+      if (wf) {
+        approvalFlow = {
+          configured: true,
+          tiers: wf.tiers.map((t) => ({ label: t.approverName || APPROVER_TYPE_LABELS[t.approverType] || t.approverType, approverType: t.approverType })),
+          options: wf.options,
+        };
+      }
+    } catch { /* stays unconfigured — HR decides in-page */ }
+    const rowApprovals: Record<string, PromotionApprovalView | null> = {};
+    for (const p of pipeline) {
+      const pid = str(p.id);
+      if (str(p.status) !== 'pending') continue;
+      const req = await getRequestByRef(db, 'promotion', pid).catch(() => null);
+      if (!req) continue;
+      if (req.status === 'approved' || req.status === 'rejected') {
+        await syncPromotionFromEngine(db, tenantIdNow, req, null).catch(() => null);
+        const fresh = (await db.$queryRawUnsafe(`SELECT "status" FROM "Promotion" WHERE "id" = $1 LIMIT 1`, pid).catch(() => [])) as Array<{ status?: unknown }>;
+        if (fresh?.[0]?.status) p.status = str(fresh[0].status);
+        continue;
+      }
+      rowApprovals[pid] = promotionApprovalView(req);
+    }
+
     return NextResponse.json({
       stats: {
         promotionsThisCycle: thisCycle,
@@ -401,6 +468,7 @@ export async function GET(request: Request) {
         lettersToAcknowledge: lettersToAck,
       },
       eligibleEmployees, // BUG_316
+      approvalFlow, // HRMS_BUG_575 — configured levels for the Approval flow panel
       pipeline: pipeline.map((p) => {
         const det = parseDetails(p.details);
         return {
@@ -416,6 +484,8 @@ export async function GET(request: Request) {
           effectiveDate: iso(p.effectiveDate),
           letterStatus: str(p.letterStatus) || null, // BUG_319
           letterSentAt: iso(p.letterSentAt),
+          letterDeliveredAt: iso(p.letterDeliveredAt), // HRMS_BUG_574 — opened by the employee
+          approval: rowApprovals[str(p.id)] || null, // HRMS_BUG_575 — live chain
         };
       }),
     }, { headers: corsHeaders() });
@@ -457,23 +527,34 @@ export async function POST(request: Request) {
         responsibilities: str(body.responsibilities),
         letterHtml: typeof body.letterHtml === 'string' ? body.letterHtml : '',
       });
-      const status = result.emailSent ? 'sent' : 'failed';
+      // HRMS_BUG_574 — 'sent' once the letter reached the employee through at
+      // least one channel (email or the in-app notification with the letter
+      // link); 'failed' only when neither worked. The error text keeps the
+      // failing channel so the UI can offer a retry.
+      const delivered = result.emailSent || result.inAppSent;
+      const status = delivered ? 'sent' : 'failed';
+      const sentAt = delivered ? new Date() : null;
       await db.$executeRawUnsafe(
-        `UPDATE "Promotion" SET "letterStatus" = $1, "letterSentAt" = $2, "letterId" = $3, "letterError" = $4, "updatedAt" = NOW() WHERE "id" = $5`,
-        status, result.emailSent ? new Date() : null, result.letterId, result.error || null, id,
+        `UPDATE "Promotion" SET "letterStatus" = $1, "letterSentAt" = $2, "letterId" = $3, "letterError" = $4, "letterDeliveredAt" = NULL, "updatedAt" = NOW() WHERE "id" = $5`,
+        status, sentAt, result.letterId, result.error || null, id,
       );
+      // The Letter row follows the delivery (generated → sent).
+      if (result.letterId) {
+        await db.$executeRawUnsafe(`UPDATE "Letter" SET "status" = 'sent', "updatedAt" = NOW() WHERE "id" = $1`, result.letterId).catch(() => undefined);
+      }
       try {
         await writeAuditLog(db, {
           userId: auth.userId, action: 'PROMOTION_LETTER_SENT', module: 'employees',
-          details: JSON.stringify({ promotionId: id, letterId: result.letterId, documentId: result.documentId, emailSent: result.emailSent, error: result.error || null }),
+          details: JSON.stringify({ promotionId: id, letterId: result.letterId, documentId: result.documentId, emailSent: result.emailSent, inAppSent: result.inAppSent, error: result.error || null }),
           targetEmployeeId: str(promo.employeeId), fieldName: 'promotion', newValue: status, approvalStatus: str(promo.status) || 'pending',
         });
       } catch { /* audit best-effort */ }
       return NextResponse.json({
         success: true,
         letterStatus: status,
-        letterSentAt: result.emailSent ? new Date().toISOString() : null,
+        letterSentAt: delivered ? sentAt!.toISOString() : null,
         emailSent: result.emailSent,
+        inAppSent: result.inAppSent,
         error: result.error || null,
         letterId: result.letterId,
         documentId: result.documentId,
@@ -522,6 +603,35 @@ export async function POST(request: Request) {
       }
     } catch { /* separation tables may not exist on a legacy tenant */ }
 
+    /* ─── HRMS_BUG_572 / HRMS_BUG_588 — proposed designation rule ───
+       The proposed designation must come from the Designations master and sit on
+       a HIGHER grade level than the employee's current one (Junior Tester →
+       Senior Tester); same-level is accepted only for "Grade only (same role)"
+       and "Acting / interim role", a lower level never. The proposed grade is
+       then set automatically from the master level (designation/grade mapping)
+       unless the type is grade-only (then HR's explicit grade is honoured). */
+    const promotionType = str(body.promotionType) || 'Vertical (role + level)';
+    const gradeOnly = /grade only|acting|interim/i.test(promotionType);
+    const move = await validateDesignationMove(db, {
+      mode: 'promotion',
+      currentDesignationId: str(emp.designationId) || null,
+      currentTitle: str(emp.designation) || null,
+      employeeDepartmentId: str(emp.departmentId) || null,
+      proposedTitle: toDesignation,
+      promotionType,
+    });
+    if (!move.ok) {
+      return NextResponse.json(
+        { error: move.error, fieldErrors: move.fieldErrors },
+        { status: 400, headers: corsHeaders() },
+      );
+    }
+    const proposedDesignation = move.proposed || null;
+    const toLevel = gradeOnly && str(body.toLevel)
+      ? str(body.toLevel)
+      : (proposedDesignation ? designationGradeName(proposedDesignation.level) : str(body.toLevel));
+    const fromLevel = emp.grade ? str(emp.grade) : levelLabel(emp.designationLevel);
+
     // BUG_318 — the REAL current CTC from the compensation service; the legacy
     // salary column is only the fallback (0 = never provided).
     let currentCtc = 0;
@@ -564,9 +674,12 @@ export async function POST(request: Request) {
 
     const fromManagerName = [str(emp.mgrFirst), str(emp.mgrLast)].filter(Boolean).join(' ') || null;
     const details: Details = {
-      promotionType: str(body.promotionType) || 'Vertical (role + level)',
-      toLevel: str(body.toLevel) || '',
-      fromLevel: emp.grade ? str(emp.grade) : levelLabel(emp.designationLevel),
+      promotionType,
+      toLevel,
+      fromLevel,
+      toDesignationId: proposedDesignation?.id || undefined,
+      toDesignationLevel: proposedDesignation?.level ?? undefined,
+      fromDesignationLevel: Number.isFinite(Number(emp.designationLevel)) ? Number(emp.designationLevel) : undefined,
       toBranch: str(body.toBranch) || '',
       fromBranch: str(emp.branch) || '',
       toManagerName: str(body.toManagerName) || '',
@@ -682,19 +795,22 @@ export async function POST(request: Request) {
         engineRequest = null;
       }
       if (engineRequest && engineRequest.status === 'approved') {
-        // Every configured level was skipped — apply the promotion now.
-        const promoRow: Record<string, unknown> = {
+        // Every configured level was skipped — apply the promotion now
+        // (approvePromotion marks the row AND applies the side effects once;
+        // the engine decision hook is not involved on this auto-complete path).
+        const applied = await approvePromotion(db, {
           id: created.id,
           employeeId,
           toDesignation,
           fromDesignation: str(emp.designation) || '—',
           effectiveDate: draft ? new Date() : new Date(effectiveDate),
           requestNo,
+          reason: str(body.reason) || null,
           proposedCtc: derivedRevised ?? null,
           proposedComponents: proposedComponents ? JSON.stringify(proposedComponents) : null,
           details: JSON.stringify(details),
-        };
-        const applied = await applyPromotionEffects(db, promoRow, engineRequest.requestNo, auth.userId);
+          status: 'pending',
+        }, { approverName: approver, actorId: auth.userId, requestNo: engineRequest.requestNo });
         return NextResponse.json({
           success: true,
           promotion: { id: created.id, status: 'approved', requestNo, proposedBy: approver },
@@ -762,7 +878,6 @@ export async function PATCH(request: Request) {
     }
 
     const approver = await actorName(db, auth.userId);
-    const now = new Date();
     const tenantId = String(auth.tenantId || '');
 
     /* ─── BUG_320 — the configured Promotion chain decides via the engine ───
@@ -774,16 +889,10 @@ export async function PATCH(request: Request) {
     const engineReq = await getRequestByRef(db, 'promotion', id).catch(() => null);
 
     // No engine request on this row (no Promotion workflow configured when it
-    // was submitted) — a rejection takes the legacy direct path; an approval
-    // falls through to the side effects below.
+    // was submitted) — HR decides in-page: reject marks the row, approve applies
+    // the side effects below.
     if (action === 'reject' && !(engineReq && engineReq.status === 'in_progress')) {
-      const details = parseDetails(promo.details);
-      details.comments = comments;
-      details.rejectedBy = approver;
-      await db.$executeRawUnsafe(
-        `UPDATE "Promotion" SET "status"='rejected', "approvedBy"=$1, "approvedAt"=$2, "details"=$3::jsonb, "updatedAt"=$2 WHERE "id"=$4`,
-        approverNameSafe(approver), now, JSON.stringify(details), id,
-      );
+      await markPromotionRejected(db, id, approver, comments);
       try {
         await writeAuditLog(db, {
           userId: auth.userId, action: 'PROMOTION_REJECTED', module: 'employees',
@@ -822,35 +931,32 @@ export async function PATCH(request: Request) {
           message: `Promotion ${engineReq.requestNo} moved to approval level ${req2.currentLevel}/${req2.totalLevels} — awaiting ${req2.steps.find(s => s.levelNo === req2.currentLevel)?.approverLabel || 'the next approver'}.`,
         }, { headers: corsHeaders() });
       }
-      if (req2.status === 'rejected') {
-        const details = parseDetails(promo.details);
-        details.comments = comments;
-        details.rejectedBy = approver;
-        await db.$executeRawUnsafe(
-          `UPDATE "Promotion" SET "status"='rejected', "approvedBy"=$1, "approvedAt"=$2, "details"=$3::jsonb, "updatedAt"=$2 WHERE "id"=$4`,
-          approverNameSafe(approver), now, JSON.stringify(details), id,
-        );
-        try {
-          await writeAuditLog(db, {
-            userId: auth.userId, action: 'PROMOTION_REJECTED', module: 'employees',
-            details: JSON.stringify({ promotionId: id, requestNo: req2.requestNo, comments }),
-            targetEmployeeId: str(promo.employeeId), fieldName: 'promotion', newValue: 'rejected', approvalStatus: 'rejected',
-          });
-        } catch { /* best-effort */ }
+      // HRMS_BUG_575 — the engine decision hook already synced the Promotion
+      // row (rejected → marked; approved → employee record + CTC + growth
+      // history applied). Reload and report; never apply a second time.
+      const after = await loadPromotionRow(db, id);
+      const finalStatus = str(after?.status).toLowerCase() || req2.status;
+      try {
+        await writeAuditLog(db, {
+          userId: auth.userId, action: finalStatus === 'rejected' ? 'PROMOTION_REJECTED' : 'PROMOTION_APPROVED', module: 'employees',
+          details: JSON.stringify({ promotionId: id, requestNo: req2.requestNo, comments, via: 'approval-engine' }),
+          targetEmployeeId: str(promo.employeeId), fieldName: 'promotion', newValue: finalStatus, approvalStatus: finalStatus,
+        });
+      } catch { /* best-effort */ }
+      if (finalStatus === 'rejected') {
         return NextResponse.json({ success: true, action: 'reject', status: 'rejected', requestNo: req2.requestNo }, { headers: corsHeaders() });
       }
-      // req2.status === 'approved' — fall through: the chain completed, apply.
+      return NextResponse.json({
+        success: true, action: 'approve', status: 'approved', requestNo: req2.requestNo,
+        approval: promotionApprovalView(req2),
+        applied: ['Employee record, CTC and growth history updated by the completed approval chain'],
+        message: `Promotion ${req2.requestNo} approved — all ${req2.totalLevels} level(s) complete; the employee record, CTC and growth history were updated.`,
+      }, { headers: corsHeaders() });
     }
 
-    // ─── Approve — apply the record changes (mirrors Promotion-with-transfer) ───
-    await db.$executeRawUnsafe(
-      `UPDATE "Promotion" SET "status"='approved', "approvedBy"=$1, "approvedAt"=$2, "updatedAt"=$2 WHERE "id"=$3`,
-      approverNameSafe(approver), now, id,
-    );
-
-    // BUG_318/320 — shared side effects: employee record updates + the CTC
-    // revision saved through the compensation service (source 'promotion').
-    const applied = await applyPromotionEffects(db, promo, str(promo.requestNo) || '', auth.userId);
+    // ─── Approve (no engine request) — apply the record changes once, write the
+    // growth-history entry and keep the audit trail (mirrors Promotion-with-transfer).
+    const applied = await approvePromotion(db, promo, { approverName: approver, actorId: auth.userId, requestNo: str(promo.requestNo) || '' });
 
     try {
       await writeAuditLog(db, {
@@ -865,11 +971,6 @@ export async function PATCH(request: Request) {
     console.error('[promotion PATCH] failed:', err);
     return NextResponse.json({ error: 'Failed to update the promotion' }, { status: 500, headers: corsHeaders() });
   }
-}
-
-/** Small helper so raw SQL params always receive a string. */
-function approverNameSafe(name: string): string {
-  return name || 'Management';
 }
 
 /* ─── BUG_320 — approval-chain view for the UI (same shape as the transfer API) ─── */
@@ -900,104 +1001,6 @@ function promotionApprovalView(req: ApprovalRequestInfo | null): PromotionApprov
       comments: s.comments, decidedAt: s.decidedAt, viaProxy: s.viaProxy,
     })),
   };
-}
-
-/* ─── BUG_318/BUG_320 — promotion side effects (single canonical writer) ───
- * 1. designation / branch / manager / grade are written back to the Employee
- *    row (resolved by title / name within the tenant);
- * 2. the revised CTC is saved through the shared compensation service
- *    (upsertCompensation — source 'promotion', effectiveFrom = the promotion
- *    effective date, note 'Promotion PRM-nnn'). Future-dated promotions stay
- *    inactive until the date (the lib closes the previous row when it starts).
- * Returns readable "applied" lines for the UI + audit. */
-async function applyPromotionEffects(
-  db: Record<string, any>,
-  promo: Record<string, unknown>,
-  requestNo: string,
-  actorId: string | null,
-): Promise<string[]> {
-  const now = new Date();
-  const empId = str(promo.employeeId);
-  const applied: string[] = [];
-
-  // Designation — resolve by title (first match wins)
-  const toDesig = str(promo.toDesignation);
-  if (toDesig && toDesig !== '—') {
-    const desRows = await db.$queryRawUnsafe(
-      `SELECT "id" FROM "Designation" WHERE "title" = $1 ORDER BY "createdAt" ASC LIMIT 1`, toDesig,
-    ) as Array<{ id: string }>;
-    if (desRows?.[0]?.id) {
-      await db.$executeRawUnsafe(`UPDATE "Employee" SET "designationId"=$1, "updatedAt"=$2 WHERE "id"=$3`, desRows[0].id, now, empId);
-      applied.push(`designation → ${toDesig}`);
-    }
-  }
-
-  // Department / branch / manager from details
-  const details = parseDetails(promo.details);
-  if (details.toBranch) {
-    const brRows = await db.$queryRawUnsafe(
-      `SELECT "id" FROM "Branch" WHERE "name" = $1 ORDER BY "createdAt" ASC LIMIT 1`, details.toBranch,
-    ) as Array<{ id: string }>;
-    if (brRows?.[0]?.id) {
-      await db.$executeRawUnsafe(`UPDATE "Employee" SET "branchId"=$1, "updatedAt"=$2 WHERE "id"=$3`, brRows[0].id, now, empId);
-      applied.push(`branch → ${details.toBranch}`);
-    }
-  }
-  if (details.toManagerName) {
-    const mgrRows = await db.$queryRawUnsafe(
-      `SELECT "id" FROM "Employee" WHERE ("firstName" || ' ' || "lastName") = $1 ORDER BY "createdAt" ASC LIMIT 1`, details.toManagerName,
-    ) as Array<{ id: string }>;
-    if (mgrRows?.[0]?.id) {
-      await db.$executeRawUnsafe(`UPDATE "Employee" SET "reportingManagerId"=$1, "updatedAt"=$2 WHERE "id"=$3`, mgrRows[0].id, now, empId);
-      applied.push(`manager → ${details.toManagerName}`);
-    }
-  }
-
-  // CTC — proposedCtc (runtime column) → details.revisedCtc → current + hike%.
-  const currentSalary = num(promo.currentCtc) || num(promo.empSalary) || details.currentCtc || 0;
-  const revised = num(promo.proposedCtc) ?? details.revisedCtc
-    ?? (details.hikePercent && currentSalary > 0 ? Number((currentSalary * (1 + details.hikePercent / 100)).toFixed(2)) : null);
-  if (revised !== null && revised > 0) {
-    // BUG_318 — the REAL compensation row (EmployeeCompensation) + the legacy
-    // Employee.salary sync handled inside the lib.
-    const components = (() => {
-      const n = parseComponents(promo.proposedComponents);
-      if (n && n.length) return n;
-      const d = parseComponents(details.proposedComponents);
-      if (d && d.length) return d;
-      return defaultComponentsFromCtc(revised);
-    })();
-    try {
-      const eff = promo.effectiveDate ? new Date(promo.effectiveDate as string | Date) : new Date();
-      await upsertCompensation(db as unknown as Parameters<typeof upsertCompensation>[0], {
-        employeeId: empId,
-        ctc: revised,
-        components,
-        effectiveFrom: isNaN(eff.getTime()) ? new Date() : eff,
-        source: 'promotion',
-        note: `Promotion ${requestNo || str(promo.requestNo) || ''}`.trim(),
-        createdById: actorId,
-      });
-      applied.push(`CTC → ₹${Math.round(revised).toLocaleString('en-IN')}`);
-    } catch (compErr) {
-      // The compensation service failed — keep the legacy column in sync so
-      // the screens still show the revised CTC.
-      console.warn('[promotion] upsertCompensation failed, legacy salary sync only:', compErr instanceof Error ? compErr.message : compErr);
-      await db.$executeRawUnsafe(`UPDATE "Employee" SET "salary"=$1, "updatedAt"=$2 WHERE "id"=$3`, revised, now, empId).catch(() => undefined);
-      applied.push(`salary → ₹${Math.round(revised).toLocaleString('en-IN')} (legacy column)`);
-    }
-  }
-
-  // Grade raw column (same lazily-added column the Transfer API writes)
-  if (details.toLevel) {
-    try {
-      await db.$executeRawUnsafe(`ALTER TABLE "Employee" ADD COLUMN IF NOT EXISTS "grade" TEXT`);
-      await db.$executeRawUnsafe(`UPDATE "Employee" SET "grade"=$1, "updatedAt"=$2 WHERE "id"=$3`, details.toLevel, now, empId);
-      applied.push(`level → ${details.toLevel}`);
-    } catch { /* grade column unavailable */ }
-  }
-
-  return applied;
 }
 
 /* ─── BUG_319 — promotion letter: generate + deliver ────────────────────── */
@@ -1193,15 +1196,33 @@ async function generatePromotionLetterDoc(
   return { id, html: content, title, documentId, merged };
 }
 
-/** BUG_319 — generate the letter, email it to the employee, create the
- *  'Promotion letter' in-app notification and return the delivery state. */
+/** HRMS_BUG_574 — the rendered letter (a full letterhead HTML document) as an
+ *  email-safe fragment: body inner HTML plus the letter styles, with the print
+ *  page rules removed and the A4 page box made fluid for mail clients. */
+function letterHtmlForEmail(html: string): string {
+  const src = String(html || '');
+  if (!src) return '';
+  const styleM = src.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
+  const bodyM = src.match(/<body[^>]*>([\s\S]*)<\/body>/i);
+  const inner = bodyM ? bodyM[1] : src;
+  const style = (styleM?.[1] || '')
+    .replace(/@page\s*\{[^}]*\}/g, '')
+    .replace(/\.letter-page\s*\{[^}]*\}/, '.letter-page { max-width: 760px; margin: 0 auto; padding: 18px 16px; box-sizing: border-box; font-family: Poppins, "Segoe UI", "Helvetica Neue", Arial, sans-serif; color: #1e293b; background: #fff; }')
+    .replace(/html,\s*body\s*\{[^}]*\}/g, '');
+  return `${style.trim() ? `<style>${style}</style>` : ''}${inner}`;
+}
+
+/** BUG_319 / HRMS_BUG_574 — generate the letter, email it to the employee (the
+ *  letter itself rides inside the branded mail), create the 'Promotion letter'
+ *  in-app notification (linking the employee-facing letter view, which marks
+ *  the row 'delivered' when opened) and return the delivery state. */
 async function sendPromotionLetter(
   db: Record<string, any>,
   tenantId: string,
   promo: Record<string, unknown>,
   actorId: string | null,
   opts: { signatory?: string; justification?: string; responsibilities?: string; letterHtml?: string },
-): Promise<{ emailSent: boolean; error: string | null; letterId: string | null; documentId: string | null; title: string }> {
+): Promise<{ emailSent: boolean; inAppSent: boolean; error: string | null; letterId: string | null; documentId: string | null; title: string }> {
   const details = parseDetails(promo.details);
   try {
     const letter = await generatePromotionLetterDoc(db, promo, details, { ...opts, actorId });
@@ -1212,8 +1233,11 @@ async function sendPromotionLetter(
     const emp = empRows?.[0] || null;
     const employeeName = emp ? `${str(emp.firstName)} ${str(emp.lastName)}`.trim() || 'Employee' : 'Employee';
     const effectiveDate = promo.effectiveDate ? new Date(promo.effectiveDate as string | Date).toISOString().slice(0, 10) : '';
+    const moveText = `${str(promo.fromDesignation) || '—'} → ${str(promo.toDesignation) || '—'}${effectiveDate ? `, effective ${effectiveDate}` : ''}`;
 
-    // In-app notification — title 'Promotion letter', links to the module.
+    // In-app notification — title 'Promotion letter'; the link opens the
+    // employee-facing letter view (?letter=<promotion id>), which records the
+    // delivery (HRMS_BUG_574).
     let inAppOk = false;
     if (emp?.userId) {
       try {
@@ -1221,10 +1245,10 @@ async function sendPromotionLetter(
           tenantId,
           userId: emp.userId,
           title: 'Promotion letter',
-          message: `Your promotion letter${promo.requestNo ? ` (${str(promo.requestNo)})` : ''} — ${str(promo.fromDesignation) || '—'} → ${str(promo.toDesignation) || '—'}${effectiveDate ? `, effective ${effectiveDate}` : ''} — is available in your documents.`,
+          message: `Your promotion letter${promo.requestNo ? ` (${str(promo.requestNo)})` : ''} — ${moveText}. Open it here; a copy is saved in your Documents.`,
           type: 'info',
           category: 'workflow',
-          link: '/employees/promotion',
+          link: `/employees/promotion?letter=${encodeURIComponent(str(promo.id))}`,
         });
         inAppOk = !!n?.id;
       } catch (nErr) {
@@ -1232,20 +1256,24 @@ async function sendPromotionLetter(
       }
     }
 
-    // Email — same helper shape as the transfer notifications (sendEmail with
-    // the tenant-branded wrapper). The letter itself is in Documents; the mail
-    // carries the key facts + the announcement text.
+    // Email — the letter itself (letterhead HTML, made mail-safe) inside the
+    // tenant-branded wrapper; a PDF copy is already in the employee's Documents.
     let emailSent = false;
     let error: string | null = null;
     if (emp?.email) {
       try {
+        const letterBody = letterHtmlForEmail(letter.html);
         const html = await buildBrandedEmailForTenant(tenantId, {
           title: 'Promotion letter',
-          bodyText: `Dear ${employeeName}, congratulations on your promotion from ${str(promo.fromDesignation) || '—'} to ${str(promo.toDesignation) || '—'}${effectiveDate ? `, effective ${effectiveDate}` : ''}. Your promotion letter is available in Employees > My documents.`,
+          bodyHtml: [
+            `<p style="margin:0 0 14px">Dear ${employeeName}, congratulations on your promotion — ${moveText}. Your promotion letter follows below; a signed copy is saved in your Documents.</p>`,
+            letterBody || `<p>Dear ${employeeName}, congratulations on your promotion — ${moveText}.</p>`,
+            `<p style="margin:14px 0 0;font-size:12px;color:#64748b">Ref. ${str(promo.requestNo) || '—'} · This letter was generated and issued by the HR team.</p>`,
+          ].join(''),
         });
         const res = await sendEmail({
           to: emp.email,
-          subject: `Promotion letter${promo.requestNo ? ` — ${str(promo.requestNo)}` : ''}`,
+          subject: `Promotion letter${promo.requestNo ? ` — ${str(promo.requestNo)}` : ''} — ${str(promo.toDesignation) || ''}`.trim(),
           html,
         });
         emailSent = !!res.success;
@@ -1257,10 +1285,12 @@ async function sendPromotionLetter(
       error = 'No email address on record';
     }
 
-    if (!emailSent && !inAppOk) error = error || 'Letter stored, but the email and the in-app notification could not be delivered';
-    return { emailSent, error, letterId: letter.id, documentId: letter.documentId, title: letter.title };
+    // One channel is enough for 'sent'; keep the other channel's failure for the UI.
+    if (!emailSent && inAppOk) error = error ? `Email not sent — ${error}. The letter was delivered through the in-app notification.` : null;
+    else if (!emailSent && !inAppOk) error = error || 'Letter stored, but the email and the in-app notification could not be delivered';
+    return { emailSent, inAppSent: inAppOk, error, letterId: letter.id, documentId: letter.documentId, title: letter.title };
   } catch (e) {
     console.error('[promotion letter] generation failed:', e);
-    return { emailSent: false, error: e instanceof Error ? e.message : 'Letter generation failed', letterId: null, documentId: null, title: 'Promotion Letter' };
+    return { emailSent: false, inAppSent: false, error: e instanceof Error ? e.message : 'Letter generation failed', letterId: null, documentId: null, title: 'Promotion Letter' };
   }
 }

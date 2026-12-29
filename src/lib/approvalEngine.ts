@@ -29,9 +29,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+// HRMS_BUG_575 — business-row sync after an engine decision (type-dispatch, additive).
+import { afterEngineDecision } from '@/lib/approval-decision-hooks';
 
 export const APPROVAL_REQUEST_TYPES = [
-  'transfer', 'update_profile', 'probation_confirmation', 'termination', 'resignation', 'employee_activation',
+  'transfer', 'update_profile', 'probation_confirmation', 'termination', 'resignation', 'employee_activation', 'promotion',
 ];
 
 /** BUG_527 — human-readable type labels (mirrored by the API routes / pages). */
@@ -42,6 +44,8 @@ export const APPROVAL_REQUEST_LABELS: Record<string, string> = {
   termination: 'Termination',
   resignation: 'Resignation',
   employee_activation: 'Employee Activation',
+  // HRMS_BUG_575 — Promotion runs on the engine; My Approvals shows the readable label.
+  promotion: 'Promotion',
 };
 
 export interface WorkflowOptions {
@@ -687,14 +691,21 @@ export async function decideApprovalStep(db: DbLike, tenantId: string, args: Rea
     await notifyUsers(db, tenantId, req.requesterUserId ? [req.requesterUserId] : [],
       `${args.label || 'Approval'} request ${req.requestNo} rejected`,
       `Request ${req.requestNo} was rejected at level ${step.levelNo}.${args.comments ? ` Comments: ${args.comments}` : ''}`, req.options);
-    return { ok: true, request: (await loadRequest(db, { id: req.id })) ?? undefined };
+    const rejectedReq = await loadRequest(db, { id: req.id });
+    // HRMS_BUG_575 — the business row behind the request follows the chain outcome.
+    if (rejectedReq) await afterEngineDecision(db, tenantId, rejectedReq, args.approverUserId);
+    return { ok: true, request: rejectedReq ?? undefined };
   }
 
   // Approved — advance to the next non-skipped level or finish.
   const next = req.steps.find(s => s.levelNo > step.levelNo && s.status === 'waiting');
   if (!next) {
     await x(db, `UPDATE "ApprovalRequest" SET "status"='approved', "updatedAt"=$2 WHERE "id"=$1`, req.id, now);
-    return { ok: true, request: (await loadRequest(db, { id: req.id })) ?? undefined };
+    const approvedReq = await loadRequest(db, { id: req.id });
+    // HRMS_BUG_575 — a completed chain applies the promotion side effects now
+    // (employee record + CTC + growth history) instead of parking the row.
+    if (approvedReq) await afterEngineDecision(db, tenantId, approvedReq, args.approverUserId);
+    return { ok: true, request: approvedReq ?? undefined };
   }
   await x(db, `UPDATE "ApprovalStep" SET "status"='pending', "pendingSince"=$2 WHERE "id"=$1`, `${req.id}_s${next.levelNo}`, now);
   await x(db, `UPDATE "ApprovalRequest" SET "currentLevel"=$2, "updatedAt"=$3 WHERE "id"=$1`, req.id, next.levelNo, now);

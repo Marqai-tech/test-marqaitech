@@ -649,6 +649,33 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
   await addAudit(db, ctx.actorId, 'TRANSFER_APPLIED',
     `Transfer applied for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''}: ${summary}. Effective ${effDate}.${employeeUpdateOk ? '' : ' WARNING: the employee record could not be updated.'}${reqTag}`);
 
+  /* ─── HRMS_BUG_589 — Growth Path History entry for the transfer ───
+     date, from → to (department · branch · designation), reason and the
+     approver who completed the chain — never the transfer type. A transfer
+     that only changed the designation is recorded as a designation change. */
+  try {
+    const { recordGrowthEvent } = await import('@/lib/growth-history');
+    const label = (id: string | null | undefined) => (id && maps.desig.get(id)) || null;
+    const dept = (id: string | null | undefined) => (id && maps.dept.get(id)) || null;
+    const branch = (id: string | null | undefined) => (id && maps.branch.get(id)) || null;
+    const actorRow = ctx.actorId ? await db.user.findUnique({ where: { id: ctx.actorId }, select: { name: true } }).catch(() => null) : null;
+    await recordGrowthEvent(db, {
+      employeeId: t.employeeId,
+      eventType: changes.length === 1 && /^Designation /.test(changes[0]) ? 'designation_change' : 'transfer',
+      eventDate: t.transferDate ? new Date(t.transferDate) : new Date(),
+      fromLabel: [dept(t.fromDepartmentId), branch(t.fromBranchId), label(t.fromDesignationId)].filter(Boolean).join(' · ') || null,
+      toLabel: [dept(t.toDepartmentId) || dept(t.fromDepartmentId), branch(t.toBranchId) || branch(t.fromBranchId), label(t.toDesignationId)].filter(Boolean).join(' · ') || null,
+      reason: t.reason || null,
+      approvedBy: (actorRow as { name?: string | null } | null)?.name || 'HR',
+      sourceTable: 'transfer',
+      sourceId: ctx.transferId || t.id,
+      requestNo: ctx.requestNo || t.requestNo || null,
+      createdBy: ctx.actorId,
+    });
+  } catch (e) {
+    console.warn('[Transfer finalize] growth-history entry skipped:', e instanceof Error ? e.message : e);
+  }
+
   // 2. Employee code regeneration on department change (existing Employee Code setting)
   if (employeeUpdateOk && t.toDepartmentId && String(t.toDepartmentId) !== String(t.fromDepartmentId || '')) {
     try {
@@ -1348,6 +1375,27 @@ export async function POST(request: Request) {
       }
     } catch { /* separation tables may not exist on a legacy tenant */ }
 
+    /* ─── HRMS_BUG_572 — server enforcement of the lateral rule ───
+       The picker offers same-level designations only (transfer-move-rules);
+       the API re-checks the Designations master so a crafted payload cannot
+       move a Junior Tester into Senior Tester through a transfer. A
+       "Promotion with transfer" must go to a higher (or same) level. */
+    if (newDesignation && String(newDesignation) !== String(employee.designationId || '')) {
+      const { validateDesignationMove } = await import('@/lib/move-validation');
+      const move = await validateDesignationMove(db, {
+        mode: isPromotion ? 'promotion' : 'lateral',
+        currentDesignationId: employee.designationId,
+        employeeDepartmentId: employee.departmentId,
+        proposedId: newDesignation,
+        promotionType: 'Promotion with transfer',
+      });
+      if (!move.ok) {
+        return NextResponse.json(
+          { error: move.error, fieldErrors: move.fieldErrors },
+          { status: 400, headers: corsHeaders() },
+        );
+      }
+    }
 
     // ─── BUG_516 — validation with per-field messages ───
     const fieldErrors: Record<string, string> = {};
@@ -1598,6 +1646,29 @@ export async function POST(request: Request) {
         }
       } catch (empErr) {
         console.error('[Transfer POST] Promotion employee update failed:', empErr);
+      }
+      /* ─── HRMS_BUG_589 — Growth Path History entry for "Promotion with transfer" ─── */
+      try {
+        const { recordGrowthEvent } = await import('@/lib/growth-history');
+        const names = await idNameMaps(db, { designations: [employee.designationId, newDesignation] });
+        const actorRow = submittedById ? await db.user.findUnique({ where: { id: submittedById }, select: { name: true } }).catch(() => null) : null;
+        const fromTitle = names.desig.get(String(employee.designationId || '')) || null;
+        const toTitle = names.desig.get(String(newDesignation || '')) || promotion?.designationTitle || null;
+        await recordGrowthEvent(db, {
+          employeeId,
+          eventType: 'promotion',
+          eventDate: transferDate ? new Date(String(transferDate).slice(0, 10) + 'T00:00:00') : new Date(),
+          fromLabel: [fromTitle, promotion?.currentGrade].filter(Boolean).join(' · ') || null,
+          toLabel: [toTitle, promotion?.newGrade].filter(Boolean).join(' · ') || null,
+          reason: (promotion?.reason ? String(promotion.reason) : (typeof reason === 'string' ? reason : null)) || null,
+          approvedBy: (actorRow as { name?: string | null } | null)?.name || 'HR',
+          sourceTable: 'transfer',
+          sourceId: transferId,
+          requestNo: trfRequestNo || null,
+          createdBy: submittedById,
+        });
+      } catch (e) {
+        console.warn('[Transfer POST] growth-history entry skipped:', e instanceof Error ? e.message : e);
       }
       await addAudit(db, submittedById, 'APPLY_PROMOTION_TRANSFER',
         `Promotion with transfer applied for ${empName(employee)} → designation ${promotion?.designationTitle || 'N/A'}, grade ${promotion?.newGrade || 'N/A'} (employee record updated: ${employeeUpdateOk}).`);
