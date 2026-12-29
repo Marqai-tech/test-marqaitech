@@ -187,8 +187,10 @@ export default function ProbationPage() {
             confirmationMode: pn.confirmationMode === 'manual' ? 'manual' : 'auto',
             autoLetter: pn.autoLetter !== false,
             noAction: String(pn.noAction || 'Escalate to HR head'),
-            approvalChain: String(pn.confirmBy || ''),
-            tierCount: String(pn.confirmBy || '').includes('+') ? 2 : 1,
+            // HRMS_BUG_592 — the chain label comes from the list API (configured workflow);
+            // the retired "Confirmation Done By" value is never shown as a route.
+            approvalChain: 'Not configured',
+            tierCount: 1,
           }));
         }
       })
@@ -213,10 +215,14 @@ export default function ProbationPage() {
     const separated = resigned || ['terminated', 'inactive', 'relieved', 'exited'].includes(recStatus) || empStatus === 'terminated';
     const overdue = !separated && days !== null && days < 0 && decision !== 'confirm' && empStatus !== 'confirmed' && empStatus !== 'terminated';
     const active = !separated && ['pending', 'in_progress', 'not_started'].includes(st);
+    // HRMS_BUG_582 — a Terminate recommendation raised a Termination request (TERM-nnn):
+    // the record stays "Termination pending" until that request's final approval applies it.
+    const terminationPending = !!p.terminationPending && empStatus !== 'terminated';
     const s = separated ? (resigned ? 'Resigned' : 'Terminated')
       : decision === 'confirm' || empStatus === 'confirmed' ? 'Confirmed'
-      : ['rejected', 'terminate', 'terminated'].includes(decision) || empStatus === 'terminated' ? 'Terminated'
-        : overdue ? 'Overdue'
+        : terminationPending ? 'Termination pending'
+          : ['rejected', 'terminate', 'terminated'].includes(decision) || empStatus === 'terminated' ? 'Terminated'
+            : overdue ? 'Overdue'
           : decision === 'extend' ? 'Extended'
             : st === 'in_progress' || (st === 'pending' && (p.tierDecisions?.length > 0)) ? 'In Review'
               : 'Pending';
@@ -232,7 +238,8 @@ export default function ProbationPage() {
     // Open review → the current tier acts; finalized review but the employee is
     // still on probation (e.g. rejected review) → tier 1 of a fresh evaluation.
     const stillOnProbation = empStatus ? empStatus === 'probation' : active;
-    const canAct = (active || stillOnProbation && st !== 'in_progress') && !!userRole && canActOnTier(userRole, myUserId, p.currentTierUserIds, tierType);
+    // A review awaiting its Termination request's approval is not re-evaluated.
+    const canAct = !terminationPending && (active || stillOnProbation && st !== 'in_progress') && !!userRole && canActOnTier(userRole, myUserId, p.currentTierUserIds, tierType);
     return {
       e: {
         name: emp.name || `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
@@ -249,6 +256,8 @@ export default function ProbationPage() {
       empStatus,
       separated,
       active,
+      terminationPending,
+      terminationRequestNo: String(p.terminationRequestNo || ''),
       reviewId: p.id || '',
       synthetic: p.synthetic === true || !p.id,
       stageLabel,
@@ -274,7 +283,9 @@ export default function ProbationPage() {
     all: rows.filter(onProbation).length,
     confirmed: rows.filter(r => r.s === 'Confirmed').length,
     extended: rows.filter(r => r.s === 'Extended').length,
-    terminated: rows.filter(r => r.s === 'Terminated').length,
+    // HRMS_BUG_582 — the Terminated view lists both applied terminations and
+    // the ones awaiting their Termination request's final approval.
+    terminated: rows.filter(r => r.s === 'Terminated' || r.s === 'Termination pending').length,
     resigned: rows.filter(r => r.s === 'Resigned').length,
   };
 
@@ -284,7 +295,7 @@ export default function ProbationPage() {
     if (tab === 'All on Probation') return rows.filter(onProbation);
     if (tab === 'Confirmed') return rows.filter(r => r.s === 'Confirmed');
     if (tab === 'Extended') return rows.filter(r => r.s === 'Extended');
-    if (tab === 'Terminated') return rows.filter(r => r.s === 'Terminated');
+    if (tab === 'Terminated') return rows.filter(r => r.s === 'Terminated' || r.s === 'Termination pending');
     if (tab === 'Resigned') return rows.filter(r => r.s === 'Resigned');
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -323,7 +334,8 @@ export default function ProbationPage() {
         const stRaw = String(p.status || '').toLowerCase();
         const reopened = dec === 'pending' || (dec === 'extend' && stRaw === 'in_progress');
         setOutcome(reopened ? 'Confirm' : dec === 'extend' ? 'Extend Probation' : ['rejected', 'terminate', 'terminated'].includes(dec) ? 'Terminate' : 'Confirm');
-        setConfirmDate(p.effectiveDate ? isoDateOf(p.effectiveDate) : (cfg?.confirmationMode === 'manual' ? '' : isoDateOf(p.endDate) || todayIsoDate()));
+        // HRMS_BUG_591 — Automatic mode always shows the probation end date; Manual keeps the stored / entered date.
+        setConfirmDate(cfg?.confirmationMode === 'manual' ? (p.effectiveDate ? isoDateOf(p.effectiveDate) : '') : (isoDateOf(p.endDate) || todayIsoDate()));
         if (Number(p.extensionPeriod) > 0) setExtendBy(`${Number(p.extensionPeriod)} month${Number(p.extensionPeriod) === 1 ? '' : 's'}`);
         setProbStart(p.probationStartDate || p.startDate || '');
         setProbPeriod(String(Number(p.probationPeriod) || cfg?.months || 6));
@@ -572,7 +584,13 @@ export default function ProbationPage() {
                 : r.days < 0
                   ? <span className="txt-red strong">{daysLabel(r.days)}</span>
                   : <span className={r.days <= reminderDays ? 'txt-red strong' : ''}>{r.days}</span> },
-              { k: 's', h: 'Status', r: (r: any) => r.s === 'Overdue' ? <Badge tone="red">Overdue</Badge> : <Status s={r.s} /> },
+              { k: 's', h: 'Status', r: (r: any) => r.s === 'Overdue' ? <Badge tone="red">Overdue</Badge>
+                : r.s === 'Termination pending'
+                  ? <div style={{ lineHeight: 1.3 }} title="Termination request raised from this review — the employee status changes on its final approval">
+                    <Badge tone="amber">Termination pending</Badge>
+                    {r.terminationRequestNo && <div className="muted xs mono">{r.terminationRequestNo}</div>}
+                  </div>
+                : <Status s={r.s} /> },
               { k: 'stg', h: 'Stage', r: (r: any) => (
                 <div style={{ lineHeight: 1.3 }}>
                   <div className={r.escalated ? 'strong' : ''} style={{ fontSize: 12 }}>{r.stageLabel}{r.tierTotal > 1 && r.active ? ` (${r.tierIndex}/${r.tierTotal})` : ''}</div>
@@ -619,13 +637,17 @@ export default function ProbationPage() {
                   <b>Active review loaded</b> — status <b>{reviewMeta.status}</b>, created {fmtDate(reviewMeta.createdAt)}. Submitting routes this existing review through the approval workflow; no duplicate review is created.
                 </div>
               )}
-              {/* BUG_494 — the configured confirmation chain (Configuration & Settings →
-                  "Confirmation approval by") with the tier that acts now; the review form is
-                  mandatory when the setting is on. */}
+              {/* BUG_494 / HRMS_BUG_592 — the route is the CONFIGURED Probation Confirmation
+                  workflow (Approval Workflow Settings); its levels are the approval steps.
+                  The tier that acts now is shown next to it; the review form is mandatory
+                  when the setting is on. */}
               <div style={{ border: '1px solid var(--bd)', background: '#f6faf8', borderRadius: 10, padding: '9px 12px', fontSize: 12.5, marginBottom: 12 }}>
                 <div className="row g8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                  <span className="muted">Approval chain:</span>
-                  <b>{cfg?.approvalChain || cfg?.confirmBy || (cfg ? 'Not configured' : 'Loading configuration…')}</b>
+                  <span className="muted">Approval route:</span>
+                  <b>{cfg ? cfg.approvalChain : 'Loading configuration…'}</b>
+                  {cfg && cfg.approvalChain === 'Not configured' && (
+                    <Btn small icon="settings" onClick={() => router.push('/employees/approval-config')}>Configure the Probation Confirmation workflow</Btn>
+                  )}
                   {pick?.stageLabel && <span className="muted">· now: <span style={{ color: '#15803d' }}>{pick.stageLabel}</span></span>}
                 </div>
                 <div className="muted xs" style={{ marginTop: 4 }}>
@@ -680,7 +702,12 @@ export default function ProbationPage() {
                     ))}
                   </div>
                 </Field>
-                <Field label="Effective Date" req><Input type="date" value={confirmDate} onChange={(e: any) => setConfirmDate(e.target.value)} /></Field>
+                {/* HRMS_BUG_591 — Confirmation Date Mode (Employee Configuration → Probation & Notice):
+                    Automatic → the probation end date (system-derived, not editable); Manual → HR enters it. */}
+                <Field label={outcome === 'Confirm' && cfg?.confirmationMode !== 'manual' ? 'Confirmation Date (automatic — probation end date)' : 'Effective Date'} req
+                  hint={outcome === 'Confirm' && cfg?.confirmationMode !== 'manual' ? 'Automatic mode — taken from the probation end date (Employee Configuration → Probation & Notice)' : undefined}>
+                  <Input type="date" value={confirmDate} readOnly={outcome === 'Confirm' && cfg?.confirmationMode !== 'manual'} className={outcome === 'Confirm' && cfg?.confirmationMode !== 'manual' ? 'inp ro' : 'inp'} onChange={(e: any) => setConfirmDate(e.target.value)} />
+                </Field>
                 {outcome === 'Extend Probation' && (
                   <Field label="Extend By" hint={cfg ? `Allowed duration: ${cfg.extDuration} (Probation & Notice settings)` : undefined}>
                     <div className="sel">
@@ -698,10 +725,10 @@ export default function ProbationPage() {
               <div className="ffoot">
                 <span className="muted xs">
                   {mode === 'patch'
-                    ? (outcome === 'Confirm' ? `Routes through: ${cfg?.approvalChain || 'the configured approval chain'}${cfg?.autoLetter !== false ? ' · letter generated on final approval' : ''}`
+                    ? (outcome === 'Confirm' ? `Routes through: ${cfg?.approvalChain || 'the configured approval workflow'}${cfg?.autoLetter !== false ? ' · letter generated on final approval' : ''}`
                       : outcome === 'Extend Probation' ? `Extension request via the approval workflow (max ${cfg?.maxExtensions || '1'} extension(s), ${cfg?.extDuration || '3 months'} each)`
-                        : 'Routes to Termination after approval')
-                    : (outcome === 'Confirm' ? `Creates the review and routes it through: ${cfg?.approvalChain || 'the configured approval chain'}` : outcome === 'Extend Probation' ? 'Creates the probation review with an extension recommendation' : 'Creates the probation review with a termination recommendation')}
+                        : 'Termination request (TERM-nnn) raised on final approval and routed through the Termination workflow — the employee status changes on its final approval')
+                    : (outcome === 'Confirm' ? `Creates the review and routes it through: ${cfg?.approvalChain || 'the configured approval workflow'}` : outcome === 'Extend Probation' ? 'Creates the probation review with an extension recommendation' : 'Creates the review with a termination recommendation — a Termination request is raised at the final approval')}
                 </span>
                 <div className="row g8">
                   <Btn onClick={() => setOpen(false)}>Cancel</Btn>

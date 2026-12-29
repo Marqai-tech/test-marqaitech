@@ -116,11 +116,21 @@ export async function loadProbationNoticeSettings(db: any, tenantId?: string | n
  * EmployeeWorkflowConfig tiers, or — when "Confirmation approval by" (Probation
  * & Notice settings) names one of the fixed presets — that preset. Shared by
  * the [id] PATCH route (enforcement) and the list API (UI chain display).
+ *
+ * HRMS_BUG_592 — the CONFIGURED workflow is authoritative: its tiers are shown
+ * as the route and become the approval steps whenever a chain is configured.
+ * `seed` is the engine's first-run chain (what ensureWorkflowConfig persists
+ * for a tenant that never configured the type); the legacy "Confirmation Done By"
+ * preset (HRMS_BUG_590 — field removed) is only the last resort when neither
+ * a configured chain nor a seed is supplied.
  */
 export function resolveProbationTiers(
   confirmBy: string | null | undefined,
   configuredTiers: WorkflowTier[] | null | undefined,
+  opts: { seed?: WorkflowTier[] | null } = {},
 ): WorkflowTier[] {
+  if (configuredTiers && configuredTiers.length) return configuredTiers.map(t => ({ ...t }));
+  if (opts.seed && opts.seed.length) return opts.seed.map(t => ({ ...t }));
   // Labels as stored by Employee Configuration → "Confirmation Done By"
   // (legacy aliases 'Manager' / 'HR' kept for older saved values).
   const CONFIRM_BY_TIERS: Record<string, WorkflowTier[]> = {
@@ -135,12 +145,28 @@ export function resolveProbationTiers(
   };
   const preset = CONFIRM_BY_TIERS[String(confirmBy || '').trim()];
   if (preset) return preset.map(t => ({ ...t }));
-  return (configuredTiers || []).map(t => ({ ...t }));
+  return [];
 }
 
 /** Human-readable chain, e.g. "Reporting Manager → HR Admin" (BUG_494 UI). */
 export function describeProbationChain(tiers: WorkflowTier[]): string {
   return tiers.map(t => t.approverName || t.approverType || 'Approver').join(' → ');
+}
+
+/**
+ * HRMS_BUG_591 — the probation end date (ISO) of a review: the approved revised
+ * end date after an extension, else start (+ joining-date fallback) + period
+ * (+ extension). Null when no start is known.
+ */
+export function probationEndDateIso(data: Record<string, any>, joiningDate?: Date | string | null): string | null {
+  if (data.revisedEndDate) { const d = new Date(data.revisedEndDate); if (!isNaN(d.getTime())) return d.toISOString(); }
+  const startRaw = data.probationStartDate || joiningDate;
+  if (!startRaw) return null;
+  const start = new Date(startRaw);
+  if (isNaN(start.getTime())) return null;
+  const end = new Date(start);
+  end.setMonth(end.getMonth() + Number(data.probationPeriod || 0) + Number(data.extensionPeriod || 0));
+  return end.toISOString();
 }
 
 /** Number of extensions already recorded on a review (statusHistory 'extend'
@@ -362,21 +388,44 @@ export async function applyFinalProbationDecision(params: {
 
   const comments = cleanProbationComment(params.comments);
   const data = { ...params.probationData };
-  const effectiveDate = params.effectiveDate || data.effectiveDate || new Date().toISOString();
+  let effectiveDate = params.effectiveDate || data.effectiveDate || new Date().toISOString();
+  // HRMS_BUG_591 — Confirmation Date Mode (Employee Configuration → Probation & Notice):
+  //   • Automatic — the confirmation date IS the probation end date (computed here,
+  //     whatever the client sent);
+  //   • Manual — HR enters the effective date when confirming; missing → refused.
+  if (params.action === 'approve') {
+    if (settings.confirmationMode === 'manual') {
+      if (!params.effectiveDate && !data.effectiveDate) {
+        throw new Error('Confirmation date is required — Confirmation Date Mode is Manual (HR enters the effective date)');
+      }
+    } else {
+      const endIso = probationEndDateIso(data, employee.dateOfJoining);
+      if (endIso) effectiveDate = endIso;
+    }
+  }
   const dateError = validateEffectiveDate(effectiveDate, employee.dateOfJoining);
   if (dateError) throw new Error(dateError);
 
-  // Typed as a plain string so the terminate branch below (kept for the
-  // explicit terminate decision — not produced by the tracker today) stays a
+  // HRMS_BUG_582 — a TERMINATE recommendation finalised by the chain raises a
+  // Termination request (TERM-nnn) that routes through the Termination workflow;
+  // the employee status changes only when that request is finally approved.
+  const isTerminateRecommendation = params.action !== 'approve' && params.action !== 'extend'
+    && String(data.decision || '').toLowerCase() === 'terminate';
+  // Typed as a plain string so the explicit terminate decision stays a
   // complete state machine for the type-checker.
   const decision: string = params.action === 'approve'
     ? 'confirm'
     : params.action === 'extend'
       ? 'extend'
       // Rejecting a probation review must not terminate the employee. A
-      // termination is a separate, explicit workflow decision.
-      : 'rejected';
-  const reviewStatus = decision === 'confirm' || decision === 'extend' ? 'completed' : 'rejected';
+      // termination is a separate, explicit workflow decision (HRMS_BUG_582:
+      // a terminate recommendation becomes a Termination request instead).
+      : isTerminateRecommendation
+        ? 'terminate'
+        : 'rejected';
+  // A terminate recommendation closes the probation chain but awaits the
+  // Termination request's final approval before the status changes.
+  const reviewStatus = decision === 'confirm' || decision === 'extend' || decision === 'terminate' ? 'completed' : 'rejected';
   appendProbationHistory(data, {
     action: `final_${decision}`,
     actorId: params.actorId || 'system',
@@ -395,6 +444,8 @@ export async function applyFinalProbationDecision(params: {
   let letterDocument: any = null;
   let letterEmailHtml = '';
   let letterAvailable = false;
+  // HRMS_BUG_582 — Termination request raised from a terminate recommendation
+  let terminationRequest: { id: string; requestNo: string; pending: boolean; error?: string } | null = null;
 
   // Helper: update Employee status with Prisma-first + RAW SQL fallback
   // (same pattern as Task 159 — tenant DBs with schema drift make
@@ -529,8 +580,34 @@ export async function applyFinalProbationDecision(params: {
     data.revisedEndDate = base.toISOString();
     await applyEmployeeStatus(employeeId, 'probation', 'active');
   } else if (decision === 'terminate') {
-    await applyEmployeeStatus(employeeId, 'terminated', 'terminated');
+    // HRMS_BUG_582 — the employee's status does NOT change here. A Termination
+    // request (TERM-nnn) linked to this review is created and routed through the
+    // Termination workflow; its final approval applies the status and closes
+    // this record (closeLinkedProbationReview). If the request could not be
+    // created (table unavailable) the explicit terminate decision falls back to
+    // the direct status change so the authorized decision never dead-ends.
+    let termination: { id: string; requestNo: string; pending: boolean; error?: string } | null = null;
+    try {
+      termination = await createProbationTerminationRequest(db, {
+        tenantId, reviewId, employeeId, actorId: params.actorId, actorRole: params.actorRole,
+        effectiveDate, comments: comments || data.finalComments || data.hrComments || data.reviewComments || '',
+        ratings: Array.isArray(data.ratings) ? data.ratings : [],
+      });
+    } catch (termErr) {
+      const err = termErr instanceof Error ? termErr.message : String(termErr);
+      console.warn('[probation-workflow] termination request creation failed (falling back to direct status):', err);
+      termination = { id: '', requestNo: '', pending: false, error: err };
+    }
+    data.terminationRequestId = termination?.id || null;
+    data.terminationRequestNo = termination?.requestNo || null;
+    data.terminationApplied = false;
+    data.terminationPending = Boolean(termination?.pending);
+    if (!termination?.pending) {
+      await applyEmployeeStatus(employeeId, 'terminated', 'terminated');
+      data.terminationApplied = true;
+    }
     data.payrollEligible = false;
+    terminationRequest = termination;
   }
 
   const review = await db.performanceReview.update({
@@ -550,11 +627,15 @@ export async function applyFinalProbationDecision(params: {
       : decision === 'terminate'
         ? `Following the authorized probation decision, your employment is terminated effective ${new Date(effectiveDate).toLocaleDateString('en-IN')}. Please contact HR regarding the formal letter, final settlement, and exit formalities.`
         : 'Your probation review was rejected. Please contact HR for the next steps under your company policy.';
-  const inAppResult = employee.userId
+  // HRMS_BUG_582 — while the Termination request is pending approval the employee
+  // is NOT told the employment ended (the authorized outcome is not final yet);
+  // HR admins get the pending-request alert instead.
+  const employeeFacing = !(decision === 'terminate' && terminationRequest?.pending);
+  const inAppResult = employee.userId && employeeFacing
     ? await createNotification({ tenantId, userId: employee.userId, title, message, type: decision === 'terminate' ? 'warning' : 'success', category: 'performance', link: employeeLink })
     : null;
   let emailResult: { success: boolean; error?: string } | null = null;
-  if (employee.email) {
+  if (employee.email && employeeFacing) {
     // REQ 5 — wrap the probation-outcome body in the tenant-branded template.
     // BUG_491/492 — the email carries the evaluation ratings and remarks.
     const ratingLines = Array.isArray(data.ratings) && data.ratings.length
@@ -591,6 +672,15 @@ export async function applyFinalProbationDecision(params: {
     at: new Date().toISOString(),
   });
   await db.performanceReview.update({ where: { id: reviewId }, data: { comments: JSON.stringify(data) } });
+  // HRMS_BUG_582 — HR alert for the pending Termination request raised from this review
+  if (decision === 'terminate' && terminationRequest?.pending && tenantId) {
+    try {
+      const admins = await db.user.findMany({ where: { tenantId, role: { in: ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'] }, status: 'active' }, select: { id: true }, take: 20 }).catch(() => [] as { id: string }[]);
+      for (const a of admins) {
+        await createNotification({ tenantId, userId: a.id, title: 'Termination request raised from a probation review', message: `Termination request ${terminationRequest.requestNo} for ${name} is pending approval (probation review recommended termination). The employee status changes on final approval.`, type: 'warning', category: 'workflow', link: '/employees/termination' }).catch(() => null);
+      }
+    } catch { /* alert is non-critical */ }
+  }
   // BUG_493 — everything logged: decision, effective date, letter ids, notification status.
   await db.auditLog.create({ data: {
     userId: params.actorId || null,
@@ -598,14 +688,159 @@ export async function applyFinalProbationDecision(params: {
     module: 'employees',
     details: JSON.stringify({
       reviewId, employeeId, decision, comments, effectiveDate,
+      terminationRequestId: terminationRequest?.id || null,
+      terminationRequestNo: terminationRequest?.requestNo || null,
+      terminationPending: Boolean(terminationRequest?.pending),
       noticePeriodDays: decision === 'confirm' ? data.noticePeriodDaysApplied ?? null : null,
       confirmationLetterDocumentId: data.confirmationLetter || null,
       confirmationLetterRowId: data.confirmationLetterRowId || null,
       leavePolicySwitch: Array.isArray(data.leavePolicySwitch) ? data.leavePolicySwitch : [],
       autoLetterSetting: settings?.autoLetter !== false,
-      inApp: inAppResult ? 'sent' : 'skipped', email: emailResult?.success ? 'sent' : (employee.email ? 'failed' : 'skipped'),
+      inApp: inAppResult ? 'sent' : 'skipped', email: emailResult?.success ? 'sent' : (employee.email && employeeFacing ? 'failed' : 'skipped'),
       timestamp: new Date().toISOString(),
     }),
   } }).catch(() => null);
-  return { review, data, employee, letterDocument, decision, reviewStatus, letterRowId: (data.confirmationLetterRowId as string | undefined) || null };
+  return { review, data, employee, letterDocument, decision, reviewStatus, letterRowId: (data.confirmationLetterRowId as string | undefined) || null, terminationRequest };
+}
+
+// ─── HRMS_BUG_582 — Terminate recommendation → Termination request ─────────
+
+/** Editable-comment cap for the auto-raised termination's detailed reason. */
+const PROBATION_TERMINATION_REASON_MAX = 2000;
+
+function ratingsSummary(ratings: unknown): string {
+  if (!Array.isArray(ratings) || !ratings.length) return '';
+  return (ratings as Array<{ criterion?: string; score?: number }>)
+    .map((r) => `${String(r.criterion || '').replace(/[^A-Za-z0-9 .\-/]/g, '').slice(0, 60)}: ${Number(r.score) || 0}/5`)
+    .join('; ');
+}
+
+async function regClass(db: any, name: string): Promise<boolean> {
+  try { const r = (await db.$queryRawUnsafe(`SELECT to_regclass($1) AS reg`, `"${name}"`)) as any[]; return Boolean(r?.[0]?.reg); } catch { return false; }
+}
+
+/**
+ * Raise a Termination request (TERM-nnn) from a probation review whose final
+ * recommendation is "Terminate". The request is linked to the review
+ * (Termination.probationReviewId) and snapshotted with the ACTIVE Termination
+ * workflow's tiers, so it routes through the same chain as a manually raised
+ * termination and appears in My Approvals. The employee status is NOT changed
+ * here — the termination's final approval does that and then closes the review
+ * (closeLinkedProbationReview).
+ *
+ * Returns { id, requestNo, pending: true }. Throws when the Termination table
+ * does not exist on the tenant (the caller falls back to the direct status).
+ */
+export async function createProbationTerminationRequest(db: any, params: {
+  tenantId: string;
+  reviewId: string;
+  employeeId: string;
+  actorId: string | null;
+  actorRole: string;
+  effectiveDate: string;
+  comments: string;
+  ratings: unknown;
+}): Promise<{ id: string; requestNo: string; pending: boolean }> {
+  if (!(await regClass(db, 'Termination'))) throw new Error('Termination table is not available on this tenant');
+  try { await db.$executeRawUnsafe(`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "probationReviewId" TEXT`); } catch { /* link column optional */ }
+  const { nextRequestNumber } = await import('@/lib/request-numbering');
+  const { loadActiveWorkflowTiers } = await import('@/lib/approvalScopes');
+  const { resolveTierApprovers } = await import('@/lib/approverResolve');
+  const { createNotification, sendNotificationEmail } = await import('@/lib/notifications');
+
+  // One active termination per employee: reuse an in-flight request instead of a duplicate.
+  const existing = (await db.$queryRawUnsafe(
+    `SELECT "id", "requestNo" FROM "Termination" WHERE "employeeId"=$1 AND "status" IN ('pending','approved','processing') ORDER BY "createdAt" DESC LIMIT 1`, params.employeeId,
+  ).catch(() => [])) as any[];
+  if (existing?.[0]?.id) {
+    const requestNo = String(existing[0].requestNo || '') || await nextRequestNumber(db, params.tenantId || null, 'termination');
+    return { id: String(existing[0].id), requestNo, pending: true };
+  }
+
+  const id = `term-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const requestNo = await nextRequestNumber(db, params.tenantId || null, 'termination');
+  const tiers = await loadActiveWorkflowTiers(db as unknown as Parameters<typeof loadActiveWorkflowTiers>[0], params.tenantId || null, 'termination').catch(() => null);
+  const effective = new Date(params.effectiveDate);
+  const effIso = isNaN(effective.getTime()) ? new Date().toISOString() : effective.toISOString();
+  const summary = ratingsSummary(params.ratings);
+  const reason = sanitizeMultiLineText(
+    `Raised from the probation review (recommendation: Terminate).${summary ? ` Evaluation: ${summary}.` : ''}${params.comments ? ` Approver comments: ${params.comments}` : ''}`,
+    PROBATION_TERMINATION_REASON_MAX,
+  );
+  await db.$executeRawUnsafe(
+    `INSERT INTO "Termination" ("id","requestNo","employeeId","terminationType","terminationDate","lastWorkingDate","noticePeriodServed","reasonCategory","detailedReason","assetsToReturn","finalSettlementRequired","status","submittedById","settlementStatus","clearanceStatus","approvalHistory","notificationHistory","approvalTiers","attachmentName","probationReviewId")
+     VALUES ($1,$2,$3,'Probation failure',$4,$4,false,'Performance',$5,NULL,true,'pending',$6,'pending_payroll_review','not_required',$7::jsonb,$8::jsonb,$9::jsonb,NULL,$10)`,
+    id, requestNo, params.employeeId, effIso, reason || null, params.actorId || null,
+    JSON.stringify([{ action: 'submitted', userId: params.actorId || null, at: new Date().toISOString(), source: 'probation', reviewId: params.reviewId }]),
+    JSON.stringify([]), tiers ? JSON.stringify(tiers) : null, params.reviewId,
+  );
+
+  // Notify the resolved tier-1 approvers (or the admin roles when unresolvable).
+  let notifyUsers: { id: string; email: string | null }[] = [];
+  try {
+    if (tiers?.length) {
+      const t1 = await resolveTierApprovers(db as unknown as Record<string, unknown>, tiers[0], params.employeeId);
+      if (t1.userIds.length) notifyUsers = await db.user.findMany({ where: { id: { in: t1.userIds }, status: 'active' }, select: { id: true, email: true } }).catch(() => []);
+    }
+  } catch { /* fall through to the role audience */ }
+  if (!notifyUsers.length) {
+    notifyUsers = await db.user.findMany({ where: { tenantId: params.tenantId, role: { in: ['super_admin', 'tenant_admin', 'ceo', 'admin'] }, status: 'active' }, select: { id: true, email: true } }).catch(() => []);
+  }
+  const link = '/employees/termination';
+  for (const u of notifyUsers) {
+    const n = await createNotification({ tenantId: params.tenantId, userId: u.id, title: 'Termination Request Pending Approval', message: `Termination request ${requestNo} (raised from a probation review) is pending approval.`, type: 'warning', category: 'employee_lifecycle' as never, link }).catch(() => null);
+    if (n?.id && u.email) await sendNotificationEmail(db, params.tenantId, n, u.email, 'Termination Request Pending Approval', `<p>Termination request ${requestNo} (raised from a probation review) is pending approval.</p>`).catch(() => {});
+  }
+  try {
+    await db.auditLog.create({ data: { userId: params.actorId || null, action: 'CREATE_TERMINATION_REQUEST', module: 'employees', details: `Termination request ${requestNo} raised from probation review ${params.reviewId} for ${params.employeeId} (recommendation: Terminate)` } });
+  } catch { /* audit non-critical */ }
+  return { id, requestNo, pending: true };
+}
+
+/**
+ * HRMS_BUG_582 — called when the Termination request raised from a probation
+ * review is finally approved and effective: the review is closed with the
+ * outcome recorded (terminationApplied) and the employment status synced with
+ * the terminated Employee row. Best-effort — never blocks the approval itself.
+ */
+export async function closeLinkedProbationReview(db: any, params: {
+  tenantId?: string | null;
+  reviewId: string | null | undefined;
+  employeeId: string;
+  requestNo: string;
+  actorId: string | null;
+  effectiveDate?: string | Date | null;
+}): Promise<void> {
+  if (!params.reviewId) return;
+  try {
+    const existing = await db.performanceReview.findUnique({ where: { id: params.reviewId }, select: { id: true, comments: true, status: true } });
+    if (!existing) return;
+    const data = parseProbationData(existing.comments);
+    if (data.terminationApplied) return; // already closed by an earlier approval
+    const appliedAt = new Date().toISOString();
+    appendProbationHistory(data, {
+      action: 'termination_approved',
+      actorId: params.actorId || 'system',
+      actorRole: 'system',
+      comments: `Termination request ${params.requestNo} approved — employee status set to terminated`,
+      fromStatus: String(data.decision || 'terminate'),
+      toStatus: 'terminated',
+    });
+    data.decision = 'terminate';
+    data.workflowStage = 'completed';
+    data.terminationApplied = true;
+    data.terminationAppliedAt = appliedAt;
+    data.terminationRequestNo = params.requestNo;
+    data.terminationEffectiveDate = params.effectiveDate ? new Date(params.effectiveDate).toISOString() : appliedAt;
+    data.payrollEligible = false;
+    await db.performanceReview.update({ where: { id: params.reviewId }, data: { status: 'completed', comments: JSON.stringify(data) } });
+    // Keep the employment status in step with the terminated Employee row
+    // (the probation terminate outcome sets employeeStatus 'terminated' too).
+    try { await db.$executeRawUnsafe(`UPDATE "Employee" SET "employeeStatus"='terminated',"updatedAt"=NOW() WHERE "id"=$1 AND "status" IN ('terminated','inactive')`, params.employeeId); } catch { /* status sync optional */ }
+    try {
+      await writeAuditLog(db, { userId: params.actorId || null, action: 'probation_termination_applied', module: 'employees', targetEmployeeId: params.employeeId, section: 'job', fieldName: 'employeeStatus', oldValue: 'probation', newValue: 'terminated', details: JSON.stringify({ reviewId: params.reviewId, requestNo: params.requestNo, employeeId: params.employeeId }), approvalStatus: 'completed' });
+    } catch { /* audit non-critical */ }
+  } catch (err) {
+    console.warn('[probation-workflow] linked probation review could not be closed:', err instanceof Error ? err.message : err);
+  }
 }

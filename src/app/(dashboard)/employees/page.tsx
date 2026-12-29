@@ -125,6 +125,15 @@ const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'inactive', label: 'Inactive' },
 ];
 
+/** HRMS_BUG_580 — "Inactive" means not currently employed: the same set the API uses for ?status=inactive. */
+const INACTIVE_STATUSES = ['inactive', 'terminated', 'resigned'];
+/** HRMS_BUG_580 — a separated employee reads by the separation the server recorded once it is effective. */
+const SEPARATION_LABELS: Record<string, string> = { terminated: 'Terminated', resigned: 'Resigned', inactive: 'Inactive' };
+
+function separationLabel(statusRaw: string): string | null {
+  return SEPARATION_LABELS[statusRaw] || null;
+}
+
 // ─── row shapes (loose — /api/employees returns ~40 HR fields read by name) ──
 
 /** One employee row from /api/employees before display fields are derived. */
@@ -301,8 +310,9 @@ function activationStatusLabel(lifecycle: string): string {
   return 'Not Activated';
 }
 
-function lifecycleBadge(lc: string) {
-  const label = LIFECYCLE_LABELS[lc] || lc || 'Unknown';
+function lifecycleBadge(lc: string, statusRaw?: string) {
+  // HRMS_BUG_580 — Terminated / Resigned / Inactive once the separation is effective, else the lifecycle stage
+  const label = (statusRaw && SEPARATION_LABELS[statusRaw]) || LIFECYCLE_LABELS[lc] || lc || 'Unknown';
   const tone = LIFECYCLE_TONES[lc] || 'gray';
   return <Badge tone={tone}>{label}</Badge>;
 }
@@ -494,6 +504,7 @@ export default function EmployeeListPage() {
         const lifecycle = deriveLifecycle(e);
         const branch = fmtBranch(e);
         const manager = fmtManager(e);
+        const statusRaw = str(e.status).toLowerCase();
         return {
           ...e,
           _name: fmtName(e),
@@ -507,13 +518,14 @@ export default function EmployeeListPage() {
           _doj: fmtDate(e.dateOfJoining || e.doj || e.joiningDate),
           _lifecycle: lifecycle,
           _typeRaw: str(e.employeeType) || str(e.type),
-          _statusRaw: str(e.status).toLowerCase(),
+          _statusRaw: statusRaw,
           _email: str(e.email) || str(e.officialEmail),
           // BUG_452 — extra HR-entered columns for the column selector
           // BUG_515 — company column removed (tenant-wide list)
           _grade: str(e.grade) || '—',
           // BUG_474 — lifecycle-derived, see activationStatusLabel().
-          _statusLabel: activationStatusLabel(lifecycle),
+          // HRMS_BUG_580 — a separated employee (status set once the separation is effective) reads Terminated / Resigned / Inactive
+          _statusLabel: separationLabel(statusRaw) || activationStatusLabel(lifecycle),
           _phone: str(e.phone) || str(e.alternatePhone) || '—',
           _workMode: titleCase(str(e.workMode)) || '—',
           _gender: str(e.gender) || '—',
@@ -612,7 +624,8 @@ export default function EmployeeListPage() {
     if (desigFilter) r = r.filter((e) => e._desig === desigFilter);
     if (branchFilter) r = r.filter((e) => e._branch === branchFilter);
     if (typeFilter) r = r.filter((e) => e._typeRaw === typeFilter);
-    if (statusFilter) r = r.filter((e) => e._statusRaw === statusFilter);
+    // HRMS_BUG_580 — the Inactive filter covers every separated employee (terminated / resigned / inactive)
+    if (statusFilter) r = r.filter((e) => (statusFilter === 'inactive' ? INACTIVE_STATUSES.includes(e._statusRaw) : e._statusRaw === statusFilter));
     if (gradeFilter) r = r.filter((e) => e._grade === gradeFilter);
     if (subTypeFilter) r = r.filter((e) => e._subType === subTypeFilter);
     if (search.trim()) {
@@ -924,7 +937,7 @@ function RowPair({
           <Badge tone="gray">{e._type}</Badge>
         </td>
         <td className="xs">{e._doj}</td>
-        <td>{lifecycleBadge(e._lifecycle)}</td>
+        <td>{lifecycleBadge(e._lifecycle, e._statusRaw)}</td>
         <td style={{ textAlign: 'right' }}>
           <div className="row g6" style={{ justifyContent: 'flex-end' }} onClick={(ev) => ev.stopPropagation()}>
             <Btn small variant="ghost" icon="eye" onClick={onView}>

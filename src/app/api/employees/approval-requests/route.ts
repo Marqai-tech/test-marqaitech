@@ -32,7 +32,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { loadActiveWorkflowTiers, loadUserApprovalScopes } from '@/lib/approvalScopes';
+import { loadActiveWorkflowTiers, loadUserApprovalScopes, mayDecideEngineStep, employeeIdOfUser } from '@/lib/approvalScopes';
 import type { WorkflowTier } from '@/lib/approverResolve';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import {
@@ -521,6 +521,15 @@ async function decideEngineRequest(
   if (!isMember && !viaProxy && !override) {
     return { ok: false, status: 403, error: 'You are not the approver for the current level of this request' };
   }
+  // HRMS_BUG_595 — sequential chain: a later-level approver (a member only via the
+  // widened hr_admin audience, or an override admin) waits for the earlier levels.
+  if (!viaProxy) {
+    const me = { userId: auth.userId, role: auth.role, employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], auth.userId) };
+    const gate = await mayDecideEngineStep(db as unknown as Parameters<typeof mayDecideEngineStep>[0], me, reqInfo);
+    if (!gate.allowed) {
+      return { ok: false, status: 403, error: `This request is awaiting approval at level ${reqInfo.currentLevel}; you are assigned to level ${gate.laterLevel}. You are not an approver at this stage.` };
+    }
+  }
 
   const result = await decideApprovalStep(db as any, auth.tenantId, {
     requestNo: args.requestNo,
@@ -556,8 +565,18 @@ export async function GET(req: NextRequest) {
     if (view === 'inbox') {
       let requests: ApprovalRequestInfo[] = [];
       try { requests = await listPendingForApprover(db as any, auth.tenantId, auth.userId); } catch { requests = []; }
-      await enrichRequests(db, requests);
-      return NextResponse.json({ requests }, { headers: corsHeaders() });
+      // HRMS_BUG_595 — a later-level approver (listed in the current step only through
+      // the widened hr_admin audience) is not served until the chain reaches their level.
+      const me = { userId: auth.userId, role: auth.role, employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], auth.userId) };
+      const kept: ApprovalRequestInfo[] = [];
+      for (const q of requests) {
+        const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
+        const viaProxy = !!cur && !cur.approverUserIds.includes(auth.userId) && cur.proxyUserIds.includes(auth.userId);
+        const decision = viaProxy ? { allowed: true, laterLevel: null } : await mayDecideEngineStep(db as unknown as Parameters<typeof mayDecideEngineStep>[0], me, q);
+        if (decision.allowed) kept.push(q);
+      }
+      await enrichRequests(db, kept);
+      return NextResponse.json({ requests: kept }, { headers: corsHeaders() });
     }
 
     // Full audit trail — every request of the tenant, REQ-nnn, per-step rows (BUG_527).

@@ -126,10 +126,13 @@ export default function WorkflowsPage() {
               {WF_TYPES.map(([k, label]) => {
                 const cfg = configs.find((c: any) => c.workflowType === k);
                 const tierCount = cfg?.parsedConfig?.tiers?.length || 0;
+                // HRMS_BUG_596 — Active (configured + switched on) reads green, Draft grey; the
+                // selected tab highlights green only while its workflow is active.
+                const activeWf = tierCount > 0 && cfg?.isActive !== false;
                 return (
-                  <a key={k} className={selType === k ? 'on' : ''} onClick={() => setSelType(k)}>
+                  <a key={k} className={`${selType === k ? 'on' : ''} ${activeWf ? 'active' : 'draft'}`} aria-current={selType === k ? 'true' : undefined} onClick={() => setSelType(k)}>
                     <div><div>{label}</div><small>{tierCount > 0 ? `${tierCount} level${tierCount > 1 ? 's' : ''}` : 'Not configured'}</small></div>
-                    {tierCount === 0 || cfg?.isActive === false ? <Badge>Draft</Badge> : <Badge tone="green">Active</Badge>}
+                    {activeWf ? <Badge tone="green">Active</Badge> : <Badge tone="gray">Draft</Badge>}
                   </a>
                 );
               })}

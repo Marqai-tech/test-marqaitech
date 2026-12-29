@@ -435,11 +435,18 @@ export function ProbationNoticeCfg({ ctx }: { ctx: SectionCtx }) {
           <Field label="Maximum Extensions" req><Select options={['0', '1', '2']} value={d.maxExtensions} onChange={e => u('maxExtensions', e.target.value)} /></Field>
           <Field label="Extension Duration" req><Select options={['1 month', '2 months', '3 months']} value={d.extDuration} onChange={e => u('extDuration', e.target.value)} /></Field>
           <Field label="Review Reminder (days before end)" req><Input type="number" value={d.reviewReminder} onChange={e => u('reviewReminder', +e.target.value)} /></Field>
-          <Field label="Confirmation Done By" req><Select options={['Reporting Manager', 'Manager + HR', 'HR only']} value={d.confirmBy} onChange={e => u('confirmBy', e.target.value)} /></Field>
+          {/* HRMS_BUG_590 — "Confirmation Done By" removed: who confirms is defined by the
+              Probation Confirmation approval workflow (Approval Workflow Settings →
+              Probation Confirmation); this screen keeps only the period / date rules.
+              The stored confirmBy value is no longer offered or used to override the
+              configured workflow (HRMS_BUG_592). */}
           {/* Bug sheet issue 2 — Confirmation Date configuration: 'auto' locks the
               Add Employee form's Confirmation Date (calculated from the probation
               period); 'manual' keeps it editable so HR enters the date. */}
-          <Field label="Confirmation Date Mode" req><Select options={['Automatic (from probation period)', 'Manual (HR enters date)']} value={d.confirmationMode === 'manual' ? 'Manual (HR enters date)' : 'Automatic (from probation period)'} onChange={e => u('confirmationMode', e.target.value.startsWith('Manual') ? 'manual' : 'auto')} /></Field>
+          <Field label="Confirmation Date Mode" req
+            hint={d.confirmationMode === 'manual'
+              ? 'Manual — HR enters the effective date when confirming'
+              : 'Automatic — the date is taken from the probation end date'}><Select options={['Automatic (from probation period)', 'Manual (HR enters date)']} value={d.confirmationMode === 'manual' ? 'Manual (HR enters date)' : 'Automatic (from probation period)'} onChange={e => u('confirmationMode', e.target.value.startsWith('Manual') ? 'manual' : 'auto')} /></Field>
           <Field label="If No Action Taken"><Select options={['Auto-confirm on end date', 'Keep in probation', 'Escalate to HR head']} value={d.noAction} onChange={e => u('noAction', e.target.value)} /></Field>
         </Grid>
         <div className="fsec" style={{ marginTop: 18 }}>
@@ -599,6 +606,14 @@ export function OnbSepCfg({ ctx }: { ctx: SectionCtx }) {
         <Field label="Retirement Age" req><Input type="number" value={d.retirementAge} onChange={e => u('retirementAge', +e.target.value)} /></Field>
         <Field label="Exit interview"><Select options={['Mandatory', 'Optional', 'Off']} value={d.exitInterview} onChange={e => u('exitInterview', e.target.value)} /></Field>
         <Field label="Rehire eligibility default"><Select options={['Eligible', 'Not eligible', 'Decide at exit']} value={d.rehireDefault} onChange={e => u('rehireDefault', e.target.value)} /></Field>
+        {/* HRMS_BUG_584 — Reinstatement grace period: within N days of the last working day the
+            returning employee keeps the same Employee ID and all data (reinstatement); after
+            it the Rejoining flow issues a new ID from the series. 0 disables reinstatement. */}
+        <Field label="Reinstatement grace period (days)" req span={2}
+          hint="Within this many days of the last working day a returning employee is reinstated on the same Employee ID with all data; after it Rejoining issues a new ID from the series. 0 disables reinstatement.">
+          <Input type="number" min={0} max={3650} value={d.reinstatementGraceDays ?? 30}
+            onChange={e => u('reinstatementGraceDays', Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0))))} />
+        </Field>
       </Grid>
       <div style={{ marginTop: 14 }}>
         <SwRow label="Block F&F until all clearances complete" on={d.blockFF} set={v => u('blockFF', v)} />

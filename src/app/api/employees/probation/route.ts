@@ -115,8 +115,20 @@ export async function GET(request: Request) {
     const { loadWorkflowConfig } = await import('@/lib/approverResolve');
     const pnSettings = await loadProbationNoticeSettings(db as any, tenantId);
     const wfConfig = await loadWorkflowConfig(db as Record<string, any>, request, 'probation_confirmation').catch(() => null);
-    const tiers = resolveProbationTiers(pnSettings?.confirmBy, wfConfig?.tiers || null);
-    const chainLabel = describeProbationChain(tiers);
+    // HRMS_BUG_592 — the route shown on the page IS the CONFIGURED Probation
+    // Confirmation workflow (Approval Workflow Settings). A chain saved as
+    // Draft reads "Not configured" (the PATCH gate refuses it too); a tenant that
+    // never configured the type sees the engine's first-run chain it will get.
+    // The retired "Confirmation Done By" preset never overrides a workflow (HRMS_BUG_590).
+    let tiers = resolveProbationTiers(pnSettings?.confirmBy, wfConfig?.tiers || null);
+    if (!wfConfig?.tiers?.length) {
+      const savedAny = tenantId
+        ? await db.employeeWorkflowConfig.findFirst({ where: { tenantId, workflowType: 'probation_confirmation' }, select: { id: true } }).catch(() => null)
+        : null;
+      const { WORKFLOW_SEEDS } = await import('@/lib/approverResolve');
+      tiers = savedAny ? [] : resolveProbationTiers(null, null, { seed: WORKFLOW_SEEDS.probation_confirmation });
+    }
+    const chainLabel = tiers.length ? describeProbationChain(tiers) : 'Not configured';
 
     // ─── Use raw SQL for maximum compatibility across tenant DBs ───
     // Previously this used db.performanceReview.findMany() which can fail
@@ -319,6 +331,10 @@ export async function GET(request: Request) {
         escalatedAt: probationData.escalatedAt || null,
         escalationLabel: probationData.escalatedTo || null,
         escalatedTo: probationData.escalatedTo || null,
+        // HRMS_BUG_582 — Terminate recommendation → Termination request (TERM-nnn) raised from this review
+        terminationRequestNo: probationData.terminationRequestNo || null,
+        terminationPending: probationData.terminationPending === true && probationData.terminationApplied !== true,
+        terminationApplied: probationData.terminationApplied === true,
         lastAlertType: probationData.lastAlertType || null,
         hrDecision: probationData.hrDecision || null,
         hrComments: probationData.hrComments || '',
@@ -932,18 +948,13 @@ export async function POST(request: Request) {
     // the normal "waiting for <tier>" outcome. ───
     let advanced: { message: string | null; probation: Record<string, unknown> | null } | null = null;
     let waitLabel = '';
-    let confirmByLabel = '';
     try {
-      const rulesNow = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
-      let chain = resolveProbationTiers(rulesNow?.probationNotice?.confirmBy, null);
-      if (!chain.length) {
-        // No preset — the persisted approval-config tiers apply (or the seeded default).
-        const { ensureWorkflowConfig } = await import('@/lib/approverResolve');
-        const wf = await ensureWorkflowConfig(db as Record<string, any>, request, 'probation_confirmation').catch(() => null);
-        chain = (wf?.tiers || []).map(t => ({ approverType: t.approverType, approverName: t.approverName }));
-      }
+      // HRMS_BUG_592 — the persisted approval-config tiers are the chain (or
+      // the engine's seeded first-run chain); "Confirmation Done By" is retired (HRMS_BUG_590).
+      const { ensureWorkflowConfig, WORKFLOW_SEEDS } = await import('@/lib/approverResolve');
+      const wf = await ensureWorkflowConfig(db as Record<string, any>, request, 'probation_confirmation').catch(() => null);
+      const chain = resolveProbationTiers(null, wf?.tiers || null, { seed: WORKFLOW_SEEDS.probation_confirmation });
       const chainNow = chain.length ? chain : null;
-      confirmByLabel = String(rulesNow?.probationNotice?.confirmBy || '');
       const tierAction = decision === 'confirm' ? 'approve' : decision === 'extend' ? 'extend' : decision === 'terminate' ? 'reject' : null;
       const roleNow = String(decoded.role || '').toLowerCase();
       let canActTier1 = chainNow && tierAction ? ['super_admin', 'tenant_admin', 'ceo'].includes(roleNow) : false;
@@ -985,7 +996,7 @@ export async function POST(request: Request) {
     const finalMessage = advanced
       ? String(advanced.message || 'Decision recorded through the approval chain.')
       : waitLabel
-        ? `Probation review submitted — waiting for ${waitLabel}${confirmByLabel ? ` (Confirmation approval by: ${confirmByLabel})` : ''}. They act on it from My Approvals or this tracker.`
+        ? `Probation review submitted — waiting for ${waitLabel}. They act on it from My Approvals or this tracker.`
         : 'Probation review submitted successfully. It has been sent to HR/Admin for approval.';
     return NextResponse.json(
       {

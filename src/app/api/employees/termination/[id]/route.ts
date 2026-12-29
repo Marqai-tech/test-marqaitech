@@ -121,7 +121,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   const db = await getDb(request); const token = getTokenFromHeaders(request); if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers }); const decoded = await verifyToken(token); if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers });
   const lifecycle = await loadEmployeeSetting(db, request, 'employee_termination_config', { allowedRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], notificationRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], finalStatus: 'terminated', deactivateAccount: true }); const role = decoded.role as string;
   /* BUG_487 — make sure the new columns exist before any UPDATE touches them (ensureSchema lives in the collection route, not here) */
-  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
+  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`, /* HRMS_BUG_582 — link to the probation review that raised the request */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "probationReviewId" TEXT`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
   const id = (await params).id; const body = await request.json(); const action = body.action; if (!['approve','reject','settlement','checklist'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, settlement, or checklist' }, { status: 400, headers });
   const row = (await db.$queryRawUnsafe(`SELECT t.*,e."userId" AS "employeeUserId",u."email" AS "employeeEmail",e."firstName" AS "empFirstName",e."lastName" AS "empLastName",e."lifecycleStatus" AS "empLifecycleStatus" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "User" u ON u."id"=e."userId" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0]; if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
   /* BUG_310 — legacy rows may still have a NULL requestNo; draw one now (the
@@ -342,6 +342,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
     /* BUG_316 — lifecycle history row so the profile timeline records the exit */
     try { await db.employeeLifecycleHistory.create({ data: { employeeId: row.employeeId, status: 'exited', fromStatus: String(row.empLifecycleStatus || '') || null, reason: String(row.terminationType || 'Termination'), remarks: comments || `Termination ${requestNo} approved`, actorUserId: userId } }); } catch {}
+    /* HRMS_BUG_582 — a termination raised from a probation review (Terminate recommendation)
+       closes that review now that the status change is applied; additive, best-effort. */
+    if (row.probationReviewId) {
+      try {
+        const { closeLinkedProbationReview } = await import('@/lib/probation-workflow');
+        await closeLinkedProbationReview(db as unknown as Parameters<typeof closeLinkedProbationReview>[0], { tenantId: (decoded as any).tenantId || null, reviewId: String(row.probationReviewId), employeeId: row.employeeId, requestNo, actorId: userId, effectiveDate: row.terminationDate });
+      } catch (probErr) { console.warn('[Termination PATCH] linked probation review close failed (non-critical):', probErr instanceof Error ? probErr.message : probErr); }
+    }
   }
   /* BUG_487 / BUG_542 — seed the exit clearance checklist on final approval from Employee Configuration > Onboarding & Separation (owners + due dates); the five legacy defaults stay the fallback */
   let seededSteps: ExitChecklistStep[] | null = null;

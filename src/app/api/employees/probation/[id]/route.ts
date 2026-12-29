@@ -2,7 +2,8 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { ensureWorkflowConfig, resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { ensureWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, type WorkflowTier } from '@/lib/approverResolve';
+import { mayDecideAtCurrentTier, employeeIdOfUser } from '@/lib/approvalScopes';
 import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate, resolveProbationTiers, countProbationExtensions, loadProbationNoticeSettings, PROBATION_RATING_CRITERIA } from '@/lib/probation-workflow';
 import { getEmpModuleRules, probationForType } from '@/lib/employee-module-rules';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
@@ -386,7 +387,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     // the /employees/approval-config page keeps working for other types.
     const pnRules = await getEmpModuleRules(db as any, String((decoded as any).tenantId ?? '') || null).catch(() => null);
     const confirmBy = String(pnRules?.probationNotice?.confirmBy || '').trim();
-    const effTiers: WorkflowTier[] = resolveProbationTiers(confirmBy, wfConfig?.tiers || null);
+    // HRMS_BUG_592 — the approval steps come from the CONFIGURED Probation
+    // Confirmation workflow (ensureWorkflowConfig seeds its first-run chain when
+    // the tenant never configured the type); the retired "Confirmation Done By"
+    // preset never overrides a configured chain (HRMS_BUG_590).
+    const effTiers: WorkflowTier[] = resolveProbationTiers(confirmBy, wfConfig?.tiers || null, { seed: wfConfig ? null : WORKFLOW_SEEDS.probation_confirmation });
 
     // ─── BUG_490 — a review finalized as an EXTENSION (status in_progress,
     // stage completed, employee still on probation) is RE-OPENABLE: once the
@@ -442,8 +447,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       const resolved = await resolveTierApprovers(db as Record<string, any>, currentTierDef, existing.employeeId);
 
       // Permission gate for the current tier
-      let allowed = isMDAdmin || resolved.userIds.includes(String(decoded.userId));
-      if (!allowed && currentTierDef.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole)) allowed = true;
+      // HRMS_BUG_595 — a later-level approver (even an MD / override admin) waits for
+      // the earlier levels; only an explicit member of the current tier acts now.
+      const meAuth = { userId: String(decoded.userId), role: userRole, employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], String(decoded.userId)) };
+      const decision = await mayDecideAtCurrentTier(db as unknown as Parameters<typeof mayDecideAtCurrentTier>[0], meAuth, currentTierDef, resolved.userIds, effTiers, existing.employeeId, tierIdx - 1);
+      let allowed = decision.allowed;
+      if (!allowed && decision.laterLevel && isMDAdmin && !resolved.userIds.length) allowed = true;
+      // Role fallbacks below apply only to people NOT assigned to a later level.
+      if (!allowed && !decision.laterLevel && currentTierDef.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole)) allowed = true;
       // BUG_490 — a reporting-manager tier that resolves to NOBODY (the employee
       // has no reporting manager, or the manager has no user account) must not
       // park the review forever: HR admins act as the fallback audience there.
@@ -617,10 +628,22 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         extensionPeriod: Number(probationData.extensionPeriod) || extensionPeriod,
         actorId: String(decoded.userId), actorRole: userRole, comments, probationData,
         terminateOnReject: actionRule?.employeeStatus === 'terminated',
+      }).catch((finalErr: unknown) => {
+        // HRMS_BUG_591 — rule violations raised by the shared finalizer (e.g. the
+        // confirmation date is required in Manual mode) are validation errors,
+        // not 500s: the HR sees the exact reason and corrects the form.
+        const msg = finalErr instanceof Error ? finalErr.message : String(finalErr);
+        const e = new Error(msg) as Error & { status?: number };
+        e.status = 400;
+        throw e;
       });
       /* Local finalizer status is retained alongside the shared status guard. */
       const newStatus = finalResult.reviewStatus;
       const newDecision = finalResult.decision;
+      // HRMS_BUG_582 — a Terminate recommendation raised a Termination request
+      // (TERM-nnn): the employee status changes only on that request's final approval.
+      const terminationPending = newDecision === 'terminate' && Boolean(finalResult.terminationRequest?.pending);
+      const terminationRequestNo = String(finalResult.terminationRequest?.requestNo || '');
 
       // ─── BUG_491 — persist the evaluation form on the review columns when
       // the decision body carried it (the JSON copy was already written by
@@ -645,7 +668,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       // Task 160: added RAW SQL fallback (same pattern as Task 159) so
       // schema-drift tenant DBs don't silently fail the status update.
       let employeeStatusApplied = false;
-      if (actionRule?.employeeStatus) {
+      if (actionRule?.employeeStatus && !terminationPending) {
         try {
           try {
             await db.employee.update({
@@ -748,7 +771,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
             },
           });
         } else if (newDecision === 'terminate') {
-          if (actionRule?.employeeStatus === 'terminated' && employeeStatusApplied) {
+          if (terminationPending) {
+            // HRMS_BUG_582 — no employee-facing notice while the Termination
+            // request is pending; HR was alerted by the finalizer.
+          } else if (actionRule?.employeeStatus === 'terminated' && employeeStatusApplied) {
             // Workflow 5 — termination email ONLY after the authorized
             // termination action succeeded.
             await dispatchProbationEvent({
@@ -792,7 +818,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
                 tenantId: String((decoded as any).tenantId),
                 userId: hr.id,
                 title: `Probation Decision Finalized — ${empName}`,
-                message: `The probation approval chain has completed for ${empName}.\n\nFinal Decision: ${decisionLabel}\nComments: ${comments || 'No comments'}`,
+                // HRMS_BUG_582 — a Terminate recommendation becomes a pending Termination request
+                message: terminationPending
+                  ? `The probation approval chain has completed for ${empName}.\n\nFinal Decision: Terminate recommendation\nTermination request ${terminationRequestNo} is pending approval — the employee status changes on its final approval.\nComments: ${comments || 'No comments'}`
+                  : `The probation approval chain has completed for ${empName}.\n\nFinal Decision: ${decisionLabel}\nComments: ${comments || 'No comments'}`,
                 type: 'probation',
                 category: 'probation_completed',
                 isRead: false,
@@ -810,6 +839,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         });
       } catch { /* non-critical */ }
 
+      if (terminationPending) {
+        // HRMS_BUG_582 — the finalizer already stored the decision on the review JSON; the outcome notification above is skipped.
+        return NextResponse.json({
+          success: true,
+          message: `Probation review closed with a Terminate recommendation — termination request ${terminationRequestNo} raised and routed through the Termination workflow. The employee status changes on its final approval.`,
+          probation: { id, status: newStatus, decision: newDecision, workflowStage: finalResult.data.workflowStage, terminationRequestNo, terminationPending: true },
+        }, { headers: corsHeaders() });
+      }
       return NextResponse.json({
         success: true,
         message: `Probation review ${action}d at the final approval tier. Employee status updated.`,
@@ -1130,6 +1167,12 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         },
       }).catch(() => null);
     } catch { /* non-critical */ }
+    // HRMS_BUG_591 — a rule violation flagged by the shared finalizer (status 400
+    // attached) is returned to HR as-is; everything else stays a 500.
+    const flagged = (error as { status?: number } | null);
+    if (flagged && flagged.status === 400) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid decision data' }, { status: 400, headers: corsHeaders() });
+    }
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
   }
 }
