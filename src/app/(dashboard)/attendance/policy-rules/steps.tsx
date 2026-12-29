@@ -272,7 +272,18 @@ export function StepApplicability(p: StepProps) {
           )}
         </div>
         {/* change 2: mandatory */}
-        <Field label="Shift" required error={errors.shiftId} helper="Mandatory — applied in rule validation.">
+        <Field
+          label="Shift"
+          required
+          error={errors.shiftId}
+          /* BUG-006: the dropdown lists the company's shifts (Shift Master);
+           * when none exist yet, say so instead of showing a bare "All shifts". */
+          helper={
+            scope.shifts.length <= 1
+              ? 'No shifts found for this company yet — create them in Shift Master (Attendance → Shifts). “All shifts” applies the policy to every shift.'
+              : 'Mandatory — applied in rule validation.'
+          }
+        >
           <SelectInput
             value={draft.scope.shiftId}
             onChange={(v) => set('scope.shiftId', v)}
