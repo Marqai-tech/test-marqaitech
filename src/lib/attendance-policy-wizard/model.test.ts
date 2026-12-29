@@ -255,6 +255,48 @@ test("review summary renders wildcard selections with their All labels", () => {
   );
 });
 
+/* ─── BUG-005: toggle-OFF scope dimensions show "All …" and are not applied ─── */
+test("BUG-005: Grade toggle OFF shows 'All grades' on Review even with a stale value", () => {
+  const d = createDefaultPolicyDraft();
+  d.name = "P";
+  d.effectiveFrom = "2026-12-01";
+  d.document = { name: "policy.pdf", size: 1024 };
+  d.scope.gradeRequired = false;
+  d.scope.gradeCategory = "Worker"; // stale selection from before the toggle went OFF
+  const row = summarizeForReview(d)
+    .find((s) => s.title === "Policy applicability")!
+    .fields.find((f) => f.label === "Grade")!.value;
+  assert.equal(row, "All grades");
+
+  // toggle back ON → the specific grade is shown as applied again
+  d.scope.gradeRequired = true;
+  const rowOn = summarizeForReview(d)
+    .find((s) => s.title === "Policy applicability")!
+    .fields.find((f) => f.label === "Grade")!.value;
+  assert.equal(rowOn, "Worker (applied in rule validation)");
+});
+
+test("BUG-005: save payload forces the wildcard for toggle-OFF scope dimensions", () => {
+  const d = createDefaultPolicyDraft();
+  d.name = "P";
+  d.effectiveFrom = "2026-12-01";
+  d.document = { name: "policy.pdf", size: 1024 };
+  d.scope.gradeRequired = false;
+  d.scope.gradeCategory = "Worker"; // stale — must NOT be applied by the saved policy
+  d.scope.branchRequired = false;
+  d.scope.locationId = "br_stale"; // stale branch with its toggle off
+  const p = buildSavePayload(d);
+  assert.equal(p.scope.gradeCategory, "All grades", "stale grade must not be saved as applied");
+  assert.equal(p.scope.locationId, SCOPE_ALL, "stale branch must not be saved as applied");
+
+  // toggle ON keeps the specific values (no regression)
+  d.scope.gradeRequired = true;
+  d.scope.branchRequired = true;
+  const p2 = buildSavePayload(d);
+  assert.equal(p2.scope.gradeCategory, "Worker");
+  assert.equal(p2.scope.locationId, "br_stale");
+});
+
 test("draftFromSaved normalises legacy empty scope values to the All selections", () => {
   const d = draftFromSaved({
     policyCode: "APR-001",

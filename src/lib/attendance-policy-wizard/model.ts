@@ -579,10 +579,13 @@ export function buildSavePayload(d: PolicyDraft): PolicySavePayload {
     documentSize: d.document ? d.document.size : null,
     scope: {
       companyId: NULL_IF_EMPTY(d.scope.companyId),
-      locationId: NULL_IF_EMPTY(d.scope.locationId),
+      /* BUG-005: a required-toggle-OFF dimension must never be applied —
+       * the resolution engine matches on the stored value, so the payload
+       * forces the wildcard whenever the toggle is off. */
+      locationId: d.scope.branchRequired ? NULL_IF_EMPTY(d.scope.locationId) : SCOPE_ALL,
       employmentType: NULL_IF_EMPTY(d.scope.employmentType),
-      departmentId: NULL_IF_EMPTY(d.scope.departmentId),
-      gradeCategory: NULL_IF_EMPTY(d.scope.gradeCategory),
+      departmentId: d.scope.departmentRequired ? NULL_IF_EMPTY(d.scope.departmentId) : SCOPE_ALL,
+      gradeCategory: d.scope.gradeRequired ? NULL_IF_EMPTY(d.scope.gradeCategory) : "All grades",
       shiftId: NULL_IF_EMPTY(d.scope.shiftId),
       employeeExceptionId: NULL_IF_EMPTY(d.scope.employeeExceptionId),
       branchRequired: d.scope.branchRequired,
@@ -609,8 +612,10 @@ export function summarizeForReview(d: PolicyDraft): ReviewSection[] {
   const scopeAll = (v: string, allLabel: string): string =>
     isScopeWildcard(v) ? allLabel : v;
   const scopeRow = (v: string, required: boolean, allLabel: string): string => {
-    if (isScopeWildcard(v)) return allLabel;
-    return required ? v + " (applied in rule validation)" : v;
+    /* BUG-005: a required-toggle-OFF dimension is disabled — its stored value
+     * is never applied, so the Review shows the All label for it. */
+    if (isScopeWildcard(v) || !required) return allLabel;
+    return v + " (applied in rule validation)";
   };
   return [
     {
