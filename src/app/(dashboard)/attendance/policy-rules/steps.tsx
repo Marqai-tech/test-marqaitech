@@ -50,6 +50,7 @@ function UnitNumberField({
   label,
   required,
   helper,
+  onCommit,
 }: {
   stepProps: StepProps;
   path: string;
@@ -57,6 +58,8 @@ function UnitNumberField({
   label: string;
   required?: boolean;
   helper?: string;
+  /** Overrides the default `set(path, n)` commit (BUG-008 cross-field upkeep). */
+  onCommit?: (n: number) => void;
 }) {
   const { draft, set, errors } = stepProps;
   const minutes = Number(
@@ -70,7 +73,7 @@ function UnitNumberField({
       <NumberInput
         value={value}
         parse={parse}
-        onCommit={(n) => set(path, n)}
+        onCommit={onCommit ?? ((n: number) => set(path, n))}
         error={!!err}
       />
     </Field>
@@ -311,6 +314,25 @@ export function StepGraceLate(p: StepProps) {
   const { draft, set, errors } = p;
   const unit = draft.graceLate.timeUnit;
   const ul = (m: string) => (unit === 'hours' ? m + ' (hours)' : m + ' (minutes)');
+  /* BUG-008: the half-day threshold must stay beyond grace + window — when a
+   * new grace/window value would break that invariant, raise the threshold
+   * with it so any valid window above the grace period (e.g. grace 10,
+   * window 20) is accepted instead of silently blocking the step. */
+  const setGraceOrWindow = (
+    path: 'graceLate.gracePeriodMinutes' | 'graceLate.lateMarkWindowMinutes',
+    n: number
+  ) => {
+    set(path, n);
+    const grace = path === 'graceLate.gracePeriodMinutes' ? n : draft.graceLate.gracePeriodMinutes;
+    const window = path === 'graceLate.lateMarkWindowMinutes' ? n : draft.graceLate.lateMarkWindowMinutes;
+    if (
+      Number.isFinite(grace) &&
+      Number.isFinite(window) &&
+      draft.graceLate.halfDayIfLateBeyondMinutes <= grace + window
+    ) {
+      set('graceLate.halfDayIfLateBeyondMinutes', grace + window + 1);
+    }
+  };
   return (
     <Card
       title="Grace, Late and Early Logs"
@@ -334,6 +356,7 @@ export function StepGraceLate(p: StepProps) {
           unit={unit}
           label={ul('Grace period')}
           required
+          onCommit={(n) => setGraceOrWindow('graceLate.gracePeriodMinutes', n)}
         />
         <UnitNumberField
           stepProps={p}
@@ -341,6 +364,7 @@ export function StepGraceLate(p: StepProps) {
           unit={unit}
           label={ul('Late mark window after start')}
           required
+          onCommit={(n) => setGraceOrWindow('graceLate.lateMarkWindowMinutes', n)}
         />
         <Field
           label="Allowed late count"
