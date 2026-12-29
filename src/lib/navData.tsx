@@ -595,45 +595,22 @@ export const navSections: NavSection[] = [
     ],
   },
 
-  // ─── 8. PREBOARDING MODULE ───
-  // Reports → dashboardTabs
-  {
-    key: 'preboarding',
-    label: 'Preboarding',
-    sectionIcon: FiFileText,
-    sectionColor: C.preboarding,
-    description: 'Offer accepted → invitation → documents → BGV → employee',
-    dashboardTabs: [
-      { label: 'Overview', key: 'overview', icon: <FiGrid className="w-4 h-4" /> },
-      { label: 'Reports', key: 'reports', icon: <FiFileText className="w-4 h-4" />, isNew: true },
-    ],
-    items: [
-      // Simplified 4-step flow — ALL candidates visible in every tab.
-      { label: 'Dashboard', href: '/preboarding', icon: <FiGrid className="w-4 h-4" />, moduleKey: 'onboarding' },
-      { label: 'Send Invitation', href: '/preboarding/invitation', icon: <FiMail className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Review Documents', href: '/preboarding/documents', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding' },
-      { label: 'Initiate BGV', href: '/preboarding/bgv', icon: <FiShield className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
-      { label: 'Create Employee', href: '/preboarding/employee', icon: <FiUserPlus className="w-4 h-4" />, moduleKey: 'onboarding', isNew: true },
+  // ─── 8. PREBOARDING MODULE — REMOVED (2026-12-29 user request).
+  // Preboarding lives INSIDE the Onboarding module (left sidebar
+  // "Preboarding" group, pre-* tabs embedding the /preboarding pages).
+  // The standalone top-level Preboarding module entry is gone; the
+  // /preboarding/* routes stay alive for the embedded tabs + RBAC.
 
-      // ── Settings ──
-      { label: 'Settings', href: '#settings-divider', icon: <FiSettings className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Preboarding Settings', href: '/preboarding/settings', icon: <FiSettings className="w-4 h-4" />, moduleKey: 'onboarding' },
-
-      // ── Reports ──
-      { label: 'Reports', href: '#reports-divider', icon: <FiFileText className="w-3.5 h-3.5" />, moduleKey: 'onboarding', isDivider: true },
-      { label: 'Preboarding Reports', href: '/preboarding/reports', icon: <FiFileText className="w-4 h-4" />, moduleKey: 'onboarding' },
-    ],
-  },
-
-  // ─── 9. ONBOARDING MODULE (the single onboarding module — Admin View:
-  // Dashboard, Start Onboarding, Onboarding List, Documents & BGV, Assets
-  // & IT, Payroll Setup, Task Management, Policy Acknowledgement, Training
-  // & Induction, Manager & Buddy, Follow-up Reviews, Templates, Reports,
-  // Settings) + Employee (New Joiner) portal in one self-contained shell
-  // with its own sidebar & topbar.) ───
+  // ─── 9. ONBOARDING MODULE — renamed "Pre Boarding & Onboarding"
+  // (2026-12-29 user request: one module covering preboarding + onboarding —
+  // Admin View: Dashboard, Start Onboarding, Onboarding List, Documents & BGV,
+  // Assets & IT, Payroll Setup, Task Management, Policy Acknowledgement,
+  // Training & Induction, Manager & Buddy, Follow-up Reviews, Templates,
+  // Reports, Settings) + Employee (New Joiner) portal in one self-contained
+  // shell with its own sidebar & topbar.) ───
   {
     key: 'genspark-onboarding',
-    label: 'Onboarding',
+    label: 'Pre Boarding & Onboarding',
     sectionIcon: FiUserCheck,
     sectionColor: C.onboarding,
     description: 'Full onboarding module — Admin & Employee portal in one shell',
@@ -1198,9 +1175,9 @@ export const MODULE_GROUPS: ModuleGroup[] = [
   },
   {
     groupLabel: 'Talent',
-    groupDescription: 'Onboarding, preboarding, recruitment, vendor mgmt & learning',
+    groupDescription: 'Pre Boarding & Onboarding, recruitment, vendor mgmt & learning',
     groupIcon: FiUserPlus,
-    sections: navSections.filter(s => ['recruitment', 'genspark-onboarding', 'preboarding', 'vendor-management', 'learning'].includes(s.key)),
+    sections: navSections.filter(s => ['recruitment', 'genspark-onboarding', 'vendor-management', 'learning'].includes(s.key)),
   },
   {
     groupLabel: 'Operations',
