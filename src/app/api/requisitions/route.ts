@@ -4,6 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
 import { resolveRequisitionConfig } from '@/lib/recruitment-workflow';
+import { sanitizeExperienceInputServer, experienceValidationError } from '@/lib/experience'; // BUG-REC-003
 import type { PrismaClient } from '@/generated/prisma/client';
 
 function corsHeaders() {
@@ -393,6 +394,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing required field: departmentId' }, { status: 400, headers: corsHeaders() });
     }
 
+    // BUG-REC-003: Experience accepts NUMERIC year values only — the UI
+    // sanitizes as-you-type and shows a validation message; the API now
+    // mirrors that so raw calls can never store letters / special chars.
+    const expValidationError = experienceValidationError(experienceRequired);
+    if (expValidationError) {
+      return NextResponse.json({ error: expValidationError }, { status: 400, headers: corsHeaders() });
+    }
+    const experienceRequiredClean = sanitizeExperienceInputServer(experienceRequired);
+
     // Task 167 fix: resolve companyId + departmentId from names to IDs if needed.
     // The frontend sends user.tenantId as companyId (which is the tenant ID, not
     // a company ID) and the user types department/designation names (not IDs).
@@ -668,7 +678,7 @@ export async function POST(request: Request) {
         numberOfOpenings: numberOfOpenings ?? 1,
         employmentType: employmentType || 'full-time',
         skillsRequired,
-        experienceRequired,
+        experienceRequired: experienceRequiredClean || null,
         qualification,
         salaryBudget,
         projectId,

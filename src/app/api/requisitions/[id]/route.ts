@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { resolveRequisitionConfig, RequisitionWorkflowConfig, RequisitionApprovalTier } from '@/lib/recruitment-workflow';
+import { sanitizeExperienceInputServer, experienceValidationError } from '@/lib/experience'; // BUG-REC-003
 
 function corsHeaders() {
   return {
@@ -573,7 +574,15 @@ export async function PATCH(
     if (numberOfOpenings !== undefined) updateData.numberOfOpenings = numberOfOpenings;
     if (employmentType !== undefined) updateData.employmentType = employmentType;
     if (skillsRequired !== undefined) updateData.skillsRequired = skillsRequired || null;
-    if (experienceRequired !== undefined) updateData.experienceRequired = experienceRequired || null;
+    // BUG-REC-003: Experience accepts NUMERIC year values only — same rules
+    // as the UI (which sanitizes as-you-type) enforced on the API boundary.
+    if (experienceRequired !== undefined) {
+      const expValidationError = experienceValidationError(experienceRequired);
+      if (expValidationError) {
+        return NextResponse.json({ error: expValidationError }, { status: 400, headers: corsHeaders() });
+      }
+      updateData.experienceRequired = sanitizeExperienceInputServer(experienceRequired) || null;
+    }
     if (qualification !== undefined) updateData.qualification = qualification || null;
     if (salaryBudget !== undefined) updateData.salaryBudget = salaryBudget || null;
     if (grade !== undefined) updateData.grade = grade || null;
