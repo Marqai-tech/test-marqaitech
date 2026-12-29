@@ -90,6 +90,13 @@ function fmtIsoDay(iso: string | null | undefined): string {
   return new Date(y, m - 1, d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+/** HRMS_BUG_283 — today as YYYY-MM-DD in the browser's calendar (picker `min`). */
+function todayIsoDate(): string {
+  const now = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
+}
+
 interface ApprovalEntry {
   action?: string;
   actorId?: string;
@@ -525,6 +532,8 @@ export default function ResignationPage() {
     // BUG_265: Block submit until declaration is accepted
     if (!formRecordId) { toast(isEmployeeView ? 'Could not load your employee profile' : 'Please select an employee', 'red'); return; }
     if (!resignDate) { toast('Please enter resignation date', 'red'); return; }
+    // HRMS_BUG_283 — a typed past date is stopped here as well (the API returns 400)
+    if (resignDate < todayIsoDate()) { toast('Resignation date cannot be in the past — pick today or a later date', 'red'); return; }
     if (!reasonCat) { toast('Please select a reason category', 'red'); return; }
     // HRMS_BUG_593 — the main reason (exit survey Q1) mirrors the reason category
     if (!ans[0]) { toast('Please answer the main reason question', 'red'); return; }
@@ -623,7 +632,10 @@ export default function ResignationPage() {
       </Section>
       <Section title="Resignation Details">
         <Grid cols={3}>
-          <Field label="Resignation Date" req><Input type="date" value={resignDate} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setResignDate(e.target.value)} /></Field>
+          <Field label="Resignation Date" req hint="Today or later — past dates are not accepted">
+            {/* HRMS_BUG_283 — past dates are disabled in the picker (the API rejects them with 400 as well) */}
+            <Input type="date" min={todayIsoDate()} value={resignDate} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setResignDate(e.target.value)} />
+          </Field>
           <Field label="Notice Period (days)" hint="As per Probation & Notice policy"><LockedInput value={resignDate ? noticeDaysDisplay : '—'} /></Field>
           <Field label="Last Working Day" hint="Auto-calculated from the configured notice period"><LockedInput value={lwdDisplay} /></Field>
           <Field label="Reason Category" req span={2}>

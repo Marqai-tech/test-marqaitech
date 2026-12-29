@@ -641,6 +641,31 @@ export async function POST(request: Request) {
       );
     }
 
+    // ─── HRMS_BUG_283 — Resignation Date cannot be in the past ───
+    // The date drives the notice period (LWD = resignationDate + notice days),
+    // so a past date would back-date the whole exit. Server-side rule (the
+    // picker also sets min=today): when a date is supplied it must be valid and
+    // >= today (UTC calendar date, the module's date convention). This ADDS a
+    // validation — every existing rule below still applies.
+    if (resignationDate !== undefined && resignationDate !== null && String(resignationDate).trim() !== '') {
+      const rdText = String(resignationDate).trim();
+      const rdParsed = new Date(rdText);
+      const rdDay = /^\d{4}-\d{2}-\d{2}/.test(rdText) ? rdText.slice(0, 10) : (isNaN(rdParsed.getTime()) ? '' : rdParsed.toISOString().slice(0, 10));
+      if (!rdDay) {
+        return NextResponse.json(
+          { error: 'A valid Resignation Date (YYYY-MM-DD) is required.' },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      if (rdDay < todayUtc) {
+        return NextResponse.json(
+          { error: `Resignation Date cannot be in the past (${rdDay}). Pick today or a later date.` },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+    }
+
     // ─── BUG_513 — honest workflow gate (no auto-seed): the resignation
     // approval chain comes from Employees > Approval Config. When it is not
     // configured (or saved as Draft) the request cannot start. The configured
