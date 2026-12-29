@@ -25,17 +25,35 @@ import {
   Section, Timeline, LockedInput, toast, getAuthHeaders, apiUrl, useEmployeeOptions, useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
+// HRMS_BUG_564 / HRMS_BUG_593 — clean resignation reasons from the exit-reason master
+import { splitExitReasons, RESIGNATION_REASONS } from '@/lib/exit-reasons';
 
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
 // BUG_263: Q1 is single-select (multi: false), not multi-select
-const EXIT_Q: Array<{ q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean }> = [
-  { q: 'What is the main reason you are leaving?', type: 'chips', opts: ['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / Family', 'Work-life balance', 'Manager relationship'], multi: false },
+const EXIT_Q: Array<{ q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean; required?: boolean }> = [
+  // HRMS_BUG_593 — the main reason is mandatory (mirrors the Reason category select)
+  { q: 'What is the main reason you are leaving?', type: 'chips', opts: ['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / family', 'Work-life balance', 'Manager relationship'], multi: false, required: true },
   { q: 'How satisfied were you with your role overall?', type: 'scale' },
   { q: 'How would you rate support from your manager?', type: 'scale' },
   { q: 'Would you recommend us as a place to work?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
   { q: 'Would you consider rejoining in future?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
 ];
+
+/**
+ * HRMS_BUG_594 — a personal mobile is prefilled only from a real record
+ * value. Obvious sample / placeholder data (sequential, repeated or too few
+ * digits, 000/999 fills, the classic 98765 43210 test numbers) yields ''.
+ */
+function prefillablePhone(raw: unknown): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return '';
+  if (/^(\d)\1+$/.test(digits)) return '';
+  if (/^(0+|9+)$/.test(digits)) return '';
+  if (/1234567|2345678|3456789|4567890|5678901|6789012|7890123/.test(digits)) return '';
+  if (/98765432|9876543210|98765 43210/.test(digits)) return '';
+  return String(raw ?? '').trim();
+}
 
 function fmtDate(d: string | Date | null | undefined): string {
   if (!d) return '—';
@@ -70,6 +88,8 @@ interface ChecklistItem {
 
 interface MineRow {
   id: string;
+  // HRMS_BUG_565 — readable RES-nnn reference shown on the status card
+  requestNo: string | null;
   employeeName: string;
   employeeCode: string;
   department: string;
@@ -180,7 +200,7 @@ function ExitQuestion({ n, item, val, set }: {
 }) {
   return (
     <div className="q-card">
-      <h5><span>{n}</span>{item.q}</h5>
+      <h5><span>{n}</span>{item.q}{item.required ? <b style={{ color: '#dc2626' }}> *</b> : null}</h5>
       {item.type === 'scale' ? (
         <div className="scale">
           {[1, 2, 3, 4, 5].map((x) => (
@@ -241,12 +261,21 @@ export default function ResignationPage() {
   const [adminResult, setAdminResult] = useState<{ employeeName: string; noticeDays: number; lastWorkingDay: string | null } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { empOptions, employees } = useEmployeeOptions();
-  // WP-D — the "main reason you are leaving" chips come from the exit_reason
-  // master; the hardcoded list stays as the fallback while loading / empty.
-  const { names: exitReasonNames } = useEmployeeMasters('exit_reason');
+  // WP-D / HRMS_BUG_564 / HRMS_BUG_593 — the reason chips AND the Reason
+  // category select come from the exit_reason master, filtered to the VOLUNTARY
+  // (resignation) list: each reason once, no 'Unknown', no involuntary grounds
+  // such as 'Performance'. The canonical list is the fallback while loading.
+  const { items: exitReasonItems } = useEmployeeMasters('exit_reason');
+  const exitLists = useMemo(() => splitExitReasons(exitReasonItems), [exitReasonItems]);
+  const resignationReasons = exitLists.resignation.length ? exitLists.resignation : [...RESIGNATION_REASONS];
   const exitQ = useMemo(() => (
-    exitReasonNames.length ? EXIT_Q.map((q, i) => (i === 0 ? { ...q, opts: exitReasonNames } : q)) : EXIT_Q
-  ), [exitReasonNames]);
+    EXIT_Q.map((q, i) => (i === 0 ? { ...q, opts: resignationReasons } : q))
+  ), [resignationReasons]);
+  // HRMS_BUG_593 — Q1 and the Reason category select stay in step (one answer, two controls)
+  const setAnswer = (k: number, v: string | number | (number | string)[]) => {
+    setAns({ ...ans, [k]: v });
+    if (k === 0 && typeof v === 'string' && v) setReasonCat(v);
+  };
   const { user } = useAuthStore();
   const role = user?.role || 'employee';
   const isAdminView = ADMIN_ROLES.includes(role);
@@ -268,7 +297,10 @@ export default function ResignationPage() {
         .then((d) => {
           setMe((d.employees?.[0] || null) as OwnEmployee | null);
           setPersonalEmail(d.employees?.[0]?.personalEmail || '');
-          setPersonalPhone(d.employees?.[0]?.phone || '');
+          // HRMS_BUG_594 — prefilled from the employee record only when it is a
+          // real number; placeholder / sample values (1234567890, 9876543210,
+          // repeated digits, too short) leave the field empty
+          setPersonalPhone(prefillablePhone(d.employees?.[0]?.phone));
           setMeLoading(false);
         })
         .catch(() => setMeLoading(false));
@@ -283,6 +315,7 @@ export default function ResignationPage() {
       const rows = (data.resignations || []) as Array<Record<string, unknown>>;
       setMine(rows.map((r) => ({
         id: String(r.id || ''),
+        requestNo: (r.requestNo as string | null) || null,
         employeeName: String(r.employeeName || ''),
         employeeCode: String(r.employeeCode || ''),
         department: String(r.department || ''),
@@ -390,7 +423,7 @@ export default function ResignationPage() {
       setSelEmp(found);
       // BUG_253: Pre-fill personal email from the selected employee's profile
       setPersonalEmail(String(found.personalEmail || ''));
-      setPersonalPhone(String(found.phone || ''));
+      setPersonalPhone(prefillablePhone(found.phone));
     }
   };
 
@@ -415,7 +448,9 @@ export default function ResignationPage() {
     const total = exitData.length;
     const reasonMap: Record<string, number> = {};
     exitData.forEach((r) => {
-      const reason = r.reasonCategory || r.detailedReason || 'Unknown';
+      // HRMS_BUG_593 — the reason is mandatory; rows without one are simply not charted (no 'Unknown' bar)
+      const reason = r.reasonCategory || r.detailedReason;
+      if (!reason) return;
       reasonMap[reason] = (reasonMap[reason] || 0) + 1;
     });
     const topReasons = Object.entries(reasonMap).sort((a, b) => b[1] - a[1]).slice(0, 6);
@@ -486,6 +521,8 @@ export default function ResignationPage() {
     if (!formRecordId) { toast(isEmployeeView ? 'Could not load your employee profile' : 'Please select an employee', 'red'); return; }
     if (!resignDate) { toast('Please enter resignation date', 'red'); return; }
     if (!reasonCat) { toast('Please select a reason category', 'red'); return; }
+    // HRMS_BUG_593 — the main reason (exit survey Q1) mirrors the reason category
+    if (!ans[0]) { toast('Please answer the main reason question', 'red'); return; }
     if (!declaration) { toast('Please accept the declaration before submitting', 'red'); return; }
     setSubmitting(true);
     try {
@@ -527,8 +564,10 @@ export default function ResignationPage() {
         // BUG_486: server-computed notice days are authoritative
         const noticeDays = Number(data.resignation?.noticeDays) || preview?.noticeDays || 0;
         const lwd = data.resignation?.lastWorkingDay || data.resignation?.lastWorkingDate || preview?.lastWorkingDay || null;
+        // HRMS_BUG_565 — the readable RES-nnn reference in the confirmation
+        const refNo = String(data.resignation?.requestNo || '');
         if (isEmployeeView) {
-          toast('Resignation submitted · pending manager & HR approval');
+          toast(refNo ? `Resignation ${refNo} submitted · pending manager & HR approval` : 'Resignation submitted · pending manager & HR approval');
           setResignDate('');
           setReasonCat('');
           setDetailedReason('');
@@ -537,7 +576,7 @@ export default function ResignationPage() {
           setPreview(null);
           await loadMine();
         } else {
-          toast('Resignation submitted · pending manager & HR approval');
+          toast(refNo ? `Resignation ${refNo} submitted · pending manager & HR approval` : 'Resignation submitted · pending manager & HR approval');
           setAdminResult({ employeeName: formName, noticeDays, lastWorkingDay: lwd });
         }
       }
@@ -584,9 +623,9 @@ export default function ResignationPage() {
           <Field label="Last Working Day" hint="Auto-calculated from the configured notice period"><LockedInput value={lwdDisplay} /></Field>
           <Field label="Reason Category" req span={2}>
             <div className="sel">
-              <select className="inp" value={reasonCat} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setReasonCat(e.target.value)}>
+              <select className="inp" value={reasonCat} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => { setReasonCat(e.target.value); if (e.target.value) setAns({ ...ans, 0: e.target.value }); }}>
                 <option value="">Select reason</option>
-                {['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / Family', 'Health', 'Other'].map((o) => <option key={o}>{o}</option>)}
+                {resignationReasons.map((o) => <option key={o} value={o}>{o}</option>)}
               </select>
               <Icon name="down" size={14} />
             </div>
@@ -600,7 +639,7 @@ export default function ResignationPage() {
         right={<span className="muted xs"><b style={{ color: '#15803d' }}>{done}</b>/5 answered</span>}>
         <div className="bar" style={{ marginBottom: 14 }}><i style={{ width: `${done / 5 * 100}%`, animation: 'none' }} /></div>
         {exitQ.map((q, k) => (
-          <ExitQuestion key={k} n={k + 1} item={q} val={ans[k]} set={(v) => setAns({ ...ans, [k]: v })} />
+          <ExitQuestion key={k} n={k + 1} item={q} val={ans[k]} set={(v) => setAnswer(k, v)} />
         ))}
       </Section>
       {/* BUG_264: Real file upload with validation */}
@@ -636,7 +675,7 @@ export default function ResignationPage() {
   const renderStatusCard = (row: MineRow, highlight: boolean) => (
     <Card
       key={row.id}
-      title="My Resignation"
+      title={row.requestNo ? `My Resignation · ${row.requestNo}` : 'My Resignation'}
       sub={`${row.employeeName} · ${row.employeeCode}`}
       className={highlight ? '' : 'opacity-80'}
     >

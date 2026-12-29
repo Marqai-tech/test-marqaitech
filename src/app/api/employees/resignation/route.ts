@@ -552,6 +552,9 @@ export async function POST(request: Request) {
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // HRMS_BUG_563 — the caller's role decides self-service scope vs. HR filing
+    // for another employee (same RESIGNATION_ADMIN_ROLES list the GET uses).
+    const role = String(decoded.role ?? '');
 
     const body = await request.json();
     const lifecycle = await loadEmployeeSetting(db as Record<string, any>, request, 'employee_resignation_config', {
@@ -563,7 +566,32 @@ export async function POST(request: Request) {
     // no unactivated employee record).
     const essGatePost = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], String(decoded.userId || ''), String(decoded.role || ''));
     if (!essGatePost.ok) return NextResponse.json(essGatePost.body, { status: essGatePost.status, headers: corsHeaders() });
+    // HRMS_BUG_563 — self-service scope: an employee (any non-privileged role)
+    // files for THEIR OWN record by default — the body employeeId is replaced
+    // with the caller's own id whenever it is absent or already equals it, so a
+    // plain employee can never land a request on someone else. A non-privileged
+    // role that names ANOTHER employee (e.g. a manager) keeps the previous
+    // behaviour: the module "Create" matrix cell below decides.
+    const isSelfServiceCaller = !RESIGNATION_ADMIN_ROLES.includes(role);
+    let ownEmployeeId: string | null = null;
+    try {
+      const ownRows = await db.$queryRawUnsafe(
+        `SELECT id FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
+        decoded.userId,
+      ) as Array<{ id: string }>;
+      ownEmployeeId = ownRows?.[0]?.id || null;
+    } catch { /* ignore lookup errors */ }
     let { employeeId, lastWorkingDate } = body;
+    const namesOwnRecord = Boolean(ownEmployeeId && employeeId && String(ownEmployeeId) === String(employeeId));
+    if (isSelfServiceCaller && (!employeeId || namesOwnRecord)) {
+      if (!ownEmployeeId) {
+        return NextResponse.json(
+          { error: 'No employee record is linked to your account. Please contact HR before submitting a resignation.' },
+          { status: 403, headers: corsHeaders() }
+        );
+      }
+      employeeId = ownEmployeeId;
+    }
     const {
       employeeName,
       employeeCode,
@@ -580,17 +608,7 @@ export async function POST(request: Request) {
 
     // If employeeId is missing, try to look it up from the JWT userId
     if (!employeeId) {
-      try {
-        const empRows = await db.$queryRawUnsafe(
-          `SELECT id FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
-          decoded.userId,
-        ) as any[];
-        if (empRows?.[0]?.id) {
-          employeeId = empRows[0].id;
-        }
-      } catch {
-        // ignore lookup errors
-      }
+      employeeId = ownEmployeeId || '';
     }
 
     if (!employeeId) {
@@ -628,17 +646,13 @@ export async function POST(request: Request) {
       const resTenantId = String((decoded as { tenantId?: string }).tenantId ?? '');
       if (resTenantId) {
         resRules = await getEmpModuleRules(db as unknown as EmpRulesDb, resTenantId);
-        // BUG_484 — applying for one's OWN resignation is self-service ("My
-        // Resignation"); it must not depend on the HR "Create Resignation"
-        // matrix cell, which governs creating exits for other employees.
-        let ownId: string | null = null;
-        if (decoded.userId) {
-          try {
-            const ownRows = await db.$queryRawUnsafe(`SELECT id FROM "Employee" WHERE "userId" = $1 LIMIT 1`, decoded.userId) as Array<{ id: string }>;
-            ownId = ownRows?.[0]?.id || null;
-          } catch { /* ignore */ }
-        }
-        const isOwnRecord = Boolean(ownId && employeeId && String(ownId) === String(employeeId));
+        // BUG_484 / HRMS_BUG_563 — applying for one's OWN resignation is
+        // self-service ("My Resignation"); it must not depend on the HR "Create
+        // Resignation" matrix cell, which governs creating exits for other
+        // employees. The own record was resolved above (ownEmployeeId) and is
+        // forced onto the body for self-service callers naming no other
+        // employee, so the comparison is independent of what the client sent.
+        const isOwnRecord = Boolean(ownEmployeeId && employeeId && String(ownEmployeeId) === String(employeeId));
         const resDeny = isOwnRecord ? null : empDenyReason(resRules, String(decoded.role ?? ''), 'Resignation / Exit', 'Create');
         if (resDeny) return NextResponse.json({ error: resDeny }, { status: 403, headers: corsHeaders() });
       }
@@ -651,10 +665,24 @@ export async function POST(request: Request) {
       where: { id: employeeId },
       select: {
         employeeType: true, employeeStatus: true, isManagement: true, noticePeriodDays: true, dateOfJoining: true,
-        employeeId: true, firstName: true, lastName: true,
+        employeeId: true, firstName: true, lastName: true, status: true, lifecycleStatus: true,
         department: { select: { name: true } }, designation: { select: { title: true } },
       },
     }).catch(() => null);
+    // HRMS_BUG_563 — the resignation must target an existing, not-yet-separated
+    // employee record: an unknown id or an already terminated / resigned /
+    // relieved employee (or an exited lifecycle) can never start a new request.
+    if (!resEmp) {
+      return NextResponse.json({ error: 'Employee not found.' }, { status: 404, headers: corsHeaders() });
+    }
+    const resEmpSeparated = ['terminated', 'resigned', 'inactive', 'relieved'].includes(String(resEmp.status || '').toLowerCase())
+      || String(resEmp.lifecycleStatus || '').toLowerCase() === 'exited';
+    if (resEmpSeparated) {
+      return NextResponse.json(
+        { error: 'This employee record is already separated — a resignation request cannot be started.' },
+        { status: 409, headers: corsHeaders() }
+      );
+    }
     // BUG_540 — the client (self-service "My Resignation") does not send the
     // employee's name / code / department / designation; snapshot them from the
     // employee record so the row is never anonymous in the tracker.
@@ -711,6 +739,24 @@ export async function POST(request: Request) {
     const cleanWaiverReason = sanitizeMultiLineText(waiverReason, 2000);
     const cleanHandoverPlan = sanitizeMultiLineText(handoverPlan, 5000);
     const cleanPendingTasks = sanitizeMultiLineText(pendingTasks, 5000);
+
+    // HRMS_BUG_593 — the resignation reason is mandatory and must come from the
+    // Voluntary list of the exit-reason master: 'Unknown' and involuntary
+    // grounds (e.g. 'Performance') are rejected server-side, legacy spellings
+    // are mapped onto the master's exact name. Master read is tenant-scoped.
+    let finalReasonCategory = String(reasonCategory || '').trim();
+    try {
+      const { validateExitReason, matchExitReason } = await import('@/lib/exit-reasons');
+      const masterItems = await db.employeeMasterItem.findMany({ where: { type: 'exit_reason', status: 'active' }, select: { name: true, code: true, extra: true, status: true }, take: 200 }).catch(() => []) as Array<{ name: string; code: string | null; extra: string | null; status: string | null }>;
+      const denyReason = validateExitReason('resignation', finalReasonCategory, masterItems);
+      if (denyReason) return NextResponse.json({ error: denyReason }, { status: 400, headers: corsHeaders() });
+      finalReasonCategory = matchExitReason(masterItems, finalReasonCategory) || finalReasonCategory;
+    } catch (reasonErr) {
+      console.warn('[Resignation POST] exit-reason validation skipped (non-fatal):', reasonErr);
+      if (!finalReasonCategory || ['unknown', 'n/a', 'none'].includes(finalReasonCategory.toLowerCase())) {
+        return NextResponse.json({ error: 'Please select a reason category.' }, { status: 400, headers: corsHeaders() });
+      }
+    }
 
     // ─── Inline schema-sync for Resignation table ───
     try {
@@ -781,7 +827,7 @@ export async function POST(request: Request) {
         snapDesig,
         resignationDate ? new Date(resignationDate) : null,
         lastWorkingDate ? new Date(lastWorkingDate) : null,
-        reasonCategory || null,
+        finalReasonCategory || null,
         cleanDetailedReason || null,
         Number(computedNoticeDays) || lifecycle.defaultNoticePeriodDays,
         Boolean(isNoticePeriodWaived),
@@ -840,8 +886,8 @@ export async function POST(request: Request) {
           await createNotification({
             tenantId,
             userId: admin.id,
-            title: 'New Resignation Request Submitted',
-            message: `A resignation request has been submitted by ${empName}. Last working date: ${lastWorkingDate || 'TBD'}. Please review and process.`,
+            title: `New Resignation Request ${resignationRequestNo} Submitted`,
+            message: `Resignation request ${resignationRequestNo} has been submitted by ${empName}. Last working date: ${lastWorkingDate || 'TBD'}. Please review and process.`,
             type: 'warning',
             category: 'employee_lifecycle',
             link: '/employees/resignation',
@@ -849,21 +895,24 @@ export async function POST(request: Request) {
         }
 
         // 2. Notify the employee's reporting manager (if linked)
+        // HRMS_BUG_563 — the manager link is Employee.reportingManagerId → the
+        // MANAGER's Employee row → its userId. The old join matched a User id
+        // against the Employee id, so the manager was never notified.
         if (lifecycle.notifyReportingManager) try {
           const mgrRows = await db.$queryRawUnsafe(
-            `SELECT e."reportingManagerId", u."id" AS "managerUserId"
+            `SELECT e."reportingManagerId", mgr."userId" AS "managerUserId"
              FROM "Employee" e
-             LEFT JOIN "User" u ON u."id" = e."reportingManagerId"
+             LEFT JOIN "Employee" mgr ON mgr."id" = e."reportingManagerId"
              WHERE e."id" = $1 AND e."reportingManagerId" IS NOT NULL
              LIMIT 1`,
             employeeId,
-          ) as any[];
+          ) as Array<{ reportingManagerId: string | null; managerUserId: string | null }>;
           if (mgrRows?.[0]?.managerUserId) {
             await createNotification({
               tenantId,
               userId: mgrRows[0].managerUserId,
-              title: 'Resignation Submitted by Direct Report',
-              message: `${empName} has submitted a resignation request. Please review and provide feedback to HR.`,
+              title: `Resignation ${resignationRequestNo} submitted by direct report`,
+              message: `${empName} has submitted a resignation request (${resignationRequestNo}). Please review and provide feedback to HR.`,
               type: 'warning',
               category: 'employee_lifecycle',
               link: '/employees/resignation',
@@ -877,10 +926,11 @@ export async function POST(request: Request) {
         const { dispatchNotification, resolveRoleRecipients } = await import('@/lib/notification-center');
         const recipients: Array<{ userId: string }> = [];
         try {
+          // HRMS_BUG_563 — manager Employee row → userId (see the join note above)
           const mgrRows2 = await db.$queryRawUnsafe(
-            `SELECT u."id" AS "managerUserId" FROM "Employee" e LEFT JOIN "User" u ON u."id" = e."reportingManagerId" WHERE e."id" = $1 AND e."reportingManagerId" IS NOT NULL LIMIT 1`,
+            `SELECT mgr."userId" AS "managerUserId" FROM "Employee" e LEFT JOIN "Employee" mgr ON mgr."id" = e."reportingManagerId" WHERE e."id" = $1 AND e."reportingManagerId" IS NOT NULL AND mgr."userId" IS NOT NULL LIMIT 1`,
             employeeId,
-          ) as any[];
+          ) as Array<{ managerUserId: string | null }>;
           if (mgrRows2?.[0]?.managerUserId) recipients.push({ userId: mgrRows2[0].managerUserId });
         } catch { /* best-effort */ }
         const hrIds = await resolveRoleRecipients(db, ['hr_admin', 'admin', 'company_hr_admin', 'tenant_admin', 'ceo'], 10);
@@ -893,11 +943,12 @@ export async function POST(request: Request) {
             recipients,
             vars: {
               Employee_Name: empName,
-              Resignation_Date: new Date().toLocaleDateString('en-IN'),
+              Resignation_Date: resignationDate ? new Date(resignationDate).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN'),
               Proposed_LWD: lastWorkingDate ? new Date(lastWorkingDate).toLocaleDateString('en-IN') : 'TBD',
-              Reason: reasonCategory || '—',
+              Reason: finalReasonCategory || '—',
+              Request_No: resignationRequestNo,
             },
-            entity: { type: 'resignation', id: employeeId, link: '/employees/resignation' },
+            entity: { type: 'resignation', id: resignationId, link: '/employees/resignation' },
             origin: request.headers.get('origin') || undefined,
           });
         }
@@ -926,7 +977,7 @@ export async function POST(request: Request) {
           tenantId,
           userId: submittedById,
           title: 'Resignation Request Submitted',
-          message: `Your resignation request has been submitted successfully. Status: Pending. Last working date: ${lastWorkingDate || 'TBD'}. HR/Admin and your reporting manager have been notified. You will receive an update when a decision is made.`,
+          message: `Your resignation request ${resignationRequestNo} has been submitted successfully. Status: Pending. Last working date: ${lastWorkingDate || 'TBD'}. HR/Admin and your reporting manager have been notified. You will receive an update when a decision is made.`,
           type: 'info',
           category: 'employee_lifecycle',
           link: '/employees/resignation',
@@ -940,6 +991,8 @@ export async function POST(request: Request) {
         message: 'Resignation submitted successfully. HR/Admin and your reporting manager have been notified.',
         resignation: {
           id: resignationId,
+          // BUG_310 / HRMS_BUG_565 — readable RES-nnn for the client confirmation
+          requestNo: resignationRequestNo,
           employeeId,
           employeeName: snapName || '',
           employeeCode: snapCode || '',
@@ -949,7 +1002,7 @@ export async function POST(request: Request) {
           noticeDays: Number(computedNoticeDays) || lifecycle.defaultNoticePeriodDays,
           buyoutAllowed,
           earlyReleaseAllowed,
-          reasonCategory,
+          reasonCategory: finalReasonCategory,
           detailedReason,
           status: 'pending',
           createdAt: new Date().toISOString(),

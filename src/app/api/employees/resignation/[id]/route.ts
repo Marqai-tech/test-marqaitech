@@ -157,10 +157,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const decisionDate = new Date();
 
     // ─── 'cancel' — employee self-withdrawal (identity gate first, as before) ───
+    // HRMS_BUG_563 — scope is the caller's OWN request: the linked Employee row
+    // of the resignation must belong to the acting user (token userId, also
+    // via the legacy-token fallback when getAuthInfo returned nothing).
     if (action === 'cancel') {
+      const actorUserId = String(auth?.userId || decodedFallbackUserId || '');
       const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
-      if (!empRows[0] || empRows[0].userId !== auth?.userId) {
-        return NextResponse.json({ error: 'You can only cancel your own resignation request.' }, { status: 403 });
+      if (!empRows[0] || !actorUserId || empRows[0].userId !== actorUserId) {
+        return NextResponse.json({ error: 'You can only withdraw your own resignation request.' }, { status: 403 });
       }
     }
 
