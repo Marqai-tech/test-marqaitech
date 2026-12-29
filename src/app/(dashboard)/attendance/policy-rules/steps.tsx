@@ -10,6 +10,7 @@ import {
   OPTION_SETS,
   minutesToHoursDisplay,
   hoursInputToMinutes,
+  nextVersion,
   summarizeForReview,
   type PolicyDraft,
 } from '@/lib/attendance-policy-wizard/model';
@@ -86,6 +87,17 @@ export function StepPolicyInfo(p: StepProps) {
   const enteredCode = draft.policyCode.trim().toLowerCase();
   const codeTaken =
     enteredCode !== '' && savedPolicies.some((s) => s.policyCode.trim().toLowerCase() === enteredCode);
+  /* BUG-002: the version is auto-assigned — the newest saved row for the
+   * entered code bumps to its next version, a new code starts at v1. The
+   * field itself is read-only; the server still guards the final value. */
+  const onCodeChange = (v: string) => {
+    set('policyCode', v);
+    const code = v.trim().toLowerCase();
+    const latest = code === ''
+      ? null
+      : savedPolicies.find((s) => s.policyCode.trim().toLowerCase() === code)?.version ?? null;
+    set('version', nextVersion(latest));
+  };
   return (
     <Card
       title="Policy information"
@@ -99,13 +111,13 @@ export function StepPolicyInfo(p: StepProps) {
         >
           <TextInput
             value={draft.policyCode}
-            onChange={(v) => set('policyCode', v)}
+            onChange={onCodeChange}
             placeholder="APR-001"
             error={codeTaken}
           />
         </Field>
-        <Field label="Version" helper="Bumped automatically when this version already exists.">
-          <TextInput value={draft.version} onChange={(v) => set('version', v)} placeholder="v1" />
+        <Field label="Version" helper="Assigned automatically — each save of the same code creates the next version.">
+          <TextInput value={draft.version} onChange={() => {}} placeholder="v1" disabled />
         </Field>
         <Field label="Policy name" required error={errors.name}>
           <TextInput
