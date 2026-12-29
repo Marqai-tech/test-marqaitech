@@ -192,10 +192,18 @@ export async function generateOnboardingChecklist(db: Db, input: ChecklistInput)
       if (!title) continue;
       const version = String(pol?.version || '').trim();
       try {
-        const policyRows = await db.$queryRawUnsafe(
+        // Exact title match first, then a substring fallback (a package may say
+        // "Code of Conduct" while the catalog holds "Workplace Code of Conduct").
+        let policyRows = await db.$queryRawUnsafe(
           `SELECT "id", "title", "version" FROM "Policy" WHERE LOWER("title") = LOWER($1) AND LOWER("status") IN ('active','published') ORDER BY "updatedAt" DESC LIMIT 1`,
           title,
         ).catch(() => []) as any[];
+        if (!policyRows.length) {
+          policyRows = await db.$queryRawUnsafe(
+            `SELECT "id", "title", "version" FROM "Policy" WHERE "title" ILIKE ('%' || $1 || '%') AND LOWER("status") IN ('active','published') ORDER BY "updatedAt" DESC LIMIT 1`,
+            title,
+          ).catch(() => []) as any[];
+        }
         const policy = policyRows[0];
         const label = version ? `${title} policy ${version}` : `${title} policy`;
         const created = addTask({
