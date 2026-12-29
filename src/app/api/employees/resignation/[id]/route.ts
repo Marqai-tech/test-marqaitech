@@ -33,6 +33,7 @@ import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { createNotification } from '@/lib/notifications';
 import { writeAuditLog, transitionLifecycle } from '@/lib/employee-lifecycle';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { mayDecideAtCurrentTier, employeeIdOfUser } from '@/lib/approvalScopes';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import { loadEmployeeSetting } from '@/lib/employee-config';
@@ -636,9 +637,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       tierApproverIds = resolved.userIds || [];
       tierLabel = resolved.label || tierLabel;
     } catch { /* role fallback below */ }
-    const isOverrideAudience = auth ? ['super_admin', 'tenant_admin', 'ceo'].includes(auth.role) : false;
-    if (!isOverrideAudience && !tierApproverIds.includes(actorId)) {
-      return NextResponse.json({ error: `This resignation is awaiting approval from: ${tierLabel}. You are not an approver at this stage.` }, { status: 403 });
+    // HRMS_BUG_595 — sequential chain: a later-level approver (even an override admin,
+    // e.g. Tenant Admin at L2 while HR Admin is L1) waits for the earlier level;
+    // only an explicit member of the current tier may decide now.
+    const meAuth = { userId: actorId, role: String(auth?.role || ''), employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], actorId) };
+    const decision = await mayDecideAtCurrentTier(db as unknown as Parameters<typeof mayDecideAtCurrentTier>[0], meAuth, currentTier as WorkflowTier, tierApproverIds, tiers as WorkflowTier[], resignation.employeeId, currentTierIndex);
+    if (!decision.allowed) {
+      return NextResponse.json({ error: `This resignation is awaiting approval from: ${tierLabel}. You are not an approver at this stage.`, laterLevel: decision.laterLevel || undefined }, { status: 403 });
     }
 
     // ─── Reject ───

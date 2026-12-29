@@ -18,6 +18,7 @@
  * visibility and can always decide (matches the probation engine's isMDAdmin).
  */
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import type { ApprovalStepInfo } from '@/lib/approvalEngine';
 
 export interface ApprovalWorkflowMeta {
   type: string;
@@ -60,6 +61,10 @@ interface DbLike {
   };
   employee: {
     findFirst: (args: Record<string, unknown>) => Promise<{ id: string } | null>;
+  };
+  /** HRMS_BUG_595 — explicit-member check of a resolved tier audience. */
+  user?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<{ id: string }>>;
   };
 }
 
@@ -156,6 +161,167 @@ export interface LifecycleDecisionGate {
   totalTiers: number;
   label: string;
   tiers: WorkflowTier[];
+  /** HRMS_BUG_595 — 0-based index of a LATER tier this user is explicitly assigned to (-1 = none). */
+  laterTierIndex: number;
+}
+
+/**
+ * HRMS_BUG_595 — roles that count as EXPLICIT members of a role-based tier.
+ * resolveTierApprovers() widens an hr_admin tier to every admin / hr_admin /
+ * company_hr_admin / tenant_admin / ceo account (so HR alerts reach everyone);
+ * explicit membership ignores that widening — an hr_admin tier counts only
+ * for the HR roles, a tenant_admin / ceo tier only for those roles, finance
+ * for the finance roles. reporting_manager / specific_* tiers are exact.
+ */
+export function explicitTierRoles(approverType: string | null | undefined): string[] {
+  switch (approverType) {
+    case 'hr_admin':
+    case 'hr_head':
+      return ['admin', 'hr_admin', 'company_hr_admin'];
+    case 'tenant_admin':
+    case 'ceo':
+      return OVERRIDE_ROLES;
+    case 'finance':
+      return FINANCE_TIER_ROLES;
+    default:
+      return [];
+  }
+}
+
+/**
+ * HRMS_BUG_595 — is the user an EXPLICIT member of this tier's audience? A
+ * Tenant Admin configured as the LATER level is not an approver of the current
+ * HR level even though the widened audience lists them.
+ * `resolvedUserIds` (optional) lets callers that only know a resolved audience
+ * (engine steps) settle the exact-identity tiers.
+ */
+export async function explicitTierMembership(
+  db: DbLike,
+  auth: { userId: string; role: string; employeeId?: string | null },
+  tier: WorkflowTier | null | undefined,
+  employeeId: string | null | undefined,
+  resolvedUserIds?: string[],
+): Promise<boolean> {
+  if (!tier || !tier.approverType) return false;
+  switch (tier.approverType) {
+    case 'reporting_manager': {
+      if (!auth.employeeId || !employeeId) return false;
+      try {
+        const emp = await db.employee.findFirst({ where: { id: employeeId }, select: { id: true, reportingManagerId: true } }) as unknown as { id: string; reportingManagerId?: string | null } | null;
+        return !!emp?.reportingManagerId && emp.reportingManagerId === auth.employeeId;
+      } catch { return false; }
+    }
+    case 'specific_user':
+      if (tier.approverUserId) return tier.approverUserId === auth.userId;
+      return !!resolvedUserIds?.includes(auth.userId);
+    case 'specific_employee':
+      if (tier.employeeId) return !!auth.employeeId && tier.employeeId === auth.employeeId;
+      return !!resolvedUserIds?.includes(auth.userId);
+    default:
+      return explicitTierRoles(tier.approverType).includes(auth.role);
+  }
+}
+
+/**
+ * HRMS_BUG_595 — 0-based index of the first tier AFTER the current one that the
+ * user is explicitly assigned to (-1 when none). A later-level approver must wait
+ * for the earlier levels even when their role is in the override audience.
+ */
+export async function laterExplicitTierIndex(
+  db: Parameters<typeof explicitTierMembership>[0],
+  auth: { userId: string; role: string; employeeId?: string | null },
+  tiers: WorkflowTier[] | null | undefined,
+  employeeId: string | null | undefined,
+  currentIndex0: number,
+): Promise<number> {
+  if (!tiers || !tiers.length) return -1;
+  const from = Math.max(0, currentIndex0 + 1);
+  for (let i = from; i < tiers.length; i++) {
+    if (await explicitTierMembership(db, auth, tiers[i], employeeId)) return i;
+  }
+  return -1;
+}
+
+/** The signed-in user's own Employee id (for reporting-manager / specific-employee tiers). */
+export async function employeeIdOfUser(db: DbLike, userId: string): Promise<string | null> {
+  try {
+    const emp = await db.employee.findFirst({ where: { userId }, select: { id: true } });
+    return emp?.id || null;
+  } catch { return null; }
+}
+
+/**
+ * HRMS_BUG_595 — does the RESOLVED (widened) audience of a tier contain at
+ * least one user who is an EXPLICIT member of it? When nobody is, the level
+ * would dead-end and the override fallback must stay open to admins.
+ */
+export async function tierHasExplicitMember(
+  db: DbLike,
+  tier: WorkflowTier | null | undefined,
+  resolvedUserIds: string[],
+): Promise<boolean> {
+  if (!tier || !tier.approverType || !resolvedUserIds.length) return false;
+  const roles = explicitTierRoles(tier.approverType);
+  if (!roles.length) return true; // reporting_manager / specific tiers resolve to exactly the assigned people
+  try {
+    const users = await db.user?.findMany({ where: { id: { in: resolvedUserIds.slice(0, 200) }, role: { in: roles } }, select: { id: true } });
+    return users ? users.length > 0 : true;
+  } catch { return true; }
+}
+
+export interface CurrentTierDecision {
+  allowed: boolean;
+  /** HRMS_BUG_595 — 1-based LATER level the user is assigned to, when they must wait. */
+  laterLevel: number | null;
+}
+
+/**
+ * HRMS_BUG_595 — may the signed-in user decide NOW at the current tier?
+ *   • an explicit member of the current tier: yes;
+ *   • a user explicitly assigned to a LATER level: no — waits for the earlier
+ *     levels (returned as laterLevel), even for the override audience, UNLESS
+ *     nobody explicit is assigned to the current level (dead-end guard);
+ *   • otherwise the resolved audience / the override audience decide as before.
+ */
+export async function mayDecideAtCurrentTier(
+  db: DbLike,
+  auth: { userId: string; role: string; employeeId?: string | null },
+  tier: WorkflowTier | null | undefined,
+  resolvedUserIds: string[],
+  tiers: WorkflowTier[] | null | undefined,
+  employeeId: string | null | undefined,
+  currentIndex0: number,
+): Promise<CurrentTierDecision> {
+  if (await explicitTierMembership(db, auth, tier, employeeId, resolvedUserIds)) return { allowed: true, laterLevel: null };
+  const override = OVERRIDE_ROLES.includes(auth.role);
+  const inAudience = resolvedUserIds.includes(auth.userId);
+  const laterIdx = await laterExplicitTierIndex(db, auth, tiers, employeeId, currentIndex0);
+  if (laterIdx >= 0) {
+    const deadEnd = !(await tierHasExplicitMember(db, tier, resolvedUserIds));
+    if (override && deadEnd) return { allowed: true, laterLevel: laterIdx + 1 };
+    return { allowed: false, laterLevel: laterIdx + 1 };
+  }
+  return { allowed: override || inAudience, laterLevel: null };
+}
+
+/** HRMS_BUG_595 — the tier definition behind a sequential-engine step (approverUserIds is the resolved, possibly widened, audience). */
+export function stepTierOf(s: { approverType: string; approverUserIds: string[] }): WorkflowTier {
+  return { approverType: s.approverType, approverUserId: s.approverType === 'specific_user' ? s.approverUserIds[0] : undefined } as WorkflowTier;
+}
+
+/**
+ * HRMS_BUG_595 — may the user decide the CURRENT engine step now? Applied after
+ * the member / proxy / override check: a later-level approver (a member only
+ * through the widened audience, or an override admin) waits for the earlier levels.
+ */
+export async function mayDecideEngineStep(
+  db: DbLike,
+  auth: { userId: string; role: string; employeeId?: string | null },
+  req: { steps: ApprovalStepInfo[]; currentLevel: number; requesterEmployeeId: string | null },
+): Promise<CurrentTierDecision> {
+  const cur = req.steps.find((s) => s.levelNo === req.currentLevel);
+  if (!cur) return { allowed: true, laterLevel: null };
+  return mayDecideAtCurrentTier(db, auth, stepTierOf(cur), cur.approverUserIds, req.steps.map(stepTierOf), req.requesterEmployeeId, req.currentLevel - 1);
 }
 
 /**
@@ -163,6 +329,13 @@ export interface LifecycleDecisionGate {
  * `priorApprovals` = number of already-recorded tier approvals on the record
  * (approvalHistory entries). When a workflow config exists ONLY the resolved
  * approver of the current tier (or the override audience) may act.
+ *
+ * HRMS_BUG_595 — sequential chains stay honest for the override audience too: a
+ * super_admin / tenant_admin / ceo who is EXPLICITLY assigned to a LATER level
+ * (tenant_admin / ceo / specific tier) must wait for the earlier levels; the
+ * override stays available only for admins who are not part of the chain at all
+ * (and for an unresolvable current tier), so a request is actionable only by the
+ * CURRENT level's approver (see mayDecideAtCurrentTier).
  */
 export async function gateLifecycleDecision(
   db: DbLike,
@@ -173,7 +346,7 @@ export async function gateLifecycleDecision(
 ): Promise<LifecycleDecisionGate> {
   const tiers = await loadActiveWorkflowTiers(db, auth.tenantId, workflowType);
   if (!tiers || !tiers.length) {
-    return { configured: false, allowed: true, tierIndex: 1, totalTiers: 0, label: '', tiers: [] };
+    return { configured: false, allowed: true, tierIndex: 1, totalTiers: 0, label: '', tiers: [], laterTierIndex: -1 };
   }
   const idx = Math.min(Math.max(priorApprovals, 0), tiers.length - 1);
   const tier = tiers[idx];
@@ -184,6 +357,12 @@ export async function gateLifecycleDecision(
     label = resolved.label;
     userIds = resolved.userIds;
   } catch { /* treat as unresolvable */ }
-  const allowed = OVERRIDE_ROLES.includes(auth.role) || userIds.includes(auth.userId);
-  return { configured: true, allowed, tierIndex: idx + 1, totalTiers: tiers.length, label, tiers };
+  // An UNRESOLVABLE current tier (e.g. reporting manager with no manager / no
+  // login) keeps the override fallback so the request never dead-ends.
+  if (OVERRIDE_ROLES.includes(auth.role) && userIds.length === 0) {
+    return { configured: true, allowed: true, tierIndex: idx + 1, totalTiers: tiers.length, label, tiers, laterTierIndex: -1 };
+  }
+  const me = { userId: auth.userId, role: auth.role, employeeId: await employeeIdOfUser(db, auth.userId) };
+  const decision = await mayDecideAtCurrentTier(db, me, tier, userIds, tiers, employeeId, idx);
+  return { configured: true, allowed: decision.allowed, tierIndex: idx + 1, totalTiers: tiers.length, label, tiers, laterTierIndex: decision.laterLevel ? decision.laterLevel - 1 : -1 };
 }

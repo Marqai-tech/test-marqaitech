@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, type WorkflowTier } from '@/lib/approverResolve';
+import { mayDecideAtCurrentTier, employeeIdOfUser } from '@/lib/approvalScopes';
 import { applyFinalProbationDecision, appendProbationHistory, cleanProbationComment, parseProbationData, sanitizeProbationRatings, averageProbationRating, validateEffectiveDate, resolveProbationTiers, countProbationExtensions, loadProbationNoticeSettings, PROBATION_RATING_CRITERIA } from '@/lib/probation-workflow';
 import { getEmpModuleRules, probationForType } from '@/lib/employee-module-rules';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
@@ -446,8 +447,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       const resolved = await resolveTierApprovers(db as Record<string, any>, currentTierDef, existing.employeeId);
 
       // Permission gate for the current tier
-      let allowed = isMDAdmin || resolved.userIds.includes(String(decoded.userId));
-      if (!allowed && currentTierDef.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole)) allowed = true;
+      // HRMS_BUG_595 — a later-level approver (even an MD / override admin) waits for
+      // the earlier levels; only an explicit member of the current tier acts now.
+      const meAuth = { userId: String(decoded.userId), role: userRole, employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], String(decoded.userId)) };
+      const decision = await mayDecideAtCurrentTier(db as unknown as Parameters<typeof mayDecideAtCurrentTier>[0], meAuth, currentTierDef, resolved.userIds, effTiers, existing.employeeId, tierIdx - 1);
+      let allowed = decision.allowed;
+      if (!allowed && decision.laterLevel && isMDAdmin && !resolved.userIds.length) allowed = true;
+      // Role fallbacks below apply only to people NOT assigned to a later level.
+      if (!allowed && !decision.laterLevel && currentTierDef.approverType === 'hr_admin' && ['admin', 'company_hr_admin', 'hr_admin', 'manager'].includes(userRole)) allowed = true;
       // BUG_490 — a reporting-manager tier that resolves to NOBODY (the employee
       // has no reporting manager, or the manager has no user account) must not
       // park the review forever: HR admins act as the fallback audience there.

@@ -30,7 +30,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
-import { APPROVAL_WORKFLOW_TYPES, loadActiveWorkflowTiers, loadUserApprovalScopes } from '@/lib/approvalScopes';
+import { APPROVAL_WORKFLOW_TYPES, loadActiveWorkflowTiers, loadUserApprovalScopes, explicitTierMembership, laterExplicitTierIndex, mayDecideEngineStep, employeeIdOfUser } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 // BUG_523 — the sequential approval engine feeds the reviewer inbox too.
@@ -162,12 +162,20 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
 /* ─── BUG_523 — level-aware bucketing of the legacy lifecycle queues ────
    Only the CURRENT tier decides whose queue a pending record belongs to. */
 
-type Bucket = 'mine' | 'upcoming' | 'hide';
+type Bucket = 'mine' | 'upcoming' | 'acted' | 'hide';
 
-function bucketFor(opts: { audienceNow: string[]; laterAudiences: string[][]; acted: boolean; override: boolean; alreadyShown: boolean; me: string }): Bucket {
+function bucketFor(opts: {
+  audienceNow: string[]; laterAudiences: string[][]; acted: boolean; override: boolean; alreadyShown: boolean; me: string;
+  /** HRMS_BUG_595 — explicit (not widened-audience) membership of the current tier / of a later tier */
+  explicitNow?: boolean; laterExplicit?: boolean;
+}): Bucket {
   if (opts.alreadyShown) return 'hide'; // engine inbox already lists this request
+  // HRMS_BUG_595 — a later-level approver waits for their level EVEN when the current
+  // hr_admin tier's widened audience (or the override role) would include them;
+  // only an explicit member of the current tier acts now.
+  if (opts.laterExplicit && !opts.explicitNow) return 'upcoming';
   if (opts.audienceNow.includes(opts.me)) return 'mine';
-  if (!opts.override) return opts.acted ? 'hide' : 'upcoming';
+  if (!opts.override) return opts.acted ? 'acted' : 'upcoming';
   // Override admins: a later-level approver waits for their level; pure
   // admins (not in the chain at all) keep the override view of every queue.
   if (opts.laterAudiences.some((a) => a.includes(opts.me))) return 'upcoming';
@@ -271,7 +279,27 @@ export async function GET(req: NextRequest) {
       const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
       (q as any).viaProxyInbox = !!cur && !cur.approverUserIds.includes(me) && cur.proxyUserIds.includes(me);
     }
-    payload.engineRequests = enginePending;
+    /* HRMS_BUG_595 — the engine resolves every step audience with
+       resolveTierApprovers(), which WIDENS an hr_admin level to the tenant_admin /
+       ceo accounts as well. An approver explicitly assigned to a LATER level is
+       therefore listed in the current step's audience: they stay out of the inbox
+       until the chain reaches their level; the request is returned as upcoming
+       (with the level number) instead. */
+    const engineInbox: ApprovalRequestInfo[] = [];
+    const engineUpcoming: ApprovalRequestInfo[] = [];
+    const meAuth = { userId: me, role: auth.role, employeeId: myEmpId };
+    for (const q of enginePending) {
+      const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
+      let laterLevel: number | null = null;
+      if (cur && !(q as any).viaProxyInbox) {
+        const decision = await mayDecideEngineStep(db, meAuth, q);
+        if (!decision.allowed) laterLevel = decision.laterLevel;
+      }
+      (q as any)._bucket = laterLevel ? 'upcoming' : 'mine';
+      if (laterLevel) { (q as any)._laterLevel = laterLevel; engineUpcoming.push(q); } else engineInbox.push(q);
+    }
+    payload.engineRequests = engineInbox;
+    payload.engineUpcoming = engineUpcoming;
 
     // ─── Profile Update requests (approval steps bound at creation) ─────────
     try {
@@ -338,6 +366,17 @@ export async function GET(req: NextRequest) {
       return `(r."status" IN (${doneStatuses}) AND ${historyCol}::text LIKE '%${me}%')`;
     }
 
+    /** HRMS_BUG_595 — current-level bucket for a pending lifecycle record (override / later-level rule). */
+    const lifecycleBucket = async (r: any, tiers: WorkflowTier[], tierIdx: number, acted: boolean): Promise<{ bucket: Bucket; laterLevel: number | null }> => {
+      const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
+      const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+      const meAuth = { userId: me, role: auth.role, employeeId: myEmpId };
+      const laterIdx = await laterExplicitTierIndex(db as unknown as Parameters<typeof laterExplicitTierIndex>[0], meAuth, tiers, r.employeeId, tierIdx);
+      const explicitNow = await explicitTierMembership(db as unknown as Parameters<typeof explicitTierMembership>[0], meAuth, tiers[tierIdx], r.employeeId);
+      const bucket = bucketFor({ audienceNow, laterAudiences: later, acted, override: scopes.override, alreadyShown: false, me, explicitNow, laterExplicit: laterIdx >= 0 });
+      return { bucket, laterLevel: laterIdx >= 0 ? laterIdx + 1 : null };
+    };
+
     /** Attach the readable REQ-nnn number (BUG_527) to legacy rows. */
     async function withRequestNos<T extends { id: string; requestNo?: string | null }>(rows: T[], refTable: string): Promise<T[]> {
       const missing = rows.filter((r) => !r.requestNo).map((r) => String(r.id));
@@ -374,10 +413,11 @@ export async function GET(req: NextRequest) {
           }
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
+          let laterLevel: number | null = null;
           if (pending && tiers.length) {
-            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
-            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
+            // HRMS_BUG_595 — only the CURRENT level's approver gets the record; an
+            // approver who already decided sees it as acted (awaiting the next level).
+            ({ bucket, laterLevel } = await lifecycleBucket(r, tiers, tierIdx, decidedByMe(r.approvalHistory, me)));
           }
           if (bucket === 'hide') continue;
           /* BUG_311 — per-level chain status: recorded approvals + the rejection
@@ -401,6 +441,7 @@ export async function GET(req: NextRequest) {
             // BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
             _bucket: bucket,
+            _laterLevel: laterLevel,
           });
         }
         return await withRequestNos(out, 'termination');
@@ -434,10 +475,11 @@ export async function GET(req: NextRequest) {
           }
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
+          let laterLevel: number | null = null;
           if (pending && tiers.length) {
-            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
-            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
+            // HRMS_BUG_595 — only the CURRENT level's approver gets the record; an
+            // approver who already decided sees it as acted (awaiting the next level).
+            ({ bucket, laterLevel } = await lifecycleBucket(r, tiers, tierIdx, decidedByMe(r.approvalHistory, me)));
           }
           if (bucket === 'hide') continue;
           /* BUG_311 — per-level chain status (waiting / pending / approved / rejected);
@@ -461,6 +503,7 @@ export async function GET(req: NextRequest) {
             // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
             _bucket: bucket,
+            _laterLevel: laterLevel,
           });
         }
         return await withRequestNos(out, 'resignation');
@@ -495,11 +538,15 @@ export async function GET(req: NextRequest) {
             : (parseTiers(r.approvalTiers).length ? parseTiers(r.approvalTiers) : (pending ? await activeTiers(db, auth.tenantId, 'transfer') : []));
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
-          if (pending && tiers.length) {
-            const current = engine?.steps.find((s) => s.levelNo === engine.currentLevel);
+          let laterLevel: number | null = null;
+          if (pending && tiers.length && engine) {
+            const current = engine.steps.find((s) => s.levelNo === engine.currentLevel);
             const audienceNow = current ? current.approverUserIds : await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = engine ? engine.steps.filter((s) => s.levelNo > engine.currentLevel).map((s) => s.approverUserIds) : await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
-            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: !!engine && engineShownRefIds.has(`transfer:${r.id}`), me });
+            const later = engine.steps.filter((s) => s.levelNo > engine.currentLevel).map((s) => s.approverUserIds);
+            bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: engineShownRefIds.has(`transfer:${r.id}`), me });
+          } else if (pending && tiers.length) {
+            // HRMS_BUG_595 — same current-level rule as termination / resignation
+            ({ bucket, laterLevel } = await lifecycleBucket(r, tiers, tierIdx, decidedByMe(r.approvalHistory, me)));
           }
           if (bucket === 'hide') continue;
           const decidedStatuses = engine ? engine.steps.map((s) => s.status === 'waiting' ? '' : s.status) : [];
@@ -514,6 +561,7 @@ export async function GET(req: NextRequest) {
             chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses) : undefined,
             requestNo: engine?.requestNo || r.requestNo || null,
             _bucket: bucket,
+            _laterLevel: laterLevel,
           });
         }
         return await withRequestNos(out, 'transfer');
@@ -587,10 +635,11 @@ export async function GET(req: NextRequest) {
           const idx0 = Math.max(0, Math.min(tierIdx1, Math.max(1, effTiers.length)) - 1);
           const pending = pendingStatuses.includes(String(r.status));
           let bucket: Bucket = 'mine';
+          let laterLevel: number | null = null;
           if (pending && effTiers.length) {
-            const audienceNow = await tierAudience(db, effTiers[Math.min(idx0, effTiers.length - 1)], r.employeeId);
-            const later = await Promise.all(effTiers.slice(idx0 + 1).map((t) => tierAudience(db, t, r.employeeId)));
-            bucket = bucketFor({ audienceNow, laterAudiences: later, acted, override: scopes.override, alreadyShown: false, me });
+            // HRMS_BUG_595 — same current-level rule: a later-level approver (even an
+            // override admin) waits; the earlier level's approver sees it as acted.
+            ({ bucket, laterLevel } = await lifecycleBucket(r, effTiers, Math.min(idx0, effTiers.length - 1), acted));
           }
           if (bucket === 'hide') continue;
           out.push({
@@ -621,6 +670,7 @@ export async function GET(req: NextRequest) {
             updatedAt: r.updatedAt,
             currentTierIndex: Math.min(idx0, Math.max(0, effTiers.length - 1)),
             chain: effTiers.length ? buildChain(effTiers, idx0, tierDecisions.map((d: any) => d?.action || 'approved')) : undefined,
+            _laterLevel: laterLevel,
             requestNo: null as string | null,
             _bucket: bucket,
           });
@@ -745,6 +795,15 @@ export async function POST(req: NextRequest) {
     const override = !isMember && !viaProxy && OVERRIDE_ROLES_DECIDE.includes(auth.role);
     if (!isMember && !viaProxy && !override) {
       return NextResponse.json({ ok: false, error: 'You are not the approver for the current level of this request' }, { status: 403, headers: corsHeaders() });
+    }
+    // HRMS_BUG_595 — sequential chain: a later-level approver (a member only via the
+    // widened hr_admin audience, or an override admin) waits for the earlier levels.
+    if (!viaProxy) {
+      const meAuth = { userId: auth.userId, role: auth.role, employeeId: await employeeIdOfUser(db as unknown as Parameters<typeof employeeIdOfUser>[0], auth.userId) };
+      const gate = await mayDecideEngineStep(db as unknown as Parameters<typeof mayDecideEngineStep>[0], meAuth, reqInfo);
+      if (!gate.allowed) {
+        return NextResponse.json({ ok: false, error: `This request is awaiting approval at level ${reqInfo.currentLevel}; you are assigned to level ${gate.laterLevel}. You are not an approver at this stage.`, laterLevel: gate.laterLevel || undefined }, { status: 403, headers: corsHeaders() });
+      }
     }
 
     const result = await decideApprovalStep(db as any, auth.tenantId, {

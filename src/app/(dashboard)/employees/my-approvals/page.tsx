@@ -165,7 +165,9 @@ export default function MyApprovalsPage() {
           all.push({
             id: r.requestNo || r.id || 'PB-' + Math.random().toString(36).slice(2, 8),
             type: r.status === 'extended' ? 'Probation Extension' : 'Probation Confirmation',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the
+            // request now waits at a later level → Completed tab as In Progress (no action buttons)
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || r.employeeName || '—',
             empId: emp.employeeId || r.employeeCode || '',
             empDesig: emp.designation?.title || r.designation || '—',
@@ -181,6 +183,7 @@ export default function MyApprovalsPage() {
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: (r.status === 'pending' || r.status === 'in_progress') ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
+            bucket: r._bucket,
             raw: r,
             apiType: 'probation',
           });
@@ -190,7 +193,9 @@ export default function MyApprovalsPage() {
           all.push({
             id: r.requestNo || r.id || 'TR-' + Math.random().toString(36).slice(2, 8),
             type: 'Transfer',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the request now
+            // waits at a later level → Completed tab as In Progress (no action buttons); 'upcoming' → Upcoming
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
             empId: r.employeeCode || r.employee?.employeeId || '',
             empDesig: r.newDesignation || r.designation || '—',
@@ -205,6 +210,7 @@ export default function MyApprovalsPage() {
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: r.status === 'pending' ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
+            bucket: r._bucket,
             raw: r,
             apiType: 'transfer',
           });
@@ -214,7 +220,9 @@ export default function MyApprovalsPage() {
           all.push({
             id: r.requestNo || r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
             type: 'Termination',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the request now
+            // waits at a later level → Completed tab as In Progress (no action buttons); 'upcoming' → Upcoming
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
             empId: r.employeeCode || r.employee?.employeeId || '',
             empDesig: r.designation || '—',
@@ -231,6 +239,7 @@ export default function MyApprovalsPage() {
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: r.status === 'pending' ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
+            bucket: r._bucket,
             raw: r,
             apiType: 'termination',
           });
@@ -240,7 +249,9 @@ export default function MyApprovalsPage() {
           all.push({
             id: r.requestNo || r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
             type: 'Resignation',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the request now
+            // waits at a later level → Completed tab as In Progress (no action buttons); 'upcoming' → Upcoming
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
             empId: r.employeeCode || r.employee?.employeeId || '',
             empDesig: r.designation || '—',
@@ -257,6 +268,7 @@ export default function MyApprovalsPage() {
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: (r.status === 'pending' || r.status === 'pending_approval') ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
+            bucket: r._bucket,
             raw: r,
             apiType: 'resignation',
           });
@@ -322,6 +334,38 @@ export default function MyApprovalsPage() {
               approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '', viaProxy: !!s.viaProxy, escalation: s.escalatedToProxyAt ? `moved to proxy · ${fmtDateTime(s.escalatedToProxyAt)}` : '' }],
             })),
             curLevel: 0,
+            bucket: q._bucket,
+            raw: q,
+            apiType: 'engine',
+          });
+        });
+        // HRMS_BUG_595 — engine requests whose current level is NOT mine yet (I am assigned
+        // to a later level) land in Upcoming; the chain reaches my level before they are actionable.
+        (d.engineUpcoming || []).forEach((q: any) => {
+          const label = q.typeLabel || ENGINE_LABELS[q.requestType] || q.requestType;
+          all.push({
+            id: q.requestNo,
+            type: label,
+            status: q.status === 'in_progress' ? 'Pending' : HIST_STATUS[q.status]?.[0] || q.status,
+            empName: q.subject || label,
+            empId: q.subjectSub || '',
+            empDesig: '—',
+            empDept: `Level ${q.currentLevel} of ${q.totalLevels}`,
+            raisedBy: q.requesterName || '—',
+            raisedOn: fmtDate(q.createdAt),
+            summary: [
+              ['Request', q.requestNo],
+              ['Now at', `Level ${q.currentLevel} of ${q.totalLevels}`],
+              ['My level', `Level ${q._laterLevel || '—'}`],
+              ['Type', label],
+            ],
+            reason: (q.meta && (q.meta.reason || q.meta.label)) || '—',
+            stages: (q.steps || []).map((s: any) => ({
+              name: s.approverLabel || 'Approver',
+              approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '' }],
+            })),
+            curLevel: q._laterLevel || 1,
+            bucket: 'upcoming',
             raw: q,
             apiType: 'engine',
           });
@@ -589,7 +633,21 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
           </div>
         )}
         {/* Actions */}
-        {r.status === 'Pending' && (
+        {/* HRMS_BUG_595 — only the CURRENT level's approver gets the buttons: an upcoming
+            row (my level comes later) and a row I already acted on are read-only here */}
+        {r.bucket === 'upcoming' && (
+          <div style={{ marginTop: 12, background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#1e40af', display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Icon name="info" size={14} />
+            <span><b>Upcoming for you</b> — the earlier level must approve first; the request becomes actionable for you once it reaches your level.</span>
+          </div>
+        )}
+        {r.bucket === 'acted' && (
+          <div style={{ marginTop: 12, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#475569', display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Icon name="info" size={14} />
+            <span><b>Decision recorded</b> — you already acted on this request; it now awaits approval from the next level.</span>
+          </div>
+        )}
+        {r.status === 'Pending' && r.bucket !== 'upcoming' && (
           <div style={{ marginTop: 16 }}>
             {!mode ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -628,11 +686,19 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
       </Card>
       {/* Approval chain */}
       <Card title="Approval chain" sub={`${r.stages.length} level${r.stages.length !== 1 ? 's' : ''}`}>
-        <Timeline items={r.stages.map((s: any, i: number) => ({
-          t: `Level ${i + 1}: ${s.name}`,
-          s: s.approvers.map((a: any) => `${a.name} · ${a.status}${a.viaProxy ? ' (via proxy)' : ''}${a.escalation ? ` — ${a.escalation}` : ''}`).join(', '),
-          state: s.approvers.some((a: any) => a.status === 'pending') ? (i === r.curLevel ? 'cur' : '') : (s.approvers.every((a: any) => a.status === 'approved') ? 'done' : ''),
-        }))} />
+        {/* HRMS_BUG_595 — the CURRENT level is the first stage still awaiting a decision
+            (curLevel is only the Upcoming-tab bucket flag), so an acted-on request shows
+            the NEXT level as current and an upcoming one shows the earlier level */}
+        {(() => {
+          const curIdx = r.stages.findIndex((s: any) => s.approvers.some((a: any) => a.status === 'pending'));
+          return (
+            <Timeline items={r.stages.map((s: any, i: number) => ({
+              t: `Level ${i + 1}: ${s.name}`,
+              s: s.approvers.map((a: any) => `${a.name} · ${a.status}${a.viaProxy ? ' (via proxy)' : ''}${a.escalation ? ` — ${a.escalation}` : ''}`).join(', '),
+              state: s.approvers.some((a: any) => a.status === 'pending') ? (i === curIdx ? 'cur' : '') : (s.approvers.every((a: any) => a.status === 'approved') ? 'done' : ''),
+            }))} />
+          );
+        })()}
       </Card>
     </div>
   );
