@@ -48,6 +48,30 @@ export interface SectionValidationContext {
 }
 
 // ─── Documents step — upload slots (BUG_459/460/429) ──────────────────────
+
+/** HRMS_BUG_294 — identity document types offered by the identity slot's selector (Document.type values). */
+export const IDENTITY_DOCUMENT_TYPES: Array<{ value: string; label: string }> = [
+  { value: 'aadhaar', label: 'Aadhaar' },
+  { value: 'pan_card', label: 'PAN' },
+  { value: 'passport', label: 'Passport' },
+];
+
+/** HRMS_BUG_294 — HR verification status of an uploaded document (Document.status). */
+export type HrVerificationStatus = 'pending' | 'verified' | 'needs_correction';
+
+export function hrVerificationStatus(status?: string | null): HrVerificationStatus {
+  const s = String(status || '').toLowerCase();
+  if (s === 'verified') return 'verified';
+  if (s === 'needs_correction') return 'needs_correction';
+  return 'pending';
+}
+
+export const HR_VERIFICATION_LABELS: Record<HrVerificationStatus, string> = {
+  pending: 'Pending HR verification',
+  verified: 'Verified by HR',
+  needs_correction: 'HR asked for a re-upload',
+};
+
 export interface DocumentSlot {
   /** Stable slot key — used for the inline error keys (doc-<key>) and the missing list. */
   key: string;
@@ -65,6 +89,12 @@ export interface DocumentSlot {
   side?: 'front' | 'back';
   /** Only expected once the joiner has a salary account (cancelled cheque). */
   needsSalaryAccount?: boolean;
+  /**
+   * HRMS_BUG_294 — identity slot with a document-type selector: the joiner
+   * picks one of these types before uploading; the chosen `value` is stored
+   * as Document.type (every value is valid for the `identification` category).
+   */
+  identityChoice?: Array<{ value: string; label: string }>;
 }
 
 /** A slot definition before expansion: two-sided documents declare `sides` and produce one slot per side. */
@@ -75,8 +105,19 @@ const DOCUMENT_SLOT_SPECS: DocumentSlotSpec[] = [
   // BUG_460 — Aadhaar is two-sided: one upload slot for the front, one for the back
   // (stored as types aadhaar_front / aadhaar_back).
   { category: 'identification', type: 'aadhaar', label: 'Aadhaar card', note: 'Masked copy accepted', required: true, sides: ['front', 'back'] },
+  // HRMS_BUG_294 — identity document with a type selector (Aadhaar / PAN /
+  // Passport). Optional: the mandatory PAN + Aadhaar slots above keep their
+  // validation; this slot lets the joiner file another identity document and
+  // tells HR which one it is. Default type = passport (the only one of the
+  // three without a mandatory slot of its own).
+  { key: 'identity_document', category: 'identification', type: 'passport', label: 'Identity document', note: 'Aadhaar, PAN or Passport — choose the type, then upload', required: false, identityChoice: IDENTITY_DOCUMENT_TYPES },
   { key: 'cancelled_cheque', category: 'financial', type: 'bank_proof', label: 'Cancelled cheque or passbook first page', note: 'Proof of your salary account', required: true, needsSalaryAccount: true },
-  { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree certificate', note: 'Highest qualification', required: true },
+  // HRMS_BUG_295 — education documents: 10th and 12th marks cards are
+  // mandatory; for the degree only the FINAL-YEAR consolidated marks card is
+  // asked for (replaces the generic "Degree certificate").
+  { key: 'tenth_marks_card', category: 'qualifications', type: 'tenth_marks_card', label: '10th marks card', note: 'Secondary school marks statement', required: true },
+  { key: 'twelfth_marks_card', category: 'qualifications', type: 'twelfth_marks_card', label: '12th marks card', note: 'Higher secondary marks statement', required: true },
+  { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree — final-year consolidated marks card', note: 'Consolidated marks card of the final year / all semesters', required: true },
   { key: 'photo', category: 'identification', type: 'id_proof', label: 'Passport-size photo', note: 'Recent, white background', required: true },
   { key: 'offer_letter', category: 'onboarding', type: 'contract', label: 'Signed offer letter', note: 'Signed copy of the offer letter', required: true },
   { key: 'relieving_letter', category: 'qualifications', type: 'experience', label: 'Relieving letter', note: 'From your most recent employer', required: false, experiencedOnly: true },
@@ -126,7 +167,11 @@ const DOC_TYPE_ALIASES: Record<string, string[]> = {
   aadhaar_front: ['aadhaar_front', 'aadhaar'],
   aadhaar_back: ['aadhaar_back', 'aadhaar'],
   cancelled_cheque: ['bank_proof', 'cancelled_cheque', 'bank_details', 'passbook'],
-  degree_certificate: ['education', 'education_certificate', 'degree_certificate', 'degree', 'qualification'],
+  // HRMS_BUG_295 — 10th / 12th marks cards; the degree slot keeps accepting
+  // legacy degree / education uploads (final-year consolidated card).
+  tenth_marks_card: ['tenth_marks_card', 'tenth_marksheet', 'ssc', 'matriculation'],
+  twelfth_marks_card: ['twelfth_marks_card', 'twelfth_marksheet', 'hsc', 'intermediate'],
+  degree_certificate: ['education', 'education_certificate', 'degree_certificate', 'degree', 'qualification', 'consolidated_marks_card'],
   photo: ['id_proof', 'photo', 'passport_photo', 'photograph'],
   offer_letter: ['contract', 'offer_letter', 'offer'],
   relieving_letter: ['relieving_letter', 'relieving', 'experience'],

@@ -52,6 +52,10 @@ async function ensureTransferSchema(db: any) {
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "letterHtml" TEXT`,
     // BUG_516 — the new cost centre picked on the form (applied on approval).
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "costCenter" TEXT`,
+    // HRMS_BUG_296 — Project-to-Project transfer: from / to project (Project
+    // rows), applied to ProjectAllocation on final approval.
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "fromProjectId" TEXT`,
+    `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "toProjectId" TEXT`,
     // BUG_520 — policy/balance application deferred to a future effective
     // date (applied by the next list load once the date is due).
     `ALTER TABLE "Transfer" ADD COLUMN IF NOT EXISTS "pendingPolicyApply" JSONB`,
@@ -99,6 +103,73 @@ async function addAudit(db: any, userId: string | null, action: string, details:
     // 'system' is a sentinel for engine-completed runs — never a real user id (FK).
     await db.auditLog.create({ data: { userId: userId && userId !== 'system' ? userId : null, action, module: 'employees', details } });
   } catch { /* non-critical */ }
+}
+
+/* ─── HRMS_BUG_296 — Project-to-Project transfer ─────────────────────────
+   The employee's project is the ACTIVE ProjectAllocation row (projectId +
+   allocation %); a transfer of type "Project to Project" ends that allocation
+   on the effective date and opens a new one for the target project. The
+   Transfer row carries fromProjectId / toProjectId (inline schema sync, same
+   pattern as costCenter / promotionDetails — no migration). */
+
+const PROJECT_TRANSFER_TYPE = 'project to project';
+
+type ActiveProjectAllocation = { id: string; projectId: string; projectName: string; allocationPct: number; role: string | null };
+
+async function currentProjectAllocation(db: any, employeeId: string): Promise<ActiveProjectAllocation | null> {
+  try {
+    const rows = await db.$queryRawUnsafe(
+      `SELECT a."id", a."projectId", a."allocationPct", a."role", p."name" AS "projectName"
+       FROM "ProjectAllocation" a LEFT JOIN "Project" p ON p."id" = a."projectId"
+       WHERE a."employeeId" = $1 AND a."status" = 'active'
+       ORDER BY a."startDate" DESC NULLS LAST, a."createdAt" DESC LIMIT 1`,
+      employeeId,
+    ) as ActiveProjectAllocation[];
+    return rows?.[0] || null;
+  } catch {
+    return null; // Project tables unavailable on a legacy tenant — never block a transfer
+  }
+}
+
+async function projectNameMap(db: any, ids: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const wanted = Array.from(new Set(ids.filter(Boolean).map(String)));
+  const map = new Map<string, string>();
+  if (!wanted.length) return map;
+  try {
+    const rows = await db.$queryRawUnsafe(
+      `SELECT "id", "name" FROM "Project" WHERE "id" = ANY($1::text[])`, wanted,
+    ) as Array<{ id: string; name: string }>;
+    for (const r of rows || []) map.set(String(r.id), r.name);
+  } catch { /* non-critical */ }
+  return map;
+}
+
+/**
+ * Applies an approved Project-to-Project transfer: the active allocation is
+ * closed on the effective date (history kept) and a new 100 % allocation opens
+ * for the target project. Returns a readable summary for the audit / letter.
+ */
+async function applyProjectTransfer(db: any, employeeId: string, fromProjectId: string | null, toProjectId: string, effectiveDate: Date): Promise<{ ok: boolean; summary: string }> {
+  const names = await projectNameMap(db, [fromProjectId, toProjectId]);
+  const fromName = fromProjectId ? (names.get(String(fromProjectId)) || 'previous project') : 'previous project';
+  const toName = names.get(String(toProjectId)) || 'new project';
+  try {
+    await db.$executeRawUnsafe(
+      `UPDATE "ProjectAllocation" SET "status" = 'ended', "endDate" = $1, "updatedAt" = NOW()
+       WHERE "employeeId" = $2 AND "status" = 'active'`,
+      effectiveDate, employeeId,
+    );
+    const allocationId = `alloc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    await db.$executeRawUnsafe(
+      `INSERT INTO "ProjectAllocation" ("id", "projectId", "employeeId", "role", "allocationPct", "startDate", "endDate", "billingStatus", "billingRate", "internalCostRate", "status", "createdAt", "updatedAt")
+       VALUES ($1, $2, $3, NULL, 100, $4, NULL, 'non_billable', 0, 0, 'active', NOW(), NOW())`,
+      allocationId, toProjectId, employeeId, effectiveDate,
+    );
+    return { ok: true, summary: `Project ${fromName} to ${toName}` };
+  } catch (e) {
+    console.warn('[Transfer finalize] project allocation change failed:', e instanceof Error ? e.message : e);
+    return { ok: false, summary: `Project ${fromName} to ${toName}` };
+  }
 }
 
 /** In-app notification rows for the transfer lifecycle (BUG_519).
@@ -638,6 +709,14 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
   if (t.toBranchId && String(t.toBranchId) !== String(t.fromBranchId || '')) changes.push(`Branch ${nm(maps.branch, t.fromBranchId)} to ${nm(maps.branch, t.toBranchId)}`);
   if (t.reportingManagerId && String(t.reportingManagerId) !== String(oldManagerId || '')) changes.push(`Reporting Manager ${nm(maps.emp, oldManagerId)} to ${nm(maps.emp, t.reportingManagerId)}`);
   if (t.costCenter && String(t.costCenter) !== String(emp?.costCenter || '')) changes.push(`Cost Centre to ${t.costCenter}`);
+  // HRMS_BUG_296 — Project-to-Project: readable from → to project (names resolved below).
+  const projectMove = String(t.transferType || '').toLowerCase() === PROJECT_TRANSFER_TYPE && t.toProjectId
+    ? { fromProjectId: (t.fromProjectId || null) as string | null, toProjectId: String(t.toProjectId) }
+    : null;
+  if (projectMove) {
+    const projectNames = await projectNameMap(db, [projectMove.fromProjectId, projectMove.toProjectId]);
+    changes.push(`Project ${projectMove.fromProjectId ? (projectNames.get(String(projectMove.fromProjectId)) || 'previous') : 'previous'} to ${projectNames.get(projectMove.toProjectId) || 'new'}`);
+  }
   const summary = changes.length ? changes.join('; ') : 'Assignment updated';
   // Local calendar date (toISOString would shift a local-midnight date a day
   // in positive UTC offsets such as IST).
@@ -646,6 +725,13 @@ async function finalizeTransfer(db: any, ctx: FinalizeCtx): Promise<{ employeeUp
 
   // 1. Employee record update
   const employeeUpdateOk = await applyTransferAssignment(db, ctx);
+  // HRMS_BUG_296 — Project-to-Project: close the active allocation on the effective
+  //    date and open the new one (history kept on ProjectAllocation).
+  if (projectMove) {
+    const applied = await applyProjectTransfer(db, t.employeeId, projectMove.fromProjectId, projectMove.toProjectId, t.transferDate ? new Date(t.transferDate) : new Date());
+    await addAudit(db, ctx.actorId, 'TRANSFER_PROJECT_APPLIED',
+      `Project allocation for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''} changed: ${applied.summary}, effective ${effDate}.${applied.ok ? '' : ' WARNING: the project allocation could not be updated.'}${reqTag}`);
+  }
   await addAudit(db, ctx.actorId, 'TRANSFER_APPLIED',
     `Transfer applied for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''}: ${summary}. Effective ${effDate}.${employeeUpdateOk ? '' : ' WARNING: the employee record could not be updated.'}${reqTag}`);
 
@@ -816,6 +902,9 @@ export async function GET(request: Request) {
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // HRMS_BUG_296 — the list joins the project columns; make sure they exist
+    // (tenants whose Transfer table predates the inline sync).
+    await ensureTransferSchema(db).catch(() => null);
 
     const { searchParams } = new URL(request.url);
     const page = parseInt(searchParams.get('page') || '1');
@@ -936,6 +1025,20 @@ export async function GET(request: Request) {
           leavePolicyName: leavePolicyName || 'Not recorded',
           attendancePolicyName: attendancePolicyName || 'Not recorded',
         };
+        // HRMS_BUG_296 — the employee's current project (active allocation) for the From-Project field.
+        try {
+          const activeProject = await currentProjectAllocation(db, employeeId);
+          responseExtras.currentProject = activeProject
+            ? { id: activeProject.projectId, name: activeProject.projectName || '—', allocationPct: activeProject.allocationPct, role: activeProject.role || null }
+            : null;
+        } catch { responseExtras.currentProject = null; }
+        // Open projects for the To-Project picker (draft / active / on_hold).
+        try {
+          const projectRows = await db.$queryRawUnsafe(
+            `SELECT "id", "name", "code", "status" FROM "Project" WHERE COALESCE("status", '') NOT IN ('completed', 'cancelled', 'closed') ORDER BY "name" ASC LIMIT 500`,
+          ).catch(() => []) as Array<{ id: string; name: string; code: string | null; status: string }>;
+          responseExtras.projects = (projectRows || []).map((p) => ({ id: p.id, name: p.name, code: p.code || null, status: p.status }));
+        } catch { responseExtras.projects = []; }
         responseExtras.policies = {
           leave: leaveMasters.map(p => ({ id: p.id, name: p.name })),
           attendance: attendanceMasters.map(p => ({ id: p.id, name: p.name })),
@@ -1090,7 +1193,9 @@ export async function GET(request: Request) {
            fdes."title" AS "fromDesignationTitle",
            tdes."title" AS "toDesignationTitle",
            fb."name" AS "fromBranchName",
-           tb."name" AS "toBranchName"
+           tb."name" AS "toBranchName",
+           fp."name" AS "fromProjectName",
+           tp."name" AS "toProjectName"
          FROM "Transfer" t
          LEFT JOIN "Employee" e ON e."id" = t."employeeId"
          LEFT JOIN "Department" fd ON fd."id" = t."fromDepartmentId"
@@ -1099,6 +1204,8 @@ export async function GET(request: Request) {
          LEFT JOIN "Designation" tdes ON tdes."id" = t."toDesignationId"
          LEFT JOIN "Branch" fb ON fb."id" = t."fromBranchId"
          LEFT JOIN "Branch" tb ON tb."id" = t."toBranchId"
+         LEFT JOIN "Project" fp ON fp."id" = t."fromProjectId"
+         LEFT JOIN "Project" tp ON tp."id" = t."toProjectId"
          ${whereClause}
          ORDER BY t."createdAt" DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
@@ -1249,6 +1356,11 @@ export async function GET(request: Request) {
         toDesignation: r.toDesignationTitle || '—',
         fromLocation: r.fromBranchName || '—',
         toLocation: r.toBranchName || '—',
+        // HRMS_BUG_296 — Project-to-Project transfer
+        fromProjectId: r.fromProjectId || null,
+        toProjectId: r.toProjectId || null,
+        fromProject: r.fromProjectName || null,
+        toProject: r.toProjectName || null,
         transferDate: r.transferDate,
         transferType: r.transferType || 'permanent',
         reason: r.reason || '',
@@ -1335,12 +1447,20 @@ export async function POST(request: Request) {
       comments,
       promotionDetails,
       costCenter,
+      // HRMS_BUG_296 — Project-to-Project transfer
+      fromProjectId: fromProjectIdRaw,
+      toProjectId: toProjectIdRaw,
     } = body;
 
     // ─── Promotion with transfer (kept from the previous flow: applied by HR
     // on submission, no approval chain) ───
     const isPromotion = String(transferType || body.type || '').trim() === 'Promotion with transfer';
     const promotion = promotionDetails && typeof promotionDetails === 'object' ? promotionDetails : null;
+    // HRMS_BUG_296 — "Project to Project": the employee moves from one project
+    // to another (ProjectAllocation), department / branch / designation stay.
+    const isProjectTransfer = String(transferType || '').trim().toLowerCase() === PROJECT_TRANSFER_TYPE;
+    const toProjectId = typeof toProjectIdRaw === 'string' ? toProjectIdRaw.trim() : '';
+    const fromProjectId = typeof fromProjectIdRaw === 'string' ? fromProjectIdRaw.trim() : '';
 
     if (!employeeId) {
       return NextResponse.json(
@@ -1406,6 +1526,29 @@ export async function POST(request: Request) {
       const hasChange = !!(newDesignation || newDepartment || newLocation || reportingManager || promotion?.newGrade || promotion?.revisedCtc);
       if (!hasChange) {
         fieldErrors.assignments = 'Select at least one change for the promotion — designation, grade, department, branch, reporting manager or revised CTC.';
+      }
+    } else if (isProjectTransfer) {
+      // HRMS_BUG_296 — a project move is the change itself; the target project
+      // must exist, be open (not completed / cancelled) and differ from the
+      // project the employee is allocated to today.
+      if (!toProjectId) {
+        fieldErrors.toProject = 'Select the project the employee moves to.';
+      } else {
+        const projects = await db.$queryRawUnsafe(
+          `SELECT "id", "name", "status" FROM "Project" WHERE "id" = $1 LIMIT 1`, toProjectId,
+        ).catch(() => []) as Array<{ id: string; name: string; status: string }>;
+        const target = projects?.[0];
+        if (!target) {
+          fieldErrors.toProject = 'Selected project was not found.';
+        } else if (['completed', 'cancelled', 'closed'].includes(String(target.status || '').toLowerCase())) {
+          fieldErrors.toProject = `Project "${target.name}" is ${target.status} — choose an active project.`;
+        } else {
+          const active = await currentProjectAllocation(db, employeeId);
+          const currentProjectId = fromProjectId || active?.projectId || null;
+          if (currentProjectId && String(currentProjectId) === String(toProjectId)) {
+            fieldErrors.toProject = 'The employee is already allocated to this project.';
+          }
+        }
       }
     } else {
       // At least ONE changed assignment — compared against the DB record.
@@ -1499,6 +1642,9 @@ export async function POST(request: Request) {
       policyTitleFor(db, policies.leavePolicyId), policyTitleFor(db, policies.attendancePolicyId),
     ]);
 
+    // HRMS_BUG_296 — from project defaults to the employee's active allocation.
+    const activeProject = isProjectTransfer ? await currentProjectAllocation(db, employeeId) : null;
+    const resolvedFromProjectId = isProjectTransfer ? (fromProjectId || activeProject?.projectId || null) : null;
     const engineMeta: Record<string, unknown> = {
       transferType: transferType || configuredTransfer.defaultTransferType,
       reason: sanitizeMultiLineText(reason, 2000) || null,
@@ -1508,6 +1654,17 @@ export async function POST(request: Request) {
       reporteeOptions,
       policies: { ...policies, leavePolicyName, attendancePolicyName },
     };
+    // HRMS_BUG_296 — project move shown in the approval detail / letter summary.
+    if (isProjectTransfer) {
+      const projectNames = await projectNameMap(db, [fromProjectId, toProjectId]);
+      engineMeta.projectTransfer = {
+        fromProjectId: fromProjectId || activeProject?.projectId || null,
+        fromProjectName: (fromProjectId ? projectNames.get(fromProjectId) : null) || activeProject?.projectName || null,
+        toProjectId,
+        toProjectName: projectNames.get(toProjectId) || null,
+        effectiveDate: transferDate ? String(transferDate).slice(0, 10) : null,
+      };
+    }
 
     // Insert the transfer record — promotions are stored as 'approved'
     // (applied by HR on submit); everything else starts 'pending'.
@@ -1521,6 +1678,7 @@ export async function POST(request: Request) {
         '"fromDesignationId"', '"toDesignationId"', '"fromBranchId"', '"toBranchId"',
         '"transferDate"', '"transferType"', '"reason"', '"reportingManagerId"',
         '"comments"', '"status"', '"submittedById"', '"costCenter"', '"requestNo"',
+        '"fromProjectId"', '"toProjectId"',
       ];
       const vals: unknown[] = [
         transferId,
@@ -1540,6 +1698,8 @@ export async function POST(request: Request) {
         submittedById,
         costCenter ? String(costCenter).trim() : null,
         trfRequestNo || null,
+        resolvedFromProjectId,
+        isProjectTransfer ? toProjectId : null,
       ];
       // JSONB columns need an explicit Postgres cast when the parameter is a
       // plain JSON string (the PATCH endpoint uses the same $N::jsonb trick).

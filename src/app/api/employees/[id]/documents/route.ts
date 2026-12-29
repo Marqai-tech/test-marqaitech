@@ -24,7 +24,7 @@ import { writeAuditLog, hashFileBuffer } from '@/lib/employee-lifecycle';
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   };
 }
@@ -38,11 +38,13 @@ const VALID_CATEGORIES = ['identification', 'onboarding', 'qualifications', 'fin
 // as separate typed documents (aadhaar_front / aadhaar_back); the legacy
 // single 'aadhaar' type stays valid. 'payslip' backs the experienced-joiner
 // payslip slot of the Documents step (BUG_459).
-const VALID_TYPES = ['offer_letter', 'id_proof', 'contract', 'certificate', 'policy', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'bank_proof', 'payslip', 'passport', 'visa', 'education', 'experience', 'resume', 'medical', 'other'];
+const VALID_TYPES = ['offer_letter', 'id_proof', 'contract', 'certificate', 'policy', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'bank_proof', 'payslip', 'passport', 'visa', 'education', 'experience', 'resume', 'medical', 'other',
+  // HRMS_BUG_295 — 10th / 12th marks card slots of the Documents step.
+  'tenth_marks_card', 'twelfth_marks_card'];
 const CATEGORY_TYPES: Record<string, string[]> = {
   identification: ['id_proof', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'passport', 'visa'],
   onboarding: ['offer_letter', 'contract', 'policy'],
-  qualifications: ['certificate', 'education', 'experience', 'resume'],
+  qualifications: ['certificate', 'education', 'experience', 'resume', 'tenth_marks_card', 'twelfth_marks_card'],
   financial: ['pan_card', 'bank_proof', 'payslip'],
   lifecycle: ['policy', 'medical', 'other'],
   other: ['other'],
@@ -270,6 +272,68 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   } catch (error) {
     console.error('Employee docs POST error:', error);
     return NextResponse.json({ error: 'Failed to upload document' }, { status: 500, headers: corsHeaders() });
+  }
+}
+
+/** HRMS_BUG_294 — Document.status values HR sets when verifying an upload. */
+const HR_VERIFICATION_ACTIONS: Record<string, { status: string; label: string }> = {
+  verify: { status: 'verified', label: 'verified' },
+  needs_correction: { status: 'needs_correction', label: 'sent back for re-upload' },
+};
+
+/**
+ * HRMS_BUG_294 — PATCH /api/employees/[id]/documents?docId=…
+ * Body: { action: 'verify' | 'needs_correction', remarks?: string }
+ *
+ * HR verification status of ONE uploaded document (Document.status →
+ * 'verified' | 'needs_correction'); the employee sees it on the Documents
+ * step / My Profile and may replace a document sent back. HR only — the
+ * employee cannot verify their own upload. Archived / requested rows cannot
+ * be verified.
+ */
+export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const db = await getDb(req);
+  try {
+    const auth = await getAuthInfo(req);
+    if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    const { id } = await params;
+    if (!canEditEmployeeRecords(auth.role)) {
+      return NextResponse.json({ error: 'Only HR can verify documents' }, { status: 403, headers: corsHeaders() });
+    }
+    const docId = new URL(req.url).searchParams.get('docId');
+    if (!docId) return NextResponse.json({ error: 'docId query param is required' }, { status: 400, headers: corsHeaders() });
+    const body = await req.json().catch(() => ({}));
+    const action = HR_VERIFICATION_ACTIONS[String(body.action || '')];
+    if (!action) {
+      return NextResponse.json({ error: "action must be 'verify' or 'needs_correction'", code: 'INVALID_ACTION' }, { status: 400, headers: corsHeaders() });
+    }
+    const existing = await db.document.findFirst({ where: { id: docId, employeeId: id }, select: { id: true, status: true, description: true } });
+    if (!existing) return NextResponse.json({ error: 'Document not found' }, { status: 404, headers: corsHeaders() });
+    if (existing.status === 'archived' || existing.status === 'requested') {
+      return NextResponse.json({ error: 'An archived or requested document cannot be verified' }, { status: 400, headers: corsHeaders() });
+    }
+    const remarks = typeof body.remarks === 'string' ? sanitizeMultiLineText(body.remarks, 500).replace(/[<>]/g, '').trim() : '';
+    await db.document.update({
+      where: { id: docId },
+      data: { status: action.status, ...(remarks ? { description: remarks } : {}) },
+    });
+    // Keep the live version row in step with the document (BUG_468 history).
+    await db.employeeDocumentVersion.updateMany({
+      where: { documentId: docId, status: 'active' },
+      data: { status: action.status },
+    }).catch(() => null);
+    await writeAuditLog(db as unknown as Parameters<typeof writeAuditLog>[0], {
+      action: action.status === 'verified' ? 'document_verified' : 'document_needs_correction',
+      module: 'employee_documents',
+      userId: auth.userId,
+      targetEmployeeId: id,
+      details: `HR marked employee document ${docId} as ${action.label}${remarks ? ` — ${remarks}` : ''}`,
+    }).catch(() => null);
+    const document = await db.document.findUnique({ where: { id: docId } });
+    return NextResponse.json({ document, message: `Document marked as ${action.label}` }, { headers: corsHeaders() });
+  } catch (error) {
+    console.error('Employee docs PATCH error:', error);
+    return NextResponse.json({ error: 'Failed to update the verification status' }, { status: 500, headers: corsHeaders() });
   }
 }
 
