@@ -43,6 +43,8 @@ export const LETTER_TYPES: LetterTypeMeta[] = [
     { key: 'employmentPeriod', label: 'Employment Period' }, { key: 'lastWorkingDate', label: 'Last Working Date' },
   ] },
   { code: 'termination_letter', label: 'Termination Letter', module: 'employees', moduleLabel: 'Employee Termination', description: 'Issued from the employee termination module', fields: [
+    // HRMS_BUG_565 — the readable TERM-nnn reference flows from the termination record
+    { key: 'requestNo', label: 'Request Reference' },
     { key: 'employeeName', label: 'Employee Name' }, { key: 'designation', label: 'Designation' }, { key: 'terminationDate', label: 'Termination Date' },
     { key: 'lastWorkingDate', label: 'Last Working Date' }, { key: 'reason', label: 'Reason' }, { key: 'noticePeriodServed', label: 'Notice Period Served' },
   ] },
@@ -141,7 +143,7 @@ export const DEFAULT_TEMPLATES: Record<string, { subject: string; body: string }
   },
   termination_letter: {
     subject: 'Notice of Termination of Employment — {{employeeName}}',
-    body: `${P('Dear {{employeeName}},')}${P('This letter is to formally notify you that your employment with <strong>{{companyName}}</strong> as {{designation}} will stand terminated effective {{terminationDate}}. Your last working date will be {{lastWorkingDate}}.')}${P('Reason: {{reason}}.')}${P('Notice period served: {{noticePeriodServed}}. Your final settlement will be processed as per company policy and applicable law. Kindly return all company assets and complete the exit clearance formalities before your last working day.')}${SIGNOFF}`,
+    body: `${P('Dear {{employeeName}},')}${P('Ref: {{requestNo}}')}${P('This letter is to formally notify you that your employment with <strong>{{companyName}}</strong> as {{designation}} will stand terminated effective {{terminationDate}}. Your last working date will be {{lastWorkingDate}}.')}${P('Reason: {{reason}}.')}${P('Notice period served: {{noticePeriodServed}}. Your final settlement will be processed as per company policy and applicable law. Kindly return all company assets and complete the exit clearance formalities before your last working day.')}${SIGNOFF}`,
   },
   relieving_letter: {
     subject: 'Relieving Letter — {{employeeName}}',

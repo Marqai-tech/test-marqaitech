@@ -174,41 +174,67 @@ function bucketFor(opts: { audienceNow: string[]; laterAudiences: string[][]; ac
   return 'mine';
 }
 
-const resolveCache = new Map<string, Promise<string[]>>();
-async function tierAudience(db: any, tier: WorkflowTier | undefined, employeeId: string | null): Promise<string[]> {
+// HRMS_BUG_566 — the tier / approver resolution caches are keyed by TENANT as
+// well: the module-level maps outlived the request, so with per-tenant
+// databases a tier resolved for tenant A was served to tenant B (wrong chain,
+// wrong approver audience). Entries also expire (60 s), so a workflow HR just
+// re-saved in Approval Config reaches the inbox within a minute.
+const CACHE_TTL_MS = 60_000;
+const resolveCache = new Map<string, { at: number; p: Promise<string[]> }>();
+async function tierAudience(db: any, tenantKey: string, tier: WorkflowTier | undefined, employeeId: string | null): Promise<string[]> {
   if (!tier || !tier.approverType) return [];
   const perEmployee = tier.approverType === 'reporting_manager';
-  const key = `${tier.approverType}|${tier.approverUserId || ''}|${tier.employeeId || ''}|${perEmployee ? employeeId || '' : ''}`;
-  let p = resolveCache.get(key);
-  if (!p) {
-    p = resolveTierApprovers(db as Record<string, any>, {
-      approverType: tier.approverType as WorkflowTier['approverType'],
-      approverUserId: tier.approverUserId,
-      approverName: tier.approverName,
-      employeeId: tier.employeeId,
-    }, perEmployee ? employeeId || '' : '').then((r) => r.userIds).catch(() => [] as string[]);
-    resolveCache.set(key, p);
-  }
+  const key = `${tenantKey}|${tier.approverType}|${tier.approverUserId || ''}|${tier.employeeId || ''}|${perEmployee ? employeeId || '' : ''}`;
+  const hit = resolveCache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.p;
+  const p = resolveTierApprovers(db as Record<string, any>, {
+    approverType: tier.approverType as WorkflowTier['approverType'],
+    approverUserId: tier.approverUserId,
+    approverName: tier.approverName,
+    employeeId: tier.employeeId,
+  }, perEmployee ? employeeId || '' : '').then((r) => r.userIds).catch(() => [] as string[]);
+  resolveCache.set(key, { at: Date.now(), p });
+  // Bounded: evict the oldest entries once the cache grows past one inbox load
+  if (resolveCache.size > 400) resolveCache.delete(resolveCache.keys().next().value as string);
   return p;
 }
 
-const activeTiersCache = new Map<string, Promise<WorkflowTier[]>>();
+const activeTiersCache = new Map<string, { at: number; p: Promise<WorkflowTier[]> }>();
 async function activeTiers(db: any, tenantId: string | null, type: string): Promise<WorkflowTier[]> {
-  let p = activeTiersCache.get(type);
-  if (!p) {
-    p = loadActiveWorkflowTiers(db as unknown as Parameters<typeof loadActiveWorkflowTiers>[0], tenantId, type).then((t) => t || []).catch(() => [] as WorkflowTier[]);
-    activeTiersCache.set(type, p);
-  }
+  const key = `${tenantId || ''}|${type}`;
+  const hit = activeTiersCache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.p;
+  const p = loadActiveWorkflowTiers(db as unknown as Parameters<typeof loadActiveWorkflowTiers>[0], tenantId, type).then((t) => t || []).catch(() => [] as WorkflowTier[]);
+  activeTiersCache.set(key, { at: Date.now(), p });
+  if (activeTiersCache.size > 400) activeTiersCache.delete(activeTiersCache.keys().next().value as string);
   return p;
 }
 
-/** Human-readable chain for the Approval chain panel (current level marked). */
-function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = []): Array<{ tier: number; approverName: string; status: string }> {
-  return tiers.map((t, i) => ({
-    tier: i + 1,
-    approverName: t.approverName || t.employeeName || t.approverType,
-    status: decided[i] || (i < idx0 ? 'approved' : i === idx0 ? 'pending' : 'waiting'),
-  }));
+/** Human-readable chain for the Approval chain panel (current level marked).
+ *  HRMS_BUG_566 — every level carries its own status (waiting / pending /
+ *  approved / rejected) plus the recorded decision date and approver comment
+ *  when the level was decided. */
+function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = [], history: unknown[] = []): Array<{ tier: number; approverName: string; status: string; actedAt: string | null; comment: string | null }> {
+  const entries = history.map((h) => (h && typeof h === 'object' ? h as Record<string, unknown> : {}));
+  // Decisions in recorded order; a final approval carries no tier index.
+  const decisions = entries.filter((h) => ['approved', 'approve', 'rejected', 'reject'].includes(String(h?.action || '')));
+  let cursor = 0;
+  return tiers.map((t, i) => {
+    let hit: Record<string, unknown> | undefined;
+    const cand = decisions[cursor];
+    const isLast = i === tiers.length - 1;
+    if (cand && (Number(cand?.tier) === i || Number(cand?.tier) === i + 1 || (cand?.tier == null && isLast))) {
+      hit = cand;
+      cursor++;
+    }
+    return {
+      tier: i + 1,
+      approverName: t.approverName || t.employeeName || t.approverType,
+      status: decided[i] || (i < idx0 ? 'approved' : i === idx0 ? 'pending' : 'waiting'),
+      actedAt: hit?.at ? String(hit.at) : (hit?.decisionDate ? String(hit.decisionDate) : null),
+      comment: hit?.comments ? String(hit.comments) : (hit?.reason ? String(hit.reason) : null),
+    };
+  });
 }
 
 export async function GET(req: NextRequest) {
@@ -345,6 +371,26 @@ export async function GET(req: NextRequest) {
       return rows.map((r) => ({ ...r, requestNo: r.requestNo || nos.get(String(r.id)) || null }));
     }
 
+    /* HRMS_BUG_565 — termination / resignation rows always show THEIR OWN
+       readable number (TERM-nnn / RES-nnn, unique per tenant) in My Approvals
+       and Approval History. Rows without one get it drawn and persisted here;
+       the shared REQ-nnn engine fallback is used only when the type-specific
+       numbering is unavailable, so one record never shows two references. */
+    async function withTypeRequestNos<T extends { id: string; requestNo?: string | null }>(rows: T[], type: 'termination' | 'resignation', table: 'Termination' | 'Resignation'): Promise<T[]> {
+      const { ensureRowRequestNo } = await import('@/lib/request-numbering');
+      const out: T[] = [];
+      for (const r of rows) {
+        const no = await ensureRowRequestNo(db as any, tenantId || null, type, table, String(r.id), r.requestNo);
+        out.push({ ...r, requestNo: no || null });
+      }
+      const missing = out.filter((r) => !r.requestNo).map((r) => String(r.id));
+      if (missing.length) {
+        const nos = await refRequestNos(db as any, tenantId, type, missing);
+        for (const r of out) if (!r.requestNo) r.requestNo = nos.get(String(r.id)) || null;
+      }
+      return out;
+    }
+
     // Termination
     payload.terminations = await (async () => {
       if (!isStatic('termination') && !isManager('termination') && !scopes.override) return [];
@@ -375,8 +421,8 @@ export async function GET(req: NextRequest) {
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
           if (pending && tiers.length) {
-            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            const audienceNow = await tierAudience(db, tenantId, tiers[tierIdx], r.employeeId);
+            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, tenantId, t, r.employeeId)));
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
           }
           if (bucket === 'hide') continue;
@@ -397,13 +443,13 @@ export async function GET(req: NextRequest) {
             designation: r.desgTitle || '—',
             submittedBy: r.submittedByName || null,
             currentTierIndex: tierIdx,
-            chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses) : undefined,
+            chain: tiers.length ? buildChain(tiers, tierIdx, decidedStatuses, histEntries) : undefined,
             // BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
             _bucket: bucket,
           });
         }
-        return await withRequestNos(out, 'termination');
+        return await withTypeRequestNos(out, 'termination', 'Termination');
       } catch { return []; }
     })();
 
@@ -435,8 +481,8 @@ export async function GET(req: NextRequest) {
           const tierIdx = tiers.length ? Math.min(idx0, tiers.length - 1) : 0;
           let bucket: Bucket = 'mine';
           if (pending && tiers.length) {
-            const audienceNow = await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            const audienceNow = await tierAudience(db, tenantId, tiers[tierIdx], r.employeeId);
+            const later = await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, tenantId, t, r.employeeId)));
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: false, me });
           }
           if (bucket === 'hide') continue;
@@ -457,13 +503,13 @@ export async function GET(req: NextRequest) {
             designation: r.desgTitle || r.designation || '—',
             submittedBy: r.submittedByName || null,
             currentTierIndex: tierIdx,
-            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided) : undefined,
+            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided, resHist) : undefined,
             // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
             _bucket: bucket,
           });
         }
-        return await withRequestNos(out, 'resignation');
+        return await withTypeRequestNos(out, 'resignation', 'Resignation');
       } catch { return []; }
     })();
 
@@ -497,8 +543,8 @@ export async function GET(req: NextRequest) {
           let bucket: Bucket = 'mine';
           if (pending && tiers.length) {
             const current = engine?.steps.find((s) => s.levelNo === engine.currentLevel);
-            const audienceNow = current ? current.approverUserIds : await tierAudience(db, tiers[tierIdx], r.employeeId);
-            const later = engine ? engine.steps.filter((s) => s.levelNo > engine.currentLevel).map((s) => s.approverUserIds) : await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            const audienceNow = current ? current.approverUserIds : await tierAudience(db, tenantId, tiers[tierIdx], r.employeeId);
+            const later = engine ? engine.steps.filter((s) => s.levelNo > engine.currentLevel).map((s) => s.approverUserIds) : await Promise.all(tiers.slice(tierIdx + 1).map((t) => tierAudience(db, tenantId, t, r.employeeId)));
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted: decidedByMe(r.approvalHistory, me), override: scopes.override, alreadyShown: !!engine && engineShownRefIds.has(`transfer:${r.id}`), me });
           }
           if (bucket === 'hide') continue;
@@ -588,8 +634,8 @@ export async function GET(req: NextRequest) {
           const pending = pendingStatuses.includes(String(r.status));
           let bucket: Bucket = 'mine';
           if (pending && effTiers.length) {
-            const audienceNow = await tierAudience(db, effTiers[Math.min(idx0, effTiers.length - 1)], r.employeeId);
-            const later = await Promise.all(effTiers.slice(idx0 + 1).map((t) => tierAudience(db, t, r.employeeId)));
+            const audienceNow = await tierAudience(db, tenantId, effTiers[Math.min(idx0, effTiers.length - 1)], r.employeeId);
+            const later = await Promise.all(effTiers.slice(idx0 + 1).map((t) => tierAudience(db, tenantId, t, r.employeeId)));
             bucket = bucketFor({ audienceNow, laterAudiences: later, acted, override: scopes.override, alreadyShown: false, me });
           }
           if (bucket === 'hide') continue;

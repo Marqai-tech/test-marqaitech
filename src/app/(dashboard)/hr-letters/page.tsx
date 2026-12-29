@@ -394,6 +394,28 @@ function LettersTab({ letters, templates, reload, companyQuery }: { letters: Let
       joiningDate: v.joiningDate || (e.joiningDate ? new Date(e.joiningDate).toISOString().slice(0, 10) : ''),
       employeeEmail: e.email || '',
     }));
+    // HRMS_BUG_565 — a Termination Letter carries the record's TERM-nnn
+    // reference plus its dates / reason / notice, pulled from the employee's
+    // latest termination instead of being typed by hand.
+    if (genType === 'termination_letter') {
+      fetch(`/api/employees/termination?employeeId=${encodeURIComponent(id)}`, { headers: getAuthHeaders() })
+        .then((r) => r.json())
+        .then((d) => {
+          const rows: Array<{ status?: string; requestNo?: string | null; terminationDate?: string | null; lastWorkingDate?: string | null; reasonCategory?: string | null; detailedReason?: string | null; noticePeriodServed?: boolean | null }> = d.terminations || [];
+          const term = rows.find((x) => ['approved', 'completed', 'processing'].includes(String(x.status))) || rows[0];
+          if (!term) return;
+          const day = (iso: unknown) => (iso ? new Date(String(iso)).toISOString().slice(0, 10) : '');
+          setGenValues((v) => ({
+            ...v,
+            requestNo: v.requestNo || term.requestNo || '',
+            terminationDate: v.terminationDate || day(term.terminationDate),
+            lastWorkingDate: v.lastWorkingDate || day(term.lastWorkingDate),
+            reason: v.reason || term.reasonCategory || term.detailedReason || '',
+            noticePeriodServed: v.noticePeriodServed || (term.noticePeriodServed ? 'Yes' : 'No'),
+          }));
+        })
+        .catch(() => { /* manual entry stays available */ });
+    }
   };
 
   const switchSource = (s: 'candidate' | 'employee' | 'manual') => {

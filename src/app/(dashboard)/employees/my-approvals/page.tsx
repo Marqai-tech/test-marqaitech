@@ -81,6 +81,13 @@ const HIST_STATUS: Record<string, [string, string]> = {
   cancelled: ['Cancelled', 'gray'],
 };
 
+/* HRMS_BUG_566 — tier snapshot (approvalTiers JSONB) → chain rows when the
+   server sent no `chain` (legacy rows); never a fabricated "HR Admin" level. */
+function asTiers(raw: unknown): any[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((t) => Boolean(t) && typeof t === "object" && typeof (t as any).approverType === "string");
+}
+
 /* BUG_527 — per-step status label + chip colour. */
 const STEP_STATUS: Record<string, [string, string]> = {
   pending: ['Awaiting decision', '#16a34a'],
@@ -210,24 +217,35 @@ export default function MyApprovalsPage() {
           });
         });
         // Termination
+        // HRMS_BUG_566 — full detail: requester, employee ID, department, designation, type,
+        // effective / last working day, notice served, justification text + attachment, and the
+        // configured chain with each level's status (waiting / awaiting decision / approved / rejected).
         (d.terminations || []).forEach((r: any) => {
           all.push({
             id: r.requestNo || r.id || 'TM-' + Math.random().toString(36).slice(2, 8),
             type: 'Termination',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : r.status === 'completed' ? 'Approved' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
-            empId: r.employeeCode || r.employee?.employeeId || '',
+            empId: r.employeeCode || r.employee?.employeeId || '—',
             empDesig: r.designation || '—',
             empDept: r.department || '—',
             // BUG_311 — raised-by name resolved from submittedById (join User)
-            raisedBy: r.submittedBy || '—',
+            raisedBy: r.submittedBy || 'HR / administrator',
             raisedOn: fmtDate(r.createdAt || r.terminationDate),
-            // BUG_311 — reason category AND the detailed justification, notice/LWD dates, attachment
-            summary: [['Type', r.terminationType || '—'], ['Reason category', r.reasonCategory || '—'], ['Date', fmtDate(r.terminationDate)], ['LWD', fmtDate(r.lastWorkingDate)], ['Attachment', r.attachmentName || '—']],
-            reason: r.detailedReason || r.reasonCategory || '—',
-            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+            summary: [
+              ['Type', r.terminationType || '—'],
+              ['Effective date', fmtDate(r.terminationDate)],
+              ['Last working day', fmtDate(r.lastWorkingDate || r.terminationDate)],
+              ['Notice served', r.noticePeriodServed ? 'Yes' : 'No'],
+              ['Attachment', r.attachmentName || '—'],
+            ],
+            reason: r.detailedReason ? `${r.reasonCategory ? `${r.reasonCategory} — ` : ''}${r.detailedReason}` : (r.reasonCategory || '—'),
+            stages: (r.chain || asTiers(r.approvalTiers) || []).map((c: any) => ({
               name: c.approverName || 'Approver',
-              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+              status: c.status || 'pending',
+              actedAt: c.actedAt ? fmtDateTime(c.actedAt) : '',
+              comment: c.comment || '',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: c.actedAt ? fmtDate(c.actedAt) : '', comment: c.comment || '' }],
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: r.status === 'pending' ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
@@ -240,20 +258,22 @@ export default function MyApprovalsPage() {
           all.push({
             id: r.requestNo || r.id || 'RS-' + Math.random().toString(36).slice(2, 8),
             type: 'Resignation',
-            status: r.status === 'pending' ? 'Pending' : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            status: r.status === 'pending' || r.status === 'pending_approval' ? 'Pending' : r.status === 'approved' || r.status === 'notice_period' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
-            empId: r.employeeCode || r.employee?.employeeId || '',
+            empId: r.employeeCode || r.employee?.employeeId || '—',
             empDesig: r.designation || '—',
             empDept: r.department || '—',
             // BUG_311 — raised-by: the submitter when HR filed it, else the employee
             raisedBy: r.submittedBy || r.employeeName || '—',
             raisedOn: fmtDate(r.createdAt || r.resignationDate),
-            // BUG_311 — reason category AND the detailed justification + attachment
-            summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['LWD', fmtDate(r.lastWorkingDate)], ['Reason category', r.reasonCategory || '—'], ['Attachment', r.attachmentName || '—']],
+            summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['Last working day', fmtDate(r.lastWorkingDate)], ['Reason', r.reasonCategory || '—'], ['Attachment', r.attachmentName || '—']],
             reason: r.detailedReason || r.reasonCategory || '—',
-            stages: (r.chain || [{ tier: 1, approverName: 'HR Admin', status: r.status === 'pending' ? 'pending' : 'approved' }]).map((c: any) => ({
+            stages: (r.chain || asTiers(r.approvalTiers) || []).map((c: any) => ({
               name: c.approverName || 'Approver',
-              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: '', comment: '' }],
+              status: c.status || 'pending',
+              actedAt: c.actedAt ? fmtDateTime(c.actedAt) : '',
+              comment: c.comment || '',
+              approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: c.actedAt ? fmtDate(c.actedAt) : '', comment: c.comment || '' }],
             })),
             // BUG_523 — the queue bucket comes from the server (current tier audience)
             curLevel: (r.status === 'pending' || r.status === 'pending_approval') ? (r._bucket === 'upcoming' ? 1 : 0) : 0,
@@ -412,7 +432,8 @@ export default function MyApprovalsPage() {
         break;
       case 'termination':
         url = `/api/employees/termination/${rid}`;
-        body = { action, rejectionReason: action === 'reject' ? comments : undefined };
+        // HRMS_BUG_566 — the approver's comments travel with BOTH decisions (recorded in the approval history)
+        body = { action, comments, rejectionReason: action === 'reject' ? comments : undefined };
         break;
       case 'resignation':
         url = `/api/employees/resignation/${rid}`;
@@ -447,16 +468,22 @@ export default function MyApprovalsPage() {
         // Intermediate tier approved — the record advances to the next approver
         toast(d.message || 'Approved — moved to the next approver', 'blue');
         setItems(prev => prev.map(r => r.id === item.id ? { ...r, curLevel: Math.max(0, Number(r.curLevel ?? 0)) + 1 } : r));
+        // HRMS_BUG_566 — reload so the chain shows the recorded decision (date, comment) and the next level
+        loadInbox();
+        if (histLoaded) loadHistory();
       }
       else {
         toast(`${item.id} ${action === 'approve' ? 'approved' : 'rejected'}`, action === 'approve' ? 'green' : 'blue');
         setItems(prev => prev.filter(r => r.id !== item.id));
+        loadInbox();
+        if (histLoaded) loadHistory();
       }
     } catch (e: unknown) { toast('Failed: ' + (e instanceof Error ? e.message : ''), 'red'); }
     finally { setDecidingId(null); }
   };
 
-  const approve = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }) => decide(item, 'approve', 'Approved');
+  // HRMS_BUG_566 — approval comments typed by the approver are recorded, not replaced by a canned 'Approved'
+  const approve = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'approve', comments && comments.trim() ? comments.trim() : 'Approved');
   const reject = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'reject', comments);
 
   return (
@@ -538,7 +565,7 @@ export default function MyApprovalsPage() {
           </Card>
           {/* Right: detail */}
           {sel && (
-            <ApprovalDetail key={sel.id} item={sel} busy={decidingId === sel.id} onApprove={() => approve(sel)} onReject={(c: string) => reject(sel, c)} />
+            <ApprovalDetail key={sel.id} item={sel} busy={decidingId === sel.id} onApprove={(c: string) => approve(sel, c)} onReject={(c: string) => reject(sel, c)} />
           )}
         </div>
       )}
@@ -616,7 +643,7 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
                   <Btn variant={mode === 'reject' ? 'default' : 'primary'} icon={mode === 'approve' ? 'check' : 'x'} disabled={busy || (mode === 'reject' && comments.trim().length < 5)} onClick={() => {
                     if (busy) return;
                     if (mode === 'reject' && comments.trim().length < 5) { toast('Rejection remarks need at least 5 characters', 'red'); return; }
-                    if (mode === 'approve') onApprove();
+                    if (mode === 'approve') onApprove(comments);
                     else onReject(comments);
                     setMode(null); setComments('');
                   }}>{busy ? <><span className="spin" style={{ display: 'inline-block', marginRight: 6, verticalAlign: 'middle' }} />Saving…</> : mode === 'approve' ? 'Confirm approval' : 'Confirm rejection'}</Btn>
@@ -626,13 +653,27 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
           </div>
         )}
       </Card>
-      {/* Approval chain */}
-      <Card title="Approval chain" sub={`${r.stages.length} level${r.stages.length !== 1 ? 's' : ''}`}>
-        <Timeline items={r.stages.map((s: any, i: number) => ({
-          t: `Level ${i + 1}: ${s.name}`,
-          s: s.approvers.map((a: any) => `${a.name} · ${a.status}${a.viaProxy ? ' (via proxy)' : ''}${a.escalation ? ` — ${a.escalation}` : ''}`).join(', '),
-          state: s.approvers.some((a: any) => a.status === 'pending') ? (i === r.curLevel ? 'cur' : '') : (s.approvers.every((a: any) => a.status === 'approved') ? 'done' : ''),
-        }))} />
+      {/* Approval chain — HRMS_BUG_566: every configured level with its own status */}
+      <Card title="Approval chain" sub={r.stages.length ? `${r.stages.length} level${r.stages.length !== 1 ? 's' : ''} from the configured workflow` : 'No workflow chain recorded on this request'}>
+        {r.stages.length === 0 ? (
+          <div className="muted xs" style={{ padding: 8 }}>This request has no saved approval chain. Ask HR to configure the workflow in Approval Config; decisions fall back to the admin role gate.</div>
+        ) : (
+          <Timeline items={r.stages.map((s: any, i: number) => {
+            // Termination / resignation rows carry the level status on the stage
+            // itself (server `chain`); the other request types keep it on their
+            // single approver entry — read both shapes.
+            const a0 = Array.isArray(s.approvers) ? s.approvers[0] : null;
+            const status = String(s.status || a0?.status || 'pending').toLowerCase();
+            const label = STEP_STATUS[status]?.[0] || String(status);
+            const actedAt = s.actedAt || a0?.at || '';
+            const notes = [s.comment || a0?.comment, a0?.viaProxy ? 'via proxy' : '', a0?.escalation].filter(Boolean).filter((v: unknown) => typeof v === 'string' && v.trim());
+            return {
+              t: `Level ${i + 1}: ${s.name}`,
+              s: `${label}${actedAt ? ` · ${actedAt}` : ''}${notes.length ? ` — ${notes.join(' · ')}` : ''}${status === 'waiting' ? ' (later level)' : ''}`,
+              state: status === 'pending' ? 'cur' : (status === 'approved' || status === 'rejected' ? 'done' : ''),
+            };
+          })} />
+        )}
       </Card>
     </div>
   );

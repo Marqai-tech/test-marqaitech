@@ -261,10 +261,11 @@ async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequest
         steps,
       }));
     }
-    /* BUG_310 — the row's own TERM-nnn wins over the shared REQ-nnn reference */
+    /* BUG_310 / HRMS_BUG_565 — every termination shows its own TERM-nnn (drawn + persisted when the row predates the numbering); the shared REQ-nnn reference is only the last resort */
+    const { ensureRowRequestNo } = await import('@/lib/request-numbering');
     const termRowNos = new Map<string, string>();
-    for (const r of rows) { if (r.requestNo) termRowNos.set(String(r.id), String(r.requestNo)); }
-    const nos = await refRequestNos(db as any, tenantId, 'termination', list.map((q) => q.refId));
+    for (const r of rows) { termRowNos.set(String(r.id), String(await ensureRowRequestNo(db as any, tenantId, 'termination', 'Termination', String(r.id), r.requestNo) || '')); }
+    const nos = await refRequestNos(db as any, tenantId, 'termination', list.filter((q) => !termRowNos.get(q.refId)).map((q) => q.refId));
     for (const q of list) out.push({ ...q, requestNo: termRowNos.get(q.refId) || nos.get(q.refId) || '' });
   } catch (e) { console.error('approval-requests history (termination):', e); }
 
@@ -297,10 +298,11 @@ async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequest
         steps,
       }));
     }
-    /* BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn reference */
+    /* BUG_310 / HRMS_BUG_565 — every resignation shows its own RES-nnn (drawn + persisted when the row predates the numbering); the shared REQ-nnn reference is only the last resort */
+    const { ensureRowRequestNo: ensureResNo } = await import('@/lib/request-numbering');
     const resRowNos = new Map<string, string>();
-    for (const r of rows) { if (r.requestNo) resRowNos.set(String(r.id), String(r.requestNo)); }
-    const nos = await refRequestNos(db as any, tenantId, 'resignation', list.map((q) => q.refId));
+    for (const r of rows) { resRowNos.set(String(r.id), String(await ensureResNo(db as any, tenantId, 'resignation', 'Resignation', String(r.id), r.requestNo) || '')); }
+    const nos = await refRequestNos(db as any, tenantId, 'resignation', list.filter((q) => !resRowNos.get(q.refId)).map((q) => q.refId));
     for (const q of list) out.push({ ...q, requestNo: resRowNos.get(q.refId) || nos.get(q.refId) || '' });
   } catch (e) { console.error('approval-requests history (resignation):', e); }
 
