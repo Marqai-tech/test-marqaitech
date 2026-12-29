@@ -78,6 +78,10 @@ interface ScheduleForm {
   duration: number;
   location: string;
   meetingUrl: string;
+  // QA (mandatory scheduling SLA): panel accept-by + feedback-due-by are
+  // required — enforced by the API on POST /api/interviews.
+  confirmationDeadline: string;
+  feedbackDeadline: string;
 }
 
 const emptyForm: ScheduleForm = {
@@ -89,6 +93,8 @@ const emptyForm: ScheduleForm = {
   duration: 60,
   location: '',
   meetingUrl: '',
+  confirmationDeadline: '',
+  feedbackDeadline: '',
 };
 
 export function ScheduleInterview() {
@@ -158,6 +164,25 @@ export function ScheduleInterview() {
       setFormError('Location is required for an offline (in-person) interview — add the office/room details');
       return;
     }
+    // QA (mandatory scheduling SLA): both deadlines are required on every
+    // scheduling path (the API rejects the request without them).
+    if (!form.confirmationDeadline) {
+      setFormError('Panel confirm by is required — set the deadline for the panel to accept the invite');
+      return;
+    }
+    if (!form.feedbackDeadline) {
+      setFormError('Feedback due by is required — set when the panel must submit their feedback');
+      return;
+    }
+    const startMs = new Date(`${form.date}T${form.time || '00:00'}`).getTime();
+    if (new Date(form.confirmationDeadline).getTime() > startMs) {
+      setFormError('Panel confirm by must be on or before the interview start — panelists cannot accept after the interview has begun');
+      return;
+    }
+    if (new Date(form.feedbackDeadline).getTime() < startMs) {
+      setFormError('Feedback due by must be on or after the interview start — the panel writes feedback after the interview');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch('/api/interviews', {
@@ -174,6 +199,8 @@ export function ScheduleInterview() {
           duration: Number(form.duration) || 60,
           location: form.location.trim() || undefined,
           meetingUrl: form.mode === 'online' ? (form.meetingUrl.trim() || undefined) : undefined,
+          confirmationDeadline: form.confirmationDeadline || undefined,
+          feedbackDeadline: form.feedbackDeadline || undefined,
         }),
       });
       const data = await res.json();
@@ -386,6 +413,24 @@ export function ScheduleInterview() {
                 value={form.duration}
                 onChange={(e) => setForm({ ...form, duration: Number(e.target.value) || 60 })}
               />
+            </div>
+            <div>
+              <Label>Panel confirm by <span className="text-red-500">*</span></Label>
+              <Input
+                type="datetime-local"
+                value={form.confirmationDeadline}
+                onChange={(e) => setForm({ ...form, confirmationDeadline: e.target.value })}
+              />
+              <p className="text-xs text-muted-foreground mt-1">Panelists must accept (or decline) by this time — on or before the interview start.</p>
+            </div>
+            <div>
+              <Label>Feedback due by <span className="text-red-500">*</span></Label>
+              <Input
+                type="datetime-local"
+                value={form.feedbackDeadline}
+                onChange={(e) => setForm({ ...form, feedbackDeadline: e.target.value })}
+              />
+              <p className="text-xs text-muted-foreground mt-1">The panel's interview feedback is due by this time.</p>
             </div>
             {form.mode === 'onsite' && (
               <div className="md:col-span-2">

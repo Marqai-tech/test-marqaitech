@@ -307,6 +307,18 @@ export default function ScheduleScreen({
       return;
     }
     if (selectedPanelIds.length === 0) { toast.error('Select at least one panel member'); return; }
+    // QA (mandatory scheduling SLA): an interview can no longer be booked
+    // without the two deadlines — the panel must know when to accept, and
+    // HR must know when feedback is due.
+    if (!form.confirmationDeadline) { toast.error('Panel confirm by is required — set the deadline for the panel to accept the invite'); return; }
+    if (!form.feedbackDeadline) { toast.error('Feedback due by is required — set when the panel must submit their feedback'); return; }
+    const startMs = new Date(`${form.date}T${form.time || '00:00'}`).getTime();
+    if (new Date(form.confirmationDeadline).getTime() > startMs) {
+      toast.error('“Panel confirm by” must be on or before the interview start — panelists cannot accept after the interview has begun'); return;
+    }
+    if (new Date(form.feedbackDeadline).getTime() < startMs) {
+      toast.error('“Feedback due by” must be on or after the interview start — the panel writes feedback after the interview'); return;
+    }
     if (unavailableSelected.length > 0) {
       const names = unavailableSelected.map(uid => panelMembers.find(p => p.userId === uid)?.name).join(', ');
       toast.error(`Cannot select unavailable members: ${names}`);
@@ -357,7 +369,7 @@ export default function ScheduleScreen({
   const stepDone: Record<string, boolean> = {
     candidate: !!selectedAppId,
     panel: selectedPanelIds.length > 0,
-    schedule: !!form.date && !pastDate,
+    schedule: !!form.date && !pastDate && !!form.confirmationDeadline && !!form.feedbackDeadline,
   };
 
   const STEPS = [
@@ -745,12 +757,14 @@ export default function ScheduleScreen({
                 </div>
               </div>
               <div>
-                <label className={LABEL_CLS}>Panel confirm by</label>
+                <label className={LABEL_CLS}>Panel confirm by <span className="text-red-500">*</span></label>
                 <input type="datetime-local" value={form.confirmationDeadline} onChange={e => setForm({ ...form, confirmationDeadline: e.target.value })} className={INPUT_CLS} />
+                <p className="mt-1 text-[10px] text-slate-400">Panelists must accept (or decline) by this time — on or before the interview start.</p>
               </div>
               <div>
-                <label className={LABEL_CLS}>Feedback due by</label>
+                <label className={LABEL_CLS}>Feedback due by <span className="text-red-500">*</span></label>
                 <input type="datetime-local" value={form.feedbackDeadline} onChange={e => setForm({ ...form, feedbackDeadline: e.target.value })} className={INPUT_CLS} />
+                <p className="mt-1 text-[10px] text-slate-400">The panel's interview feedback is due by this time.</p>
               </div>
             </div>
           </section>

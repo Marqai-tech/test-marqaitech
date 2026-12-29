@@ -117,6 +117,53 @@ interface RecruiterNote { text: string; at: string; }
 
 interface FeedbackNote { id: string; message: string; senderName: string; senderRole: string; createdAt: string; }
 
+/* ── Interview + panel (GET /api/interviews) — shown in the candidate view
+   so HR can see WHO the panel interviewers are for each candidate round. */
+interface InterviewPanelMemberLite {
+  id: string;
+  name?: string | null;
+  email?: string | null;
+  designation?: string | null;
+  confirmationStatus?: string | null;
+  hasFeedback?: boolean;
+}
+
+interface InterviewRow {
+  id: string;
+  jobApplicationId: string;
+  type?: string;
+  mode?: string;
+  date?: string;
+  time?: string;
+  status?: string;
+  round?: number | null;
+  candidateName?: string | null;
+  candidateEmail?: string | null;
+  jobTitle?: string | null;
+  panelMembers?: InterviewPanelMemberLite[];
+}
+
+const INTERVIEW_TYPE_LABELS: Record<string, string> = {
+  ai: 'AI Interview', technical: 'Technical', hr: 'HR', offline_panel: 'Panel',
+  managerial: 'Managerial', cultural: 'Cultural', final: 'Final', portfolio: 'Portfolio',
+};
+
+const PANEL_CONFIRM_CLS: Record<string, string> = {
+  accepted: 'border-green-200 bg-green-50 text-green-700',
+  declined: 'border-red-200 bg-red-50 text-red-700',
+  pending: 'border-amber-200 bg-amber-50 text-amber-700',
+};
+
+function interviewTypeLabel(type?: string | null): string {
+  if (!type) return 'Interview';
+  return INTERVIEW_TYPE_LABELS[type] || type.charAt(0).toUpperCase() + type.slice(1).replace(/_/g, ' ');
+}
+
+function panelConfirmLabel(s?: string | null): string {
+  const v = (s || 'pending').toLowerCase();
+  return PANEL_CONFIRM_CLS[v] ? v : 'pending';
+}
+
 /* ─────────────────────────── design-system tokens ────────────────────────── */
 
 /* Filter-bar controls: fixed height, NO w-full — explicit widths below must
@@ -266,6 +313,9 @@ export function FindCandidates() {
   const [fbSending, setFbSending] = useState(false);
   const [fbHistory, setFbHistory] = useState<FeedbackNote[]>([]);
   const [fbLoading, setFbLoading] = useState(false);
+  /* Interviews for the panel visibility card (QA feedback: after scheduling,
+     the candidate view had no way to see WHO the panel interviewers are). */
+  const [interviews, setInterviews] = useState<InterviewRow[]>([]);
   const profileScrollRef = useRef<HTMLDivElement | null>(null);
 
   // actions
@@ -308,6 +358,19 @@ export function FindCandidates() {
 
   useEffect(() => { fetchData(); }, [fetchData]);
   useEffect(() => { fetchJobs(); }, [fetchJobs]);
+
+  /* Interview list (panel per candidate) — non-fatal: on failure the panel
+     card simply renders its empty state instead of blocking the screen. */
+  const fetchInterviews = useCallback(async () => {
+    try {
+      const res = await fetch('/api/interviews?limit=200', { headers: getAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setInterviews(Array.isArray(data?.data) ? data.data : []);
+      }
+    } catch { /* panel card shows its empty state */ }
+  }, []);
+  useEffect(() => { queueMicrotask(() => fetchInterviews()); }, [fetchInterviews]);
 
   /* ──────────────────────────── derived values ──────────────────────────── */
 
@@ -355,6 +418,18 @@ export function FindCandidates() {
     () => (viewEmail ? entries.find(e => e.candidateEmail === viewEmail) || null : null),
     [entries, viewEmail],
   );
+
+  /* All interviews of one candidate — match by their application IDs, with an
+     email fallback for rows created before the application link existed. */
+  const entryInterviews = useCallback((e: CandidateEntry): InterviewRow[] => {
+    const appIds = new Set((e.applications || []).map(a => a.id).filter(Boolean));
+    const email = (e.candidateEmail || '').toLowerCase();
+    return interviews
+      .filter(iv => (iv.jobApplicationId && appIds.has(iv.jobApplicationId))
+        || (email && !!iv.candidateEmail && iv.candidateEmail.toLowerCase() === email))
+      .sort((a, b) => (Number(a.round || 0) - Number(b.round || 0))
+        || new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
+  }, [interviews]);
 
   const hasActiveFilters = filters.jobId !== 'all' || filters.q.trim() !== '' || filters.source !== 'all'
     || filters.minExp !== '' || filters.maxExp !== '' || filters.status !== 'all';
@@ -693,6 +768,13 @@ export function FindCandidates() {
       e.matchScore != null ? `${Math.round(e.matchScore)}% match` : '',
     ].filter(Boolean).join(' · ');
 
+    /* Interview + panel at a glance — QA feedback: the candidate card showed
+       nothing about the scheduled round or WHO the panel interviewers are. */
+    const ivs = entryInterviews(e);
+    const glanceIv = ivs.find(i => i.status === 'scheduled' || i.status === 'rescheduled') || ivs[ivs.length - 1] || null;
+    const glancePanel = (glanceIv?.panelMembers || [])
+      .map(p => p.name).filter((n): n is string => !!n);
+
     return (
       <div key={e.candidateEmail} className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-green-200 hover:shadow">
         {/* identity row — avatar + name/role left, status badge right */}
@@ -717,6 +799,19 @@ export function FindCandidates() {
 
         {/* skills — max 4 chips, then "+N more" so cards stay even */}
         <div className="mt-2">{skillChips(e.skills || [], 4)}</div>
+
+        {/* interview + panel at a glance — round, slot and the panel names */}
+        {glanceIv && (
+          <div
+            className="mt-2 rounded-lg border border-purple-200 bg-purple-50/70 px-2 py-1.5"
+            title={`Round ${glanceIv.round && glanceIv.round > 0 ? glanceIv.round : 1} panel: ${glancePanel.join(', ')}`}
+          >
+            <p className="truncate text-[10px] font-bold text-purple-800">
+              Round {glanceIv.round && glanceIv.round > 0 ? glanceIv.round : 1} · {fmtDate(glanceIv.date)}
+              {glanceIv.time ? ` · ${glanceIv.time}` : ''} · Panel: {glancePanel.length ? glancePanel.join(', ') : 'not assigned yet'}
+            </p>
+          </div>
+        )}
 
         {/* footer — one-click advance button, email, View Profile; always bottom-aligned */}
         <div className="mt-auto pt-3">
@@ -743,6 +838,9 @@ export function FindCandidates() {
     const primary = e.applications?.[0] || null;
     const parsedNotes = parseApplicationNotes(primary?.notes);
     const parsed = e.parsedResume;
+    // This candidate's interview rounds (with panel members) for the
+    // Interviews & Panel card below.
+    const eInterviews = entryInterviews(e);
     // Stage guidance — the profile header banner routes HR to the tab that
     // owns the follow-up action for the CURRENT stage (shortlisted / interview
     // / offered). Dismissal is per candidate + per stage, so advancing the
@@ -956,6 +1054,94 @@ export function FindCandidates() {
                   <p className="text-[11px] text-slate-400">No linked applications.</p>
                 )}
               </div>
+            </div>
+
+            {/* interviews & panel — QA feedback: after scheduling, the
+                candidate view never showed WHO the panel interviewers are.
+                Every round is listed with its panel, each member's accept
+                status and their feedback flag. */}
+            <div className={CARD_CLS + ' p-4'}>
+              <CardHead
+                icon={<Calendar className="h-4 w-4 text-green-600" />}
+                title={`Interviews & Panel (${eInterviews.length})`}
+                right={eInterviews.length > 0 ? (
+                  <button
+                    onClick={() => { if (typeof window !== 'undefined' && eInterviews[0]?.jobApplicationId) window.location.href = `/interviews/candidate/${eInterviews[0].jobApplicationId}`; }}
+                    className="inline-flex h-[28px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-green-700 transition hover:border-green-300 hover:bg-green-50"
+                    title="Open this candidate's rounds in Interview Management"
+                  >
+                    Open in Interview Management
+                  </button>
+                ) : undefined}
+              />
+              {eInterviews.length > 0 ? (
+                <div className="space-y-2">
+                  {eInterviews.map(iv => {
+                    const panel = iv.panelMembers || [];
+                    const acceptedCount = panel.filter(p => (p.confirmationStatus || 'pending') === 'accepted').length;
+                    const mode = iv.mode === 'onsite' ? 'Offline' : iv.mode === 'phone' ? 'Phone' : iv.mode === 'online' ? 'Online' : '';
+                    return (
+                      <div key={iv.id} className="rounded-lg border border-slate-200 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex h-[22px] items-center rounded-full border border-purple-200 bg-purple-50 px-2 text-[10px] font-bold text-purple-700">
+                              Round {iv.round && Number(iv.round) > 0 ? iv.round : 1}
+                            </span>
+                            <span className="text-xs font-bold text-slate-800">{interviewTypeLabel(iv.type)}</span>
+                            <span className="text-[10px] text-slate-500">
+                              {fmtDate(iv.date)}{iv.time ? ` · ${iv.time}` : ''}{mode ? ` · ${mode}` : ''}
+                            </span>
+                          </div>
+                          <span className={`inline-flex h-[22px] items-center rounded-full border px-2 text-[10px] font-bold capitalize ${
+                            iv.status === 'scheduled' || iv.status === 'rescheduled' ? 'border-amber-200 bg-amber-50 text-amber-700' :
+                            iv.status === 'completed' ? 'border-green-200 bg-green-50 text-green-700' :
+                            iv.status === 'cancelled' ? 'border-red-200 bg-red-50 text-red-700' :
+                            'border-slate-200 bg-slate-50 text-slate-600'
+                          }`}>
+                            {(iv.status || '—').replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <div className="mt-2 space-y-1.5">
+                          {panel.length > 0 ? panel.map(pm => {
+                            const conf = panelConfirmLabel(pm.confirmationStatus);
+                            return (
+                              <div key={pm.id} className="flex flex-wrap items-center justify-between gap-1.5 rounded-md bg-slate-50/70 px-2 py-1.5">
+                                <div className="min-w-0">
+                                  <span className="text-[11px] font-bold text-slate-800">{pm.name || 'Panelist'}</span>
+                                  {pm.designation && pm.designation !== '—' && (
+                                    <span className="ml-1.5 text-[10px] text-slate-500">{pm.designation}</span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`inline-flex h-[20px] items-center rounded-full border px-2 text-[10px] font-bold capitalize ${PANEL_CONFIRM_CLS[conf]}`}>
+                                    {conf}
+                                  </span>
+                                  {pm.hasFeedback && (
+                                    <span className="inline-flex h-[20px] items-center rounded-full border border-blue-200 bg-blue-50 px-2 text-[10px] font-bold text-blue-700">Feedback given</span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          }) : (
+                            <p className="text-[11px] text-slate-400">No panel members assigned to this round.</p>
+                          )}
+                        </div>
+                        {panel.length > 0 && (
+                          <p className="mt-1.5 text-[10px] font-semibold text-slate-500">
+                            Panel acceptance: {acceptedCount} of {panel.length} accepted
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  {primary && (primary.status === 'interview' || primary.status === 'interview_completed')
+                    ? 'No interview scheduled yet — book the round from Scheduled Interviews → Schedule Interview.'
+                    : 'No interviews scheduled for this candidate yet.'}
+                </p>
+              )}
             </div>
 
             {/* HR feedback to candidate — composer + history. The candidate reads

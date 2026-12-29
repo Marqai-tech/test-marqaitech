@@ -1298,6 +1298,9 @@ export default function RecruitmentPage() {
     type: 'technical', date: '', time: '10:00', duration: 60,
     // Offline interview support: 'online' (video) | 'onsite' (in-person) | 'phone'.
     mode: 'online', location: '', meetingUrl: '', instructions: '',
+    // QA (mandatory scheduling SLA): panel confirmation + feedback deadlines
+    // are required on every scheduling path.
+    confirmationDeadline: '', feedbackDeadline: '',
   });
   const [panelMembers, setPanelMembers] = useState<Array<{id: string; userId: string; name: string; email: string; designation: string; department: string; role: string; availability: string; reason: string; conflictTime: string}>>([]);
   const [selectedPanelIds, setSelectedPanelIds] = useState<string[]>([]); // user IDs
@@ -1330,6 +1333,17 @@ export default function RecruitmentPage() {
       toast.error(`Cannot select unavailable members: ${names}. Please remove them and try again.`);
       return;
     }
+    // QA (mandatory scheduling SLA): an interview can no longer be booked
+    // without both deadlines — panel accept-by and feedback-due-by.
+    if (!interviewForm.confirmationDeadline) { toast.error('Panel confirm by is required — set the deadline for the panel to accept the invite'); return; }
+    if (!interviewForm.feedbackDeadline) { toast.error('Feedback due by is required — set when the panel must submit their feedback'); return; }
+    const interviewStartMs = new Date(`${interviewForm.date}T${interviewForm.time || '00:00'}`).getTime();
+    if (new Date(interviewForm.confirmationDeadline).getTime() > interviewStartMs) {
+      toast.error('“Panel confirm by” must be on or before the interview start — panelists cannot accept after the interview has begun'); return;
+    }
+    if (new Date(interviewForm.feedbackDeadline).getTime() < interviewStartMs) {
+      toast.error('“Feedback due by” must be on or after the interview start — the panel writes feedback after the interview'); return;
+    }
     setSchedulingInterview(true);
     try {
       const res = await fetch('/api/interviews', {
@@ -1347,6 +1361,8 @@ export default function RecruitmentPage() {
           location: interviewForm.location.trim() || undefined,
           meetingUrl: interviewForm.meetingUrl.trim() || undefined,
           instructions: interviewForm.instructions.trim() || undefined,
+          confirmationDeadline: interviewForm.confirmationDeadline || undefined,
+          feedbackDeadline: interviewForm.feedbackDeadline || undefined,
           panelMemberIds: selectedPanelIds, // send user IDs, not emails
         }),
       });
@@ -1356,7 +1372,7 @@ export default function RecruitmentPage() {
       setScheduleAppId(null);
       setSelectedPanelIds([]);
       setPanelMembers([]);
-      setInterviewForm({ type: 'technical', date: '', time: '10:00', duration: 60, mode: 'online', location: '', meetingUrl: '', instructions: '' });
+      setInterviewForm({ type: 'technical', date: '', time: '10:00', duration: 60, mode: 'online', location: '', meetingUrl: '', instructions: '', confirmationDeadline: '', feedbackDeadline: '' });
       fetchData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to schedule interview');
@@ -3838,6 +3854,19 @@ export default function RecruitmentPage() {
                     <p className="text-[11px] text-thb-text-muted mt-1">Where the panel and candidate will report.</p>
                   </div>
                 )}
+              </div>
+              {/* QA (mandatory scheduling SLA): panel accept-by + feedback-due-by */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-thb-text-secondary mb-1">Panel confirm by *</label>
+                  <input type="datetime-local" value={interviewForm.confirmationDeadline} onChange={(e) => setInterviewForm(prev => ({ ...prev, confirmationDeadline: e.target.value }))} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
+                  <p className="text-[11px] text-thb-text-muted mt-1">Panelists must accept (or decline) by this time — on or before the interview start.</p>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-thb-text-secondary mb-1">Feedback due by *</label>
+                  <input type="datetime-local" value={interviewForm.feedbackDeadline} onChange={(e) => setInterviewForm(prev => ({ ...prev, feedbackDeadline: e.target.value }))} className="w-full px-3 py-2.5 rounded-lg border border-thb-border text-sm" />
+                  <p className="text-[11px] text-thb-text-muted mt-1">The panel's interview feedback is due by this time.</p>
+                </div>
               </div>
               {interviewForm.mode === 'online' && (
                 <div>
