@@ -405,7 +405,9 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
       ],
     },
     // BUG_386/413 — the onboarding Emergency step writes the first contact to
-    // the Employee record; the request edits that same contact.
+    // the Employee record; the request edits that same contact. BUG_560 — the
+    // row's Alternate Phone (onboarding key altPhone) is captured too, so it is
+    // requestable exactly like the sheet lists; it lives only in the section JSON.
     {
       k: 'emergency', name: 'Emergency Contact', ic: 'phone', by: 'You',
       src: 'ESS onboarding · Emergency section · Contact 1',
@@ -416,6 +418,7 @@ function buildCats(me: any, secMap: Record<string, any>, masters: any): CatDef[]
           opts: ['Father', 'Mother', 'Spouse', 'Sibling', 'Friend', 'Other'].filter(x => x !== PROVIDER(me?.emergencyContactRelation || emergency.contacts?.[0]?.relationship)).map(x => ({ value: x, label: x })),
         },
         { label: 'Phone Number', col: 'emergencyContactPhone', v: PROVIDER(me?.emergencyContactPhone || emergency.contacts?.[0]?.phone) },
+        { label: 'Alternate Phone', col: 'emergencyAltPhone', v: PROVIDER(emergency.contacts?.[0]?.altPhone) },
       ],
     },
     {
@@ -502,7 +505,10 @@ function FamilyEditor({ initial, setEntries }: { initial: any[]; setEntries: (ro
 
 function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (val: any) => void }) {
   const employers: any[] = Array.isArray(initial?.employers) && initial.employers.length ? initial.employers : [{ company: '', designation: '', joinDate: '', resignDate: '', isCurrent: false }];
-  const education: any[] = Array.isArray(initial?.education) && initial.education.length ? initial.education : [{ degree: '', institute: '', university: '', passMonth: '', passYear: '', percentage: '', division: '' }];
+  // BUG_560 — education rows mirror the onboarding qualification row exactly
+  // (degree, institute, university, subject = Specialization, passing month /
+  // year, percentage, division) — nothing that onboarding never captured.
+  const education: any[] = Array.isArray(initial?.education) && initial.education.length ? initial.education : [{ degree: '', institute: '', university: '', subject: '', passMonth: '', passYear: '', percentage: '', division: '' }];
   const updEmp = (i: number, k: string, v: any) => setEntries({ ...initial, employers: employers.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
   const updEdu = (i: number, k: string, v: any) => setEntries({ ...initial, education: education.map((r, j) => (j === i ? { ...r, [k]: v } : r)) });
   return (
@@ -534,6 +540,8 @@ function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (
           </div>
           <div className="obw-fgrid" style={GRID_2}>
             <Field label="Degree / Course" req><input className="inp" value={r.degree || ''} onChange={e => updEdu(i, 'degree', e.target.value)} /></Field>
+            {/* BUG_560 — Specialization (onboarding row key `subject`), listed in the Expected Update Request Fields sheet */}
+            <Field label="Specialization"><input className="inp" value={r.subject || ''} onChange={e => updEdu(i, 'subject', e.target.value)} /></Field>
             <Field label="Institute" req><input className="inp" value={r.institute || ''} onChange={e => updEdu(i, 'institute', e.target.value)} /></Field>
             <Field label="University / Board"><input className="inp" value={r.university || ''} onChange={e => updEdu(i, 'university', e.target.value)} /></Field>
             <Field label="Passing month / year"><input className="inp" value={`${r.passMonth || ''} ${r.passYear || ''}`.trim()} onChange={e => { const parts = e.target.value.split(' '); updEdu(i, 'passMonth', parts[0] || ''); updEdu(i, 'passYear', (parts[1] || '').replace(/\D/g, '').slice(0, 4)); }} placeholder="May 2020" /></Field>
@@ -542,7 +550,7 @@ function ExperienceEditor({ initial, setEntries }: { initial: any; setEntries: (
           </div>
         </div>
       ))}
-      <Btn small variant="ghost" icon="plus" onClick={() => setEntries({ ...initial, education: [...education, { degree: '', institute: '', university: '', passMonth: '', passYear: '', percentage: '', division: '' }] })}>Add qualification</Btn>
+      <Btn small variant="ghost" icon="plus" onClick={() => setEntries({ ...initial, education: [...education, { degree: '', institute: '', university: '', subject: '', passMonth: '', passYear: '', percentage: '', division: '' }] })}>Add qualification</Btn>
     </div>
   );
 }
@@ -660,9 +668,10 @@ function NewRequest({
   /** BUG_441 — inline validation for a single field value (DOB / mobile); returns the error text or ''. */
   const fieldError = (x: FieldDef, raw: string): string => {
     if (x.col === 'dateOfBirth') return dateOfBirthError(isoFromDMY(raw), dateOfJoining) || '';
-    // BUG_305 — 'alternatePhone' is not captured anywhere, so it is never a
-    // field here; only the real mobile / emergency-contact numbers validate.
-    if (x.col && ['phone', 'emergencyContactPhone'].includes(x.col)) {
+    // BUG_560 — the Employee column 'alternatePhone' is never captured, so it is
+    // never a field here; the real mobile numbers validate: the mobile, the
+    // emergency contact phone and the contact's alternate phone (onboarding row).
+    if (x.col && ['phone', 'emergencyContactPhone', 'emergencyAltPhone'].includes(x.col)) {
       const m = mobileTenDigits(raw);
       return m.ok ? '' : m.error;
     }
@@ -795,7 +804,9 @@ function NewRequest({
                   isCurrent: !!r.isCurrent,
                 })),
                 educationEntries: education.map((r: any) => ({
-                  degree: r.degree, institute: r.institute, university: r.university,
+                  // BUG_560 — explicit row shape (subject = Specialization); stale
+                  // keys of an older onboarding row can never leak into the payload.
+                  degree: r.degree, institute: r.institute, university: r.university, subject: r.subject || '',
                   passMonth: r.passMonth, passYear: r.passYear, percentage: r.percentage, division: r.division,
                 })),
               }),
@@ -819,7 +830,7 @@ function NewRequest({
           return;
         }
         const mobileValues: Record<string, string> = {};
-        for (const f of picked.filter(x => ['phone', 'emergencyContactPhone'].includes(String(x.col)))) {
+        for (const f of picked.filter(x => ['phone', 'emergencyContactPhone', 'emergencyAltPhone'].includes(String(x.col)))) {
           // Already validated above — keep the normalised local 10 digits.
           const m = mobileTenDigits(vals[f.label].v || '');
           if (m.ok) mobileValues[f.label] = m.digits;

@@ -108,6 +108,10 @@ export const SECTION_JSON_FIELDS: Record<string, { section: string; key: string 
   workPermitDetails: { section: 'overseas', key: 'workPermitDetails' },
   // Bank section — branch of the salary account
   bankBranch: { section: 'bank', key: 'branch' },
+  // BUG_560 — Emergency section: Contact 1's alternate phone. The onboarding
+  // Emergency step stores it ONLY inside the contact row (contacts[0].altPhone),
+  // never on the Employee column, so it is addressed by a dotted JSON path.
+  emergencyAltPhone: { section: 'emergency', key: 'contacts.0.altPhone' },
 };
 /** Field names that live in the onboarding Personal section JSON. */
 export const PERSONAL_SECTION_JSON_FIELDS: readonly string[] = Object.entries(SECTION_JSON_FIELDS)
@@ -115,6 +119,33 @@ export const PERSONAL_SECTION_JSON_FIELDS: readonly string[] = Object.entries(SE
   .map(([k]) => k);
 export function isSectionJsonField(fieldName: string): boolean {
   return fieldName in SECTION_JSON_FIELDS;
+}
+
+/**
+ * BUG_560 — a section key may address a NESTED value with a dotted path
+ * ('contacts.0.altPhone'): numeric segments index arrays, the rest are keys.
+ */
+function sectionPathGet(data: Record<string, unknown>, path: string): unknown {
+  return path.split('.').reduce<unknown>((node, key) => {
+    if (node === null || node === undefined || typeof node !== 'object') return undefined;
+    return (node as Record<string, unknown>)[key];
+  }, data);
+}
+
+/** Immutable write of `value` at `path` inside the section JSON (creates missing objects / arrays). */
+export function sectionPathSet(root: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {
+  const keys = path.split('.');
+  const cloneNode = (node: unknown): unknown => (Array.isArray(node) ? [...node] : node && typeof node === 'object' ? { ...(node as Record<string, unknown>) } : node);
+  const out: Record<string, unknown> = { ...root };
+  let ref: Record<string, unknown> = out;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (i === keys.length - 1) { ref[key] = value; break; }
+    const next = cloneNode(ref[key]) ?? (/^\d+$/.test(keys[i + 1]) ? [] : {});
+    ref[key] = next;
+    ref = next as Record<string, unknown>;
+  }
+  return out;
 }
 
 /**
@@ -133,19 +164,27 @@ export const EXTRA_REQUESTABLE_FIELD_RULES: Record<string, { sensitivity: FieldS
   workPermitDetails:  { sensitivity: 'high', category: 'kyc',        label: 'Work Permit Details' },
   bankBranch:         { sensitivity: 'high', category: 'financial',   label: 'Bank Branch' },
   grade:              { sensitivity: 'high', category: 'employment',  label: 'Grade' },
+  // BUG_560 — the Emergency Contact's alternate phone (onboarding row key altPhone) is
+  // a real captured field: low-risk like the rest of the Emergency section.
+  emergencyAltPhone:   { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
 };
 
 /**
- * BUG_379/380/448 — Health and Statutory were removed from onboarding, so
+ * BUG_379/380/448/560 — Health and Statutory were removed from onboarding, so
  * they are not part of the Update Request form either. A direct API call
  * with one of these field names is refused with a clear reason (label shown).
+ * BUG_560 — Driving Licence, UPI ID and Domicile of Gujarat were removed from
+ * onboarding too (employee-config strips them from the rules); they are refused
+ * with the same explanation instead of a bare "Unknown field".
  */
 export const REMOVED_REQUEST_FIELDS: Record<string, string> = {
-  bloodGroup: 'Blood Group',
-  pfNumber: 'PF Number', pfUAN: 'PF UAN',
+  bloodGroup: 'Blood Group', height: 'Height', weight: 'Weight',
+  uan: 'UAN', pfNumber: 'PF Number', pfUAN: 'PF UAN',
   pfNomineeName: 'PF Nominee Name', pfNomineeRelation: 'PF Nominee Relationship', pfNomineePercentage: 'PF Nominee Share',
-  esiNumber: 'ESI Number', esiDispensary: 'ESI Dispensary', esiNomineeName: 'ESI Nominee Name', esiNomineeRelation: 'ESI Nominee Relationship',
+  esiNumber: 'ESI Number', esi: 'ESI Number', esiDispensary: 'ESI Dispensary', esiNomineeName: 'ESI Nominee Name', esiNomineeRelation: 'ESI Nominee Relationship',
   professionalTaxNumber: 'Professional Tax Number', lwfNumber: 'LWF Number',
+  drivingLicenceNumber: 'Driving Licence Number', drivingLicence: 'Driving Licence Number',
+  upiId: 'UPI ID', domicileOfGujarat: 'Domicile of Gujarat',
 };
 export const REMOVED_SECTION_REQUESTS: Record<string, string> = { health: 'Health' };
 
@@ -176,6 +215,8 @@ export const FIELD_SENSITIVITY: Record<string, { sensitivity: FieldSensitivity; 
   emergencyContactName: { sensitivity: 'low', category: 'contact',    label: 'Emergency Contact Name' },
   emergencyContactPhone: { sensitivity: 'low', category: 'contact',   label: 'Emergency Contact Phone' },
   emergencyContactRelation: { sensitivity: 'low', category: 'contact', label: 'Emergency Contact Relation' },
+  // BUG_560 — Contact 1's alternate phone (onboarding Emergency row, section JSON)
+  emergencyAltPhone:    { sensitivity: 'low',  category: 'contact',    label: 'Alternate Phone' },
   personalEmail:       { sensitivity: 'low',  category: 'contact',    label: 'Personal Email' },
 
   // Personal (high-risk — approval required)
@@ -431,7 +472,8 @@ export async function writeSectionJsonValue(
   const row = await engineDb(db).employeeProfileSection.findFirst({ where: { employeeId, sectionKey }, select: { id: true, data: true } });
   let data: Record<string, unknown> = {};
   try { data = row?.data ? (typeof row.data === 'string' ? JSON.parse(row.data) : row.data) : {}; } catch { data = {}; }
-  data = { ...data, [meta.key]: value };
+  // BUG_560 — dotted keys (contacts.0.altPhone) address a nested value.
+  data = meta.key.includes('.') ? sectionPathSet(data, meta.key, value) : { ...data, [meta.key]: value };
   const json = JSON.stringify(data);
   if (row?.id) {
     await (db as any).employeeProfileSection.update({ where: { id: row.id }, data: { data: json } });
@@ -479,7 +521,8 @@ export async function readEmployeeColumnValue(
       const emp = await engineDb(db).employee.findUnique({ where: { id: employeeId }, select: { id: true } });
       if (!emp) return { found: false, value: '' };
       const data = await readSectionJson(db, employeeId, sectionMeta.section);
-      return { found: true, value: asStoredString(data[sectionMeta.key]) };
+      // BUG_560 — dotted keys read the nested value (contacts.0.altPhone).
+      return { found: true, value: asStoredString(sectionMeta.key.includes('.') ? sectionPathGet(data, sectionMeta.key) : data[sectionMeta.key]) };
     }
     if (isRawProfileColumn(fieldName)) {
       try {
@@ -620,7 +663,7 @@ export async function applyEmployeeFieldChange(
   }
   const removedField = REMOVED_REQUEST_FIELDS[fieldName];
   if (removedField) {
-    return { ok: false, status: 400, applied: false, error: `${removedField} is no longer part of the profile form (the Health / Statutory section was removed from onboarding). Contact HR if the value on record needs a correction.` };
+    return { ok: false, status: 400, applied: false, error: `${removedField} is no longer part of the profile form (its section was removed from onboarding). Contact HR if the value on record needs a correction.` };
   }
   // BUG_305 — fields nobody ever captures (Alternate Phone, Spouse Name).
   const neverCaptured = NEVER_CAPTURED_REQUEST_FIELDS[fieldName];
@@ -1244,6 +1287,8 @@ export function sanitizeSectionPayload(
           degree,
           institute: asTrimmedString((q as Record<string, unknown>).institute, 160),
           university: asTrimmedString((q as Record<string, unknown>).university, 160),
+          // BUG_560 — Specialization (onboarding education row key `subject`)
+          subject: asTrimmedString((q as Record<string, unknown>).subject, 160),
           passMonth: asTrimmedString((q as Record<string, unknown>).passMonth, 20),
           passYear: asTrimmedString((q as Record<string, unknown>).passYear, 8),
           percentage: asTrimmedString((q as Record<string, unknown>).percentage, 20),
@@ -1537,35 +1582,59 @@ export async function applyProfileSectionChange(
     }
     // BUG_386 — education qualifications are stored on the onboarding
     // 'experience' section row (no dedicated table), so merge them there.
+    // BUG_560 — …AND in the Qualification table: the onboarding sync (BUG_467)
+    // and GET /api/my-profile read the live rows first ("live rows win"), so an
+    // approved request that only touched the JSON never reached My Profile.
+    // Specialization (onboarding key `subject`) lands on Qualification.certificate.
     const eduEntries = payload.educationEntries as Array<Record<string, unknown>> | undefined;
     if (Array.isArray(eduEntries)) {
-      statements.push((async () => {
-        const row = await (db as any).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'experience' } });
-        let current: Record<string, unknown> = {};
-        try { current = row?.data ? JSON.parse(row.data) : {}; } catch { current = {}; }
-        const merged = { ...current, education: eduEntries };
-        if (row) {
-          await (db as any).employeeProfileSection.update({
-            where: { id: row.id },
-            data: { data: JSON.stringify(merged), previousData: row.data || null, submissionVersion: { increment: 1 }, resubmittedAt: new Date() },
-          });
-        } else {
-          await (db as any).employeeProfileSection.create({
-            data: {
-              employeeId,
-              sectionKey: 'experience',
-              sectionName: 'Experience',
-              status: 'resubmitted',
-              data: JSON.stringify(merged),
-              submissionVersion: 1,
-            },
-          });
-        }
-      })());
+      const qualRows = eduEntries
+        .map((q) => {
+          const year = Number(String(q.passYear ?? '').trim());
+          const pct = Number(String(q.percentage ?? '').trim());
+          return {
+            employeeId,
+            degree: String(q.degree),
+            institution: String(q.institute || q.university || ''),
+            year: Number.isInteger(year) && year > 0 ? year : null,
+            percentage: q.percentage !== undefined && q.percentage !== null && q.percentage !== '' && !Number.isNaN(pct) ? pct : null,
+            certificate: (q.subject as string) || null,
+          };
+        })
+        .filter((q) => q.year !== null)
+        .map((q) => ({ ...q, year: q.year as number }));
+      if (qualRows.length) {
+        statements.push(
+          db.qualification.deleteMany({ where: { employeeId } }),
+          db.qualification.createMany({ data: qualRows }),
+        );
+      }
     }
-    if (!statements.length) return { applied: 0 };
-    await db.$transaction(statements);
-    return { applied: entries.length || (eduEntries?.length || 0) };
+    if (statements.length) await db.$transaction(statements);
+    if (Array.isArray(eduEntries)) {
+      const row = await (db as any).employeeProfileSection.findFirst({ where: { employeeId, sectionKey: 'experience' } });
+      let current: Record<string, unknown> = {};
+      try { current = row?.data ? JSON.parse(row.data) : {}; } catch { current = {}; }
+      const merged = { ...current, education: eduEntries };
+      if (row) {
+        await (db as any).employeeProfileSection.update({
+          where: { id: row.id },
+          data: { data: JSON.stringify(merged), previousData: row.data || null, submissionVersion: { increment: 1 }, resubmittedAt: new Date() },
+        });
+      } else {
+        await (db as any).employeeProfileSection.create({
+          data: {
+            employeeId,
+            sectionKey: 'experience',
+            sectionName: 'Experience',
+            status: 'resubmitted',
+            data: JSON.stringify(merged),
+            submissionVersion: 1,
+          },
+        });
+      }
+    }
+    return { applied: (payload.entries as Array<Record<string, unknown>>).length || (eduEntries?.length || 0) };
   }
 
   if (section === 'achievements') {
