@@ -4,7 +4,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getDataScope } from '@/lib/roleAccess';
 import { resolveCompanyScope } from '@/lib/companyScope';
 import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
-import { validatePhone, validateAadhaar, validatePAN, validateIFSC, validateBankAccount, validateOfficialEmail, validateUAN, validatePFNumber, validateNomineeName, validateLWFNumber } from '@/lib/validators';
+import { validateEmail, validatePhone, validateAadhaar, validatePAN, validateIFSC, validateBankAccount, validateOfficialEmail, validateUAN, validatePFNumber, validateNomineeName, validateLWFNumber } from '@/lib/validators';
 import { profilePhotoPayloadError, employeeIdsWithStoredPhoto, employeePhotoApiPath } from '@/lib/profile-photo';
 import { ensureEmployeeWriteColumns } from '@/lib/employee-profile-columns';
 import { computeExperienceYearsFromRows } from '@/lib/employee-experience';
@@ -1359,6 +1359,8 @@ export async function POST(request: Request) {
       taxId,
       salary,
       salaryCurrency,
+      // HRMS_BUG_293 — optional; Add Employee no longer sends it (see below).
+      paymentMode: paymentModeRaw,
       userId,
       role,
       avatar,
@@ -1411,6 +1413,21 @@ export async function POST(request: Request) {
         { status: 400, headers: corsHeaders() }
       );
     }
+
+    // HRMS_BUG_293 — Payment Mode was removed from the Add Employee form
+    // (change request). The API keeps it OPTIONAL for other callers (bulk
+    // import, API clients): a provided value must be a known mode, otherwise
+    // the tenant default 'Bank Transfer' applies — the joiner fills the bank
+    // details in ESS. Payroll-specific validations live in the payroll module.
+    const PAYMENT_MODES = ['Bank Transfer', 'Cash', 'Cheque'];
+    const paymentModeInput = typeof paymentModeRaw === 'string' ? paymentModeRaw.trim() : '';
+    if (paymentModeInput && !PAYMENT_MODES.includes(paymentModeInput)) {
+      return NextResponse.json(
+        { error: `Payment mode must be one of: ${PAYMENT_MODES.join(', ')}`, code: 'PAYMENT_MODE_INVALID', field: 'paymentMode' },
+        { status: 400, headers: corsHeaders() }
+      );
+    }
+    const paymentMode = paymentModeInput || 'Bank Transfer';
 
     const avatarError = profilePhotoPayloadError(avatar);
     if (avatarError) {
@@ -1485,15 +1502,30 @@ export async function POST(request: Request) {
         );
       }
     }
-    // BUG_499 — validateOfficialEmail runs ONLY when a real (company-provided)
-    // email was sent; when the official column falls back to the personal
-    // email there is nothing official to validate. The duplicate check stays
-    // for provided values only (the personal fallback is unique-checked above).
+    // HRMS_BUG_291 — the "no personal-provider domain" rule (gmail/yahoo…)
+    // is scoped to the Company Email ID. The personal email gets a format
+    // check only (any valid provider allowed); the `email` field, when it
+    // merely carries the personal email as the official-column fallback
+    // (company email left blank), is format-checked too. A distinct
+    // company-provided address keeps the official-email rule (BUG_499).
+    if (personalEmailNorm) {
+      const personalFmt = validateEmail(personalEmailNorm);
+      if (!personalFmt.valid) {
+        return NextResponse.json({ error: `Personal email: ${personalFmt.error}`, code: 'PERSONAL_EMAIL_INVALID', field: 'personalEmail' }, { status: 400, headers: corsHeaders() });
+      }
+    }
+    if (providedCompanyEmail) {
+      const companyResult = validateOfficialEmail(providedCompanyEmail);
+      if (!companyResult.valid) {
+        return NextResponse.json({ error: `Company email: ${companyResult.error}`, code: 'COMPANY_EMAIL_INVALID', field: 'companyEmail' }, { status: 400, headers: corsHeaders() });
+      }
+    }
     if (providedOfficialEmail) {
-      // Validate email format AND ensure it's an official email (not personal)
-      const emailResult = validateOfficialEmail(providedOfficialEmail);
+      const isPersonalFallback = !!personalEmailNorm && providedOfficialEmail.toLowerCase() === personalEmailNorm.toLowerCase();
+      // Validate email format AND (for a real company email) ensure it's an official email (not personal)
+      const emailResult = isPersonalFallback ? validateEmail(providedOfficialEmail) : validateOfficialEmail(providedOfficialEmail);
       if (!emailResult.valid) {
-        return NextResponse.json({ error: emailResult.error }, { status: 400, headers: corsHeaders() });
+        return NextResponse.json({ error: emailResult.error, ...(isPersonalFallback ? { code: 'PERSONAL_EMAIL_INVALID', field: 'personalEmail' } : {}) }, { status: 400, headers: corsHeaders() });
       }
       // BUG_432 — duplicate-email check runs BEFORE the Employee ID is generated
       // (further below), so a rejected create never burns a series number.
@@ -2852,6 +2884,8 @@ export async function POST(request: Request) {
           // best-effort compensation save failed; employee creation itself
           // always succeeds at this point.
           ...(compensationWarning ? { compensationWarning } : {}),
+          // HRMS_BUG_293 — the payment mode in effect (default Bank Transfer).
+          paymentMode,
           ...(invitationResult ? {
             invitation: invitationResult,
             // BUG_483 — the message names the real outcome: a failed provider

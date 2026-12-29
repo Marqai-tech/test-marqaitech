@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-db';
 import { hashPassword, verifyPassword, getTokenFromHeaders, verifyToken } from '@/lib/auth';
+import { syncEssActivationOnPasswordSet } from '@/lib/ess-activation-sync';
 
 /**
  * POST /api/auth/change-password — Task 134
@@ -134,7 +135,7 @@ export async function POST(request: Request) {
 
     const row = await db.user.findUnique({
       where: { id: userId },
-      select: { id: true, email: true, password: true, tenantId: true },
+      select: { id: true, email: true, password: true, tenantId: true, name: true, mustChangePassword: true },
     });
     if (!row) {
       return NextResponse.json({ error: 'User not found' }, { status: 404, headers: CORS });
@@ -205,8 +206,31 @@ export async function POST(request: Request) {
       `[ChangePassword] Password changed for ${row.email} (db=${db === platformDb ? 'platform' : 'tenant'}, mirrored=${mirrored})`,
     );
 
+    // HRMS_BUG_292 — first login with HR-issued credentials (the temporary
+    // password flag was still set): sync the account activation with the
+    // employee status so the joiner is not told "Account not activated" while
+    // the Directory shows them Active. Only an Active employee still before
+    // HR verification is activated (see shouldActivateOnPasswordSet); best
+    // effort — the password change itself is already complete.
+    let activated = false;
+    if (row.mustChangePassword) {
+      // The Employee row lives in the tenant DB next to its User; when the
+      // token resolved platform-first, look there too (mirror ids may differ).
+      let employeeDb: typeof db | null = db;
+      if (db === platformDb && row.tenantId) {
+        employeeDb = await getDbForTenantById(row.tenantId).catch(() => null);
+      }
+      const sync = employeeDb
+        ? await syncEssActivationOnPasswordSet(employeeDb, userId, { actorName: row.name || null }).catch(() => null)
+        : null;
+      activated = !!sync && sync.activated;
+      if (sync && !sync.activated && sync.reason === 'transition_failed') {
+        console.warn(`[ChangePassword] HRMS_BUG_292 activation sync skipped for user ${userId} (${sync.reason})`);
+      }
+    }
+
     return NextResponse.json(
-      { message: 'Password changed successfully', mirrored },
+      { message: 'Password changed successfully', mirrored, activated },
       { headers: CORS },
     );
   } catch (error) {

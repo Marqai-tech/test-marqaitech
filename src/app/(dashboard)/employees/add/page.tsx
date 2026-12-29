@@ -131,7 +131,9 @@ const INIT: FormState = {
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
   // Payroll Currency — value prefers the master's ISO code ('INR'), falling
   // back to the display name.
-  salaryCalc: true, currency: 'INR', payMode: 'Bank Transfer',
+  salaryCalc: true, currency: 'INR',
+  // HRMS_BUG_293 — Payment Mode removed from the form (change request); the
+  // API defaults it to Bank Transfer and the joiner adds bank details in ESS.
   pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '',
   role: '', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
   // BUG_505 — typed only when Settings → Login Credentials → Initial password is
@@ -158,7 +160,7 @@ function essPlan(f: FormState) {
   const overseas = f.branch && f.branch.toLowerCase().includes('dubai');
   return [
     ['Personal', 'Required'], ['Address', 'Required'],
-    ['Bank', f.payMode && f.payMode !== 'Bank Transfer' ? 'N/A' : 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
+    ['Bank', 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
     ['Family', 'Required'], ['Nominees', consultant ? 'N/A' : 'Required'],
     ['Statutory', consultant ? 'Optional' : 'Required'],
     ['Overseas', overseas ? 'Required' : 'Optional'],
@@ -978,7 +980,11 @@ export default function AddEmployeePage() {
       // BUG_499 — no fabricated company email: the official email is the
       // optional Company Email ID when provided, else the personal email
       // (which is mandatory and server-unique-checked).
-      const officialEmail = String(f.companyEmail || '').trim() || String(f.email || '').trim();
+      // HRMS_BUG_291 — the personal email is no longer sent in the official
+      // `email` field (the API fell back to it and ran the company-domain
+      // rule on gmail/yahoo addresses). Only a real Company Email ID goes
+      // there; the API fills the official column from the personal email.
+      const officialEmail = String(f.companyEmail || '').trim();
       // BUG-01 fix: Resolve department/designation/branch IDs from the selected names
       // so the API gets UUIDs directly instead of relying on name resolution.
       const deptObj = deptObjs.find(d => d.name === f.dept);
@@ -1074,7 +1080,7 @@ export default function AddEmployeePage() {
         // Payroll
         salaryCalculate: f.salaryCalc,
         payrollCurrency: f.currency,
-        paymentMode: f.payMode,
+        // HRMS_BUG_293 — paymentMode is no longer sent (API default: Bank Transfer).
         pfApplicable: f.pfOn,
         esiApplicable: f.esiOn,
         // Bug sheet issue 8 — ESI Number: digits only, max 17 digits.
@@ -1625,7 +1631,9 @@ export default function AddEmployeePage() {
                   <Icon name="down" size={14} />
                 </div>
               </Field>
-              <Field label="Payment Mode" hint={f.payMode === 'Bank Transfer' ? 'Employee adds bank details in ESS' : 'Bank section hidden in ESS'}><DD value={f.payMode} onChange={set('payMode')} options={['Bank Transfer', 'Cash', 'Cheque']} disabled={!f.salaryCalc} /></Field>
+              {/* HRMS_BUG_293 — Payment Mode field removed (change request): the
+                  API defaults to Bank Transfer; bank details are collected in ESS. */}
+              <div />
               <div />
               <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
               {/* BUG_554 — PF Number is issued from the PLANT's PF sub code (Company
