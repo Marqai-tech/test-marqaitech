@@ -447,6 +447,16 @@ export function validateSectionData(
         e.confirmAccountNumber = 'Account numbers do not match';
       }
       if (data.ifsc && !/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/.test(String(data.ifsc).trim())) e.ifsc = 'IFSC must look like HDFC0001234';
+      // HRMS_BUG_458 — "Yes" also makes the cancelled cheque mandatory at the
+      // Bank step itself (its Proof picker sits right on the step): checked
+      // against the live Document rows exactly like the Documents step. The
+      // wizard passes ctx.documents; the sections API loads them on 'submit'.
+      // With "No" nothing here applies — the step never blocks the submission.
+      if (salaryCreated && ctx.documents !== undefined) {
+        const missingProof = missingDocumentSlots(ctx.documents, { experienced: !!ctx.experienced })
+          .filter((s) => s.needsSalaryAccount);
+        for (const slot of missingProof) e.bankProof = `${slot.label} is required`;
+      }
       break;
     }
     case 'emergency': {
@@ -691,8 +701,11 @@ export function buildEmployeeWriteBack(sectionKey: string, data: Record<string, 
       };
     }
     case 'bank': {
-      // BUG_457 — "No" on "Salary account created?" leaves the Employee bank
+      // BUG_457/458 — "No" on "Salary account created?" leaves the Employee bank
       // columns untouched (every value below becomes undefined → Prisma skips).
+      // The answer is persisted in the section JSON (salaryAccountCreated) and
+      // read back by bankSalaryAccountNotCreated for the mandatory-slot rules.
+      if (bankSalaryAccountNotCreated(data)) return {};
       return {
         accountHolderName: str(data.accountHolderName),
         bankName: str(data.bankName),

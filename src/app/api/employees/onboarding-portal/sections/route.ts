@@ -327,13 +327,16 @@ export async function POST(request: Request) {
       // BUG_459 — the Documents step is checked against the LIVE Document rows
       // (the section JSON alone proves nothing). Experienced joiners must also
       // add the relieving letter and payslips.
+      // BUG_458 — the Bank step needs the same rows on 'submit': "Yes" to
+      // "Salary account created?" makes the cancelled cheque mandatory right on
+      // that step (validateSectionData reports it as fields.bankProof).
       let missingDocumentLabels: string[] = [];
-      if (sectionKey === 'documents') {
+      if (sectionKey === 'documents' || sectionKey === 'bank') {
         const docCtx = await loadDocumentCheckContext(db, employee.id);
         ctx.documents = docCtx.documents;
         ctx.experienced = docCtx.experienced;
         ctx.salaryAccountNotCreated = docCtx.salaryAccountNotCreated;
-        if (docCtx.missing.length > 0) {
+        if (sectionKey === 'documents' && docCtx.missing.length > 0) {
           missingDocumentLabels = docCtx.missing.map((s) => s.label);
         }
       }
