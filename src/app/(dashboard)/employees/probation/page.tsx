@@ -206,9 +206,15 @@ export default function ProbationPage() {
     const decision = String(p.decision || '').toLowerCase();
     const st = String(p.status || 'pending').toLowerCase();
     const empStatus = String(p.employeeStatus || '').toLowerCase();
-    const overdue = days !== null && days < 0 && decision !== 'confirm' && empStatus !== 'confirmed' && empStatus !== 'terminated';
-    const active = ['pending', 'in_progress', 'not_started'].includes(st);
-    const s = decision === 'confirm' || empStatus === 'confirmed' ? 'Confirmed'
+    // HRMS_BUG_581 — separated employees (record status terminated / resigned / inactive / relieved, or lifecycle exited) never count as "on probation":
+    // they move to the History tabs with the outcome Terminated / Resigned
+    const recStatus = String(p.employeeRecordStatus || '').toLowerCase();
+    const resigned = recStatus === 'resigned' || empStatus === 'resigned';
+    const separated = resigned || ['terminated', 'inactive', 'relieved', 'exited'].includes(recStatus) || empStatus === 'terminated';
+    const overdue = !separated && days !== null && days < 0 && decision !== 'confirm' && empStatus !== 'confirmed' && empStatus !== 'terminated';
+    const active = !separated && ['pending', 'in_progress', 'not_started'].includes(st);
+    const s = separated ? (resigned ? 'Resigned' : 'Terminated')
+      : decision === 'confirm' || empStatus === 'confirmed' ? 'Confirmed'
       : ['rejected', 'terminate', 'terminated'].includes(decision) || empStatus === 'terminated' ? 'Terminated'
         : overdue ? 'Overdue'
           : decision === 'extend' ? 'Extended'
@@ -241,6 +247,7 @@ export default function ProbationPage() {
       decision,
       st,
       empStatus,
+      separated,
       active,
       reviewId: p.id || '',
       synthetic: p.synthetic === true || !p.id,
@@ -259,8 +266,8 @@ export default function ProbationPage() {
   // Reminder window (15 days by default) and the review is still open; an
   // overdue probation (end date passed) is due too. Confirmed/terminated rows
   // never count. "All on Probation": everyone whose status is still probation.
-  const isDue = (r: any) => r.active && r.days !== null && r.days <= reminderDays && !['Confirmed', 'Terminated'].includes(r.s);
-  const onProbation = (r: any) => (r.empStatus ? r.empStatus === 'probation' && !['Confirmed', 'Terminated'].includes(r.s) : r.active);
+  const isDue = (r: any) => r.active && r.days !== null && r.days <= reminderDays && !['Confirmed', 'Terminated', 'Resigned'].includes(r.s);
+  const onProbation = (r: any) => !r.separated && (r.empStatus ? r.empStatus === 'probation' && !['Confirmed', 'Terminated', 'Resigned'].includes(r.s) : r.active);
 
   const counts = {
     due: rows.filter(isDue).length,
@@ -268,6 +275,7 @@ export default function ProbationPage() {
     confirmed: rows.filter(r => r.s === 'Confirmed').length,
     extended: rows.filter(r => r.s === 'Extended').length,
     terminated: rows.filter(r => r.s === 'Terminated').length,
+    resigned: rows.filter(r => r.s === 'Resigned').length,
   };
 
   // BUG_488 (client half) — the selected tab actually filters the table rows.
@@ -277,6 +285,7 @@ export default function ProbationPage() {
     if (tab === 'Confirmed') return rows.filter(r => r.s === 'Confirmed');
     if (tab === 'Extended') return rows.filter(r => r.s === 'Extended');
     if (tab === 'Terminated') return rows.filter(r => r.s === 'Terminated');
+    if (tab === 'Resigned') return rows.filter(r => r.s === 'Resigned');
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rows, tab, reminderDays]);
@@ -539,6 +548,7 @@ export default function ProbationPage() {
         ['Confirmed', counts.confirmed],
         ['Extended', counts.extended],
         ['Terminated', counts.terminated],
+        ['Resigned', counts.resigned],
       ]} value={tab} onChange={setTab} />
       <div className={open ? 'cols-split wide' : ''}>
         <Card pad={false}>
