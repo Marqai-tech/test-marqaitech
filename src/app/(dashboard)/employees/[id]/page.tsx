@@ -567,6 +567,12 @@ export default function EmployeeDetailPage() {
   // BUG_475/476 — required-document slots are computed inside the Documents tab (same spec as the ESS dashboard).
   // BUG_370/438 — probation window + finalized outcome (payload built by the API)
   const probation = ((emp as any).probation || null) as Record<string, any> | null;
+  // HRMS_BUG_580 — separation (Termination / Resignation) summary from the API; a separated employee reads Terminated / Resigned / Inactive
+  const separation = ((emp as any).separation || null) as Record<string, any> | null;
+  const SEPARATION_LABELS: Record<string, string> = { terminated: 'Terminated', resigned: 'Resigned', inactive: 'Inactive' };
+  const empStatusKey = String(emp.status || '').toLowerCase();
+  const empStatusLabel = SEPARATION_LABELS[empStatusKey] || empStatus;
+  const empStatusTone = SEPARATION_LABELS[empStatusKey] ? 'gray' : 'green';
 
   return (
     <div className="content-in">
@@ -583,7 +589,7 @@ export default function EmployeeDetailPage() {
             onRemove={removePhoto}
           />
           <div className="pf-id">
-            <h1>{fullName}<Badge tone="green">{empStatus}</Badge></h1>
+            <h1>{fullName}<Badge tone={empStatusTone}>{empStatusLabel}</Badge></h1>
             <p>{desig} · {dept}</p>
             <div className="pf-meta">
               <span className="mono" style={{ fontSize: 12 }}><Icon name="idcard" size={13} />{emp.employeeId || emp.id}</span>
@@ -788,7 +794,7 @@ export default function EmployeeDetailPage() {
             <div className="kv c2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px' }}>
               {/* BUG_453 — every field HR entered in Add Employee shows here */}
               <div><dt>Employee ID</dt><dd className="mono">{emp.employeeId || '—'}</dd></div>
-              <div><dt>Status</dt><dd><Badge tone="green">{empStatus}</Badge></dd></div>
+              <div><dt>Status</dt><dd><Badge tone={empStatusTone}>{empStatusLabel}</Badge></dd></div>
               <div><dt>Salutation</dt><dd>{emp.salutation || '—'}</dd></div>
               <div><dt>Employment Type</dt><dd>{emp.employeeType ? String(emp.employeeType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '—'}</dd></div>
               <div><dt>Employment Status</dt><dd>{emp.employeeStatus || '—'}</dd></div>
@@ -815,6 +821,20 @@ export default function EmployeeDetailPage() {
               <div><dt>Date of Birth</dt><dd>{fmtDate(emp.dateOfBirth)}</dd></div>
             </div>
           </Card>
+          {/* HRMS_BUG_580 — separation date + reason once a Termination / Resignation is approved */}
+          {separation && (
+            <Card title="Separation" sub={`${separation.typeLabel} request ${separation.requestNo || ''} · ${separation.effective ? 'effective' : 'scheduled'}`.trim()}>
+              <div className="kv c2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px' }}>
+                <div><dt>Separation type</dt><dd>{separation.typeLabel}{separation.terminationType ? ` — ${separation.terminationType}` : ''}</dd></div>
+                <div><dt>Request</dt><dd className="mono">{separation.requestNo || '—'} · {String(separation.requestStatus || '').replace(/_/g, ' ')}</dd></div>
+                <div><dt>Separation date</dt><dd>{fmtDate(separation.separationDate)}{separation.effective ? ' · effective' : ' · scheduled'}</dd></div>
+                <div><dt>Last working day</dt><dd>{fmtDate(separation.lastWorkingDate)}</dd></div>
+                <div><dt>Reason category</dt><dd>{separation.reasonCategory || '—'}</dd></div>
+                <div><dt>Approved on</dt><dd>{fmtDate(separation.approvedAt)}</dd></div>
+                <div style={{ gridColumn: '1 / -1' }}><dt>Reason</dt><dd>{separation.detailedReason || '—'}</dd></div>
+              </div>
+            </Card>
+          )}
         </div>
       )}
 

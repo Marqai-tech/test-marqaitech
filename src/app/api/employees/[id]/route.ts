@@ -759,6 +759,45 @@ export async function GET(
         }
       } catch { /* probation payload optional */ }
 
+      /* HRMS_BUG_580 — separation summary for the profile: the approved Termination /
+         Resignation record (when the separation takes effect + the reason), so HR
+         reads why and when the employee left without opening the request. */
+      let separation: Record<string, unknown> | null = null;
+      try {
+        const empId = String(employee.id);
+        const iso = (v: unknown): string | null => (v ? new Date(v as string | Date).toISOString() : null);
+        const effectiveNow = (d: string | null): boolean => !!d && new Date(d) <= new Date();
+        const terms = await db.$queryRawUnsafe(
+          `SELECT "id","requestNo","status","terminationDate","lastWorkingDate","terminationType","reasonCategory","detailedReason","approvedAt" FROM "Termination" WHERE "employeeId"=$1 AND "status" IN ('approved','completed') ORDER BY "createdAt" DESC LIMIT 1`,
+          empId,
+        ) as Array<Record<string, any>>;
+        const resigs = await db.$queryRawUnsafe(
+          `SELECT "id","requestNo","status","resignationDate","lastWorkingDate","reasonCategory","detailedReason","approvedAt" FROM "Resignation" WHERE "employeeId"=$1 AND "status"='approved' ORDER BY "createdAt" DESC LIMIT 1`,
+          empId,
+        ) as Array<Record<string, any>>;
+        if (terms.length) {
+          const t = terms[0];
+          const effectiveDate = iso(t.terminationDate);
+          separation = {
+            type: 'termination', typeLabel: 'Termination', requestNo: t.requestNo || null, requestStatus: t.status,
+            terminationType: t.terminationType || null,
+            effectiveDate, separationDate: effectiveDate, lastWorkingDate: iso(t.lastWorkingDate) || effectiveDate,
+            reasonCategory: t.reasonCategory || null, detailedReason: t.detailedReason || null,
+            approvedAt: iso(t.approvedAt), effective: effectiveNow(effectiveDate),
+          };
+        } else if (resigs.length) {
+          const r = resigs[0];
+          const lwd = iso(r.lastWorkingDate) || iso(r.resignationDate);
+          separation = {
+            type: 'resignation', typeLabel: 'Resignation', requestNo: r.requestNo || null, requestStatus: r.status,
+            terminationType: null,
+            effectiveDate: lwd, separationDate: lwd, lastWorkingDate: lwd,
+            reasonCategory: r.reasonCategory || null, detailedReason: r.detailedReason || null,
+            approvedAt: iso(r.approvedAt), effective: effectiveNow(lwd),
+          };
+        }
+      } catch { /* separation tables optional on older tenants */ }
+
       // BUG_476 — exact required-vs-uploaded document count (shared slot spec; no Driving Licence)
       const secDataOf = (key: string): Record<string, any> | null => {
         const sec = profileSections.find((x) => x.sectionKey === key);
@@ -794,6 +833,8 @@ export async function GET(
         directReports,
         probation,
         documentsSummary,
+        // HRMS_BUG_580 — null while the employee has no approved separation
+        separation,
       };
 
       console.log(`[Employee GET] Found employee: ${employee.employeeId} (${employee.firstName} ${employee.lastName})`);
