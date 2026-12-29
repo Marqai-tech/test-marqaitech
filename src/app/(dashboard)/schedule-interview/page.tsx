@@ -213,6 +213,17 @@ export default function ScheduleInterviewPage() {
     if (pastDate) { toast.error('Interview date cannot be in the past'); return; }
     if (sameDateInterview) { toast.error(`This candidate already has an active interview on ${fmtDate(sameDateInterview.date)} — finish, cancel or reschedule it before booking another on that date`); return; }
     if (availableSelected.length === 0) { toast.error('Select at least one available panel member'); return; }
+    // QA (mandatory scheduling SLA): both deadlines are required, in a
+    // sensible order relative to the interview start.
+    if (!form.confirmationDeadline) { toast.error('Panel confirm by is required — set the deadline for the panel to accept the invite'); return; }
+    if (!form.feedbackDeadline) { toast.error('Feedback due by is required — set when the panel must submit their feedback'); return; }
+    const startMs = new Date(`${form.date}T${form.time || '00:00'}`).getTime();
+    if (new Date(form.confirmationDeadline).getTime() > startMs) {
+      toast.error('“Panel confirm by” must be on or before the interview start — panelists cannot accept after the interview has begun'); return;
+    }
+    if (new Date(form.feedbackDeadline).getTime() < startMs) {
+      toast.error('“Feedback due by” must be on or after the interview start — the panel writes feedback after the interview'); return;
+    }
     setScheduling(true);
     try {
       const res = await fetch('/api/interviews', {
@@ -463,18 +474,20 @@ export default function ScheduleInterviewPage() {
                 </label>
                 <div className="schedule-deadlines">
                   <label className="schedule-field">
-                    <span>Panel confirm by</span>
-                    <input type="date" value={form.confirmationDeadline} onChange={e => setForm(f => ({ ...f, confirmationDeadline: e.target.value }))} className={INPUT} />
+                    <span>Panel confirm by <span className="text-red-500">*</span></span>
+                    <input type="datetime-local" value={form.confirmationDeadline} onChange={e => setForm(f => ({ ...f, confirmationDeadline: e.target.value }))} className={INPUT} />
+                    <small className="schedule-hint">Panelists must accept by this time — on or before the interview start.</small>
                   </label>
                   <label className="schedule-field">
-                    <span>Feedback due by</span>
-                    <input type="date" value={form.feedbackDeadline} onChange={e => setForm(f => ({ ...f, feedbackDeadline: e.target.value }))} className={INPUT} />
+                    <span>Feedback due by <span className="text-red-500">*</span></span>
+                    <input type="datetime-local" value={form.feedbackDeadline} onChange={e => setForm(f => ({ ...f, feedbackDeadline: e.target.value }))} className={INPUT} />
+                    <small className="schedule-hint">The panel's feedback is due by this time.</small>
                   </label>
                 </div>
                 <div className="schedule-plan-note"><FiCheckCircle /><span>Interview type and round are set automatically from the job’s interview plan.</span></div>
                 <div className="schedule-form-actions">
                   <button className="schedule-cancel" onClick={() => router.push('/interviews')}>Cancel</button>
-                  <button className="schedule-submit" onClick={submit} disabled={scheduling || !selectedAppId || availableSelected.length === 0 || !form.date || pastDate || !!sameDateInterview}>
+                  <button className="schedule-submit" onClick={submit} disabled={scheduling || !selectedAppId || availableSelected.length === 0 || !form.date || pastDate || !!sameDateInterview || !form.confirmationDeadline || !form.feedbackDeadline}>
                     {scheduling ? 'Scheduling…' : 'Schedule Interview'}
                   </button>
                 </div>

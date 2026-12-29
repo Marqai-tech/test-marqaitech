@@ -335,6 +335,30 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Missing required fields: jobApplicationId, date' }, { status: 400, headers: corsHeaders() });
     }
 
+    // QA feedback (Interview scheduling): "Panel confirm by" and "Feedback due
+    // by" used to be optional, so interviews were booked with NO SLA at all —
+    // the panel had no accept deadline and HR no feedback deadline. Both are
+    // now MANDATORY on every scheduling path (this guard is the single source
+    // of truth; the UIs mirror it for a pre-submit message).
+    if (!confirmationDeadline || !feedbackDeadline) {
+      return NextResponse.json(
+        { error: 'Missing required fields: confirmationDeadline (Panel confirm by) and feedbackDeadline (Feedback due by) are required — set when the panel must accept and when their feedback is due.' },
+        { status: 400, headers: corsHeaders() },
+      );
+    }
+    const confirmAt = new Date(confirmationDeadline as string);
+    const feedbackAt = new Date(feedbackDeadline as string);
+    const startAt = new Date(`${date}T${time || '00:00'}`);
+    if (isNaN(confirmAt.getTime()) || isNaN(feedbackAt.getTime())) {
+      return NextResponse.json({ error: 'Invalid confirmationDeadline / feedbackDeadline — both must be valid dates' }, { status: 400, headers: corsHeaders() });
+    }
+    if (confirmAt.getTime() > startAt.getTime()) {
+      return NextResponse.json({ error: 'Panel confirm by must be on or before the interview start — panelists cannot accept after the interview has begun' }, { status: 400, headers: corsHeaders() });
+    }
+    if (feedbackAt.getTime() < startAt.getTime()) {
+      return NextResponse.json({ error: 'Feedback due by must be on or after the interview start — the panel writes feedback after the interview' }, { status: 400, headers: corsHeaders() });
+    }
+
     // Only candidates already moved to the Interview stage may be scheduled.
     // Screening and Shortlisted candidates must remain unschedulable until HR
     // explicitly advances them into Interview.

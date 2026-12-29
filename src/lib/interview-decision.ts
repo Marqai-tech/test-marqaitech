@@ -421,14 +421,32 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
       // already added by the existing POST handler; safe to re-run IF NOT EXISTS).
       await db.$executeRawUnsafe(`ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "round" INT DEFAULT 1`).catch(() => null);
 
+      // QA (mandatory scheduling SLA): carry the previous round's
+      // "Panel confirm by" / "Feedback due by" onto the auto-created next
+      // round so even decision-scheduled rounds keep the deadlines. All
+      // best-effort — legacy tenants without the columns simply skip it.
+      await db.$executeRawUnsafe(`ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "confirmationDeadline" TIMESTAMP(3)`).catch(() => null);
+      await db.$executeRawUnsafe(`ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "feedbackDeadline" TIMESTAMP(3)`).catch(() => null);
+      let prevConfirmAt: Date | null = null;
+      let prevFeedbackAt: Date | null = null;
+      try {
+        const dlRows = await db.$queryRawUnsafe(
+          `SELECT "confirmationDeadline", "feedbackDeadline" FROM "Interview" WHERE "id" = $1 LIMIT 1`,
+          interview.id,
+        ) as Array<{ confirmationDeadline: Date | null; feedbackDeadline: Date | null }>;
+        prevConfirmAt = dlRows[0]?.confirmationDeadline ?? null;
+        prevFeedbackAt = dlRows[0]?.feedbackDeadline ?? null;
+      } catch { /* columns missing on legacy tenants — leave null */ }
+
       // Create the new Interview row.
       const newId = `int-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const interviewerCsv = (nextRound.panelMemberIds || []).join(',');
       await db.$executeRawUnsafe(
         `INSERT INTO "Interview" ("id", "jobApplicationId", "type", "date", "time", "duration",
                                   "location", "meetingUrl", "interviewer", "status", "round",
+                                  "confirmationDeadline", "feedbackDeadline",
                                   "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'scheduled', $10, NOW(), NOW())`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'scheduled', $10, $11, $12, NOW(), NOW())`,
         newId, interview.jobApplicationId,
         derivedType,
         new Date(nextRound.date),
@@ -438,6 +456,8 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
         nextRound.meetingUrl || null,
         interviewerCsv,
         nextRoundNumber,
+        prevConfirmAt,
+        prevFeedbackAt,
       ).catch(async (err: unknown) => {
         // Fallback: insert without the round column in case it doesn't exist.
         console.warn('[InterviewDecision] next_round insert with round failed, retrying without round:', err instanceof Error ? err.message : err);
