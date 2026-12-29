@@ -13,6 +13,8 @@ import '../emp-styles.css';
 // whose server-side formatter resolves ids to names (BUG_528), detects
 // role-change rows (BUG_529) and sanitizes photo payloads (BUG_531) before
 // anything reaches the table — no raw JSON or database ids are rendered.
+// HRMS_BUG_279 — design columns: Field, Old Value, New Value and Reference are
+// explicit columns (API payload field / oldValue / newValue / reference).
 
 // BUG_481 — source values include 'HR Admin edit', 'Bulk Import',
 // 'Update Request', 'Self Service', 'Onboarding', 'Employee', 'HR',
@@ -154,11 +156,13 @@ export default function EditLogPage() {
     src: l.source || 'System',
     status: l.approvalStatus || '',
     reason: l.reason || '—',
+    // HRMS_BUG_279 — Reference column (readable request number or linked record id)
+    ref: l.reference ? String(l.reference) : '',
   })), [logs]);
 
   const filtered = useMemo(() => {
     let r = rows;
-    if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.by} ${x.emp} ${x.field} ${x.sec} ${x.summary}`.toLowerCase().includes(q)); }
+    if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.by} ${x.emp} ${x.field} ${x.sec} ${x.summary} ${x.old} ${x.newVal} ${x.ref}`.toLowerCase().includes(q)); }
     if (sectionFilter) r = r.filter(x => x.sec === sectionFilter);
     if (sourceFilter) r = r.filter(x => x.src === sourceFilter);
     return r;
@@ -182,7 +186,8 @@ export default function EditLogPage() {
   };
 
   // CSV export — the change column composes the per-kind rendering as text;
-  // the Reference column was removed (BUG_530).
+  // HRMS_BUG_279 — Field / Old Value / New Value / Reference are exported too
+  // (BUG_530 had dropped Reference; the design columns are back).
   const changeText = (r: any): string => {
     if (r.kind === 'transfer') return [r.summary, ...r.changes.map((c: any) => `${c.field}: ${c.from} → ${c.to}`)].filter(Boolean).join(' | ');
     if (r.kind === 'role_change') return `${r.summary} (${r.oldRole} → ${r.newRole})`;
@@ -192,8 +197,8 @@ export default function EditLogPage() {
 
   const downloadCsv = () => {
     try {
-      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Change', 'Source', 'Status', 'Reason'];
-      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, changeText(r), r.src, r.status, r.reason].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
+      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Field', 'Old Value', 'New Value', 'Change', 'Source', 'Status', 'Reason', 'Reference'];
+      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, r.field, r.old, r.newVal, changeText(r), r.src, r.status, r.reason, r.ref].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
       const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -226,11 +231,18 @@ export default function EditLogPage() {
             { k: 'by', h: 'Changed By', r: (r: any) => <div className="row g8"><Avatar name={r.by} size={24} />{r.by}</div> },
             ...(isAdmin ? [{ k: 'emp', h: 'Employee', r: (r: any) => <span className="strong">{r.emp}</span> }] : []),
             { k: 'sec', h: 'Section', r: (r: any) => <Badge>{r.sec}</Badge> },
+            // HRMS_BUG_279 — design columns: Field / Old Value / New Value are
+            // explicit columns again (they used to be folded into "Change" only).
+            { k: 'field', h: 'Field', r: (r: any) => <span className="strong sm">{r.field}</span> },
+            { k: 'old', h: 'Old Value', r: (r: any) => <s className="muted" style={{ wordBreak: 'break-word' }}>{r.old}</s> },
+            { k: 'newVal', h: 'New Value', r: (r: any) => <span className="new-v" style={{ wordBreak: 'break-word' }}>{r.newVal}</span> },
             { k: 'chg', h: 'Change', r: (r: any) => <ChangeCell r={r} /> },
             { k: 'src', h: 'Source', r: (r: any) => <Badge tone={SRC_TONE[r.src] || 'gray'}>{r.src}</Badge> },
             // BUG_451 — Status (approvalStatus) and Reason columns
             { k: 'status', h: 'Status', r: (r: { status: string }) => r.status ? <Badge tone={STATUS_TONE[r.status] || 'gray'}>{statusLabel(r.status)}</Badge> : <span className="muted">—</span> },
             { k: 'reason', h: 'Reason', r: (r: { reason: string }) => <span className="xs">{r.reason}</span> },
+            // HRMS_BUG_279 — Reference column (BUG_530 removed it; the design has it back)
+            { k: 'ref', h: 'Reference', r: (r: { ref: string }) => r.ref ? <span className="mono xs">{r.ref}</span> : <span className="muted">—</span> },
           ]} rows={filtered} />
         )}
         <div className="pager">

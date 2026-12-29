@@ -19,8 +19,12 @@
  * oldRole → newRole and privilegeChange: true. The previous role is recovered
  * from the employee's earlier role audit row when available.
  *
- * BUG_530 — the 'reference' field is no longer part of this response (the
- * Reference column was removed from the Edit Log page).
+ * BUG_530 — the 'reference' field was dropped from this response at the time
+ * (the Reference column had been removed from the Edit Log page).
+ * HRMS_BUG_279 — the design columns are back in full: every entry carries
+ * field / oldValue / newValue (derived from the structured columns or the
+ * details JSON) plus `reference` (readable request number such as RES-009, or
+ * the linked record id) and `referenceId` for the Reference column.
  *
  * BUG_531 — profile-photo values (data:...base64 payloads or long file paths)
  * are sanitized to 'uploaded' (short URLs are kept as-is) and photo rows carry
@@ -134,6 +138,10 @@ interface LogEntry {
   newRole?: string;
   privilegeChange?: boolean;
   photoUrl?: string;
+  /** HRMS_BUG_279 — Reference column: readable request number (RES-009 …) or the linked record id. */
+  reference?: string | null;
+  /** HRMS_BUG_279 — raw linked record id behind `reference` (never rendered directly). */
+  referenceId?: string | null;
 }
 
 interface FormatCtx {
@@ -183,6 +191,37 @@ function fieldLabelOf(fieldName: string | null | undefined): string {
 function humanizeAction(action: string): string {
   const spaced = String(action || '').replace(/_/g, ' ').toLowerCase().trim();
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : 'Employee change';
+}
+
+/**
+ * HRMS_BUG_279 — Reference column. The linked request / record behind an audit
+ * row: the structured requestId first, then the id keys the lifecycle writers
+ * store inside the details JSON (resignationId, transferId, requestNo …).
+ * (BUG_530 had dropped the column; the design columns include it again.)
+ */
+const REFERENCE_KEYS = ['requestNo', 'requestNumber', 'requestId', 'resignationId', 'terminationId', 'transferId', 'probationId', 'activationId', 'promotionId', 'ref', 'reference'];
+function referenceIdOf(l: AuditRow, details: DetailsObj): string {
+  const direct = toStr(l.requestId);
+  if (direct) return direct;
+  for (const k of REFERENCE_KEYS) {
+    const v = toStr(details.obj[k]);
+    if (v) return v;
+  }
+  return '';
+}
+
+/**
+ * HRMS_BUG_279 / HRMS_BUG_280 — display form of a stored audit value. Status
+ * values ('pending_approval', 'rejected' …) read as words so a lifecycle row
+ * shows "Status: Pending → Rejected" instead of raw keys.
+ */
+function displayValue(fieldName: string | null | undefined, v: string): string {
+  if (!v) return v;
+  if (/status/i.test(String(fieldName || ''))) {
+    const spaced = v.replace(/_/g, ' ').trim();
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  }
+  return v;
 }
 
 /**
@@ -421,6 +460,9 @@ async function formatEntry(db: DbClient, ctx: FormatCtx, l: AuditRow): Promise<L
     requestId: l.requestId || toNullable(details.obj.requestId),
     approvalStatus: l.approvalStatus || toNullable(details.obj.approvalStatus),
     source: sourceOf(action, details),
+    // HRMS_BUG_279 — linked request / record for the Reference column
+    referenceId: referenceIdOf(l, details) || null,
+    reference: null,
   };
 
   // ── BUG_528 — transfer rows: readable summary + old → new change rows ──
@@ -471,7 +513,11 @@ async function formatEntry(db: DbClient, ctx: FormatCtx, l: AuditRow): Promise<L
     return {
       ...base,
       section: l.section || 'Transfer',
-      field: 'Transfer',
+      // HRMS_BUG_279 — Field / Old Value / New Value columns for transfer rows:
+      // the changed master data fields and their from → to values.
+      field: changes.length ? changes.map((c) => c.field).join(', ') : 'Transfer',
+      oldValue: changes.length ? changes.map((c) => c.from).join(' | ') : null,
+      newValue: changes.length ? changes.map((c) => c.to).join(' | ') : null,
       summary,
       changes,
     };
@@ -538,9 +584,28 @@ async function formatEntry(db: DbClient, ctx: FormatCtx, l: AuditRow): Promise<L
   }
 
   // ── Default: structured field change (never prints raw details JSON) ──
-  const field = fieldLabelOf(l.fieldName) || humanizeAction(action);
-  const oldValue = sanitizeValue(l.oldValue ?? details.obj.oldValue ?? details.obj.from, false);
-  const newValue = sanitizeValue(l.newValue ?? details.obj.newValue ?? details.obj.to, false);
+  let field = fieldLabelOf(l.fieldName) || humanizeAction(action);
+  let oldValue = sanitizeValue(l.oldValue ?? details.obj.oldValue ?? details.obj.from, false);
+  let newValue = sanitizeValue(l.newValue ?? details.obj.newValue ?? details.obj.to, false);
+  // HRMS_BUG_279 / HRMS_BUG_280 — lifecycle decision rows written before the
+  // structured status fields existed: the outcome is still known (approvalStatus
+  // column / details.newStatus), so the row reads "Status: … → Rejected" instead
+  // of two "Not provided" values.
+  if (!oldValue && !newValue && /^(APPROVE|REJECT|CANCEL)_(RESIGNATION|TERMINATION|PROBATION|TRANSFER)_/.test(action)) {
+    const outcome = toStr(details.obj.newStatus) || toStr(l.approvalStatus);
+    if (outcome) {
+      field = 'Status';
+      oldValue = displayValue('status', toStr(details.obj.oldStatus));
+      newValue = displayValue('status', outcome);
+      const kind = action.match(/_(RESIGNATION|TERMINATION|PROBATION|TRANSFER)_/)?.[1];
+      base.section = l.section || (kind ? kind.charAt(0) + kind.slice(1).toLowerCase() : 'Lifecycle');
+    }
+  }
+  // HRMS_BUG_280 — status values read as words ("Pending" → "Rejected")
+  if (/^status$/i.test(field)) {
+    oldValue = displayValue('status', oldValue);
+    newValue = displayValue('status', newValue);
+  }
   let summary = '';
   if (!oldValue && !newValue && Object.keys(details.obj).length) {
     // Readable one-line digest of JSON details (id-like keys skipped).
@@ -804,8 +869,32 @@ export async function GET(request: Request) {
           requestId: l.requestId,
           approvalStatus: l.approvalStatus,
           source: 'System',
+          referenceId: null,
+          reference: null,
         });
       }
+    }
+
+    // ─── HRMS_BUG_279 — Reference column: resolve linked record ids to the
+    // readable request number (res-… → RES-009) with ONE batched lookup; rows
+    // whose id cannot be resolved keep the id itself as the reference.
+    const resIds = [...new Set(formatted.map((f) => f.referenceId || '').filter((v) => /^res-/.test(v)))];
+    const resNoById = new Map<string, string>();
+    if (resIds.length) {
+      try {
+        const list = resIds.map((_, i) => `$${i + 1}`).join(',');
+        const raw = await db.$queryRawUnsafe(`SELECT "id","requestNo" FROM "Resignation" WHERE "id" IN (${list})`, ...resIds);
+        for (const r of (Array.isArray(raw) ? raw : []) as Array<{ id: string; requestNo: string | null }>) {
+          if (r.requestNo) resNoById.set(r.id, r.requestNo);
+        }
+      } catch {
+        // Resignation table may not exist on a fresh tenant — ids stay as-is
+      }
+    }
+    for (const f of formatted) {
+      const rid = f.referenceId || '';
+      if (!rid) { f.reference = null; continue; }
+      f.reference = resNoById.get(rid) || rid;
     }
 
     return NextResponse.json({ logs: formatted, count: formatted.length, offset, limit }, { headers: corsHeaders() });
