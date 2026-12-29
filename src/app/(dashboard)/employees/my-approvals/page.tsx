@@ -7,6 +7,8 @@ import {
   Section, Tabs, Stat, SearchBox, Timeline, toast, getAuthHeaders, apiUrl,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
+// HRMS_BUG_285 — shared exit-survey questions + answer formatting for the Exit Survey section
+import { EXIT_SURVEY_QUESTIONS, exitSurveyAnswerText } from '@/lib/exit-survey';
 
 // ─── BUG_408 — readable summary rows for profile-update requests ─────────────
 const SECTION_REQUEST_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
@@ -286,6 +288,8 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt || r.resignationDate),
             summary: [['Resignation date', fmtDate(r.resignationDate)], ['Notice', (r.noticePeriodDays || 30) + ' days'], ['Last working day', fmtDate(r.lastWorkingDate)], ['Reason', r.reasonCategory || '—'], ['Attachment', r.attachmentName || '—']],
             reason: r.detailedReason || r.reasonCategory || '—',
+            // HRMS_BUG_285 — Exit Survey (answers, detailed reason, attachment) rendered in the detail panel
+            survey: r.exitSurvey || null,
             stages: (r.chain || asTiers(r.approvalTiers) || []).map((c: any) => ({
               name: c.approverName || 'Approver',
               status: c.status || 'pending',
@@ -627,6 +631,40 @@ export default function MyApprovalsPage() {
   );
 }
 
+/* HRMS_BUG_285 — Exit Survey section for a resignation request: every question
+   with the employee's answer, the detailed reason and the attachment. The
+   question labels come from the shared exit-survey module (same list the
+   employee answered on the resignation form). */
+function ExitSurveySection({ survey }: { survey: { answers?: Record<string, string | number | null>; answered?: number; total?: number; detailedReason?: string; attachmentName?: string | null } }) {
+  const answers = survey.answers || {};
+  return (
+    <Section title="Exit Survey" sub={typeof survey.answered === 'number' ? `${survey.answered} of ${survey.total || EXIT_SURVEY_QUESTIONS.length} questions answered` : undefined}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+        {EXIT_SURVEY_QUESTIONS.map((q) => {
+          const text = exitSurveyAnswerText(q, answers[q.key]);
+          const missing = text === 'Not answered';
+          return (
+            <div key={q.key} style={{ padding: 10, background: '#f8fafc', borderRadius: 8 }}>
+              <small style={{ color: '#94a3b8', fontSize: 11 }}>{q.q}</small>
+              <b style={{ display: 'block', fontSize: 13, color: missing ? '#94a3b8' : undefined }}>{text}</b>
+            </div>
+          );
+        })}
+      </div>
+      {survey.detailedReason && (
+        <div style={{ marginTop: 12 }}>
+          <div style={{ color: '#94a3b8', fontSize: 11, marginBottom: 4 }}>Detailed reason</div>
+          <div style={{ padding: 12, background: '#f8fafc', borderRadius: 8, whiteSpace: 'pre-wrap', fontSize: 13, color: '#475569' }}>{survey.detailedReason}</div>
+        </div>
+      )}
+      <div style={{ marginTop: 12, display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: '#475569' }}>
+        <Icon name="file" size={14} />
+        <span>Attachment: <b>{survey.attachmentName || 'Not provided'}</b></span>
+      </div>
+    </Section>
+  );
+}
+
 function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
   const [mode, setMode] = useState<string | null>(null);
   const [comments, setComments] = useState('');
@@ -661,6 +699,10 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
         <Section title="Reason / Justification">
           <div style={{ padding: 12, background: '#f8fafc', borderRadius: 8, fontStyle: 'italic', fontSize: 13, color: '#475569' }}>{r.reason}</div>
         </Section>
+        {/* HRMS_BUG_285 — Exit Survey: every question with the employee's answer, the detailed reason and the attachment */}
+        {r.apiType === 'resignation' && r.survey && (
+          <ExitSurveySection survey={r.survey} />
+        )}
         {/* BUG_524 — the pending level was moved to a proxy (timeout / approver on leave) */}
         {r.actingAsProxy && (
           <div style={{ marginTop: 12, background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#92400e', display: 'flex', gap: 8, alignItems: 'center' }}>

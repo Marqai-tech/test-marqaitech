@@ -33,6 +33,8 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { APPROVAL_WORKFLOW_TYPES, loadActiveWorkflowTiers, loadUserApprovalScopes, explicitTierMembership, laterExplicitTierIndex, mayDecideEngineStep, employeeIdOfUser } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
+// HRMS_BUG_285 — Exit Survey summary (answers, detailed reason, attachment) for resignation rows
+import { exitSurveySummary } from '@/lib/exit-survey';
 // BUG_523 — the sequential approval engine feeds the reviewer inbox too.
 import {
   listPendingForApprover, openRequestsByRef, getRequestByNo, decideApprovalStep, refRequestNos, activeProxiesFor,
@@ -606,6 +608,9 @@ export async function GET(req: NextRequest) {
             chain: tiers.length ? buildChain(tiers, tierIdx, resDecided, resHist, resActorNames) : undefined,
             // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
+            // HRMS_BUG_285 — Exit Survey for the approver: every question's answer,
+            // the detailed reason and the attachment (page renders the section)
+            exitSurvey: exitSurveySummary(r.surveyAnswers, r.detailedReason, r.attachmentName),
             _bucket: bucket,
             _laterLevel: laterLevel,
           });

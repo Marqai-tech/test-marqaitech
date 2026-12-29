@@ -29,18 +29,22 @@ import '../emp-styles.css';
 import { splitExitReasons, RESIGNATION_REASONS } from '@/lib/exit-reasons';
 // HRMS_BUG_282 — ESS timeline builder (acting tier shows Rejected with actor, date, remarks)
 import { buildResignationTimeline } from '@/lib/resignation-timeline';
+// HRMS_BUG_285 — shared exit-survey questions (form + approver's Exit Survey section)
+import { EXIT_SURVEY_QUESTIONS } from '@/lib/exit-survey';
 
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
 // BUG_263: Q1 is single-select (multi: false), not multi-select
-const EXIT_Q: Array<{ q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean; required?: boolean }> = [
-  // HRMS_BUG_593 — the main reason is mandatory (mirrors the Reason category select)
-  { q: 'What is the main reason you are leaving?', type: 'chips', opts: ['Better opportunity', 'Compensation', 'Career growth', 'Higher studies', 'Relocation', 'Personal / family', 'Work-life balance', 'Manager relationship'], multi: false, required: true },
-  { q: 'How satisfied were you with your role overall?', type: 'scale' },
-  { q: 'How would you rate support from your manager?', type: 'scale' },
-  { q: 'Would you recommend us as a place to work?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
-  { q: 'Would you consider rejoining in future?', type: 'chips', opts: ['Yes', 'Maybe', 'No'] },
-];
+// HRMS_BUG_285 — the questions come from the shared exit-survey module so the
+// approver's Exit Survey section (My Approvals) lists the very same questions.
+// Q1's options are replaced below with the resignation reasons from the master.
+const EXIT_Q: Array<{ q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean; required?: boolean }> = EXIT_SURVEY_QUESTIONS.map((q) => ({
+  q: q.q,
+  type: q.type,
+  opts: q.key === 'reason' ? [...RESIGNATION_REASONS] : (q.opts ? [...q.opts] : undefined),
+  multi: q.multi,
+  required: q.required,
+}));
 
 /**
  * HRMS_BUG_594 — a personal mobile is prefilled only from a real record
