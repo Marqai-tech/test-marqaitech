@@ -484,6 +484,26 @@ async function sendToChannel(ctx: SendContext): Promise<{ status: string; error?
             console.warn(`[NotificationCenter] inbox mirror failed for ${recipient.email || recipient.userId}: ${mirrorErr.message}`);
           });
         }
+        // BUG-REC-008 (2026-12-29): when every external provider fails (e.g.
+        // Resend sandbox that only reaches the account owner, broken env SMTP
+        // credentials, no tenant SMTP configured), the approver previously got
+        // NOTHING — e.g. Finance never received the "Budget approval needed"
+        // email. The message is still REAL content, so deliver it into the
+        // recipient's internal Collaboration → Email inbox and mark the
+        // delivery 'mirrored' — the recipient reliably gets the notification
+        // email inside the HRMS while the external mailbox stays unconfigured.
+        if (!res.success && recipient.userId) {
+          const mirrored = await mirrorToInternalInbox(db, ctx, recipient, title, bodyText)
+            .then(() => true)
+            .catch((mirrorErr: Error) => {
+              console.warn(`[NotificationCenter] fallback inbox mirror failed for ${recipient.email || recipient.userId}: ${mirrorErr.message}`);
+              return false;
+            });
+          if (mirrored) {
+            status = 'mirrored';
+            error = `external email provider failed (${res.error || 'unknown'}) — message delivered to the recipient's internal HR inbox instead`;
+          }
+        }
         break;
       }
       case 'sms': {
