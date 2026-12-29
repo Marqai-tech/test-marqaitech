@@ -712,7 +712,7 @@ export async function POST(request: Request) {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, NOW(), NOW())`,
         id, requisitionId, resolvedCompanyId, branchId || null, resolvedDepartmentId, resolvedDesignationId || null,
         resolvedHiringManagerId, positionType || 'new', replacementEmployeeId || null, numberOfOpenings ?? 1, employmentType || 'full-time',
-        skillsRequired || null, experienceRequired || null, qualification || null, salaryBudget || null,
+        skillsRequired || null, experienceRequiredClean || null, qualification || null, salaryBudget || null,
         projectId || null, clientId || null, priority || 'medium',
         expectedJoiningDate ? new Date(expectedJoiningDate) : null,
         approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, costCentre || null, normalizedInterviewPlan
