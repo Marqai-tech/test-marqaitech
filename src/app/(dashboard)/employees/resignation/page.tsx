@@ -42,17 +42,34 @@ const EXIT_Q: Array<{ q: string; type: 'chips' | 'scale'; opts?: string[]; multi
 
 /**
  * HRMS_BUG_594 — a personal mobile is prefilled only from a real record
- * value. Obvious sample / placeholder data (sequential, repeated or too few
- * digits, 000/999 fills, the classic 98765 43210 test numbers) yields ''.
+ * value. Obvious sample / placeholder data yields '': fewer than 7 or more
+ * than 15 digits, one repeated digit, the classic test numbers
+ * (1234567890, 9876543210 / 98765 43210, 9999999999 …) and full-length
+ * ascending / descending runs. Real numbers that merely contain a run are kept.
  */
+const SAMPLE_PHONE_DIGITS = new Set([
+  '1234567890', '0123456789', '9876543210', '987654321', '9999999999', '0000000000', '8888888888',
+  '9123456789', '9987654321', '9012345678', '999999999', '000000000', '9876543210',
+]);
+function isSequentialRun(d: string): boolean {
+  if (d.length < 8) return false;
+  let asc = true; let desc = true;
+  for (let i = 1; i < d.length; i++) {
+    const prev = Number(d[i - 1]); const cur = Number(d[i]);
+    if (cur !== (prev + 1) % 10) asc = false;
+    if (cur !== (prev + 9) % 10) desc = false;
+  }
+  return asc || desc;
+}
 function prefillablePhone(raw: unknown): string {
-  const digits = String(raw ?? '').replace(/\D/g, '');
+  const text = String(raw ?? '').trim();
+  const digits = text.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 15) return '';
   if (/^(\d)\1+$/.test(digits)) return '';
-  if (/^(0+|9+)$/.test(digits)) return '';
-  if (/1234567|2345678|3456789|4567890|5678901|6789012|7890123/.test(digits)) return '';
-  if (/98765432|9876543210|98765 43210/.test(digits)) return '';
-  return String(raw ?? '').trim();
+  const local = digits.replace(/^(91|0)(?=\d{10}$)/, '');
+  if (SAMPLE_PHONE_DIGITS.has(digits) || SAMPLE_PHONE_DIGITS.has(local)) return '';
+  if (isSequentialRun(digits) || isSequentialRun(local)) return '';
+  return text;
 }
 
 function fmtDate(d: string | Date | null | undefined): string {
@@ -194,7 +211,7 @@ function buildTimelineItems(row: MineRow, tiers: string[]): Array<{ t: string; s
 
 function ExitQuestion({ n, item, val, set }: {
   n: number;
-  item: { q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean };
+  item: { q: string; type: 'chips' | 'scale'; opts?: string[]; multi?: boolean; required?: boolean };
   val: string | number | (number | string)[] | undefined;
   set: (v: string | number | (number | string)[]) => void;
 }) {
@@ -267,7 +284,10 @@ export default function ResignationPage() {
   // such as 'Performance'. The canonical list is the fallback while loading.
   const { items: exitReasonItems } = useEmployeeMasters('exit_reason');
   const exitLists = useMemo(() => splitExitReasons(exitReasonItems), [exitReasonItems]);
-  const resignationReasons = exitLists.resignation.length ? exitLists.resignation : [...RESIGNATION_REASONS];
+  const resignationReasons = useMemo(
+    () => (exitLists.resignation.length ? exitLists.resignation : [...RESIGNATION_REASONS]),
+    [exitLists],
+  );
   const exitQ = useMemo(() => (
     EXIT_Q.map((q, i) => (i === 0 ? { ...q, opts: resignationReasons } : q))
   ), [resignationReasons]);

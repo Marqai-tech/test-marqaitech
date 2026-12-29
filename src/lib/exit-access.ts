@@ -44,6 +44,36 @@ export const ACCOUNT_DEACTIVATED_BODY = {
   code: 'ACCOUNT_DEACTIVATED',
 } as const;
 
+// ─── In-memory revocation registry (HRMS_BUG_579) ─────────────────────────
+// `verifyToken` has no DB handle, so it cannot run the exit gate itself. Every
+// gate that observes a deactivated account registers the userId here; the
+// token check then rejects the stored session (401) on EVERY API route of this
+// server instance without a DB round-trip. The login route clears the entry
+// when the account signs in again legitimately (re-activation by HR) and the
+// registry entry itself expires, so a stale entry can never lock an account
+// out for good — the DB-backed gates re-evaluate on the next login / me call.
+const REVOKED_TTL_MS = 12 * 60 * 60 * 1000;
+const revokedAccounts = new Map<string, number>();
+
+export function markAccountDeactivated(userId: unknown): void {
+  const id = String(userId || '');
+  if (id) revokedAccounts.set(id, Date.now());
+}
+
+export function clearAccountDeactivation(userId: unknown): void {
+  const id = String(userId || '');
+  if (id) revokedAccounts.delete(id);
+}
+
+export function isAccountDeactivated(userId: unknown): boolean {
+  const id = String(userId || '');
+  if (!id) return false;
+  const at = revokedAccounts.get(id);
+  if (at === undefined) return false;
+  if (Date.now() - at > REVOKED_TTL_MS) { revokedAccounts.delete(id); return false; }
+  return true;
+}
+
 const DAY_MS = 86_400_000;
 
 const SEPARATED_STATUSES = ['terminated', 'resigned', 'inactive', 'relieved', 'exited'];
@@ -69,6 +99,14 @@ function endOfDayAfter(d: Date): number {
  * other gates so a DB hiccup cannot lock a tenant out).
  */
 export async function resolveExitAccess(db: ExitAccessDb, input: ExitAccessInput): Promise<ExitAccessResult> {
+  const result = await computeExitAccess(db, input);
+  // HRMS_BUG_579 — every gate that observes a deactivated account registers it so
+  // verifyToken rejects the still-stored session on every API of this instance.
+  if (result.deactivated) markAccountDeactivated(input?.userId);
+  return result;
+}
+
+async function computeExitAccess(db: ExitAccessDb, input: ExitAccessInput): Promise<ExitAccessResult> {
   const ok = (lastWorkingDayOpen = false): ExitAccessResult => ({ deactivated: false, reason: null, lastWorkingDayOpen });
   const userId = String(input?.userId || '');
   if (!userId) return ok();

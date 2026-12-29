@@ -247,10 +247,12 @@ export async function GET(request: Request) {
     // login (where the login path shows "Your account is deactivated").
     // Resolved on the tenant DB (tenant-aware); best-effort on lookup failure.
     try {
-      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY } = await import('@/lib/exit-access');
+      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY, markAccountDeactivated } = await import('@/lib/exit-access');
       const exit = await resolveExitAccess(dataDb as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
       if (exit.deactivated) {
         invalidateMeCacheForUser(String(user.id));
+        // HRMS_BUG_579 — every API rejects the still-stored session (verifyToken registry)
+        markAccountDeactivated(String(user.id));
         if (String(user.status) === 'active') {
           await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
         }

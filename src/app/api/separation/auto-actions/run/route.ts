@@ -320,6 +320,8 @@ async function finalizeDueTerminations(db: TermSweepDb, tenantId: string, loginR
         await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1 AND "status"='active'`, r.employeeUserId);
         // HRMS_BUG_579 — drop the cached /api/auth/me identity so the shell re-checks the account
         try { const { invalidateMeCacheForUser } = await import('@/lib/me-response-cache'); invalidateMeCacheForUser(String(r.employeeUserId)); } catch { /* cache is best-effort */ }
+        // HRMS_BUG_579 — the still-stored session is rejected on every API (verifyToken registry)
+        try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(r.employeeUserId)); } catch { /* registry is best-effort */ }
         await db.$executeRawUnsafe(`UPDATE "Termination" SET "approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb WHERE "id"=$2`, JSON.stringify([{ action: 'login_deactivated', at: now.toISOString(), by: 'exit-auto-actions' }]), r.id);
         out.deactivated++;
         deactivated = true;

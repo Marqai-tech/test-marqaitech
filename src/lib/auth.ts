@@ -1,5 +1,7 @@
 import bcryptjs from 'bcryptjs';
 import { SignJWT, jwtVerify } from 'jose';
+// HRMS_BUG_579 — dependency-free revocation registry (no cycle: exit-access imports nothing)
+import { isAccountDeactivated } from '@/lib/exit-access';
 
 const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || '3boxes-hrms-fallback-secret');
 
@@ -55,6 +57,14 @@ export async function verifyToken(token: string | null | undefined) {
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, JWT_SECRET);
+    // HRMS_BUG_579 — a session whose account was deactivated (separated employee
+    // past the last working day / status inactive) is rejected on EVERY API:
+    // the exit gates register the userId (see lib/exit-access) and this check
+    // needs no DB round-trip. Routes answer their usual 401, the shell drops
+    // the token and login shows "Your account is deactivated".
+    try {
+      if (payload?.userId && isAccountDeactivated(payload.userId)) return null;
+    } catch { /* registry unavailable — keep the verified session */ }
     return payload;
   } catch {
     return null;

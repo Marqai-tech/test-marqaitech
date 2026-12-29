@@ -337,6 +337,8 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId);
       // HRMS_BUG_579 — drop the cached /api/auth/me identity so the shell re-checks the account on its next refresh
       try { const { invalidateMeCacheForUser } = await import('@/lib/me-response-cache'); invalidateMeCacheForUser(String(row.employeeUserId)); } catch { /* cache is best-effort */ }
+      // HRMS_BUG_579 — the still-stored session is rejected on every API (verifyToken registry)
+      try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(row.employeeUserId)); } catch { /* registry is best-effort */ }
     }
     /* BUG_316 — lifecycle history row so the profile timeline records the exit */
     try { await db.employeeLifecycleHistory.create({ data: { employeeId: row.employeeId, status: 'exited', fromStatus: String(row.empLifecycleStatus || '') || null, reason: String(row.terminationType || 'Termination'), remarks: comments || `Termination ${requestNo} approved`, actorUserId: userId } }); } catch {}

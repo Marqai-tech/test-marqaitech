@@ -531,7 +531,9 @@ export async function POST(request: Request) {
     // stale-seed account legitimately; that path sets user.status='active').
     if (user.status !== 'active') {
       // HRMS_BUG_579 — the exact wording the bug sheet expects for a separated /
-      // deactivated account ("Your account is deactivated").
+      // deactivated account ("Your account is deactivated"); the still-stored
+      // session is rejected on every API through the verifyToken registry.
+      try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(user.id)); } catch { /* registry is best-effort */ }
       return NextResponse.json(
         { error: 'Your account is deactivated. Please contact your administrator.', code: 'ACCOUNT_DEACTIVATED' },
         { status: 403, headers: corsHeaders() }
@@ -543,16 +545,20 @@ export async function POST(request: Request) {
     // sign in even if the daily exit sweep has not deactivated the account yet.
     // Tenant-aware: resolved on the tenant DB that authenticated the user.
     try {
-      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY } = await import('@/lib/exit-access');
+      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY, markAccountDeactivated, clearAccountDeactivation } = await import('@/lib/exit-access');
       const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
       if (exit.deactivated) {
         // Persist the deactivation so every later check is cheap and the
-        // account shows as deactivated in HR.
+        // account shows as deactivated in HR. The still-stored session (if
+        // any) is rejected on every API through the verifyToken registry.
+        markAccountDeactivated(String(user.id));
         if (String(user.status) === 'active') {
           await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
         }
         return NextResponse.json(ACCOUNT_DEACTIVATED_BODY, { status: 403, headers: corsHeaders() });
       }
+      // A legitimate sign-in (active, not separated) clears any stale revocation entry.
+      clearAccountDeactivation(String(user.id));
     } catch { /* gate lookup failed — never block a valid login on a DB hiccup */ }
 
     // Ensure user.tenant is populated (for tenant DB users, we resolved it separately)
