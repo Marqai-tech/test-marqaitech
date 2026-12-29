@@ -918,6 +918,20 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         sms: '3Boxes HRMS: Leave request from {{Employee_Name}} ({{Leave_Type}}). Approve: {{Action_Url}}',
       },
       {
+        // HRMS_BUG_267/268 — the approver is away (leave / "always" delegation) or past the SLA: the request is routed to the proxy.
+        eventKey: 'leave.proxy_routed',
+        name: 'Leave Request Routed to Proxy — On Behalf of Approver',
+        description: 'Approver unavailable or past the proxy SLA → the configured proxy receives the request "on behalf of" the approver.',
+        defaultChannels: ['in_app', 'email'],
+        actionable: true,
+        recipients: 'Proxy of the assigned approver',
+        placeholders: [...STD, 'Employee_Name', 'Leave_Type', 'From_Date', 'To_Date', 'Days', 'Reason', 'On_Behalf_Of'],
+        subject: 'Leave request for you as proxy — on behalf of {{On_Behalf_Of}}: {{Employee_Name}} ({{Leave_Type}})',
+        body: 'Hi {{Recipient_Name}},\n\nYou are acting on behalf of {{On_Behalf_Of}}. {{Employee_Name}} has applied for {{Days}} day(s) of {{Leave_Type}} leave:\n\n• From: {{From_Date}}\n• To: {{To_Date}}\n• Reason: {{Reason}}\n\nOpen "My Approvals → On behalf of others" to approve, reject or send it back.',
+        slack: '🏖️ Proxy for *{{On_Behalf_Of}}*: leave request from *{{Employee_Name}}* — {{Leave_Type}}, {{From_Date}} → {{To_Date}} ({{Days}} d).',
+        sms: '3Boxes HRMS: Leave request from {{Employee_Name}} ({{Leave_Type}}) routed to you as proxy for {{On_Behalf_Of}}.',
+      },
+      {
         eventKey: 'leave.approved',
         name: 'Leave Approved',
         description: 'Real-time update to the employee; balance is updated.',

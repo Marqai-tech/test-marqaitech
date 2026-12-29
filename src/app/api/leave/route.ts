@@ -1645,7 +1645,7 @@ export async function POST(request: Request) {
     //
     // If auto-approval was already applied (above), we skip the workflow
     // entirely — the request is already approved.
-    let workflowResult: { currentApproverId: string | null; firstTier: number } | null = null;
+    let workflowResult: { currentApproverId: string | null; firstTier: number; proxyForApproverId?: string | null } | null = null;
     if (!autoApprovalApplied) {
       try {
         const { loadWorkflowConfig, initializeLeaveWorkflow } = await import('@/lib/leave-workflow');
@@ -1706,6 +1706,25 @@ export async function POST(request: Request) {
           {
             const { dispatchLeaveEvent } = await import('@/lib/leave-notify');
             await dispatchLeaveEvent(db, scope.tenantId, 'leave.applied', leaveRequest, workflowResult.currentApproverId, null, request, workflowResult.currentApproverId ? [workflowResult.currentApproverId] : null).catch(() => { /* non-fatal */ });
+          }
+          // HRMS_BUG_267 — the level was routed to a proxy ("on behalf of <approver>"):
+          // tell the proxy whose behalf they act on and link the decision page.
+          if (workflowResult.currentApproverId && workflowResult.proxyForApproverId) {
+            try {
+              const principal = await db.user.findUnique({ where: { id: workflowResult.proxyForApproverId }, select: { name: true, email: true } }).catch(() => null);
+              const principalName = principal?.name || principal?.email || 'the assigned approver';
+              const { ON_BEHALF_LINK } = await import('@/lib/proxy-delegations');
+              await db.notification.create({
+                data: {
+                  tenantId: String(scope.tenantId || ''), userId: workflowResult.currentApproverId,
+                  title: `Leave request routed to you as proxy — on behalf of ${principalName}`,
+                  message: `${leaveRequest.employee.firstName} ${leaveRequest.employee.lastName}'s ${leaveRequest.leaveType?.name || 'leave'} request (${startDate} to ${endDate}) is waiting for your decision. You are acting on behalf of ${principalName}, who is unavailable.`,
+                  type: 'warning', category: 'leave', link: ON_BEHALF_LINK, isRead: false, isEmailSent: false,
+                },
+              }).catch(() => null);
+              const { dispatchLeaveEvent } = await import('@/lib/leave-notify');
+              await dispatchLeaveEvent(db, String(scope.tenantId || ''), 'leave.proxy_routed', leaveRequest, workflowResult.currentApproverId, null, request, [workflowResult.currentApproverId], { On_Behalf_Of: principalName }, ON_BEHALF_LINK).catch(() => { /* non-fatal */ });
+            } catch { /* notification is non-critical */ }
           }
         }
       } catch (wfErr) {

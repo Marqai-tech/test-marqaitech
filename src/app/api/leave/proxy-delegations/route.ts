@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+// HRMS_BUG_267 — every write here is mirrored into ApprovalProxy so the
+// employee approval engine and the Proxy Management page honour it too.
+import { ensureProxyStores, mirrorLeaveDelegationToApprovalProxy } from '@/lib/proxy-delegations';
 
 function corsHeaders() {
   return {
@@ -364,7 +367,7 @@ export async function POST(request: NextRequest) {
       reason || null, notifyOriginalApprover, showProxyNameToEmployee, isEnabled,
     );
 
-    return NextResponse.json({ success: true, id, message: 'Proxy delegation created' }, { status: 201, headers: corsHeaders() });
+    return NextResponse.json({ success: true, id, mirrored: !!(await mirrorLeaveDelegationToApprovalProxy(db, tenantId, id)), message: 'Proxy delegation created' }, { status: 201, headers: corsHeaders() });
   } catch (error) {
     console.error('[proxy-delegations POST] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -571,7 +574,7 @@ export async function PUT(request: NextRequest) {
       }
     }
 
-    return NextResponse.json({ success: true, message: 'Proxy delegation updated' }, { headers: corsHeaders() });
+    return NextResponse.json({ success: true, mirrored: !!(await mirrorLeaveDelegationToApprovalProxy(db, tenantId, id)), message: 'Proxy delegation updated' }, { headers: corsHeaders() });
   } catch (error) {
     console.error('[proxy-delegations PUT] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -597,9 +600,14 @@ export async function DELETE(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
     if (!id) return NextResponse.json({ error: 'ID is required' }, { status: 400, headers: corsHeaders() });
+    const tenantId = String((decoded as { tenantId?: string }).tenantId || '');
+    if (!tenantId) return NextResponse.json({ error: 'No tenant context' }, { status: 400, headers: corsHeaders() });
 
     await ensureProxyTable(db);
-    await db.$executeRawUnsafe(`DELETE FROM "LeaveProxyDelegation" WHERE "id" = $1`, id);
+    await db.$executeRawUnsafe(`DELETE FROM "LeaveProxyDelegation" WHERE "id" = $1 AND "tenantId" = $2`, id, tenantId);
+    // HRMS_BUG_267 — the ApprovalProxy mirror goes with it
+    await ensureProxyStores(db).catch(() => {});
+    await db.$executeRawUnsafe(`DELETE FROM "ApprovalProxy" WHERE "id" = $1 AND "tenantId" = $2`, `apx_${id}`, tenantId).catch(() => {});
 
     return NextResponse.json({ success: true, message: 'Proxy delegation deleted' }, { headers: corsHeaders() });
   } catch (error) {

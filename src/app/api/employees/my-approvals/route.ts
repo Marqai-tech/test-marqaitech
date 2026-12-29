@@ -43,6 +43,8 @@ import {
 // feat(promotion rating) — the promotion's 1–5 rating (details JSON) joins the subject line.
 import { parsePromotionDetails } from '@/lib/promotion-effects';
 import { ratingSummary } from '@/lib/promotion-rating';
+// HRMS_BUG_268 — "On behalf of others": leave requests the user decides as a proxy
+import { listOnBehalfLeaveRequests, type OnBehalfLeaveRequest } from '@/lib/proxy-delegations';
 
 function corsHeaders() {
   return {
@@ -317,13 +319,37 @@ export async function GET(req: NextRequest) {
       ? APPROVAL_WORKFLOW_TYPES
       : APPROVAL_WORKFLOW_TYPES.filter((t) => scopes.staticTypes.includes(t.type) || scopes.managerTypes.includes(t.type));
 
+    // ─── HRMS_BUG_268 — proxy work ("On behalf of others") ───────────────
+    // Leave requests the user decides as a proxy, plus engine levels moved to
+    // them as proxy. A user with proxy work sees the page even when they are
+    // not an approver in any employee workflow.
+    const me = auth.userId;
+    const tenantId = auth.tenantId || '';
+    const onBehalfLeave: OnBehalfLeaveRequest[] = await listOnBehalfLeaveRequests(db as any, tenantId, me).catch(() => [] as OnBehalfLeaveRequest[]);
+    let onBehalfEngine: ApprovalRequestInfo[] = [];
+    try {
+      onBehalfEngine = (await listPendingForApprover(db as any, tenantId, me)).filter((q) => {
+        const cur = q.steps.find((s) => s.levelNo === q.currentLevel);
+        return !!cur && !cur.approverUserIds.includes(me) && cur.proxyUserIds.includes(me);
+      });
+      await enrichEngineRequests(db, onBehalfEngine);
+      for (const q of onBehalfEngine) (q as any).viaProxyInbox = true;
+    } catch { /* engine inbox unavailable — leave rows still count */ }
+
     if (!scopes.isApprover) {
-      return NextResponse.json({ allowed: false, override: false, types: [] }, { headers: corsHeaders() });
+      if (!onBehalfLeave.length && !onBehalfEngine.length) {
+        return NextResponse.json({ allowed: false, override: false, types: [] }, { headers: corsHeaders() });
+      }
+      // Proxy-only access: no workflow assignment, but requests waiting on them as proxy
+      return NextResponse.json({
+        allowed: true, override: false, proxyOnly: true, types: [],
+        scopes: { staticTypes: [], managerTypes: [], employeeId: scopes.employeeId },
+        engineRequests: onBehalfEngine,
+        onBehalf: { leave: onBehalfLeave },
+      }, { headers: corsHeaders() });
     }
 
-    const me = auth.userId;
     const myEmpId = scopes.employeeId;
-    const tenantId = auth.tenantId || '';
     const isStatic = (t: string) => scopes.staticTypes.includes(t);
     const isManager = (t: string) => scopes.managerTypes.includes(t);
     const PENDING_STATUSES = ['pending', 'pending_approval'];
@@ -856,6 +882,7 @@ export async function GET(req: NextRequest) {
       } catch { return []; }
     })();
 
+    payload.onBehalf = { leave: onBehalfLeave, engine: onBehalfEngine.map((q) => q.requestNo) };
     return NextResponse.json(payload, { headers: corsHeaders() });
   } catch (error) {
     console.error('my-approvals GET error:', error);

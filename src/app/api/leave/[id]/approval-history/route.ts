@@ -97,6 +97,10 @@ export async function GET(
         actionByUserId,
         actionByName: step.actionbyname || step.actionByName || null,
         actionByEmail: step.actionbyemail || step.actionByEmail || null,
+        // HRMS_BUG_267 — a proxy's decision is shown "on behalf of" the configured approver
+        onBehalfOfUserId: step.onbehalfofuserid || step.onBehalfOfUserId || null,
+        onBehalfOfName: step.onbehalfofname || step.onBehalfOfName || null,
+        viaProxy: step.viaproxy === true || step.viaProxy === true,
         comments: step.comments,
         actionAt: step.actionat || step.actionAt,
         createdAt: step.createdat || step.createdAt,

@@ -217,53 +217,26 @@ export async function PATCH(
       } catch { /* non-fatal */ }
     }
 
-    // ─── PM026: Route to proxy action ───
-    // The ProxyManagementTab "Route" button sends { action: 'route_to_proxy',
+    // ─── PM026 / HRMS_BUG_270: Route to proxy action ───
+    // The Proxy Management "Route" button sends { action: 'route_to_proxy',
     // currentApproverId: proxyUserId } to re-assign a pending request to a
-    // specific proxy. This must be handled BEFORE the status validation below
-    // (which would reject it with "Valid status is required").
+    // specific proxy: the hand-over is written to the approval history, audited
+    // and the proxy is notified ("on behalf of" the current approver). This must
+    // be handled BEFORE the status validation below (which would reject it with
+    // "Valid status is required").
     if (body.action === 'route_to_proxy' && body.currentApproverId) {
-      try {
-        // Verify the leave request exists and is pending
-        const lrRows: any[] = await db.$queryRawUnsafe(
-          `SELECT id, status, "currentApproverId" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`,
-          id,
-        );
-        if (!lrRows[0]) {
-          return NextResponse.json({ error: 'Leave request not found' }, { status: 404, headers: corsHeaders() });
-        }
-        if (lrRows[0].status !== 'pending') {
-          return NextResponse.json({ error: 'Can only route pending requests' }, { status: 400, headers: corsHeaders() });
-        }
-        // Update the currentApproverId to the specified proxy userId
-        await db.$executeRawUnsafe(
-          `UPDATE "LeaveRequest" SET "currentApproverId" = $1, "currentApproverAssignedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $2`,
-          body.currentApproverId, id,
-        ).catch(async () => {
-          // currentApproverAssignedAt column might not exist — try without it
-          await db.$executeRawUnsafe(
-            `UPDATE "LeaveRequest" SET "currentApproverId" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
-            body.currentApproverId, id,
-          );
-        });
-        // Audit log the routing
-        try {
-          await safeAuditLog(db, {
-            userId: scope.userId,
-            action: 'PROXY_ROUTE_REQUEST',
-            module: 'leave',
-            details: `Routed leave request ${id} to proxy user ${body.currentApproverId}`,
-          });
-        } catch {}
-        return NextResponse.json({
-          success: true,
-          message: 'Leave request routed to proxy',
-          currentApproverId: body.currentApproverId,
-        }, { headers: corsHeaders() });
-      } catch (routeErr: any) {
-        console.error('[leave PATCH route_to_proxy] Error:', routeErr);
-        return NextResponse.json({ error: 'Failed to route request' }, { status: 500, headers: corsHeaders() });
+      const { routeLeaveToProxy } = await import('@/lib/proxy-delegations');
+      const routed = await routeLeaveToProxy(db, String(scope.tenantId || ''), id, String(body.currentApproverId), {
+        actorUserId: scope.userId, reason: body.reason ? String(body.reason) : 'routed manually from the Awaiting action panel',
+      });
+      if (!routed.ok) {
+        return NextResponse.json({ error: routed.error || 'Failed to route request' }, { status: 400, headers: corsHeaders() });
       }
+      return NextResponse.json({
+        success: true,
+        message: 'Leave request routed to proxy — they have been notified',
+        currentApproverId: body.currentApproverId,
+      }, { headers: corsHeaders() });
     }
 
     // QA Spec Section 5: 'on_hold' is a new status. The approver puts the
@@ -421,6 +394,14 @@ export async function PATCH(
     if (status === 'on_hold') {
       if (!cfgFlags.allowApproverHold) {
         return NextResponse.json({ error: 'Holding leaves is disabled by the leave workflow configuration' }, { status: 403, headers: corsHeaders() });
+      }
+      // HRMS_BUG_268 — "Send back for clarification" by a proxy requires that permission on the delegation
+      {
+        const { actingProxyDelegation } = await import('@/lib/leave-workflow');
+        const delegation = await actingProxyDelegation(db, id, userId, String(scope.tenantId || ''));
+        if (delegation && !delegation.permissions.canReturnForClarification) {
+          return NextResponse.json({ error: 'This proxy delegation does not allow sending the request back for clarification' }, { status: 403, headers: corsHeaders() });
+        }
       }
       const proposedHoldDates = body.proposedHoldDates || null; // { startDate, endDate } or null
       if (proposedHoldDates && (!proposedHoldDates.startDate || !proposedHoldDates.endDate)) {
@@ -1738,13 +1719,23 @@ export async function PATCH(
     // ─── Multi-tier workflow path ───
     if (workflowStage && workflowStage !== 'final_approval' && workflowStage !== 'rejected') {
       // Verify the user is authorized to approve the current tier
-      const { canUserApproveCurrentTier } = await import('@/lib/leave-workflow');
+      const { canUserApproveCurrentTier, actingProxyDelegation } = await import('@/lib/leave-workflow');
       const canApprove = await canUserApproveCurrentTier(db, id, userId, userRole, scope.tenantId);
       if (!canApprove) {
         return NextResponse.json(
           { error: 'You are not authorized to approve this tier. Only the assigned approver or an admin can approve.' },
           { status: 403, headers: corsHeaders() }
         );
+      }
+      // HRMS_BUG_268 — a proxy may only use the permissions granted by the delegation
+      {
+        const delegation = await actingProxyDelegation(db, id, userId, String(scope.tenantId || ''));
+        if (delegation) {
+          const allowed = status === 'approved' ? delegation.permissions.canApprove : delegation.permissions.canReject;
+          if (!allowed) {
+            return NextResponse.json({ error: `This proxy delegation does not allow ${status === 'approved' ? 'approving' : 'rejecting'} requests` }, { status: 403, headers: corsHeaders() });
+          }
+        }
       }
 
       if (status === 'approved') {
@@ -1848,6 +1839,24 @@ export async function PATCH(
           {
             const { dispatchLeaveEvent } = await import('@/lib/leave-notify');
             await dispatchLeaveEvent(db, scope.tenantId, 'leave.applied', existingLeave, scope.userId, comments, request, result.nextApproverId ? [result.nextApproverId] : null).catch(() => null);
+          }
+          // HRMS_BUG_267 — the next level went to a proxy: say whose behalf they act on and link the decision list
+          if (result.nextApproverId && result.proxyForApproverId) {
+            try {
+              const { ON_BEHALF_LINK } = await import('@/lib/proxy-delegations');
+              const principal = await db.user.findUnique({ where: { id: result.proxyForApproverId }, select: { name: true, email: true } }).catch(() => null);
+              const principalName = principal?.name || principal?.email || 'the assigned approver';
+              await db.notification.create({
+                data: {
+                  tenantId: String(scope.tenantId || ''), userId: result.nextApproverId,
+                  title: `Leave request routed to you as proxy — on behalf of ${principalName}`,
+                  message: `${existingLeave.employee.firstName} ${existingLeave.employee.lastName}'s ${existingLeave.leaveType.name} request is waiting for your decision at the next level. You are acting on behalf of ${principalName}.`,
+                  type: 'warning', category: 'leave', link: ON_BEHALF_LINK, isRead: false, isEmailSent: false,
+                },
+              }).catch(() => null);
+              const { dispatchLeaveEvent } = await import('@/lib/leave-notify');
+              await dispatchLeaveEvent(db, String(scope.tenantId || ''), 'leave.proxy_routed', existingLeave, result.nextApproverId, comments, request, [result.nextApproverId], { On_Behalf_Of: principalName }, ON_BEHALF_LINK).catch(() => null);
+            } catch { /* notification is non-critical */ }
           }
 
           // ─── Bug fix: email the EMPLOYEE that tier N was approved + who the next approver is ───

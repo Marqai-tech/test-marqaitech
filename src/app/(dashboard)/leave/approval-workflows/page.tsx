@@ -9,6 +9,8 @@ import { useAuthStore } from '@/store/authStore';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import { WorkflowTab } from './components/WorkflowTab';
 import { FormSettingsTab } from './components/FormSettingsTab';
+// HRMS_BUG_277 — "Proxy Management" is the middle tab of this page (shared panel)
+import ProxyManagementPanel from '@/app/(dashboard)/employees/proxy-management/ProxyManagementPanel';
 import { getAuthHeaders, LeaveType, EmpOption } from './components/shared';
 
 type TabKey = 'workflow' | 'form-settings' | 'proxy';
@@ -81,6 +83,16 @@ export default function ApprovalWorkflowsPage() {
     fetchShared();
   }, [isAdmin, activeTab, employees.length, leaveTypes.length, fetchShared]);
 
+  // ─── HRMS_BUG_277 — Proxy Management tab badge (active delegations / overdue requests) ───
+  const [proxyCounts, setProxyCounts] = useState<{ active: number; overdue: number }>({ active: 0, overdue: 0 });
+  const fetchProxyCounts = useCallback(() => {
+    fetch('/api/employees/proxies?summary=1', { headers: getAuthHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d?.counts) setProxyCounts({ active: Number(d.counts.active) || 0, overdue: Number(d.counts.overdue) || 0 }); })
+      .catch(() => { /* badge stays at the last value */ });
+  }, []);
+  useEffect(() => { if (isAdmin) fetchProxyCounts(); }, [isAdmin, fetchProxyCounts, activeTab]);
+
   // ─── Tab refresh registration: each tab registers its own refresh handler so
   // the page-level "Refresh" button can trigger the right fetch contextual to
   // the active tab. ───
@@ -94,6 +106,7 @@ export default function ApprovalWorkflowsPage() {
   const handleRefresh = () => {
     // Refresh shared data (employees + leave types) AND the active tab's data.
     fetchShared();
+    fetchProxyCounts();
     refreshFnRef.current?.();
   };
 
@@ -148,7 +161,7 @@ export default function ApprovalWorkflowsPage() {
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-2xl font-semibold text-slate-900">Leave Approval Workflows</h1>
-          <p className="text-sm text-slate-500 mt-1">Configure multi-tier approval chains, SLAs, and workflow options for leave requests.</p>
+          <p className="text-sm text-slate-500 mt-1">Configure multi-tier approval chains, proxy delegations, SLAs, and workflow options for leave requests.</p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -157,30 +170,38 @@ export default function ApprovalWorkflowsPage() {
           >
             <FiRefreshCw className={`w-4 h-4 ${(loadingShared || tabLoading) ? 'animate-spin' : ''}`} /> Refresh
           </button>
-          {/* Proxy Management redirect button — always visible, with hover tooltip */}
-          <button
-            onClick={() => router.push('/employees/proxy-management')}
-            className="h-9 px-3 rounded-lg border border-blue-200 bg-blue-50 text-sm font-semibold text-blue-700 hover:bg-blue-100 flex items-center gap-1.5 relative group"
-          >
-            <FiUsers className="w-4 h-4" />
-            Proxy Management
-            <div className="absolute bottom-full right-0 mb-2 px-3 py-2 bg-slate-800 text-white text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg z-50">
-              Manage proxy approvers — delegate leave approval authority during absences, set activation dates, escalation matrix limits, and scope
-              <div className="absolute top-full right-4 w-2 h-2 bg-slate-800 rotate-45 -mt-1" />
-            </div>
-          </button>
         </div>
       </div>
 
-      {/* ─── Child tabs (Proxy tab removed — now a redirect button above) ─── */}
-      <div className="flex gap-1 border-b border-slate-200">
+      {/* ─── Child tabs: Approval Workflow · Proxy Management · Application Form Settings (HRMS_BUG_277) ─── */}
+      <div className="flex gap-1 border-b border-slate-200" role="tablist">
         <button
+          role="tab"
+          aria-selected={activeTab === 'workflow'}
           onClick={() => switchTab('workflow')}
           className={`px-4 py-2.5 text-sm font-bold border-b-2 transition-colors ${activeTab === 'workflow' ? 'border-blue-500 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'}`}
         >
           <FiSettings className="w-4 h-4 inline mr-1.5" /> Approval Workflow
         </button>
+        {proxyMgmtEnabled && (
+          <button
+            role="tab"
+            aria-selected={activeTab === 'proxy'}
+            onClick={() => switchTab('proxy')}
+            className={`px-4 py-2.5 text-sm font-bold border-b-2 transition-colors ${activeTab === 'proxy' ? 'border-blue-500 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'}`}
+          >
+            <FiUsers className="w-4 h-4 inline mr-1.5" /> Proxy Management
+            {(proxyCounts.active > 0 || proxyCounts.overdue > 0) && (
+              <span className="ml-2 align-middle inline-flex items-center gap-1 text-[10.5px] font-bold">
+                {proxyCounts.active > 0 && <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700" title={`${proxyCounts.active} active delegation${proxyCounts.active === 1 ? '' : 's'}`}>{proxyCounts.active} active</span>}
+                {proxyCounts.overdue > 0 && <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700" title={`${proxyCounts.overdue} request${proxyCounts.overdue === 1 ? '' : 's'} past the SLA`}>{proxyCounts.overdue} overdue</span>}
+              </span>
+            )}
+          </button>
+        )}
         <button
+          role="tab"
+          aria-selected={activeTab === 'form-settings'}
           onClick={() => switchTab('form-settings')}
           className={`px-4 py-2.5 text-sm font-bold border-b-2 transition-colors ${activeTab === 'form-settings' ? 'border-blue-500 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'}`}
         >
@@ -196,6 +217,9 @@ export default function ApprovalWorkflowsPage() {
           registerRefresh={registerRefresh}
           onLoadingChange={setTabLoading}
         />
+      )}
+      {activeTab === 'proxy' && proxyMgmtEnabled && (
+        <ProxyManagementPanel embedded onCounts={setProxyCounts} />
       )}
       {activeTab === 'form-settings' && (
         <FormSettingsTab
