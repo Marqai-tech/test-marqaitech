@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- legacy loosely-typed dashboard page: employee / API payloads are consumed as any (kept surgical; no runtime change) */
 'use client';
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Status, Btn, PageHeader, Card, Field, Textarea,
   Section, Tabs, Stat, SearchBox, Timeline, toast, getAuthHeaders, apiUrl,
@@ -46,8 +46,12 @@ const TYPE_META: Record<string, { ic: string; tone: string }> = {
   'Probation Extension': { ic: 'clock', tone: 'amber' },
   'Employee Activation': { ic: 'userCheck', tone: 'green' },
   'Profile Update': { ic: 'edit', tone: 'gray' },
+  'Leave Request': { ic: 'calendar', tone: 'blue' },
 };
 const LIFECYCLE_TYPES = ['Resignation', 'Transfer', 'Termination', 'Probation Confirmation', 'Probation Extension', 'Employee Activation', 'Profile Update'];
+
+/* HRMS_BUG_268 — the proxy's "On behalf of others" tab (requests routed to the user as proxy). */
+const ON_BEHALF_TAB = 'On behalf of others';
 
 function fmtDate(d: any): string {
   if (!d) return '—';
@@ -105,8 +109,15 @@ export default function MyApprovalsPage() {
   // logged-in user is an approver in any active approval workflow and returns
   // ONLY the request types assigned to them (src/lib/approvalScopes.ts).
   const [access, setAccess] = useState<'loading' | 'allowed' | 'restricted'>('loading');
+  // HRMS_BUG_268 — proxy-only visitors (no workflow assignment) still get the "On behalf of others" tab
+  const [proxyOnly, setProxyOnly] = useState(false);
+  const searchParams = useSearchParams();
   const [assignedTypes, setAssignedTypes] = useState<string[]>(LIFECYCLE_TYPES);
-  const [tab, setTab] = useState('Assigned to me');
+  // HRMS_BUG_268 — the proxy notification deep-links to ?tab=on-behalf; the tab
+  // is derived from the URL until the user picks another one (no effect needed).
+  const [tabChoice, setTabChoice] = useState<string | null>(null);
+  const tab = tabChoice ?? (searchParams?.get('tab') === 'on-behalf' ? ON_BEHALF_TAB : 'Assigned to me');
+  const setTab = setTabChoice;
   const [typeFilter, setTypeFilter] = useState('All');
   const [search, setSearch] = useState('');
   const [selId, setSelId] = useState<string | null>(null);
@@ -129,6 +140,8 @@ export default function MyApprovalsPage() {
       .then((d) => {
         if (!d || d.allowed !== true) { setAccess('restricted'); setLoading(false); return; }
         setAccess('allowed');
+        setProxyOnly(!!d.proxyOnly);
+        if (d.proxyOnly) setTab(ON_BEHALF_TAB);
         const labels = (d.types || []).map((t: { label?: string }) => t.label).filter(Boolean) as string[];
         // Probation rows can surface as 'Probation Confirmation' OR 'Probation
         // Extension' — both belong to the probation_confirmation workflow.
@@ -397,6 +410,38 @@ export default function MyApprovalsPage() {
             apiType: 'engine',
           });
         });
+        // HRMS_BUG_268 — leave requests the user decides ON BEHALF of another approver
+        // (routed to them as proxy). Decision endpoint: PATCH /api/leave/{id}.
+        (d.onBehalf?.leave || []).forEach((q: any) => {
+          all.push({
+            id: q.requestNo || q.id,
+            type: 'Leave Request',
+            status: 'Pending',
+            empName: q.employeeName || '—',
+            empId: q.employeeCode || '',
+            empDesig: q.leaveTypeName || '—',
+            empDept: `On behalf of ${q.approverName || 'the approver'}`,
+            raisedBy: q.employeeName || '—',
+            raisedOn: fmtDate(q.assignedAt),
+            summary: [
+              ['Leave type', q.leaveTypeName || '—'],
+              ['Days', String(q.days)],
+              ['From', fmtDate(q.startDate)],
+              ['To', fmtDate(q.endDate)],
+              ['Request ID', q.requestNo || q.id],
+            ],
+            reason: q.reason || '—',
+            stages: [{ name: q.approverName || 'Approver', approvers: [{ name: q.approverName || '—', status: 'pending', at: '', comment: '' }] }],
+            curLevel: 0,
+            bucket: 'mine',
+            actingAsProxy: true,
+            proxyForName: q.approverName || 'the approver',
+            hoursWaiting: q.hoursWaiting,
+            permissions: q.permissions || {},
+            raw: q,
+            apiType: 'leave',
+          });
+        });
         setItems(all);
         setLoading(false);
       })
@@ -423,10 +468,12 @@ export default function MyApprovalsPage() {
     const pending = items.filter(r => r.status === 'Pending');
     const completed = items.filter(r => r.status !== 'Pending');
     return {
-      'Assigned to me': pending.filter(r => r.curLevel === 0),
+      'Assigned to me': pending.filter(r => r.curLevel === 0 && !r.actingAsProxy),
       'Upcoming': pending.filter(r => r.curLevel > 0),
-      'All pending': pending,
+      'All pending': pending.filter(r => !r.actingAsProxy),
       'Completed': completed,
+      // HRMS_BUG_268 — everything the user decides as a proxy (engine levels + leave requests)
+      [ON_BEHALF_TAB]: pending.filter(r => r.actingAsProxy),
     };
   }, [items]);
 
@@ -456,7 +503,7 @@ export default function MyApprovalsPage() {
   // advances the row the same way. Engine rows (BUG_523) go through the
   // sequential approval engine: approve advances to the next level, reject
   // stops the chain — the inbox is refreshed from the server afterwards.
-  const decide = async (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, action: 'approve' | 'reject', comments: string) => {
+  const decide = async (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, action: 'approve' | 'reject' | 'sendBack', comments: string) => {
     // BUG_312 — a decision is already in flight; ignore repeated clicks
     if (decidingId) return;
     const rid = String(item.raw?.id ?? item.id ?? '');
@@ -464,6 +511,12 @@ export default function MyApprovalsPage() {
     let method: string = 'PATCH';
     let body: Record<string, unknown> = {};
     switch (item.apiType) {
+      // HRMS_BUG_268 — leave request decided on behalf of the approver: approve /
+      // reject advance the leave workflow, "send back" holds it for clarification.
+      case 'leave':
+        url = `/api/leave/${rid}`;
+        body = { status: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'on_hold', comments };
+        break;
       case 'engine':
         url = '/api/employees/approval-requests';
         method = 'POST';
@@ -504,6 +557,12 @@ export default function MyApprovalsPage() {
     try {
       const res = await fetch(apiUrl(url), { method, headers: getAuthHeaders(), body: JSON.stringify(body) });
       const d = await res.json();
+      if (item.apiType === 'leave') {
+        if (!res.ok || d.error) { toast(d.error || 'Decision failed', 'red'); return; }
+        toast(action === 'approve' ? `Approved on behalf of ${item.raw?.approverName || 'the approver'}` : action === 'reject' ? 'Rejected — the employee has been notified' : 'Sent back for clarification — the employee has been notified', action === 'reject' ? 'blue' : 'green');
+        loadInbox();
+        return;
+      }
       if (item.apiType === 'engine') {
         // Engine decision — the request row is authoritative; reload the inbox
         // (approved rows advanced or completed, rejected rows left the queue)
@@ -536,6 +595,7 @@ export default function MyApprovalsPage() {
   // HRMS_BUG_566 — approval comments typed by the approver are recorded, not replaced by a canned 'Approved'
   const approve = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'approve', comments && comments.trim() ? comments.trim() : 'Approved');
   const reject = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'reject', comments);
+  const sendBack = (item: { id?: string; apiType?: string; raw?: any; curLevel?: number }, comments: string) => decide(item, 'sendBack', comments);
 
   return (
     <div className="content-in">
@@ -562,11 +622,19 @@ export default function MyApprovalsPage() {
         <Stat label="Awaiting my action" value={buckets['Assigned to me'].length} tone="amber" sub="Current approver" />
         <Stat label="All pending" value={buckets['All pending'].length} tone="red" />
         <Stat label="Completed" value={buckets['Completed'].length} tone="green" />
-        <Stat label="Coming my way" value={buckets['Upcoming'].length} tone="blue" sub="At earlier levels" />
+        <Stat label="Coming my way" value={buckets['Upcoming'].length + buckets[ON_BEHALF_TAB].length} tone="blue" sub="Later levels + as proxy" />
       </div>
       <Tabs tabs={[...Object.keys(buckets).map(k => [k, buckets[k as keyof typeof buckets].length]), ['History', histItems.length]]} value={tab} onChange={(t: any) => { setTab(t); setSelId(null); if (t === 'History' && !histLoaded) loadHistory(); }} />
+      {/* HRMS_BUG_268 — the proxy's decision list: the notification deep-links here */}
+      {tab === ON_BEHALF_TAB && (
+        <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#92400e', display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
+          <Icon name="info" size={14} />
+          <span><b>On behalf of others</b> — requests routed to you as proxy while the approver is away or past the SLA. Your decision is recorded on behalf of the approver and logged in the approval history.</span>
+        </div>
+      )}
       {/* Type filter chips */}
-      {tab !== 'History' && (<div className="tchips" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+      {proxyOnly && tab !== ON_BEHALF_TAB && (<p className="muted xs" style={{ marginBottom: 10 }}>You are not an assigned approver in any employee workflow — the requests you decide as a proxy are listed under &quot;{ON_BEHALF_TAB}&quot;.</p>)}
+      {tab !== 'History' && !proxyOnly && (<div className="tchips" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
         <span className={`chip ${typeFilter === 'All' ? 'on' : ''}`} style={{ cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12, border: '1px solid #e2e8f0', background: typeFilter === 'All' ? '#16a34a' : '#fff', color: typeFilter === 'All' ? '#fff' : '#475569' }} onClick={() => setTypeFilter('All')}>All types</span>
         {typeCounts.map(([t, n]: any) => (
           <span key={t} style={{ cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12, border: '1px solid #e2e8f0', background: typeFilter === t ? '#16a34a' : '#fff', color: typeFilter === t ? '#fff' : '#475569', opacity: n === 0 ? 0.5 : 1 }} onClick={() => setTypeFilter(t)}>
@@ -616,7 +684,7 @@ export default function MyApprovalsPage() {
           </Card>
           {/* Right: detail */}
           {sel && (
-            <ApprovalDetail key={sel.id} item={sel} busy={decidingId === sel.id} onApprove={(c: string) => approve(sel, c)} onReject={(c: string) => reject(sel, c)} />
+            <ApprovalDetail key={sel.id} item={sel} busy={decidingId === sel.id} onApprove={(c: string) => approve(sel, c)} onReject={(c: string) => reject(sel, c)} onSendBack={sel.apiType === 'leave' ? (c: string) => sendBack(sel, c) : undefined} />
           )}
         </div>
       )}
@@ -625,7 +693,7 @@ export default function MyApprovalsPage() {
   );
 }
 
-function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
+function ApprovalDetail({ item, busy, onApprove, onReject, onSendBack }: any) {
   const [mode, setMode] = useState<string | null>(null);
   const [comments, setComments] = useState('');
   const r = item;
@@ -693,32 +761,36 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
             {!mode ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 {/* BUG_524 — proxy rows say whose approval is being acted on */}
-                <span className="muted xs">{r.actingAsProxy ? `You are acting as proxy for ${(r.raw?.steps || []).find((s: any) => s.levelNo === r.raw?.currentLevel)?.approverLabel || 'the assigned approver'}` : 'You are the current approver'}</span>
+                <span className="muted xs">{r.actingAsProxy ? `You are acting as proxy for ${r.proxyForName || (r.raw?.steps || []).find((s: any) => s.levelNo === r.raw?.currentLevel)?.approverLabel || 'the assigned approver'}${r.hoursWaiting != null ? ` · waiting ${r.hoursWaiting}h` : ''}` : 'You are the current approver'}</span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   {/* BUG_312 — disabled while a decision is in flight */}
-                  <Btn icon="x" disabled={busy} onClick={() => setMode('reject')}>Reject</Btn>
-                  <Btn variant="primary" icon="check" disabled={busy} onClick={() => setMode('approve')}>Approve</Btn>
+                  {onSendBack && r.permissions?.canReturnForClarification !== false && (
+                    <Btn icon="transfer" disabled={busy} onClick={() => setMode('sendBack')}>Send back</Btn>
+                  )}
+                  <Btn icon="x" disabled={busy || r.permissions?.canReject === false} onClick={() => setMode('reject')}>Reject</Btn>
+                  <Btn variant="primary" icon="check" disabled={busy || r.permissions?.canApprove === false} onClick={() => setMode('approve')}>Approve</Btn>
                 </div>
               </div>
             ) : (
               <div style={{ padding: 16, border: '1px solid #e2e8f0', borderRadius: 8 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
-                  <b style={{ fontSize: 14 }}>{mode === 'approve' ? 'Approve request' : 'Reject request'}</b>
+                  <b style={{ fontSize: 14 }}>{mode === 'approve' ? 'Approve request' : mode === 'sendBack' ? 'Send back for clarification' : 'Reject request'}</b>
                   <Btn small variant="ghost" icon="x" onClick={() => { setMode(null); setComments(''); }} />
                 </div>
-                <Field label={mode === 'reject' ? 'Rejection remarks (mandatory)' : 'Comments (optional)'} req={mode === 'reject'}>
-                  <Textarea rows={3} value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder={mode === 'reject' ? 'Explain why — shared with employee and logged' : 'Visible in approval history'} />
+                <Field label={mode === 'approve' ? 'Comments (optional)' : mode === 'sendBack' ? 'What needs clarifying (mandatory)' : 'Rejection remarks (mandatory)'} req={mode !== 'approve'}>
+                  <Textarea rows={3} value={comments} onChange={(e: any) => setComments(e.target.value)} placeholder={mode === 'approve' ? 'Visible in approval history' : mode === 'sendBack' ? 'Explain what the employee should clarify — the request is held and the employee is notified' : 'Explain why — shared with employee and logged'} />
                 </Field>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12 }}>
-                  <span className="muted xs">{mode === 'approve' ? 'Request moves to next level or completes' : 'Request closes and employee is notified'}</span>
+                  <span className="muted xs">{mode === 'approve' ? 'Request moves to next level or completes' : mode === 'sendBack' ? 'Request is held; the employee is notified and can clarify or withdraw' : 'Request closes and employee is notified'}</span>
                   {/* BUG_312 — busy spinner + disabled button while the decide call is in flight */}
-                  <Btn variant={mode === 'reject' ? 'default' : 'primary'} icon={mode === 'approve' ? 'check' : 'x'} disabled={busy || (mode === 'reject' && comments.trim().length < 5)} onClick={() => {
+                  <Btn variant={mode === 'reject' ? 'default' : 'primary'} icon={mode === 'approve' ? 'check' : mode === 'sendBack' ? 'transfer' : 'x'} disabled={busy || (mode !== 'approve' && comments.trim().length < 5)} onClick={() => {
                     if (busy) return;
-                    if (mode === 'reject' && comments.trim().length < 5) { toast('Rejection remarks need at least 5 characters', 'red'); return; }
+                    if (mode !== 'approve' && comments.trim().length < 5) { toast(mode === 'sendBack' ? 'Describe what needs clarifying (at least 5 characters)' : 'Rejection remarks need at least 5 characters', 'red'); return; }
                     if (mode === 'approve') onApprove(comments);
+                    else if (mode === 'sendBack') onSendBack?.(comments);
                     else onReject(comments);
                     setMode(null); setComments('');
-                  }}>{busy ? <><span className="spin" style={{ display: 'inline-block', marginRight: 6, verticalAlign: 'middle' }} />Saving…</> : mode === 'approve' ? 'Confirm approval' : 'Confirm rejection'}</Btn>
+                  }}>{busy ? <><span className="spin" style={{ display: 'inline-block', marginRight: 6, verticalAlign: 'middle' }} />Saving…</> : mode === 'approve' ? 'Confirm approval' : mode === 'sendBack' ? 'Send back' : 'Confirm rejection'}</Btn>
                 </div>
               </div>
             )}
