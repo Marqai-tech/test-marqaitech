@@ -433,8 +433,8 @@ export async function GET(request: Request) {
         const canon = DEFAULTS.exit_reason;
         const canonByKey = new Map(canon.map((d) => [d.name.trim().toLowerCase(), d]));
         const lower = (v: unknown) => String(v || '').trim().toLowerCase();
-        const active = items.filter((it: any) => lower(it.status || 'active') === 'active');
-        const activeKeys = new Set(active.map((it: any) => lower(it.name)).filter(Boolean));
+        const active = items.filter((it) => lower(it.status || 'active') === 'active');
+        const activeKeys = new Set(active.map((it) => lower(it.name)).filter(Boolean));
         const toCreate = canon.filter((d) => !activeKeys.has(d.name.trim().toLowerCase()));
         let changed = false;
         if (toCreate.length) {
