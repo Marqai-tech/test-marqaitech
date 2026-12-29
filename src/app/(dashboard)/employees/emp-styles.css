@@ -282,6 +282,13 @@ textarea.inp{height:auto;padding:9px 11px;resize:vertical;line-height:1.5}
 .cfg-nav a{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border-radius:8px;cursor:pointer;font-weight:600;font-size:12.5px;gap:8px}
 .cfg-nav a small{font-weight:500;color:var(--mu2);font-size:10.5px}
 .cfg-nav a>span{font-size:10.5px;color:var(--mu);background:#f0f3f2;padding:1px 7px;border-radius:10px}
+/* HRMS_BUG_596 — the status badge keeps its OWN tone inside the nav (the muted
+   chip rule above applies only to plain spans): Active green, Draft grey */
+.cfg-nav a>span.b-green{background:var(--gbg);color:#15803d;border-color:#bbf7d0;padding:2px 8px}
+.cfg-nav a>span.b-gray{background:#f3f5f4;color:#52625d;border-color:#e3e8e6;padding:2px 8px}
+.cfg-nav a.on>span.b-green{background:#fff}
+/* a selected DRAFT tab highlights grey; only an active workflow goes green (.cfg-nav a.on) */
+.cfg-nav a.on.draft{background:#f3f5f4;color:var(--tx)}
 .cfg-nav a:hover{background:#f6f8f7}
 .cfg-nav a.on{background:var(--gbg);color:#15803d}
 
