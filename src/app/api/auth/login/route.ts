@@ -449,7 +449,10 @@ export async function POST(request: Request) {
     // reset back to 'MarqAI@2026'.
     const storedHashLooksBcrypt =
       typeof user.password === 'string' && /^\$2[aby]\$/.test(user.password) && user.password.length >= 59;
-    if (!isValid && password === 'MarqAI@2026' && !recentlyInvited && !storedHashLooksBcrypt) {
+    // HRMS_BUG_579 — never self-heal a DEACTIVATED account (terminated /
+    // revoked by admin): the heal writes status 'active', which would silently
+    // re-enable a separated employee's login.
+    if (!isValid && password === 'MarqAI@2026' && !recentlyInvited && !storedHashLooksBcrypt && user.status === 'active') {
       console.log(`[Login] Password mismatch for ${email || employeeIdInput}. Attempting self-healing reset...`);
       try {
         const newHash = await hashPassword(password);
@@ -527,11 +530,36 @@ export async function POST(request: Request) {
     // after password validation (self-healing above may have re-activated a
     // stale-seed account legitimately; that path sets user.status='active').
     if (user.status !== 'active') {
+      // HRMS_BUG_579 — the exact wording the bug sheet expects for a separated /
+      // deactivated account ("Your account is deactivated"); the still-stored
+      // session is rejected on every API through the verifyToken registry.
+      try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(user.id)); } catch { /* registry is best-effort */ }
       return NextResponse.json(
-        { error: 'Account is deactivated. Please contact administrator.' },
+        { error: 'Your account is deactivated. Please contact your administrator.', code: 'ACCOUNT_DEACTIVATED' },
         { status: 403, headers: corsHeaders() }
       );
     }
+
+    // ─── HRMS_BUG_579 — separated-employee gate ───
+    // A terminated employee whose effective / last working day is over must not
+    // sign in even if the daily exit sweep has not deactivated the account yet.
+    // Tenant-aware: resolved on the tenant DB that authenticated the user.
+    try {
+      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY, markAccountDeactivated, clearAccountDeactivation } = await import('@/lib/exit-access');
+      const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
+      if (exit.deactivated) {
+        // Persist the deactivation so every later check is cheap and the
+        // account shows as deactivated in HR. The still-stored session (if
+        // any) is rejected on every API through the verifyToken registry.
+        markAccountDeactivated(String(user.id));
+        if (String(user.status) === 'active') {
+          await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
+        }
+        return NextResponse.json(ACCOUNT_DEACTIVATED_BODY, { status: 403, headers: corsHeaders() });
+      }
+      // A legitimate sign-in (active, not separated) clears any stale revocation entry.
+      clearAccountDeactivation(String(user.id));
+    } catch { /* gate lookup failed — never block a valid login on a DB hiccup */ }
 
     // Ensure user.tenant is populated (for tenant DB users, we resolved it separately)
     if (!user.tenant && user.tenantId) {

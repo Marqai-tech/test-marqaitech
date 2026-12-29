@@ -346,7 +346,11 @@ export default function DashboardLayout({
         if (!res.ok) { setEssLocked(false); return; }
         const data = await res.json().catch(() => null);
         if (!data) { setEssLocked(false); return; }
-        setEssLocked(!isEssActivated(data?.lifecycleStatus));
+        // HRMS_BUG_571 — the status endpoint also returns the exit-aware lock
+        // decision (essLocked): a separated employee whose last working day is
+        // still running keeps the shell; lifecycleStatus alone would lock them
+        // the moment the record moved to 'exited'.
+        setEssLocked(typeof data.essLocked === 'boolean' ? data.essLocked : !isEssActivated(data?.lifecycleStatus));
       } catch {
         if (!cancelled) setEssLocked(false);
       }

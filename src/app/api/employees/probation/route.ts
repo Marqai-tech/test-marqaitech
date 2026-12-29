@@ -169,6 +169,7 @@ export async function GET(request: Request) {
            e."dateOfJoining" AS "empDateOfJoining",
            e."avatar" AS "empAvatar",
            e."employeeStatus" AS "empStatus",
+           e."status" AS "empRecordStatus",
            e."employeeType" AS "empType",
            e."reportingManagerId" AS "empReportingManagerId",
            mgr."userId" AS "mgrUserId",
@@ -283,6 +284,8 @@ export async function GET(request: Request) {
         probationPeriod: Number(probationData.probationPeriod) || 0,
         // BUG_488 — per-row employee fields so the UI can show/act on them
         employeeStatus: review.empStatus || null,
+        // HRMS_BUG_581 — the Employee.status (terminated / resigned / inactive) so the tracker keeps separated staff out of the active lists and shows them under History with outcome 'Terminated'
+        employeeRecordStatus: review.empRecordStatus || null,
         employeeType: review.empType || null,
         dateOfJoining: joiningIso,
         ratings: Array.isArray(probationData.ratings) ? probationData.ratings : [],
@@ -353,7 +356,8 @@ export async function GET(request: Request) {
            LEFT JOIN "Designation" des ON des."id" = e."designationId"
            WHERE e."employeeStatus" = 'probation'
              AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW()
-             AND e."status" NOT IN ('terminated', 'resigned')
+             AND e."status" NOT IN ('terminated', 'resigned', 'inactive', 'relieved')
+             AND COALESCE(e."lifecycleStatus", '') <> 'exited'
              AND NOT EXISTS (SELECT 1 FROM "PerformanceReview" pr WHERE pr."employeeId" = e."id" AND pr."reviewCycle" = 'Probation')
              ${employeeId ? `AND e."id" = $1` : ''}
            ORDER BY e."dateOfJoining" ASC LIMIT 100`,

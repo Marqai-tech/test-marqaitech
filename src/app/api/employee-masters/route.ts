@@ -80,10 +80,25 @@ const DEFAULTS: Record<string, Array<{ name: string; code: string; extra: string
     { name: 'Laptop Preference', code: 'Dropdown', extra: 'Job', section: 'Job' },
     { name: 'Vaccination Status', code: 'Yes/No', extra: 'Personal', section: 'Personal' },
   ],
+  // HRMS_BUG_564 — the exit-reason master carries BOTH separation lists, told
+  // apart by the code: 'Voluntary' = resignation reasons (employee side),
+  // 'Involuntary' = termination types (HR side). Each list is clean: no
+  // duplicates, no 'Unknown', and 'Performance' is a termination type only.
   exit_reason: [
-    { name: 'Better opportunity', code: 'Voluntary', extra: '—' },
-    { name: 'Relocation', code: 'Voluntary', extra: '—' },
-    { name: 'Performance', code: 'Involuntary', extra: '—' },
+    { name: 'Better opportunity', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Higher studies', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Relocation', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Personal / family', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Work-life balance', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Manager relationship', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Compensation', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Career growth', code: 'Voluntary', extra: 'Resignation reason' },
+    { name: 'Performance', code: 'Involuntary', extra: 'Termination type' },
+    { name: 'Misconduct', code: 'Involuntary', extra: 'Termination type' },
+    { name: 'Redundancy / Restructuring', code: 'Involuntary', extra: 'Termination type' },
+    { name: 'Absconding', code: 'Involuntary', extra: 'Termination type' },
+    { name: 'Non-performance during probation', code: 'Involuntary', extra: 'Termination type' },
+    { name: 'Other', code: 'Involuntary', extra: 'Termination type' },
   ],
   // ─── Company Module masters (reference "Company Module Masters" doc) ───
   cost_center: [
@@ -406,6 +421,56 @@ export async function GET(request: Request) {
         where: listWhere(type, scope),
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
       });
+    }
+
+    // HRMS_BUG_564 / HRMS_BUG_593 — reconcile the exit-reason master on an
+    // existing scope: add the canonical names that are missing, make sure every
+    // canonical row carries its Voluntary (resignation reason) / Involuntary
+    // (termination type) code, and deactivate 'Unknown' rows plus exact
+    // duplicate names (the lowest sortOrder row wins). Idempotent and bounded.
+    if (type === 'exit_reason') {
+      try {
+        const canon = DEFAULTS.exit_reason;
+        const canonByKey = new Map(canon.map((d) => [d.name.trim().toLowerCase(), d]));
+        const lower = (v: unknown) => String(v || '').trim().toLowerCase();
+        const active = items.filter((it) => lower(it.status || 'active') === 'active');
+        const activeKeys = new Set(active.map((it) => lower(it.name)).filter(Boolean));
+        const toCreate = canon.filter((d) => !activeKeys.has(d.name.trim().toLowerCase()));
+        let changed = false;
+        if (toCreate.length) {
+          const maxSort = items.reduce((m, it) => Math.max(m, Number(it.sortOrder) || 0), 0);
+          await db.employeeMasterItem.createMany({
+            data: toCreate.map((d, i) => ({ type, companyId: null, name: d.name, code: d.code, extra: d.extra, status: 'active', sortOrder: maxSort + 1 + i })),
+          });
+          changed = true;
+        }
+        for (const it of active) {
+          const d = canonByKey.get(lower(it.name));
+          if (d && lower(it.code) !== d.code.toLowerCase()) {
+            await db.employeeMasterItem.update({ where: { id: it.id }, data: { code: d.code, extra: d.extra } });
+            changed = true;
+          }
+        }
+        const seen = new Set<string>();
+        for (const it of [...items].sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0))) {
+          const k = lower(it.name);
+          if (!k || lower(it.status || 'active') !== 'active') continue;
+          if (k === 'unknown' || seen.has(k)) {
+            await db.employeeMasterItem.update({ where: { id: it.id }, data: { status: 'inactive' } });
+            changed = true;
+            continue;
+          }
+          seen.add(k);
+        }
+        if (changed) {
+          items = await db.employeeMasterItem.findMany({
+            where: listWhere(type, scope),
+            orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          });
+        }
+      } catch (reconcileErr) {
+        console.warn('[employee-masters] exit_reason reconcile skipped:', reconcileErr instanceof Error ? reconcileErr.message : reconcileErr);
+      }
     }
 
     // BUG_552 — 'Probation' is a status: keep it out of the employment-type

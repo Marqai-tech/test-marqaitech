@@ -92,3 +92,47 @@ export async function nextRequestNumber(
 export function formatRequestNumber(prefix: string, no: number): string {
   return `${prefix}-${String(Math.max(1, no)).padStart(3, '0')}`;
 }
+
+/**
+ * HRMS_BUG_565 — the readable number a lifecycle row shows EVERYWHERE (My
+ * Approvals, Approval History, notifications, letters). Rows created before
+ * the numbering landed (or before the list route's backfill ran) get one here:
+ * the column is created when missing, the stored value wins, and a missing
+ * value is drawn and persisted atomically (`WHERE "requestNo" IS NULL` keeps
+ * concurrent readers from double-drawing). Falls back to the raw id only when
+ * the table/column is unavailable, so callers never leak a fallback REQ-nnn
+ * from the shared engine sequence for termination / resignation rows.
+ */
+export async function ensureRowRequestNo(
+  db: { $executeRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown>; $queryRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown> },
+  tenantId: string | null | undefined,
+  type: 'termination' | 'resignation',
+  table: 'Termination' | 'Resignation',
+  rowId: string,
+  current?: string | null,
+): Promise<string | null> {
+  if (current) return String(current);
+  if (!rowId) return null;
+  const readStored = async (): Promise<string | null> => {
+    const stored = (await db.$queryRawUnsafe(`SELECT "requestNo" FROM "${table}" WHERE "id"=$1 LIMIT 1`, rowId) as Array<{ requestNo: string | null }>)[0]?.requestNo;
+    return stored ? String(stored) : null;
+  };
+  try {
+    // Read first — the column exists on every synced tenant; the additive DDL
+    // runs only when the read fails (fresh tenant without the column yet).
+    let stored: string | null;
+    try {
+      stored = await readStored();
+    } catch {
+      await db.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`);
+      stored = await readStored();
+    }
+    if (stored) return stored;
+    const drawn = await nextRequestNumber(db, tenantId || null, type);
+    await db.$executeRawUnsafe(`UPDATE "${table}" SET "requestNo"=$1 WHERE "id"=$2 AND "requestNo" IS NULL`, drawn, rowId);
+    const final = (await db.$queryRawUnsafe(`SELECT "requestNo" FROM "${table}" WHERE "id"=$1 LIMIT 1`, rowId) as Array<{ requestNo: string | null }>)[0]?.requestNo;
+    return String(final || drawn);
+  } catch {
+    return null;
+  }
+}

@@ -153,14 +153,20 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     }
 
     const actorId = auth?.userId || '';
+    // HRMS_BUG_565 — the readable RES-nnn reference for every decision notification
+    const resNo = String((resignation as { requestNo?: string | null }).requestNo || '').trim();
     const isAdmin = auth ? ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role) : false;
     const decisionDate = new Date();
 
     // ─── 'cancel' — employee self-withdrawal (identity gate first, as before) ───
+    // HRMS_BUG_563 — scope is the caller's OWN request: the linked Employee row
+    // of the resignation must belong to the acting user (token userId, also
+    // via the legacy-token fallback when getAuthInfo returned nothing).
     if (action === 'cancel') {
+      const actorUserId = String(auth?.userId || decodedFallbackUserId || '');
       const empRows = await db.$queryRawUnsafe(`SELECT "userId" FROM "Employee" WHERE "id"=$1 LIMIT 1`, resignation.employeeId) as Array<{ userId: string | null }>;
-      if (!empRows[0] || empRows[0].userId !== auth?.userId) {
-        return NextResponse.json({ error: 'You can only cancel your own resignation request.' }, { status: 403 });
+      if (!empRows[0] || !actorUserId || empRows[0].userId !== actorUserId) {
+        return NextResponse.json({ error: 'You can only withdraw your own resignation request.' }, { status: 403 });
       }
     }
 
@@ -658,7 +664,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
           tenantId: auth?.tenantId || '',
           userId: recipient.userId,
           title: 'Resignation Rejected',
-          message: `Your resignation was rejected. Reason: ${comments}`,
+          message: `Your resignation ${resNo || 'request'} was rejected. Reason: ${comments}`,
           type: 'info',
           category: 'employee_lifecycle',
           link: '/employees/resignation',
@@ -764,7 +770,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
           tenantId: auth?.tenantId || '',
           userId: recipient.userId,
           title: 'Resignation Approved',
-          message: `Your resignation was approved. Notice period: ${finalNoticeDays} day(s). Last working date: ${approvedLwd ? new Date(approvedLwd).toLocaleDateString('en-IN') : 'TBD'}.`,
+          message: `Your resignation ${resNo || 'request'} was approved. Notice period: ${finalNoticeDays} day(s). Last working date: ${approvedLwd ? new Date(approvedLwd).toLocaleDateString('en-IN') : 'TBD'}.`,
           type: 'info',
           category: 'employee_lifecycle',
           link: '/employees/resignation',
@@ -799,7 +805,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
           tenantId: auth?.tenantId || '',
           userId: uid,
           title: 'Resignation approval required',
-          message: `Resignation request from ${resignation.employeeName} (${resignation.employeeCode}) requires your approval (Tier ${currentTierIndex + 2}).`,
+          message: `Resignation request ${resNo || ''} from ${resignation.employeeName} (${resignation.employeeCode}) requires your approval (Tier ${currentTierIndex + 2}).`,
           type: 'info',
           category: 'employee_lifecycle',
           link: '/employees/resignation',

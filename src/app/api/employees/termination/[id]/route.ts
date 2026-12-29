@@ -5,6 +5,7 @@ import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { loadEmployeeSetting } from '@/lib/employee-config';
 import { gateLifecycleDecision } from '@/lib/approvalScopes';
+import { resolveTierApprovers } from '@/lib/approverResolve';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 import { buildExitChecklistFromConfig, clearanceStatusOf, matchStepOwnerUsers, parseExitChecklist } from '@/lib/notice-period';
@@ -13,8 +14,87 @@ import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 /* BUG_310 — readable running request numbers (TERM-001 …) for legacy rows */
 import { nextRequestNumber } from '@/lib/request-numbering';
 
-const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
+const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers }); }
+
+/** Readable "dd mmm yyyy" for the detail payload (same format as the notice). */
+function fmtDay(d: unknown): string {
+  const dt = d ? new Date(d as string | Date) : null;
+  return dt && !isNaN(dt.getTime()) ? dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '—';
+}
+
+/**
+ * HRMS_BUG_568 — GET /api/employees/termination/[id]: the termination notice
+ * detail the employee's "Termination notice" notification opens (and that HR
+ * / approvers can read). Scope: HR / admin roles and the configured approvers
+ * read any record; every other caller only their OWN record (403 otherwise).
+ * Exposes the same facts as the notice: type, effective / last working date,
+ * reason as allowed, exit clearance steps, final settlement, HR contact.
+ */
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const db = await getDb(request);
+  const token = getTokenFromHeaders(request); if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
+  const decoded = await verifyToken(token); if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers });
+  const id = (await params).id;
+  try { await db.$executeRawUnsafe(`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`); } catch {}
+  const row = (await db.$queryRawUnsafe(`SELECT t.*, e."userId" AS "employeeUserId", e."email" AS "employeeEmail", e."personalEmail", e."phone", e."firstName" AS "empFirstName", e."lastName" AS "empLastName", e."employeeId" AS "empCode", d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "Department" d ON d."id"=e."departmentId" LEFT JOIN "Designation" des ON des."id"=e."designationId" LEFT JOIN "User" su ON su."id"=t."submittedById" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0];
+  if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
+  const role = String(decoded.role || '');
+  const tenantId = String((decoded as any).tenantId || '');
+  const privileged = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(role);
+  let allowed = privileged;
+  if (!allowed) {
+    // configured-approver audience (any tier) may read the record they act on
+    try {
+      const tiers = jsonbArray(row.approvalTiers) as Array<{ approverType: string; approverUserId?: string; employeeId?: string }>;
+      for (const t of tiers) {
+        const r = await resolveTierApprovers(db as unknown as Record<string, unknown>, t as any, row.employeeId);
+        if (r.userIds.includes(String(decoded.userId))) { allowed = true; break; }
+      }
+    } catch { /* fall through to the own-record check */ }
+  }
+  const own = row.employeeUserId && String(row.employeeUserId) === String(decoded.userId);
+  if (!allowed && !own) return NextResponse.json({ error: 'You can only view your own termination record.' }, { status: 403, headers });
+  // HRMS_BUG_565 — a readable TERM-nnn even for legacy rows
+  let requestNo = String(row.requestNo || '');
+  if (!requestNo) {
+    try {
+      const { ensureRowRequestNo } = await import('@/lib/request-numbering');
+      requestNo = String(await ensureRowRequestNo(db as any, tenantId || null, 'termination', 'Termination', id, null) || '') || id;
+    } catch { requestNo = id; }
+  }
+  const checklist = Array.isArray(row.exitChecklist) ? row.exitChecklist : (() => { try { return row.exitChecklist ? JSON.parse(String(row.exitChecklist)) : []; } catch { return []; } })();
+  const hrContact = (await db.user.findFirst({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'admin', 'tenant_admin'] }, status: 'active' }, select: { name: true, email: true } }).catch(() => null));
+  const isOwn = own && !privileged;
+  return NextResponse.json({
+    termination: {
+      id: row.id, requestNo, status: row.status, terminationType: row.terminationType || 'Termination',
+      terminationDate: row.terminationDate, terminationDateText: fmtDay(row.terminationDate),
+      lastWorkingDate: row.lastWorkingDate || row.terminationDate, lastWorkingDateText: fmtDay(row.lastWorkingDate || row.terminationDate),
+      // HRMS_BUG_568 — reason "as allowed": same disclosure as the BUG_313 notice (category + recorded justification)
+      reasonCategory: row.reasonCategory || null,
+      detailedReason: row.detailedReason || null,
+      noticePeriodServed: Boolean(row.noticePeriodServed),
+      finalSettlementRequired: row.finalSettlementRequired === true,
+      finalSettlementText: row.finalSettlementRequired === false ? 'Not applicable' : 'Processed by Finance after the exit clearance is complete',
+      settlementStatus: row.settlementStatus || null,
+      clearanceStatus: row.clearanceStatus || null,
+      exitChecklist: checklist,
+      attachmentName: row.attachmentName || null,
+      submittedBy: row.submittedByName || null,
+      submittedAt: row.createdAt,
+      approvalHistory: Array.isArray(row.approvalHistory) ? row.approvalHistory : [],
+      approvalTiers: Array.isArray(row.approvalTiers) ? row.approvalTiers : [],
+      employee: { name: `${row.empFirstName || ''} ${row.empLastName || ''}`.trim(), employeeId: row.empCode || null, department: row.deptName || null, designation: row.desgTitle || null },
+    },
+    hrContact: hrContact ? { name: hrContact.name || 'HR', email: hrContact.email || null } : null,
+    viewer: isOwn ? 'employee' : 'staff',
+  }, { headers });
+}
+
+/* BUG_487 — tolerate JSONB cells that arrive as strings (raw driver variance) */
+const pj = (v: unknown) => { if (typeof v !== 'string') return v ?? null; try { return JSON.parse(v); } catch { return null; } };
+const jsonbArray = (v: unknown) => { const p = pj(v); return Array.isArray(p) ? p : []; };
 
 /* BUG_313 — dd mmm yyyy date rendering for the employee-facing notice */
 function fmtDayNotice(d: unknown): string {
@@ -117,37 +197,87 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     );
   };
 
-  /* BUG_313 — the EMPLOYEE-facing termination notice: readable request number,
-     type, effective / last-working date (dd mmm yyyy), reason as allowed, exit
-     clearance summary, final-settlement note and HR contact. Links to the
-     termination page the employee can open. */
+  /* BUG_313 / HRMS_BUG_568 / HRMS_BUG_583 — the EMPLOYEE-facing termination
+   * notice: readable request number, type, effective / last-working date
+   * (dd mmm yyyy), reason as allowed, exit clearance summary, final-settlement
+   * note and HR contact. Sent through the Notification Center template
+   * `exit.termination_notice` (in-app + email per the tenant's channel
+   * preferences); the in-app row links to the employee-accessible detail page
+   * and the direct create/email path is the fallback so the employee always
+   * receives the notice. */
   const employeeNotice = (seededSteps: ExitChecklistStep[] | null) => async () => {
     if (!tenantId || !row.employeeUserId) return;
     const lwd = row.lastWorkingDate || row.terminationDate;
+    // HRMS_BUG_568 — the notification opens the employee-accessible detail page
+    const noticeLink = `/my-profile/termination-notice?id=${encodeURIComponent(id)}`;
+    // HRMS_BUG_583 — absolute link for the email (relative in-app link above);
+    // the request origin is the browser / gateway origin of the approving call.
+    const requestOrigin = String(request.headers.get('origin') || '').trim();
+    const noticeUrl = requestOrigin ? `${requestOrigin.replace(/\/+$/, '')}${noticeLink}` : 'HRMS portal → Notifications → Termination notice';
+    const employeeName = `${row.empFirstName || ''} ${row.empLastName || ''}`.trim() || 'Employee';
+    const reasonText = row.detailedReason ? `${row.reasonCategory ? `${truncForNotice(row.reasonCategory, 60)} — ` : ''}${truncForNotice(row.detailedReason, 180)}` : truncForNotice(row.reasonCategory, 120);
+    const clearanceText = seededSteps && seededSteps.length
+      ? `${seededSteps.length} step(s) — ${seededSteps.slice(0, 5).map((s) => s.item).join(', ')}${seededSteps.length > 5 ? ' …' : ''}`
+      : 'assigned by HR from Onboarding & Separation';
+    const settlementText = row.finalSettlementRequired === false ? 'not applicable' : 'will be processed by Finance after exit clearance';
+    let hrContact = 'your HR team';
+    try {
+      const hr = await db.user.findFirst({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'tenant_admin', 'super_admin', 'admin'] }, status: 'active' }, select: { name: true, email: true } });
+      if (hr) hrContact = [hr.name || 'HR', hr.email ? `(${hr.email})` : null].filter(Boolean).join(' ');
+    } catch { /* generic contact stays */ }
     const lines: string[] = [
       `Request ${requestNo}`,
       `Type: ${row.terminationType || 'Termination'}`,
       `Effective date: ${fmtDayNotice(row.terminationDate)}`,
       `Last working day: ${fmtDayNotice(lwd)}`,
     ];
-    const reasonText = row.detailedReason ? `${row.reasonCategory ? `${truncForNotice(row.reasonCategory, 60)} — ` : ''}${truncForNotice(row.detailedReason, 180)}` : truncForNotice(row.reasonCategory, 120);
     if (reasonText) lines.push(`Reason: ${reasonText}`);
-    if (seededSteps && seededSteps.length) {
-      lines.push(`Exit clearance: ${seededSteps.length} step(s) — ${seededSteps.slice(0, 5).map((s) => s.item).join(', ')}${seededSteps.length > 5 ? ' …' : ''}`);
-    }
-    lines.push(row.finalSettlementRequired === false ? 'Final settlement: not applicable' : 'Final settlement: will be processed by Finance after exit clearance');
-    let hrContact = 'your HR team';
-    try {
-      const hr = await db.user.findFirst({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'tenant_admin', 'super_admin', 'admin'] }, status: 'active' }, select: { name: true, email: true } });
-      if (hr) hrContact = [hr.name || 'HR', hr.email ? `(${hr.email})` : null].filter(Boolean).join(' ');
-    } catch { /* generic contact stays */ }
+    lines.push(`Exit clearance: ${clearanceText}`);
+    lines.push(`Final settlement: ${settlementText}`);
     lines.push(`HR contact: ${hrContact}`);
     const message = lines.join('\n');
-    const notice = await createNotification({ tenantId, userId: row.employeeUserId, title: 'Termination notice', message, type: 'warning', category: 'employee_lifecycle', link: '/employees/termination' }).catch(() => null);
-    if (notice?.id && row.employeeEmail) {
+    // HRMS_BUG_583 — the email fallback carries the link to the detail page
+    const emailMessage = `${message}\nOpen the notice: ${noticeUrl}`;
+    // HRMS_BUG_583 — template-driven multi-channel dispatch
+    let inAppSent = false;
+    let emailSent = false;
+    try {
+      const { dispatchNotification } = await import('@/lib/notification-center');
+      const res = await dispatchNotification({
+        tenantId,
+        module: 'exit',
+        eventKey: 'exit.termination_notice',
+        recipients: [{ userId: row.employeeUserId, name: employeeName, email: row.employeeEmail || undefined }],
+        vars: {
+          Request_No: requestNo,
+          Employee_Name: employeeName,
+          Termination_Type: row.terminationType || 'Termination',
+          Effective_Date: fmtDayNotice(row.terminationDate),
+          Last_Working_Date: fmtDayNotice(lwd),
+          Reason: reasonText || 'As recorded by HR',
+          Clearance_Steps: clearanceText,
+          Final_Settlement: settlementText,
+          HR_Contact: hrContact,
+          Notice_Url: noticeUrl,
+        },
+        entity: { type: 'termination', id, link: noticeLink },
+        origin: request.headers.get('origin') || undefined,
+      });
+      for (const d of res.deliveries || []) {
+        if (d.channel === 'in_app' && d.status === 'sent') inAppSent = true;
+        if (d.channel === 'email' && ['sent', 'mirrored'].includes(String(d.status))) emailSent = true;
+      }
+      // The admin disabled this event in the Notification Center — respect it.
+      if (res.skipped === 'event disabled by admin') return;
+    } catch { /* template dispatch failed — direct path below */ }
+    if (!inAppSent) {
+      await createNotification({ tenantId, userId: row.employeeUserId, title: 'Termination notice', message, type: 'warning', category: 'employee_lifecycle', link: noticeLink }).catch(() => null);
+    }
+    if (row.employeeEmail && !emailSent) {
       try {
-        const html = await buildBrandedEmailForTenant(tenantId, { title: 'Termination notice', bodyText: message });
-        await sendNotificationEmail(db, tenantId, notice, row.employeeEmail, 'Termination notice', html);
+        const { sendTenantEmail } = await import('@/lib/notification-channels');
+        const html = await buildBrandedEmailForTenant(tenantId, { title: 'Termination notice', bodyText: emailMessage });
+        await sendTenantEmail(db, tenantId, { to: row.employeeEmail, subject: `Termination notice — ${requestNo}`, html });
       } catch { /* non-fatal */ }
     }
   };
@@ -191,11 +321,25 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
      on the approval history entry). */
   let disableOnLwd = true;
   try { disableOnLwd = Boolean((await getEmpModuleRules(db as unknown as Parameters<typeof getEmpModuleRules>[0], tenantId || null)).loginCredentials?.disableOnLWD); } catch { /* default stands */ }
-  const loginDeactivated = Boolean(effective && row.employeeUserId && (lifecycle.deactivateAccount ?? true) && disableOnLwd);
-  await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"=$1,"approvedById"=$2,"approvedAt"=NOW(),"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4`, nextStatus, userId, JSON.stringify([{ action:'approved', userId, at:now.toISOString(), effective, comments, loginDeactivated: loginDeactivated || (!effective && disableOnLwd ? 'on LWD by exit auto-actions' : false) }]), id);
+  // HRMS_BUG_571 — the login is disabled at the END of the last working day
+  // (LWD, else the effective date): when that day is still running the account
+  // stays active now and the exit auto-actions sweep deactivates it the day after.
+  const lastDay = row.lastWorkingDate ? new Date(row.lastWorkingDate) : row.terminationDate ? new Date(row.terminationDate) : null;
+  const lwdOver = !lastDay || isNaN(lastDay.getTime())
+    ? true
+    : Date.UTC(lastDay.getUTCFullYear(), lastDay.getUTCMonth(), lastDay.getUTCDate()) < Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const loginDeactivated = Boolean(effective && row.employeeUserId && (lifecycle.deactivateAccount ?? true) && disableOnLwd && lwdOver);
+  await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"=$1,"approvedById"=$2,"approvedAt"=NOW(),"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4`, nextStatus, userId, JSON.stringify([{ action:'approved', userId, at:now.toISOString(), effective, comments, loginDeactivated: loginDeactivated || (!lwdOver && disableOnLwd && (lifecycle.deactivateAccount ?? true) ? 'on LWD by exit auto-actions' : false) }]), id);
   if (effective) {
-    await db.$executeRawUnsafe(`UPDATE "Employee" SET "status"=$1,"lifecycleStatus"='exited',"updatedAt"=NOW() WHERE "id"=$2`, lifecycle.finalStatus || 'terminated', row.employeeId);
-    if (loginDeactivated) await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId);
+    // HRMS_BUG_571 / HRMS_BUG_581 — status + employeeStatus → terminated, lifecycle exited: the employee leaves every active-employee list (transfer, promotion, probation, termination, approvals, dropdowns)
+    await db.$executeRawUnsafe(`UPDATE "Employee" SET "status"=$1,"employeeStatus"=$1,"lifecycleStatus"='exited',"updatedAt"=NOW() WHERE "id"=$2`, lifecycle.finalStatus || 'terminated', row.employeeId);
+    if (loginDeactivated) {
+      await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId);
+      // HRMS_BUG_579 — drop the cached /api/auth/me identity so the shell re-checks the account on its next refresh
+      try { const { invalidateMeCacheForUser } = await import('@/lib/me-response-cache'); invalidateMeCacheForUser(String(row.employeeUserId)); } catch { /* cache is best-effort */ }
+      // HRMS_BUG_579 — the still-stored session is rejected on every API (verifyToken registry)
+      try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(row.employeeUserId)); } catch { /* registry is best-effort */ }
+    }
     /* BUG_316 — lifecycle history row so the profile timeline records the exit */
     try { await db.employeeLifecycleHistory.create({ data: { employeeId: row.employeeId, status: 'exited', fromStatus: String(row.empLifecycleStatus || '') || null, reason: String(row.terminationType || 'Termination'), remarks: comments || `Termination ${requestNo} approved`, actorUserId: userId } }); } catch {}
   }

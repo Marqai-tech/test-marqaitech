@@ -231,8 +231,141 @@ async function startFnf(db: any, tenantId: string, row: ExitRow, notify: (uid: s
   }
 }
 
+/* Row shape read by the termination sweep (finalizeDueTerminations). */
+type TermSweepRow = { id: string; requestNo: string | null; terminationDate: string; lastWorkingDate: string | null; status: string; employeeId: string; employeeUserId: string | null; lifecycleStatus: string | null; empStatus: string; userStatus: string | null };
+
+/** Structural DB shape the termination sweep needs (raw SQL + the few Prisma delegates). */
+type TermSweepDb = {
+  $executeRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown>;
+  $queryRawUnsafe: (sql: string, ...p: unknown[]) => Promise<unknown>;
+  setting: { findFirst: (a: Record<string, unknown>) => Promise<{ value?: string | null } | null> };
+  employeeLifecycleHistory: { create: (a: { data: Record<string, unknown> }) => Promise<unknown> };
+  auditLog: { create: (a: { data: Record<string, unknown> }) => Promise<unknown> };
+  user: { findMany: (a: Record<string, unknown>) => Promise<Array<{ id: string }>> };
+};
+
+/**
+ * HRMS_BUG_571 / HRMS_BUG_579 — termination finalization on the effective date.
+ *
+ * The approval path finalizes a termination only when the effective date is
+ * already reached; a FUTURE date left the employee Active until this sweep
+ * runs. For every approved termination whose effective (termination) date has
+ * arrived:
+ *   1. Employee.status → finalStatus (terminated by tenant config), employeeStatus
+ *      → the same value, lifecycleStatus → 'exited' (+ lifecycle history row):
+ *      the employee drops out of the transfer / promotion / probation /
+ *      termination / approval queues and every active-employee dropdown.
+ *   2. Termination.status → 'completed' (approval history notes the finalize).
+ *   3. Login deactivated at the END of the last working day when
+ *      "Disable login on Last Working Day" is on (the account stays usable on
+ *      the LWD itself).
+ */
+async function finalizeDueTerminations(db: TermSweepDb, tenantId: string, loginRules: { disableOnLwd: boolean }): Promise<{ finalized: number; deactivated: number }> {
+  const out = { finalized: 0, deactivated: 0 };
+  const notify = async (uid: string, title: string, message: string, type: 'info' | 'warning' | 'error') => {
+    if (!uid || !tenantId) return;
+    await createNotification({ tenantId, userId: uid, title, message, type, category: 'workflow', link: '/employees/termination' }).catch(() => null);
+  };
+  let finalStatus = 'terminated';
+  let deactivateAccount = true;
+  try {
+    const cfg = await db.setting.findFirst({ where: { tenantId, category: 'employee', key: 'employee_termination_config' } });
+    if (cfg?.value) {
+      const parsed = JSON.parse(cfg.value);
+      if (parsed && typeof parsed.finalStatus === 'string' && parsed.finalStatus) finalStatus = parsed.finalStatus;
+      if (parsed && typeof parsed.deactivateAccount === 'boolean') deactivateAccount = parsed.deactivateAccount;
+    }
+  } catch { /* defaults stand */ }
+
+  for (const sql of [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalHistory" JSONB`]) {
+    try { await db.$executeRawUnsafe(sql); } catch { /* exists */ }
+  }
+  const rows = (await db.$queryRawUnsafe(
+    `SELECT t."id", t."requestNo", t."terminationDate", t."lastWorkingDate", t."status",
+            e."id" AS "employeeId", e."userId" AS "employeeUserId", e."lifecycleStatus", e."status" AS "empStatus",
+            u."status" AS "userStatus", e."employeeStatus"
+       FROM "Termination" t
+       JOIN "Employee" e ON e."id" = t."employeeId"
+       LEFT JOIN "User" u ON u."id" = e."userId"
+      WHERE t."terminationDate" IS NOT NULL AND t."terminationDate" <= NOW()
+        AND t."status" IN ('approved','completed')
+        AND (
+          (e."lifecycleStatus" IS DISTINCT FROM 'exited' OR e."status" NOT IN ('terminated','inactive','resigned','relieved'))
+          -- already finalized but the login is still active and its last working day is over
+          OR (u."id" IS NOT NULL AND u."status" = 'active' AND COALESCE(t."lastWorkingDate", t."terminationDate") < DATE_TRUNC('day', NOW()))
+        )
+      ORDER BY t."terminationDate" ASC
+      LIMIT 200`,
+  ).catch(() => [])) as TermSweepRow[];
+  const today = todayUtc().getTime();
+  const now = new Date();
+  for (const r of rows) {
+    // Login deactivation at the END of the last working day (the day after
+    // the LWD; the employee keeps access on the LWD itself). Shared by the
+    // first finalize pass and the re-visit of already finalized records.
+    const finalizeLoginStep = async (): Promise<boolean> => {
+      const lastDay = utcDay(new Date(r.lastWorkingDate || r.terminationDate));
+      const lwdOver = !isNaN(lastDay) ? lastDay < today : true;
+      if (!(loginRules.disableOnLwd !== false && deactivateAccount && r.employeeUserId && lwdOver)) return false;
+      if (String(r.userStatus || '') === 'active') {
+        await db.$executeRawUnsafe(`UPDATE "User" SET "status"='inactive',"updatedAt"=NOW() WHERE "id"=$1 AND "status"='active'`, r.employeeUserId);
+        // HRMS_BUG_579 — drop the cached /api/auth/me identity so the shell re-checks the account
+        try { const { invalidateMeCacheForUser } = await import('@/lib/me-response-cache'); invalidateMeCacheForUser(String(r.employeeUserId)); } catch { /* cache is best-effort */ }
+        // HRMS_BUG_579 — the still-stored session is rejected on every API (verifyToken registry)
+        try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(r.employeeUserId)); } catch { /* registry is best-effort */ }
+        await db.$executeRawUnsafe(`UPDATE "Termination" SET "approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb WHERE "id"=$2`, JSON.stringify([{ action: 'login_deactivated', at: now.toISOString(), by: 'exit-auto-actions' }]), r.id);
+        out.deactivated++;
+        try { await db.auditLog.create({ data: { userId: null, action: 'EXIT_LOGIN_DEACTIVATED', module: 'employees', details: `Login deactivated after the last working day (termination ${r.requestNo || r.id}, LWD ${fmtDay(r.lastWorkingDate || r.terminationDate)})` } }); } catch { /* non-critical */ }
+        return true;
+      }
+      return false;
+    };
+    try {
+      // 1. Employee separated — only when the record is not finalized yet; an
+      //    already finalized record only needs its login deactivation pass.
+      const alreadyFinalized = String(r.lifecycleStatus || '').toLowerCase() === 'exited'
+        && ['terminated', 'inactive', 'resigned', 'relieved'].includes(String(r.empStatus || '').toLowerCase());
+      if (alreadyFinalized) {
+        await finalizeLoginStep();
+        continue;
+      }
+      await db.$executeRawUnsafe(
+        `UPDATE "Employee" SET "status"=$1, "employeeStatus"=$1, "lifecycleStatus"='exited', "updatedAt"=NOW() WHERE "id"=$2`,
+        finalStatus, r.employeeId,
+      );
+      try {
+        await db.employeeLifecycleHistory.create({ data: { employeeId: r.employeeId, status: 'exited', fromStatus: String(r.lifecycleStatus || '') || null, reason: 'Termination effective', remarks: `Termination ${r.requestNo || r.id} finalized by the exit auto-actions sweep`, actorUserId: null } });
+      } catch { /* non-critical */ }
+      if (r.status === 'approved') {
+        await db.$executeRawUnsafe(
+          `UPDATE "Termination" SET "status"='completed', "updatedAt"=NOW(), "approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb WHERE "id"=$2`,
+          JSON.stringify([{ action: 'finalized', at: now.toISOString(), by: 'exit-auto-actions', effective: true }]), r.id,
+        );
+      }
+      out.finalized++;
+      try { await db.auditLog.create({ data: { userId: null, action: 'TERMINATION_FINALIZED', module: 'employees', details: `Termination ${r.requestNo || r.id} effective ${fmtDay(r.terminationDate)} — employee ${r.employeeId} set to ${finalStatus} (lifecycle exited)` } }); } catch { /* non-critical */ }
+
+      // 2. Login deactivation after the LWD
+      const deactivated = await finalizeLoginStep();
+
+      // HR summary so the exit is visible without opening the record
+      if (r.status === 'approved') {
+        try {
+          const hrUsers = (await db.user.findMany({ where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'admin'] }, status: 'active' }, select: { id: true }, take: 10 }).catch(() => []) as Array<{ id: string }>).map((u) => u.id);
+          for (const uid of hrUsers) {
+            await notify(uid, 'Termination effective — employee separated', `Termination ${r.requestNo || r.id} took effect on ${fmtDay(r.terminationDate)}. The employee record is set to ${finalStatus} and removed from active-employee lists${deactivated ? '; login deactivated after the last working day' : ''}.`, 'warning');
+          }
+        } catch { /* non-critical */ }
+      }
+    } catch (err) {
+      console.warn('[ExitAutoActions] termination finalize failed:', err instanceof Error ? err.message : err);
+    }
+  }
+  return out;
+}
+
 async function sweepTenant(db: any, tenantId: string): Promise<Record<string, number>> {
-  const counts = { scanned: 0, remindersSent: 0, itRevoked: 0, fnfStarted: 0, backfillsRaised: 0, logsUpdated: 0 };
+  const counts = { scanned: 0, remindersSent: 0, itRevoked: 0, fnfStarted: 0, backfillsRaised: 0, logsUpdated: 0, terminationsFinalized: 0, loginsDeactivated: 0 };
   for (const sql of RESIGNATION_SYNC_STATEMENTS) {
     try { await db.$executeRawUnsafe(sql); } catch { /* exists */ }
   }
@@ -276,6 +409,15 @@ async function sweepTenant(db: any, tenantId: string): Promise<Record<string, nu
     if (!uid || !tenantId) return;
     await createNotification({ tenantId, userId: uid, title, message, type, category: 'workflow', link: '/employees/notice-period' }).catch(() => null);
   };
+
+  // ─── HRMS_BUG_571 / HRMS_BUG_579 — terminations whose effective date arrived ───
+  try {
+    const term = await finalizeDueTerminations(db as unknown as TermSweepDb, tenantId, loginRules);
+    counts.terminationsFinalized = term.finalized;
+    counts.loginsDeactivated = term.deactivated;
+  } catch (err) {
+    console.warn('[ExitAutoActions] termination sweep failed:', err instanceof Error ? err.message : err);
+  }
 
   for (const row of rows) {
     counts.scanned++;
