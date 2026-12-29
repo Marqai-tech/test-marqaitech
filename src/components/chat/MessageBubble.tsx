@@ -1,18 +1,24 @@
 'use client';
 
 /**
- * MessageBubble — one message row in the Teams-style feed (Task 3-c).
+ * MessageBubble — one message row in the Jobie-template feed
+ * (https://jobie.dexignzone.com/xhtml/chat.html — main-content chat).
  *
- *  - Own messages: right-aligned purple `bg-[#5B3FD4]` bubble with the seen
- *    tick (TbChecks sky-blue once `status === 'seen'`, grey TbCheck before).
- *  - Others: left-aligned white bordered bubble + sender name (groups) and
- *    the presence-aware <EmployeeAvatar>.
- *  - Image messages render an inline rounded image (click → lightbox);
- *    file messages render <FileCard>; replies render a nested quote whose
- *    click asks the parent to flash the quoted message via data-message-id.
- *  - Issue 1 — `@Full Name` mention tokens render as highlighted blue pills
- *    (matched against the conversation's member roster passed via
- *    `mentionNames`), in BOTH own and received bubbles.
+ * VISUAL CONTRACT (Jobie `chatbox-wrapper` tokens, exact):
+ *  - Own messages: right-aligned `#40189D` purple bubble, white text.
+ *  - Others: left-aligned `#E2E3E5` (Jobie --bs-light) bubble, `#2C2C2C` text.
+ *  - Both: 12px radius (Jobie --bs-border-radius), 10px 15px padding,
+ *    13px font at weight 500 — no border, no shadow.
+ *  - No per-message avatars (the template's main chat has none); group runs
+ *    show the sender name above the first bubble only.
+ *  - Time + seen ticks render BELOW the LAST bubble of a run (Jobie
+ *    `message-time` — 11px, weight 500, #888) via the `showMeta` prop.
+ *
+ * FUNCTIONAL CONTRACT (unchanged): image messages render an inline rounded
+ * image (click → lightbox); file messages render <FileCard>; replies render
+ * a nested quote whose click asks the parent to flash the quoted message
+ * via data-message-id; `@Full Name` mention tokens render as highlighted
+ * blue pills in BOTH own and received bubbles; failed messages offer retry.
  *
  * NOTE (scroll rule): this component never scrolls the page — callers do the
  * container-scoped scrolling.
@@ -20,7 +26,6 @@
 
 import type { ReactNode } from 'react';
 import { TbAlertCircle, TbCheck, TbChecks, TbCornerUpLeft } from 'react-icons/tb';
-import EmployeeAvatar from '@/components/EmployeeAvatar';
 import FileCard from './FileCard';
 import { withFileToken, type MessageDTO } from './types';
 
@@ -36,6 +41,9 @@ export interface MessageBubbleProps {
   /** Issue 1 — the conversation's member full names; `@<name>` tokens in
    *  the body render as highlighted blue mention pills. */
   mentionNames?: string[];
+  /** Jobie look — meta (time + ticks) shows only on the LAST row of a run;
+   *  pending/failed rows always show their meta regardless. */
+  showMeta?: boolean;
   onQuoteClick?: (messageId: string) => void;
   onImageOpen?: (src: string, alt: string) => void;
   onRetry?: (message: MessageDTO) => void;
@@ -101,6 +109,7 @@ export default function MessageBubble({
   senderName,
   highlight,
   mentionNames,
+  showMeta,
   onQuoteClick,
   onImageOpen,
   onRetry,
@@ -111,14 +120,15 @@ export default function MessageBubble({
   const isImage = message.messageType === 'image' && Boolean(message.fileUrl);
   const isFile = message.messageType === 'file' && Boolean(message.fileUrl);
   const parent = message.parentMessage;
+  const metaVisible = showMeta !== false || message.pending || message.failed;
 
   return (
     <div
       data-message-id={message.id}
       className={`group relative flex w-full transition-colors duration-500 ${
         own ? 'justify-end' : 'justify-start'
-      } ${grouped ? 'mt-0.5' : 'mt-3'} ${
-        highlight ? 'rounded-xl bg-[#EDE9FB]/80 ring-2 ring-inset ring-[#5B3FD4]/50' : ''
+      } ${grouped ? 'mt-[5px]' : 'mt-4'} ${
+        highlight ? 'rounded-xl bg-[#E8E3F3]/80 ring-2 ring-inset ring-[#40189D]/50' : ''
       }`}
     >
       {/* Hover reply action */}
@@ -128,40 +138,27 @@ export default function MessageBubble({
           onClick={onReply}
           aria-label="Reply"
           title="Reply"
-          className={`absolute -top-3 z-10 rounded-lg border border-[#EDEBE9] bg-white p-1.5 text-[#6E7079] opacity-0 shadow-md transition-opacity hover:text-[#5B3FD4] focus:opacity-100 group-hover:opacity-100 ${
-            own ? 'right-4' : 'left-12'
+          className={`absolute -top-3 z-10 rounded-lg border border-[#e9e9e9] bg-white p-1.5 text-[#888888] opacity-0 shadow-md transition-opacity hover:text-[#40189D] focus:opacity-100 group-hover:opacity-100 ${
+            own ? 'right-4' : 'left-4'
           }`}
         >
           <TbCornerUpLeft className="h-4 w-4" />
         </button>
       )}
-      {/* Avatar column (received only — own rows keep the clean no-photo layout) */}
-      {!own && (
-        <div className="w-9 shrink-0">
-          {!grouped && (
-            <EmployeeAvatar
-              userId={message.senderId}
-              name={senderName}
-              photo={message.sender?.avatar}
-              sizeClass="h-9 w-9"
-              dotSizeClass="h-2.5 w-2.5"
-            />
-          )}
-        </div>
-      )}
 
       <div className={`flex min-w-0 max-w-[75%] flex-col ${own ? 'items-end' : 'items-start'}`}>
         {/* Sender name — groups only, first row of a run */}
         {!own && !grouped && isGroup && (
-          <p className="mb-0.5 text-xs font-semibold text-[#5B3FD4]">{senderName}</p>
+          <p className="mb-1 text-xs font-semibold text-[#40189D]">{senderName}</p>
         )}
 
+        {/* Jobie bubble — 12px radius, 10px 15px padding, 13px/500 */}
         <div
-          className={`relative rounded-2xl px-3.5 py-2 shadow-sm ${
+          className={`relative rounded-xl px-[15px] py-[10px] text-[13px] font-medium ${
             own
-              ? 'rounded-br-md bg-[#5B3FD4] text-white'
-              : 'rounded-bl-md border border-[#EEEFF4] bg-white text-[#1B1D21]'
-          } ${message.failed ? 'ring-2 ring-red-400' : ''} ${message.pending ? 'opacity-80' : ''}`}
+              ? 'bg-[#40189D] text-white'
+              : 'bg-[#E2E3E5] text-[#2C2C2C]'
+          } ${message.failed ? 'ring-2 ring-[#FF6746]' : ''} ${message.pending ? 'opacity-80' : ''}`}
         >
           {/* Reply quote */}
           {parent && (
@@ -169,11 +166,13 @@ export default function MessageBubble({
               type="button"
               onClick={() => onQuoteClick?.(parent.id)}
               title="Jump to quoted message"
-              className={`mb-1.5 block w-full rounded border-l-2 px-2 py-1 text-left text-xs ${
-                own ? 'border-white/70 bg-black/5 text-white/90' : 'border-[#5B3FD4] bg-black/5 text-[#4B4E57]'
+              className={`mb-1.5 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${
+                own
+                  ? 'border-white/70 bg-white/10 text-white/90'
+                  : 'border-[#40189D]/60 bg-white/70 text-[#555555]'
               }`}
             >
-              <span className={`block font-semibold ${own ? 'text-white' : 'text-[#5B3FD4]'}`}>
+              <span className={`block font-semibold ${own ? 'text-white' : 'text-[#40189D]'}`}>
                 {parent.senderName || 'Message'}
               </span>
               <span className="block truncate">
@@ -201,37 +200,35 @@ export default function MessageBubble({
               variant={own ? 'own' : 'other'}
             />
           ) : (
-            <p className="whitespace-pre-wrap break-words text-sm">{renderBodyWithMentions(message.content, mentionNames)}</p>
+            <p className="whitespace-pre-wrap break-words">{renderBodyWithMentions(message.content, mentionNames)}</p>
           )}
         </div>
 
-        {/* Meta row */}
-        <div
-          className={`mt-0.5 flex items-center gap-1 text-[10px] text-[#8A8A98] ${
-            own ? 'flex-row' : ''
-          }`}
-        >
-          <span>{timeLabel(message.createdAt)}</span>
-          {message.pending && <span className="italic">Sending…</span>}
-          {message.failed && (
-            <button
-              type="button"
-              onClick={() => onRetry?.(message)}
-              className="flex items-center gap-0.5 font-semibold text-red-500 hover:underline"
-              title="Retry sending this message"
-            >
-              <TbAlertCircle className="h-3 w-3" />
-              Not delivered — retry
-            </button>
-          )}
-          {own && !message.pending && !message.failed && (
-            seen ? (
-              <TbChecks className="h-3.5 w-3.5 text-sky-500" title="Seen" aria-label="Seen" />
-            ) : (
-              <TbCheck className="h-3.5 w-3.5 text-gray-200" title="Sent" aria-label="Sent" />
-            )
-          )}
-        </div>
+        {/* Jobie message-time — below the last bubble of the run (11px, #888) */}
+        {metaVisible && (
+          <div className="mt-1 flex items-center gap-1 text-[11px] font-medium text-[#888888]">
+            <span>{timeLabel(message.createdAt)}</span>
+            {message.pending && <span className="italic">Sending…</span>}
+            {message.failed && (
+              <button
+                type="button"
+                onClick={() => onRetry?.(message)}
+                className="flex items-center gap-0.5 font-semibold text-[#FF6746] hover:underline"
+                title="Retry sending this message"
+              >
+                <TbAlertCircle className="h-3 w-3" />
+                Not delivered — retry
+              </button>
+            )}
+            {own && !message.pending && !message.failed && (
+              seen ? (
+                <TbChecks className="h-3.5 w-3.5 text-[#1BD084]" title="Seen" aria-label="Seen" />
+              ) : (
+                <TbCheck className="h-3.5 w-3.5 text-[#888888]/60" title="Sent" aria-label="Sent" />
+              )
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

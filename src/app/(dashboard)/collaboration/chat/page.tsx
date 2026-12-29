@@ -38,6 +38,7 @@ import {
   TbPhone,
   TbSearch,
   TbSend,
+  TbUserPlus,
   TbVideo,
   TbX,
 } from 'react-icons/tb';
@@ -98,7 +99,7 @@ function dayLabel(dateStr: string): string {
 }
 
 const AVATAR_GRADIENTS = [
-  'from-[#6366F1] to-[#5B3FD4]',
+  'from-[#6366F1] to-[#40189D]',
   'from-[#8B5CF6] to-[#6366F1]',
   'from-[#3B82F6] to-[#6366F1]',
   'from-[#10B981] to-[#3B82F6]',
@@ -160,19 +161,19 @@ function collectMentionIds(text: string, map: Map<string, string>): string[] {
 const SLIM_SCROLLBAR =
   '[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-200 hover:[&::-webkit-scrollbar-thumb]:bg-slate-300';
 
-/** Centered chip for `call_log` timeline rows (MiroTalk calls). */
+/** Centered chip for `call_log` timeline rows (MiroTalk calls) — Jobie style. */
 function CallLogChip({ message, at }: { message: MessageDTO; at: string }) {
   const video = (message.content || '').toLowerCase().includes('video');
   const detail = (message.content || '').replace(/\s+/g, ' ').trim();
   return (
     <div className="my-2 flex justify-center">
-      <div className="flex w-fit max-w-[85%] items-center gap-2.5 rounded-xl border border-[#EEEFF4] bg-white px-3.5 py-2 shadow-sm">
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#EDE9FB] text-[#5B3FD4]">
+      <div className="flex w-fit max-w-[85%] items-center gap-2.5 rounded-xl border border-[#e9e9e9] bg-white px-3.5 py-2">
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#E8E3F3] text-[#40189D]">
           {video ? <TbVideo className="h-4 w-4" /> : <TbPhone className="h-4 w-4" />}
         </span>
         <div className="min-w-0">
-          <p className="text-sm font-medium text-[#1B1D21]">{video ? 'Video call' : 'Audio call'}</p>
-          <p className="truncate text-xs text-[#6E7079]">
+          <p className="text-sm font-semibold text-[#2C2C2C]">{video ? 'Video call' : 'Audio call'}</p>
+          <p className="truncate text-xs text-[#888888]">
             {detail ? `${detail} · ` : ''}{at}
           </p>
         </div>
@@ -398,7 +399,7 @@ export default function ChatPage() {
               <TbAt className="h-3.5 w-3.5 shrink-0" />
               {senderName} mentioned you
             </span>
-            <span className="block truncate text-xs text-[#6E7079]">{data.messagePreview}</span>
+            <span className="block truncate text-xs text-[#888888]">{data.messagePreview}</span>
           </span>
         </button>
       ), { duration: 7000, position: 'top-right' });
@@ -1209,18 +1210,22 @@ export default function ChatPage() {
     });
   };
 
-  /* ─── Feed rows (grouping within 5 min + day dividers) ─── */
+  /* ─── Feed rows (grouping within 5 min + Jobie chat-date dividers) ───
+     Jobie look: consecutive same-sender messages render as stacked bubbles
+     with ONE time label under the last bubble of the run (MessageBubble
+     `showMeta`), and day changes render as the template's `chat-date`. */
   const isGroupConv = selectedConv?.type === 'group';
   const feedRows: ReactNode[] = [];
   let prevRow: MessageDTO | null = null;
-  for (const m of messages) {
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx];
+    const next = messages[idx + 1] || null;
     const at = new Date(m.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-    const dayChanged = !prevRow || new Date(m.createdAt).toDateString() !== new Date(prevRow.createdAt).toDateString();
+    const prev = prevRow;
+    const dayChanged = !prev || new Date(m.createdAt).toDateString() !== new Date(prev.createdAt).toDateString();
     if (dayChanged) {
       feedRows.push(
-        <div key={`day-${m.id}`} className="my-3 text-center">
-          <span className="rounded-full bg-[#F0F1F5] px-3 py-1 text-xs font-medium text-[#6E7079]">{dayLabel(m.createdAt)}</span>
-        </div>,
+        <span key={`day-${m.id}`} className="chat-date">{dayLabel(m.createdAt)}</span>,
       );
     }
     prevRow = m;
@@ -1231,13 +1236,22 @@ export default function ChatPage() {
     }
     const isOwn = String(m.senderId) === String(myEmployeeId);
     const grouped = Boolean(
-      prevRow &&
+      prev &&
       !dayChanged &&
-      String(prevRow.senderId) === String(m.senderId) &&
-      prevRow.messageType !== 'call_log' &&
-      !prevRow.isDeleted &&
-      new Date(m.createdAt).getTime() - new Date(prevRow.createdAt).getTime() < 5 * 60 * 1000,
+      String(prev.senderId) === String(m.senderId) &&
+      prev.messageType !== 'call_log' &&
+      !prev.isDeleted &&
+      new Date(m.createdAt).getTime() - new Date(prev.createdAt).getTime() < 5 * 60 * 1000,
     );
+    // Jobie message-time — only the LAST message of a run shows the time row
+    // (pending/failed rows always show their meta inside MessageBubble).
+    const runBreaks =
+      !next ||
+      next.isDeleted ||
+      next.messageType === 'call_log' ||
+      String(next.senderId) !== String(m.senderId) ||
+      new Date(next.createdAt).toDateString() !== new Date(m.createdAt).toDateString() ||
+      new Date(next.createdAt).getTime() - new Date(m.createdAt).getTime() >= 5 * 60 * 1000;
     const resolveSenderName = (senderId: string): string => {
       const member = selectedConv?.members.find((mm) => String(mm.userId) === String(senderId));
       return (member?.employee ? getEmployeeDisplayName(member.employee) : '') || 'Unknown';
@@ -1253,6 +1267,7 @@ export default function ChatPage() {
         senderName={senderName}
         highlight={highlightId === m.id}
         mentionNames={mentionNames}
+        showMeta={runBreaks}
         onQuoteClick={(mid) => flashHighlight(mid)}
         onImageOpen={(src, alt) => setLightbox({ src, alt })}
         onRetry={(failed) => void retryMessage(failed)}
@@ -1264,26 +1279,48 @@ export default function ChatPage() {
   const typingNames = Array.from(typingUsers.values());
 
   return (
-    <div className="space-y-4">
+    <div className="jobie-chat space-y-4">
+      {/* Jobie template design tokens — Poppins + exact palette
+          (https://jobie.dexignzone.com/xhtml/chat.html) */}
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&display=swap');
+        .jobie-chat { font-family: 'Poppins', 'Segoe UI', system-ui, sans-serif; }
+        /* Jobie chat-date — day divider inside the message stream */
+        .jobie-chat .chat-date {
+          color: #888888;
+          text-align: center;
+          font-size: 12px;
+          font-weight: 500;
+          margin: 12px auto;
+          display: block;
+          position: relative;
+        }
+        /* Jobie chatbox-content — the message stream hides its scrollbar */
+        .jobie-chat .jobie-feed {
+          scrollbar-width: none;
+          -ms-overflow-style: none;
+        }
+        .jobie-chat .jobie-feed::-webkit-scrollbar { display: none; }
+      `}</style>
       {/* Breadcrumb — Teams focus mode hides it while a conversation is open */}
       {selectedId ? (
         <div className="h-1" />
       ) : (
         <div>
-          <h2 className="mb-1 text-2xl font-bold text-[#1B1D21]">Chat</h2>
-          <nav aria-label="breadcrumb" className="flex items-center gap-1.5 text-sm text-[#6E7079]">
+          <h2 className="mb-1 text-2xl font-bold text-[#2C2C2C]">Chat</h2>
+          <nav aria-label="breadcrumb" className="flex items-center gap-1.5 text-sm text-[#888888]">
             <button
               type="button"
               onClick={() => router.push('/')}
-              className="flex items-center gap-1 transition-colors hover:text-[#5B3FD4]"
+              className="flex items-center gap-1 transition-colors hover:text-[#40189D]"
               aria-label="Home"
             >
               <TbHome className="h-4 w-4" />
             </button>
-            <TbChevronRight className="h-3.5 w-3.5 text-slate-400" />
+            <TbChevronRight className="h-3.5 w-3.5 text-[#888888]/60" />
             <span>Collaboration</span>
-            <TbChevronRight className="h-3.5 w-3.5 text-slate-400" />
-            <span className="font-medium text-[#1B1D21]">Chat</span>
+            <TbChevronRight className="h-3.5 w-3.5 text-[#888888]/60" />
+            <span className="font-medium text-[#2C2C2C]">Chat</span>
           </nav>
         </div>
       )}
@@ -1294,60 +1331,80 @@ export default function ChatPage() {
           persisted in localStorage) and the aside consumes it on md+. */}
       <div
         className={
-          'flex overflow-hidden rounded-xl border border-[#EEEFF4] bg-white shadow-sm ' +
+          'flex overflow-hidden rounded-xl border border-[#e9e9e9] bg-white shadow-sm ' +
           (selectedId ? 'h-[calc(100vh-120px)]' : 'h-[calc(100vh-190px)]') +
           ' min-h-[560px]'
         }
         style={{ '--chat-sidebar-w': `${sidebarWidth}px` } as CSSProperties}
       >
-        {/* ═══ LEFT: sidebar ═══ */}
+        {/* ═══ LEFT: sidebar — Jobie chat-left-area ═══ */}
         <aside
-          className={`${selectedId ? 'hidden md:flex' : 'flex'} w-full shrink-0 flex-col border-r border-[#EEEFF4] bg-[#F5F6FA] md:w-[var(--chat-sidebar-w,320px)] ${sidebarCollapsed ? 'md:hidden' : ''}`}
+          className={`${selectedId ? 'hidden md:flex' : 'flex'} w-full shrink-0 flex-col border-r border-[#e9e9e9] bg-white md:w-[var(--chat-sidebar-w,320px)] ${sidebarCollapsed ? 'md:hidden' : ''}`}
           aria-label="Chat list"
         >
-          {/* Search + New Group */}
-          <div className="flex items-center gap-2 border-b border-[#EEEFF4] px-3 py-3">
-            <div className="relative min-w-0 flex-1">
-              <TbSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]" />
-              <input
-                type="text"
-                value={sidebarQuery}
-                onChange={(e) => setSidebarQuery(e.target.value)}
-                placeholder="Search chats and people..."
-                aria-label="Search chats and people"
-                className="w-full rounded-xl border border-[#DDDDE5] bg-white py-2 pl-9 pr-3 text-sm text-[#1B1D21] placeholder:text-[#9CA3AF] focus:border-[#5B3FD4] focus:outline-none focus:ring-2 focus:ring-[#5B3FD4]/15"
+          {/* Jobie profile header — my avatar + name + New-Group light button */}
+          <div className="flex items-center justify-between gap-2 border-b border-[#e9e9e9] p-3">
+            <div className="flex min-w-0 items-center">
+              <EmployeeAvatar
+                userId={myEmployeeId || 'me'}
+                name={myDisplayName}
+                photo={user?.employee?.avatar ?? null}
+                sizeClass="h-10 w-10"
+                dotSizeClass="h-3 w-3"
               />
+              <div className="ml-2 min-w-0">
+                <p className="truncate text-sm font-semibold leading-tight text-[#2C2C2C]">{myDisplayName}</p>
+                <small className="flex items-center gap-1.5 text-xs text-[#888888]">
+                  <span className="h-2 w-2 rounded-full bg-[#22C55E]" aria-hidden="true" />
+                  Active now
+                </small>
+              </div>
             </div>
             <button
               type="button"
               onClick={() => setShowNewGroup(true)}
               title="New group"
               aria-label="New Group"
-              className="flex h-9 shrink-0 items-center rounded-lg bg-[#5B3FD4] px-2.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#4C35B8]"
+              className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg bg-[#E8E3F3] text-[#40189D] transition-colors hover:bg-[#DDD5EE]"
             >
-              + New Group
+              <TbUserPlus className="h-5 w-5" />
             </button>
+          </div>
+
+          {/* Jobie search — borderless light-gray input, icon pinned right */}
+          <div className="border-b border-[#e9e9e9] p-3">
+            <div className="relative">
+              <input
+                type="text"
+                value={sidebarQuery}
+                onChange={(e) => setSidebarQuery(e.target.value)}
+                placeholder="Search chats and people..."
+                aria-label="Search chats and people"
+                className="w-full rounded-lg border-0 bg-[#E2E3E5]/70 py-2.5 pl-4 pr-10 text-sm text-[#2C2C2C] placeholder:text-[#888888] focus:outline-none focus:ring-2 focus:ring-[#40189D]/20"
+              />
+              <TbSearch className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#888888]" />
+            </div>
           </div>
 
           <div className={`min-h-0 flex-1 overflow-y-auto ${SLIM_SCROLLBAR}`}>
             {/* RECENT CHATS & CHANNELS */}
-            <div className="px-4 pb-1 pt-3 text-[11px] font-bold tracking-wider text-[#8A8A98]">
-              RECENT CHATS &amp; CHANNELS
+            <div className="px-3 pb-1 pt-3 text-[11px] font-bold uppercase tracking-wider text-[#888888]">
+              Recent chats &amp; channels
             </div>
             {!inboxLoaded ? (
-              <div className="space-y-2 px-3 py-2" aria-hidden="true">
+              <div className="space-y-2 px-2 py-2" aria-hidden="true">
                 {[0, 1, 2, 3].map((i) => (
-                  <div key={i} className="flex items-center gap-3 rounded-xl px-2 py-2">
-                    <span className="h-11 w-11 animate-pulse rounded-full bg-[#E9E9EE]" />
+                  <div key={i} className="flex items-center gap-3 rounded-lg bg-[#E2E3E5]/50 p-2">
+                    <span className="h-10 w-10 animate-pulse rounded-full bg-[#E2E3E5]" />
                     <span className="flex-1 space-y-1.5">
-                      <span className="block h-3 w-1/2 animate-pulse rounded bg-[#E9E9EE]" />
-                      <span className="block h-2.5 w-3/4 animate-pulse rounded bg-[#E9E9EE]" />
+                      <span className="block h-3 w-1/2 animate-pulse rounded bg-[#E2E3E5]" />
+                      <span className="block h-2.5 w-3/4 animate-pulse rounded bg-[#E2E3E5]" />
                     </span>
                   </div>
                 ))}
               </div>
             ) : visibleConversations.length === 0 ? (
-              <p className="px-4 py-4 text-xs text-[#9CA3AF]">
+              <p className="px-4 py-4 text-xs text-[#888888]">
                 {conversations.length === 0
                   ? 'No chats yet — tap a colleague below to start one.'
                   : 'No chats match your search.'}
@@ -1365,21 +1422,23 @@ export default function ChatPage() {
                     type="button"
                     onClick={() => void selectConversation(c.id)}
                     aria-current={isSelected ? 'true' : undefined}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
-                      isSelected ? 'bg-[#EDE9FB]' : 'hover:bg-[#EDE9FB]/50'
-                    }`}
+                    className={`flex w-full items-center gap-2.5 rounded-lg p-2 text-left transition-colors ${
+                      isSelected
+                        ? 'bg-[#E8E3F3]'
+                        : 'bg-[#E2E3E5]/50 hover:bg-[#E2E3E5]/80'
+                    } mb-1 mx-0`}
                   >
                     {c.type === 'direct' ? (
                       <EmployeeAvatar
                         userId={other?.userId || c.id}
                         name={title}
                         photo={other?.employee?.avatar ?? null}
-                        sizeClass="h-11 w-11"
+                        sizeClass="h-10 w-10"
                         dotSizeClass="h-3 w-3"
                       />
                     ) : (
                       <span
-                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(c.id)} text-sm font-bold text-white ring-1 ring-black/5`}
+                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${pickGrad(c.id)} text-xs font-bold text-white ring-1 ring-black/5`}
                         aria-hidden="true"
                       >
                         {initialsOf(title)}
@@ -1387,13 +1446,13 @@ export default function ChatPage() {
                     )}
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-semibold text-[#1B1D21]">{title}</span>
-                        <span className="shrink-0 text-[10px] text-[#8A8A98]">{formatListTime(c.lastMessageAt)}</span>
+                        <span className="truncate text-[13px] font-semibold text-[#2C2C2C]">{title}</span>
+                        <span className="shrink-0 text-[10px] uppercase text-[#888888]">{formatListTime(c.lastMessageAt)}</span>
                       </span>
                       <span className="mt-0.5 flex items-center justify-between gap-2">
-                        <span className="truncate text-xs text-[#6E7079]">{previewText(c)}</span>
+                        <span className="truncate text-[13px] text-[#888888]">{previewText(c)}</span>
                         {c.unreadCount > 0 && (
-                          <span className="min-w-5 shrink-0 rounded-full bg-[#5B3FD4] px-1.5 text-center text-xs font-semibold leading-5 text-white">
+                          <span className="min-w-5 shrink-0 rounded-full bg-[#40189D] px-1.5 text-center text-xs font-semibold leading-5 text-white">
                             {c.unreadCount > 99 ? '99+' : c.unreadCount}
                           </span>
                         )}
@@ -1409,19 +1468,19 @@ export default function ChatPage() {
               type="button"
               onClick={() => setShowAllEmployees((v) => !v)}
               aria-expanded={showAllEmployees}
-              className="mt-2 flex w-full items-center justify-between border-t border-[#E9E9EE] px-4 pb-1 pt-3 text-left"
+              className="mt-2 flex w-full items-center justify-between border-t border-[#e9e9e9] px-3 pb-1 pt-3 text-left"
             >
-              <span className="text-[11px] font-bold tracking-wider text-[#8A8A98]">ALL EMPLOYEES</span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#888888]">All employees</span>
               {showAllEmployees ? (
-                <TbChevronUp className="h-3.5 w-3.5 text-[#8A8A98]" />
+                <TbChevronUp className="h-3.5 w-3.5 text-[#888888]" />
               ) : (
-                <TbChevronDown className="h-3.5 w-3.5 text-[#8A8A98]" />
+                <TbChevronDown className="h-3.5 w-3.5 text-[#888888]" />
               )}
             </button>
             {showAllEmployees && (
               <div className="pb-3">
                 {visibleEmployees.length === 0 ? (
-                  <p className="px-4 py-3 text-xs text-[#9CA3AF]">
+                  <p className="px-4 py-3 text-xs text-[#888888]">
                     {employees.length === 0 ? 'Directory unavailable.' : 'No colleagues match your search.'}
                   </p>
                 ) : (
@@ -1433,7 +1492,7 @@ export default function ChatPage() {
                         type="button"
                         onClick={() => void openDirect(emp.id)}
                         title={`Chat with ${name}`}
-                        className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-[#EDE9FB]/50"
+                        className="mb-1 flex w-full items-center gap-2.5 rounded-lg bg-[#E2E3E5]/50 p-2 text-left transition-colors hover:bg-[#E2E3E5]/80"
                       >
                         <EmployeeAvatar
                           userId={emp.id}
@@ -1443,8 +1502,8 @@ export default function ChatPage() {
                           dotSizeClass="h-2.5 w-2.5"
                         />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-sm font-medium text-[#1B1D21]">{name}</span>
-                          <span className="block truncate text-xs text-[#8A8A98]">{emp.jobTitle || emp.email}</span>
+                          <span className="block truncate text-[13px] font-semibold text-[#2C2C2C]">{name}</span>
+                          <span className="block truncate text-xs text-[#888888]">{emp.jobTitle || emp.email}</span>
                         </span>
                       </button>
                     );
@@ -1464,7 +1523,7 @@ export default function ChatPage() {
             aria-orientation="vertical"
             aria-label="Drag to resize the chats panel"
             title="Drag to resize · double-click to reset"
-            className="hidden w-[5px] shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-[#5B3FD4]/40 md:block"
+            className="hidden w-[5px] shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-[#40189D]/40 md:block"
             onPointerDown={onResizeStart}
             onPointerMove={onResizeMove}
             onPointerUp={onResizeEnd}
@@ -1481,24 +1540,24 @@ export default function ChatPage() {
           {!selectedConv ? (
             /* Empty state */
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-              <span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-[#EDE9FB] text-[#5B3FD4]">
+              <span className="flex h-16 w-16 items-center justify-center rounded-xl bg-[#E8E3F3] text-[#40189D]">
                 <TbMessageCircle className="h-8 w-8" />
               </span>
-              <p className="text-lg font-semibold text-[#1B1D21]">Your conversations</p>
-              <p className="max-w-sm text-sm text-[#6E7079]">
-                Select a chat on the left, or tap a colleague under “ALL EMPLOYEES” to start a new conversation.
+              <p className="text-lg font-semibold text-[#2C2C2C]">Your conversations</p>
+              <p className="max-w-sm text-sm text-[#888888]">
+                Select a chat on the left, or tap a colleague under “All employees” to start a new conversation.
               </p>
             </div>
           ) : (
             <>
-              {/* Header */}
-              <header className="flex h-16 shrink-0 items-center gap-3 border-b border-[#EEEFF4] px-4">
+              {/* Header — Jobie chat header: avatar, name, live status dot */}
+              <header className="flex h-16 shrink-0 items-center gap-3 border-b border-[#e9e9e9] px-4">
                 <button
                   type="button"
                   onClick={goBackToList}
                   aria-label="Back to chats"
                   title="Back to chats"
-                  className="rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#1B1D21] md:hidden"
+                  className="rounded-lg p-2 text-[#888888] transition-colors hover:bg-[#E2E3E5]/60 hover:text-[#2C2C2C] md:hidden"
                 >
                   <TbArrowBackUp className="h-5 w-5" />
                 </button>
@@ -1519,30 +1578,39 @@ export default function ChatPage() {
                   </span>
                 )}
                 <div className="min-w-0">
-                  <h3 className="truncate font-bold text-[#1B1D21]">{conversationTitle(selectedConv)}</h3>
-                  <p className={`text-xs ${selectedConv.type === 'direct' && peerOnline ? 'text-[#22C55E]' : 'text-[#9CA3AF]'}`}>
-                    {selectedConv.type === 'direct'
-                      ? (peerOnline ? 'Online' : 'Offline')
-                      : `${selectedConv.members.length} member${selectedConv.members.length !== 1 ? 's' : ''}`}
-                  </p>
+                  <h3 className="truncate text-[15px] font-semibold text-[#2C2C2C]">{conversationTitle(selectedConv)}</h3>
+                  <small className="flex items-center gap-1.5 text-xs text-[#888888]">
+                    {selectedConv.type === 'direct' ? (
+                      <>
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${peerOnline ? 'bg-[#22C55E]' : 'bg-[#EF4444]'}`}
+                          aria-hidden="true"
+                        />
+                        {peerOnline ? 'online' : 'offline'}
+                      </>
+                    ) : (
+                      `${selectedConv.members.length} member${selectedConv.members.length !== 1 ? 's' : ''}`
+                    )}
+                  </small>
                 </div>
-                <div className="ml-auto flex items-center gap-2">
+                <div className="ml-auto flex items-center gap-1">
                   {/* Issue 3 — collapse/expand the chats/employees sidebar on
                       demand (desktop only; mobile keeps its back navigation) */}
                   <button
                     type="button"
                     onClick={toggleSidebarCollapsed}
-                    className="hidden rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4] md:block"
+                    className="hidden h-[30px] w-[30px] items-center justify-center rounded-lg bg-[#E2E3E5]/60 text-[#2C2C2C] transition-colors hover:bg-[#E2E3E5] md:flex"
                     title={sidebarCollapsed ? 'Expand chats panel' : 'Collapse chats panel'}
                     aria-label={sidebarCollapsed ? 'Expand chats panel' : 'Collapse chats panel'}
                     aria-pressed={sidebarCollapsed}
                   >
                     {sidebarCollapsed ? <TbChevronsRight className="h-5 w-5" /> : <TbChevronsLeft className="h-5 w-5" />}
                   </button>
+                  {/* Jobie call buttons — green square (audio) + purple square (video) */}
                   <button
                     type="button"
                     onClick={startAudioCall}
-                    className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8]"
+                    className="flex h-[30px] w-[30px] items-center justify-center rounded-lg bg-[#1BD084] text-white transition-all hover:brightness-95"
                     title="Start audio call"
                     aria-label="Start audio call"
                   >
@@ -1551,7 +1619,7 @@ export default function ChatPage() {
                   <button
                     type="button"
                     onClick={startVideoCall}
-                    className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8]"
+                    className="flex h-[30px] w-[30px] items-center justify-center rounded-lg bg-[#40189D] text-white transition-all hover:bg-[#33136F]"
                     title="Start video call"
                     aria-label="Start video call"
                   >
@@ -1560,11 +1628,12 @@ export default function ChatPage() {
                 </div>
               </header>
 
-              {/* Message feed — container-scoped scrolling ONLY */}
+              {/* Message feed — Jobie chatbox-content (hidden scrollbar),
+                  container-scoped scrolling ONLY */}
               <div
                 ref={scrollContainerRef}
                 onScroll={handleFeedScroll}
-                className={`relative flex-1 overflow-y-auto px-4 py-3 ${SLIM_SCROLLBAR}`}
+                className="jobie-feed relative flex-1 overflow-y-auto px-4 py-3"
                 aria-label="Messages"
               >
                 {hasMore && (
@@ -1573,7 +1642,7 @@ export default function ChatPage() {
                       type="button"
                       onClick={() => void loadOlder()}
                       disabled={loadingOlder}
-                      className="rounded-full border border-[#EEEFF4] bg-white px-3 py-1 text-xs font-medium text-[#5B3FD4] transition-colors hover:bg-[#EDE9FB] disabled:opacity-60"
+                      className="rounded-lg bg-[#E8E3F3] px-3 py-1.5 text-xs font-semibold text-[#40189D] transition-colors hover:bg-[#DDD5EE] disabled:opacity-60"
                     >
                       {loadingOlder ? 'Loading…' : 'Load earlier messages'}
                     </button>
@@ -1583,12 +1652,12 @@ export default function ChatPage() {
                   <div className="space-y-3 py-2" aria-hidden="true">
                     {[0, 1, 2, 3, 4].map((i) => (
                       <div key={i} className={`flex ${i % 2 === 0 ? 'justify-start' : 'justify-end'}`}>
-                        <span className="h-10 w-2/5 animate-pulse rounded-2xl bg-[#F0F1F5]" />
+                        <span className="h-10 w-2/5 animate-pulse rounded-xl bg-[#E2E3E5]/60" />
                       </div>
                     ))}
                   </div>
                 ) : messages.length === 0 ? (
-                  <p className="py-10 text-center text-sm text-[#9CA3AF]">
+                  <p className="py-10 text-center text-sm text-[#888888]">
                     No messages yet — say hello to start the conversation.
                   </p>
                 ) : (
@@ -1597,31 +1666,32 @@ export default function ChatPage() {
               </div>
 
               {/* Typing indicator — reserved h-5 directly above the composer */}
-              <div className="h-5 px-4 text-xs text-[#6E7079]" aria-live="polite">
+              <div className="h-5 px-4 text-xs text-[#888888]" aria-live="polite">
                 {typingNames.length > 0 && (
                   <span className="flex items-center gap-1.5">
                     <span className="flex items-center gap-0.5" aria-hidden="true">
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4] [animation-delay:-0.3s]" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4] [animation-delay:-0.15s]" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#5B3FD4]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#40189D] [animation-delay:-0.3s]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#40189D] [animation-delay:-0.15s]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#40189D]" />
                     </span>
                     <span className="truncate">{typingLabelFor(typingNames)}</span>
                   </span>
                 )}
               </div>
 
-              {/* Composer */}
-              <div className="relative border-t border-[#EEEFF4] p-3">
+              {/* Composer — Jobie chatbox-footer: borderless light input with
+                  the purple Send button living INSIDE the input's right edge */}
+              <div className="relative p-3 pt-1">
                 {/* Issue 1 — @ mention floating popover, anchored ABOVE the
                     input box. Keyboard: ↑/↓ move, Enter/Tab select, Esc
                     closes; mouse click and hover-highlight also work. */}
                 {mentionState && mentionCandidates.length > 0 && (
                   <div
-                    className="absolute bottom-full left-3 z-40 mb-2 w-[min(24rem,calc(100%-1.5rem))] overflow-hidden rounded-xl border border-[#EEEFF4] bg-white shadow-xl"
+                    className="absolute bottom-full left-3 z-40 mb-2 w-[min(24rem,calc(100%-1.5rem))] overflow-hidden rounded-xl border border-[#e9e9e9] bg-white shadow-xl"
                     role="listbox"
                     aria-label="Mention an employee"
                   >
-                    <p className="flex items-center gap-1.5 border-b border-[#EEEFF4] bg-[#F9FAFB] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#8A8A98]">
+                    <p className="flex items-center gap-1.5 border-b border-[#e9e9e9] bg-[#F8F9FA] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#888888]">
                       <TbAt className="h-3 w-3" /> Mention · @{mentionState.query}
                     </p>
                     <div className="max-h-56 overflow-y-auto py-1" style={{ scrollbarWidth: 'thin' }}>
@@ -1637,7 +1707,7 @@ export default function ChatPage() {
                             aria-selected={i === mentionIndex}
                             onMouseEnter={() => setMentionIndex(i)}
                             onClick={() => applyMention(emp)}
-                            className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors ${i === mentionIndex ? 'bg-[#EDE9FB]' : 'hover:bg-[#F5F6FA]'}`}
+                            className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors ${i === mentionIndex ? 'bg-[#E8E3F3]' : 'hover:bg-[#E2E3E5]/50'}`}
                           >
                             <EmployeeAvatar
                               userId={emp.id}
@@ -1647,12 +1717,12 @@ export default function ChatPage() {
                               dotSizeClass="h-2.5 w-2.5"
                             />
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate text-sm font-medium text-[#1B1D21]">{emp.firstName} {emp.lastName}</span>
-                              <span className="block truncate text-[11px] text-[#6E7079]">
+                              <span className="block truncate text-sm font-medium text-[#2C2C2C]">{emp.firstName} {emp.lastName}</span>
+                              <span className="block truncate text-[11px] text-[#888888]">
                                 {[dept, role].filter(Boolean).join(' · ') || emp.email}
                               </span>
                             </span>
-                            <span className={`shrink-0 text-[10px] font-medium ${online ? 'text-[#22C55E]' : 'text-[#9CA3AF]'}`}>
+                            <span className={`shrink-0 text-[10px] font-medium ${online ? 'text-[#22C55E]' : 'text-[#888888]'}`}>
                               {online ? 'Online' : 'Offline'}
                             </span>
                           </button>
@@ -1662,12 +1732,12 @@ export default function ChatPage() {
                   </div>
                 )}
                 {replyTarget && (
-                  <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-[#EEEFF4] bg-[#F5F6FA] px-3 py-1.5">
+                  <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-[#E2E3E5]/60 px-3 py-2">
                     <div className="min-w-0 text-xs">
-                      <span className="block font-semibold text-[#5B3FD4]">
+                      <span className="block font-semibold text-[#40189D]">
                         Replying to {getEmployeeDisplayName(replyTarget.sender) || 'message'}
                       </span>
-                      <span className="block truncate text-[#6E7079]">
+                      <span className="block truncate text-[#888888]">
                         {replyTarget.fileName ? `📎 ${replyTarget.fileName}` : replyTarget.content.slice(0, 80)}
                       </span>
                     </div>
@@ -1676,30 +1746,30 @@ export default function ChatPage() {
                       onClick={() => setReplyTargetState(null)}
                       aria-label="Cancel reply"
                       title="Cancel reply"
-                      className="rounded-md p-1 text-[#6E7079] transition-colors hover:bg-[#E9E9EE] hover:text-[#1B1D21]"
+                      className="rounded-md p-1 text-[#888888] transition-colors hover:bg-[#E2E3E5] hover:text-[#2C2C2C]"
                     >
                       <TbX className="h-4 w-4" />
                     </button>
                   </div>
                 )}
                 {uploading && (
-                  <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#EDE9FB] bg-[#EDE9FB]/60 px-3 py-1.5 text-xs text-[#5B3FD4]">
-                    <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#5B3FD4] border-t-transparent" aria-hidden="true" />
+                  <div className="mb-2 flex items-center gap-2 rounded-lg bg-[#E8E3F3]/70 px-3 py-2 text-xs text-[#40189D]">
+                    <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#40189D] border-t-transparent" aria-hidden="true" />
                     <span className="truncate">Uploading “{uploadName}”…</span>
                   </div>
                 )}
-                <div className="flex items-end gap-2">
+                <div className="flex items-end gap-1">
                   <button
                     type="button"
                     onClick={() => setShowEmoji((v) => !v)}
                     aria-label="Insert emoji"
                     title="Emoji"
-                    className="shrink-0 rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4]"
+                    className="shrink-0 rounded-lg p-2 text-[#888888] transition-colors hover:bg-[#E2E3E5]/60 hover:text-[#40189D]"
                   >
                     <TbMoodSmile className="h-5 w-5" />
                   </button>
                   <label
-                    className="shrink-0 cursor-pointer rounded-lg p-2 text-[#6E7079] transition-colors hover:bg-[#F5F6FA] hover:text-[#5B3FD4]"
+                    className="shrink-0 cursor-pointer rounded-lg p-2 text-[#888888] transition-colors hover:bg-[#E2E3E5]/60 hover:text-[#40189D]"
                     title="Attach file"
                   >
                     <TbPaperclip className="h-5 w-5" />
@@ -1715,57 +1785,62 @@ export default function ChatPage() {
                       }}
                     />
                   </label>
-                  <textarea
-                    ref={composerRef}
-                    value={draft}
-                    rows={1}
-                    onChange={handleDraftChange}
-                    onKeyDown={(e) => {
-                      // Issue 1 — while the mention popover is open it OWNS the
-                      // navigation keys: ↑/↓ move the highlight, Enter/Tab pick
-                      // the highlighted employee, Esc dismisses.
-                      if (mentionState && mentionCandidates.length > 0) {
-                        if (e.key === 'ArrowDown') {
-                          e.preventDefault();
-                          setMentionIndex((i) => (i + 1) % mentionCandidates.length);
-                          return;
+                  {/* Jobie input-wrapper — relative; the Send button sits INSIDE
+                      the input's right edge exactly like the template */}
+                  <div className="relative min-w-0 flex-1">
+                    <textarea
+                      ref={composerRef}
+                      value={draft}
+                      rows={1}
+                      onChange={handleDraftChange}
+                      onKeyDown={(e) => {
+                        // Issue 1 — while the mention popover is open it OWNS the
+                        // navigation keys: ↑/↓ move the highlight, Enter/Tab pick
+                        // the highlighted employee, Esc dismisses.
+                        if (mentionState && mentionCandidates.length > 0) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+                            return;
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+                            return;
+                          }
+                          if (e.key === 'Enter' || e.key === 'Tab') {
+                            e.preventDefault();
+                            applyMention(mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]);
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setMentionState(null);
+                            return;
+                          }
                         }
-                        if (e.key === 'ArrowUp') {
+                        if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
-                          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
-                          return;
+                          handleSendText();
                         }
-                        if (e.key === 'Enter' || e.key === 'Tab') {
-                          e.preventDefault();
-                          applyMention(mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]);
-                          return;
-                        }
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          setMentionState(null);
-                          return;
-                        }
-                      }
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        handleSendText();
-                      }
-                    }}
-                    placeholder="Type a message"
-                    aria-label="Type a message"
-                    aria-autocomplete="list"
-                    className="max-h-[120px] min-h-[38px] w-full flex-1 resize-none rounded-xl border border-[#DDDDE5] bg-white px-3 py-2 text-sm text-[#1B1D21] placeholder:text-[#9CA3AF] focus:border-[#5B3FD4] focus:outline-none focus:ring-2 focus:ring-[#5B3FD4]/15"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleSendText}
-                    disabled={!draft.trim()}
-                    aria-label="Send message"
-                    title="Send"
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#5B3FD4] text-white shadow-sm transition-all hover:bg-[#4C35B8] disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <TbSend className="h-5 w-5" />
-                  </button>
+                      }}
+                      placeholder="Type a message..."
+                      aria-label="Type a message"
+                      aria-autocomplete="list"
+                      className="max-h-[120px] min-h-[46px] w-full resize-none rounded-xl border-0 bg-[#E2E3E5]/70 py-3 pl-4 pr-[104px] text-sm text-[#2C2C2C] placeholder:text-[#888888] focus:outline-none focus:ring-2 focus:ring-[#40189D]/20"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSendText}
+                      disabled={!draft.trim()}
+                      aria-label="Send message"
+                      title="Send"
+                      className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1.5 rounded-lg bg-[#40189D] px-3.5 py-2 text-sm font-semibold text-white transition-all hover:bg-[#33136F] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Send
+                      <TbSend className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
                 {showEmoji && (
                   <EmojiPicker onPick={insertEmojiAtCursor} onClose={() => setShowEmoji(false)} />

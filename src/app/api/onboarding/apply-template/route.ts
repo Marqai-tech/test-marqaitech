@@ -151,9 +151,12 @@ export async function POST(request: NextRequest) {
         existingSet.add(key);
       }
 
-      if (rows.length) {
-        // ── Package metadata → policy acknowledgement / training / follow-up tasks ──
-        if (pkgMeta) {
+      const baseTaskCount = rows.length;
+      // ── Package metadata → policy acknowledgement / training / follow-up tasks ──
+      // (own dedupe via existingSet — runs even when every checklist task was
+      // already present, so re-applying a package still adds missing policies,
+      // trainings and follow-up check-ins)
+      if (pkgMeta) {
           // requiredPolicies → compliance tasks (same shape as
           // /api/onboarding/policy-assignments POST: kra = policy id,
           // trainingModule = version, task text "Acknowledge <title> policy <version>").
@@ -165,11 +168,20 @@ export async function POST(request: NextRequest) {
             if (existingSet.has(taskText.toLowerCase())) continue;
             let policyId: string | null = null;
             try {
+              // Exact title first, then a substring fallback (a package may say
+              // "Code of Conduct" while the catalog holds "Workplace Code of Conduct").
               const pRows = await db.$queryRawUnsafe(
                 `SELECT "id" FROM "Policy" WHERE LOWER("title") = LOWER($1) AND LOWER("status") IN ('active','published') ORDER BY "updatedAt" DESC LIMIT 1`,
                 title,
               ).catch(() => []) as any[];
               policyId = pRows[0]?.id ? String(pRows[0].id) : null;
+              if (!policyId) {
+                const pLike = await db.$queryRawUnsafe(
+                  `SELECT "id" FROM "Policy" WHERE "title" ILIKE ('%' || $1 || '%') AND LOWER("status") IN ('active','published') ORDER BY "updatedAt" DESC LIMIT 1`,
+                  title,
+                ).catch(() => []) as any[];
+                policyId = pLike[0]?.id ? String(pLike[0].id) : null;
+              }
             } catch { /* policy lookup best-effort */ }
             const due = new Date(joining);
             due.setDate(due.getDate() + 1);
@@ -237,8 +249,9 @@ export async function POST(request: NextRequest) {
             });
             existingSet.add(taskText.toLowerCase());
           }
-        }
+      }
 
+      if (rows.length) {
         await db.onboardingTask.createMany({ data: rows });
 
         // Notifications (non-fatal).
@@ -289,7 +302,14 @@ export async function POST(request: NextRequest) {
       // Keep employee onboarding status meaningful.
       if (rows.length && (!emp.reportingManagerId)) { /* no-op: status stays derived */ }
 
-      results.push({ employeeId: empId, name: empName, created: rows.length, skipped: tplTasks.length - rows.length });
+      results.push({
+        employeeId: empId,
+        name: empName,
+        created: rows.length,
+        // "skipped" counts duplicate CHECKLIST tasks only (metadata rows are
+        // additions, not skips — they must not drive the counter negative).
+        skipped: Math.max(0, tplTasks.length - baseTaskCount),
+      });
     }
 
     await db.auditLog.create({
