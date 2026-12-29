@@ -288,6 +288,8 @@ async function finalizeDueTerminations(db: TermSweepDb, tenantId: string, loginR
        JOIN "Employee" e ON e."id" = t."employeeId"
        LEFT JOIN "User" u ON u."id" = e."userId"
       WHERE t."terminationDate" IS NOT NULL AND t."terminationDate" <= NOW()
+        -- termination revoke flow: ONLY approved / completed rows are finalized here; a 'revoked'
+        -- request (status 'revoked') must never be swept, even when its date has passed
         AND t."status" IN ('approved','completed')
         AND (
           (e."lifecycleStatus" IS DISTINCT FROM 'exited' OR e."status" NOT IN ('terminated','inactive','resigned','relieved'))

@@ -13,6 +13,9 @@ import type { ExitChecklistStep } from '@/lib/notice-period';
 import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 /* BUG_310 — readable running request numbers (TERM-001 …) for legacy rows */
 import { nextRequestNumber } from '@/lib/request-numbering';
+/* termination: remove Last Working Day field + revoke flow — shared revocable rule + HR/admin audience */
+import { canRevokeTermination, roleCanRevokeTermination } from '@/lib/termination-revoke';
+import { canEditEmployeeRecords } from '@/lib/roleAccess';
 
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers }); }
@@ -122,7 +125,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   const lifecycle = await loadEmployeeSetting(db, request, 'employee_termination_config', { allowedRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], notificationRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], finalStatus: 'terminated', deactivateAccount: true }); const role = decoded.role as string;
   /* BUG_487 — make sure the new columns exist before any UPDATE touches them (ensureSchema lives in the collection route, not here) */
   try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`, /* HRMS_BUG_582 — link to the probation review that raised the request */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "probationReviewId" TEXT`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
-  const id = (await params).id; const body = await request.json(); const action = body.action; if (!['approve','reject','settlement','checklist'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, settlement, or checklist' }, { status: 400, headers });
+  const id = (await params).id; const body = await request.json(); const action = body.action; if (!['approve','reject','settlement','checklist','revoke'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, revoke, settlement, or checklist' }, { status: 400, headers });
   const row = (await db.$queryRawUnsafe(`SELECT t.*,e."userId" AS "employeeUserId",u."email" AS "employeeEmail",e."firstName" AS "empFirstName",e."lastName" AS "empLastName",e."lifecycleStatus" AS "empLifecycleStatus" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "User" u ON u."id"=e."userId" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0]; if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
   /* BUG_310 — legacy rows may still have a NULL requestNo; draw one now (the
      UPDATE below guards against a concurrent draw) so every notification and
@@ -163,9 +166,16 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   // may act on this record — the assignment is per request type.
   const priorApprovals = Array.isArray(row.approvalHistory) ? (row.approvalHistory as { action?: string }[]).filter((h) => ['approved', 'approve'].includes(String(h?.action || ''))).length : 0;
   const gate = await gateLifecycleDecision(db as unknown as Parameters<typeof gateLifecycleDecision>[0], { userId: decoded.userId as string, role: String(role), tenantId: (decoded as unknown as { tenantId?: string }).tenantId }, 'termination', row.employeeId, priorApprovals);
-  if (gate.configured) {
-    if (!gate.allowed) return NextResponse.json({ error: `This termination is awaiting approval from: ${gate.label}. You are not an approver at this stage.` }, { status: 403, headers });
-  } else if (!(lifecycle.allowedRoles || ['super_admin', 'tenant_admin', 'ceo', 'admin']).includes(role)) {
+  /* termination: remove Last Working Day field + revoke flow — 'revoke' is the requester's own
+     action, not an approver decision, so the approver gate does not apply to it (the revoke
+     branch below enforces its own identity rule: requester / HR-admin / reporting manager). */
+  const gateDenied = action === 'revoke'
+    ? false
+    : gate.configured
+      ? !gate.allowed
+      : !(lifecycle.allowedRoles || ['super_admin', 'tenant_admin', 'ceo', 'admin']).includes(role);
+  if (gateDenied) {
+    if (gate.configured) return NextResponse.json({ error: `This termination is awaiting approval from: ${gate.label}. You are not an approver at this stage.` }, { status: 403, headers });
     return NextResponse.json({ error: 'You are not authorized to decide termination requests' }, { status: 403, headers });
   }
   const tenantId = (decoded as any).tenantId;
@@ -228,9 +238,13 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const lines: string[] = [
       `Request ${requestNo}`,
       `Type: ${row.terminationType || 'Termination'}`,
-      `Effective date: ${fmtDayNotice(row.terminationDate)}`,
-      `Last working day: ${fmtDayNotice(lwd)}`,
     ];
+    /* termination: remove Last Working Day field + revoke flow — the form collects ONE date, so the
+       notice states it once; legacy rows with a distinct last working day still show both dates. */
+    const effectiveText = fmtDayNotice(row.terminationDate);
+    const lwdText = fmtDayNotice(lwd);
+    if (effectiveText === lwdText) lines.push(`Termination date: ${effectiveText}`);
+    else lines.push(`Effective date: ${effectiveText}`, `Last working day: ${lwdText}`);
     if (reasonText) lines.push(`Reason: ${reasonText}`);
     lines.push(`Exit clearance: ${clearanceText}`);
     lines.push(`Final settlement: ${settlementText}`);
@@ -282,6 +296,56 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
   };
 
+  /* termination: remove Last Working Day field + revoke flow — the requester cancels a
+   * termination that has not taken effect yet. Revocable while 'pending' at ANY level, or
+   * 'approved' / 'processing' with a future effective date (shared rule in
+   * @/lib/termination-revoke). Who may revoke: the requester (submittedById), the HR /
+   * admin audience (canEditEmployeeRecords) or the employee's reporting manager — never a
+   * plain employee (403). The row is kept for history with status 'revoked' (so it leaves
+   * every approver queue and the exit auto-actions sweep never touches it), the decision is
+   * appended to approvalHistory, audited twice (auditLog.create + writeAuditLog) like
+   * 'reject', any open engine request is closed defensively, and the approvers / employee
+   * are notified through the same notifyDecision helper the decisions use. */
+  if (action === 'revoke') {
+    const reason = body.reason ? sanitizeMultiLineText(body.reason, 2000) : null;
+    const status = String(row.status || '').toLowerCase();
+    if (!canRevokeTermination(row, now)) {
+      const terminal = ['rejected', 'revoked', 'completed'].includes(status);
+      return NextResponse.json({ error: terminal ? `This request is already ${row.status}.` : 'Termination already effective' }, { status: 400, headers });
+    }
+    const isRequester = Boolean(row.submittedById) && String(row.submittedById) === String(userId);
+    const isHrOrAdmin = canEditEmployeeRecords(role) || roleCanRevokeTermination(role);
+    let isReportingManager = false;
+    if (!isRequester && !isHrOrAdmin) {
+      try {
+        const mgr = (await db.$queryRawUnsafe(`SELECT 1 FROM "Employee" e LEFT JOIN "Employee" m ON m."id" = e."reportingManagerId" WHERE e."id"=$1 AND m."userId"=$2 LIMIT 1`, row.employeeId, userId) as any[])[0];
+        isReportingManager = Boolean(mgr);
+      } catch { /* manager lookup unavailable → treated as not the manager */ }
+    }
+    if (!isRequester && !isHrOrAdmin && !isReportingManager) {
+      return NextResponse.json({ error: 'Only the requester, HR / admin or the reporting manager can revoke this termination.' }, { status: 403, headers });
+    }
+    let byName = '';
+    try { const me = await db.user.findUnique({ where: { id: userId }, select: { name: true } }).catch(() => null); byName = String((me as { name?: string | null } | null)?.name || ''); } catch { /* display name is optional */ }
+    const updated = await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"='revoked',"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb WHERE "id"=$2 AND "status" IN ('pending','approved','processing')`, JSON.stringify([{ action: 'revoked', userId, by: userId, byName: byName || null, at: now.toISOString(), reason }]), id);
+    if (!updated) return NextResponse.json({ error: 'Termination already effective' }, { status: 400, headers });
+    try { await db.auditLog.create({ data: { userId, action: 'REVOKE_TERMINATION_REQUEST', module: 'employees', details: `Revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` } }); } catch {}
+    try { await writeAuditLog(db, { userId, action: 'termination_revoked', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason, revokedBy: isRequester ? 'requester' : isReportingManager ? 'reporting_manager' : 'hr_admin' }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'revoked', reason, approvalStatus: 'revoked' }); } catch {}
+    /* Terminations carry their own tier snapshot and normally have no engine ApprovalRequest
+       row; if one exists (engine-tracked tenant) it is closed here, mirroring 'reject' which
+       leaves the lifecycle row as the single source of truth. */
+    try {
+      const { getRequestByRef } = await import('@/lib/approvalEngine');
+      const engine = await getRequestByRef(db as unknown as Record<string, unknown>, 'termination', id);
+      if (engine && engine.status === 'in_progress') {
+        await db.$executeRawUnsafe(`UPDATE "ApprovalRequest" SET "status"='cancelled',"updatedAt"=NOW() WHERE "id"=$1`, engine.id);
+        await db.$executeRawUnsafe(`UPDATE "ApprovalStep" SET "status"='skipped' WHERE "requestId"=$1 AND "status" IN ('pending','waiting')`, engine.id);
+      }
+    } catch { /* no engine request — nothing to close */ }
+    /* fan-out after the response; the actor is not notified about their own action */
+    await runAfterResponse(() => notifyDecision('Termination Request Revoked', `Termination request ${requestNo} was revoked by ${byName || 'the requester'}${reason ? `. Reason: ${reason}` : ''}. No further action is required.`, 'info', userId));
+    return NextResponse.json({ success: true, action: 'revoked', status: 'revoked' }, { headers });
+  }
   if (action === 'reject') {
     const reason = sanitizeMultiLineText(body.rejectionReason, 2000); if (!reason) return NextResponse.json({ error: 'Rejection reason is required.' }, { status: 400, headers });
     await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"='rejected',"rejectionReason"=$1,"approvedById"=$2,"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$3::jsonb WHERE "id"=$4 AND "status" IN ('pending','approved')`, reason, userId, JSON.stringify([{ action:'rejected', userId, at: now.toISOString(), reason }]), id);
@@ -293,6 +357,8 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     return NextResponse.json({ success:true, status:'rejected' }, { headers });
   }
   if (action === 'settlement') {
+    /* termination revoke flow — a revoked request has no final settlement to process */
+    if (String(row.status || '').toLowerCase() === 'revoked') return NextResponse.json({ error: 'This request is already revoked.' }, { status: 409, headers });
     const settlementStatus = String(body.settlementStatus || ''); const allowed = ['pending_payroll_review','pending_approval','approved','processing','processed','returned_for_correction']; if (!allowed.includes(settlementStatus)) return NextResponse.json({ error: 'Invalid settlement status' }, { status: 400, headers });
     await db.$executeRawUnsafe(`UPDATE "Termination" SET "settlementStatus"=$1,"settlementAmount"=$2,"settlementDeductions"=$3,"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$4::jsonb WHERE "id"=$5`, settlementStatus, body.settlementAmount ?? null, body.settlementDeductions ?? null, JSON.stringify([{ action:'settlement_'+settlementStatus, userId, at:now.toISOString() }]), id);
     try { await db.auditLog.create({ data:{ userId, action:'UPDATE_TERMINATION_SETTLEMENT', module:'employees', details:`Termination ${requestNo} settlement moved to ${settlementStatus}` } }); } catch {}

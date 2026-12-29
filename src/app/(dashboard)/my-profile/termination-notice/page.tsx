@@ -55,6 +55,8 @@ const STATUS_LABEL: Record<string, string> = {
   completed: 'Effective',
   rejected: 'Rejected',
   processing: 'Processing',
+  // termination revoke flow — the request was withdrawn before it took effect
+  revoked: 'Revoked',
 };
 
 function fmtDay(d: string | null | undefined): string {
@@ -98,12 +100,19 @@ export default function TerminationNoticePage() {
   const checklist = t ? asSteps(t.exitChecklist) : [];
   const doneCount = checklist.filter((c) => c.done).length;
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+  // termination: remove Last Working Day field + revoke flow — the request carries ONE date, so
+  // the notice shows it once (legacy rows with a distinct last working day keep both steps)
+  const sameDay = Boolean(t) && t!.lastWorkingDateText === t!.terminationDateText;
 
   const timeline = t ? [
     { t: 'Notice issued', s: 'Termination approved by the configured approvers', state: 'done' },
     ...(t.noticePeriodServed ? [{ t: 'Notice period', s: 'Served before the effective date', state: 'done' as const }] : []),
-    { t: `Last working day · ${t.lastWorkingDateText}`, s: 'Complete the exit clearance formalities', state: t.status === 'completed' ? ('done' as const) : ('cur' as const) },
-    { t: `Effective date · ${t.terminationDateText}`, s: 'Employment ends; final settlement follows', state: t.status === 'completed' ? ('done' as const) : undefined },
+    ...(sameDay
+      ? [{ t: `Termination date · ${t.terminationDateText}`, s: 'Last working day — complete the exit clearance formalities; employment ends and final settlement follows', state: t.status === 'completed' ? ('done' as const) : ('cur' as const) }]
+      : [
+          { t: `Last working day · ${t.lastWorkingDateText}`, s: 'Complete the exit clearance formalities', state: t.status === 'completed' ? ('done' as const) : ('cur' as const) },
+          { t: `Effective date · ${t.terminationDateText}`, s: 'Employment ends; final settlement follows', state: t.status === 'completed' ? ('done' as const) : undefined },
+        ]),
   ] : [];
 
   return (
@@ -128,8 +137,14 @@ export default function TerminationNoticePage() {
           >
             <div className="notice-calc">
               <div><span>Termination type: </span><b>{t.terminationType}</b></div>
-              <div><span>Effective date: </span><b>{t.terminationDateText}</b></div>
-              <div><span>Last working day: </span><b>{t.lastWorkingDateText}</b></div>
+              {sameDay ? (
+                <div><span>Termination date: </span><b>{t.terminationDateText}</b></div>
+              ) : (
+                <>
+                  <div><span>Effective date: </span><b>{t.terminationDateText}</b></div>
+                  <div><span>Last working day: </span><b>{t.lastWorkingDateText}</b></div>
+                </>
+              )}
               <div><span>Notice period served: </span><b>{t.noticePeriodServed ? 'Yes' : 'No'}</b></div>
               {t.employee.department ? <div><span>Department: </span><b>{t.employee.department}</b></div> : null}
             </div>

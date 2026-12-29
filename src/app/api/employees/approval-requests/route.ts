@@ -255,7 +255,8 @@ async function legacyHistory(db: any, tenantId: string): Promise<ApprovalRequest
       list.push(legacyRequest({
         id: `termination:${r.id}`, requestType: 'termination', refTable: 'termination', refId: String(r.id), tenantId,
         requesterUserId: r.submittedById ? String(r.submittedById) : null, requesterEmployeeId: r.employeeId,
-        status: mapStatus(r.status, ['pending'], ['approved', 'completed', 'processing'], ['rejected'], ['cancelled', 'withdrawn']),
+        // termination revoke flow — a revoked request is a closed (cancelled) request in Approval History, never "pending"
+        status: mapStatus(r.status, ['pending'], ['approved', 'completed', 'processing'], ['rejected'], ['cancelled', 'withdrawn', 'revoked']),
         createdAt: iso(r.createdAt) || undefined, updatedAt: iso(r.updatedAt) || undefined,
         meta: { legacy: true, label: name ? `${name}${r.empCode ? ` (${r.empCode})` : ''}` : 'Termination', detail: r.terminationType ? `${r.terminationType} · ${iso(r.terminationDate)?.slice(0, 10) || ''}` : '' },
         steps,

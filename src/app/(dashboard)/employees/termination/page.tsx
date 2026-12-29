@@ -9,6 +9,11 @@ import {
 import '../emp-styles.css';
 // HRMS_BUG_564 — clean termination types from the exit-reason master (Involuntary list)
 import { splitExitReasons, TERMINATION_TYPES } from '@/lib/exit-reasons';
+// termination: remove Last Working Day field + revoke flow — shared revocable rule, HR/admin
+// audience and the signed-in user (requester check) for the per-row Revoke button
+import { canRevokeTermination } from '@/lib/termination-revoke';
+import { canEditEmployeeRecords } from '@/lib/roleAccess';
+import { useAuthStore } from '@/store/authStore';
 
 /* ── BUG_487 — approval chain visibility types ── */
 interface TermApprovalEntry {
@@ -19,6 +24,9 @@ interface TermApprovalEntry {
   comments?: string | null;
   tier?: number;
   effective?: boolean;
+  /* termination revoke flow — { action:'revoked', by, byName, at, reason } */
+  by?: string;
+  byName?: string | null;
 }
 interface TermTier {
   approverType?: string;
@@ -47,6 +55,8 @@ interface TerminationRow {
   terminationDate?: string | null;
   lastWorkingDate?: string | null;
   status: string;
+  /* termination revoke flow — the requester (creator) of the row; may revoke while revocable */
+  submittedById?: string | null;
   rejectionReason?: string | null;
   settlementStatus?: string | null;
   clearanceStatus?: string | null;
@@ -124,6 +134,20 @@ function fmtDateTime(d: string | null | undefined): string {
   return dt.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+/** Badge tone for a raw termination status (pending → amber, decided → green / red, revoked → gray). */
+function statusTone(s: string | null | undefined): 'green' | 'amber' | 'red' | 'gray' {
+  const v = String(s || '').toLowerCase();
+  if (v === 'pending') return 'amber';
+  if (v === 'rejected') return 'red';
+  if (v === 'approved' || v === 'processing' || v === 'completed') return 'green';
+  return 'gray'; // revoked / unknown — closed, neutral
+}
+
+/** termination revoke flow — the latest 'revoked' history entry of a row (who / when / why). */
+function revokedEntryOf(row: TerminationRow): TermApprovalEntry | undefined {
+  return [...asEntries(row.approvalHistory)].reverse().find((h) => h.action === 'revoked');
+}
+
 /** BUG_487 — build the read-only approval chain steps for a termination row. */
 function chainTimelineItems(row: TerminationRow): Array<{ t: string; s: string; state?: string }> {
   const history = asEntries(row.approvalHistory);
@@ -134,7 +158,7 @@ function chainTimelineItems(row: TerminationRow): Array<{ t: string; s: string; 
 
   if (tiers.length > 0) {
     const tierApprovals = history.filter((h) => h.action === 'approved' && typeof h.tier === 'number');
-    const rejected = row.status === 'rejected';
+    const rejected = row.status === 'rejected' || row.status === 'revoked';
     for (let i = 0; i < tiers.length; i++) {
       const tier = tiers[i];
       const label = tier?.approverName || tier?.approverType || `Tier ${i + 1}`;
@@ -172,6 +196,15 @@ function chainTimelineItems(row: TerminationRow): Array<{ t: string; s: string; 
     const decided = history.find((h) => h.action === 'rejected');
     items.push({ t: 'Termination rejected', s: `${fmtDateTime(decided?.at)}${row.rejectionReason ? ` · ${row.rejectionReason}` : ''}`, state: 'done' });
   }
+  // termination revoke flow — the request was withdrawn before it took effect
+  if (row.status === 'revoked') {
+    const revoked = revokedEntryOf(row);
+    items.push({
+      t: 'Termination revoked',
+      s: `by ${revoked?.byName || revoked?.by || revoked?.userId || '—'} · ${fmtDateTime(revoked?.at)}${revoked?.reason ? ` · ${revoked.reason}` : ''}`,
+      state: 'done',
+    });
+  }
   if (row.status === 'approved' || row.status === 'completed') {
     const decided = history.filter((h) => h.action === 'approved').pop();
     items.push({ t: 'Final approval recorded', s: `by ${decided?.userId || '—'} · ${fmtDateTime(decided?.at)} · exit clearance checklist generated`, state: 'done' });
@@ -208,7 +241,9 @@ export default function TerminationPage() {
   // no prefilled default values.
   const [termType, setTermType] = useState('');
   const [termDate, setTermDate] = useState('');
-  const [lwd, setLwd] = useState('');
+  // termination: remove Last Working Day field + revoke flow — ONE date on the form; the API
+  // stores it as both terminationDate and lastWorkingDate so lists / letters / the exit sweep
+  // keep working. Revoke dialog state (optional reason) below.
   const [noticeServed, setNoticeServed] = useState(false);
   const [reasonCat, setReasonCat] = useState('');
   const [detailedReason, setDetailedReason] = useState('');
@@ -219,6 +254,12 @@ export default function TerminationPage() {
   // disabled until all four items are confirmed.
   const [checks, setChecks] = useState<boolean[]>([false, false, false, false]);
   const allChecks = checks.every(Boolean);
+  // termination revoke flow — dialog state + the signed-in user (requester / HR-admin rule)
+  const authUser = useAuthStore((s) => s.user);
+  const [revokeRow, setRevokeRow] = useState<TerminationRow | null>(null);
+  const [revokeReason, setRevokeReason] = useState('');
+  const [revoking, setRevoking] = useState(false);
+  const [showAllItems, setShowAllItems] = useState(false);
 
   // BUG_285 fix: validate evidence uploads — PDF/JPG/PNG only, ≤ 5 MB.
   const onEvidenceChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -326,7 +367,9 @@ export default function TerminationPage() {
           employeeId: selEmp.id,
           terminationType: termType,
           terminationDate: termDate,
-          lastWorkingDate: lwd || undefined,
+          // termination: remove Last Working Day field + revoke flow — no separate LWD on the
+          // form; the termination date IS the last working day (the API defaults it too)
+          lastWorkingDate: termDate,
           noticePeriodServed: noticeServed,
           reasonCategory: reasonCat,
           detailedReason: detailedReason,
@@ -344,7 +387,6 @@ export default function TerminationPage() {
         setSelEmpOpt('');
         setTermType('');
         setTermDate('');
-        setLwd('');
         setReasonCat('');
         setDetailedReason('');
         setChecks([false, false, false, false]);
@@ -358,6 +400,47 @@ export default function TerminationPage() {
       toast('Failed to submit: ' + (e instanceof Error ? e.message : 'error'), 'red');
     }
     setSubmitting(false);
+  };
+
+  /* ── termination revoke flow ──
+     Revoke is offered on a row while it is still revocable (pending at any level, or
+     approved / processing with a future termination date — the same rule as the API,
+     @/lib/termination-revoke) AND the signed-in user may revoke: HR / admin roles or the
+     requester who raised it. The server re-checks both and additionally allows the
+     employee's reporting manager. */
+  const mayRevokeRow = (row: TerminationRow): boolean => {
+    if (!canRevokeTermination(row)) return false;
+    if (canEditEmployeeRecords(authUser?.role)) return true;
+    return Boolean(row.submittedById && authUser?.id && String(row.submittedById) === String(authUser.id));
+  };
+
+  const openRevoke = (row: TerminationRow) => { setRevokeReason(''); setRevokeRow(row); };
+
+  const doRevoke = async () => {
+    const row = revokeRow;
+    if (!row) return;
+    setRevoking(true);
+    try {
+      const res = await fetch(apiUrl(`/api/employees/termination/${row.id}`), {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ action: 'revoke', reason: revokeReason.trim() || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        toast(String(data.error || 'Failed to revoke the termination'), 'red');
+      } else {
+        toast('Termination revoked');
+        setRevokeRow(null);
+        setRevokeReason('');
+        setChainRow((prev) => (prev && prev.id === row.id ? { ...prev, status: 'revoked' } : prev));
+        // the row leaves the pending queues and now shows as Revoked in the history list
+        loadItems();
+      }
+    } catch {
+      toast('Failed to revoke the termination', 'red');
+    }
+    setRevoking(false);
   };
 
   return (
@@ -420,8 +503,7 @@ export default function TerminationPage() {
                 <Icon name="down" size={14} />
               </div>
             </Field>
-            <Field label="Termination Date" req><Input type="date" value={termDate} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTermDate(e.target.value)} /></Field>
-            <Field label="Last Working Day" req><Input type="date" value={lwd} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setLwd(e.target.value)} /></Field>
+            <Field label="Termination Date" req hint="Employment ends on this date; it is also recorded as the last working day"><Input type="date" value={termDate} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTermDate(e.target.value)} /></Field>
             <Field label="Notice Period Served">
               <div className="sel">
                 <select className="inp" value={noticeServed ? 'Yes' : 'No'} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setNoticeServed(e.target.value === 'Yes')}>
@@ -509,13 +591,18 @@ export default function TerminationPage() {
               </div>
             ))}
           </Card>
-          <Card title="Recent Terminations" pad={false}>
+          <Card title="Recent Terminations" pad={false}
+            /* termination revoke flow — every request row carries its Revoke button; the list
+               collapses to the latest 5 unless the user expands it */
+            actions={items.length > 5 ? <Btn small variant="ghost" onClick={() => setShowAllItems((v) => !v)}>{showAllItems ? 'Show latest 5' : `Show all (${items.length})`}</Btn> : undefined}
+          >
             {loading ? (
               <div className="p4 center muted" style={{ padding: '20px', textAlign: 'center' }}>Loading…</div>
             ) : items.length === 0 ? (
               <div className="p4 center muted" style={{ padding: '20px', textAlign: 'center' }}>No termination records.</div>
             ) : (
-              items.slice(0, 5).map((it) => (
+              <div style={showAllItems ? { maxHeight: 420, overflowY: 'auto' } : undefined}>
+              {(showAllItems ? items : items.slice(0, 5)).map((it) => (
                 <div key={it.id} className="ev">
                   <span className="ic-sq"><Icon name="userX" size={14} /></span>
                   <div>
@@ -523,13 +610,18 @@ export default function TerminationPage() {
                     {/* BUG_310 — the readable TERM-nnn reference, never the raw id */}
                     <span>{it.requestNo || it.id} · {it.terminationType || 'Termination'} · {fmtDate(it.lastWorkingDate || it.terminationDate)}</span>
                   </div>
-                  {/* BUG_487 — approval chain viewer per record */}
+                  {/* termination revoke flow — grey ghost button while the row is still revocable
+                      and the signed-in user is the requester / HR-admin (server re-checks) */}
                   <div className="row g8" style={{ alignItems: 'center' }}>
-                    <Badge tone={it.status === 'Completed' || it.status === 'approved' ? 'green' : 'amber'}>{capStatus(it.status)}</Badge>
+                    <Badge tone={statusTone(it.status)}>{capStatus(it.status)}</Badge>
+                    {mayRevokeRow(it) && (
+                      <Btn small variant="ghost" icon="x" title="Revoke this termination request" aria-label={`Revoke termination ${it.requestNo || it.id}`} style={{ color: '#b91c1c' }} onClick={() => openRevoke(it)}>Revoke</Btn>
+                    )}
                     <Btn small variant="ghost" icon="list" onClick={() => setChainRow(it)}>Chain</Btn>
                   </div>
                 </div>
-              ))
+              ))}
+              </div>
             )}
           </Card>
         </div>
@@ -544,7 +636,15 @@ export default function TerminationPage() {
         title="Approval Chain"
         sub={chainRow ? `${chainRow.requestNo || chainRow.id} · ${chainRow.employeeName || 'Unknown'} · ${chainRow.employeeCode || ''}` : ''}
         w={620}
-        footer={<Btn variant="primary" onClick={() => setChainRow(null)}>Close</Btn>}
+        footer={
+          <div className="row g8">
+            {/* termination revoke flow — same rule as the list button; opens the reason dialog */}
+            {chainRow && mayRevokeRow(chainRow) && (
+              <Btn icon="x" style={{ color: '#b91c1c' }} onClick={() => { if (chainRow) openRevoke(chainRow); }}>Revoke termination</Btn>
+            )}
+            <Btn variant="primary" onClick={() => setChainRow(null)}>Close</Btn>
+          </div>
+        }
       >
         {chainRow && (
           <>
@@ -561,7 +661,14 @@ export default function TerminationPage() {
                 <Icon name="alert" size={14} />Rejection reason: {chainRow.rejectionReason}
               </div>
             )}
-            {(chainRow.exitChecklist || []).length > 0 && (
+            {chainRow.status === 'revoked' && (
+              <div className="warn" style={{ marginTop: 12 }}>
+                <Icon name="alert" size={14} />
+                Termination revoked{revokedEntryOf(chainRow)?.reason ? ` — reason: ${revokedEntryOf(chainRow)?.reason}` : ''}. No exit clearance or account actions will run for this request.
+              </div>
+            )}
+            {/* termination revoke flow — a revoked request has no live clearance steps to toggle */}
+            {chainRow.status !== 'revoked' && (chainRow.exitChecklist || []).length > 0 && (
               <Section title="Exit Clearance & Handover" sub="Generated on final approval — click a status to mark the step done">
                 {/* BUG_487 / BUG_542 — clearance status follows the steps */}
                 <div className="row g8" style={{ marginBottom: 8, alignItems: 'center' }}>
@@ -609,9 +716,38 @@ export default function TerminationPage() {
               </Section>
             )}
             <div className="muted xs" style={{ marginTop: 10 }}>
-              Approve / reject / settlement decisions are made in My Approvals by the configured approvers; clearance steps are updated here by their owners.
+              Approve / reject / settlement decisions are made in My Approvals by the configured approvers; the requester or HR can revoke a pending / not-yet-effective request here; clearance steps are updated by their owners.
             </div>
           </>
+        )}
+      </Modal>
+
+      {/* ── termination revoke flow — confirm dialog with an optional reason ── */}
+      <Modal
+        open={Boolean(revokeRow)}
+        onClose={() => { if (!revoking) { setRevokeRow(null); setRevokeReason(''); } }}
+        title="Revoke termination"
+        sub={revokeRow ? `${revokeRow.requestNo || revokeRow.id} · ${revokeRow.employeeName || 'Unknown'} · ${fmtDate(revokeRow.terminationDate)}` : ''}
+        w={520}
+        footer={
+          <div className="row g8">
+            <Btn disabled={revoking} onClick={() => { setRevokeRow(null); setRevokeReason(''); }}>Cancel</Btn>
+            <Btn icon="x" disabled={revoking} style={{ background: '#b91c1c', borderColor: '#b91c1c', color: '#fff' }} onClick={() => { void doRevoke(); }}>
+              {revoking ? 'Revoking…' : 'Revoke termination'}
+            </Btn>
+          </div>
+        }
+      >
+        {revokeRow && (
+          <div className="stack g10">
+            <div className="warn">
+              <Icon name="alert" size={14} />
+              This withdraws the termination request{revokeRow.status === 'pending' ? ' before any approval' : ' before its effective date'}. The record is kept as <b>Revoked</b>; the approvers and the employee are notified and no exit clearance or account actions will run.
+            </div>
+            <Field label="Reason (optional)" hint="Recorded in the approval history and shared with the approvers">
+              <Textarea rows={3} value={revokeReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRevokeReason(e.target.value)} placeholder="Why is this termination being revoked?" />
+            </Field>
+          </div>
         )}
       </Modal>
     </div>

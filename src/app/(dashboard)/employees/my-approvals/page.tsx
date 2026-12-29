@@ -236,7 +236,7 @@ export default function MyApprovalsPage() {
             type: 'Termination',
 // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the request now
 // waits at a later level → Completed tab as In Progress (no action buttons); 'upcoming' → Upcoming
-            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : r.status === 'completed' ? 'Approved' : 'Pending',
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : r.status === 'completed' ? 'Approved' : r.status === 'revoked' ? 'Revoked' : 'Pending',
             empName: r.employeeName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || '—',
             empId: r.employeeCode || r.employee?.employeeId || '—',
             empDesig: r.designation || '—',
@@ -246,8 +246,11 @@ export default function MyApprovalsPage() {
             raisedOn: fmtDate(r.createdAt || r.terminationDate),
             summary: [
               ['Type', r.terminationType || '—'],
-              ['Effective date', fmtDate(r.terminationDate)],
-              ['Last working day', fmtDate(r.lastWorkingDate || r.terminationDate)],
+              // termination: remove Last Working Day field + revoke flow — the request carries ONE
+              // date; show it once (legacy rows with a distinct last working day still show both)
+              ...(fmtDate(r.lastWorkingDate || r.terminationDate) === fmtDate(r.terminationDate)
+                ? [['Termination date', fmtDate(r.terminationDate)]]
+                : [['Effective date', fmtDate(r.terminationDate)], ['Last working day', fmtDate(r.lastWorkingDate)]]),
               ['Notice served', r.noticePeriodServed ? 'Yes' : 'No'],
               ['Attachment', r.attachmentName || '—'],
             ],
@@ -676,6 +679,13 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
           <div style={{ marginTop: 12, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#475569', display: 'flex', gap: 8, alignItems: 'center' }}>
             <Icon name="info" size={14} />
             <span><b>Decision recorded</b> — you already acted on this request; it now awaits approval from the next level.</span>
+          </div>
+        )}
+        {/* termination revoke flow — a revoked request is read-only: no Approve / Reject buttons */}
+        {r.status === 'Revoked' && (
+          <div style={{ marginTop: 12, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px', fontSize: 12, color: '#475569', display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Icon name="info" size={14} />
+            <span><b>Revoked</b> — the requester withdrew this termination before it took effect; no decision is required.</span>
           </div>
         )}
         {r.status === 'Pending' && r.bucket !== 'upcoming' && (

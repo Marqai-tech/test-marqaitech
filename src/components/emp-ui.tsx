@@ -185,6 +185,8 @@ const ST: Record<string, string> = { Active: 'green', Probation: 'amber', 'Notic
   superseded: 'gray',
   // HRMS_BUG_595 — a lifecycle request I already acted on still awaits a later level
   'In Progress': 'blue',
+  // termination revoke flow — a revoked termination / lifecycle request is a closed, neutral state
+  revoked: 'gray', Revoked: 'gray',
   ...LIFECYCLE_STATUS_TONES, ...SECTION_STATUS_TONES };
 export function Status({ s }: any) { return <Badge tone={ST[s] || 'gray'}>{s}</Badge>; }
 export function Btn({ variant = 'default', icon, children, small, ...p }: any) { return <button className={`btn btn-${variant} ${small ? 'btn-sm' : ''}`} {...p}>{icon && <Icon name={icon} size={small ? 13 : 15} />}{children}</button>; }

@@ -463,7 +463,9 @@ export async function GET(req: NextRequest) {
           LEFT JOIN "Designation" des ON des."id" = e."designationId"
           LEFT JOIN "User" su ON su."id" = r."submittedById"
           WHERE ${queueCondition('termination', `'pending'`)}
-             OR ${completedCondition(`'approved','rejected','completed','processing'`)}
+             /* termination revoke flow — a revoked row leaves the pending queue (status is no longer
+                'pending') but stays visible in the Completed tab for approvers who acted on it */
+             OR ${completedCondition(`'approved','rejected','completed','processing','revoked'`)}
           ORDER BY r."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
         const out: any[] = [];

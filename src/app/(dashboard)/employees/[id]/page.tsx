@@ -828,7 +828,11 @@ export default function EmployeeDetailPage() {
                 <div><dt>Separation type</dt><dd>{separation.typeLabel}{separation.terminationType ? ` — ${separation.terminationType}` : ''}</dd></div>
                 <div><dt>Request</dt><dd className="mono">{separation.requestNo || '—'} · {String(separation.requestStatus || '').replace(/_/g, ' ')}</dd></div>
                 <div><dt>Separation date</dt><dd>{fmtDate(separation.separationDate)}{separation.effective ? ' · effective' : ' · scheduled'}</dd></div>
-                <div><dt>Last working day</dt><dd>{fmtDate(separation.lastWorkingDate)}</dd></div>
+                {/* termination: remove Last Working Day field + revoke flow — terminations now carry ONE date, so the
+                    last working day row is shown only when a record has a distinct one (resignations / legacy rows) */}
+                {fmtDate(separation.lastWorkingDate) !== fmtDate(separation.separationDate) && (
+                  <div><dt>Last working day</dt><dd>{fmtDate(separation.lastWorkingDate)}</dd></div>
+                )}
                 <div><dt>Reason category</dt><dd>{separation.reasonCategory || '—'}</dd></div>
                 <div><dt>Approved on</dt><dd>{fmtDate(separation.approvedAt)}</dd></div>
                 <div style={{ gridColumn: '1 / -1' }}><dt>Reason</dt><dd>{separation.detailedReason || '—'}</dd></div>
