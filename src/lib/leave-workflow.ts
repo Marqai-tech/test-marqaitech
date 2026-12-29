@@ -20,6 +20,13 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { computeWorkingDays, getHolidaysInRange, getWeekendDays, leaveDaysConsumed } from '@/lib/working-days';
 import { syncAttendanceForLeave } from '@/lib/attendance-leave-sync';
+// HRMS_BUG_267 — one proxy resolver behind both proxy stores (ApprovalProxy +
+// LeaveProxyDelegation); the leave engine no longer ignores delegations created
+// on the Proxy Management page.
+import {
+  resolveLeaveProxyForApprover, substitutesAtSubmission, ensureLeaveRequestProxyColumns,
+  type ResolvedLeaveProxy,
+} from '@/lib/proxy-delegations';
 
 export interface WorkflowTier {
   tier: number;
@@ -168,144 +175,88 @@ export async function loadWorkflowConfig(
 }
 
 /**
- * BUG FIX (Proxy Management): Resolve an active proxy for a given approver.
- * Queries the LeaveProxyDelegation table for active delegations where:
- *   - approverId matches the original approver's Employee ID
- *   - isEnabled = true
- *   - startDate <= today <= endDate (or no dates set)
- *   - activationCondition is 'always' or 'on_leave' (with approver actually on leave)
- * Returns the proxy's userId, or null if no active proxy.
- */
-/**
  * Resolved proxy info — includes the proxy's userId plus all scope/limit
  * fields needed by canUserApproveCurrentTier() to enforce:
  *   - PM020: block self-approval (proxy is the leave requester)
  *   - PM021: enforce scope (leaveTypeIds, branchIds, departmentIds, maxLeaveDays)
  *   - PM025/PM028: enforce SLA + date-range expiry
  *   - PM030: check proxy account is still active
+ *   - HRMS_BUG_267: activation condition + permissions from either proxy store
  */
 interface ResolvedProxy {
   userId: string;
   proxyEmployeeId: string;
+  /** HRMS_BUG_267 — the configured approver the proxy acts for */
+  approverUserId: string;
   maxLeaveDays: number;       // 0 = unlimited
   leaveTypeIds: string[];     // empty = all leave types
   branchIds: string[];        // empty = all branches
   departmentIds: string[];    // empty = all departments
   slaHours: number;           // 0 = no SLA limit
   delegationId: string;
+  activationCondition: 'on_leave' | 'always' | 'sla_timeout';
+  permissions: { canApprove: boolean; canReject: boolean; canReturnForClarification: boolean };
 }
 
 /**
  * Resolve the active proxy for a given approver (by userId).
  * Returns the proxy's userId + full scope info, or null if no active proxy.
  *
- * Enforces:
- *   - PM015/PM030: proxy Employee.status must be 'active' (skip inactive proxies)
- *   - PM016: tenantId filter (if provided)
- *   - PM018/PM028: date-range enforcement (start ≤ today ≤ end)
- *   - PM022: isEnabled must be true
- *
- * Returns the FIRST matching active proxy (there should typically be only one
- * per approver at a time; if multiple exist, the first by startDate wins).
+ * HRMS_BUG_267 — resolution lives in @/lib/proxy-delegations and consults BOTH
+ * stores: LeaveProxyDelegation (leave API) and ApprovalProxy (the Proxy
+ * Management page). Enforces PM015/PM016/PM018/PM022/PM028/PM030 as before.
  */
 async function resolveProxyForApproverDetailed(
   db: PrismaClient,
   approverUserId: string,
   tenantId?: string,
 ): Promise<ResolvedProxy | null> {
-  try {
-    // Resolve the approver's Employee ID from their User ID
-    const approverEmp = await db.employee.findFirst({
-      where: { userId: approverUserId },
-      select: { id: true },
-    }).catch(() => null);
-    if (!approverEmp) return null;
-
-    const today = new Date().toISOString().slice(0, 10);
-
-    // Query LeaveProxyDelegation for active proxy assignments — fetch ALL
-    // scope fields so the caller can enforce PM021 (scope) and maxLeaveDays.
-    // Include tenantId in the WHERE clause for PM016 (cross-tenant block).
-    const proxyRows: any[] = await db.$queryRawUnsafe(
-      `SELECT id, "proxyId", "activationCondition", "isEnabled", "startDate", "endDate",
-              "maxLeaveDays", "leaveTypeIds", "branchIds", "departmentIds", "slaHours"
-       FROM "LeaveProxyDelegation"
-       WHERE "approverId" = $1 AND "isEnabled" = true
-       ${tenantId ? `AND "tenantId" = $2` : ''}
-       ORDER BY "startDate" ASC
-       LIMIT 1`,
-      ...(tenantId ? [approverEmp.id, tenantId] : [approverEmp.id]),
-    ).catch(() => []);
-
-    if (!proxyRows || proxyRows.length === 0) return null;
-
-    const row = proxyRows[0];
-
-    // Check date range (PM018/PM028)
-    const start = row.startDate ? String(row.startDate).slice(0, 10) : null;
-    const end = row.endDate ? String(row.endDate).slice(0, 10) : null;
-    if (start && today < start) return null; // Before activation — not active yet
-    if (end && today > end) return null;     // After expiry — inactive
-
-    // Check activation condition
-    const cond = (row.activationCondition || 'always').toLowerCase();
-    if (cond === 'on_leave') {
-      // Only active if the original approver is currently on approved leave
-      const onLeaveRows: any[] = await db.$queryRawUnsafe(
-        `SELECT 1 FROM "LeaveRequest" lr
-         JOIN "Employee" e ON e.id = lr."employeeId"
-         WHERE e.id = $1 AND lr.status = 'approved'
-           AND lr."startDate" <= CURRENT_DATE AND lr."endDate" >= CURRENT_DATE
-         LIMIT 1`,
-        approverEmp.id,
-      ).catch(() => []);
-      if (onLeaveRows.length === 0) return null; // Approver not on leave
-    }
-    // 'sla_timeout' and 'always' → proxy is active immediately
-
-    // Resolve proxy's userId from their Employee ID
-    // PM015/PM030: check the proxy employee is still active
-    const proxyEmp = await db.employee.findUnique({
-      where: { id: row.proxyId },
-      select: { userId: true, status: true },
-    }).catch(() => null);
-    if (!proxyEmp?.userId) return null;
-    // PM015/PM030: skip if the proxy's employee record is inactive/deleted
-    if (proxyEmp.status && proxyEmp.status !== 'active' && proxyEmp.status !== 'on_leave') {
-      return null;
-    }
-
-    // Parse JSON array fields safely
-    const parseJsonArr = (v: any): string[] => {
-      try { const a = typeof v === 'string' ? JSON.parse(v) : v; return Array.isArray(a) ? a.map(String) : []; } catch { return []; }
-    };
-
-    return {
-      userId: proxyEmp.userId,
-      proxyEmployeeId: row.proxyId,
-      maxLeaveDays: Number(row.maxLeaveDays) || 0,
-      leaveTypeIds: parseJsonArr(row.leaveTypeIds),
-      branchIds: parseJsonArr(row.branchIds),
-      departmentIds: parseJsonArr(row.departmentIds),
-      slaHours: Number(row.slaHours) || 0,
-      delegationId: String(row.id),
-    };
-  } catch {
-    return null;
-  }
+  const r: ResolvedLeaveProxy | null = await resolveLeaveProxyForApprover(db as unknown as Record<string, unknown>, approverUserId, tenantId);
+  if (!r) return null;
+  return {
+    userId: r.userId,
+    proxyEmployeeId: r.proxyEmployeeId,
+    approverUserId: r.approverUserId,
+    maxLeaveDays: r.maxLeaveDays,
+    leaveTypeIds: r.leaveTypeIds,
+    branchIds: r.branchIds,
+    departmentIds: r.departmentIds,
+    slaHours: r.slaHours,
+    delegationId: r.delegationId,
+    activationCondition: r.activationCondition,
+    permissions: {
+      canApprove: r.permissions.canApprove !== false,
+      canReject: r.permissions.canReject !== false,
+      canReturnForClarification: r.permissions.canReturnForClarification !== false,
+    },
+  };
 }
 
 /**
- * Backward-compatible wrapper: returns just the proxy's userId (or null).
- * Kept for callers that only need the userId (resolveApproverForTier).
+ * Proxy that receives NEW requests for the approver right away ("Always during
+ * this period", or "When approver is on leave" while the approver is away).
+ * "After SLA of N hours" keeps new requests with the approver — they move to
+ * the proxy later (applyLeaveProxyEscalation / the Awaiting action panel).
  */
 async function resolveProxyForApprover(
   db: PrismaClient,
   approverUserId: string,
   tenantId?: string,
-): Promise<string | null> {
+): Promise<ResolvedProxy | null> {
   const proxy = await resolveProxyForApproverDetailed(db, approverUserId, tenantId);
-  return proxy?.userId ?? null;
+  return substitutesAtSubmission(proxy as unknown as ResolvedLeaveProxy | null) ? proxy : null;
+}
+
+/** Result of resolving a tier's approver: the acting user plus the proxy
+ *  substitution when the configured approver is covered by a delegation. */
+export interface ResolvedTierApprover { userId: string | null; proxy: ResolvedProxy | null }
+
+/** HRMS_BUG_267 — a freshly resolved approver covered by an active delegation
+ *  ("Always during this period" / "When approver is on leave") is replaced by
+ *  the proxy; the request is stamped so decisions read "on behalf of". */
+async function withProxySubstitution(db: PrismaClient, originalUserId: string, tenantId: string): Promise<{ userId: string; proxy: ResolvedProxy | null }> {
+  const proxy = await resolveProxyForApprover(db, originalUserId, tenantId);
+  return proxy ? { userId: proxy.userId, proxy } : { userId: originalUserId, proxy: null };
 }
 
 /**
@@ -318,6 +269,17 @@ export async function resolveApproverForTier(
   tenantId: string,
   tier: WorkflowTier,
 ): Promise<string | null> {
+  return (await resolveApproverForTierEx(db, employeeId, tenantId, tier)).userId;
+}
+
+async function resolveApproverForTierEx(
+  db: PrismaClient,
+  employeeId: string,
+  tenantId: string,
+  tier: WorkflowTier,
+): Promise<ResolvedTierApprover> {
+  const NONE: ResolvedTierApprover = { userId: null, proxy: null };
+  let lastProxy: ResolvedProxy | null = null;
   try {
     // Fetch the employee with department + reporting manager
     const emp = await db.employee.findUnique({
@@ -330,7 +292,7 @@ export async function resolveApproverForTier(
         department: { select: { id: true, headId: true } },
       },
     });
-    if (!emp) return null;
+    if (!emp) return NONE;
 
     // ─── Primary resolver: approverId ───
     // The approval-workflows UI always stores the picked employee's ID in
@@ -348,11 +310,7 @@ export async function resolveApproverForTier(
         if (targetEmp?.userId) {
           // BUG FIX (Proxy Management): Check if this approver has an active
           // proxy delegation. If so, route to the proxy instead.
-          const proxyUserId = await resolveProxyForApprover(db, targetEmp.userId, tenantId);
-          if (proxyUserId) {
-            return proxyUserId;
-          }
-          return targetEmp.userId;
+          return withProxySubstitution(db, targetEmp.userId, tenantId);
         }
       } catch { /* fall through */ }
 
@@ -362,7 +320,7 @@ export async function resolveApproverForTier(
           where: { id: tier.approverId },
           select: { id: true },
         });
-        if (targetUser) return tier.approverId;
+        if (targetUser) return { userId: tier.approverId, proxy: null };
       } catch { /* fall through to role-based resolution */ }
     }
 
@@ -384,8 +342,9 @@ export async function resolveApproverForTier(
         });
         if (mgr?.userId) {
           // BUG FIX (Proxy): Check for proxy delegation on the reporting manager
-          const proxyUserId = await resolveProxyForApprover(db, mgr.userId, tenantId);
-          resolved = proxyUserId || mgr.userId;
+          const sub = await withProxySubstitution(db, mgr.userId, tenantId);
+          resolved = sub.userId;
+          lastProxy = sub.proxy;
         }
         break;
       }
@@ -398,8 +357,9 @@ export async function resolveApproverForTier(
         });
         if (head?.userId) {
           // BUG FIX (Proxy): Check for proxy delegation on the department head
-          const proxyUserId = await resolveProxyForApprover(db, head.userId, tenantId);
-          resolved = proxyUserId || head.userId;
+          const sub = await withProxySubstitution(db, head.userId, tenantId);
+          resolved = sub.userId;
+          lastProxy = sub.proxy;
         }
         break;
       }
@@ -411,8 +371,9 @@ export async function resolveApproverForTier(
         });
         if (admin?.id) {
           // BUG FIX (Proxy): Check for proxy delegation on the admin
-          const proxyUserId = await resolveProxyForApprover(db, admin.id, tenantId);
-          resolved = proxyUserId || admin.id;
+          const sub = await withProxySubstitution(db, admin.id, tenantId);
+          resolved = sub.userId;
+          lastProxy = sub.proxy;
         }
         break;
       }
@@ -423,8 +384,9 @@ export async function resolveApproverForTier(
         });
         if (admin?.id) {
           // BUG FIX (Proxy): Check for proxy delegation on the tenant admin
-          const proxyUserId = await resolveProxyForApprover(db, admin.id, tenantId);
-          resolved = proxyUserId || admin.id;
+          const sub = await withProxySubstitution(db, admin.id, tenantId);
+          resolved = sub.userId;
+          lastProxy = sub.proxy;
         }
         break;
       }
@@ -478,7 +440,7 @@ export async function resolveApproverForTier(
       }
     }
 
-    if (resolved) return resolved;
+    if (resolved) return { userId: resolved, proxy: lastProxy };
 
     // ─── DEF-04 (High): Last-resort fallbacks when ALL resolution paths fail ───
     // approverId was null/invalid AND the role-based switch above couldn't
@@ -499,14 +461,14 @@ export async function resolveApproverForTier(
           select: { userId: true, status: true },
         });
         if (mgr?.userId) {
-          const proxyUserId = await resolveProxyForApprover(db, mgr.userId, tenantId);
-          const finalId = proxyUserId || mgr.userId;
+          const sub = await withProxySubstitution(db, mgr.userId, tenantId);
+          const finalId = sub.userId;
           if (finalId) {
             console.warn(
               `[LeaveWorkflow] DEF-04 fallback: tier ${tier.tier} (${tier.approverType}) ` +
               `resolved to reporting manager ${finalId} for employee ${employeeId}`,
             );
-            return finalId;
+            return { userId: finalId, proxy: sub.proxy };
           }
         }
       } catch { /* non-fatal — try next fallback */ }
@@ -527,14 +489,14 @@ export async function resolveApproverForTier(
           `[LeaveWorkflow] DEF-04 fallback: tier ${tier.tier} (${tier.approverType}) ` +
           `resolved to first active admin ${admin.id} for employee ${employeeId}`,
         );
-        return admin.id;
+        return { userId: admin.id, proxy: null };
       }
     } catch { /* non-fatal */ }
 
-    return null;
+    return NONE;
   } catch (err) {
     console.error('[LeaveWorkflow] resolveApproverForTier failed:', err);
-    return null;
+    return NONE;
   }
 }
 
@@ -545,6 +507,14 @@ export async function resolveApproverForTier(
  *
  * Returns the resolved currentApproverId (or null if no workflow was set up).
  */
+export interface LeaveWorkflowInitResult {
+  currentApproverId: string | null;
+  firstTier: number;
+  /** HRMS_BUG_267 — the configured approver the first level was routed FROM (set when a proxy acts on their behalf). */
+  proxyForApproverId?: string | null;
+  proxyDelegationId?: string | null;
+}
+
 export async function initializeLeaveWorkflow(
   db: PrismaClient,
   leaveRequestId: string,
@@ -553,7 +523,7 @@ export async function initializeLeaveWorkflow(
   config: WorkflowConfig,
   configId: string | null,
   leaveTypeName?: string,
-): Promise<{ currentApproverId: string | null; firstTier: number }> {
+): Promise<LeaveWorkflowInitResult> {
   // Snapshot the config so historical requests retain their original chain
   const configSnapshot = JSON.stringify({ config, configId, initializedAt: new Date().toISOString() });
 
@@ -567,17 +537,29 @@ export async function initializeLeaveWorkflow(
     return { currentApproverId: null, firstTier: 0 };
   }
 
+  await ensureLeaveRequestProxyColumns(db as unknown as Record<string, unknown>).catch(() => {});
   const firstTier = config.tiers[0];
-  const firstApproverId = await resolveApproverForTier(db, employeeId, tenantId, firstTier);
+  // HRMS_BUG_267 — the first level may be routed straight to a proxy (approver
+  // on leave / "always during this period"); remember whose behalf they act on.
+  const firstResolved = await resolveApproverForTierEx(db, employeeId, tenantId, firstTier);
+  const firstApproverId = firstResolved.userId;
+  const proxyFor = firstResolved.proxy?.approverUserId || null;
 
   // Set the workflow stage to tier 1
   const stage = `tier_${firstTier.tier}_review`;
   await db.$executeRawUnsafe(
-    `UPDATE "LeaveRequest" SET "workflowStage" = $1, "currentApproverId" = $2, "workflowConfigSnapshot" = $3, "updatedAt" = NOW() WHERE "id" = $4`,
+    `UPDATE "LeaveRequest" SET "workflowStage" = $1, "currentApproverId" = $2, "workflowConfigSnapshot" = $3, "updatedAt" = NOW(),
+            "currentApproverAssignedAt" = NOW(), "proxyForApproverId" = $5, "proxyDelegationId" = $6,
+            "proxyRoutedAt" = CASE WHEN $5::text IS NULL THEN "proxyRoutedAt" ELSE NOW() END,
+            "proxyRouteReason" = CASE WHEN $5::text IS NULL THEN "proxyRouteReason" ELSE $7::text END
+      WHERE "id" = $4`,
     stage,
     firstApproverId,
     configSnapshot,
     leaveRequestId,
+    proxyFor,
+    firstResolved.proxy?.delegationId || null,
+    firstResolved.proxy ? `routed to proxy at submission — ${firstResolved.proxy.activationCondition === 'on_leave' ? 'approver on leave' : 'delegation active for the whole period'}` : null,
   ).catch(async (err: Error) => {
     // If the columns don't exist (tenant DB not synced), try ALTER + retry
     console.warn('[LeaveWorkflow] workflowStage update failed, trying schema sync:', err.message);
@@ -654,7 +636,7 @@ export async function initializeLeaveWorkflow(
     }
   }
 
-  return { currentApproverId: firstApproverId, firstTier: firstTier.tier };
+  return { currentApproverId: firstApproverId, firstTier: firstTier.tier, proxyForApproverId: proxyFor, proxyDelegationId: firstResolved.proxy?.delegationId || null };
 }
 
 /**
@@ -665,6 +647,15 @@ export async function initializeLeaveWorkflow(
  *   - { finalized: true } if the request is now fully approved
  *   - { finalized: false, nextApproverId, nextTier } if advanced to next tier
  */
+export interface LeaveWorkflowAdvanceResult {
+  finalized: boolean;
+  nextApproverId: string | null;
+  nextTier: number | null;
+  /** HRMS_BUG_267 — set when the NEXT level was routed to a proxy acting for this approver. */
+  proxyForApproverId?: string | null;
+  proxyDelegationId?: string | null;
+}
+
 export async function advanceLeaveWorkflow(
   db: PrismaClient,
   leaveRequestId: string,
@@ -673,7 +664,7 @@ export async function advanceLeaveWorkflow(
   approvedByUserId: string,
   comments: string,
   leaveTypeName?: string,
-): Promise<{ finalized: boolean; nextApproverId: string | null; nextTier: number | null }> {
+): Promise<LeaveWorkflowAdvanceResult> {
   // Load the workflow config snapshot from the leave request
   let config: WorkflowConfig | null = null;
   try {
@@ -708,16 +699,31 @@ export async function advanceLeaveWorkflow(
     }
   } catch { /* ignore */ }
 
+  // HRMS_BUG_267 — when a proxy decides, the step records WHOSE behalf they
+  // acted on (proxyForApproverId was stamped when the level was routed).
+  await ensureLeaveRequestProxyColumns(db as unknown as Record<string, unknown>).catch(() => {});
+  let proxyForApproverId: string | null = null;
+  try {
+    const pf = await db.$queryRawUnsafe(
+      `SELECT "proxyForApproverId" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`, leaveRequestId,
+    ) as Array<{ proxyForApproverId?: string | null }>;
+    proxyForApproverId = pf?.[0]?.proxyForApproverId ? String(pf[0].proxyForApproverId) : null;
+  } catch { /* column not present yet */ }
+  const actedAsProxy = !!proxyForApproverId && proxyForApproverId !== approvedByUserId;
+
   // Mark the current tier's approval step as 'approve'
   try {
     await db.$executeRawUnsafe(
       `UPDATE "LeaveApprovalStep"
-         SET "action" = 'approve', "actionByUserId" = $1, "comments" = $2, "actionAt" = NOW()
+         SET "action" = 'approve', "actionByUserId" = $1, "comments" = $2, "actionAt" = NOW(),
+             "viaProxy" = $5, "onBehalfOfUserId" = CASE WHEN $5 THEN $6::text ELSE "onBehalfOfUserId" END
        WHERE "leaveRequestId" = $3 AND "tier" = $4 AND "action" IS NULL`,
       approvedByUserId,
       comments || null,
       leaveRequestId,
       currentTierNum,
+      actedAsProxy,
+      proxyForApproverId,
     );
   } catch (e) {
     console.error('[LeaveWorkflow] Failed to update approval step:', e);
@@ -800,8 +806,10 @@ export async function advanceLeaveWorkflow(
     return { finalized: true, nextApproverId: null, nextTier: null };
   }
 
-  // Resolve the next approver
-  const nextApproverId = await resolveApproverForTier(db, employeeId, tenantId, nextTier);
+  // Resolve the next approver (HRMS_BUG_267 — may be a proxy acting for the configured approver)
+  const nextResolved = await resolveApproverForTierEx(db, employeeId, tenantId, nextTier);
+  const nextApproverId = nextResolved.userId;
+  const nextProxyFor = nextResolved.proxy?.approverUserId || null;
   const nextStage = `tier_${nextTier.tier}_review`;
 
   // ─── PM029: Alert HR when no next approver can be resolved ───
@@ -842,26 +850,35 @@ export async function advanceLeaveWorkflow(
     `UPDATE "LeaveRequest"
        SET "workflowStage" = $1,
            "currentApproverId" = $2,
+           "currentApproverAssignedAt" = NOW(),
+           "proxyForApproverId" = $4,
+           "proxyDelegationId" = $5,
+           "proxyRoutedAt" = CASE WHEN $4::text IS NULL THEN "proxyRoutedAt" ELSE NOW() END,
+           "proxyRouteReason" = CASE WHEN $4::text IS NULL THEN "proxyRouteReason" ELSE $6::text END,
            "updatedAt" = NOW()
      WHERE "id" = $3`,
     nextStage,
     nextApproverId,
     leaveRequestId,
+    nextProxyFor,
+    nextResolved.proxy?.delegationId || null,
+    nextResolved.proxy ? `routed to proxy — ${nextResolved.proxy.activationCondition === 'on_leave' ? 'approver on leave' : 'delegation active for the whole period'}` : null,
   ).catch(() => null);
 
   // Update the approval step for the next tier with the resolved approver
   try {
     await db.$executeRawUnsafe(
       `UPDATE "LeaveApprovalStep"
-         SET "approverUserId" = $1
+         SET "approverUserId" = $1, "onBehalfOfUserId" = $4, "viaProxy" = CASE WHEN $4::text IS NULL THEN "viaProxy" ELSE true END
        WHERE "leaveRequestId" = $2 AND "tier" = $3`,
       nextApproverId,
       leaveRequestId,
       nextTier.tier,
+      nextProxyFor,
     );
   } catch { /* non-critical */ }
 
-  return { finalized: false, nextApproverId, nextTier: nextTier.tier };
+  return { finalized: false, nextApproverId, nextTier: nextTier.tier, proxyForApproverId: nextProxyFor, proxyDelegationId: nextResolved.proxy?.delegationId || null };
 }
 
 /**
@@ -889,16 +906,28 @@ export async function rejectLeaveWorkflow(
     }
   } catch { /* ignore */ }
 
-  // Mark the current tier's step as 'reject'
+  // Mark the current tier's step as 'reject' (HRMS_BUG_267 — a proxy's rejection is recorded on behalf of the approver)
+  await ensureLeaveRequestProxyColumns(db as unknown as Record<string, unknown>).catch(() => {});
+  let proxyForApproverId: string | null = null;
+  try {
+    const pf = await db.$queryRawUnsafe(
+      `SELECT "proxyForApproverId" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`, leaveRequestId,
+    ) as Array<{ proxyForApproverId?: string | null }>;
+    proxyForApproverId = pf?.[0]?.proxyForApproverId ? String(pf[0].proxyForApproverId) : null;
+  } catch { /* column not present yet */ }
+  const actedAsProxy = !!proxyForApproverId && proxyForApproverId !== rejectedByUserId;
   try {
     await db.$executeRawUnsafe(
       `UPDATE "LeaveApprovalStep"
-         SET "action" = 'reject', "actionByUserId" = $1, "comments" = $2, "actionAt" = NOW()
+         SET "action" = 'reject', "actionByUserId" = $1, "comments" = $2, "actionAt" = NOW(),
+             "viaProxy" = $5, "onBehalfOfUserId" = CASE WHEN $5 THEN $6::text ELSE "onBehalfOfUserId" END
        WHERE "leaveRequestId" = $3 AND "tier" = $4 AND "action" IS NULL`,
       rejectedByUserId,
       comments || null,
       leaveRequestId,
       currentTierNum,
+      actedAsProxy,
+      proxyForApproverId,
     );
   } catch (e) {
     console.error('[LeaveWorkflow] Failed to update rejection step:', e);
@@ -963,6 +992,16 @@ export async function canUserApproveCurrentTier(
     if (currentApproverId) {
       const proxyInfo = await resolveProxyForApproverDetailed(db, currentApproverId, tenantId);
       if (proxyInfo && proxyInfo.userId === userId) {
+        // HRMS_BUG_267/271 — "After SLA of N hours": the request stays with the
+        // approver until the SLA elapses; only then may the proxy act on it.
+        if (proxyInfo.activationCondition === 'sla_timeout') {
+          const slaRows0: any[] = await db.$queryRawUnsafe(
+            `SELECT "createdAt", "currentApproverAssignedAt" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`, leaveRequestId,
+          ).catch(() => []);
+          const a0 = slaRows0[0]?.currentapproverassignedat || slaRows0[0]?.currentApproverAssignedAt || slaRows0[0]?.createdat || slaRows0[0]?.createdAt;
+          const elapsed0 = a0 ? (Date.now() - new Date(a0).getTime()) / 3600000 : 0;
+          if (elapsed0 < Math.max(1, proxyInfo.slaHours || 24)) return false; // SLA not reached — the approver still owns the request
+        }
         // PM020: Block self-approval — proxy cannot approve their own leave
         const employeeId = rows[0].employeeid || rows[0].employeeId;
         if (employeeId) {
@@ -1016,8 +1055,10 @@ export async function canUserApproveCurrentTier(
           }
         }
 
-        // PM025: Enforce SLA expiry (if slaHours > 0)
-        if (proxyInfo.slaHours > 0) {
+        // PM025: Enforce SLA expiry (if slaHours > 0) — the proxy's authority window
+        // for "always" / "on leave" delegations. Not applied to "After SLA of N hours",
+        // where slaHours is the time the approver gets before the hand-over.
+        if (proxyInfo.slaHours > 0 && proxyInfo.activationCondition !== 'sla_timeout') {
           const slaRows: any[] = await db.$queryRawUnsafe(
             `SELECT "createdAt", "currentApproverAssignedAt" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`,
             leaveRequestId,
@@ -1097,6 +1138,32 @@ export async function canUserApproveCurrentTier(
 }
 
 /**
+ * HRMS_BUG_268 — the delegation a user relies on when acting on a leave
+ * request (null when they are the regular approver). The PATCH route uses it
+ * to enforce the delegation's permissions per action (approve / reject / send
+ * back for clarification).
+ */
+export async function actingProxyDelegation(
+  db: PrismaClient,
+  leaveRequestId: string,
+  userId: string,
+  tenantId: string,
+): Promise<{ delegationId: string; approverUserId: string; permissions: ResolvedProxy['permissions']; activationCondition: ResolvedProxy['activationCondition'] } | null> {
+  try {
+    const rows = await db.$queryRawUnsafe(
+      `SELECT "currentApproverId", "proxyForApproverId" FROM "LeaveRequest" WHERE "id" = $1 LIMIT 1`, leaveRequestId,
+    ) as any[];
+    const r = rows?.[0];
+    if (!r) return null;
+    const principal = r.proxyforapproverid || r.proxyForApproverId || (r.currentapproverid || r.currentApproverId);
+    if (!principal || String(principal) === userId) return null;
+    const proxy = await resolveProxyForApproverDetailed(db, String(principal), tenantId);
+    if (!proxy || proxy.userId !== userId) return null;
+    return { delegationId: proxy.delegationId, approverUserId: String(principal), permissions: proxy.permissions, activationCondition: proxy.activationCondition };
+  } catch { return null; }
+}
+
+/**
  * Get the full approval history for a leave request.
  * Returns the LeaveApprovalStep rows ordered by tier.
  */
@@ -1105,12 +1172,15 @@ export async function getApprovalHistory(
   leaveRequestId: string,
 ): Promise<any[]> {
   try {
+    // HRMS_BUG_267 — the on-behalf approver name joins the history ("decided by X on behalf of Y")
     const rows = await db.$queryRawUnsafe(
-      `SELECT las.*, u."name" AS "actionByName", u."email" AS "actionByEmail"
+      `SELECT las.*, u."name" AS "actionByName", u."email" AS "actionByEmail",
+              ob."name" AS "onBehalfOfName", ob."email" AS "onBehalfOfEmail"
        FROM "LeaveApprovalStep" las
        LEFT JOIN "User" u ON u."id" = las."actionByUserId"
+       LEFT JOIN "User" ob ON ob."id" = las."onBehalfOfUserId"
        WHERE las."leaveRequestId" = $1
-       ORDER BY las."tier" ASC`,
+       ORDER BY las."tier" ASC, las."createdAt" ASC`,
       leaveRequestId,
     ) as any[];
     return rows || [];

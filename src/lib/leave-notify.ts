@@ -26,6 +26,8 @@ export async function dispatchLeaveEvent(
   request?: Request | null,
   recipientUserIds?: (string | null | undefined)[] | null,
   extraVars?: Record<string, string | number | null | undefined>,
+  /** HRMS_BUG_267/268 — deep link override (defaults to the Leave page); the proxy notification opens the "On behalf of others" list. */
+  link?: string,
 ): Promise<void> {
   try {
     const employee = leaveRequest.employee || {};
@@ -82,7 +84,7 @@ export async function dispatchLeaveEvent(
         Comment: comments ? `Approver comments: ${comments}` : '',
         ...extraVars,
       },
-      entity: { type: 'leave_request', id: leaveRequest.id, link: '/leave' },
+      entity: { type: 'leave_request', id: leaveRequest.id, link: link || '/leave' },
       origin,
     });
   } catch (e) {

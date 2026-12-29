@@ -29,6 +29,9 @@ interface ApprovalStep {
   action: string;
   actionByName?: string | null;
   actionByEmail?: string | null;
+  /** HRMS_BUG_267 — decision made by a proxy: whose behalf they acted on. */
+  onBehalfOfName?: string | null;
+  viaProxy?: boolean;
   comments?: string | null;
   actionAt?: string | null;
   createdAt?: string | null;
@@ -361,15 +364,18 @@ export default function LeaveRequestTracker({
               {approvalSteps.map((s) => (
                 <li key={s.id} className="text-xs flex items-start gap-2 text-thb-text-secondary">
                   <span className={`mt-0.5 inline-block w-1.5 h-1.5 rounded-full ${
-                    s.action === 'approved' ? 'bg-emerald-500'
-                    : s.action === 'rejected' ? 'bg-red-500'
+                    s.action === 'approved' || s.action === 'approve' ? 'bg-emerald-500'
+                    : s.action === 'rejected' || s.action === 'reject' ? 'bg-red-500'
+                    : s.action === 'routed' ? 'bg-sky-500'
                     : s.action === 'pending' || !s.actionAt ? 'bg-amber-500'
                     : 'bg-slate-300'
                   }`} />
                   <span>
-                    <span className="font-medium text-thb-text-primary">{s.tierLabel || `Tier ${s.tier}`}</span>
-                    {s.approverTypeLabel ? ` · ${s.approverTypeLabel}` : ''}
+                    <span className="font-medium text-thb-text-primary">{s.action === 'routed' ? 'Hand-over' : s.tierLabel || `Tier ${s.tier}`}</span>
+                    {s.approverTypeLabel && s.action !== 'routed' ? ` · ${s.approverTypeLabel}` : ''}
                     {s.actionByName ? ` · ${s.actionByName}` : ''}
+                    {/* HRMS_BUG_267 — proxy decisions read "on behalf of <approver>" */}
+                    {s.onBehalfOfName ? ` (on behalf of ${s.onBehalfOfName})` : ''}
                     {s.actionAt ? ` · ${formatDateCompact(s.actionAt)}` : (s.action === 'pending' || !s.actionAt ? ' · pending' : '')}
                     {s.comments ? ` · “${s.comments}”` : ''}
                   </span>

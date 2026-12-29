@@ -19,6 +19,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
+// HRMS_BUG_267 — delegations created on the Proxy Management page (ApprovalProxy)
+// are mirrored into the leave store so this status reflects every delegation.
+import { applyLeaveProxyEscalation, backfillProxyMirrors, dateOnlyStr, employeeAvailability, ON_BEHALF_LINK } from '@/lib/proxy-delegations';
 
 function corsHeaders() {
   return {
@@ -82,6 +85,13 @@ export async function GET(req: NextRequest) {
 
     const today = new Date().toISOString().slice(0, 10);
 
+    // HRMS_BUG_267 — both proxy stores feed this status; "After SLA of N hours"
+    // delegations move stuck requests to the proxy on this read.
+    try {
+      await backfillProxyMirrors(db, String(auth.tenantId || ''));
+      await applyLeaveProxyEscalation(db, String(auth.tenantId || ''));
+    } catch { /* non-fatal */ }
+
     // Fetch all proxy delegations where this user is the proxy
     let delegations: any[] = [];
     try {
@@ -117,9 +127,11 @@ export async function GET(req: NextRequest) {
     const activeDelegations: any[] = [];
 
     for (const d of delegations) {
-      // Check date range
-      const start = d.startDate ? String(d.startDate).slice(0, 10) : null;
-      const end = d.endDate ? String(d.endDate).slice(0, 10) : null;
+      // Check date range — HRMS_BUG_267: DATE cells arrive as Date objects, so
+      // String(date).slice(0,10) produced "Sat Nov 28" and every delegation was
+      // skipped as "before activation". Parse the calendar day explicitly.
+      const start = dateOnlyStr(d.startDate);
+      const end = dateOnlyStr(d.endDate);
       if (start && today < start) continue; // Before activation
       if (end && today > end) continue;     // After expiry
 
@@ -136,19 +148,12 @@ export async function GET(req: NextRequest) {
         isActive = true;
         activationReason = 'Always active (proxy delegation is enabled)';
       } else if (cond === 'on_leave') {
-        // Check if the original approver is on approved leave today
+        // Check if the original approver is on approved leave today (or marked on_leave in HRMS)
         try {
-          const onLeaveRows: any[] = await db.$queryRawUnsafe(
-            `SELECT 1 FROM "LeaveRequest" lr
-             JOIN "Employee" e ON e.id = lr."employeeId"
-             WHERE e.id = $1 AND lr.status = 'approved'
-               AND lr."startDate" <= CURRENT_DATE AND lr."endDate" >= CURRENT_DATE
-             LIMIT 1`,
-            d.approverId,
-          );
-          if (onLeaveRows.length > 0) {
+          const avail = await employeeAvailability(db, d.approverId);
+          if (avail.unavailable) {
             isActive = true;
-            activationReason = 'Original approver is on approved leave today';
+            activationReason = 'Original approver is on leave today';
           }
         } catch {}
       } else if (cond === 'sla_timeout') {
@@ -224,6 +229,8 @@ export async function GET(req: NextRequest) {
         : 'No active proxy delegations (approver not on leave / SLA not exceeded)',
       delegations: activeDelegations,
       proxyEmployeeId: myEmp.id,
+      // HRMS_BUG_268 — where the proxy decides: My Approvals → "On behalf of others"
+      onBehalfLink: ON_BEHALF_LINK,
     }, { headers: corsHeaders() });
   } catch (error: any) {
     console.error('[my-proxy-status] Error:', error);
