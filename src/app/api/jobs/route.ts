@@ -330,11 +330,16 @@ export async function PUT(req: NextRequest) {
       updateData.postedDate = new Date();
     }
     // Phase 15 fix: Record filledAt timestamp when job is marked 'filled'
+    // BUG-REC-007 close-out (2026-12-29): filledAt is a runtime-added column
+    // NOT in the Prisma schema — putting it in the update data threw
+    // PrismaClientValidationError, so marking a job FILLED returned 500 and
+    // the linked requisition could never reach the 'filled' state (which is
+    // what un-blocks a replacement requisition). Write it via raw SQL instead.
     if (updateData.status === 'filled') {
       try {
         await db.$executeRawUnsafe(`ALTER TABLE "JobPosting" ADD COLUMN IF NOT EXISTS "filledAt" TIMESTAMP(3)`);
-      } catch {}
-      (updateData as any).filledAt = new Date();
+        await db.$executeRawUnsafe(`UPDATE "JobPosting" SET "filledAt" = NOW() WHERE "id" = $1`, id);
+      } catch { /* non-fatal — filledAt is best-effort metadata */ }
     }
     delete updateData.companyId;
     delete updateData.department;
