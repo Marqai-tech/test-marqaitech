@@ -737,7 +737,6 @@ function ExitSurveySection({ survey }: { survey: { answers?: Record<string, stri
   );
 }
 
-function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
 function ApprovalDetail({ item, busy, onApprove, onReject, onSendBack }: any) {
   const [mode, setMode] = useState<string | null>(null);
   const [comments, setComments] = useState('');
