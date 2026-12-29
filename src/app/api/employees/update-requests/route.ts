@@ -46,8 +46,9 @@ export async function GET(req: NextRequest) {
     if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status, headers: corsHeaders() });
 
     // BUG_414 — 'hrhead' can see the inbox too (canEditEmployeeRecords
-    // includes it; the scope check forgot it).
-    const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(auth.role);
+    // includes it; the scope check forgot it). BUG_444 — one role rule for the
+    // list and the PATCH actions (same helper).
+    const isAdmin = canEditEmployeeRecords(auth.role);
 
     // BUG_447 — direct HR/admin edits are recorded in the Audit Log, NOT as
     // employee update requests. Older rows created by
@@ -57,6 +58,9 @@ export async function GET(req: NextRequest) {
     // three-valued logic), which emptied the employee's list ("No update
     // requests") although requests existed — NULL reasons must stay visible.
     const NOT_ADMIN_EDIT = { OR: [{ reason: null }, { reason: { not: { startsWith: 'Admin edit via' } } }] };
+    // BUG_443/444 — the requester can never act on their own request (PATCH
+    // answers 403), so review queues never list it as something to decide.
+    const NOT_OWN = { OR: [{ requestedById: null }, { requestedById: { not: auth.userId } }] };
 
     let where: Record<string, unknown> = {};
     // Optional client-side filters (edit-log page dropdowns)
@@ -70,9 +74,13 @@ export async function GET(req: NextRequest) {
         take: 200,
       }) || [];
       const ids = [...new Set(pendingSteps.map((s: { updateRequestId: string }) => s.updateRequestId))];
-      where = { id: { in: ids }, status: 'pending', ...NOT_ADMIN_EDIT };
-    } else if (scope === 'all' && isAdmin) {
-      // All requests (admin) — apply optional status/category filters
+      where = { id: { in: ids }, status: 'pending', ...NOT_ADMIN_EDIT, ...NOT_OWN };
+    } else if (scope === 'all') {
+      // All requests — reviewers only. BUG_444 — a non-reviewer role asking for
+      // 'all' used to fall through to the 'mine' branch, so a manager opening
+      // the review queue silently saw their OWN requests labelled as the queue.
+      if (!isAdmin) return NextResponse.json({ error: 'Only HR / admin roles can list every update request' }, { status: 403, headers: corsHeaders() });
+      // (admin) — apply optional status/category filters
       where = { ...NOT_ADMIN_EDIT };
       if (statusFilter) where.status = statusFilter;
       if (categoryFilter) where.category = categoryFilter;

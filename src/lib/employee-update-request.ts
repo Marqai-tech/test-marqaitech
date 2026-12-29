@@ -611,11 +611,13 @@ const FALLBACK_ROLES = ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin
  * Resolve a fallback approver when a tier's own resolution comes up empty
  * (reporting manager without a login, empty HR role set, etc.). Returns the
  * first active admin userId, preferring HR admins.
+ * BUG_443/444 — `excludeUserId` is the requester: they can never approve their
+ * own request (PATCH answers 403), so they must not be assigned as approver.
  */
-async function fallbackApproverUserId(db: Record<string, any>): Promise<string | null> {
+async function fallbackApproverUserId(db: Record<string, any>, excludeUserId?: string | null): Promise<string | null> {
   try {
     const admins = await db.user.findMany({
-      where: { role: { in: FALLBACK_ROLES }, status: 'active' },
+      where: { role: { in: FALLBACK_ROLES }, status: 'active', ...(excludeUserId ? { id: { not: excludeUserId } } : {}) },
       select: { id: true, role: true },
       take: 50,
     });
@@ -867,7 +869,8 @@ export async function applyEmployeeFieldChange(
     let approverUserId: string | null = null;
     try {
       const resolved = await resolveTierApprovers(db, step, employeeId);
-      approverUserId = resolved.userIds[0] || null;
+      // BUG_443/444 — never assign the requester as an approver of their own request
+      approverUserId = resolved.userIds.find((id) => !!id && id !== auth.userId) || null;
     } catch { approverUserId = null; }
     if (!approverUserId && step.approverType === 'reporting_manager') {
       // legacy fallback: resolve RM directly
@@ -875,11 +878,11 @@ export async function applyEmployeeFieldChange(
         const mgr = await db.employee.findUnique({ where: { id: employeeId }, select: { reportingManagerId: true } });
         if (mgr?.reportingManagerId) {
           const mgrUser = await db.employee.findUnique({ where: { id: mgr.reportingManagerId }, select: { userId: true } });
-          approverUserId = mgrUser?.userId || null;
+          approverUserId = mgrUser?.userId && mgrUser.userId !== auth.userId ? mgrUser.userId : null;
         }
       } catch { approverUserId = null; }
     }
-    if (!approverUserId) approverUserId = await fallbackApproverUserId(db);
+    if (!approverUserId) approverUserId = await fallbackApproverUserId(db, auth.userId);
     await (db as any).employeeUpdateApprovalStep.create({
       data: {
         updateRequestId: updateRequest.id,
@@ -1474,18 +1477,19 @@ export async function submitProfileSectionChange(
     let approverUserId: string | null = null;
     try {
       const resolved = await resolveTierApprovers(db, step, employeeId);
-      approverUserId = resolved.userIds[0] || null;
+      // BUG_443/444 — never assign the requester as an approver of their own request
+      approverUserId = resolved.userIds.find((id) => !!id && id !== auth.userId) || null;
     } catch { approverUserId = null; }
     if (!approverUserId && step.approverType === 'reporting_manager') {
       try {
         const mgr = await db.employee.findUnique({ where: { id: employeeId }, select: { reportingManagerId: true } });
         if (mgr?.reportingManagerId) {
           const mgrUser = await db.employee.findUnique({ where: { id: mgr.reportingManagerId }, select: { userId: true } });
-          approverUserId = mgrUser?.userId || null;
+          approverUserId = mgrUser?.userId && mgrUser.userId !== auth.userId ? mgrUser.userId : null;
         }
       } catch { approverUserId = null; }
     }
-    if (!approverUserId) approverUserId = await fallbackApproverUserId(db);
+    if (!approverUserId) approverUserId = await fallbackApproverUserId(db, auth.userId);
     await (db as any).employeeUpdateApprovalStep.create({
       data: {
         updateRequestId: updateRequest.id,

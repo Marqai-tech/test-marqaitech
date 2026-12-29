@@ -51,7 +51,10 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders() });
 }
 
-const NOT_ADMIN_EDIT = { reason: { not: { startsWith: 'Admin edit via' } } };
+// BUG_407 — SQL three-valued logic: a plain `NOT LIKE` drops every row whose
+// reason is NULL, so requests raised without a reason never reached this
+// inbox. NULL reasons stay visible (same rule as GET /api/employees/update-requests).
+const NOT_ADMIN_EDIT = { OR: [{ reason: null }, { reason: { not: { startsWith: 'Admin edit via' } } }] };
 
 type HistoryEntry = { action?: string; userId?: string; actorId?: string; by?: string };
 
@@ -276,9 +279,14 @@ export async function GET(req: NextRequest) {
     // ─── Profile Update requests (approval steps bound at creation) ─────────
     try {
       let requests: any[] = [];
+      // BUG_443/444 — the requester can never act on their own request (PATCH
+      // answers 403 "You cannot approve or reject your own request"), so it is
+      // never listed as an approval waiting for them — they manage it (Withdraw)
+      // from their own request list instead.
+      const NOT_OWN = { OR: [{ requestedById: null }, { requestedById: { not: me } }] };
       if (scopes.override) {
         requests = await db.employeeUpdateRequest.findMany({
-          where: { ...NOT_ADMIN_EDIT },
+          where: { ...NOT_ADMIN_EDIT, ...NOT_OWN },
           include: {
             employee: { select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, department: { select: { name: true } } } },
             approvalSteps: { orderBy: { tier: 'asc' } },
@@ -299,7 +307,7 @@ export async function GET(req: NextRequest) {
           approvalSteps: { orderBy: { tier: 'asc' } as const },
         };
         const [pendingRows, decidedRows] = await Promise.all([
-          pendingIds.length ? db.employeeUpdateRequest.findMany({ where: { id: { in: pendingIds }, status: 'pending', ...NOT_ADMIN_EDIT }, include, orderBy: { createdAt: 'desc' }, take: 100 }) : Promise.resolve([]),
+          pendingIds.length ? db.employeeUpdateRequest.findMany({ where: { id: { in: pendingIds }, status: 'pending', ...NOT_ADMIN_EDIT, ...NOT_OWN }, include, orderBy: { createdAt: 'desc' }, take: 100 }) : Promise.resolve([]),
           decidedIds.length ? db.employeeUpdateRequest.findMany({ where: { id: { in: decidedIds }, status: { not: 'pending' }, ...NOT_ADMIN_EDIT }, include, orderBy: { createdAt: 'desc' }, take: 50 }) : Promise.resolve([]),
         ]);
         requests = [...(pendingRows as any[]), ...(decidedRows as any[])]
