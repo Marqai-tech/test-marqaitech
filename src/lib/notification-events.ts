@@ -1517,6 +1517,19 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         sms: '3Boxes HRMS: Resignation acknowledged — LWD {{LWD}}.',
       },
       {
+        // HRMS_BUG_583 / HRMS_BUG_568 — the employee-facing termination notice
+        eventKey: 'exit.termination_notice',
+        name: 'Termination Notice (to Employee)',
+        description: 'Formal termination notice sent to the employee when the termination is approved: type, effective / last working date, reason, clearance steps, final settlement and HR contact.',
+        defaultChannels: ['in_app', 'email'],
+        recipients: 'Terminated employee',
+        placeholders: [...STD, 'Request_No', 'Employee_Name', 'Termination_Type', 'Effective_Date', 'Last_Working_Date', 'Reason', 'Clearance_Steps', 'Final_Settlement', 'HR_Contact', 'Notice_Url'],
+        subject: 'Termination notice — {{Request_No}} (effective {{Effective_Date}})',
+        body: 'Hi {{Recipient_Name}},\n\nThis is the formal termination notice for your employment (reference {{Request_No}}).\nType: {{Termination_Type}}\nEffective date: {{Effective_Date}}\nLast working day: {{Last_Working_Date}}\nReason: {{Reason}}\n\nExit clearance: {{Clearance_Steps}}\nFinal settlement: {{Final_Settlement}}\nHR contact: {{HR_Contact}}\n\nOpen the full notice (clearance steps, settlement status and HR contact) here: {{Notice_Url}}\nKindly complete the exit clearance formalities before your last working day.\n\n— {{Company_Name}} People Team',
+        slack: 'Termination notice *{{Request_No}}* — {{Employee_Name}}, effective {{Effective_Date}}.',
+        sms: '3Boxes HRMS: Termination notice {{Request_No}} — effective {{Effective_Date}}. Contact HR for details.',
+      },
+      {
         eventKey: 'exit.clearance.task',
         name: 'Clearance Task Assigned (IT/Finance/Admin)',
         description: 'Parallel clearance requests: revoke access, collect hardware, clear dues.',
