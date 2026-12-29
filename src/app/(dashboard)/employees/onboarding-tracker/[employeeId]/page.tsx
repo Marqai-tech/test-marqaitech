@@ -134,6 +134,9 @@ function localFieldLabel(k: string): string {
  */
 const SKIP_FIELD_KEYS = new Set(['confirmAccountNumber', 'photoPreview']);
 
+/** HRMS_BUG_559 — the one wording for an empty section / empty list / missing entry. */
+const NOT_PROVIDED = <span className="muted xs">Not provided</span>;
+
 /** True when a value carries nothing worth printing (BUG_427 — blanks omitted). */
 function isBlank(v: unknown): boolean {
   if (v == null) return true;
@@ -301,13 +304,17 @@ const LIST_SINGULAR: Record<string, string> = {
  *     numbered groups — never a bare list of labels
  *   • echo keys (confirm account number, photo preview blob) skipped
  * `empty` is rendered when nothing of substance is left.
+ *
+ * HRMS_BUG_559 — list keys (contacts / dependents / employers / education) are
+ * always shown: an EMPTY list reads "Not provided" instead of disappearing, so
+ * HR can tell "no dependants" from "section not opened".
  */
 function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
   if (data == null || data === '' || typeof data !== 'object' || isBlank(data)) return empty;
   if (Array.isArray(data)) return renderList('Item', data, empty);
 
   const entries = (Object.entries(data as Record<string, unknown>) as Entry[])
-    .filter(([k, v]) => !SKIP_FIELD_KEYS.has(k) && !isBlank(v));
+    .filter(([k, v]) => !SKIP_FIELD_KEYS.has(k) && (!isBlank(v) || Array.isArray(v)));
   if (entries.length === 0) return empty;
 
   // BUG_427 — group the perm*/curr* address fields under sub-headings.
@@ -341,14 +348,17 @@ function renderSectionFields(data: unknown, empty: ReactNode): ReactNode {
   if (rest.length > 0) {
     const cells: ReactNode[] = [];
     for (const [k, v] of rest) {
-      if (Array.isArray(v) && v.length > 0 && v.every((item) => item && typeof item === 'object')) {
-        cells.push(
-          <div key={k} style={{ gridColumn: '1 / -1' }}>
-            <div className="muted xs strong" style={{ marginBottom: 6 }}>{localFieldLabel(k)}</div>
-            {renderList(LIST_SINGULAR[k] || 'Entry', v, <span className="muted xs">None provided</span>)}
-          </div>,
-        );
-        continue;
+      if (Array.isArray(v)) {
+        const isObjectList = v.length > 0 && v.every((item) => item && typeof item === 'object');
+        if (isObjectList || v.length === 0) {
+          cells.push(
+            <div key={k} style={{ gridColumn: '1 / -1' }}>
+              <div className="muted xs strong" style={{ marginBottom: 6 }}>{localFieldLabel(k)}</div>
+              {isObjectList ? renderList(LIST_SINGULAR[k] || 'Entry', v, NOT_PROVIDED) : NOT_PROVIDED}
+            </div>,
+          );
+          continue;
+        }
       }
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         cells.push(
@@ -1405,6 +1415,10 @@ function OnboardDetail({ joiner, banner, setBanner, onRefresh, go }: OnboardDeta
                 s.data &&
                 typeof s.data === 'object' &&
                 !isBlank(s.data);
+              // HRMS_BUG_559 — View Details opens for every section the joiner
+              // touched (not only non-blank data): an empty section reads
+              // "Not provided" so HR sees every submitted field, blanks included.
+              const showDetails = !!hasData || status !== 'not_started';
               const canVerify = [
                 'submitted',
                 'under_review',
@@ -1450,7 +1464,7 @@ function OnboardDetail({ joiner, banner, setBanner, onRefresh, go }: OnboardDeta
                       <Badge tone={SECTION_TONES[status]}>
                         {SECTION_LABELS[status]}
                       </Badge>
-                      {hasData && (
+                      {showDetails && (
                         <Btn
                           small
                           variant="ghost"
@@ -1509,13 +1523,14 @@ function OnboardDetail({ joiner, banner, setBanner, onRefresh, go }: OnboardDeta
                     </div>
                   )}
 
-                  {/* Submitted data (expandable) — BUG_427/470 readable layout */}
-                  {expanded && hasData && (
+                  {/* Submitted data (expandable) — BUG_427/470 readable layout;
+                      HRMS_BUG_559 — every submitted field with a readable label, "Not provided" when empty */}
+                  {expanded && showDetails && (
                     <div className="ot-secbody">
                       <div className="muted xs strong" style={{ marginBottom: 8 }}>
                         Submitted data
                       </div>
-                      {renderSectionFields(s.data, <span className="muted xs">No fields filled</span>)}
+                      {renderSectionFields(s.data, NOT_PROVIDED)}
                     </div>
                   )}
 
