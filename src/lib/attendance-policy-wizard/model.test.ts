@@ -368,6 +368,21 @@ test("step 3 validation: grace ranges and the 09:21 rule (unchanged)", () => {
   assert.ok(validateStep("grace-late", d).errors.lateMarkWindowMinutes);
 });
 
+/* ─── BUG-007: grace period message states the allowed range ─── */
+test("BUG-007: grace period must be a whole number between 0 and 120 minutes", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [2.5, -1, 9999]) {
+    d.graceLate.gracePeriodMinutes = bad;
+    assert.match(
+      validateStep("grace-late", d).errors.gracePeriodMinutes ?? "",
+      /whole number between 0 and 120 minutes/,
+      `grace ${bad} must be rejected with the allowed-range message`,
+    );
+  }
+  d.graceLate.gracePeriodMinutes = 5;
+  assert.equal(validateStep("grace-late", d).ok, true);
+});
+
 test("step 3 validation: early login/out buffers must be 0-240 minutes (change 3)", () => {
   const d = createDefaultPolicyDraft();
   d.early.earlyLoginBufferMinutes = -5;

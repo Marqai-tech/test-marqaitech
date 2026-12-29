@@ -602,7 +602,10 @@ export default function AttendancePolicyRulesPage() {
   }
 
   /* ───────────────────────── WIZARD MODE ───────────────────────── */
-  const errorsShown = showErrors ? stepErrors.errors : {};
+  /* BUG-007: on the grace-late step the Next button is disabled while the
+   * step is invalid, so errors would never show if gated on showErrors —
+   * show them live there so the message under each field states the reason. */
+  const errorsShown = showErrors || stepKey === 'grace-late' ? stepErrors.errors : {};
   return (
     <div className="space-y-6">
       {/* header + back */}

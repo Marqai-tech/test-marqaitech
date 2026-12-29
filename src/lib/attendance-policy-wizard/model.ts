@@ -390,8 +390,14 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "grace-late") {
     const g = d.graceLate;
-    if (intFail(g.gracePeriodMinutes) || g.gracePeriodMinutes < 0 || g.gracePeriodMinutes > 120) {
-      fail("gracePeriodMinutes", "Grace period must be between 0 and 120 minutes");
+    /* BUG-007: whole-number ranges — the message states the allowed range */
+    if (
+      intFail(g.gracePeriodMinutes) ||
+      !Number.isInteger(g.gracePeriodMinutes) ||
+      g.gracePeriodMinutes < 0 ||
+      g.gracePeriodMinutes > 120
+    ) {
+      fail("gracePeriodMinutes", "Grace period must be a whole number between 0 and 120 minutes");
     }
     if (intFail(g.lateMarkWindowMinutes) || g.lateMarkWindowMinutes < 1 || g.lateMarkWindowMinutes > 240) {
       fail("lateMarkWindowMinutes", "Late mark window must be between 1 and 240 minutes");
