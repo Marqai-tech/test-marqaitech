@@ -410,8 +410,14 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     ) {
       fail("lateMarkWindowMinutes", "Late mark window must be greater than Grace period");
     }
-    if (intFail(g.allowedLateCount) || g.allowedLateCount < 0 || g.allowedLateCount > 31) {
-      fail("allowedLateCount", "Allowed late count must be between 0 and 31");
+    /* BUG-010: whole-number count with a clear message for wrong values */
+    if (
+      intFail(g.allowedLateCount) ||
+      !Number.isInteger(g.allowedLateCount) ||
+      g.allowedLateCount < 0 ||
+      g.allowedLateCount > 31
+    ) {
+      fail("allowedLateCount", "Allowed late count must be a whole number between 0 and 31");
     }
     if (
       intFail(g.halfDayIfLateBeyondMinutes) ||

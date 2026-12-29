@@ -421,6 +421,27 @@ test("BUG-009 + BUG-008: windows above the grace period stay accepted", () => {
   assert.equal(validateStep("grace-late", d).ok, true, JSON.stringify(validateStep("grace-late", d).errors));
 });
 
+/* ─── BUG-010: allowed late count — whole numbers with a clear message ─── */
+test("BUG-010: allowed late count accepts whole numbers and rejects the rest with a message", () => {
+  const d = createDefaultPolicyDraft();
+  for (const good of [0, 4, 31]) {
+    d.graceLate.allowedLateCount = good;
+    assert.equal(
+      validateStep("grace-late", d).errors.allowedLateCount,
+      undefined,
+      `${good} lates per month is a valid whole number`,
+    );
+  }
+  for (const bad of [2.5, 0.5, -1, 45]) {
+    d.graceLate.allowedLateCount = bad;
+    assert.match(
+      validateStep("grace-late", d).errors.allowedLateCount ?? "",
+      /whole number between 0 and 31/,
+      `allowed late count ${bad} must be rejected with a clear message`,
+    );
+  }
+});
+
 test("step 3 validation: early login/out buffers must be 0-240 minutes (change 3)", () => {
   const d = createDefaultPolicyDraft();
   d.early.earlyLoginBufferMinutes = -5;
