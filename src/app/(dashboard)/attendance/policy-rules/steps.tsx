@@ -247,7 +247,14 @@ export function StepApplicability(p: StepProps) {
           <FieldLabelToggle
             label="Grade"
             checked={draft.scope.gradeRequired}
-            onChange={() => set('scope.gradeRequired', !draft.scope.gradeRequired)}
+            onChange={() => {
+              const next = !draft.scope.gradeRequired;
+              set('scope.gradeRequired', next);
+              /* BUG-004: turning OFF clears the selection back to the
+               * "All grades" wildcard so the stale grade is not shown,
+               * applied on Review, or saved. */
+              if (!next) set('scope.gradeCategory', 'All grades');
+            }}
           />
           <SelectInput
             value={draft.scope.gradeCategory}
