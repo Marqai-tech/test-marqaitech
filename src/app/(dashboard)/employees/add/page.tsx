@@ -131,7 +131,9 @@ const INIT: FormState = {
   canteenFree: 'Yes', afternoonRate: '', eveningRate: '', wcCategory: '',
   // Payroll Currency — value prefers the master's ISO code ('INR'), falling
   // back to the display name.
-  salaryCalc: true, currency: 'INR', payMode: 'Bank Transfer',
+  salaryCalc: true, currency: 'INR',
+  // HRMS_BUG_293 — Payment Mode removed from the form (change request); the
+  // API defaults it to Bank Transfer and the joiner adds bank details in ESS.
   pfOn: true, esiOn: false, esiNumber: '', ggci: '', edli: '', gmc: '', gpa: '',
   role: '', login: true, invite: 'now', inviteDate: '', dueDays: '7 days before joining',
   // BUG_505 — typed only when Settings → Login Credentials → Initial password is
@@ -158,7 +160,7 @@ function essPlan(f: FormState) {
   const overseas = f.branch && f.branch.toLowerCase().includes('dubai');
   return [
     ['Personal', 'Required'], ['Address', 'Required'],
-    ['Bank', f.payMode && f.payMode !== 'Bank Transfer' ? 'N/A' : 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
+    ['Bank', 'Required'], ['Emergency', 'Required'], ['Health', 'Required'],
     ['Family', 'Required'], ['Nominees', consultant ? 'N/A' : 'Required'],
     ['Statutory', consultant ? 'Optional' : 'Required'],
     ['Overseas', overseas ? 'Required' : 'Optional'],
@@ -276,12 +278,15 @@ export default function AddEmployeePage() {
   // The old hook derived "managers" from the first page (100 rows) of the
   // employee list and only from management designees, so the dropdown could come
   // up empty — its placeholder was then offered as a selectable option and counted
-  // as "filled". The list now comes from a dedicated read endpoint (every current
-  // employee, "Name · EMP-001" labels the POST resolves by code) and the field is
-  // validated as empty until a REAL manager is picked.
+  // as "filled". The list now comes from a dedicated read endpoint (manager-level
+  // employees only since HRMS_BUG_290, "Name · EMP-001" labels the POST resolves by
+  // code) and the field is validated as empty until a REAL manager is picked.
   type ManagerOption = { id: string; employeeId: string; label: string; name: string; department?: string; designation?: string };
   const [managerOptions, setManagerOptions] = useState<ManagerOption[]>([]);
   const [managersLoaded, setManagersLoaded] = useState(false);
+  // HRMS_BUG_290 — true when the tenant has no manager-level employee yet and the
+  // API fell back to all active employees (first-hire case).
+  const [managersFallback, setManagersFallback] = useState(false);
   // Bumped after a successful save so a freshly created joiner shows up as a
   // candidate for the next "Save & Add Another".
   const [managerRefreshKey, setManagerRefreshKey] = useState(0);
@@ -289,7 +294,7 @@ export default function AddEmployeePage() {
     let cancelled = false;
     fetch(apiUrl('/api/employees/settings-config?managers=1'), { headers: getAuthHeaders() })
       .then(r => r.json())
-      .then(d => { if (!cancelled) setManagerOptions(Array.isArray(d?.managers) ? d.managers : []); })
+      .then(d => { if (!cancelled) { setManagerOptions(Array.isArray(d?.managers) ? d.managers : []); setManagersFallback(!!d?.fallback); } })
       .catch(() => { if (!cancelled) setManagerOptions([]); })
       .finally(() => { if (!cancelled) setManagersLoaded(true); });
     return () => { cancelled = true; };
@@ -975,7 +980,11 @@ export default function AddEmployeePage() {
       // BUG_499 — no fabricated company email: the official email is the
       // optional Company Email ID when provided, else the personal email
       // (which is mandatory and server-unique-checked).
-      const officialEmail = String(f.companyEmail || '').trim() || String(f.email || '').trim();
+      // HRMS_BUG_291 — the personal email is no longer sent in the official
+      // `email` field (the API fell back to it and ran the company-domain
+      // rule on gmail/yahoo addresses). Only a real Company Email ID goes
+      // there; the API fills the official column from the personal email.
+      const officialEmail = String(f.companyEmail || '').trim();
       // BUG-01 fix: Resolve department/designation/branch IDs from the selected names
       // so the API gets UUIDs directly instead of relying on name resolution.
       const deptObj = deptObjs.find(d => d.name === f.dept);
@@ -1071,7 +1080,7 @@ export default function AddEmployeePage() {
         // Payroll
         salaryCalculate: f.salaryCalc,
         payrollCurrency: f.currency,
-        paymentMode: f.payMode,
+        // HRMS_BUG_293 — paymentMode is no longer sent (API default: Bank Transfer).
         pfApplicable: f.pfOn,
         esiApplicable: f.esiOn,
         // Bug sheet issue 8 — ESI Number: digits only, max 17 digits.
@@ -1437,19 +1446,19 @@ export default function AddEmployeePage() {
                   </div>
                 )}
               </Field>
-              {/* BUG_465 — Reporting Manager is mandatory: every current employee
-                  is a candidate (dedicated read endpoint, no page limit). The
-                  placeholder is NEVER a selectable value, so the mandatory
-                  counter and the Create button both require a real pick — an
-                  empty field shows the inline error and the POST API rejects it. */}
-              <Field label="Reporting Manager" req span={3} hint={managersLoaded && !mgrOptions.length ? 'No employees yet — create the manager first, then this joiner' : `${mgrOptions.length} employee${mgrOptions.length === 1 ? '' : 's'} to report to · required`}>
+              {/* BUG_465 — Reporting Manager is mandatory. HRMS_BUG_290 — the picker
+                  lists only manager-level employees (dedicated read endpoint, no page
+                  limit); the placeholder is NEVER a selectable value, so the mandatory
+                  counter and the Create button both require a real pick — an empty
+                  field shows the inline error and the POST API rejects it. */}
+              <Field label="Reporting Manager" req span={3} hint={managersLoaded && !mgrOptions.length ? 'No employees yet — create the manager first, then this joiner' : managersFallback ? `No manager-level employee yet — showing all ${mgrOptions.length} active employee${mgrOptions.length === 1 ? '' : 's'} so the first manager can be assigned` : `${mgrOptions.length} manager-level employee${mgrOptions.length === 1 ? '' : 's'} to report to · required`}>
                 <DD
                   value={mgrValue}
                   onChange={set('mgr')}
                   options={mgrOptions}
                   disabled={!mgrOptions.length}
                   err={bad('mgr') || (!!tried && !mgrValue)}
-                  placeholder={managersLoaded ? (mgrOptions.length ? 'Search or select manager' : 'No employees to report to') : 'Loading employees…'}
+                  placeholder={managersLoaded ? (mgrOptions.length ? 'Search or select manager' : 'No managers to report to') : 'Loading managers…'}
                 />
                 <Err show={bad('mgr') || (!!tried && !mgrValue)}>Reporting Manager is required — the joiner must report to an employee</Err>
               </Field>
@@ -1622,7 +1631,9 @@ export default function AddEmployeePage() {
                   <Icon name="down" size={14} />
                 </div>
               </Field>
-              <Field label="Payment Mode" hint={f.payMode === 'Bank Transfer' ? 'Employee adds bank details in ESS' : 'Bank section hidden in ESS'}><DD value={f.payMode} onChange={set('payMode')} options={['Bank Transfer', 'Cash', 'Cheque']} disabled={!f.salaryCalc} /></Field>
+              {/* HRMS_BUG_293 — Payment Mode field removed (change request): the
+                  API defaults to Bank Transfer; bank details are collected in ESS. */}
+              <div />
               <div />
               <TglF label="PF Applicable" value={f.pfOn} onChange={set('pfOn')} on="Yes" disabled={f.type === 'Consultant'} hint={f.type === 'Consultant' ? 'Not for consultants' : ''} />
               {/* BUG_554 — PF Number is issued from the PLANT's PF sub code (Company

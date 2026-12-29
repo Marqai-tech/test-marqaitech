@@ -137,6 +137,12 @@ const ESS_ALLOWED_API_RULES: EssApiRule[] = [
   // /api/notifications/* (templates, webhooks, log) stay behind the gate.
   { prefix: '/api/notifications', methods: ['GET', 'PATCH'], exact: true },
   { prefix: '/api/auth/logout' },                                 // always allowed
+  // HRMS_BUG_292 — first login with HR-issued credentials: the joiner is
+  // forced to /set-new-password (BUG_352) BEFORE activation, so the password
+  // change must pass the edge gate. The route re-authenticates with the
+  // current (temporary) password, so it is an identity endpoint like
+  // /auth/me — not a module API. Module APIs stay gated.
+  { prefix: '/api/auth/change-password', methods: ['POST'] },
   { prefix: '/api/auth/me' },                                     // shell identity refresh
   { prefix: '/api/me/context' },                                  // header context dropdown
 ];
@@ -248,6 +254,37 @@ export async function assertEssActivated(
     body: ESS_NOT_ACTIVATED_BODY,
     lifecycleStatus: ls,
   };
+}
+
+// ─── HRMS_BUG_292 — account activation sync at set-password time ────────
+
+/**
+ * Pre-onboarding lifecycle stages that have NOT entered the HR verification /
+ * approval pipeline: HR created the joiner (pending_joining) and may have sent
+ * the credentials (invitation_sent). Nothing has been submitted for review.
+ */
+export const ESS_PRE_ONBOARDING_STATUSES = ['pending_joining', 'invitation_sent'] as const;
+
+/**
+ * HRMS_BUG_292 — decides whether the joiner's FIRST-LOGIN password set
+ * activates the account. The Directory shows the Employee status HR maintains
+ * (`employees.status`), which is 'active' for a joiner HR added directly; the
+ * ESS gate, however, only looks at lifecycleStatus. Sync them when the joiner
+ * proves they received the HR-issued credentials (sets their own password):
+ *   • employee status must be 'active' — inactive / resigned / terminated
+ *     employees are genuinely not activated and stay behind the gate;
+ *   • the lifecycle must still be pre-onboarding — a profile that is in
+ *     HR verification (profile_in_progress, submitted_for_verification,
+ *     needs_correction, pending_approval…) is NOT activated by a password
+ *     change; HR's approval keeps deciding that (HRMS_BUG_303 / HRMS_BUG_558).
+ */
+export function shouldActivateOnPasswordSet(
+  status?: string | null,
+  lifecycleStatus?: string | LifecycleStatus | null
+): boolean {
+  if (String(status || '').toLowerCase() !== 'active') return false;
+  const ls = String(lifecycleStatus || '').toLowerCase();
+  return (ESS_PRE_ONBOARDING_STATUSES as readonly string[]).includes(ls);
 }
 
 // ─── Client data source ─────────────────────────────────────────────────

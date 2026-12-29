@@ -1388,6 +1388,55 @@ export default function EmployeeDetailPage() {
                 </div>
               </div>
             )}
+            {/* HRMS_BUG_294 — other uploads (identity document with its chosen type: Aadhaar / PAN / Passport, etc.)
+                with the HR verification status and Verify / Ask re-upload actions. */}
+            {(() => {
+              const other = docs.filter((d) => d.status !== 'requested' && d.status !== 'archived'
+                && !required.some((s) => slotDocs(s, docs).some((r) => r.id === d.id)));
+              const identityLabel = (t: string) => ({ aadhaar: 'Aadhaar', pan_card: 'PAN', passport: 'Passport' } as Record<string, string>)[String(t || '').toLowerCase()];
+              const docLabel = (d: any) => (identityLabel(d.type) ? `Identity document — ${identityLabel(d.type)}` : String(d.type || '').replace(/_/g, ' '));
+              const setVerification = async (docId: string, action: 'verify' | 'needs_correction') => {
+                const remarks = action === 'needs_correction' ? window.prompt('What should the employee re-upload?', '') : '';
+                if (action === 'needs_correction' && remarks === null) return;
+                try {
+                  const res = await fetch(apiUrl(`/api/employees/${emp.id}/documents?docId=${encodeURIComponent(docId)}`), {
+                    method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action, remarks: remarks || undefined }),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) { toast(json.error || 'Could not update the document', 'red'); return; }
+                  toast(action === 'verify' ? 'Document marked as verified' : 'Document sent back for re-upload');
+                  fetchEmp();
+                } catch { toast('Network error', 'red'); }
+              };
+              return (
+                <div style={{ marginTop: 14 }}>
+                  <div className="dcat">Other uploaded documents</div>
+                  {other.length === 0 ? (
+                    <div className="muted xs">No additional documents uploaded.</div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: 8 }}>
+                      {other.map((d) => (
+                        <div key={d.id} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <div style={{ minWidth: 0 }}>
+                            <b style={{ fontSize: 13 }}>{docLabel(d)}</b>
+                            <div className="muted xs">{d.name} · {fmtDate(d.uploadedAt || d.createdAt)}{d.description ? ` · ${d.description}` : ''}</div>
+                          </div>
+                          <div className="row g8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                            <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
+                            {canEdit && (
+                              <>
+                                <Btn small icon="check" onClick={() => setVerification(d.id, 'verify')}>Verify</Btn>
+                                <Btn small variant="ghost" icon="alert" onClick={() => setVerification(d.id, 'needs_correction')}>Ask re-upload</Btn>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </Card>
         );
       })()}

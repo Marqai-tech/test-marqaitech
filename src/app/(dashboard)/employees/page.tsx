@@ -118,7 +118,9 @@ const EMPLOYEE_TYPE_ENUM_BY_LABEL: Record<string, string> = {
 const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'active', label: 'Active' },
   { value: 'on_leave', label: 'On Leave' },
-  { value: 'probation', label: 'Probation' },
+  // HRMS_BUG_300 — 'Probation' is not a status peer of Active / Inactive (it is tracked by the
+  // Probation module), so it is no longer offered in the Directory status filter; the
+  // ?status=probation API value is untouched for other callers.
   { value: 'notice', label: 'Notice Period' },
   { value: 'terminated', label: 'Terminated' },
   { value: 'resigned', label: 'Resigned' },

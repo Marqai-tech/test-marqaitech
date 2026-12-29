@@ -53,6 +53,9 @@ export default function GenericMasterPage() {
   const [typeOptions, setTypeOptions] = useState<string[]>([]);
   const [currencyOptions, setCurrencyOptions] = useState<string[]>([]);
   const [loadError, setLoadError] = useState('');
+  // HRMS_BUG_288 / HRMS_BUG_289 — duplicate rows hidden by the API (kept in the table for history)
+  const [duplicatesHidden, setDuplicatesHidden] = useState(0);
+  const [statusBusyId, setStatusBusyId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!config) return;
@@ -71,8 +74,9 @@ export default function GenericMasterPage() {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 25000);
       try {
-        const res = await apiFetch<{ items: MasterItemRecord[]; nextCode?: string | null }>(`/api/employee-masters?${p}`, { signal: ctl.signal });
+        const res = await apiFetch<{ items: MasterItemRecord[]; nextCode?: string | null; duplicatesHidden?: number }>(`/api/employee-masters?${p}`, { signal: ctl.signal });
         setItems(res.items || []);
+        setDuplicatesHidden(Number(res.duplicatesHidden) || 0);
         if (res.nextCode) setNextCode(res.nextCode);
       } finally {
         clearTimeout(timer);
@@ -214,6 +218,23 @@ export default function GenericMasterPage() {
     }
   };
 
+  // HRMS_BUG_287 — Activate / Deactivate from the list (status only; the legacy
+  // "Probation" row can be deactivated like any other row — it is no longer
+  // offered as an employment type once inactive).
+  const toggleStatus = async (it: MasterItemRecord) => {
+    const next = it.status === 'inactive' ? 'active' : 'inactive';
+    setStatusBusyId(it.id);
+    try {
+      await apiFetch(writeUrl('/api/employee-masters'), { method: 'PUT', body: JSON.stringify({ id: it.id, status: next }) });
+      toast.success(`${it.name} ${next === 'active' ? 'activated' : 'deactivated'}`);
+      load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Update failed');
+    } finally {
+      setStatusBusyId(null);
+    }
+  };
+
   return (
     <div>
       <CoPageH title={config.title} sub={config.description}>
@@ -223,7 +244,7 @@ export default function GenericMasterPage() {
 
       <div className="co-split">
         <div className="card">
-          <div className="co-card-h"><div><h4>{config.title}</h4><p>{fItems.length} of {items.length} shown</p></div></div>
+          <div className="co-card-h"><div><h4>{config.title}</h4><p>{fItems.length} of {items.length} shown{duplicatesHidden > 0 ? ` · ${duplicatesHidden} duplicate row${duplicatesHidden === 1 ? '' : 's'} hidden` : ''}</p></div></div>
           <div className="co-toolbar">
             <CoSearchIn value={q} onChange={setQ} placeholder={`Search ${config.title.toLowerCase()}`} />
           </div>
@@ -257,16 +278,28 @@ export default function GenericMasterPage() {
                     );
                   })}
                   <td>
-                    {/* BUG_552 — a legacy 'Probation' employment type is flagged as a STATUS */}
-                    {(it as unknown as Record<string, unknown>).isStatus ? (
-                      <span title="Probation is an employee status, not an employment type — hidden from Add Employee"><CoStatus s="Status" /></span>
-                    ) : (
+                    {/* BUG_552 — a legacy 'Probation' employment type is flagged as a STATUS; HRMS_BUG_287 — its real
+                        Active/Inactive status is shown (with a "Status" hint) instead of the literal word "Status" */}
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <CoStatus s={it.status === 'inactive' ? 'Inactive' : 'Active'} />
-                    )}
+                      {!!(it as unknown as Record<string, unknown>).isStatus && (
+                        <span className="co-idb" title="Probation is an employee status, not an employment type — hidden from Add Employee">Status</span>
+                      )}
+                    </span>
                   </td>
                   <td style={{ fontSize: 12.5 }}>{typeof it.count === 'number' ? it.count : '—'}</td>
                   <td>
                     <div className="co-acts">
+                      {isAdmin && (
+                        <button
+                          title={it.status === 'inactive' ? 'Activate' : 'Deactivate'}
+                          disabled={statusBusyId === it.id}
+                          onClick={() => toggleStatus(it)}
+                          style={{ opacity: statusBusyId === it.id ? 0.5 : 1 }}
+                        >
+                          <CoIcon name={it.status === 'inactive' ? 'check' : 'x'} className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {isAdmin && <button title="Edit" onClick={() => openEdit(it)}><CoIcon name="pen" className="w-3.5 h-3.5" /></button>}
                       {isAdmin && <button title="Delete" onClick={() => { setDeleteId(it.id); setDeleteName(it.name); }}><CoIcon name="trash" className="w-3.5 h-3.5" /></button>}
                     </div>

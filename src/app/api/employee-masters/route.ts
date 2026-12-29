@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { getCompanyFilter, resolveCompanyScope } from '@/lib/companyScope';
 import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
+import { duplicateKey, duplicateKeyOf, duplicateMessage, hideDuplicateMasterItems } from '@/lib/master-duplicates';
 
 function corsHeaders() {
   return {
@@ -243,6 +244,28 @@ function listWhere(type: string, scope: MasterScope): Record<string, unknown> {
     return { type, OR: [{ companyId: null }, { companyId: { in: scope.tenantCompanyIds } }] };
   }
   return { type };
+}
+
+// ─── HRMS_BUG_288 / HRMS_BUG_289 — duplicate masters ──────────────────────────
+// Keys / list de-duplication live in src/lib/master-duplicates.ts (pure, tested).
+interface DuplicateRow { id: string; name: string; code: string | null; extra: string | null; status: string }
+
+/**
+ * Finds the row that already occupies `name` (and parent `extra` for parented
+ * types) within the caller's tenant scope. `excludeId` is the row being updated.
+ */
+async function findDuplicate(
+  db: Awaited<ReturnType<typeof getDb>>, type: string, scope: MasterScope,
+  name: string, extra: unknown, excludeId?: string | null,
+): Promise<DuplicateRow | null> {
+  const key = duplicateKeyOf(type, name, extra);
+  if (!key) return null;
+  const rows: DuplicateRow[] = await db.employeeMasterItem.findMany({
+    where: listWhere(type, scope),
+    select: { id: true, name: true, code: true, extra: true, status: true },
+    orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+  });
+  return rows.find((r) => r.id !== excludeId && duplicateKey(type, r) === key) || null;
 }
 
 // ─── BUG_546 — ID generation (EST-001 …) ───
@@ -506,6 +529,19 @@ export async function GET(request: Request) {
       items = items.filter((it: any) => String(it.status || 'active').toLowerCase() === 'active');
     }
 
+    // HRMS_BUG_288 / HRMS_BUG_289 — duplicate rows (same name in the tenant; for
+    // sub departments / sub types same name under the same parent) are hidden
+    // from this list and from every dropdown that reads it. The canonical row
+    // (lowest sortOrder, active preferred) is kept; the duplicates stay in the
+    // table because employees may reference them — nothing is deleted.
+    // ?includeDuplicates=1 returns the raw rows for diagnostics.
+    let duplicatesHidden = 0;
+    if (url.searchParams.get('includeDuplicates') !== '1') {
+      const deduped = hideDuplicateMasterItems(type, items);
+      items = deduped.items;
+      duplicatesHidden = deduped.hidden;
+    }
+
     // Enrich with usage counts + the server-computed Next ID
     const counts = await usageCounts(db, type);
     const nextCode = await nextCodeFor(db, type, scope).catch(() => null);
@@ -515,7 +551,7 @@ export async function GET(request: Request) {
     }));
 
     return NextResponse.json(
-      { items: data, nextCode, scope: { tenantId: scope.tenantId, companyId: scope.companyId, shared: scope.shared } },
+      { items: data, nextCode, duplicatesHidden, scope: { tenantId: scope.tenantId, companyId: scope.companyId, shared: scope.shared } },
       { headers: corsHeaders() },
     );
   } catch (error) {
@@ -608,6 +644,17 @@ export async function POST(request: Request) {
       select: { sortOrder: true },
     });
 
+    // HRMS_BUG_288 / HRMS_BUG_289 — one row per name (per parent) per tenant:
+    // reject the create instead of growing silent duplicates that show up twice
+    // in the masters list and in every dropdown that reads it.
+    const dup = await findDuplicate(db, type, scope, body.name.trim(), extra, null);
+    if (dup) {
+      return NextResponse.json(
+        { error: duplicateMessage(type, type.replace(/_/g, ' '), dup), code: 'DUPLICATE_NAME', duplicateOf: dup.id },
+        { status: 409, headers: corsHeaders() },
+      );
+    }
+
     const item = await db.employeeMasterItem.create({
       data: {
         type, companyId,
@@ -660,8 +707,41 @@ export async function PUT(request: Request) {
       return NextResponse.json({ error: 'Forbidden: item belongs to another company or tenant' }, { status: 403, headers: corsHeaders() });
     }
 
-    if (existing.type === 'employment_type' && body.name != null && String(body.name).trim().toLowerCase() === 'probation') {
+    // BUG_552 — Probation is an employee status, not an employment type: block
+    // RENAMING a type to "Probation". HRMS_BUG_287 — the rule used to fire for
+    // the legacy "Probation" row itself (the edit form echoes its name), so it
+    // could never be edited or deactivated; that row may now be renamed or set
+    // inactive — only new "Probation" names are rejected (POST + PUT rename).
+    const existingIsProbation = String(existing.name || '').trim().toLowerCase() === 'probation';
+    if (existing.type === 'employment_type' && !existingIsProbation && body.name != null && String(body.name).trim().toLowerCase() === 'probation') {
       return NextResponse.json({ error: 'Probation is an employee status, not an employment type.' , code: 'PROBATION_IS_STATUS' }, { status: 400, headers: corsHeaders() });
+    }
+
+    // HRMS_BUG_288 / HRMS_BUG_289 — keep names (per parent) and codes unique on
+    // update too, excluding the row itself.
+    const nextName = body.name != null ? String(body.name).trim() : String(existing.name || '');
+    let nextExtra: unknown = body.extra != null ? body.extra : existing.extra;
+    if (existing.type === 'employee_sub_type' && body.employeeType != null && body.extra == null) {
+      nextExtra = String(body.employeeType);
+    }
+    const dup = await findDuplicate(db, existing.type, scope, nextName, nextExtra, existing.id);
+    if (dup) {
+      return NextResponse.json(
+        { error: duplicateMessage(existing.type, existing.type.replace(/_/g, ' '), dup), code: 'DUPLICATE_NAME', duplicateOf: dup.id },
+        { status: 409, headers: corsHeaders() },
+      );
+    }
+    if (body.code != null && String(body.code).trim() && String(body.code).trim() !== String(existing.code || '')) {
+      const codeTaken = await db.employeeMasterItem.findFirst({
+        where: { ...listWhere(existing.type, scope), code: String(body.code).trim(), NOT: { id: existing.id } },
+        select: { id: true, name: true },
+      });
+      if (codeTaken) {
+        return NextResponse.json(
+          { error: `ID "${String(body.code).trim()}" is already used by ${codeTaken.name}. Use another ID.`, code: 'DUPLICATE_CODE', duplicateOf: codeTaken.id },
+          { status: 409, headers: corsHeaders() },
+        );
+      }
     }
 
     const data: any = {};

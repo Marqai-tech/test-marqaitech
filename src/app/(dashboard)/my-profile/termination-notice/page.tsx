@@ -13,7 +13,7 @@
  * working date, reason as allowed, exit clearance steps, final settlement and
  * the HR contact.
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import {
   Icon, Btn, PageHeader, Card, Section, Timeline, Badge, Status, getAuthHeaders, apiUrl,
@@ -47,6 +47,9 @@ interface TerminationDetail {
   attachmentName: string | null;
   employee: { name: string; employeeId: string | null; department: string | null; designation: string | null };
   approvalHistory: Array<{ action?: string; at?: string; tier?: number; userId?: string; comments?: string | null }>;
+  // HRMS_BUG_298 — employee-requested revocation
+  revokeRequest?: { status?: string; reason?: string; requestedAt?: string; decidedAt?: string; decisionReason?: string } | null;
+  canRequestRevoke?: boolean;
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -78,6 +81,35 @@ export default function TerminationNoticePage() {
   const [data, setData] = useState<{ termination: TerminationDetail; hrContact: { name: string; email: string | null } | null } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // HRMS_BUG_298 — employee-side revocation request (reason + submit); its
+  // errors render inside the card, never replacing the loaded notice
+  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [revokeReason, setRevokeReason] = useState('');
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState('');
+
+  const load = useCallback(() => fetch(apiUrl(`/api/employees/termination/${encodeURIComponent(id)}`), { headers: getAuthHeaders() })
+    .then(async (r) => {
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok || !body?.termination) throw new Error(body?.error || 'Termination record not found');
+      return body as { termination: TerminationDetail; hrContact: { name: string; email: string | null } | null };
+    }), [id]);
+
+  const requestRevoke = async () => {
+    if (!revokeReason.trim()) { setRevokeError('Please state why the termination should be revoked.'); return; }
+    setRevokeBusy(true); setRevokeError('');
+    try {
+      const r = await fetch(apiUrl(`/api/employees/termination/${encodeURIComponent(id)}`), {
+        method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action: 'request_revocation', reason: revokeReason.trim() }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body?.error || 'Could not submit the request');
+      setRevokeOpen(false); setRevokeReason('');
+      setData(await load());
+    } catch (e: unknown) {
+      setRevokeError(e instanceof Error ? e.message : 'Could not submit the request');
+    } finally { setRevokeBusy(false); }
+  };
 
   useEffect(() => {
     // queueMicrotask keeps the synchronous no-id state updates out of the effect body
@@ -85,16 +117,11 @@ export default function TerminationNoticePage() {
       if (!id) { setError('No termination reference was provided.'); setLoading(false); return; }
     });
     if (!id) return;
-    fetch(apiUrl(`/api/employees/termination/${encodeURIComponent(id)}`), { headers: getAuthHeaders() })
-      .then(async (r) => {
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok || !body?.termination) throw new Error(body?.error || 'Termination record not found');
-        return body as { termination: TerminationDetail; hrContact: { name: string; email: string | null } | null };
-      })
+    load()
       .then((d) => setData(d))
       .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Failed to load the termination notice'))
       .finally(() => setLoading(false));
-  }, [id]);
+  }, [id, load]);
 
   const t = data?.termination || null;
   const checklist = t ? asSteps(t.exitChecklist) : [];
@@ -157,8 +184,50 @@ export default function TerminationNoticePage() {
             <Timeline items={timeline} />
           </Card>
 
+          {/* HRMS_BUG_298 — employee-requested revocation (HR approves / rejects) */}
+          {(t.canRequestRevoke || t.revokeRequest) && t.status !== 'revoked' && (
+            <Card title="Request revocation"
+              sub="Ask HR to revoke this termination. HR reviews the request and decides; the termination stays in force until it is approved."
+              actions={t.revokeRequest ? <Badge tone={t.revokeRequest.status === 'pending' ? 'amber' : t.revokeRequest.status === 'approved' ? 'green' : 'red'}>{cap(String(t.revokeRequest.status || ''))}</Badge> : null}>
+              {t.revokeRequest ? (
+                <div className="notice-calc">
+                  <div><span>Your request: </span><b>{t.revokeRequest.reason}</b></div>
+                  {t.revokeRequest.requestedAt ? <div><span>Submitted: </span><b>{fmtDay(t.revokeRequest.requestedAt)}</b></div> : null}
+                  {t.revokeRequest.status === 'pending' ? (
+                    <div className="muted xs" style={{ marginTop: 6 }}>Waiting for HR approval. You will be notified when HR decides.</div>
+                  ) : null}
+                  {t.revokeRequest.status === 'rejected' ? (
+                    <div className="muted xs" style={{ marginTop: 6 }}>HR rejected the request{t.revokeRequest.decisionReason ? ` — ${t.revokeRequest.decisionReason}` : ''}.</div>
+                  ) : null}
+                  {t.revokeRequest.status === 'rejected' && t.canRequestRevoke && !revokeOpen && (
+                    <div className="ffoot"><Btn small icon="refresh" onClick={() => setRevokeOpen(true)}>Request again</Btn></div>
+                  )}
+                </div>
+              ) : null}
+              {revokeOpen && (
+                <div className="stack g10">
+                  <label className="field" style={{ display: 'block' }}>
+                    <span className="lbl">Reason for the request</span>
+                    <textarea className="inp" rows={3} maxLength={2000} value={revokeReason} onChange={(e) => setRevokeReason(e.target.value)} placeholder="Explain why the termination should be revoked" />
+                  </label>
+                  <div className="ffoot">
+                    <Btn variant="ghost" onClick={() => { setRevokeOpen(false); setRevokeReason(''); setRevokeError(''); }}>Cancel</Btn>
+                    <Btn variant="primary" icon="send" disabled={revokeBusy} onClick={requestRevoke}>{revokeBusy ? 'Submitting…' : 'Submit to HR'}</Btn>
+                  </div>
+                  {revokeError && <div className="xs" style={{ color: '#b91c1c' }} role="alert">{revokeError}</div>}
+                </div>
+              )}
+              {t.canRequestRevoke && !t.revokeRequest && !revokeOpen && (
+                <div className="ffoot">
+                  <span className="muted xs">Available until the termination takes effect</span>
+                  <Btn icon="refresh" onClick={() => { setRevokeError(''); setRevokeOpen(true); }}>Request revocation</Btn>
+                </div>
+              )}
+            </Card>
+          )}
+
           <Card title="Exit clearance" sub="Complete every step before the last working day"
-            right={checklist.length ? <Badge tone={doneCount === checklist.length ? 'green' : 'amber'}>{doneCount}/{checklist.length} cleared</Badge> : null}>
+            actions={checklist.length ? <Badge tone={doneCount === checklist.length ? 'green' : 'amber'}>{doneCount}/{checklist.length} cleared</Badge> : null}>
             {checklist.length === 0 ? (
               <div className="muted xs" style={{ padding: 8 }}>The clearance checklist is generated on final approval from Onboarding &amp; Separation. HR will share the steps with you.</div>
             ) : (

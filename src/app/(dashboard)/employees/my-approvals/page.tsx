@@ -9,6 +9,8 @@ import {
 import '../emp-styles.css';
 // HRMS_BUG_285 — shared exit-survey questions + answer formatting for the Exit Survey section
 import { EXIT_SURVEY_QUESTIONS, exitSurveyAnswerText } from '@/lib/exit-survey';
+// HRMS_BUG_299 — promotion parameter ratings label
+import { RATING_LABELS } from '@/lib/promotion-rating';
 
 // ─── BUG_408 — readable summary rows for profile-update requests ─────────────
 const SECTION_REQUEST_KEYS = ['experience', 'family', 'documents', 'achievements', 'verification', 'health'];
@@ -374,6 +376,7 @@ export default function MyApprovalsPage() {
             ],
             reason: [escalation, (q.meta && (q.meta.reason || q.meta.label)) || '—'].filter(Boolean).join(' · '),
             actingAsProxy: !!q.viaProxyInbox,
+            ratings: q.ratings ?? null, // HRMS_BUG_299 — promotion parameter ratings
             stages: (q.steps || []).map((s: any) => ({
               // ApprovalDetail prefixes the timeline with "Level N:" itself
               name: s.approverLabel || 'Approver',
@@ -406,6 +409,7 @@ export default function MyApprovalsPage() {
               ['Type', label],
             ],
             reason: (q.meta && (q.meta.reason || q.meta.label)) || '—',
+            ratings: q.ratings ?? null, // HRMS_BUG_299 — promotion parameter ratings
             stages: (q.steps || []).map((s: any) => ({
               name: s.approverLabel || 'Approver',
               approvers: [{ name: s.approverLabel, status: s.status, at: s.decidedAt ? fmtDateTime(s.decidedAt) : '', comment: s.comments || '' }],
@@ -960,6 +964,28 @@ function HistoryPanel({ items, loading, typeFilter, onType, statusFilter, onStat
               <div style={{ fontSize: 11, color: '#94a3b8' }}>Level {sel.currentLevel} of {sel.totalLevels}</div>
             </div>
           </div>
+
+          {/* HRMS_BUG_299 — promotion parameter ratings (Behaviour, Attitude, …) + average / overall */}
+          {(() => {
+            const rt = (sel as any).ratings as { parameters?: Array<{ name: string; score: number | null }>; average?: number | null; overall?: number | null; overridden?: boolean } | null | undefined;
+            if (!rt || !Array.isArray(rt.parameters) || !rt.parameters.some((p) => p.score !== null)) return null;
+            return (
+              <Section title="Ratings" sub="Parameter ratings recorded with this promotion">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px 16px', marginBottom: 8 }}>
+                  {rt.parameters.map((p) => (
+                    <div key={p.name} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, borderBottom: '1px solid #f1f5f9', padding: '4px 0' }}>
+                      <span>{p.name}</span>
+                      <span style={{ whiteSpace: 'nowrap' }}>{p.score === null ? <span className="muted xs">Not rated</span> : <>{'★'.repeat(p.score)}{'☆'.repeat(5 - p.score)} <b>{p.score}/5</b></>}</span>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ fontSize: 13, display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                  {rt.average !== null && rt.average !== undefined && <span>Average <b>{rt.average}</b></span>}
+                  {rt.overall !== null && rt.overall !== undefined && <span>Overall <b>{'★'.repeat(rt.overall)}{'☆'.repeat(5 - rt.overall)} {RATING_LABELS[rt.overall]} ({rt.overall}/5)</b>{rt.overridden ? <span className="muted xs"> · set by HR</span> : <span className="muted xs"> · average of the parameters</span>}</span>}
+                </div>
+              </Section>
+            );
+          })()}
 
           <Section title="Approval trail" sub={`${(sel.steps || []).length} level${(sel.steps || []).length !== 1 ? 's' : ''} — decisions in order`}>
             {(sel.steps || []).map((s: any) => {

@@ -81,7 +81,7 @@
  *   7. Submitted screen shows the lifecycle status; HR verifies afterwards.
  */
 
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, Modal, toast, getAuthHeaders, apiUrl, useEmployeeMasters,
@@ -91,6 +91,10 @@ import {
   validateSectionData,
   DOCUMENT_SLOTS,
   missingDocumentSlots,
+  // HRMS_BUG_294 — identity document type selector + HR verification status
+  IDENTITY_DOCUMENT_TYPES,
+  HR_VERIFICATION_LABELS,
+  hrVerificationStatus,
   experiencedFromSectionData,
   bankSalaryAccountNotCreated,
   fieldLabelFor,
@@ -958,14 +962,24 @@ function SectionDetailsView({ sectionKey, data, employeeId = '' }: { sectionKey:
               document (Aadhaar front / back) reads as two distinct rows, each
               with its own file name, upload date and a read-only View link. */}
           {uploaded.map((u, i) => {
-            const slot = DOCUMENT_SLOTS.find((s) => s.type === String(u.type ?? '').toLowerCase());
+            const rowType = String(u.type ?? '').toLowerCase();
+            let slot = DOCUMENT_SLOTS.find((s) => s.type === rowType);
+            // HRMS_BUG_294 — identity uploads (aadhaar / pan_card / passport) carry the chosen type.
+            const identity = IDENTITY_DOCUMENT_TYPES.find((c) => c.value === rowType);
+            if (!slot && identity) slot = DOCUMENT_SLOTS.find((s) => s.key === 'identity_document');
             const fileName = String(u.name || '');
             const docId = u.id ? String(u.id) : '';
+            const rowLabel = slot ? (identity ? `${slot.label} — ${identity.label}` : slot.label) : String(u.category || 'Document');
+            const v = hrVerificationStatus(u.status);
             return (
               <div key={i} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5, alignItems: 'center', flexWrap: 'wrap' }}>
-                <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{slot ? slot.label : String(u.category || 'Document')}</span>
-                <span style={{ fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }}>{fileName || (slot ? slot.label : `Document ${i + 1}`)}</span>
+                <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{rowLabel}</span>
+                <span style={{ fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }}>{fileName || rowLabel}</span>
                 <span className="muted xs">{u.uploadedAt ? `Uploaded ${fmtDateDMY(String(u.uploadedAt))}` : 'Uploaded'}</span>
+                {/* HRMS_BUG_294 — HR verification status of the upload */}
+                <span style={{ fontSize: 8.5, fontWeight: 800, letterSpacing: '.06em', textTransform: 'uppercase', borderRadius: 4, padding: '1.5px 5px', color: v === 'verified' ? '#1b7f4b' : v === 'needs_correction' ? '#b42318' : '#6b7a75', background: v === 'verified' ? '#e7f6ec' : v === 'needs_correction' ? '#fde8e8' : '#eef2f0' }}>
+                  {HR_VERIFICATION_LABELS[v]}
+                </span>
                 {employeeId && docId ? (
                   <Btn small variant="ghost" icon="eye" onClick={() => openDocument(employeeId, { id: docId, name: fileName })}>View</Btn>
                 ) : null}
@@ -2684,6 +2698,21 @@ function DocumentsFields({
   readOnly?: boolean;
 }) {
   const [uploading, setUploading] = useState<string | null>(null);
+  // HRMS_BUG_294 — chosen type of the identity-document slot (Aadhaar / PAN / Passport).
+  const [identityType, setIdentityType] = useState<string>(IDENTITY_DOCUMENT_TYPES[0]?.value || 'aadhaar');
+  // Replace on a specific identity row re-uploads THAT row's type.
+  const replaceTypeRef = useRef<string | null>(null);
+  const identityLabel = (type: string) => IDENTITY_DOCUMENT_TYPES.find((c) => c.value === type)?.label || String(type || 'Identity document');
+  const verificationBadge = (status?: string | null) => {
+    const v = hrVerificationStatus(status);
+    const tone = v === 'verified' ? '#e7f6ec' : v === 'needs_correction' ? '#fde8e8' : '#eef2f0';
+    const color = v === 'verified' ? '#1b7f4b' : v === 'needs_correction' ? '#b42318' : '#6b7a75';
+    return (
+      <span style={{ fontSize: 8.5, fontWeight: 800, letterSpacing: '.06em', textTransform: 'uppercase', borderRadius: 4, padding: '1.5px 5px', color, background: tone }}>
+        {HR_VERIFICATION_LABELS[v]}
+      </span>
+    );
+  };
 
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
@@ -2693,25 +2722,30 @@ function DocumentsFields({
       reader.readAsDataURL(file);
     });
 
-  const docsFor = (slot: DocumentSlot): DocRow[] =>
-    docs.filter(d => d.category === slot.category && d.type === slot.type && d.status !== 'requested' && d.status !== 'archived') as DocRow[];
+  const docsFor = (slot: DocumentSlot): DocRow[] => {
+    // HRMS_BUG_294 — the identity slot stores the chosen type (aadhaar / pan_card / passport).
+    const types = slot.identityChoice ? slot.identityChoice.map((c) => c.value) : [slot.type];
+    return docs.filter(d => d.category === slot.category && types.includes(String(d.type || '').toLowerCase()) && d.status !== 'requested' && d.status !== 'archived') as DocRow[];
+  };
 
-  const upload = async (file: File, slot: DocumentSlot) => {
+  const upload = async (file: File, slot: DocumentSlot, typeOverride?: { type: string; label: string }) => {
     // BUG_430 — size + type (extension AND MIME) checked before anything is read.
     const problem = uploadSizeError(file) || uploadTypeError(file);
     if (problem) { toast(problem, 'red'); return; }
-    const key = `${slot.category}/${slot.type}`;
+    const docType = typeOverride?.type || slot.type;
+    const docLabel = typeOverride?.label || slot.label;
+    const key = `${slot.category}/${docType}`;
     setUploading(key);
     try {
       const dataUrl = await fileToDataUrl(file);
       const res = await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents`), {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ name: file.name, fileUrl: dataUrl, category: slot.category, type: slot.type }),
+        body: JSON.stringify({ name: file.name, fileUrl: dataUrl, category: slot.category, type: docType }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) { toast(json.error || 'Failed to upload', 'red'); return; }
-      toast(`${slot.label} uploaded`);
+      toast(`${docLabel} uploaded`);
       await reload?.(); // silent — keep the slot list on screen
     } catch { toast('Upload failed', 'red'); }
     finally { setUploading(null); }
@@ -2782,7 +2816,9 @@ function DocumentsFields({
         <div className="obw-fgrid">
           {DOCUMENT_SLOTS.map((slot) => {
             const mine = docsFor(slot);
-            const key = `${slot.category}/${slot.type}`;
+            // HRMS_BUG_294 — identity slot: the upload type follows the selector.
+            const isIdentity = !!slot.identityChoice;
+            const key = `${slot.category}/${isIdentity ? identityType : slot.type}`;
             const inputId = `doc-${slot.key}`;
             const slotErr = errors[`doc-${slot.key}`];
             const isUploading = uploading === key;
@@ -2805,6 +2841,20 @@ function DocumentsFields({
                     {tag.text}
                   </span>
                 </label>
+                {isIdentity && (
+                  <div className="obw-sel" style={{ marginBottom: 6 }}>
+                    <select
+                      className="obw-inp"
+                      aria-label="Identity document type"
+                      value={identityType}
+                      disabled={readOnly}
+                      onChange={(e) => setIdentityType(e.target.value)}
+                    >
+                      {IDENTITY_DOCUMENT_TYPES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                    </select>
+                    <Icon name="down" size={14} />
+                  </div>
+                )}
                 <input
                   type="file"
                   accept=".pdf,.jpg,.jpeg,.png"
@@ -2813,7 +2863,15 @@ function DocumentsFields({
                   disabled={readOnly}
                   onChange={(e) => {
                     const f = (e.target as HTMLInputElement).files?.[0];
-                    if (f) upload(f, slot);
+                    if (f) {
+                      if (isIdentity) {
+                        const t = replaceTypeRef.current || identityType;
+                        replaceTypeRef.current = null;
+                        upload(f, slot, { type: t, label: identityLabel(t) });
+                      } else {
+                        upload(f, slot);
+                      }
+                    }
                     (e.target as HTMLInputElement).value = '';
                   }}
                 />
@@ -2825,10 +2883,10 @@ function DocumentsFields({
                       <span className="doc-ic"><Icon name="check" size={15} /></span>
                       <div className="doc-n">
                         <b>
-                          {d.name || slot.label}
+                          {isIdentity ? `${identityLabel(String(d.type || ''))} — ` : ''}{d.name || slot.label}
                           {Number(d.versionNumber) > 1 ? <span className="doc-ver">v{Number(d.versionNumber)}</span> : null}
                         </b>
-                        <span>Uploaded {fmtDate(d.createdAt || d.uploadedAt)}</span>
+                        <span>Uploaded {fmtDate(d.createdAt || d.uploadedAt)} · {verificationBadge(d.status)}</span>
                       </div>
                       <div className="row g8" style={{ flex: 'none', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                         <button type="button" className="obw-btn ghost" style={{ height: 28, padding: '0 8px', fontSize: 11 }} onClick={() => openDocument(employeeId, d)}>
@@ -2839,6 +2897,7 @@ function DocumentsFields({
                             <label
                               className="obw-btn ghost"
                               htmlFor={inputId}
+                              onClick={() => { if (isIdentity) replaceTypeRef.current = String(d.type || identityType); }}
                               style={{ height: 28, padding: '0 8px', fontSize: 11, cursor: isUploading ? 'wait' : 'pointer', opacity: isUploading ? 0.6 : 1, pointerEvents: isUploading ? 'none' : undefined }}
                             >
                               <Icon name="upload" size={13} /> {isUploading ? 'Uploading…' : 'Replace'}

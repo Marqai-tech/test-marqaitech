@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { fileToProfilePhotoDataUrl } from '@/lib/profile-photo';
 // HRMS_BUG_556 — shared lifecycle / section status tones for the <Status> badge.
 import { LIFECYCLE_STATUS_TONES, SECTION_STATUS_TONES } from '@/lib/status-tones';
+import { duplicateKeyOf } from '@/lib/master-duplicates';
 
 // ─── Auth helpers ───
 export function getAuthHeaders(): Record<string, string> {
@@ -540,6 +541,19 @@ export interface EmployeeMasterItem {
 // name list for dropdowns; inactive rows (when a status column is present)
 // are filtered out. `loaded` turns true once the fetch settled (success or
 // failure) so callers can distinguish "still loading" from "empty master".
+// HRMS_BUG_288 / HRMS_BUG_289 — dropdown de-duplication: one option per name
+// (sub departments / sub types: one per parent). Keeps the first occurrence.
+function dedupeMasterItems<T extends { name: string; extra?: string | null }>(type: string, items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter(it => {
+    const k = duplicateKeyOf(type, it.name, it.extra);
+    if (!k) return true;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 export function useEmployeeMasters(type: string) {
   const [items, setItems] = useState<EmployeeMasterItem[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -550,10 +564,16 @@ export function useEmployeeMasters(type: string) {
       .then(d => {
         if (cancelled) return;
         const list: Array<{ id?: unknown; name?: unknown; code?: unknown; extra?: unknown; status?: unknown }> = d.items || [];
+        // HRMS_BUG_288 / HRMS_BUG_289 — the API already hides duplicate rows; keep a
+        // client-side guard so a dropdown never shows the same name twice even
+        // when a stale/legacy response still carries duplicates.
         setItems(
-          list
-            .filter(x => !!x.name && (!x.status || String(x.status).toLowerCase() === 'active'))
-            .map(x => ({ id: String(x.id ?? ''), name: String(x.name), code: x.code != null ? String(x.code) : null, extra: x.extra != null ? String(x.extra) : null })),
+          dedupeMasterItems(
+            type,
+            list
+              .filter(x => !!x.name && (!x.status || String(x.status).toLowerCase() === 'active'))
+              .map(x => ({ id: String(x.id ?? ''), name: String(x.name), code: x.code != null ? String(x.code) : null, extra: x.extra != null ? String(x.extra) : null })),
+          ),
         );
       })
       .catch(() => { if (!cancelled) setItems([]); })

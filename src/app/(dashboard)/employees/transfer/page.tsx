@@ -11,7 +11,9 @@ import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfe
 import '../emp-styles.css';
 
 // BUG_521 — 'Inter-company' removed (single company per tenant now).
-const TRANSFER_TYPES = ['Inter-branch', 'Inter-department', 'Change of manager', 'Promotion with transfer'];
+const TRANSFER_TYPES = ['Inter-branch', 'Inter-department', 'Change of manager', 'Project to Project', 'Promotion with transfer'];
+// HRMS_BUG_296 — Project-to-Project transfer type (same string the API matches, case-insensitive).
+const PROJECT_TRANSFER_TYPE = 'Project to Project';
 const PROMO_REASONS = ['Annual appraisal', 'Performance', 'Business requirement', 'Skill / competency upgrade', 'Role expansion', 'Manager recommendation'];
 
 // BUG_318 (user note: "we r not entering ctc details … it is showing 0") —
@@ -83,6 +85,12 @@ export default function TransferPage() {
   const { names: gradeOptions } = useEmployeeMasters('grade');
   const { names: costCentres } = useEmployeeMasters('cost_center');
   const isPromotion = type === 'Promotion with transfer';
+  // HRMS_BUG_296 — Project to Project: from/to project + effective date + approval.
+  const isProjectTransfer = type === PROJECT_TRANSFER_TYPE;
+  const [projects, setProjects] = useState<any[]>([]);
+  const [currentProject, setCurrentProject] = useState<any>(null);
+  const [toProject, setToProject] = useState('');
+  const toProjectObj = projects.find((p: any) => p.name === toProject) || null;
 
   // BUG_282 fix: track relocation choice so the allowance field can be
   // enabled only when relocation is required.
@@ -259,6 +267,10 @@ export default function TransferPage() {
         setReportees(d.reportees || []);
         setPoliciesInfo(d.policies || null);
         setFlow(d.approvalFlow || null);
+        // HRMS_BUG_296 — current project (active allocation) + open projects for the picker.
+        setCurrentProject(d.currentProject || null);
+        setProjects(Array.isArray(d.projects) ? d.projects : []);
+        setToProject('');
         setRp({});
       })
       .catch(() => {
@@ -329,7 +341,12 @@ export default function TransferPage() {
     const errs: Record<string, string> = {};
     if (!effDate) errs.transferDate = 'Effective date is required.';
     else if (effDate < todayStr()) errs.transferDate = 'Effective date must be today or later.';
-    if (isPromotion) {
+    if (isProjectTransfer) {
+      // HRMS_BUG_296 — the project move is the change: a target project is
+      // required and must differ from the current one.
+      if (!(toProject || '').trim()) errs.toProject = 'Select the project the employee moves to.';
+      else if (currentProject?.id && toProjectObj && String(toProjectObj.id) === String(currentProject.id)) errs.toProject = 'The employee is already allocated to this project.';
+    } else if (isPromotion) {
       if (!(newAssign['Designation'] || '').trim()) errs.designation = 'Select the promoted designation.';
       const anyChange = changedRows().length > 0 || (pSalaryRev === 'Yes' && revisedCtcNum > 0) || (newAssign['Grade / Level'] || '').trim() !== '';
       if (!anyChange) errs.assignments = 'Select at least one change — designation, grade, department, branch, reporting manager, CTC.';
@@ -397,6 +414,9 @@ export default function TransferPage() {
         reason: isPromotion ? pReason : xferReason,
         comments: isPromotion ? pRemarks : remarks,
         costCenter: (newAssign['Cost Center'] || '').trim() || null,
+        // HRMS_BUG_296 — Project to Project: current allocation → chosen project.
+        fromProjectId: isProjectTransfer ? (currentProject?.id || null) : undefined,
+        toProjectId: isProjectTransfer ? (toProjectObj?.id || null) : undefined,
         transferOptions: { generateLetter: oLetter, notifyOldNewManager: oNotifyMgr, applyPolicies: oPolicies, moveReportees: oMoveReportees },
         reporteePlan,
         movePendingApprovals,
@@ -610,6 +630,36 @@ export default function TransferPage() {
             </>
           ) : (
             <>
+              {isProjectTransfer ? (
+                /* ─── HRMS_BUG_296 — Project to Project transfer ─── */
+                <Section title="Project Transfer"
+                  sub="The employee moves from their current project to another one — department, branch, designation and reporting line stay unchanged. The request goes through the Transfer approval workflow; the project allocation changes on the effective date.">
+                  <div className="xfer">
+                    <div className="xf-h"><span /><b>Current</b><span /><b>New</b></div>
+                    <div className="xf-r">
+                      <span className="lbl">From Project</span>
+                      <div className="xf-cur">{currentProject?.name || '—'}{currentProject?.allocationPct != null ? ` (${currentProject.allocationPct}%)` : ''}</div>
+                      <Icon name="right" size={14} />
+                      <div className="muted sm" style={{ padding: '6px 0' }}>{currentProject?.name ? 'Active allocation' : 'No active project allocation'}</div>
+                    </div>
+                    <div className="xf-r">
+                      <span className="lbl">To Project</span>
+                      <div className="xf-cur">{currentProject?.name || '—'}</div>
+                      <Icon name="right" size={14} />
+                      <Select
+                        options={projects.map((p: any) => p.name)}
+                        placeholder={projects.length ? 'Select project' : 'No open projects — add one in Projects'}
+                        value={toProject}
+                        onChange={(e: any) => setToProject(String(e?.target?.value ?? e ?? ''))}
+                      />
+                    </div>
+                  </div>
+                  {fieldErrors.toProject && <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }}>{fieldErrors.toProject}</div>}
+                  {projects.length === 0 && (
+                    <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>No open projects found. Create the target project in the Projects module first.</div>
+                  )}
+                </Section>
+              ) : (
               <Section title="Current vs New Assignment">
                 <div className="xfer">
                   <div className="xf-h"><span /><b>Current</b><span /><b>New</b></div>
@@ -646,6 +696,7 @@ export default function TransferPage() {
                   </div>
                 )}
               </Section>
+              )}
               <Section title="Leave & Attendance — auto-mapped"
                 sub={effDate && effDate > todayStr()
                   ? `Current mappings come from the employee record; the chosen policy, balance rule, attendance cut-off and pending-leave handling apply from the effective date (${effDate})`
@@ -822,9 +873,12 @@ export default function TransferPage() {
             ) : (
               transfers.slice(0, 4).map((t: any, i: number) => {
                 const promo = t.transferType === 'Promotion with transfer' || t.promotionDetails;
-                const sub = promo
-                  ? `${t.fromDesignation || '—'} → ${t.toDesignation || t.promotionDetails?.designationTitle || '—'}`
-                  : (t.fromDepartment || t.fromBranch || t.transferType || 'Transfer');
+                const projectMove = String(t.transferType || '').toLowerCase() === 'project to project';
+                const sub = projectMove
+                  ? `Project ${t.fromProject || '—'} → ${t.toProject || '—'}`
+                  : promo
+                    ? `${t.fromDesignation || '—'} → ${t.toDesignation || t.promotionDetails?.designationTitle || '—'}`
+                    : (t.fromDepartment || t.fromBranch || t.transferType || 'Transfer');
                 return (
                   <div key={i} className="ev">
                     <span className="ic-sq"><Icon name={promo ? 'trend' : 'transfer'} size={14} /></span>
