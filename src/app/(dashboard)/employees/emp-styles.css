@@ -200,6 +200,8 @@ textarea.inp{height:auto;padding:9px 11px;resize:vertical;line-height:1.5}
 .tl-i:not(:last-child)::before{content:'';position:absolute;left:5px;top:14px;bottom:0;width:2px;background:#e6ebe9}
 .tl-i.done>i{background:var(--g);border-color:var(--g)}
 .tl-i.cur>i{border-color:var(--amber);box-shadow:0 0 0 4px #fde68a66}
+/* HRMS_BUG_282 — a tier that REJECTED the request is a decision too (red marker, not "Not reached") */
+.tl-i.rej>i{background:var(--red);border-color:var(--red)}
 .plist{margin:0;padding-left:18px;line-height:1.9;font-size:12.5px;color:#33433e}
 
 /* employee cards */

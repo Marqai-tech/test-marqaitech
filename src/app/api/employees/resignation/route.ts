@@ -482,6 +482,29 @@ export async function GET(request: Request) {
       };
     });
 
+    // HRMS_BUG_282 — legacy history entries (written before actorName existed):
+    // resolve the actor ids once so the ESS timeline can name WHO decided.
+    try {
+      const missing = new Set<string>();
+      for (const r of resignations) {
+        for (const h of r.approvalHistory as Array<Record<string, unknown>>) {
+          const id = h?.actorId ? String(h.actorId) : '';
+          if (id && !h.actorName) missing.add(id);
+        }
+      }
+      if (missing.size) {
+        const users = await db.user.findMany({ where: { id: { in: [...missing].slice(0, 200) } }, select: { id: true, name: true, email: true } });
+        const names = new Map<string, string | null>();
+        for (const u of users as Array<{ id: string; name: string | null; email: string | null }>) names.set(u.id, u.name || u.email);
+        for (const r of resignations) {
+          for (const h of r.approvalHistory as Array<Record<string, unknown>>) {
+            const id = h?.actorId ? String(h.actorId) : '';
+            if (id && !h.actorName && names.get(id)) h.actorName = names.get(id);
+          }
+        }
+      }
+    } catch { /* names stay unresolved — the timeline then shows date + remarks only */ }
+
     const body: Record<string, unknown> = {
       resignations,
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
@@ -958,6 +981,9 @@ export async function POST(request: Request) {
     }
 
     // Audit log
+    // HRMS_BUG_280 — structured row (status: — → Pending, linked request id) so
+    // the Edit Log shows the field change and the RES-nnn reference instead of
+    // "Not provided → Not provided"; the human summary stays in details.
     try {
       await db.auditLog.create({
         data: {
@@ -965,6 +991,13 @@ export async function POST(request: Request) {
           action: 'CREATE_RESIGNATION_REQUEST',
           module: 'employees',
           details: `Created resignation request for employee ${snapName || employeeId}. Last working date: ${lastWorkingDate || 'TBD'}`,
+          targetEmployeeId: employeeId,
+          section: 'Resignation',
+          fieldName: 'status',
+          oldValue: null,
+          newValue: 'pending',
+          requestId: resignationId,
+          approvalStatus: 'pending',
         },
       });
     } catch { /* non-critical */ }

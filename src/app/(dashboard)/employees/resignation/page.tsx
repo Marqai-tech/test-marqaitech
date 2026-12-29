@@ -27,6 +27,8 @@ import {
 import '../emp-styles.css';
 // HRMS_BUG_564 / HRMS_BUG_593 — clean resignation reasons from the exit-reason master
 import { splitExitReasons, RESIGNATION_REASONS } from '@/lib/exit-reasons';
+// HRMS_BUG_282 — ESS timeline builder (acting tier shows Rejected with actor, date, remarks)
+import { buildResignationTimeline } from '@/lib/resignation-timeline';
 
 const ADMIN_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
 
@@ -91,6 +93,11 @@ function fmtIsoDay(iso: string | null | undefined): string {
 interface ApprovalEntry {
   action?: string;
   actorId?: string;
+  // HRMS_BUG_282 — acting tier, actor display name + role and resulting status (new entries)
+  actorName?: string | null;
+  actorRole?: string | null;
+  tier?: number | null;
+  status?: string | null;
   comments?: string | null;
   decisionDate?: string;
   buyoutDays?: number;
@@ -176,37 +183,15 @@ function asChecklist(raw: unknown): ChecklistItem[] {
     .map((e) => ({ item: e.item, done: Boolean(e.done) }));
 }
 
-/** ESS status timeline: Submitted → configured tiers → Approved/Rejected/Withdrawn. */
+/**
+ * ESS status timeline: Submitted → configured tiers → Approved/Rejected/Withdrawn.
+ * HRMS_BUG_282 — the builder lives in src/lib/resignation-timeline.ts: the tier
+ * that rejected the request renders "Rejected · by <name> (<role>) · date ·
+ * remarks" (it used to read "Not reached") and the final rejected step names
+ * the actor.
+ */
 function buildTimelineItems(row: MineRow, tiers: string[]): Array<{ t: string; s: string; state?: string }> {
-  const items: Array<{ t: string; s: string; state?: string }> = [
-    { t: 'Submitted', s: fmtDate(row.createdAt), state: 'done' },
-  ];
-  const approvals = row.approvalHistory.filter((h) => h.action === 'approve');
-  const ended = row.status === 'rejected' || row.status === 'cancelled';
-  const totalTiers = Math.max(tiers.length, 1);
-  for (let i = 0; i < totalTiers; i++) {
-    const label = tiers[i] || `Approval Tier ${i + 1}`;
-    const doneEntry = approvals[i];
-    if (doneEntry) {
-      items.push({
-        t: `${label} — Approved`,
-        s: `${fmtDate(doneEntry.decisionDate)}${doneEntry.comments ? ` · ${doneEntry.comments}` : ''}`,
-        state: 'done',
-      });
-    } else if (ended) {
-      items.push({ t: label, s: row.status === 'rejected' ? 'Not reached' : 'Withdrawn' });
-    } else if (approvals.length === i) {
-      items.push({ t: label, s: 'Awaiting decision', state: 'cur' });
-    } else {
-      items.push({ t: label, s: 'Pending' });
-    }
-  }
-  if (row.status === 'approved') items.push({ t: 'Resignation approved', s: fmtDate(row.decisionDate), state: 'done' });
-  if (row.status === 'rejected') {
-    items.push({ t: 'Resignation rejected', s: `${fmtDate(row.decisionDate)}${row.rejectionReason ? ` · ${row.rejectionReason}` : ''}` });
-  }
-  if (row.status === 'cancelled') items.push({ t: 'Withdrawn by employee', s: fmtDate(row.updatedAt), state: 'done' });
-  return items;
+  return buildResignationTimeline(row, tiers, fmtDate);
 }
 
 function ExitQuestion({ n, item, val, set }: {

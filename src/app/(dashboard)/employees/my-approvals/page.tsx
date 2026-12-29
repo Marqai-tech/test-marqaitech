@@ -289,6 +289,8 @@ export default function MyApprovalsPage() {
             stages: (r.chain || asTiers(r.approvalTiers) || []).map((c: any) => ({
               name: c.approverName || 'Approver',
               status: c.status || 'pending',
+              // HRMS_BUG_282 — who decided this level (name), when, and their remarks
+              actedBy: c.actedBy || '',
               actedAt: c.actedAt ? fmtDateTime(c.actedAt) : '',
               comment: c.comment || '',
               approvers: [{ name: c.approverName || '—', status: c.status || 'pending', at: c.actedAt ? fmtDate(c.actedAt) : '', comment: c.comment || '' }],
@@ -738,12 +740,14 @@ function ApprovalDetail({ item, busy, onApprove, onReject }: any) {
             const status = String(s.status || a0?.status || 'pending').toLowerCase();
             const label = STEP_STATUS[status]?.[0] || String(status);
             const actedAt = s.actedAt || a0?.at || '';
+            // HRMS_BUG_282 — the acting approver's name (server chain `actedBy`)
+            const actedBy = String(s.actedBy || a0?.actedBy || '').trim();
             const notes = [s.comment || a0?.comment, a0?.viaProxy ? 'via proxy' : '', a0?.escalation].filter(Boolean).filter((v: unknown) => typeof v === 'string' && v.trim());
             // HRMS_BUG_595 — the CURRENT level is the first stage still awaiting a decision
             const curIdx = r.stages.findIndex((st: any) => (Array.isArray(st.approvers) && st.approvers.length ? st.approvers.some((a: any) => a.status === 'pending') : String(st.status || 'pending').toLowerCase() === 'pending'));
             return {
               t: `Level ${i + 1}: ${s.name}`,
-              s: `${label}${actedAt ? ` · ${actedAt}` : ''}${notes.length ? ` — ${notes.join(' · ')}` : ''}${status === 'waiting' ? ' (later level)' : ''}`,
+              s: `${label}${actedBy ? ` · by ${actedBy}` : ''}${actedAt ? ` · ${actedAt}` : ''}${notes.length ? ` — ${notes.join(' · ')}` : ''}${status === 'waiting' ? ' (later level)' : ''}`,
               state: status === 'pending' ? (i === curIdx ? 'cur' : '') : (status === 'approved' || status === 'rejected' ? 'done' : ''),
             };
           })} />

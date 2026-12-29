@@ -110,6 +110,29 @@ function fmtIsoDate(d: string | Date | null | undefined): string {
   return date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+type DecisionActor = { userId: string; role: string; email?: string; tenantId?: string | null };
+
+/**
+ * HRMS_BUG_280 / HRMS_BUG_282 — display name of the acting approver (User.name,
+ * then email, then the id). Recorded on the approval history entry and in the
+ * audit details so the Edit Log and the ESS timeline show WHO decided.
+ */
+async function actorNameOf(db: { user?: { findUnique: (args: { where: { id: string }; select: { name: true; email: true } }) => Promise<{ name: string | null; email: string | null } | null> } }, auth: DecisionActor | null, actorId: string): Promise<string> {
+  try {
+    if (actorId && db.user?.findUnique) {
+      const u = await db.user.findUnique({ where: { id: actorId }, select: { name: true, email: true } });
+      if (u?.name || u?.email) return u.name || u.email || actorId;
+    }
+  } catch { /* fall through to the token identity */ }
+  return auth?.email || actorId || 'Approver';
+}
+
+/** HRMS_BUG_280 — readable role label for the audit details ("Tenant admin"). */
+function roleLabelOf(role: string | undefined | null): string {
+  const r = String(role || '').replace(/_/g, ' ').trim();
+  return r ? r.charAt(0).toUpperCase() + r.slice(1) : '';
+}
+
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   const db = await getDb(request);
   try {
@@ -269,7 +292,9 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         return NextResponse.json({ error: 'The withdrawal window has closed — an HR-level approval has already been recorded for this resignation.' }, { status: 403 });
       }
 
-      history.push({ action, actorId, comments: comments || 'Withdrawn by employee', decisionDate: decisionDate.toISOString() });
+      // HRMS_BUG_282 — the decision entry records WHO acted (name + role)
+      const cancelActorName = await actorNameOf(db as unknown as Parameters<typeof actorNameOf>[0], auth as DecisionActor | null, actorId);
+      history.push({ action, actorId, actorName: cancelActorName, actorRole: roleLabelOf(auth?.role), comments: comments || 'Withdrawn by employee', decisionDate: decisionDate.toISOString() });
       await db.$executeRawUnsafe(
         `UPDATE "Resignation" SET "status"='cancelled',"rejectionReason"=$1,"approvalHistory"=$2::jsonb,"updatedAt"=NOW() WHERE "id"=$3`,
         comments || 'Withdrawn by employee',
@@ -280,8 +305,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         userId: actorId,
         action: 'CANCEL_RESIGNATION_REQUEST',
         module: 'employees',
-        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments }),
+        // HRMS_BUG_280 — structured status change (old → new) + actor for the Edit Log
+        details: JSON.stringify({ resignationId: id, requestNo: resNo || null, employeeId: resignation.employeeId, comments, decisionDate, oldStatus: resignation.status, newStatus: 'cancelled', actorName: cancelActorName, actorRole: roleLabelOf(auth?.role) }),
         targetEmployeeId: resignation.employeeId,
+        section: 'Resignation',
+        fieldName: 'status',
+        oldValue: resignation.status,
+        newValue: 'cancelled',
+        requestId: id,
         reason: comments || null,
         approvalStatus: 'cancelled',
       });
@@ -629,9 +660,20 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       const entry = h as { action?: string };
       return entry?.action === 'approve';
     }).length;
-    history.push({ action, actorId, comments: comments || null, decisionDate: decisionDate.toISOString() });
     const currentTierIndex = priorApprovals; // 0-indexed
     const currentTier = tiers[currentTierIndex];
+    // HRMS_BUG_282 — every decision entry records the acting tier (1-based),
+    // the actor's display name + role and the resulting status, so the ESS
+    // timeline can show "HR Admin — Rejected · by <name> (<role>) · date · remarks".
+    const decisionActorName = await actorNameOf(db as unknown as Parameters<typeof actorNameOf>[0], auth as DecisionActor | null, actorId);
+    const decisionStatus = action === 'reject'
+      ? 'rejected'
+      : (currentTierIndex >= tiers.length - 1 ? 'approved' : 'pending_approval');
+    history.push({
+      action, actorId, actorName: decisionActorName, actorRole: roleLabelOf(auth?.role),
+      tier: currentTierIndex + 1, status: decisionStatus,
+      comments: comments || null, decisionDate: decisionDate.toISOString(),
+    });
 
     // ─── Dynamic approver gate — only the CURRENT tier's resolved approver
     // (or the super_admin/tenant_admin/ceo override audience) may decide.
@@ -679,8 +721,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         userId: actorId,
         action: 'REJECT_RESIGNATION_REQUEST',
         module: 'employees',
-        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1 }),
+        // HRMS_BUG_280 — old → new status, actor and readable request number for the Edit Log
+        details: JSON.stringify({ resignationId: id, requestNo: resNo || null, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, oldStatus: resignation.status, newStatus: status, actorName: decisionActorName, actorRole: roleLabelOf(auth?.role) }),
         targetEmployeeId: resignation.employeeId,
+        section: 'Resignation',
+        fieldName: 'status',
+        oldValue: resignation.status,
+        newValue: status,
+        requestId: id,
         reason: comments,
         approvalStatus: 'rejected',
       });
@@ -785,10 +833,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         userId: actorId,
         action: 'APPROVE_RESIGNATION_REQUEST',
         module: 'employees',
-        details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, finalTier: true, noticeDays: finalNoticeDays, lastWorkingDate: approvedLwd ? new Date(approvedLwd).toISOString() : null, noticeStarts: exitAuto.noticeStarts }),
+        // HRMS_BUG_280 — old → new status (the LWD recalculation stays in the details)
+        details: JSON.stringify({ resignationId: id, requestNo: resNo || null, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, finalTier: true, noticeDays: finalNoticeDays, lastWorkingDate: approvedLwd ? new Date(approvedLwd).toISOString() : null, previousLastWorkingDate: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null, noticeStarts: exitAuto.noticeStarts, oldStatus: resignation.status, newStatus: status, actorName: decisionActorName, actorRole: roleLabelOf(auth?.role) }),
         targetEmployeeId: resignation.employeeId,
-        oldValue: resignation.lastWorkingDate ? new Date(resignation.lastWorkingDate).toISOString() : null,
-        newValue: approvedLwd ? new Date(approvedLwd).toISOString() : null,
+        section: 'Resignation',
+        fieldName: 'status',
+        oldValue: resignation.status,
+        newValue: status,
+        requestId: id,
         reason: comments || null,
         approvalStatus: 'approved',
       });
@@ -822,8 +874,14 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       userId: actorId,
       action: 'APPROVE_RESIGNATION_TIER',
       module: 'employees',
-      details: JSON.stringify({ resignationId: id, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, advancedTo: currentTierIndex + 2 }),
+      // HRMS_BUG_280 — old → new status, actor and readable request number for the Edit Log
+      details: JSON.stringify({ resignationId: id, requestNo: resNo || null, employeeId: resignation.employeeId, comments, decisionDate, tier: currentTierIndex + 1, advancedTo: currentTierIndex + 2, oldStatus: resignation.status, newStatus: 'pending_approval', actorName: decisionActorName, actorRole: roleLabelOf(auth?.role) }),
       targetEmployeeId: resignation.employeeId,
+      section: 'Resignation',
+      fieldName: 'status',
+      oldValue: resignation.status,
+      newValue: 'pending_approval',
+      requestId: id,
       reason: comments || null,
       approvalStatus: 'pending',
     });

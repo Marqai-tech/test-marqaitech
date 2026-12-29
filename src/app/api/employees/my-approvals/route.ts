@@ -245,7 +245,7 @@ async function activeTiers(db: any, tenantId: string | null, type: string): Prom
  *  HRMS_BUG_566 — every level carries its own status (waiting / pending /
  *  approved / rejected) plus the recorded decision date and approver comment
  *  when the level was decided. */
-function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = [], history: unknown[] = []): Array<{ tier: number; approverName: string; status: string; actedAt: string | null; comment: string | null }> {
+function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = [], history: unknown[] = [], actorNames: Map<string, string> = new Map()): Array<{ tier: number; approverName: string; status: string; actedAt: string | null; actedBy: string | null; comment: string | null }> {
   const entries = history.map((h) => (h && typeof h === 'object' ? h as Record<string, unknown> : {}));
   // Decisions in recorded order; a final approval carries no tier index.
   const decisions = entries.filter((h) => ['approved', 'approve', 'rejected', 'reject'].includes(String(h?.action || '')));
@@ -254,18 +254,44 @@ function buildChain(tiers: WorkflowTier[], idx0: number, decided: string[] = [],
     let hit: Record<string, unknown> | undefined;
     const cand = decisions[cursor];
     const isLast = i === tiers.length - 1;
-    if (cand && (Number(cand?.tier) === i || Number(cand?.tier) === i + 1 || (cand?.tier == null && isLast))) {
+    // HRMS_BUG_282 — entries carry the acting tier (1-based) since the fix;
+    // legacy entries without one keep their recorded order (cursor), so an
+    // approve-then-reject chain pairs each level with ITS OWN decision.
+    const candTier = cand?.tier == null || cand?.tier === '' ? null : Number(cand.tier);
+    if (cand && (candTier === i || candTier === i + 1 || (candTier == null && (cursor === i || isLast)))) {
       hit = cand;
       cursor++;
     }
+    const actorId = hit?.actorId ? String(hit.actorId) : (hit?.userId ? String(hit.userId) : '');
+    const actedBy = hit?.actorName ? String(hit.actorName) : (actorId ? (actorNames.get(actorId) || null) : null);
     return {
       tier: i + 1,
       approverName: t.approverName || t.employeeName || t.approverType,
       status: decided[i] || (i < idx0 ? 'approved' : i === idx0 ? 'pending' : 'waiting'),
       actedAt: hit?.at ? String(hit.at) : (hit?.decisionDate ? String(hit.decisionDate) : null),
+      actedBy,
       comment: hit?.comments ? String(hit.comments) : (hit?.reason ? String(hit.reason) : null),
     };
   });
+}
+
+/** HRMS_BUG_282 — display names for the actors referenced by approval-history entries. */
+async function actorNamesFor(db: { user?: { findMany: (args: { where: { id: { in: string[] } }; select: { id: true; name: true; email: true } }) => Promise<Array<{ id: string; name: string | null; email: string | null }>> } }, rows: Array<{ approvalHistory?: unknown }>): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  const ids = new Set<string>();
+  for (const r of rows) {
+    for (const h of jsonbArray(r.approvalHistory)) {
+      const id = (h as { actorId?: unknown; userId?: unknown })?.actorId || (h as { userId?: unknown })?.userId;
+      if (id && !(h as { actorName?: unknown })?.actorName) ids.add(String(id));
+    }
+  }
+  if (ids.size) {
+    try {
+      const users = await db.user!.findMany({ where: { id: { in: [...ids].slice(0, 200) } }, select: { id: true, name: true, email: true } });
+      for (const u of users) names.set(u.id, u.name || u.email || u.id);
+    } catch { /* names stay unresolved — the chain then shows date + remarks only */ }
+  }
+  return names;
 }
 
 export async function GET(req: NextRequest) {
@@ -538,6 +564,8 @@ export async function GET(req: NextRequest) {
           ORDER BY r."createdAt" DESC LIMIT 150`;
         const rows = await db.$queryRawUnsafe(sql) as any[];
         const out: any[] = [];
+        // HRMS_BUG_282 — names for legacy history entries that predate actorName
+        const resActorNames = await actorNamesFor(db as unknown as Parameters<typeof actorNamesFor>[0], rows);
         for (const r of rows) {
           const pending = PENDING_STATUSES.includes(String(r.status));
           if (!scopes.override && !pending && !decidedByMe(r.approvalHistory, me)) continue;
@@ -575,7 +603,7 @@ export async function GET(req: NextRequest) {
             designation: r.desgTitle || r.designation || '—',
             submittedBy: r.submittedByName || null,
             currentTierIndex: tierIdx,
-            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided, resHist) : undefined,
+            chain: tiers.length ? buildChain(tiers, tierIdx, resDecided, resHist, resActorNames) : undefined,
             // BUG_310 — the row's own RES-nnn wins over the shared REQ-nnn ref
             requestNo: r.requestNo || null,
             _bucket: bucket,
