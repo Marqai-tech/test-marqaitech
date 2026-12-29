@@ -274,10 +274,15 @@ function AscentChart({ events, j }: { events: GrowthEvent[]; j: Journey }) {
   const span = Math.max(1, t1 - t0);
   const x = (t: number) => pl + ((t - t0) / span) * (W - pl - pr);
   const LEVELS = j.LEVELS;
+  // Career ASSENT: level 1 sits at the BOTTOM of the chart and every step up
+  // rises towards the top (the previous mapping drew the lowest level at the
+  // top, so promotions appeared to go DOWN). A single-level journey is centred.
   const y = (l: string) => {
     const idx = LEVELS.indexOf(l);
-    const denom = Math.max(1, LEVELS.length - 1);
-    return pt + (idx === -1 ? denom : idx) / denom * (H - pt - pb);
+    const inner = H - pt - pb;
+    if (LEVELS.length <= 1) return pt + inner / 2;
+    const step = idx === -1 ? LEVELS.length - 1 : idx;
+    return pt + (1 - step / (LEVELS.length - 1)) * inner;
   };
 
   // Build the step path, splitting segments on an exit gap.
@@ -786,7 +791,8 @@ export default function GrowthPathHistoryPage() {
           <div className="stack">
             <Card title="Time at each level">
               <div className="lv-ladder">
-                {j.LEVELS.map((l) => {
+                {/* Ladder reads top-down: highest level first, current level highlighted */}
+                {[...j.LEVELS].reverse().map((l) => {
                   const t = j.lvTime[l] || 0;
                   const isNow = l === j.currentLevel;
                   return (

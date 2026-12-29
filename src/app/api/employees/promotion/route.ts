@@ -712,6 +712,9 @@ export async function POST(request: Request) {
       currentDesignationId: str(emp.designationId) || null,
       currentTitle: str(emp.designation) || null,
       employeeDepartmentId: str(emp.departmentId) || null,
+      // Accept the Designations master id OR the title (the picker sends titles;
+      // API clients may send the id) — the resolver tries id first, then title.
+      proposedId: toDesignation,
       proposedTitle: toDesignation,
       promotionType,
     });

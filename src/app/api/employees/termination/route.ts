@@ -9,6 +9,7 @@ import { resolveTierApprovers } from '@/lib/approverResolve';
 import { loadActiveWorkflowTiers } from '@/lib/approvalScopes';
 /* BUG_310 — readable running request numbers per tenant (TERM-001 …) */
 import { nextRequestNumber } from '@/lib/request-numbering';
+import { canEditEmployeeRecords } from '@/lib/roleAccess';
 
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
 const defaults = { enabled: true, allowedRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], notificationRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], finalStatus: 'terminated', deactivateAccount: true, finalSettlementRequired: true, notifyReportingManager: true };
@@ -40,6 +41,16 @@ async function backfillRequestNos(db: any, tenantId: string | null | undefined):
 
 export async function GET(request: Request) {
   const db = await getDb(request); const token = getTokenFromHeaders(request); const decoded = token ? await verifyToken(token) : null; if (!decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers }); const u = new URL(request.url);
+  // Fresh tenant DBs have no "Termination" table until the first POST — the
+  // list GET must create it too (it returned 500 / an empty picker otherwise).
+  await ensureSchema(db);
+  // The termination register (every employee's separation records) is HR-only —
+  // a plain employee must never list it (own notice is served by [id] / the
+  // notice page with an own-record check).
+  const listRole = String((decoded as any).role || 'employee').toLowerCase();
+  if (!canEditEmployeeRecords(listRole)) {
+    return NextResponse.json({ error: 'Only HR / admins can view the termination register' }, { status: 403, headers });
+  }
   /* BUG_314 / HRMS_BUG_569 / HRMS_BUG_577 / HRMS_BUG_578 — Select Employee list
      for the termination form: only ACTIVE employees (status active / on_leave,
      lifecycle active, DOJ <= today) with no pending / approved / completed
@@ -51,6 +62,13 @@ export async function GET(request: Request) {
   if (u.searchParams.get('selectEmployees') === '1') {
     try {
       const q = String(u.searchParams.get('q') || '').trim();
+      // The Resignation table is also created lazily — skip that exclusion on a
+      // tenant DB that does not have it yet instead of failing the whole picker.
+      let resignationClause = '';
+      try {
+        const reg = (await db.$queryRawUnsafe(`SELECT to_regclass('"Resignation"') AS r`)) as Array<{ r: string | null }>;
+        if (reg?.[0]?.r) resignationClause = `AND NOT EXISTS (SELECT 1 FROM "Resignation" rs WHERE rs."employeeId" = e."id" AND rs."status" IN ('pending','pending_approval','approved','notice_period','completed'))`;
+      } catch { /* no Resignation table yet */ }
       const rows = (await db.$queryRawUnsafe(
         `SELECT e."id", e."firstName", e."lastName", e."employeeId" AS "code", e."status", e."employeeStatus", e."dateOfJoining",
                 d."name" AS "department", des."title" AS "designation", b."name" AS "branch",
@@ -64,7 +82,7 @@ export async function GET(request: Request) {
             AND (e."lifecycleStatus" IS NULL OR e."lifecycleStatus" = 'active')
             AND e."dateOfJoining" IS NOT NULL AND e."dateOfJoining" <= NOW()
             AND NOT EXISTS (SELECT 1 FROM "Termination" t WHERE t."employeeId" = e."id" AND t."status" IN ('pending','approved','processing','completed'))
-            AND NOT EXISTS (SELECT 1 FROM "Resignation" rs WHERE rs."employeeId" = e."id" AND rs."status" IN ('pending','pending_approval','approved','notice_period','completed'))
+            ${resignationClause}
             AND ($1::text = '' OR e."firstName" ILIKE '%' || $1 || '%' OR e."lastName" ILIKE '%' || $1 || '%' OR CONCAT(e."firstName", ' ', e."lastName") ILIKE '%' || $1 || '%' OR e."employeeId" ILIKE '%' || $1 || '%')
           ORDER BY e."firstName" ASC, e."lastName" ASC LIMIT 500`,
         q,
