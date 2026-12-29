@@ -132,6 +132,21 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
           if (name) subject = r.employeeId ? `${name} (${r.employeeId})` : name;
           subjectSub = [r.fromDept, r.toDept].filter(Boolean).join(' to ') || null;
         }
+      } else if (refTable === 'promotion' && refId) {
+        // HRMS_BUG_575 — Promotion chains: the employee + the move, never a bare id.
+        const rows = (await db.$queryRawUnsafe(
+          `SELECT e."firstName", e."lastName", e."employeeId", r."fromDesignation", r."toDesignation", r."requestNo"
+             FROM "Promotion" r
+             LEFT JOIN "Employee" e ON e."id" = r."employeeId"
+            WHERE r."id" = $1 LIMIT 1`, refId,
+        ).catch(() => [])) as Array<Record<string, unknown>>;
+        const r = rows?.[0];
+        if (r) {
+          const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
+          if (name) subject = r.employeeId ? `${name} (${r.employeeId})` : name;
+          const move = [r.fromDesignation, r.toDesignation].filter(Boolean).join(' → ');
+          subjectSub = [move, r.requestNo ? `Ref. ${r.requestNo}` : null].filter(Boolean).join(' · ') || null;
+        }
       } else if (UPDATE_REQUEST_REF_TABLES.includes(refTable) && refId) {
         const row = await db.employeeUpdateRequest?.findUnique({
           where: { id: refId },

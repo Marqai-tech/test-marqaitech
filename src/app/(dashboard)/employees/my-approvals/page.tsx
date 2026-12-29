@@ -71,6 +71,8 @@ const ENGINE_LABELS: Record<string, string> = {
   termination: 'Termination',
   resignation: 'Resignation',
   employee_activation: 'Employee Activation',
+  // HRMS_BUG_575 — Promotion chains run on the engine.
+  promotion: 'Promotion',
 };
 
 /* BUG_527 — History tab status chips (engine status → label + badge tone). */
