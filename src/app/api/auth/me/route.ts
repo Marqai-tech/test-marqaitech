@@ -3,7 +3,7 @@ import { getDb, getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { isLiveMode, isDemoMode } from '@/lib/site-mode';
 import { getHiddenSlugsForRequest } from '@/lib/tenant-filter';
-import { getMeCached, setMeCached, ME_CACHE_MS } from '@/lib/me-response-cache';
+import { getMeCached, setMeCached, ME_CACHE_MS, invalidateMeCacheForUser } from '@/lib/me-response-cache';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
 import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
@@ -240,6 +240,23 @@ export async function GET(request: Request) {
         dataDb = platformDb;
       }
     }
+
+    // ─── HRMS_BUG_579 — separated-employee gate ───
+    // A terminated employee whose effective / last working day is over loses
+    // the session: 401 makes the shell drop the stored token and return to
+    // login (where the login path shows "Your account is deactivated").
+    // Resolved on the tenant DB (tenant-aware); best-effort on lookup failure.
+    try {
+      const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY } = await import('@/lib/exit-access');
+      const exit = await resolveExitAccess(dataDb as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
+      if (exit.deactivated) {
+        invalidateMeCacheForUser(String(user.id));
+        if (String(user.status) === 'active') {
+          await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
+        }
+        return NextResponse.json(ACCOUNT_DEACTIVATED_BODY, { status: 401, headers: corsHeaders() });
+      }
+    } catch { /* gate lookup failed — keep the session */ }
 
     let employeeData = null;
     let profileAvatar = user.avatar as string | null;

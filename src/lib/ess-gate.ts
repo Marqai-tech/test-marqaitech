@@ -35,12 +35,16 @@
 
 import type { PrismaClient } from '@/generated/prisma/client';
 import type { LifecycleStatus } from '@/lib/employee-lifecycle';
+import { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY } from '@/lib/exit-access';
 
 // ─── 403 payload (exact shape required by the bug sheet) ────────────────
 export const ESS_NOT_ACTIVATED_BODY = {
   error: 'Account not activated',
   code: 'NOT_ACTIVATED',
 } as const;
+
+/** HRMS_BUG_579 — separated / terminated employee: a distinct 403 payload. */
+export const ESS_ACCOUNT_DEACTIVATED_BODY = ACCOUNT_DEACTIVATED_BODY;
 
 // ─── Pure status helpers ────────────────────────────────────────────────
 
@@ -122,7 +126,7 @@ export type EssGateResult =
   | {
       ok: false;
       status: 403;
-      body: typeof ESS_NOT_ACTIVATED_BODY;
+      body: typeof ESS_NOT_ACTIVATED_BODY | typeof ACCOUNT_DEACTIVATED_BODY;
       lifecycleStatus: string;
     };
 
@@ -133,6 +137,12 @@ export type EssGateResult =
  * only when lifecycleStatus is 'active' (or the legacy status fallback, or
  * the user has NO employee record at all — admins/super admins/managers and
  * other non-employee roles pass untouched).
+ *
+ * HRMS_BUG_579 — an ACTIVATED employee whose separation took effect (approved
+ * termination past its last working day, or an already separated / deactivated
+ * account) is rejected with 403 { code: ACCOUNT_DEACTIVATED } instead of a
+ * misleading NOT_ACTIVATED: the backend refuses API calls for terminated
+ * accounts even before the daily exit sweep flips the status.
  *
  * Usage in a route (db from '@/lib/db' or resolveAuthenticatedUser):
  *
@@ -161,6 +171,26 @@ export async function assertEssActivated(
   // No employee record → admin/manager/service account — pass.
   if (!employee) return { ok: true, employeeId: null };
 
+  // HRMS_BUG_579 — separation / deactivation check (account status, approved
+  // termination past its last working day, separated employee record).
+  let lastWorkingDayOpen = false;
+  try {
+    const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId, role });
+    if (exit.deactivated) {
+      return {
+        ok: false,
+        status: 403,
+        body: ACCOUNT_DEACTIVATED_BODY,
+        lifecycleStatus: String(employee.lifecycleStatus || '').toLowerCase(),
+      };
+    }
+    // HRMS_BUG_571 — a separated employee whose last working day is still
+    // running keeps ESS access through the LWD even though lifecycleStatus
+    // already moved to 'exited'.
+    lastWorkingDayOpen = exit.lastWorkingDayOpen;
+  } catch { /* exit lookup failed — fall through to the activation check */ }
+
+  if (lastWorkingDayOpen) return { ok: true, employeeId: employee.id };
   const ls = String(employee.lifecycleStatus || '').toLowerCase();
   if (isEssActivated(ls)) return { ok: true, employeeId: employee.id };
 

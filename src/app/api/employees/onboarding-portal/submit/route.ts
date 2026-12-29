@@ -322,7 +322,19 @@ export async function GET(request: Request) {
     }
 
     const active = lifecycleStatus === 'active';
-    const canAccessEss = active;
+    // HRMS_BUG_571 / HRMS_BUG_579 — the shell lock follows the exit access
+    // state: a separated employee whose last working day is still running keeps
+    // the shell open; once the LWD is over (or the account is deactivated) the
+    // shell locks exactly like an unactivated joiner.
+    let essLocked = !active;
+    let exitState: 'n/a' | 'lwd_open' | 'deactivated' = 'n/a';
+    try {
+      const { resolveExitAccess } = await import('@/lib/exit-access');
+      const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(auth.userId), role: String((auth as { role?: string }).role || '') });
+      if (exit.deactivated) { essLocked = true; exitState = 'deactivated'; }
+      else if (exit.lastWorkingDayOpen) { essLocked = false; exitState = 'lwd_open'; }
+    } catch { /* exit lookup failed — lifecycle status alone decides */ }
+    const canAccessEss = !essLocked;
 
     // BUG_302 — include sectionName + submittedAt so the submitted-status page
     // can render every section with its NAME and its submitted date/time even
@@ -355,6 +367,9 @@ export async function GET(request: Request) {
       employee,
       active,
       canAccessEss,
+      // HRMS_BUG_571 — shell lock decision (exit-aware); exitState explains it
+      essLocked,
+      exitState,
       sections: sections.map((s) => ({ sectionKey: s.sectionKey, sectionName: s.sectionName, status: s.status, remarks: s.remarks, submittedAt: s.submittedAt })),
       enabledSections,
       lifecycleStatus,
