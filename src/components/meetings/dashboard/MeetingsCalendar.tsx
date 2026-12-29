@@ -144,7 +144,11 @@ export default function MeetingsCalendar({ onOpenMeeting }: { onOpenMeeting: (m:
           <button onClick={() => shift(1)} aria-label="Next">
             <ChevronRight size={11} />
           </button>
-          <button onClick={() => setCursor(new Date())} style={{ width: 'auto', padding: '0 7px', fontSize: 9.5, fontWeight: 700 }}>
+          {/* Jump to the COMPANY clock's today (now.date from the shared store,
+              falling back to todayYMD) — parseISO keeps midnight local so the
+              day/week/month label lands on the right period even when the
+              browser timezone is behind the tenant timezone. */}
+          <button onClick={() => setCursor(parseISO(today))} style={{ width: 'auto', padding: '0 7px', fontSize: 9.5, fontWeight: 700 }}>
             Today
           </button>
         </div>

@@ -2,19 +2,18 @@
 /* =========================================================================
  * /meetings/book-room — Book Meeting Room: filter panel, live room grid,
  * booking form with overlap prevention, existing reservations w/ edit
- * and cancel.
+ * and cancel. Read-only room catalog — Add / Edit / Delete room
+ * management lives on the Meeting Rooms page (/meetings/rooms).
  * ======================================================================= */
 import React, { useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { DoorOpen, Filter, CalendarDays, Clock, Users, Check, X, RotateCcw, LayoutGrid, List, Info, Pencil, Trash2, ChevronRight, Plus } from 'lucide-react';
+import { DoorOpen, Filter, CalendarDays, Clock, Users, Check, X, RotateCcw, LayoutGrid, List, Info, Pencil, Trash2, ChevronRight } from 'lucide-react';
 import { useApp } from '@/components/meetings/DataProvider';
-import type { Room, RoomInput } from '@/lib/meetings/types';
+import type { Room } from '@/lib/meetings/types';
 import PageBanner from '@/components/meetings/PageBanner';
-import { RoomFormModal, RoomDeleteModal } from '@/components/meetings/RoomManageModal';
 import { fmtDate, fmtRange, fmtTime, roomConflict, toMin, fromMin, todayYMD } from '@/lib/meetings/utils';
 
 const FEATURES = ['Projector', 'Video Conferencing', 'Whiteboard', 'Air Conditioning'];
-const ROOM_ADMIN_ROLES = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'company_hr_admin'];
 const TIME_OPTIONS = (() => {
   const out: string[] = [];
   for (let h = 0; h < 24; h++) for (const m of [0, 30]) out.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
@@ -32,7 +31,7 @@ export default function BookMeetingRoomPage() {
 }
 
 function BookMeetingRoom() {
-  const { db, actions, role, mode } = useApp();
+  const { db, actions } = useApp();
   const params = useSearchParams();
   const router = useRouter();
   const preRoom = params.get('roomId');
@@ -44,10 +43,11 @@ function BookMeetingRoom() {
   const [fltFeats, setFltFeats] = useState<string[]>([]);
   const [grid, setGrid] = useState(true);
 
-  /* Admin room management (Issue 2): Add / Edit / Delete dialogs. */
-  const canManageRooms = mode === 'local' || ROOM_ADMIN_ROLES.includes(role || '');
-  const [roomModal, setRoomModal] = useState<{ room: Room | null } | null>(null); // { room: null } → Add
-  const [deleteTarget, setDeleteTarget] = useState<Room | null>(null);
+  /* Initial room surface: only the first 3 room cards render; scrolling
+   * the room list (or tapping the "+N more" link) reveals the rest, so a
+   * long catalog never stretches the page. Filter changes re-apply the
+   * initial 3-room view (set directly in the filter handlers). */
+  const [visibleCount, setVisibleCount] = useState(3);
 
   const [selRoom, setSelRoom] = useState<string | null>(null);
   const [bkDate, setBkDate] = useState(todayYMD());
@@ -105,21 +105,6 @@ function BookMeetingRoom() {
     }
   };
 
-  const saveRoom = async (input: RoomInput): Promise<boolean> => {
-    if (!roomModal || !roomModal.room) {
-      const created = await actions.createRoom(input);
-      return !!created;
-    }
-    const updated = await actions.updateRoom(roomModal.room.id, input);
-    return !!updated;
-  };
-
-  const removeRoom = async (): Promise<boolean> => {
-    if (!deleteTarget) return false;
-    const removed = await actions.deleteRoom(deleteTarget.id);
-    return removed === 'deleted' || removed === 'retired';
-  };
-
   if (!db) return <div className="content"><div style={{ padding: 40, textAlign: 'center', color: 'var(--muted)' }}>Loading…</div></div>;
 
   return (
@@ -169,7 +154,7 @@ function BookMeetingRoom() {
               <label>Capacity</label>
               <div className="inp">
                 <Users size={14} />
-                <select value={fltCap} onChange={(e) => setFltCap(e.target.value)}>
+                <select value={fltCap} onChange={(e) => { setFltCap(e.target.value); setVisibleCount(3); }}>
                   <option value="0">Any</option>
                   <option value="6">6+ seats</option>
                   <option value="8">8+ seats</option>
@@ -186,7 +171,10 @@ function BookMeetingRoom() {
                     <input
                       type="checkbox"
                       checked={fltFeats.includes(f)}
-                      onChange={(e) => setFltFeats((prev) => (e.target.checked ? [...prev, f] : prev.filter((x) => x !== f)))}
+                      onChange={(e) => {
+                        setFltFeats((prev) => (e.target.checked ? [...prev, f] : prev.filter((x) => x !== f)));
+                        setVisibleCount(3);
+                      }}
                     />
                     {f}
                   </label>
@@ -217,11 +205,6 @@ function BookMeetingRoom() {
             <h3>
               Available Meeting Rooms ({filteredRooms.length})
             </h3>
-            {canManageRooms && (
-              <button className="btn primary sm" style={{ marginLeft: 10 }} onClick={() => setRoomModal({ room: null })}>
-                <Plus size={12} /> Add Meeting Room
-              </button>
-            )}
             <span className="spacer" />
             <div className="seg violet">
               <button className={grid ? 'on' : ''} onClick={() => setGrid(true)}>
@@ -233,8 +216,20 @@ function BookMeetingRoom() {
             </div>
           </div>
 
-          <div style={{ display: grid ? 'grid' : 'flex', gridTemplateColumns: 'repeat(auto-fill,minmax(240px,1fr))', flexDirection: grid ? undefined : 'column', gap: 14, marginTop: 12, alignItems: 'stretch' }}>
-            {filteredRooms.map((r) => {
+          {/* -------- Room list: independent scroll region --------
+             Starts with 3 cards and appends 3 more as you approach the
+             bottom; the page below (booking form, reservations) stays put. */}
+          <div
+            style={{ maxHeight: 'min(920px, 100vh)', overflowY: 'auto', marginTop: 12, paddingRight: 2 }}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+                setVisibleCount((c) => (c < filteredRooms.length ? c + 3 : c));
+              }
+            }}
+          >
+          <div style={{ display: grid ? 'grid' : 'flex', gridTemplateColumns: 'repeat(auto-fill,minmax(240px,1fr))', flexDirection: grid ? undefined : 'column', gap: 14, alignItems: 'stretch' }}>
+            {filteredRooms.slice(0, visibleCount).map((r) => {
               const busy = roomState(r);
               const selected = selRoom === r.id;
               return (
@@ -248,6 +243,7 @@ function BookMeetingRoom() {
                     boxShadow: 'var(--shadow)',
                     display: 'flex',
                     flexDirection: 'column',
+                    flexShrink: 0, // list view must not squash cards inside the scroller
                   }}
                 >
                   <div style={{ position: 'relative', flex: 'none' }}>
@@ -278,16 +274,6 @@ function BookMeetingRoom() {
                       ))}
                     </div>
                     <div style={{ background: '#f6f7f9', borderRadius: 9, padding: '7px 9px', fontSize: 10.5, color: 'var(--muted)', minHeight: 34, display: 'flex', alignItems: 'center' }}>{r.description}</div>
-                    {canManageRooms && (
-                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', marginTop: 8 }}>
-                        <button className="btn ghost sm" title={`Edit ${r.name}`} onClick={() => setRoomModal({ room: r })}>
-                          <Pencil size={11} /> Edit
-                        </button>
-                        <button className="btn danger sm" title={`Delete ${r.name}`} onClick={() => setDeleteTarget(r)}>
-                          <Trash2 size={11} /> Delete
-                        </button>
-                      </div>
-                    )}
                     <button
                       className={busy ? 'btn ghost' : 'btn primary'}
                       style={{ width: '100%', marginTop: 'auto', height: 38, paddingTop: 0, paddingBottom: 0 }}
@@ -305,7 +291,15 @@ function BookMeetingRoom() {
                 </div>
               );
             })}
-            {filteredRooms.length === 0 && <div className="empty">No rooms match these filters — relax them or add a room.</div>}
+            {filteredRooms.length === 0 && <div className="empty">No rooms match these filters — relax them.</div>}
+          </div>
+          {visibleCount < filteredRooms.length && (
+            <div style={{ display: 'flex', justifyContent: 'center', padding: '12px 0 2px' }}>
+              <button className="link" onClick={() => setVisibleCount((c) => c + 3)}>
+                +{filteredRooms.length - visibleCount} more rooms
+              </button>
+            </div>
+          )}
           </div>
         </div>
       </div>
@@ -499,9 +493,6 @@ function BookMeetingRoom() {
         )}
       </div>
 
-      {/* Issue 2 — admin room management dialogs (add / edit / delete) */}
-      {roomModal && <RoomFormModal key={roomModal.room?.id ?? 'add'} room={roomModal.room} onClose={() => setRoomModal(null)} onSave={saveRoom} />}
-      {deleteTarget && <RoomDeleteModal room={deleteTarget} onClose={() => setDeleteTarget(null)} onConfirm={removeRoom} />}
     </div>
   );
 }

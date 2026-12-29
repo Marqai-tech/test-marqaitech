@@ -2,14 +2,17 @@
 /* =========================================================================
  * /meetings/rooms — All Meeting Rooms: every registered room, live
  * availability today, room details + booking history with edit/cancel.
+ * Admins also manage the room catalog here: Add Meeting Room, per-room
+ * Edit and Delete (Book Meeting Room stays a read-only catalog).
  * ======================================================================= */
 import React, { useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { DoorOpen, Users, Check, CalendarDays, Clock, ChevronRight, Pencil, Trash2, Info, MapPin } from 'lucide-react';
+import { DoorOpen, Users, Check, CalendarDays, Clock, ChevronRight, Pencil, Trash2, Info, MapPin, Plus } from 'lucide-react';
 import { useApp } from '@/components/meetings/DataProvider';
-import type { Room, RoomBooking } from '@/lib/meetings/types';
+import type { Room, RoomBooking, RoomInput } from '@/lib/meetings/types';
 import PageBanner from '@/components/meetings/PageBanner';
 import { Modal } from '@/components/meetings/ui';
+import { RoomFormModal, RoomDeleteModal } from '@/components/meetings/RoomManageModal';
 import { fmtDate, fmtRange, fmtTime, roomConflict, toMin, fromMin, todayYMD } from '@/lib/meetings/utils';
 
 const TIME_OPTIONS = (() => {
@@ -19,6 +22,8 @@ const TIME_OPTIONS = (() => {
 })();
 const DURATIONS = [30, 60, 90, 120, 180];
 const PURPOSES = ['Team Discussion', 'Client Presentation', 'Interview', 'Workshop', 'Training', 'Brainstorming', 'Review'];
+/* Roles allowed to manage the room catalog (add / edit / delete). */
+const ROOM_ADMIN_ROLES = ['super_admin', 'tenant_admin', 'admin', 'hr_admin', 'company_hr_admin'];
 
 export default function AllRoomsPage() {
   return (
@@ -29,7 +34,7 @@ export default function AllRoomsPage() {
 }
 
 function AllRooms() {
-  const { db, actions } = useApp();
+  const { db, actions, role, mode } = useApp();
   const router = useRouter();
   const params = useSearchParams();
   const [detail, setDetail] = useState<string | null>(params.get('focus'));
@@ -39,6 +44,27 @@ function AllRooms() {
   const [bkDur, setBkDur] = useState(60);
   const [bkPurpose, setBkPurpose] = useState('Team Discussion');
   const [bkInvite, setBkInvite] = useState(true);
+
+  /* Admin room management (add / edit / delete dialogs). Same gate as the
+   * prototype's Book screen so behaviour is identical for every admin. */
+  const canManageRooms = mode === 'local' || ROOM_ADMIN_ROLES.includes(role || '');
+  const [roomModal, setRoomModal] = useState<{ room: Room | null } | null>(null); // { room: null } → Add
+  const [deleteTarget, setDeleteTarget] = useState<Room | null>(null);
+
+  const saveRoom = async (input: RoomInput): Promise<boolean> => {
+    if (!roomModal || !roomModal.room) {
+      const created = await actions.createRoom(input);
+      return !!created;
+    }
+    const updated = await actions.updateRoom(roomModal.room.id, input);
+    return !!updated;
+  };
+
+  const removeRoom = async (): Promise<boolean> => {
+    if (!deleteTarget) return false;
+    const removed = await actions.deleteRoom(deleteTarget.id);
+    return removed === 'deleted' || removed === 'retired';
+  };
 
   if (!db) return <div className="content"><div style={{ padding: 40, textAlign: 'center', color: 'var(--muted)' }}>Loading…</div></div>;
   const today = todayYMD();
@@ -76,6 +102,15 @@ function AllRooms() {
         onButtonClick={() => router.push('/meetings/book-room')}
       />
 
+      {/* Admin toolbar: add rooms here (management lives on this page). */}
+      {canManageRooms && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', margin: '0 0 12px' }}>
+          <button className="btn primary sm" onClick={() => setRoomModal({ room: null })}>
+            <Plus size={12} /> Add Meeting Room
+          </button>
+        </div>
+      )}
+
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(250px,1fr))', gap: 14, alignItems: 'stretch' }}>
         {db.rooms.map((r) => {
           const busy = roomConflict(r.id, { date: today, startTime: '00:00', endTime: '23:59' }, db.meetings, db.bookings);
@@ -110,6 +145,16 @@ function AllRooms() {
                     Details
                   </button>
                 </div>
+                {canManageRooms && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                    <button className="btn ghost sm" style={{ flex: 1, height: 30, paddingTop: 0, paddingBottom: 0 }} title={`Edit ${r.name}`} onClick={() => setRoomModal({ room: r })}>
+                      <Pencil size={11} /> Edit
+                    </button>
+                    <button className="btn danger sm" style={{ flex: 1, height: 30, paddingTop: 0, paddingBottom: 0 }} title={`Delete ${r.name}`} onClick={() => setDeleteTarget(r)}>
+                      <Trash2 size={11} /> Delete
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -257,6 +302,9 @@ function AllRooms() {
           )}
         </Modal>
       )}
+      {/* admin room management dialogs (add / edit / delete) */}
+      {roomModal && <RoomFormModal key={roomModal.room?.id ?? 'add'} room={roomModal.room} onClose={() => setRoomModal(null)} onSave={saveRoom} />}
+      {deleteTarget && <RoomDeleteModal room={deleteTarget} onClose={() => setDeleteTarget(null)} onConfirm={removeRoom} />}
     </div>
   );
 }
