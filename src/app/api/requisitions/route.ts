@@ -593,7 +593,7 @@ export async function POST(request: Request) {
               AND (r."status" IS NULL OR r."status" NOT IN ('filled','closed','cancelled'))
               AND NOT EXISTS (
                 SELECT 1 FROM "JobPosting" jp
-                 WHERE jp."requisitionId" = r."id"
+                 WHERE (jp."requisitionId" = r."id" OR jp."id" = r."jobPostingId")
                    AND jp."status" IN ('filled','closed','cancelled')
               )
             ORDER BY r."createdAt" DESC LIMIT 1`,

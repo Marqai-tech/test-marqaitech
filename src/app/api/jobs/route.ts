@@ -226,8 +226,18 @@ export async function POST(req: NextRequest) {
       return { id, ...body, department: { name: '' } };
     });
 
-    // Task 165: link the requisition to this job posting
+    // Task 165: link the requisition to this job posting (TWO-WAY).
+    // BUG-REC-007 close-out: previously only Requisition.jobPostingId was
+    // written — JobPosting.requisitionId stayed NULL (the prisma create above
+    // has no requisitionId field), so downstream "which requisition made this
+    // job" logic (fill/close sync, duplicate guard) could never match the pair.
     if (requisitionId) {
+      try {
+        await db.$executeRawUnsafe(
+          `UPDATE "JobPosting" SET "requisitionId" = $1 WHERE "id" = $2`,
+          requisitionId, (jobPosting as any).id,
+        );
+      } catch { /* non-fatal */ }
       try {
         await db.$executeRawUnsafe(
           `UPDATE "Requisition" SET "jobPostingId" = $1, "status" = 'in_progress' WHERE "id" = $2`,

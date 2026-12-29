@@ -689,7 +689,7 @@ export async function PATCH(
             // resubmission (covers legacy rows whose status was never synced).
             `NOT EXISTS (
               SELECT 1 FROM "JobPosting" jp
-               WHERE jp."requisitionId" = r."id"
+               WHERE (jp."requisitionId" = r."id" OR jp."id" = r."jobPostingId")
                  AND jp."status" IN ('filled','closed','cancelled')
             )`,
           ];
