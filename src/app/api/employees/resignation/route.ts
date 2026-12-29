@@ -115,10 +115,15 @@ export async function GET(request: Request) {
     // build the clearance checklist (owners + due dates) for every separation.
     let pnSection: ProbationNoticeSection | null = null;
     let separationSteps: ConfigChecklistStep[] | null = null;
+    // HRMS_BUG_281 — rejected-request display window (Employee Configuration →
+    // Onboarding & Separation → "Rejected request visible for (hours)", default 48)
+    let rejectedDisplayHours = 48;
     try {
       const rules = await getEmpModuleRules(db as unknown as EmpRulesDb, tenantId || null);
       pnSection = rules.probationNotice;
       separationSteps = rules.onboardingSeparation?.separation ?? null;
+      const hours = Number(rules.onboardingSeparation?.rejectedRequestVisibleHours);
+      if (Number.isFinite(hours) && hours >= 0) rejectedDisplayHours = Math.min(hours, 8760);
     } catch (rulesErr) {
       console.warn('[Resignation GET] employee-module rules load failed (non-fatal):', rulesErr);
     }
@@ -434,6 +439,19 @@ export async function GET(request: Request) {
       // win over the snapshot stored on the request at submission time.
       const liveName = `${r.empFirstName || ''} ${r.empLastName || ''}`.trim();
 
+      // HRMS_BUG_281 — a rejected request stays a status card on top of "My
+      // Resignation" only until decisionDate + configured hours; after that it
+      // is history (the page moves it to the Past requests section).
+      let rejectedVisibleUntil: string | null = null;
+      let rejectedExpired = false;
+      if (r.status === 'rejected') {
+        const decidedAt = new Date(r.decisionDate || r.updatedAt || r.createdAt);
+        if (!isNaN(decidedAt.getTime())) {
+          rejectedVisibleUntil = new Date(decidedAt.getTime() + rejectedDisplayHours * 60 * 60 * 1000).toISOString();
+          rejectedExpired = Date.now() >= Date.parse(rejectedVisibleUntil);
+        }
+      }
+
       return {
         id: r.id,
         employeeId: r.employeeId,
@@ -460,6 +478,9 @@ export async function GET(request: Request) {
         status: r.status,
         rejectionReason: r.rejectionReason || null,
         decisionDate: r.decisionDate || null,
+        // HRMS_BUG_281 — display window for a rejected request (ESS page)
+        rejectedVisibleUntil,
+        rejectedExpired,
         surveyAnswers: (() => { try { return r.surveyAnswers ? JSON.parse(String(r.surveyAnswers)) : null; } catch { return parseJsonbArray(r.surveyAnswers) || null; } })(),
         approvalHistory: approvalHistoryOut,
         // BUG_542 — config-driven steps with owners + due dates
@@ -514,6 +535,8 @@ export async function GET(request: Request) {
         earlyReleaseAllowed,
         withdrawalUntil: pnSection?.withdrawalUntil || 'HR approval',
         noticeStarts: exitAuto.noticeStarts,
+        // HRMS_BUG_281 — rejected-request display window (hours)
+        rejectedDisplayHours,
       },
       exitAutoActions: exitAuto,
     };

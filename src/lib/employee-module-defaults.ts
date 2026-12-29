@@ -312,6 +312,13 @@ export interface OnboardingSeparationSection {
    * 0 disables reinstatement (every return is a rejoin).
    */
   reinstatementGraceDays: number
+  /**
+   * HRMS_BUG_281 — how long (hours) a REJECTED resignation request stays on
+   * top of the employee's "My Resignation" page as a status card. After the
+   * window it moves to the page's history section and only the normal
+   * application form shows. Measured from the decision date.
+   */
+  rejectedRequestVisibleHours: number
   blockFF: boolean
   autoLetters: boolean
 }
@@ -340,6 +347,7 @@ export const DEFAULT_ONBOARDING_SEPARATION: OnboardingSeparationSection = {
   exitInterview: 'Mandatory',
   rehireDefault: 'Decide at exit',
   reinstatementGraceDays: 30,
+  rejectedRequestVisibleHours: 48,
   blockFF: true,
   autoLetters: true,
 }

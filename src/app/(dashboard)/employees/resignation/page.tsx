@@ -133,6 +133,9 @@ interface MineRow {
   status: string;
   rejectionReason: string | null;
   decisionDate: string | null;
+  // HRMS_BUG_281 — rejected-request display window (server-computed from Employee Configuration)
+  rejectedVisibleUntil: string | null;
+  rejectedExpired: boolean;
   createdAt: string;
   updatedAt: string;
   approvalHistory: ApprovalEntry[];
@@ -340,6 +343,8 @@ export default function ResignationPage() {
         status: String(r.status || ''),
         rejectionReason: (r.rejectionReason as string) || null,
         decisionDate: (r.decisionDate as string) || null,
+        rejectedVisibleUntil: (r.rejectedVisibleUntil as string) || null,
+        rejectedExpired: Boolean(r.rejectedExpired),
         createdAt: String(r.createdAt || ''),
         updatedAt: String(r.updatedAt || ''),
         approvalHistory: asApprovalEntries(r.approvalHistory),
@@ -454,6 +459,22 @@ export default function ResignationPage() {
     () => mine.find((r) => ['pending', 'pending_approval', 'approved'].includes(r.status)) || null,
     [mine],
   );
+
+  /* ── HRMS_BUG_281 — rejected requests: recent cards vs. history ──
+     A rejected request stays a status card on top of the page only for the
+     configured window (Employee Configuration → "Rejected request visible for
+     (hours)", default 48, server flag rejectedExpired); afterwards it moves to
+     the collapsed Past requests section below the form. Withdrawn requests
+     keep their card (BUG_484). */
+  const recentRows = useMemo(
+    () => mine.filter((r) => r.id !== activeRow?.id && (r.status === 'cancelled' || (r.status === 'rejected' && !r.rejectedExpired))),
+    [mine, activeRow],
+  );
+  const historyRows = useMemo(
+    () => mine.filter((r) => r.id !== activeRow?.id && r.status === 'rejected' && r.rejectedExpired),
+    [mine, activeRow],
+  );
+  const [histOpenId, setHistOpenId] = useState<string | null>(null);
 
   /* ── BUG_257-260: Compute exit insights from real resignation data (admins) ── */
   const exitInsights = useMemo(() => {
@@ -742,8 +763,9 @@ export default function ResignationPage() {
           actions={<span className="link-chip"><Icon name="link" size={12} />Linked to Recruitment · backfill raised on approval</span>} />
         <div className="stack">
           {activeRow ? renderStatusCard(activeRow, true) : null}
-          {/* BUG_484: historical requests (rejected / withdrawn) stay visible */}
-          {mine.filter((r) => r.id !== activeRow?.id && ['rejected', 'cancelled'].includes(r.status)).map((r) => renderStatusCard(r, false))}
+          {/* BUG_484: historical requests (rejected / withdrawn) stay visible.
+              HRMS_BUG_281 — rejected cards only for the configured window, then history */}
+          {recentRows.map((r) => renderStatusCard(r, false))}
           {activeRow ? (
             <Card>
               <div className="muted xs" style={{ padding: 8 }}>
@@ -759,6 +781,30 @@ export default function ResignationPage() {
                 </div>
               </Card>
             )
+          )}
+          {/* HRMS_BUG_281 — rejected requests past the display window: collapsed history */}
+          {historyRows.length > 0 && (
+            <Card title={`Past requests (${historyRows.length})`} sub="Rejected requests no longer shown as status cards">
+              <div className="stack g10">
+                {historyRows.map((r) => (
+                  <div key={r.id} style={{ padding: '10px 12px', background: '#f8fafc', borderRadius: 8 }}>
+                    <div className="row jb" style={{ gap: 12, flexWrap: 'wrap' }}>
+                      <div>
+                        <b style={{ fontSize: 13 }}>{r.requestNo ? `My Resignation · ${r.requestNo}` : 'My Resignation'}</b>
+                        <div className="muted xs">
+                          Resignation date {fmtIsoDay(r.resignationDate)} · Rejected on {fmtDate(r.decisionDate)}
+                          {r.rejectionReason ? ` · ${r.rejectionReason}` : ''}
+                        </div>
+                      </div>
+                      <Btn small variant="ghost" icon={histOpenId === r.id ? 'minus' : 'expand'} onClick={() => setHistOpenId(histOpenId === r.id ? null : r.id)}>
+                        {histOpenId === r.id ? 'Hide details' : 'Show details'}
+                      </Btn>
+                    </div>
+                    {histOpenId === r.id && <Timeline items={buildTimelineItems(r, wfTiers)} />}
+                  </div>
+                ))}
+              </div>
+            </Card>
           )}
         </div>
       </div>

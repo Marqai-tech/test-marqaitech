@@ -614,6 +614,14 @@ export function OnbSepCfg({ ctx }: { ctx: SectionCtx }) {
           <Input type="number" min={0} max={3650} value={d.reinstatementGraceDays ?? 30}
             onChange={e => u('reinstatementGraceDays', Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0))))} />
         </Field>
+        {/* HRMS_BUG_281 — rejected request display window: the rejected card stays on
+            top of "My Resignation" for N hours after the decision, then moves to the
+            page's history section (only the normal application form shows). */}
+        <Field label="Rejected request visible for (hours)" req span={2}
+          hint="A rejected resignation request stays on top of the employee's My Resignation page for this long after the decision, then moves to history. 0 moves it to history immediately.">
+          <Input type="number" min={0} max={8760} value={d.rejectedRequestVisibleHours ?? 48}
+            onChange={e => u('rejectedRequestVisibleHours', Math.max(0, Math.min(8760, Math.floor(Number(e.target.value) || 0))))} />
+        </Field>
       </Grid>
       <div style={{ marginTop: 14 }}>
         <SwRow label="Block F&F until all clearances complete" on={d.blockFF} set={v => u('blockFF', v)} />
