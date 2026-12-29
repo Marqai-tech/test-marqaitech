@@ -134,7 +134,10 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote || '');
       }
     }
-    if (body.evidenceNote !== undefined && body.status === undefined) data.evidenceNote = String(body.evidenceNote || '');
+    // Evidence note is persisted whenever provided — including the manager /
+    // HR "review & complete" flow that sends { status: 'completed',
+    // evidenceNote } in one call (previously the note was silently dropped).
+    if (body.evidenceNote !== undefined) data.evidenceNote = String(body.evidenceNote || '');
     if (body.notes !== undefined) data.notes = body.notes;
 
     const updated = await db.onboardingTask.update({

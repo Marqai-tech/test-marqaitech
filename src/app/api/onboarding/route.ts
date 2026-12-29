@@ -44,8 +44,10 @@ export async function GET(request: Request) {
 
     // ─── Role scoping (BRD §3.2 / ONB-012): employees, managers, IT and finance
     // only see the tasks they are responsible for — never the full tenant list.
+    // NOTE: 'hrhead' is part of the module-wide HR_ROLES set (same as the
+    // manager-buddy / training / follow-ups screens) — it must see tenant tasks.
     const role = (decoded.role as string) || '';
-    if (!['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(role)) {
+    if (!['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'].includes(role)) {
       const callerEmp = await db.employee.findFirst({ where: { userId: decoded.userId as string }, select: { id: true } });
       if (role === 'manager' && callerEmp) {
         where.employee = { reportingManagerId: callerEmp.id };
