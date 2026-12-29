@@ -113,10 +113,21 @@ export async function ensureRowRequestNo(
 ): Promise<string | null> {
   if (current) return String(current);
   if (!rowId) return null;
-  try {
-    await db.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`);
+  const readStored = async (): Promise<string | null> => {
     const stored = (await db.$queryRawUnsafe(`SELECT "requestNo" FROM "${table}" WHERE "id"=$1 LIMIT 1`, rowId) as Array<{ requestNo: string | null }>)[0]?.requestNo;
-    if (stored) return String(stored);
+    return stored ? String(stored) : null;
+  };
+  try {
+    // Read first — the column exists on every synced tenant; the additive DDL
+    // runs only when the read fails (fresh tenant without the column yet).
+    let stored: string | null;
+    try {
+      stored = await readStored();
+    } catch {
+      await db.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`);
+      stored = await readStored();
+    }
+    if (stored) return stored;
     const drawn = await nextRequestNumber(db, tenantId || null, type);
     await db.$executeRawUnsafe(`UPDATE "${table}" SET "requestNo"=$1 WHERE "id"=$2 AND "requestNo" IS NULL`, drawn, rowId);
     const final = (await db.$queryRawUnsafe(`SELECT "requestNo" FROM "${table}" WHERE "id"=$1 LIMIT 1`, rowId) as Array<{ requestNo: string | null }>)[0]?.requestNo;
