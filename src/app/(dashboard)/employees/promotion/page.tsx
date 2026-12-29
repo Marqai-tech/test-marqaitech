@@ -55,11 +55,12 @@ import {
   useEmployeeOptions,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
-// BUG_317/316 — move rules shared with the Transfer screen (higher-level
+// BUG_317/516 — move rules shared with the Transfer screen (higher-level
 // designations only for promotions; active employees only in the picker).
 // Imports the dependency-free client-safe module (employee-promotion pulls the
 // server leave/email stack and cannot reach a client bundle).
-import { filterDesignationsForMove, isMoveEligibleEmployee } from '@/lib/transfer-move-rules';
+// HRMS_BUG_572/588 — level ↔ grade mapping of the Designations master.
+import { filterDesignationsForMove, isMoveEligibleEmployee, designationGradeName } from '@/lib/transfer-move-rules';
 // BUG_318 — CTC helpers: default salary structure + honest ₹ formatting.
 import { defaultComponentsFromCtc, formatInrCtc, type CompensationComponent } from '@/lib/employee-compensation';
 import '../emp-styles.css';
@@ -69,7 +70,8 @@ const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'
 const PROMO_TYPES = ['Vertical (role + level)', 'Grade only (same role)', 'Promotion with transfer', 'Acting / interim role', 'Out-of-cycle'];
 const LETTER_STYLES = ['Classic', 'Modern', 'Celebration'];
 const PROMO_REASONS = ['Consistent high performance', 'Expanded responsibilities', 'Annual appraisal cycle', 'Retention', 'Vacancy / backfill', 'Skill certification'];
-const LEVEL_OPTIONS = ['L1', 'L2', 'L3', 'L4', 'L5'];
+// Grade labels follow the master ladder (1 = Junior … 4+ = Manager → E1/E2/E3/M1).
+const ALL_GRADE_LABELS = [1, 2, 3, 4].map((l) => designationGradeName(l));
 
 interface PromoStats {
   promotionsThisCycle: number;
@@ -91,6 +93,31 @@ interface PipelineRow {
   effectiveDate: string | null;
   letterStatus: string | null;
   letterSentAt: string | null;
+  letterDeliveredAt?: string | null;
+  /** HRMS_BUG_575 — live approval-engine chain when a Promotion workflow is configured. */
+  approval?: ApprovalView | null;
+}
+
+/** Same shape as the transfer API's approval view (HRMS_BUG_575). */
+interface ApprovalStepView {
+  levelNo: number;
+  approverLabel: string;
+  status: string;
+  comments: string | null;
+  decidedAt: string | null;
+  viaProxy: boolean;
+}
+interface ApprovalView {
+  requestNo: string;
+  status: string;
+  currentLevel: number;
+  totalLevels: number;
+  steps: ApprovalStepView[];
+}
+interface ApprovalFlowConfig {
+  configured: boolean;
+  tiers: Array<{ label: string; approverType: string }>;
+  options: unknown;
 }
 
 interface PromoEmployee {
@@ -103,6 +130,9 @@ interface PromoEmployee {
    *  higher-level-only designation list). */
   designationLevel?: number | null;
   department: string | null;
+  /** HRMS_BUG_588 — master department id, so the next rung is preferred from
+   *  the employee's own department. */
+  departmentId?: string | null;
   branch: string | null;
   managerName: string | null;
   salary: number;
@@ -130,12 +160,16 @@ interface HistoryRow {
   proposedComponents: CompensationComponent[] | null;
   letterStatus: string | null;
   letterSentAt: string | null;
+  /** HRMS_BUG_574 — set when the employee opened the letter. */
+  letterDeliveredAt?: string | null;
 }
 
 interface DesignationRow {
   id: string;
   title: string;
   level: number | null;
+  departmentId?: string | null;
+  departmentName?: string | null;
 }
 
 function inr(n: number): string {
@@ -154,9 +188,12 @@ function fmtDate(v: string | null | undefined): string {
   return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-function nextLevel(l: string): string {
-  const n = Number(String(l).replace(/^L/i, ''));
-  return `L${Math.max(1, (Number.isFinite(n) ? n : 3) - 1)}`;
+/** HRMS_BUG_588 — the proposed grade follows the selected designation's
+ *  master level (Company → Grades derivation: 1 = E1 - Junior … 4+ = M1 -
+ *  Manager); '' when the designation is not in the master. */
+function gradeForDesignation(designations: DesignationRow[], title: string): string {
+  const d = designations.find((x) => x.title.trim().toLowerCase() === String(title || '').trim().toLowerCase());
+  return d ? designationGradeName(d.level) : '';
 }
 
 export default function PromotionPage() {
@@ -171,6 +208,8 @@ export default function PromotionPage() {
 
   const [stats, setStats] = useState<PromoStats>({ promotionsThisCycle: 0, pendingApproval: 0, avgHike: '—', lettersToAcknowledge: 0 });
   const [pipeline, setPipeline] = useState<PipelineRow[]>([]);
+  // HRMS_BUG_575 — the CONFIGURED Promotion workflow (levels) for the Approval flow panel.
+  const [flow, setFlow] = useState<ApprovalFlowConfig | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   // BUG_316 — server-filtered promotable employees (active + joined + no
@@ -178,7 +217,7 @@ export default function PromotionPage() {
   const [eligible, setEligible] = useState<Array<{ id: string; code: string; name: string; designation: string; designationLevel: number | null; department: string; branch: string; salary: number | null; dateOfJoining: string | null; employeeStatus: string }>>([]);
 
   // Employee selection — deep links preselect AND LOCK the picker:
-  //   ?employee=<id>          (Growth Path History → Start promotion, BUG_321)
+  //   ?employee=<id>          (Growth Path History → Start promotion, BUG_321 / HRMS_BUG_576)
   //   ?employeeId=<id>&type=… (Transfer → Promotion with transfer)
   const [empId, setEmpId] = useState(() => searchParams.get('employee') || searchParams.get('employeeId') || '');
   const lockedFromQuery = Boolean(searchParams.get('employee') || searchParams.get('employeeId'));
@@ -191,7 +230,9 @@ export default function PromotionPage() {
     const t = searchParams.get('type') || '';
     return PROMO_TYPES.includes(t) ? t : PROMO_TYPES[0];
   });
-  const [fLevel, setFLevel] = useState('');
+  // HRMS_BUG_588 — the proposed grade is derived from the selected designation's
+  // master level; HR may still override it (keyed per employee, reset on role change).
+  const [gradeChoice, setGradeChoice] = useState<{ emp: string; grade: string } | null>(null);
   const [fBranch, setFBranch] = useState('');
   const [fMgr, setFMgr] = useState('');
   const [pct, setPct] = useState(15);
@@ -210,6 +251,8 @@ export default function PromotionPage() {
   const [compsDirty, setCompsDirty] = useState(false);
   const [compError, setCompError] = useState<string | null>(null);
   const [ctcError, setCtcError] = useState<string | null>(null);
+  // HRMS_BUG_588 — server-side designation rule message (lower level / unknown title).
+  const [desigError, setDesigError] = useState<string | null>(null);
 
   // Letter modal
   const [letter, setLetter] = useState(false);
@@ -246,6 +289,7 @@ export default function PromotionPage() {
         lettersToAcknowledge: Number(st.lettersToAcknowledge) || 0,
       });
       setPipeline(Array.isArray(data.pipeline) ? (data.pipeline as PipelineRow[]) : []);
+      setFlow((data.approvalFlow as ApprovalFlowConfig | undefined) || null);
       // BUG_316 — active employees only in the picker (server NOT EXISTS).
       setEligible(Array.isArray(data.eligibleEmployees) ? (data.eligibleEmployees as typeof eligible) : []);
     } catch (err) {
@@ -273,11 +317,11 @@ export default function PromotionPage() {
       setHist(Array.isArray(data.history) ? (data.history as HistoryRow[]) : []);
       setFBranch(e.branch || '');
       setFMgr(e.managerName || '');
-      setFLevel(nextLevel(e.level));
       setPct(15);
       setRevisedInput('');
       setCompsDirty(false);
       setRoleChoice(null);
+      setGradeChoice(null);
     } catch (err) {
       console.error('[Promotion] detail fetch failed:', err);
       setEmp(null);
@@ -294,16 +338,25 @@ export default function PromotionPage() {
     });
   }, [allowed, fetchList]);
 
-  // Designation master — titles for the proposed-role select + level map
+  // Designation master — titles, levels and departments for the proposed-role
+  // select. HRMS_BUG_588: /api/designations answers { data } — the old reader
+  // looked at `designations`/`items`, so the master never loaded and the
+  // proposed-role list was always empty.
   useEffect(() => {
     queueMicrotask(() => {
       fetch(apiUrl('/api/designations?noDedupe=1&limit=500'), { headers: getAuthHeaders(), cache: 'no-store' })
         .then((r) => r.json())
         .then((d) => {
-          const list = (d.designations || d.items || []) as Array<Record<string, unknown>>;
+          const list = (d.data || d.designations || d.items || []) as Array<Record<string, unknown>>;
           setDesignations(list
             .filter((x) => x.title)
-            .map((x) => ({ id: String(x.id ?? ''), title: String(x.title), level: Number(x.level) || null })));
+            .map((x) => ({
+              id: String(x.id ?? ''),
+              title: String(x.title),
+              level: Number(x.level) || null,
+              departmentId: x.departmentId ? String(x.departmentId) : null,
+              departmentName: (x.department as Record<string, unknown> | undefined)?.name ? String((x.department as Record<string, unknown>).name) : null,
+            })));
         })
         .catch(() => { /* master optional */ });
     });
@@ -326,7 +379,11 @@ export default function PromotionPage() {
   const [compCtc, setCompCtc] = useState<number | null>(null);
   const [compCurrency, setCompCurrency] = useState('INR');
   useEffect(() => {
-    if (!activeEmpId) { setCompCtc(null); return; }
+    if (!activeEmpId) {
+      // (reset off the synchronous effect body — react-hooks/set-state-in-effect)
+      queueMicrotask(() => setCompCtc(null));
+      return;
+    }
     let cancelled = false;
     queueMicrotask(() => {
       fetch(apiUrl(`/api/employees/${encodeURIComponent(activeEmpId)}/compensation`), { headers: getAuthHeaders(), cache: 'no-store' })
@@ -352,6 +409,7 @@ export default function PromotionPage() {
     const realId = String((row as { id?: unknown } | undefined)?.id ?? id);
     setEmpId(realId);
     setRoleChoice(null);
+    setGradeChoice(null);
     setLetter(false);
     setLetterPromoId(null);
     setLetterState({ status: 'idle' });
@@ -380,13 +438,24 @@ export default function PromotionPage() {
 
   // Suggested next role — the first HIGHER-level designation (BUG_317: the
   // Promotion picker must never list the current role or a lower one).
+  // HRMS_BUG_588 — the list is the Designations master filtered by the
+  // employee's grade level (strictly higher), own department first.
   const higherDesignations = useMemo(
-    () => (emp ? filterDesignationsForMove(designations, { title: emp.designation, level: emp.designationLevel ?? null }, 'promotion') : []),
+    () => (emp
+      ? filterDesignationsForMove(designations, { title: emp.designation, level: emp.designationLevel ?? null }, 'promotion', { departmentId: emp.departmentId, departmentName: emp.department })
+      : []),
     [emp, designations],
   );
   const suggestedRole = useMemo(() => higherDesignations[0]?.title || '', [higherDesignations]);
 
   const effectiveRole = roleChoice && roleChoice.emp === activeEmpId ? roleChoice.role : suggestedRole;
+  // HRMS_BUG_588 — proposed grade set automatically from the chosen designation
+  // (designation/grade mapping); the employee's current grade is the fallback.
+  const fLevel = useMemo(
+    () => (gradeChoice && gradeChoice.emp === activeEmpId ? gradeChoice.grade : (gradeForDesignation(designations, effectiveRole) || emp?.level || '')),
+    [gradeChoice, activeEmpId, designations, effectiveRole, emp],
+  );
+  const gradeOptions = useMemo(() => Array.from(new Set([fLevel, ...ALL_GRADE_LABELS].filter(Boolean))), [fLevel]);
 
   const roleOptions = useMemo(() => {
     // BUG_317 — HIGHER-level designations only; the user's explicit choice is
@@ -444,10 +513,11 @@ export default function PromotionPage() {
       return null;
     }
     setCompError(null);
-    // BUG_318 (user note) — a promotion WITH salary revision requires the
-    // current CTC to exist (never ₹0): block with the exact inline message and
-    // a link to the employee profile Compensation section.
-    if (!draft && currentCtc === null) {
+    // BUG_318 / HRMS_BUG_573 — a promotion WITH an explicit salary revision
+    // requires the current CTC to exist (never ₹0): block with the exact inline
+    // message and a link to the employee profile Compensation section. Without
+    // a revision the promotion proceeds (no CTC change is written).
+    if (!draft && hasRevision && currentCtc === null) {
       setCtcError('Enter the current CTC first — set it on the employee profile (Compensation)');
       toast('Enter the current CTC first — set it on the employee profile (Compensation)', 'red');
       return null;
@@ -466,10 +536,13 @@ export default function PromotionPage() {
           toBranch: fBranch,
           toManagerName: fMgr,
           promotionType: fType,
-          hikePercent: hikePct,
+          // HRMS_BUG_573 — the hike % is only a revision when a current CTC exists.
+          hikePercent: currentCtc ? hikePct : undefined,
           revisedCtc: safeRevised ?? undefined,
           currentCtc: currentCtc ?? undefined,
-          components: safeRevised !== null ? displayComps : undefined,
+          // The salary structure travels with the promotion whenever HR has a
+          // revision (edited table, or the default split of the revised CTC).
+          components: newCtc > 0 && displayComps.length ? displayComps : undefined,
           effectiveDate: eff || undefined,
           arrears,
           probation,
@@ -479,7 +552,15 @@ export default function PromotionPage() {
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
-      if (!res.ok || data?.error) throw new Error(String(data?.error || 'Failed to save the promotion'));
+      if (!res.ok || data?.error) {
+        // HRMS_BUG_588 — server per-field message (e.g. the designation rule) renders inline.
+        const fe = data?.fieldErrors as Record<string, string> | undefined;
+        setDesigError(fe?.designation || null);
+        const e = new Error(String(data?.error || 'Failed to save the promotion')) as Error & { fieldErrors?: Record<string, string> };
+        e.fieldErrors = fe;
+        throw e;
+      }
+      setDesigError(null);
       toast(draft ? 'Draft saved — find it in the pipeline' : 'Promotion sent for approval');
       void fetchList();
       const promo = data.promotion as { id?: string } | undefined;
@@ -516,11 +597,14 @@ export default function PromotionPage() {
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
-      if (!res.ok || data?.error) throw new Error(String(data?.error || 'Failed to send the letter'));
+      // HRMS_BUG_574 — a partial delivery (in-app only, email failed) answers 200
+      // with letterStatus 'sent' and an `error` explaining the failed channel.
+      if (!res.ok) throw new Error(String(data?.error || 'Failed to send the letter'));
       const st = String(data.letterStatus || '');
       if (st === 'sent') {
-        setLetterState({ status: 'sent', sentAt: String(data.letterSentAt || new Date().toISOString()) });
-        toast(`Promotion letter sent to ${emp?.name || 'the employee'} — a copy is in their Documents`);
+        setLetterState({ status: 'sent', sentAt: String(data.letterSentAt || new Date().toISOString()), error: data.error ? String(data.error) : null });
+        // HRMS_BUG_574 — one channel may fail while the other delivered the letter.
+        toast(data.error ? String(data.error) : `Promotion letter sent to ${emp?.name || 'the employee'} — a copy is in their Documents`, data.error ? 'blue' : 'green');
       } else {
         setLetterState({ status: 'failed', error: String(data.error || 'The letter could not be emailed') });
         toast(String(data.error || 'The letter could not be emailed'), 'red');
@@ -591,6 +675,105 @@ export default function PromotionPage() {
     setBusyId('');
   };
 
+  /* ─── HRMS_BUG_575 — Approval flow timeline from the CONFIGURED levels ───
+     The live engine chain of the newest pending request when one runs (status
+     per level), else the configured tiers, else the honest unconfigured state. */
+  const flowItems = useMemo(() => {
+    const live = pipeline.find((p) => p.status === 'pending' && p.approval)?.approval;
+    const sub = (s: ApprovalStepView) => {
+      const base = s.status === 'approved' ? (s.comments ? `Approved · ${s.comments}` : 'Approved')
+        : s.status === 'rejected' ? (s.comments ? `Rejected · ${s.comments}` : 'Rejected')
+          : s.status === 'pending' ? 'Awaiting decision'
+            : s.status === 'skipped' ? 'Skipped' : 'Not started';
+      return s.viaProxy && s.status === 'approved' ? `${base} (via proxy)` : base;
+    };
+    const tail = [
+      { t: 'Applied on final approval', s: 'Employee record, CTC and Growth Path History' },
+      { t: 'Letter issued & e-signed', s: 'Employee acknowledgement' },
+    ];
+    if (live) {
+      return [
+        { t: 'Proposed by HR', s: `Request ${live.requestNo} · level ${live.currentLevel}/${live.totalLevels}`, state: 'done' },
+        ...live.steps.map((s) => ({ t: `Level ${s.levelNo} — ${s.approverLabel || 'Approver'}`, s: sub(s), state: s.status === 'approved' ? 'done' : s.status === 'pending' ? 'cur' : '' })),
+        ...tail,
+      ];
+    }
+    if (flow?.configured && flow.tiers.length) {
+      return [
+        { t: 'Proposed by HR', s: 'You', state: 'done' },
+        ...flow.tiers.map((t, i) => ({ t: `Level ${i + 1} — ${t.label}`, s: 'Configured level — decides from My Approvals' })),
+        ...tail,
+      ];
+    }
+    return [{ t: 'Not configured', s: 'No Active Promotion workflow — HR decides in-page. Configure levels under Approval Workflow Settings > Promotion.' }, ...tail];
+  }, [pipeline, flow]);
+
+  // HRMS_BUG_574 — ?letter=<promotionId>: the employee-facing letter view (also
+  // reachable by HR from the pipeline). The API marks the letter 'delivered'
+  // with a date when the employee opens it; the letter renders in a sandboxed
+  // iframe so the letterhead styles never leak into the app shell.
+  const letterLinkId = (searchParams.get('letter') || '').trim();
+  const [viewer, setViewer] = useState<{ title: string; content: string; letterStatus: string; deliveredAt: string | null; toDesignation: string; fromDesignation: string } | null>(null);
+  const [viewerError, setViewerError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!letterLinkId) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      fetch(apiUrl(`/api/employees/promotion?letterOf=${encodeURIComponent(letterLinkId)}`), { headers: getAuthHeaders(), cache: 'no-store' })
+        .then((r) => r.json())
+        .then((d: Record<string, unknown>) => {
+          if (cancelled) return;
+          if (!d?.letter) { setViewerError(String(d?.error || 'The letter could not be loaded')); return; }
+          setViewer(d.letter as typeof viewer);
+        })
+        .catch((e) => { if (!cancelled) setViewerError(e instanceof Error ? e.message : 'Could not load the letter'); });
+    });
+    return () => { cancelled = true; };
+  }, [letterLinkId]);
+
+  if (letterLinkId) {
+    return (
+      <div className="content-in">
+        <PageHeader
+          icon="file"
+          title="Promotion letter"
+          sub={viewer ? `${viewer.fromDesignation || '—'} → ${viewer.toDesignation || '—'} · ${viewer.title}` : 'Your promotion letter'}
+          actions={allowed ? <Btn icon="left" onClick={() => router.push('/employees/promotion')}>Back to Promotion</Btn> : undefined}
+        />
+        <Card>
+          {viewerError && (
+            <div style={{ padding: '32px', textAlign: 'center', color: '#b91c1c' }} role="alert">
+              <Icon name="alert" size={26} style={{ opacity: 0.5, marginBottom: 8 }} />
+              <div>{viewerError}</div>
+            </div>
+          )}
+          {!viewer && !viewerError && (
+            <div style={{ padding: '40px', textAlign: 'center' }}>
+              <span className="spin" style={{ display: 'inline-block', marginRight: 8 }} />
+              <span className="muted">Opening the letter…</span>
+            </div>
+          )}
+          {viewer && (
+            <>
+              <div className="row g8" style={{ marginBottom: 10, alignItems: 'center' }}>
+                <Badge tone="green">{viewer.letterStatus === 'delivered' ? 'Delivered' : 'Sent'}{viewer.deliveredAt ? ` · ${fmtDate(viewer.deliveredAt)}` : ''}</Badge>
+                <span className="muted xs">A copy of this letter is saved in your Documents.</span>
+              </div>
+              <div className="lt-stage">
+                <iframe
+                  title="Promotion letter"
+                  srcDoc={viewer.content}
+                  sandbox=""
+                  style={{ width: '100%', height: '72vh', border: 0, background: '#fff' }}
+                />
+              </div>
+            </>
+          )}
+        </Card>
+      </div>
+    );
+  }
+
   if (!allowed) {
     return (
       <div className="content-in">
@@ -638,8 +821,6 @@ export default function PromotionPage() {
       </div>
     );
   }
-
-  const flowLast = outOfBand ? 'CHRO (outside band)' : 'HR Head';
 
   return (
     <div className="content-in">
@@ -700,8 +881,9 @@ export default function PromotionPage() {
             {emp ? (
               <div className="xfer">
                 <div className="xf-h"><span /><b>Current</b><span /><b>Proposed</b></div>
-                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setRoleChoice({ emp: activeEmpId, role: e.target.value })} options={roleOptions} placeholder={roleOptions.length ? 'Select designation' : 'No higher designation'} /></div>
-                <div className="xf-r"><span className="lbl">Grade / Level <em>*</em></span><div className="xf-cur">{emp.level}</div><Icon name="right" size={14} /><Select value={fLevel} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFLevel(e.target.value)} options={LEVEL_OPTIONS} /></div>
+                <div className="xf-r"><span className="lbl">Designation <em>*</em></span><div className="xf-cur">{emp.designation || '—'}</div><Icon name="right" size={14} /><Select value={effectiveRole} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => { setRoleChoice({ emp: activeEmpId, role: e.target.value }); setGradeChoice(null); setDesigError(null); }} options={roleOptions} placeholder={roleOptions.length ? 'Select designation' : 'No higher designation'} /></div>
+                {/* HRMS_BUG_588 — the grade follows the chosen designation's master level automatically. */}
+                <div className="xf-r"><span className="lbl">Grade / Level <em>*</em></span><div className="xf-cur">{emp.level}</div><Icon name="right" size={14} /><Select value={fLevel} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setGradeChoice({ emp: activeEmpId, grade: e.target.value })} options={gradeOptions} /></div>
                 <div className="xf-r"><span className="lbl">Department</span><div className="xf-cur">{emp.department || '—'}</div><Icon name="right" size={14} /><div className="xf-cur xf-static">{emp.department || '—'}</div></div>
                 <div className="xf-r"><span className="lbl">Branch</span><div className="xf-cur">{emp.branch || '—'}</div><Icon name="right" size={14} /><Select value={fBranch} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFBranch(e.target.value)} options={branchOptions} /></div>
                 <div className="xf-r"><span className="lbl">Reporting Manager</span><div className="xf-cur">{emp.managerName || '—'}</div><Icon name="right" size={14} /><Select value={fMgr} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setFMgr(e.target.value)} options={managerOptions} /></div>
@@ -711,11 +893,16 @@ export default function PromotionPage() {
                 {empLoading ? 'Loading the employee record…' : 'Select an employee to read their current record'}
               </div>
             )}
-            {/* BUG_317 — honest empty state: no higher designation exists. */}
+            {/* BUG_317 / HRMS_BUG_588 — the message shows ONLY when the master
+                really has no higher-level designation for this employee. */}
             {emp && higherDesignations.length === 0 && (
-              <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>
-                No higher-level designation is configured above {emp.designation || 'this role'} — add the next level in Company → Designations to propose this promotion.
+              <div className="xs" style={{ color: '#b45309', marginTop: 8 }} role="status">
+                No higher-level designation ({emp.level || 'current grade'}) is configured above {emp.designation || 'this role'}{emp.department ? ` for ${emp.department}` : ''} — add the next level in Company → Designations to propose this promotion.
               </div>
+            )}
+            {/* HRMS_BUG_588 — server-side designation rule (inline, beside the row). */}
+            {desigError && (
+              <div className="xs" style={{ color: '#b91c1c', marginTop: 8 }} role="alert">{desigError}</div>
             )}
           </Section>
 
@@ -740,7 +927,7 @@ export default function PromotionPage() {
                   style={{ '--p': `${(Math.max(0, Math.min(40, hikePct)) / 40) * 100}%` } as React.CSSProperties}
                   aria-label="Hike percentage"
                 />
-                <div className="pr-band"><span>Band for {fLevel || emp?.level || 'L3'}: 8% – 25%</span>{outOfBand && <em>Outside band — needs CHRO approval</em>}</div>
+                <div className="pr-band"><span>Band for {fLevel || emp?.level || 'this grade'}: 8% – 25%</span>{outOfBand && <em>Outside band — needs CHRO approval</em>}</div>
               </div>
               <div className="pr-ctc nw"><span>Revised CTC (₹ / year)</span><b>{ctcLabel(newCtc, curCurrency)}</b></div>
             </div>
@@ -757,10 +944,12 @@ export default function PromotionPage() {
                     value={revisedInput}
                     disabled={currentCtc === null}
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-                      // Direct ₹ input — the hike % is derived from it.
+                      // Direct ₹ input — the hike % is derived from it. Clearing
+                      // the revised CTC also drops the edited component table.
                       const v = e.target.value.replace(/[^\d.]/g, '');
                       setRevisedInput(v);
                       const n = parseFloat(v);
+                      if (!(Number.isFinite(n) && n > 0)) { setComps([]); setCompsDirty(false); }
                       if (currentCtc && Number.isFinite(n) && n > 0) setPct(Number((((n - currentCtc) / currentCtc) * 100).toFixed(1)));
                     }}
                   />
@@ -893,14 +1082,13 @@ export default function PromotionPage() {
             )}
           </Card>
 
-          <Card title="Approval flow">
-            <Timeline items={[
-              { t: 'Proposed by HR', s: 'You', state: 'done' },
-              { t: 'Reporting Manager', s: fMgr || emp?.managerName || '—', state: 'cur' },
-              { t: 'Department Head', s: 'Budget check' },
-              { t: flowLast, s: 'Final approval' },
-              { t: 'Letter issued & e-signed', s: 'Employee acknowledgement' },
-            ]} />
+          <Card title="Approval flow" sub={flow?.configured ? 'Configured Promotion workflow — every level decides from My Approvals' : undefined}>
+            <Timeline items={flowItems} />
+            {outOfBand && (
+              <div className="xs" style={{ color: '#b45309', marginTop: 8 }}>
+                Hike {hikePct}% is outside the 8–25% band for {fLevel || emp?.level || 'this grade'} — the approvers see a CHRO sign-off note.
+              </div>
+            )}
           </Card>
 
           <Card pad={false} title="In pipeline" sub="Latest proposals — decide right here">
@@ -913,9 +1101,11 @@ export default function PromotionPage() {
                     <b>{p.employeeName}</b>
                     {/* BUG_310 — readable PRM-xxx number on every pipeline row. */}
                     <span>{p.requestNo ? `${p.requestNo} · ` : ''}{p.fromDesignation || '—'} → {p.toDesignation || '—'}{p.effectiveDate ? ` · ${fmtDate(p.effectiveDate)}` : ''}{p.revisedCtc ? ` · ${inr(p.revisedCtc)}` : ''}</span>
-                    {/* BUG_319 — delivery state of the letter. */}
+                    {/* BUG_319 / HRMS_BUG_574 — delivery state of the letter. */}
                     {p.letterStatus === 'sent' && <span className="muted xs">Letter sent ✓ {p.letterSentAt ? fmtDate(p.letterSentAt) : ''}</span>}
+                    {p.letterStatus === 'delivered' && <span className="muted xs">Letter delivered ✓ {p.letterDeliveredAt ? fmtDate(p.letterDeliveredAt) : (p.letterSentAt ? fmtDate(p.letterSentAt) : '')}</span>}
                     {p.letterStatus === 'failed' && <span className="xs" style={{ color: '#b91c1c' }}>Letter delivery failed</span>}
+                    {p.letterStatus && p.letterStatus !== 'failed' && <a className="lnk" style={{ cursor: 'pointer' }} onClick={() => router.push(`/employees/promotion?letter=${encodeURIComponent(p.id)}`)}>Open letter</a>}
                   </div>
                   <Badge tone={tone}>{p.status === 'pending' ? 'Pending' : p.status === 'approved' ? 'Approved' : p.status === 'rejected' ? 'Rejected' : 'Draft'}</Badge>
                   {p.status === 'pending' && (
@@ -959,7 +1149,7 @@ export default function PromotionPage() {
                       {h.proposedCtc ? ` · ${ctcLabel(h.proposedCtc)}` : (h.hikePercent != null ? ` · +${h.hikePercent}%` : '')}
                       {h.promotionType ? ` · ${h.promotionType}` : ''}
                       {h.approvedBy ? ` · by ${h.approvedBy}` : ''}
-                      {h.letterStatus === 'sent' ? ' · letter sent' : ''}
+                      {h.letterStatus === 'delivered' ? ' · letter delivered' : h.letterStatus === 'sent' ? ' · letter sent' : ''}
                     </span>
                   </div>
                   <Badge tone={tone}>{h.status === 'pending' ? 'Pending' : h.status === 'approved' ? 'Approved' : h.status === 'rejected' ? 'Rejected' : 'Draft'}</Badge>
@@ -983,7 +1173,7 @@ export default function PromotionPage() {
           <>
             {/* BUG_319 — real delivery state: sending / Sent ✓ with date / failed + retry. */}
             <span className="muted xs f1">
-              {letterState.status === 'sent' && <>Sent ✓ {fmtDate(letterState.sentAt || null)} — a copy is in the employee&apos;s documents</>}
+              {letterState.status === 'sent' && <>{letterState.error ? <span style={{ color: '#b45309' }}>{letterState.error} </span> : null}Sent ✓ {fmtDate(letterState.sentAt || null)} — a copy is in the employee&apos;s documents</>}
               {letterState.status === 'sending' && 'Sending the letter to the employee…'}
               {letterState.status === 'failed' && <span style={{ color: '#b91c1c' }}>{letterState.error || 'Delivery failed'} — you can retry</span>}
               {(letterState.status === 'idle') && <>Letter is locked once sent. A copy is stored in the employee&apos;s documents.</>}
@@ -1059,7 +1249,7 @@ export default function PromotionPage() {
                       <ul>{resp.split(/;|\n/).filter((x) => x.trim()).map((r, i) => <li key={i}>{r.trim()}</li>)}</ul>
                     </>
                   )}
-                  {opts.salary && (
+                  {opts.salary && newCtc > 0 && (
                     <>
                       {/* BUG_318 — REAL components with the real total (never zeros). */}
                       <p>Your annual Cost to Company has been revised from {ctcLabel(currentCtc, curCurrency)} to <b>{inr(newCtc)}</b>, an increase of {hikePct}%. The revised structure is given below.</p>
