@@ -434,6 +434,27 @@ export async function applyFinalProbationDecision(params: {
         details: `Employee confirmed via probation review ${reviewId} (effective ${new Date(effectiveDate).toLocaleDateString('en-IN')}).`,
       });
     } catch { /* audit non-critical */ }
+    // HRMS_BUG_589 — Growth Path History entry for the confirmation (date,
+    // probation → confirmed, the final comments, the approver).
+    try {
+      const { recordGrowthEvent } = await import('@/lib/growth-history');
+      const actor = params.actorId
+        ? await db.user.findUnique({ where: { id: params.actorId }, select: { name: true } }).catch(() => null)
+        : null;
+      await recordGrowthEvent(db, {
+        employeeId,
+        eventType: 'confirmation',
+        eventDate: effectiveDate,
+        fromLabel: `Probation${employee.employeeStatus ? ` (${employee.employeeStatus})` : ''}`,
+        toLabel: `Confirmed as ${employee.designation?.title || 'employee'}`,
+        reason: comments || null,
+        approvedBy: (actor as { name?: string | null } | null)?.name || (params.actorId === null ? 'System (auto-confirm)' : 'Authorized approver'),
+        sourceTable: 'performance_review',
+        sourceId: reviewId,
+        requestNo: reviewId,
+        createdBy: params.actorId,
+      });
+    } catch { /* growth-history is best-effort */ }
     // BUG_493 — the leave policy switches from the probation card(s) to the
     // confirmed card(s) with the status (eligibility is evaluated live by the
     // leave resolver); explicit card assignments are swapped + audited here.

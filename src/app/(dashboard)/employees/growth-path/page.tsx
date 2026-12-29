@@ -48,13 +48,22 @@ const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'
 
 interface GrowthEvent {
   date: string;
-  type: 'join' | 'promo' | 'transfer' | 'award' | 'exit' | 'rejoin';
+  type: 'join' | 'promo' | 'transfer' | 'award' | 'exit' | 'rejoin' | 'grade_change' | 'designation_change' | 'confirmation';
   title: string;
   detail: string;
   designation: string | null;
   ctc: number | null;
   ctcDelta: number | null;
   by: string;
+  /** HRMS_BUG_589 — structured timeline fields: from → to, reason, approver, request. */
+  fromLabel?: string | null;
+  toLabel?: string | null;
+  reason?: string | null;
+  approvedBy?: string | null;
+  requestNo?: string | null;
+  /** Business row behind the event (promotion → opens the issued letter). */
+  sourceTable?: string | null;
+  sourceId?: string | null;
 }
 
 interface EmpSummary {
@@ -89,10 +98,14 @@ interface DetailData {
   recognitions: RecognitionRow[];
 }
 
-/** label · icon · colour — mirrors the reference EV_META palette. */
+/** label · icon · colour — mirrors the reference EV_META palette (HRMS_BUG_589 adds
+ *  grade / designation changes and probation confirmation). */
 const EV_META: Record<string, [string, string, string]> = {
   join: ['Joined', 'userPlus', '#16a34a'],
   promo: ['Promotion', 'trend', '#7c3aed'],
+  grade_change: ['Grade change', 'trend', '#0f766e'],
+  designation_change: ['Designation change', 'edit', '#475569'],
+  confirmation: ['Confirmation', 'userCheck', '#15803d'],
   transfer: ['Transfer', 'transfer', '#2563eb'],
   award: ['Recognition', 'sparkle', '#db2777'],
   exit: ['Exit', 'logout', '#64748b'],
@@ -479,7 +492,7 @@ export default function GrowthPathHistoryPage() {
   /* ── Journey filter chips (only types that actually exist) ── */
   const filterTypes = useMemo(() => {
     const present = detail ? [...new Set(detail.events.map((e) => e.type))] : [];
-    const order: Array<'promo' | 'transfer' | 'award'> = ['promo', 'transfer', 'award'];
+    const order: Array<GrowthEvent['type']> = ['promo', 'grade_change', 'designation_change', 'confirmation', 'transfer', 'award'];
     return order.filter((t) => present.includes(t));
   }, [detail]);
 
@@ -493,12 +506,16 @@ export default function GrowthPathHistoryPage() {
   /* ── Career statement — CSV export of the visible journey ── */
   const exportJourney = () => {
     if (!detail || !journey) return;
-    const head = ['Date', 'Type', 'Title', 'Detail', 'Level', 'CTC', 'By'];
+    const head = ['Date', 'Type', 'Title', 'From', 'To', 'Reason', 'Approved by', 'Request', 'Level', 'CTC', 'By'];
     const lines = detail.events.map((e, i) => [
       new Date(e.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
       EV_META[e.type]?.[0] || e.type,
       e.title,
-      e.detail,
+      e.fromLabel || '',
+      e.toLabel || '',
+      e.reason || '',
+      e.approvedBy || '',
+      e.requestNo || '',
       journey.evLevel[i] || '',
       (journey.ctcAt[i] ?? e.ctc) != null ? lakhs(journey.ctcAt[i] ?? (e.ctc as number)) : '',
       e.by,
@@ -732,18 +749,25 @@ export default function GrowthPathHistoryPage() {
                         {lvUp ? <span className="jr-lv">{prevLevel} → {lv}</span> : null}
                       </div>
                       <b>{e.title}</b>
-                      {e.detail ? <p>{e.detail}</p> : null}
+                      {/* HRMS_BUG_589 — from → to, reason and the approver behind the event. */}
+                      {e.fromLabel && e.toLabel ? (
+                        <div className="jr-move"><span>{e.fromLabel}</span><Icon name="right" size={12} /><b>{e.toLabel}</b></div>
+                      ) : null}
+                      {e.reason ? <p><span className="muted">Reason:</span> {e.reason}</p> : null}
+                      {!e.reason && e.detail ? <p>{e.detail}</p> : null}
                       <div className="jr-meta">
-                        <span><Icon name="user" size={11} />{e.by}</span>
+                        <span><Icon name="user" size={11} />{e.approvedBy ? `Approved by ${e.approvedBy}` : e.by}</span>
+                        {e.requestNo ? <span>Ref. {e.requestNo}</span> : null}
                         {ctc != null && <span>CTC {lakhs(ctc)}{delta != null && delta !== 0 && <em className={delta > 0 ? 'up' : ''}>{delta > 0 ? '+' : ''}{delta}%</em>}</span>}
-                        {['join', 'promo', 'transfer', 'rejoin'].includes(e.type) && (
+                        {/* HRMS_BUG_574 — a promotion's issued letter opens the real letter view. */}
+                        {e.type === 'promo' && e.sourceTable === 'promotion' && e.sourceId && (
                           <a
                             className="lnk"
                             style={{ cursor: 'pointer' }}
-                            onClick={() => toast('Letter opened')}
+                            onClick={() => router.push(`/employees/promotion?letter=${encodeURIComponent(String(e.sourceId))}`)}
                             role="button"
                             tabIndex={0}
-                            onKeyDown={(ev: React.KeyboardEvent) => { if (ev.key === 'Enter') { ev.preventDefault(); toast('Letter opened'); } }}
+                            onKeyDown={(ev: React.KeyboardEvent) => { if (ev.key === 'Enter') { ev.preventDefault(); router.push(`/employees/promotion?letter=${encodeURIComponent(String(e.sourceId))}`); } }}
                           >
                             <Icon name="file" size={11} />Letter
                           </a>
@@ -872,6 +896,11 @@ export default function GrowthPathHistoryPage() {
         .jr-card > b { display: block; font-size: 13px; margin-top: 2px; }
         .jr-card p { margin: 3px 0 0; font-size: 11.5px; color: var(--mu); }
         .jr-type { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--c); }
+        /* HRMS_BUG_589 — from → to line inside a journey card */
+        .jr-move { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 6px; font-size: 12px; color: var(--mu); }
+        .jr-move span { text-decoration: line-through; text-decoration-color: #cbd5e1; }
+        .jr-move b { color: var(--tx); }
+        .jr-move svg { color: var(--g); flex: none; }
         .jr-lv { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600; background: #f5f3ff; color: #6d28d9; padding: 1px 6px; border-radius: 5px; }
         .jr-meta { display: flex; gap: 14px; align-items: center; margin-top: 8px; font-size: 11px; color: var(--mu); flex-wrap: wrap; }
         .jr-meta > span { display: inline-flex; align-items: center; gap: 4px; }
