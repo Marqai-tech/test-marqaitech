@@ -23,7 +23,19 @@ export function apiUrl(path: string): string {
   if (!sq) return path;
   return path + (path.includes('?') ? '&' : '?') + sq;
 }
-export function toast(msg: string) { if (typeof window !== 'undefined') { import('react-hot-toast').then(t => t.default.success(msg)); } }
+// HRMS_BUG_286 — the optional tone argument was silently ignored and EVERY toast
+// rendered as react-hot-toast `success` (green check), including "email FAILED"
+// and "password save FAILED" messages. Map the tone to the matching toast type.
+export type ToastTone = 'red' | 'green' | 'blue' | 'amber' | 'orange';
+export function toast(msg: string, tone?: ToastTone) {
+  if (typeof window === 'undefined') return;
+  import('react-hot-toast').then((t) => {
+    if (tone === 'red') return t.default.error(msg);
+    if (tone === 'amber' || tone === 'orange') return t.default(msg, { icon: '⚠' });
+    if (tone === 'blue') return t.default(msg, { icon: 'ℹ' });
+    return t.default.success(msg);
+  });
+}
 const IC: Record<string, React.ReactNode> = {
   grid: <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>,
   users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></>,

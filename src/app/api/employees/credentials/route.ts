@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { hashPassword, hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
+import { toUserFacingEmailError, type EmailFailureCode } from '@/lib/email-failure';
 import { getDataScope, canAccessEmployeeSettings } from '@/lib/roleAccess';
 import { isServerLiveSite } from '@/lib/tenant-filter';
 import {
@@ -79,7 +80,7 @@ async function sendCredentialsEmail(opts: {
   tenantIdHint: string | null;
   sentById: string;
   expiryDays: number;
-}): Promise<{ sent: boolean; error?: string }> {
+}): Promise<{ sent: boolean; error?: string; errorCode?: EmailFailureCode; rawError?: string }> {
   const origin = new URL(opts.request.url).origin;
   const loginUrl = `${origin}/login`;
   // Degraded fallback when invitation-token creation fails — the email still
@@ -134,13 +135,13 @@ async function sendCredentialsEmail(opts: {
     // mailbox, so usedFallbackFrom success must NOT count as delivered.
     const sandboxFallback = Boolean(result.usedFallbackFrom);
     let sent = result.success && !sandboxFallback;
-    let error: string | undefined;
+    let rawError: string | undefined;
     if (!result.success) {
-      error = result.error || 'Email service failed to deliver';
-      if (result.sandboxWarning) error += ' — ' + result.sandboxWarning;
+      rawError = result.error || 'Email service failed to deliver';
+      if (result.sandboxWarning) rawError += ' — ' + result.sandboxWarning;
     } else if (sandboxFallback) {
-      error = result.sandboxWarning
-        || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it. Verify your sending domain at https://resend.com/domains and set RESEND_FROM_EMAIL to a verified address.';
+      rawError = result.sandboxWarning
+        || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
     }
 
     // Tenant-branded channel fallback when the primary did not deliver.
@@ -155,16 +156,23 @@ async function sendCredentialsEmail(opts: {
         const altSandbox = Boolean(alt.usedFallbackFrom);
         if (alt.success && !altSandbox) {
           sent = true;
-          error = undefined;
-        } else if (!error) {
-          error = alt.error || (altSandbox ? alt.sandboxWarning : undefined) || 'Email delivery failed';
+          rawError = undefined;
+        } else if (!rawError) {
+          rawError = alt.error || (altSandbox ? alt.sandboxWarning : undefined) || 'Email delivery failed';
         }
       } catch { /* keep the primary error */ }
     }
-    return { sent, error };
+    // HRMS_BUG_286 — the raw provider text (Resend test-mode restriction, sender
+    // addresses, provider URLs) stays in the server log / audit row only; the
+    // client receives a clear, actionable message without provider details.
+    const faced = toUserFacingEmailError(rawError);
+    if (!sent) console.warn(`[Credentials POST] email delivery failed (raw): ${rawError || 'unknown reason'}`);
+    return { sent, error: faced.message, errorCode: faced.code, rawError };
   } catch (err) {
     console.error('[Credentials POST] credentials email build/send failed:', err);
-    return { sent: false, error: err instanceof Error ? err.message : 'Email sending failed' };
+    const rawError = err instanceof Error ? err.message : 'Email sending failed';
+    const faced = toUserFacingEmailError(rawError);
+    return { sent: false, error: faced.message, errorCode: faced.code, rawError };
   }
 }
 
@@ -1035,9 +1043,12 @@ export async function POST(request: Request) {
         // ─── BUG_535: send the credentials email (invitation template) ───
         let emailSent = false;
         let emailError: string | undefined;
+        let emailErrorCode: EmailFailureCode | undefined;
+        let emailRawError: string | undefined;
         if (notifyEmail) {
           if (!emailTarget) {
-            emailError = 'No email address on the employee record — nothing was sent';
+            emailError = toUserFacingEmailError('No email address on the employee record').message;
+            emailErrorCode = 'no_recipient';
           } else {
             const delivery = await sendCredentialsEmail({
               db,
@@ -1056,9 +1067,12 @@ export async function POST(request: Request) {
             });
             emailSent = delivery.sent;
             emailError = delivery.error;
+            emailErrorCode = delivery.errorCode;
+            emailRawError = delivery.rawError;
           }
           // Credential-delivery audit row — records the REAL delivery outcome
           // (and the failure reason); the plaintext password is never logged.
+          if (!emailSent) console.warn(`[Credentials POST] credentials email not delivered for ${empCode || emp.id}: ${emailRawError || emailError || 'unknown reason'}`);
           await db.auditLog.create({
             data: {
               userId: String(decoded.userId || ''),
@@ -1069,7 +1083,7 @@ export async function POST(request: Request) {
                 : `Credentials email FAILED for ${empName} (${empCode || 'no code'})${emailError ? `: ${emailError}` : ''}`,
               targetEmployeeId: emp.id,
               fieldName: 'credentialsEmail',
-              ...(emailError ? { reason: emailError } : {}),
+              ...(emailError ? { reason: emailRawError || emailError } : {}),
             },
           }).catch(() => null);
         }
@@ -1097,6 +1111,7 @@ export async function POST(request: Request) {
           success: true,
           emailSent,
           ...(emailError ? { emailError } : {}),
+          ...(emailErrorCode ? { emailErrorCode } : {}),
         });
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : 'Unknown error';
@@ -1152,9 +1167,12 @@ export async function POST(request: Request) {
 
               let emailSent = false;
               let emailError: string | undefined;
+              let emailErrorCode: EmailFailureCode | undefined;
+              let emailRawError: string | undefined;
               if (notifyEmail) {
                 if (!emailTarget) {
-                  emailError = 'No email address on the employee record — nothing was sent';
+                  emailError = toUserFacingEmailError('No email address on the employee record').message;
+                  emailErrorCode = 'no_recipient';
                 } else {
                   const delivery = await sendCredentialsEmail({
                     db,
@@ -1173,7 +1191,10 @@ export async function POST(request: Request) {
                   });
                   emailSent = delivery.sent;
                   emailError = delivery.error;
+                  emailErrorCode = delivery.errorCode;
+                  emailRawError = delivery.rawError;
                 }
+                if (!emailSent) console.warn(`[Credentials POST] credentials email not delivered for ${empCode || emp.id}: ${emailRawError || emailError || 'unknown reason'}`);
                 await db.auditLog.create({
                   data: {
                     userId: String(decoded.userId || ''),
@@ -1184,7 +1205,7 @@ export async function POST(request: Request) {
                       : `Credentials email FAILED for ${empName} (${empCode || 'no code'})${emailError ? `: ${emailError}` : ''}`,
                     targetEmployeeId: emp.id,
                     fieldName: 'credentialsEmail',
-                    ...(emailError ? { reason: emailError } : {}),
+                    ...(emailError ? { reason: emailRawError || emailError } : {}),
                   },
                 }).catch(() => null);
               }
@@ -1199,6 +1220,7 @@ export async function POST(request: Request) {
                 success: true,
                 emailSent,
                 ...(emailError ? { emailError } : {}),
+                ...(emailErrorCode ? { emailErrorCode } : {}),
               });
             } else {
               results.push({

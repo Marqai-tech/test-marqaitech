@@ -33,8 +33,20 @@ import {
   getAuthHeaders, apiUrl,
   SECTION_NAMES,
 } from '@/components/emp-dashboard-ui';
+import { friendlyEmailError } from '@/lib/email-failure';
 
 // ─── Static config (not from window.EMP_DATA) ──────────────────────────────
+// HRMS_BUG_286 — one row of POST /api/employees/credentials (password-save
+// result + email-delivery result are separate fields).
+type CredentialResult = {
+  success: boolean;
+  error?: string;
+  email?: string;
+  emailSent?: boolean;
+  emailError?: string;
+  username?: string;
+  password?: string;
+};
 const PW_POLICY = { length: 12, upper: true, number: true, symbol: true };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DEPT_COLORS: Record<string, string> = {
@@ -1025,14 +1037,25 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
                   return;
                 }
                 const s = data?.summary || {};
-                const failedRows: any[] = (data?.results || []).filter((r: any) => !r.success);
-                const emailFails: any[] = (data?.results || []).filter((r: any) => r.success && r.emailSent === false);
-                toast(`Passwords saved for ${s.succeeded ?? ids.length} employees — credentials emailed for ${s.emailsSent ?? 0}.`);
+                const rows: CredentialResult[] = Array.isArray(data?.results) ? data.results : [];
+                const failedRows: CredentialResult[] = rows.filter((r) => !r.success);
+                const emailFailRows: CredentialResult[] = rows.filter((r) => r.success && r.emailSent === false);
+                const emailFailCount: number = s.emailsFailed ?? emailFailRows.length;
+                const firstEmailError: string | undefined = emailFailRows[0]?.emailError;
+                const savedCount: number = s.succeeded ?? (ids.length - failedRows.length);
                 if (failedRows.length > 0) {
                   toast(`Password save FAILED for ${failedRows.length} employee(s): ${failedRows[0]?.error || 'unknown error'}`, 'red');
                 }
-                if ((s.emailsFailed ?? emailFails.length) > 0) {
-                  toast(`Email FAILED for ${s.emailsFailed ?? emailFails.length} employee(s): ${emailFails[0]?.emailError || 'unknown reason'}`, 'red');
+                // HRMS_BUG_286 — password-save result and email result are reported
+                // separately; an undelivered email is an ERROR toast (not a green
+                // success) and never shows the raw provider text or addresses.
+                if (emailFailCount > 0) {
+                  toast(
+                    `Passwords saved for ${savedCount} employee(s), but the credentials email was not delivered for ${emailFailCount}. ${friendlyEmailError(firstEmailError)}`,
+                    'red',
+                  );
+                } else {
+                  toast(`Passwords saved for ${savedCount} employees — credentials emailed for ${s.emailsSent ?? 0}.`);
                 }
                 setSel([]);
                 if (onSaved) onSaved();
@@ -1186,6 +1209,10 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
   const [pwBusy, setPwBusy] = useState(false);
   const [emailNotify, setEmailNotify] = useState(true);
   const [forceChange, setForceChange] = useState(true);
+  // HRMS_BUG_286 — when the password is saved but the credentials email is NOT
+  // delivered, keep the new credentials visible here so HR can share them with
+  // the employee directly (the modal used to close and the password was lost).
+  const [pwOutcome, setPwOutcome] = useState<{ username: string; password: string; error: string } | null>(null);
   if (!emp) return null;
   // BUG_377/439 — completeness over the remaining sections only (no Health / Statutory)
   const names = DNA_SECTIONS;
@@ -1224,17 +1251,26 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
         toast(data?.error || 'Failed to save the password. Please try again.', 'red');
         return;
       }
-      const r = Array.isArray(data?.results) ? data.results[0] : null;
+      const r: CredentialResult | null = Array.isArray(data?.results) ? data.results[0] : null;
       if (!r || r.success === false) {
         toast(r?.error || data?.error || 'Failed to save the password. Please try again.', 'red');
         return;
       }
-      setPwOpen(false);
       if (onSaved) onSaved();
+      // HRMS_BUG_286 — password-save result and email result are distinct. An
+      // undelivered email is reported as an ERROR (red toast, no raw provider
+      // text or addresses) and the modal stays open with the credentials so HR
+      // can hand them to the employee instead of losing the new password.
+      if (emailNotify && !r.emailSent) {
+        const reason = friendlyEmailError(r.emailError);
+        setPwOutcome({ username: r.username || username, password: r.password || pwState.value || '', error: reason });
+        toast(`Password saved for ${emp.name}, but the credentials email was not delivered. ${reason}`, 'red');
+        return;
+      }
+      setPwOpen(false);
+      setPwOutcome(null);
       if (emailNotify && r.emailSent) {
         toast(`Password saved for ${emp.name}. Credentials emailed to ${r.email || username}.`);
-      } else if (emailNotify) {
-        toast(`Password saved — email FAILED: ${r.emailError || 'unknown reason'}`, 'red');
       } else {
         toast(`Password saved for ${emp.name}. Log in with ${r.username || username}.`);
       }
@@ -1344,7 +1380,7 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
                 Username · <span className="mono">{username}</span>
               </div>
             </div>
-            <button className="btn btn-primary sm" onClick={() => setPwOpen(true)}>
+            <button className="btn btn-primary sm" onClick={() => { setPwOutcome(null); setPwOpen(true); }}>
               <Icon name="key" size={13} />
               {emp.login === 'None' ? 'Assign' : 'Reset'}
             </button>
@@ -1365,45 +1401,91 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
       </div>
       <Modal
         open={pwOpen}
-        onClose={() => setPwOpen(false)}
+        onClose={() => { setPwOpen(false); setPwOutcome(null); }}
         title={(emp.login === 'None' ? 'Assign' : 'Reset') + ' password'}
         sub={`Set login credentials for ${emp.name}`}
         width={540}
         footer={
           <>
-            <button className="btn" onClick={() => setPwOpen(false)} disabled={pwBusy}>
-              Cancel
+            <button className="btn" onClick={() => { setPwOpen(false); setPwOutcome(null); }} disabled={pwBusy}>
+              {pwOutcome ? 'Close' : 'Cancel'}
             </button>
-            <button
-              className="btn btn-primary"
-              disabled={!pwState.valid || pwBusy}
-              onClick={savePassword}
-            >
-              <Icon name={pwBusy ? 'refresh' : 'check'} size={14} />
-              {pwBusy ? 'Saving…' : 'Save & notify'}
-            </button>
+            {!pwOutcome && (
+              <button
+                className="btn btn-primary"
+                disabled={!pwState.valid || pwBusy}
+                onClick={savePassword}
+              >
+                <Icon name={pwBusy ? 'refresh' : 'check'} size={14} />
+                {pwBusy ? 'Saving…' : 'Save & notify'}
+              </button>
+            )}
           </>
         }
       >
-        <PasswordAssigner
-          policy={policy}
-          username={username}
-          onChange={setPwState}
-        />
-        <div style={{ marginTop: 14, borderTop: '1px solid var(--line-2)' }}>
-          <Toggle
-            on={forceChange}
-            onChange={(v: boolean) => setForceChange(v)}
-            label="Ask for a new password at first login"
-            sub="Recommended"
+        {/* HRMS_BUG_286 — password saved but email NOT delivered: keep the new
+            credentials on screen (copyable) so HR can share them directly. */}
+        {pwOutcome && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: 14,
+              padding: 12,
+              borderRadius: 8,
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              color: '#991b1b',
+              fontSize: 12.5,
+              lineHeight: 1.5,
+            }}
+          >
+            <b>Password saved — the credentials email was not delivered.</b>
+            <p style={{ margin: '6px 0 8px' }}>{pwOutcome.error}</p>
+            <div>
+              Username · <span className="mono">{pwOutcome.username}</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                Password · <span className="mono">{pwOutcome.password}</span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-soft sm"
+                onClick={() => {
+                  const text = `Username: ${pwOutcome.username}\nPassword: ${pwOutcome.password}`;
+                  navigator.clipboard?.writeText(text).catch(() => {});
+                  toast('Credentials copied — share them with the employee directly.', 'blue');
+                }}
+              >
+                <Icon name="copy" size={13} />
+                Copy credentials
+              </button>
+            </div>
+          </div>
+        )}
+        {!pwOutcome && (
+          <PasswordAssigner
+            policy={policy}
+            username={username}
+            onChange={setPwState}
           />
-          <Toggle
-            on={emailNotify}
-            onChange={(v: boolean) => setEmailNotify(v)}
-            label="Email credentials to employee"
-            sub={emp._raw?.email || username}
-          />
-        </div>
+        )}
+        {!pwOutcome && (
+          <div style={{ marginTop: 14, borderTop: '1px solid var(--line-2)' }}>
+            <Toggle
+              on={forceChange}
+              onChange={(v: boolean) => setForceChange(v)}
+              label="Ask for a new password at first login"
+              sub="Recommended"
+            />
+            <Toggle
+              on={emailNotify}
+              onChange={(v: boolean) => setEmailNotify(v)}
+              label="Email credentials to employee"
+              sub={emp._raw?.email || username}
+            />
+          </div>
+        )}
       </Modal>
     </>
   );
