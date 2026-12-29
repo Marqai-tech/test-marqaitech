@@ -7,6 +7,8 @@ import {
   useEmployeeMasters,
 } from '@/components/emp-ui';
 import '../emp-styles.css';
+// HRMS_BUG_564 — clean termination types from the exit-reason master (Involuntary list)
+import { splitExitReasons, TERMINATION_TYPES } from '@/lib/exit-reasons';
 
 /* ── BUG_487 — approval chain visibility types ── */
 interface TermApprovalEntry {
@@ -54,14 +56,36 @@ interface TerminationRow {
   exitChecklist?: ChecklistItem[] | null;
 }
 
-/* BUG_314 — eligible employees for termination (server-filtered) */
+/* BUG_314 — eligible employees for termination (server-filtered).
+   HRMS_BUG_577 — the row carries the employee snapshot the form shows. */
 interface EligibleEmployee {
   id: string;
   employeeId: string;
   name: string;
   status: string;
+  employeeStatus?: string | null;
   department: string;
   designation: string;
+  branch?: string | null;
+  reportingManager?: string | null;
+  dateOfJoining?: string | null;
+  tenure?: string | null;
+  pendingRequests?: number | null;
+  assetCount?: number | null;
+}
+
+/** HRMS_BUG_577 — Active / Probation / Notice label for the snapshot. */
+function snapshotStatusLabel(e: EligibleEmployee | null): string {
+  if (!e) return '—';
+  const es = String(e.employeeStatus || '').toLowerCase();
+  if (es === 'probation') return 'Probation';
+  return 'Active';
+}
+
+function fmtDoj(d: unknown): string {
+  if (!d) return '—';
+  const dt = new Date(String(d));
+  return isNaN(dt.getTime()) ? '—' : dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 function asEntries(raw: unknown): TermApprovalEntry[] {
@@ -168,12 +192,15 @@ export default function TerminationPage() {
   // test rows into the dropdown).
   const [eligible, setEligible] = useState<EligibleEmployee[]>([]);
   const [empSearch, setEmpSearch] = useState('');
-  // WP-D — the termination type list comes from the exit_reason master; the
-  // previous hardcoded list stays as the fallback while loading / when empty.
-  const { names: exitReasonNames } = useEmployeeMasters('exit_reason');
-  const TERM_TYPE_OPTIONS = exitReasonNames.length
-    ? exitReasonNames
-    : ['Performance', 'Misconduct', 'Absconding', 'Redundancy / Layoff', 'Probation failure', 'Contract end', 'Policy violation'];
+  // WP-D / HRMS_BUG_564 — the termination type AND reason category lists come
+  // from the exit_reason master, filtered to the INVOLUNTARY side: Performance,
+  // Misconduct, Redundancy / Restructuring, Absconding, Non-performance during
+  // probation, Other (+ HR's own involuntary entries). Each entry once; no
+  // 'Unknown'; the canonical list is the fallback while the master loads.
+  const { items: exitReasonItems } = useEmployeeMasters('exit_reason');
+  const exitLists = splitExitReasons(exitReasonItems);
+  const TERM_TYPE_OPTIONS = exitLists.termination.length ? exitLists.termination : [...TERMINATION_TYPES];
+  const TERM_REASON_OPTIONS = TERM_TYPE_OPTIONS;
 
   // Form state
   const [selEmpOpt, setSelEmpOpt] = useState('');
@@ -358,8 +385,31 @@ export default function TerminationPage() {
                 {selEmp && <span className="muted xs">{selEmp.department} · {selEmp.designation}</span>}
               </div>
             </Field>
-            <Field label="Current Status"><Input value={String(selEmp?.status || '—')} readOnly className="inp ro" /></Field>
-          </Grid></Section>
+            <Field label="Current Status"><Input value={snapshotStatusLabel(selEmp)} readOnly className="inp ro" /></Field>
+          </Grid>
+          {/* HRMS_BUG_577 — employee snapshot behind the selection: name, ID, department,
+              designation, reporting manager, branch, DOJ, tenure, current status,
+              pending requests and company assets on record. */}
+          {selEmp && (
+            <Grid cols={4} gap={12}>
+              {[
+                ['Name', selEmp.name],
+                ['Employee ID', selEmp.employeeId || '—'],
+                ['Department', selEmp.department],
+                ['Designation', selEmp.designation],
+                ['Reporting manager', selEmp.reportingManager || '—'],
+                ['Branch', selEmp.branch || '—'],
+                ['Date of joining', fmtDoj(selEmp.dateOfJoining)],
+                ['Tenure', selEmp.tenure || '—'],
+                ['Current status', snapshotStatusLabel(selEmp)],
+                ['Pending requests', `${Number(selEmp.pendingRequests || 0)} in flight`],
+                ['Assets assigned', `${Number(selEmp.assetCount || 0)} on record`],
+              ].map(([k, v]) => (
+                <Field key={k} label={k}><Input value={String(v)} readOnly className="inp ro" /></Field>
+              ))}
+            </Grid>
+          )}
+          </Section>
           <Section title="Termination Details"><Grid cols={3}>
             <Field label="Termination Type" req>
               <div className="sel">
@@ -384,7 +434,7 @@ export default function TerminationPage() {
               <div className="sel">
                 <select className="inp" value={reasonCat} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setReasonCat(e.target.value)}>
                   <option value="" disabled>Select category…</option>
-                  {['Performance', 'Misconduct', 'Absconding', 'Redundancy', 'Policy violation', 'Other'].map(o => <option key={o} value={o}>{o}</option>)}
+                  {TERM_REASON_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
                 </select>
                 <Icon name="down" size={14} />
               </div>
