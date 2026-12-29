@@ -211,14 +211,20 @@ export default function UpdateRequestsPage() {
     setLoading(true);
     // BUG_407 — only a successful load replaces the queue; a failed response
     // keeps the list the reviewer already has (never "No update requests").
-    fetch(apiUrl('/api/employees/update-requests?scope=all&limit=50'), { headers: getAuthHeaders() })
+    // BUG_444 — HR/admin reviewer roles see every request (scope=all); other
+    // reviewer roles (e.g. a reporting manager) see exactly the requests whose
+    // current approval step is theirs (scope=inbox). The API answers 403 for a
+    // non-reviewer asking scope=all, so the queue can never be a mislabelled
+    // copy of the viewer's OWN requests.
+    const scope = canReviewPhotos ? 'all' : 'inbox';
+    fetch(apiUrl(`/api/employees/update-requests?scope=${scope}&limit=50`), { headers: getAuthHeaders() })
       .then(async r => {
         if (!r.ok) { toast('Could not refresh the review queue — showing the list you already have', 'red'); return null; }
         return r.json();
       })
       .then(d => { if (d) setReqs(d.requests || d.data || d.items || []); setLoading(false); })
       .catch(() => setLoading(false));
-  }, []);
+  }, [canReviewPhotos]);
 
   const fetchPhotos = useCallback(() => {
     setPhotoLoading(true);
@@ -296,6 +302,13 @@ export default function UpdateRequestsPage() {
       remarks: r.reason || r.remarks || '',
       // BUG_403: carry the requester so own requests render read-only.
       requestedById: r.requestedById || '',
+      // BUG_444 — the approver the CURRENT tier is assigned to (the same step the
+      // PATCH API checks): drives the reviewer panel together with the role.
+      curTierApproverId: (() => {
+        const steps: any[] = Array.isArray(r.approvalSteps) ? r.approvalSteps : [];
+        const cur = steps.find((s) => s && s.tier === (Number(r.currentTier) || 1) && s.status === 'pending');
+        return cur?.approverUserId || '';
+      })(),
       // BUG_404 — reviewer + decision date from the API (reviewedBy / reviewedAt).
       reviewer: r.reviewedBy ? (r.reviewedBy.name || r.reviewedBy.email || null) : null,
       decisionAt: r.reviewedAt ? fmtDate(r.reviewedAt) : '',
@@ -315,7 +328,13 @@ export default function UpdateRequestsPage() {
   //   • every other status is read-only.
   const isOwn = !!(r && r.requestedById && myUserId && r.requestedById === myUserId);
   const isOwnOpenRequest = isOwn && ['Pending', 'Draft'].includes(r.s);
-  const canReview = !!r && r.s === 'Pending' && !isOwn;
+  // BUG_444 — the reviewer panel mirrors the PATCH API's eligibility rule exactly:
+  // an HR/admin reviewer role, or the approver the CURRENT tier is assigned to
+  // (never the requester, whatever their role; photo requests have no steps and
+  // are reviewed by HR/admin only). A manager who is not the assigned approver no
+  // longer sees Approve / Reject buttons that the API would refuse with 403.
+  const isAssignedApprover = !!r && !!myUserId && r.curTierApproverId === myUserId;
+  const canReview = !!r && r.s === 'Pending' && !isOwn && (canReviewPhotos || (!r.isPhoto && isAssignedApprover));
 
   const DECISIONS = ['Approve', 'Reject', 'Send back'];
   const submitDecision = async () => {

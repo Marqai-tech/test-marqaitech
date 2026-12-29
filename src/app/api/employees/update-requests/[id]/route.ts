@@ -13,6 +13,7 @@ import { getDb } from '@/lib/tenant-db';
 import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
+import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import {
   PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId,
   isSectionJsonField, writeEmployeeColumnValue, applyApprovedProfilePhoto, clearPendingProfilePhoto,
@@ -97,7 +98,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     const body = await req.json();
     const action = String(body.action || '');
     const comments = sanitizeMultiLineText(body.comments, 500);
-    const isAdmin = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'].includes(auth.role);
+    // BUG_444 — one reviewer-role rule for every action: the same role set the
+    // list API (scope=all / inbox) and POST use (canEditEmployeeRecords —
+    // includes 'hrhead', which a former hard-coded list here forgot, so an HR
+    // Head saw the reviewer panel and then got 403 on Approve / Reject).
+    const isAdmin = canEditEmployeeRecords(auth.role);
 
     const updateRequest = await db.employeeUpdateRequest.findUnique({
       where: { id },

@@ -143,7 +143,9 @@ export default function MyApprovalsPage() {
             // BUG_527 — readable REQ-nnn reference; the raw id stays on raw.id for the decision call
             id: r.requestNo || r.id || 'UR-' + Math.random().toString(36).slice(2, 8),
             type: 'Profile Update',
-            status: r.status || 'Pending',
+            // BUG_445/446 — one status vocabulary: a withdrawn request reads
+            // "Withdrawn" in the Completed tab too (never the raw 'cancelled').
+            status: r.status === 'cancelled' ? 'Withdrawn' : r.status === 'applied' ? 'Auto-applied' : r.status === 'needs_correction' ? 'Needs correction' : r.status === 'draft' ? 'Draft' : (r.status || 'Pending'),
             empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || '—',
             empId: emp.employeeId || '',
             empDesig: emp.designation?.title || '—',
