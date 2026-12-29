@@ -276,12 +276,15 @@ export default function AddEmployeePage() {
   // The old hook derived "managers" from the first page (100 rows) of the
   // employee list and only from management designees, so the dropdown could come
   // up empty — its placeholder was then offered as a selectable option and counted
-  // as "filled". The list now comes from a dedicated read endpoint (every current
-  // employee, "Name · EMP-001" labels the POST resolves by code) and the field is
-  // validated as empty until a REAL manager is picked.
+  // as "filled". The list now comes from a dedicated read endpoint (manager-level
+  // employees only since HRMS_BUG_290, "Name · EMP-001" labels the POST resolves by
+  // code) and the field is validated as empty until a REAL manager is picked.
   type ManagerOption = { id: string; employeeId: string; label: string; name: string; department?: string; designation?: string };
   const [managerOptions, setManagerOptions] = useState<ManagerOption[]>([]);
   const [managersLoaded, setManagersLoaded] = useState(false);
+  // HRMS_BUG_290 — true when the tenant has no manager-level employee yet and the
+  // API fell back to all active employees (first-hire case).
+  const [managersFallback, setManagersFallback] = useState(false);
   // Bumped after a successful save so a freshly created joiner shows up as a
   // candidate for the next "Save & Add Another".
   const [managerRefreshKey, setManagerRefreshKey] = useState(0);
@@ -289,7 +292,7 @@ export default function AddEmployeePage() {
     let cancelled = false;
     fetch(apiUrl('/api/employees/settings-config?managers=1'), { headers: getAuthHeaders() })
       .then(r => r.json())
-      .then(d => { if (!cancelled) setManagerOptions(Array.isArray(d?.managers) ? d.managers : []); })
+      .then(d => { if (!cancelled) { setManagerOptions(Array.isArray(d?.managers) ? d.managers : []); setManagersFallback(!!d?.fallback); } })
       .catch(() => { if (!cancelled) setManagerOptions([]); })
       .finally(() => { if (!cancelled) setManagersLoaded(true); });
     return () => { cancelled = true; };
@@ -1437,19 +1440,19 @@ export default function AddEmployeePage() {
                   </div>
                 )}
               </Field>
-              {/* BUG_465 — Reporting Manager is mandatory: every current employee
-                  is a candidate (dedicated read endpoint, no page limit). The
-                  placeholder is NEVER a selectable value, so the mandatory
-                  counter and the Create button both require a real pick — an
-                  empty field shows the inline error and the POST API rejects it. */}
-              <Field label="Reporting Manager" req span={3} hint={managersLoaded && !mgrOptions.length ? 'No employees yet — create the manager first, then this joiner' : `${mgrOptions.length} employee${mgrOptions.length === 1 ? '' : 's'} to report to · required`}>
+              {/* BUG_465 — Reporting Manager is mandatory. HRMS_BUG_290 — the picker
+                  lists only manager-level employees (dedicated read endpoint, no page
+                  limit); the placeholder is NEVER a selectable value, so the mandatory
+                  counter and the Create button both require a real pick — an empty
+                  field shows the inline error and the POST API rejects it. */}
+              <Field label="Reporting Manager" req span={3} hint={managersLoaded && !mgrOptions.length ? 'No employees yet — create the manager first, then this joiner' : managersFallback ? `No manager-level employee yet — showing all ${mgrOptions.length} active employee${mgrOptions.length === 1 ? '' : 's'} so the first manager can be assigned` : `${mgrOptions.length} manager-level employee${mgrOptions.length === 1 ? '' : 's'} to report to · required`}>
                 <DD
                   value={mgrValue}
                   onChange={set('mgr')}
                   options={mgrOptions}
                   disabled={!mgrOptions.length}
                   err={bad('mgr') || (!!tried && !mgrValue)}
-                  placeholder={managersLoaded ? (mgrOptions.length ? 'Search or select manager' : 'No employees to report to') : 'Loading employees…'}
+                  placeholder={managersLoaded ? (mgrOptions.length ? 'Search or select manager' : 'No managers to report to') : 'Loading managers…'}
                 />
                 <Err show={bad('mgr') || (!!tried && !mgrValue)}>Reporting Manager is required — the joiner must report to an employee</Err>
               </Field>
