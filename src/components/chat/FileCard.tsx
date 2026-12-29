@@ -13,7 +13,7 @@ export interface FileCardProps {
   fileName: string;
   fileUrl: string;
   sizeBytes?: number | null;
-  /** 'own' renders on the purple bubble (white text), 'other' on the white one. */
+  /** 'own' renders on the purple bubble (white text), 'other' on the light one. */
   variant?: 'own' | 'other';
 }
 
@@ -35,23 +35,23 @@ export default function FileCard({ fileName, fileUrl, sizeBytes, variant = 'othe
       className={`flex max-w-xs items-center gap-2 rounded-xl px-2.5 py-2 transition-colors ${
         own
           ? 'bg-white/15 text-white hover:bg-white/25'
-          : 'border border-[#EEEFF4] bg-white text-[#1B1D21] hover:bg-[#F5F6FA]'
+          : 'border border-[#e9e9e9] bg-white text-[#2C2C2C] hover:bg-[#F8F9FA]'
       }`}
     >
       <span
         className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-          own ? 'bg-white/20' : 'bg-[#EDE9FB] text-[#5B3FD4]'
+          own ? 'bg-white/20' : 'bg-[#E8E3F3] text-[#40189D]'
         }`}
       >
         <TbFileText className="h-5 w-5" />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{fileName}</span>
-        <span className={`block text-xs ${own ? 'text-white/70' : 'text-[#8A8A98]'}`}>
+        <span className={`block text-xs ${own ? 'text-white/70' : 'text-[#888888]'}`}>
           {size ? `${size} · ` : ''}Download
         </span>
       </span>
-      <TbDownload className={`h-4 w-4 shrink-0 ${own ? 'text-white/80' : 'text-[#5B3FD4]'}`} />
+      <TbDownload className={`h-4 w-4 shrink-0 ${own ? 'text-white/80' : 'text-[#40189D]'}`} />
     </a>
   );
 }
