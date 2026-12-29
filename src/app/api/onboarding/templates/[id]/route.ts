@@ -32,7 +32,8 @@ export async function PATCH(
     }
 
     // BRD ONB-012: only HR/Admin roles manage onboarding templates
-    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    // (hrhead included — same list the packages/settings APIs and the UI use).
+    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
     if (!HR_ROLES.includes((decoded.role as string) || '')) {
       return NextResponse.json({ error: 'Only HR/Admin roles can manage onboarding templates' }, { status: 403, headers: corsHeaders() });
     }
@@ -95,7 +96,8 @@ export async function DELETE(
     }
 
     // BRD ONB-012: only HR/Admin roles manage onboarding templates
-    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    // (hrhead included — same list the packages/settings APIs and the UI use).
+    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
     if (!HR_ROLES.includes((decoded.role as string) || '')) {
       return NextResponse.json({ error: 'Only HR/Admin roles can manage onboarding templates' }, { status: 403, headers: corsHeaders() });
     }

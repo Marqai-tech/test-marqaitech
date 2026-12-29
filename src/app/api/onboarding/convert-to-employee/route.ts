@@ -35,6 +35,8 @@ import { resolveEmployeeCompanyId } from '@/lib/employee-company';
 import { findJoiningBlockers } from '@/lib/onboarding-documents';
 import { nextMarqEmployeeCode } from '@/lib/employee-code';
 import { isBgvCleared } from '@/lib/bgv-access';
+import { readOnboardingSettings } from '@/lib/onboarding-settings';
+import { generateOnboardingChecklist } from '@/lib/onboarding-checklist';
 
 /**
  * Settings ▸ Preboarding ▸ "BGV timing" (Setting category 'preboarding',
@@ -42,13 +44,21 @@ import { isBgvCleared } from '@/lib/bgv-access';
  * is in process; the hire then has view-only access until BGV passes) or
  * 'strict' (employee creation is blocked until BGV is passed).
  */
+/**
+ * BGV timing — Settings ▸ Preboarding ▸ "bgvTiming" is the primary knob.
+ * Fallback chain: preboarding 'bgvTiming' → Onboarding Settings 'bgvMode'
+ * (Onboarding Settings ▸ Access & Security) → 'parallel'.
+ */
 async function readBgvTiming(db: any, tenantId: string | null): Promise<'parallel' | 'strict'> {
   try {
     const rows = await db.$queryRawUnsafe(
       `SELECT "value" FROM "Setting" WHERE "category"='preboarding' AND "key"='bgvTiming' AND ("tenantId" = $1 OR "tenantId" IS NULL) LIMIT 1`,
       tenantId,
     ) as any[];
-    return String(rows[0]?.value || 'parallel') === 'strict' ? 'strict' : 'parallel';
+    if (rows[0]?.value) return String(rows[0].value) === 'strict' ? 'strict' : 'parallel';
+    // Fall back to the Onboarding Settings bgvMode (same parallel|strict shape).
+    const onb = await readOnboardingSettings(db, tenantId).catch(() => null);
+    return onb?.bgvMode === 'strict' ? 'strict' : 'parallel';
   } catch { return 'parallel'; }
 }
 
@@ -432,6 +442,43 @@ export async function POST(req: NextRequest) {
     await audit(db, (decoded as any).userId, 'CONVERT_CANDIDATE_TO_EMPLOYEE', 'onboarding',
       `${preboardingId} ${pb.candidateName}: hired — employee ${empCode}, login ${loginEmail}, dept ${deptId}, designation ${desigId}, manager ${mgrId || '—'}, DOJ ${jDate.toISOString().slice(0, 10)}`);
 
+    // ─── Onboarding checklist generation (Onboarding Settings consumed) ───
+    // Runs OUTSIDE the notification try-block so failures surface in the audit
+    // trail but never block the hire.
+    const settings = await readOnboardingSettings(db, tenantId).catch(() => null) || null;
+    let checklist: Awaited<ReturnType<typeof generateOnboardingChecklist>> | null = null;
+    try {
+      checklist = await generateOnboardingChecklist(db, {
+        employeeRowId: empId,
+        tenantId,
+        joining: jDate,
+        departmentId: deptId,
+        designationId: desigId,
+        employmentType: body.employmentType || pb.employmentType || 'full_time',
+        workMode: body.workMode || pb.workMode || 'office',
+        managerEmployeeId: mgrId,
+        employeeUserId: userId,
+        employeeName: [ (personal.firstName || nameParts[0] || pb.candidateName || ''), (personal.lastName || nameParts.slice(1).join(' ') || '') ].filter(Boolean).join(' ').trim(),
+        assignedBy: 'System (hired from onboarding review)',
+      });
+    } catch (e) {
+      console.error('[convert-to-employee] checklist generation failed (non-fatal):', e);
+    }
+    const checklistSummary = checklist ? {
+      tasksCreated: checklist.tasksCreated,
+      packageApplied: checklist.packageApplied,
+      libraryTasks: checklist.libraryTasks,
+      policyTasks: checklist.policyTasks,
+      trainingTasks: checklist.trainingTasks,
+      checkinsScheduled: checklist.checkins,
+      buddyTaskCreated: checklist.buddyTask,
+      skippedDuplicates: checklist.skipped,
+    } : null;
+    if (checklist && checklist.tasksCreated > 0) {
+      await audit(db, (decoded as any).userId, 'ONBOARDING_CHECKLIST_GENERATED', 'onboarding',
+        `${empCode}: ${checklist.tasksCreated} onboarding task(s) generated${checklist.packageApplied ? ` from template package "${checklist.packageApplied}"` : ' from task library/settings'} — training ${checklist.trainingTasks}, policy ${checklist.policyTasks}, follow-ups ${checklist.checkins.length}, buddy ${checklist.buddyTask ? 'yes' : 'no'}`);
+    }
+
     // ─── Invitation with the login details → candidate's email ───
     const loginUrlBase = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_BASE_URL || 'https://3boxes-hrms-inky.vercel.app';
     const loginUrl = `${loginUrlBase}/login`;
@@ -461,7 +508,23 @@ export async function POST(req: NextRequest) {
 
     if (tenantId) {
       try {
-        await db.notification.create({ data: { userId, tenantId, title: 'Welcome to the team!', message: `You are hired! Employee ID: ${empCode}. Log in with your Employee ID or company email.`, type: 'success', category: 'onboarding', isRead: false, isEmailSent: emailSent } }).catch(() => null);
+        // accessTierPolicy (Onboarding Settings ▸ Access & Security) drives the
+        // access-tier wording of the welcome message (BRD: provisional vs full
+        // access until BGV clears — enforced by src/lib/bgv-access.ts).
+        const tier = String(settings?.accessTierPolicy || 'standard');
+        const tierNote = tier === 'strict'
+          ? 'Full system access unlocks only after BGV clearance.'
+          : tier === 'relaxed'
+            ? 'You have provisional full access; BGV runs in parallel.'
+            : 'Standard access now — BGV-restricted systems unlock after clearance.';
+        const checklistNote = checklistSummary && checklistSummary.tasksCreated > 0
+          ? ` Your onboarding checklist is ready (${checklistSummary.tasksCreated} task(s)${checklistSummary.packageApplied ? ` from "${checklistSummary.packageApplied}"` : ''}, including ${checklistSummary.trainingTasks} training and ${checklistSummary.policyTasks} policy acknowledgement task(s)).`
+          : '';
+        // welcomeEmail (Onboarding Settings ▸ Email Templates) gates the
+        // in-app welcome; the credentials invitation email above always sends.
+        if (settings?.welcomeEmail !== false) {
+          await db.notification.create({ data: { userId, tenantId, title: 'Welcome to the team!', message: `You are hired! Employee ID: ${empCode}. Log in with your Employee ID or company email. ${tierNote}${checklistNote}`, type: 'success', category: 'onboarding', isRead: false, isEmailSent: emailSent } }).catch(() => null);
+        }
       } catch { /* non-fatal */ }
     }
 
@@ -476,6 +539,7 @@ export async function POST(req: NextRequest) {
       emailSent,
       preboardingId,
       bgvStatus: pb.backgroundCheckStatus || 'pending',
+      checklist: checklistSummary,
     }, { status: 201, headers: CORS });
   } catch (error) {
     console.error('[onboarding/convert-to-employee] POST failed:', error);

@@ -1,11 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { FiFileText, FiRefreshCw, FiCheckCircle, FiClock, FiAlertTriangle, FiTrendingUp, FiUsers, FiShield, FiLock } from 'react-icons/fi';
+import { FiFileText, FiRefreshCw, FiCheckCircle, FiClock, FiAlertTriangle, FiTrendingUp, FiUsers, FiShield, FiLock, FiFilter } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 
-const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
 
 type ReportsShape = {
   summary: {
@@ -84,12 +84,21 @@ export default function OnboardingReportsPage() {
   const [loading, setLoading] = useState(true);
   const [denied, setDenied] = useState(false);
   const [data, setData] = useState<ReportsShape | null>(null);
+  // Filters — wired to the API's department/from/to/bgv/status query params.
+  const [fDepartment, setFDepartment] = useState('');
+  const [fFrom, setFFrom] = useState('');
+  const [fTo, setFTo] = useState('');
+  const [fBgv, setFBgv] = useState('');
+  const [fStatus, setFStatus] = useState('');
+  const [applied, setApplied] = useState<Record<string, string>>({});
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (filters: Record<string, string> = {}) => {
     setLoading(true);
     setDenied(false);
     try {
-      const res = await fetch('/api/onboarding/reports', { headers: getAuthHeaders() });
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
+      const res = await fetch(`/api/onboarding/reports${qs.toString() ? `?${qs.toString()}` : ''}`, { headers: getAuthHeaders() });
       const json = await res.json();
       if (res.ok) {
         setData(json);
@@ -108,6 +117,18 @@ export default function OnboardingReportsPage() {
   useEffect(() => {
     if (user?.role) load();
   }, [load, user?.role]);
+
+  const applyFilters = () => {
+    const filters = { department: fDepartment, from: fFrom, to: fTo, bgv: fBgv, status: fStatus };
+    setApplied(filters);
+    load(filters);
+  };
+
+  const clearFilters = () => {
+    setFDepartment(''); setFFrom(''); setFTo(''); setFBgv(''); setFStatus('');
+    setApplied({});
+    load({});
+  };
 
   const maxTrend = useMemo(() => Math.max(1, ...(data?.joiningTrend || []).map((t) => t.joined)), [data]);
 
@@ -144,12 +165,62 @@ export default function OnboardingReportsPage() {
           </div>
         </div>
         <button
-          onClick={load}
+          onClick={() => load(applied)}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-thb-border text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors"
         >
           <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
         </button>
+      </div>
+
+      {/* Filters — wired to the /api/onboarding/reports query params */}
+      <div className="thb-card p-4 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 items-end">
+        <div>
+          <label className="block text-xs font-medium text-thb-text-muted mb-1" htmlFor="rep-dept">Department</label>
+          <select id="rep-dept" value={fDepartment} onChange={(e) => setFDepartment(e.target.value)} className="w-full min-h-[44px] rounded-lg border border-thb-border px-3 text-sm text-thb-text-primary bg-white">
+            <option value="">All departments</option>
+            {(data?.byDepartment || []).map((d) => (
+              <option key={d.department} value={d.department}>{d.department}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-thb-text-muted mb-1" htmlFor="rep-from">Joined from</label>
+          <input id="rep-from" type="date" value={fFrom} onChange={(e) => setFFrom(e.target.value)} className="w-full min-h-[44px] rounded-lg border border-thb-border px-3 text-sm text-thb-text-primary bg-white" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-thb-text-muted mb-1" htmlFor="rep-to">Joined to</label>
+          <input id="rep-to" type="date" value={fTo} onChange={(e) => setFTo(e.target.value)} className="w-full min-h-[44px] rounded-lg border border-thb-border px-3 text-sm text-thb-text-primary bg-white" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-thb-text-muted mb-1" htmlFor="rep-bgv">BGV status</label>
+          <select id="rep-bgv" value={fBgv} onChange={(e) => setFBgv(e.target.value)} className="w-full min-h-[44px] rounded-lg border border-thb-border px-3 text-sm text-thb-text-primary bg-white">
+            <option value="">Any BGV status</option>
+            <option value="pending">Pending</option>
+            <option value="in_progress">In progress</option>
+            <option value="cleared">Cleared</option>
+            <option value="failed">Failed</option>
+            <option value="none">No preboarding link</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-thb-text-muted mb-1" htmlFor="rep-status">Onboarding state</label>
+          <select id="rep-status" value={fStatus} onChange={(e) => setFStatus(e.target.value)} className="w-full min-h-[44px] rounded-lg border border-thb-border px-3 text-sm text-thb-text-primary bg-white">
+            <option value="">All states</option>
+            <option value="not_started">Not started</option>
+            <option value="in_progress">In progress</option>
+            <option value="provisional">Provisional</option>
+            <option value="completed">Completed</option>
+          </select>
+        </div>
+        <div className="flex gap-2">
+          <button onClick={applyFilters} className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] rounded-lg bg-green-600 px-4 text-sm font-medium text-white hover:bg-green-700 transition-colors">
+            <FiFilter className="w-3.5 h-3.5" /> Apply
+          </button>
+          <button onClick={clearFilters} className="inline-flex items-center justify-center min-h-[44px] rounded-lg border border-thb-border px-3 text-sm font-medium text-thb-text-secondary hover:bg-slate-50 transition-colors">
+            Clear
+          </button>
+        </div>
       </div>
 
       {/* Report type selector */}

@@ -28,6 +28,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { ensureOnboardingSchema } from '@/lib/onboarding-schema-guard';
+import { readOnboardingSettings } from '@/lib/onboarding-settings';
 
 function corsHeaders() {
   return {
@@ -71,9 +72,9 @@ async function loadEmployee(db: any, id: string) {
 
 /** Compute the completion gates + metrics for one employee. */
 async function computeCompletion(db: any, employee: any) {
-  const [taskRows, agreementRows, pbcRows, closureRows] = await Promise.all([
+  const [taskRows, agreementRows, pbcRows, closureRows, settings] = await Promise.all([
     db.$queryRawUnsafe(
-      `SELECT "id", "task", "category", "status", "dueDate", "waivedReason", "waivedByName", "waivedAt"
+      `SELECT "id", "task", "category", "status", "dueDate", "evidenceNote", "waivedReason", "waivedByName", "waivedAt"
          FROM "OnboardingTask" WHERE "employeeId" = $1`,
       employee.id,
     ).catch(() => []) as any[],
@@ -92,6 +93,7 @@ async function computeCompletion(db: any, employee: any) {
          FROM "OnboardingClosure" WHERE "employeeId" = $1 LIMIT 1`,
       employee.id,
     ).catch(() => []) as any[],
+    readOnboardingSettings(db, null).catch(() => null) as any,
   ]);
 
   const now = Date.now();
@@ -186,6 +188,24 @@ async function computeCompletion(db: any, employee: any) {
     source: 'OnboardingTask.category=follow_up',
     detail: fTotal === 0 ? 'No follow-ups scheduled' : fDone > 0 ? `${fDone}/${fTotal} follow-ups resolved` : 'Follow-ups scheduled but none completed',
   });
+
+  // 6d. Evidence gate — Onboarding Settings ▸ Approval Workflow ▸
+  //     "Require evidence for completion". When ON, every completed task
+  //     must carry an evidence note before HR can submit/close onboarding.
+  if (settings?.requireEvidenceForCompletion === true) {
+    const missingEvidence = taskRows
+      .filter((t: any) => String(t.status || '') === 'completed' && !String(t.evidenceNote || '').trim())
+      .map((t: any) => String(t.task));
+    gates.push({
+      key: 'evidence',
+      label: 'Evidence recorded for completed tasks',
+      passed: missingEvidence.length === 0,
+      source: 'OnboardingTask.evidenceNote (settings.requireEvidenceForCompletion)',
+      detail: missingEvidence.length === 0
+        ? `All ${taskRows.filter((t: any) => String(t.status || '') === 'completed').length} completed task(s) carry evidence`
+        : `Completed tasks missing evidence (${missingEvidence.length}): ${missingEvidence.slice(0, 5).join(', ')}${missingEvidence.length > 5 ? ` +${missingEvidence.length - 5} more` : ''}`,
+    });
+  }
 
   // 7. joiningFinalized — preboarding joining finalized. Vacuously passed for
   //    hires without a preboarding link (regular hires).
@@ -361,6 +381,20 @@ export async function POST(request: NextRequest) {
     if (!employee) return NextResponse.json({ error: 'Employee not found' }, { status: 404, headers: corsHeaders() });
 
     if (action === 'waive-task') {
+      // Onboarding Settings ▸ Approval Workflow ▸ "Waiver requires HR Admin
+      // approval": when ON, only admin-level roles may waive a mandatory task;
+      // when OFF, any HR/Admin role may.
+      const waiverSettings = await readOnboardingSettings(db, String((decoded as any).tenantId || '') || null).catch(() => null);
+      const ADMIN_WAIVER_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'];
+      const allowedWaivers = waiverSettings?.waiverRequiresAdmin !== false
+        ? ADMIN_WAIVER_ROLES
+        : HR_ROLES;
+      if (!allowedWaivers.includes(String((decoded as any).role || ''))) {
+        return NextResponse.json({
+          error: 'Waiver requires HR Admin approval (Onboarding Settings ▸ Approval Workflow). Ask an HR Admin to waive this task.',
+          code: 'WAIVER_ESCALATED',
+        }, { status: 403, headers: corsHeaders() });
+      }
       const taskId = String(body.taskId || '');
       const reason = String(body.reason || '').trim();
       if (!taskId) return NextResponse.json({ error: 'taskId required' }, { status: 400, headers: corsHeaders() });

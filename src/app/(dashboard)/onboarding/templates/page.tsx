@@ -227,6 +227,13 @@ export default function OnboardingTemplatesPage() {
   const [pkgForm, setPkgForm] = useState(emptyPkgForm);
   const [taskRows, setTaskRows] = useState<TaskRow[]>([emptyTaskRow()]);
   const [pkgSaving, setPkgSaving] = useState(false);
+  // Package-level workflow requirements (BRD §10.3) — edited here and consumed
+  // by /api/onboarding/apply-template + the hire-day checklist generator.
+  const [reqPolicies, setReqPolicies] = useState<Array<{ title: string; version: string }>>([]);
+  const [reqTrainings, setReqTrainings] = useState<Array<{ title: string }>>([]);
+  const [followUpDays, setFollowUpDays] = useState<number[]>([7, 15, 30, 60, 90]);
+
+  const FOLLOW_UP_DAY_OPTIONS = [1, 7, 15, 30, 60, 90];
 
   // Delete confirm dialog
   const [deletePkg, setDeletePkg] = useState<TemplatePackage | null>(null);
@@ -406,11 +413,17 @@ export default function OnboardingTemplatesPage() {
           kra: t.kra || '',
         })),
       );
+      setReqPolicies((pkg.requiredPolicies || []).map((p) => ({ title: p.title || '', version: p.version || '' })));
+      setReqTrainings((pkg.requiredTrainings || []).map((t) => ({ title: t.title || '' })));
+      setFollowUpDays(Array.isArray(pkg.followUpSchedule) && pkg.followUpSchedule.length ? pkg.followUpSchedule.map(Number) : [7, 15, 30, 60, 90]);
     } else {
       setEditingPkgId(null);
       setEditingPkg(null);
       setPkgForm(emptyPkgForm);
       setTaskRows([emptyTaskRow()]);
+      setReqPolicies([]);
+      setReqTrainings([]);
+      setFollowUpDays([7, 15, 30, 60, 90]);
     }
     setShowPkgEditor(true);
   };
@@ -421,6 +434,9 @@ export default function OnboardingTemplatesPage() {
     setEditingPkg(null);
     setPkgForm(emptyPkgForm);
     setTaskRows([emptyTaskRow()]);
+    setReqPolicies([]);
+    setReqTrainings([]);
+    setFollowUpDays([7, 15, 30, 60, 90]);
   };
 
   const updateTaskRow = (idx: number, patch: Partial<TaskRow>) => {
@@ -436,10 +452,10 @@ export default function OnboardingTemplatesPage() {
       employmentType: pkgForm.employmentType.trim() || null,
       workMode: pkgForm.workMode.trim() || null,
       targetDays: Number(pkgForm.targetDays) || 14,
-      // preserve package-level requirement metadata (not edited in this dialog)
-      requiredPolicies: editingPkg?.requiredPolicies ?? null,
-      requiredTrainings: editingPkg?.requiredTrainings ?? null,
-      followUpSchedule: editingPkg?.followUpSchedule ?? [7, 15, 30, 60, 90],
+      // Package-level requirements (BRD §10.3) — consumed on apply/hire.
+      requiredPolicies: reqPolicies.filter((p) => p.title.trim()).map((p) => ({ title: p.title.trim(), version: p.version.trim() })),
+      requiredTrainings: reqTrainings.filter((t) => t.title.trim()).map((t) => ({ title: t.title.trim() })),
+      followUpSchedule: followUpDays.map(Number).filter((d) => Number.isFinite(d) && d >= 0).sort((a, b) => a - b),
       tasks: taskRows
         .filter((t) => t.task.trim())
         .map((t, i) => ({
@@ -1116,6 +1132,67 @@ export default function OnboardingTemplatesPage() {
                 </div>
               </div>
 
+              {/* package-level workflow requirements (BRD §10.3) */}
+              <div className="rounded-xl border border-teal-100 bg-teal-50/40 p-4 space-y-4">
+                <div>
+                  <h4 className="text-sm font-semibold text-thb-text-primary">Package requirements</h4>
+                  <p className="text-[11px] text-thb-text-muted mt-0.5">Applied to every employee this package is assigned to — policies create acknowledgement tasks, trainings create training tasks, follow-up days schedule the check-ins.</p>
+                </div>
+
+                {/* Required policies */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-thb-text-secondary">Required policies ({reqPolicies.filter((p) => p.title.trim()).length})</label>
+                    <button type="button" onClick={() => setReqPolicies((prev) => [...prev, { title: '', version: 'v1.0' }])} className="inline-flex items-center gap-1 min-h-9 rounded-lg border border-teal-200 bg-white px-3 text-xs font-semibold text-teal-700 hover:bg-teal-50 transition-colors"><FiPlus className="w-3.5 h-3.5" /> Add policy</button>
+                  </div>
+                  {reqPolicies.map((p, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <input value={p.title} onChange={(e) => setReqPolicies((prev) => prev.map((x, idx) => (idx === i ? { ...x, title: e.target.value } : x)))} className={inputCls + ' flex-1'} placeholder={`Policy title — must match a policy in the Policies catalog (e.g., Code of Conduct)`} aria-label={`Required policy ${i + 1} title`} />
+                      <input value={p.version} onChange={(e) => setReqPolicies((prev) => prev.map((x, idx) => (idx === i ? { ...x, version: e.target.value } : x)))} className={inputCls + ' w-28'} placeholder="v1.0" aria-label={`Required policy ${i + 1} version`} />
+                      <button type="button" onClick={() => setReqPolicies((prev) => prev.filter((_, idx) => idx !== i))} className="h-11 w-11 flex-shrink-0 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors" aria-label={`Remove required policy ${i + 1}`}><FiTrash2 className="w-4 h-4" /></button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Required trainings */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-thb-text-secondary">Required trainings ({reqTrainings.filter((t) => t.title.trim()).length})</label>
+                    <button type="button" onClick={() => setReqTrainings((prev) => [...prev, { title: '' }])} className="inline-flex items-center gap-1 min-h-9 rounded-lg border border-teal-200 bg-white px-3 text-xs font-semibold text-teal-700 hover:bg-teal-50 transition-colors"><FiPlus className="w-3.5 h-3.5" /> Add training</button>
+                  </div>
+                  {reqTrainings.map((t, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <input value={t.title} onChange={(e) => setReqTrainings((prev) => prev.map((x, idx) => (idx === i ? { ...x, title: e.target.value } : x)))} className={inputCls + ' flex-1'} placeholder="Training title — e.g., Information Security Basics" aria-label={`Required training ${i + 1} title`} />
+                      <button type="button" onClick={() => setReqTrainings((prev) => prev.filter((_, idx) => idx !== i))} className="h-11 w-11 flex-shrink-0 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors" aria-label={`Remove required training ${i + 1}`}><FiTrash2 className="w-4 h-4" /></button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Follow-up schedule */}
+                <div>
+                  <label className="text-xs font-semibold text-thb-text-secondary">Follow-up check-in days</label>
+                  <p className="text-[11px] text-thb-text-muted mt-0.5">HR check-in tasks scheduled N days after joining (Day N check-in).</p>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {FOLLOW_UP_DAY_OPTIONS.map((d) => {
+                      const on = followUpDays.includes(d);
+                      return (
+                        <button
+                          key={d}
+                          type="button"
+                          aria-pressed={on}
+                          onClick={() => setFollowUpDays((prev) => (on ? prev.filter((x) => x !== d) : [...prev, d].sort((a, b) => a - b)))}
+                          className={`min-h-[40px] px-4 rounded-full text-sm font-medium border transition-colors ${
+                            on ? 'bg-teal-600 text-white border-teal-600 shadow-sm' : 'bg-white text-slate-500 border-slate-200 hover:border-teal-300 hover:text-teal-600'
+                          }`}
+                        >
+                          Day {d}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               {/* task rows editor */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -1182,6 +1259,13 @@ export default function OnboardingTemplatesPage() {
                       className={inputCls}
                       placeholder="Description / notes (optional)"
                       aria-label={`Task ${i + 1} description`}
+                    />
+                    <input
+                      value={t.kra}
+                      onChange={(e) => updateTaskRow(i, { kra: e.target.value })}
+                      className={inputCls}
+                      placeholder="KRA (optional) — e.g., Induction, Technical"
+                      aria-label={`Task ${i + 1} KRA`}
                     />
                   </div>
                 ))}

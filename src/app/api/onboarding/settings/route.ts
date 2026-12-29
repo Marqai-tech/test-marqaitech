@@ -14,6 +14,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { ONB_SETTING_KEYS, ONB_DEFAULTS, readOnboardingSettings } from '@/lib/onboarding-settings';
 
 function corsHeaders() {
   return {
@@ -31,92 +32,13 @@ const CATEGORY = 'onboarding';
 
 const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
 
-/** key → dataType mapping (drives serialization + type coercion on read). */
-const SETTING_KEYS: Record<string, 'boolean' | 'number' | 'string' | 'json'> = {
-  autoAssignBuddy: 'boolean',
-  itProvisioning: 'boolean',
-  welcomeEmail: 'boolean',
-  defaultDeadlineDays: 'number',
-  escalationOwner: 'string',
-  documentReminders: 'boolean',
-  bgvMode: 'string',
-  accessTierPolicy: 'string',
-  retentionMonths: 'number',
-  requireEvidenceForCompletion: 'boolean',
-  // ─── BRD §10.2 onboarding settings rework (2025-12) ───
-  autoGenerateFromTemplates: 'boolean',
-  waiverRequiresAdmin: 'boolean',
-  autoAllocateLaptop: 'boolean',
-  defaultAssetCategory: 'string',
-  emailPattern: 'string',
-  autoAssignBasicTrainings: 'boolean',
-  buddyDurationDays: 'number',
-  followUpDays: 'json',
-  taskReminders: 'boolean',
-  escalationReminders: 'boolean',
-};
-
-// Defaults when no Setting row exists for a key.
-const DEFAULTS: Record<string, unknown> = {
-  autoAssignBuddy: true,
-  itProvisioning: true,
-  welcomeEmail: true,
-  defaultDeadlineDays: 7,
-  escalationOwner: 'hr_admin',
-  documentReminders: true,
-  bgvMode: 'parallel', // parallel | strict — mirrors preboarding bgvTiming semantics
-  accessTierPolicy: 'bgv_and_joining_gate',
-  retentionMonths: 36,
-  requireEvidenceForCompletion: false,
-  autoGenerateFromTemplates: true,
-  waiverRequiresAdmin: true,
-  autoAllocateLaptop: false,
-  defaultAssetCategory: 'laptop',
-  emailPattern: '',
-  autoAssignBasicTrainings: true,
-  buddyDurationDays: 30,
-  followUpDays: [1, 7, 15, 30, 60, 90],
-  taskReminders: true,
-  escalationReminders: true,
-};
-
-function coerce(dataType: string, raw: string): unknown {
-  try {
-    if (dataType === 'boolean') return raw === 'true';
-    if (dataType === 'number') { const n = Number(raw); return Number.isFinite(n) ? n : raw; }
-    if (dataType === 'json') { try { return JSON.parse(raw); } catch { return raw; } }
-    return raw;
-  } catch { return raw; }
-}
+/** key → dataType mapping + defaults + the shared read path (BRD §10.2). */
+const SETTING_KEYS = ONB_SETTING_KEYS;
+const DEFAULTS = ONB_DEFAULTS;
 
 /** Read all onboarding settings for the tenant, defaults applied. */
 async function readSettings(db: any, tenantId: string | null) {
-  const rows = (await db.$queryRawUnsafe(
-    `SELECT "key", "value", "dataType" FROM "Setting"
-       WHERE "category" = $1 AND "companyId" IS NULL
-         AND ($2::text IS NULL OR "tenantId" = $2)`,
-    CATEGORY, tenantId,
-  ).catch(() => [])) as any[];
-
-  const stored: Record<string, unknown> = {};
-  for (const row of rows) {
-    const key = String(row.key || '');
-    if (!SETTING_KEYS[key]) continue; // unknown keys ignored (forward-compat)
-    stored[key] = coerce(String(row.dataType || 'string'), String(row.value ?? ''));
-  }
-
-  const settings: Record<string, unknown> = {};
-  for (const [key, dataType] of Object.entries(SETTING_KEYS)) {
-    const value = stored[key] !== undefined ? stored[key] : DEFAULTS[key];
-    // Sanitize enum-ish strings against known good values.
-    if (key === 'bgvMode') settings[key] = value === 'strict' ? 'strict' : 'parallel';
-    else if (key === 'escalationOwner') settings[key] = String(value || 'hr_admin');
-    else if (key === 'accessTierPolicy') settings[key] = String(value || 'bgv_and_joining_gate');
-    else if (dataType === 'number') settings[key] = Math.max(0, Math.round(Number(value) || 0));
-    else if (dataType === 'boolean') settings[key] = value === true || value === 'true';
-    else settings[key] = value;
-  }
-  return settings;
+  return readOnboardingSettings(db, tenantId);
 }
 
 /**
@@ -199,8 +121,8 @@ export async function PUT(request: NextRequest) {
         if (key === 'bgvMode' && !['parallel', 'strict'].includes(value as string)) {
           return NextResponse.json({ error: `'bgvMode' must be 'parallel' or 'strict'` }, { status: 400, headers: corsHeaders() });
         }
-        if (key === 'escalationOwner' && !(value as string)) value = 'hr_admin';
-        if (key === 'accessTierPolicy' && !(value as string)) value = 'bgv_and_joining_gate';
+        if (key === 'escalationOwner' && !(value as string)) value = 'hr';
+        if (key === 'accessTierPolicy' && !(value as string)) value = 'standard';
       }
 
       const serialized = dataType === 'json' ? JSON.stringify(value) : String(value);

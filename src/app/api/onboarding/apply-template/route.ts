@@ -52,6 +52,11 @@ export async function POST(request: NextRequest) {
 
     // ── Resolve template tasks ──
     let tplTasks: Array<{ task: string; description?: string | null; category: string; ownerRole?: string | null; dueOffsetDays: number; priority: string; mandatory: boolean; kra?: string | null; trainingModule?: string | null }> = [];
+    // Package-level workflow metadata (BRD §10.3): requiredPolicies become
+    // compliance/acknowledgement tasks, requiredTrainings become training
+    // tasks, followUpSchedule becomes Day-N check-in follow-ups — applied to
+    // every selected employee together with the checklist tasks.
+    let pkgMeta: { requiredPolicies: Array<{ title: string; version: string }>; requiredTrainings: Array<{ title: string }>; followUpSchedule: number[] } | null = null;
     let templateName = 'Default checklist';
     if (packageId) {
       const pkg = await db.onboardingTemplatePackage.findUnique({
@@ -71,6 +76,11 @@ export async function POST(request: NextRequest) {
         kra: t.kra,
         trainingModule: t.category === 'training' ? t.task : null,
       }));
+      pkgMeta = {
+        requiredPolicies: Array.isArray((pkg as any).requiredPolicies) ? (pkg as any).requiredPolicies : [],
+        requiredTrainings: Array.isArray((pkg as any).requiredTrainings) ? (pkg as any).requiredTrainings : [],
+        followUpSchedule: Array.isArray((pkg as any).followUpSchedule) ? (pkg as any).followUpSchedule.map(Number).filter((n: number) => Number.isFinite(n)) : [],
+      };
     } else {
       const flat = await db.onboardingTaskTemplate.findMany({ where: { isActive: true } });
       templateName = 'Task library (active templates)';
@@ -142,6 +152,93 @@ export async function POST(request: NextRequest) {
       }
 
       if (rows.length) {
+        // ── Package metadata → policy acknowledgement / training / follow-up tasks ──
+        if (pkgMeta) {
+          // requiredPolicies → compliance tasks (same shape as
+          // /api/onboarding/policy-assignments POST: kra = policy id,
+          // trainingModule = version, task text "Acknowledge <title> policy <version>").
+          for (const pol of pkgMeta.requiredPolicies) {
+            const title = String(pol?.title || '').trim();
+            if (!title) continue;
+            const version = String(pol?.version || '').trim();
+            const taskText = version ? `Acknowledge ${title} policy ${version}` : `Acknowledge ${title} policy`;
+            if (existingSet.has(taskText.toLowerCase())) continue;
+            let policyId: string | null = null;
+            try {
+              const pRows = await db.$queryRawUnsafe(
+                `SELECT "id" FROM "Policy" WHERE LOWER("title") = LOWER($1) AND LOWER("status") IN ('active','published') ORDER BY "updatedAt" DESC LIMIT 1`,
+                title,
+              ).catch(() => []) as any[];
+              policyId = pRows[0]?.id ? String(pRows[0].id) : null;
+            } catch { /* policy lookup best-effort */ }
+            const due = new Date(joining);
+            due.setDate(due.getDate() + 1);
+            rows.push({
+              employeeId: empId,
+              task: taskText,
+              category: 'compliance',
+              status: 'pending',
+              dueDate: due,
+              priority: 'high',
+              assignedBy,
+              ownerRole: 'employee',
+              kra: policyId,
+              trainingModule: version || null,
+              notes: policyId
+                ? `Read the policy in Policies & Handbook and acknowledge. Required by template "${templateName}".`
+                : `Required by template "${templateName}" — the "${title}" policy is not in the Policies catalog yet; create it (status Active) to enable acknowledgement.`,
+            });
+            existingSet.add(taskText.toLowerCase());
+          }
+          // requiredTrainings → training tasks (surface on Training & Induction).
+          for (const tr of pkgMeta.requiredTrainings) {
+            const title = String(tr?.title || '').trim();
+            if (!title) continue;
+            const taskText = `Training: ${title}`;
+            if (existingSet.has(taskText.toLowerCase())) continue;
+            const due = new Date(joining);
+            due.setDate(due.getDate() + 2);
+            rows.push({
+              employeeId: empId,
+              task: taskText,
+              category: 'training',
+              status: 'pending',
+              dueDate: due,
+              priority: 'medium',
+              assignedBy,
+              ownerRole: 'employee',
+              kra: null,
+              trainingModule: title,
+              notes: `Required training from template "${templateName}".`,
+            });
+            existingSet.add(taskText.toLowerCase());
+          }
+          // followUpSchedule → Day-N check-in follow-ups (same task name the
+          // /api/onboarding/follow-ups POST creates).
+          for (const day of pkgMeta.followUpSchedule) {
+            if (!Number.isFinite(day) || day < 0) continue;
+            const taskText = `Day ${day} check-in`;
+            if (existingSet.has(taskText.toLowerCase())) continue;
+            const due = new Date(joining);
+            due.setDate(due.getDate() + Number(day));
+            rows.push({
+              employeeId: empId,
+              task: taskText,
+              category: 'follow_up',
+              status: 'pending',
+              dueDate: due,
+              priority: 'medium',
+              assignedBy,
+              ownerRole: 'manager',
+              mentorEmployeeId: emp.reportingManagerId || null,
+              kra: null,
+              trainingModule: null,
+              notes: `Follow-up checkpoint from template "${templateName}" (Day ${day}).`,
+            });
+            existingSet.add(taskText.toLowerCase());
+          }
+        }
+
         await db.onboardingTask.createMany({ data: rows });
 
         // Notifications (non-fatal).
