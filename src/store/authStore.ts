@@ -3,7 +3,7 @@
 import { create } from 'zustand';
 import { isClientLiveMode, getClientSiteMode } from '@/lib/site-mode';
 import { isTenantHiddenClient, LIVE_HIDDEN_SLUGS, DEMO_HIDDEN_SLUGS, isTestPlatformHost } from '@/lib/tenant-filter';
-import { setToken as persistAuthToken, removeToken as clearAuthToken, getToken as readAuthToken } from '@/lib/token-storage';
+import { setToken as persistAuthToken, removeToken as clearAuthToken, getToken as readAuthToken, isRememberMe } from '@/lib/token-storage';
 
 // ─── Hidden Tenant Slugs (GOLDEN RULE) ────────────────────────────
 // PRIMARY: tenant-filter.ts (FOOLPROOF hostname-based detection)
@@ -308,6 +308,22 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           isAuthenticated: false,
           isLoading: false,
         });
+        return;
+      }
+
+      // HRMS_BUG_558 — the server re-issued the session token because its
+      // lifecycle claim (`ls`) was stale (HR activated the employee AFTER this
+      // login). Persist it and reload once, so every module API call leaves
+      // with the fresh token — without this the Edge gate kept answering
+      // 403 NOT_ACTIVATED until the user re-logged in. The new token carries
+      // the live status, so the reload never repeats.
+      const refreshedToken = res.headers.get('x-refreshed-token');
+      if (refreshedToken && refreshedToken !== storedToken && get().token === tokenAtStart) {
+        if (typeof window !== 'undefined') {
+          persistAuthToken(refreshedToken, { remember: isRememberMe() });
+        }
+        set({ token: refreshedToken });
+        if (typeof window !== 'undefined') window.location.reload();
         return;
       }
 
