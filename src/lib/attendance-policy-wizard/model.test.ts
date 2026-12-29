@@ -79,6 +79,25 @@ test("step 1 defaults: no versionStatus field; document starts unattached", () =
   assert.equal(d.document, null);
 });
 
+/* ─── BUG-003 (confirm row): policy status options + persistence ─── */
+test("policy status: every designed option is listed (Active / Inactive)", () => {
+  assert.deepEqual(OPTION_SETS.policyStatus, ["Active", "Inactive"]);
+});
+
+test("policy status: the chosen status survives draft → payload → saved row → draft", () => {
+  for (const status of OPTION_SETS.policyStatus) {
+    const d = createDefaultPolicyDraft();
+    d.name = "P";
+    d.effectiveFrom = "2026-12-01";
+    d.document = { name: "policy.pdf", size: 1024 };
+    d.policyStatus = status;
+    const payload = buildSavePayload(d);
+    assert.equal(payload.policyStatus, status, `${status} must be sent to the save payload`);
+    const reloaded = draftFromSaved({ ...payload, scope: payload.scope });
+    assert.equal(reloaded.policyStatus, status, `${status} must round-trip from a saved row`);
+  }
+});
+
 test("step 1 validation: policy document is mandatory (change 1)", () => {
   const d = createDefaultPolicyDraft();
   d.name = "Late Coming & OT Policy";
