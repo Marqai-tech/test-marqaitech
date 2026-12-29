@@ -64,6 +64,10 @@ import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 import { ensureLetterSchema } from '@/lib/hr-letters';
 import { renderTemplate, wrapWithLetterhead, type LetterheadLike } from '@/lib/hr-letters-catalog';
 import { createNotification } from '@/lib/notifications';
+// feat(promotion rating) — 1–5 performance rating shared with the appraisals:
+// the current rating is read from PerformanceReview, the proposed one travels
+// with the promotion (details JSON → approval chain → letter → My Approvals).
+import { parseRating, ratingLabel, ratingStars, ratingStarsAscii, latestRatingFromReviews } from '@/lib/promotion-rating';
 
 const READ_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
 const WRITE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
@@ -91,6 +95,73 @@ function str(v: unknown): string {
 function num(v: unknown): number | null {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
+}
+
+/* ─── feat(promotion rating) — rating fields of a write payload ───
+   `rating` must be a whole number 1–5 (the page sends the clicked star);
+   `ratingLabel` is normalised to the canonical label of that point and
+   `ratingRemarks` is optional free text. Both are persisted in the details
+   JSON next to the justification, exactly like the other promotion extras. */
+type RatingInput = { rating: number | null; label: string; remarks: string; error: string | null };
+function readRatingInput(body: Record<string, unknown>, required: boolean): RatingInput {
+  const raw = body.rating;
+  const provided = raw !== undefined && raw !== null && String(raw).trim() !== '';
+  const rating = parseRating(raw);
+  if (provided && rating === null) {
+    return { rating: null, label: '', remarks: '', error: 'Performance rating must be a whole number from 1 to 5' };
+  }
+  if (required && rating === null) {
+    return { rating: null, label: '', remarks: '', error: 'A performance rating (1–5) is required before the promotion is submitted' };
+  }
+  return {
+    rating,
+    label: rating !== null ? ratingLabel(rating) : '',
+    remarks: str(body.ratingRemarks).trim().slice(0, 2000),
+    error: null,
+  };
+}
+
+/** Merge the rating fields into a row's details JSON (keeps every other key)
+ *  and persist it on the Promotion row. Returns the merged details. */
+async function persistPromotionRating(
+  db: { $executeRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown> },
+  promo: Record<string, unknown>,
+  input: RatingInput,
+): Promise<Details> {
+  const details = parseDetails(promo.details);
+  if (input.rating !== null) {
+    details.rating = input.rating;
+    details.ratingLabel = input.label;
+  }
+  details.ratingRemarks = input.remarks || undefined;
+  const json = JSON.stringify(details);
+  await db.$executeRawUnsafe(
+    `UPDATE "Promotion" SET "details" = $1::jsonb, "updatedAt" = NOW() WHERE "id" = $2`,
+    json, str(promo.id),
+  );
+  promo.details = json;
+  return details;
+}
+
+/** The latest appraisal rating of an employee (PerformanceReview — the
+ *  Performance appraisals and the Probation reviews share the 1–5 scale).
+ *  Completed reviews win over drafts; null when nothing is recorded or the
+ *  table does not exist on a legacy tenant. */
+async function loadLatestRating(db: { $queryRawUnsafe: (sql: string, ...params: unknown[]) => Promise<unknown> }, employeeId: string): Promise<ReturnType<typeof latestRatingFromReviews>> {
+  try {
+    const rows = await db.$queryRawUnsafe(
+      `SELECT "reviewCycle", "reviewPeriod", "rating", "overallRating", "status", "reviewDate", "comments", "createdAt"
+         FROM "PerformanceReview"
+        WHERE "employeeId" = $1
+        ORDER BY CASE WHEN "status" IN ('completed','reviewed','approved','acknowledged') THEN 0 ELSE 1 END,
+                 COALESCE("reviewDate", "createdAt") DESC
+        LIMIT 10`,
+      employeeId,
+    ) as Array<Record<string, unknown>>;
+    return latestRatingFromReviews(rows || [], (v) => iso(v)?.slice(0, 10) || null);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -287,6 +358,10 @@ export async function GET(request: Request) {
         if (Number.isFinite(c) && c > 0) { compCtc = c; compCurrency = compRows?.[0]?.currency || compCurrency; }
       } catch { /* table may not exist yet — legacy salary stays the fallback */ }
 
+      // feat(promotion rating) — the latest appraisal rating (PerformanceReview)
+      // pre-fills the proposed rating on the page; null = 'Not recorded'.
+      const latestRating = await loadLatestRating(db, employeeId);
+
       return NextResponse.json({
         employee: {
           id: str(emp.id),
@@ -308,6 +383,7 @@ export async function GET(request: Request) {
           dateOfJoining: iso(emp.dateOfJoining) || iso(emp.createdAt),
           status: str(emp.employeeStatus) || str(emp.status) || 'active',
         },
+        latestRating, // feat(promotion rating) — current rating from the latest appraisal
         history: history.map((p) => {
           const det = parseDetails(p.details);
           return {
@@ -328,6 +404,9 @@ export async function GET(request: Request) {
             proposedCtc: p.proposedCtc != null ? Number(p.proposedCtc) : (det.revisedCtc ?? null), // BUG_318
             currentCtc: p.currentCtc != null ? Number(p.currentCtc) : (det.currentCtc ?? null),
             proposedComponents: det.proposedComponents || null,
+            rating: parseRating(det.rating), // feat(promotion rating)
+            ratingLabel: ratingLabel(det.rating) || (det.ratingLabel ?? null),
+            ratingRemarks: det.ratingRemarks || null,
             letterStatus: p.letterStatus || null, // BUG_319
             letterSentAt: iso(p.letterSentAt),
             letterDeliveredAt: iso(p.letterDeliveredAt), // HRMS_BUG_574
@@ -480,6 +559,8 @@ export async function GET(request: Request) {
           toDesignation: str(p.toDesignation),
           hikePercent: det.hikePercent ?? null,
           revisedCtc: p.proposedCtc != null ? Number(p.proposedCtc) : (det.revisedCtc ?? null), // BUG_318
+          rating: parseRating(det.rating), // feat(promotion rating)
+          ratingLabel: ratingLabel(det.rating) || (det.ratingLabel ?? null),
           status: str(p.status),
           effectiveDate: iso(p.effectiveDate),
           letterStatus: str(p.letterStatus) || null, // BUG_319
@@ -521,6 +602,14 @@ export async function POST(request: Request) {
       const rows = await db.$queryRawUnsafe(`SELECT * FROM "Promotion" WHERE "id" = $1 LIMIT 1`, id) as Array<Record<string, unknown>>;
       const promo = rows?.[0];
       if (!promo) return NextResponse.json({ error: 'Promotion not found' }, { status: 404, headers: corsHeaders() });
+      // feat(promotion rating) — the page may pass the rating it shows when the
+      // letter is (re)generated; keep the row in sync so the letter, the
+      // approval record and the pipeline always carry the same rating.
+      const ratingIn = readRatingInput(body, false);
+      if (ratingIn.error) return NextResponse.json({ error: ratingIn.error, fieldErrors: { rating: ratingIn.error } }, { status: 400, headers: corsHeaders() });
+      if (ratingIn.rating !== null || body.ratingRemarks !== undefined) {
+        await persistPromotionRating(db, promo, ratingIn).catch(() => undefined);
+      }
       const result = await sendPromotionLetter(db, String(auth.tenantId || ''), promo, auth.userId, {
         signatory: str(body.signatory) || '',
         justification: str(body.justification),
@@ -577,6 +666,12 @@ export async function POST(request: Request) {
       if (isNaN(eff.getTime())) {
         return NextResponse.json({ error: 'Invalid effective date' }, { status: 400, headers: corsHeaders() });
       }
+    }
+    // feat(promotion rating) — a submitted promotion carries a 1–5 performance
+    // rating (drafts may omit it); the label is always the canonical one.
+    const ratingIn = readRatingInput(body, !draft);
+    if (ratingIn.error) {
+      return NextResponse.json({ error: ratingIn.error, fieldErrors: { rating: ratingIn.error } }, { status: 400, headers: corsHeaders() });
     }
 
     const empRows = await db.$queryRawUnsafe(
@@ -691,7 +786,9 @@ export async function POST(request: Request) {
       arrears: str(body.arrears) || 'Not applicable',
       justification: str(body.justification),
       responsibilities: str(body.responsibilities),
-      rating: str(body.rating) || '',
+      rating: ratingIn.rating ?? undefined, // feat(promotion rating) — 1–5 integer
+      ratingLabel: ratingIn.label || undefined,
+      ratingRemarks: ratingIn.remarks || undefined,
       proposedComponents,
     };
 
@@ -750,6 +847,8 @@ export async function POST(request: Request) {
           currentCtc: currentCtc || null,
           revisedCtc: derivedRevised ?? null,
           promotionType: details.promotionType,
+          rating: details.rating ?? null, // feat(promotion rating)
+          ratingLabel: details.ratingLabel || null,
         }),
         targetEmployeeId: employeeId,
         fieldName: 'promotion',
@@ -784,6 +883,9 @@ export async function POST(request: Request) {
               revisedCtc: derivedRevised ?? null,
               hikePercent: hikePercent ?? null,
               justification: details.justification,
+              rating: details.rating ?? null, // feat(promotion rating) — shown to the approvers
+              ratingLabel: details.ratingLabel || null,
+              ratingRemarks: details.ratingRemarks || null,
               requestNo,
               note: `Promotion ${requestNo || ''} for ${[str(emp.firstName), str(emp.lastName)].filter(Boolean).join(' ')} — ${str(emp.designation) || '—'} → ${toDesignation}`.trim(),
             },
@@ -875,6 +977,16 @@ export async function PATCH(request: Request) {
     const status = str(promo.status).toLowerCase();
     if (status === 'approved' || status === 'rejected') {
       return NextResponse.json({ error: `This promotion is already ${status}` }, { status: 400, headers: corsHeaders() });
+    }
+    // feat(promotion rating) — HR / the approver may set or correct the rating
+    // on an open row: merged into the details JSON BEFORE the decision so the
+    // approval record, the letter and the growth entry carry the final rating.
+    if (body.rating !== undefined || body.ratingRemarks !== undefined) {
+      const ratingIn = readRatingInput(body, false);
+      if (ratingIn.error) {
+        return NextResponse.json({ error: ratingIn.error, fieldErrors: { rating: ratingIn.error } }, { status: 400, headers: corsHeaders() });
+      }
+      await persistPromotionRating(db, promo, ratingIn);
     }
 
     const approver = await actorName(db, auth.userId);
@@ -1018,6 +1130,12 @@ function promotionLetterPlainText(m: Record<string, unknown>): string {
     '',
     `You will report to ${m.toManagerName || '—'}${m.toBranch ? ` and your place of work will be ${m.toBranch}` : ''}.`,
   ];
+  // feat(promotion rating) — ASCII stars: the built-in Helvetica of the PDF
+  // cannot encode ★ / ☆ (the HTML letter shows the real stars).
+  if (m.ratingText) {
+    lines.push('', `Performance rating: ${m.ratingText}`);
+    if (m.ratingRemarks) lines.push(`Rating remarks: ${m.ratingRemarks}`);
+  }
   if (comps.length) {
     lines.push('', 'Revised salary structure (annual):');
     for (const c of comps) lines.push(`  ${c.component}: ₹${Math.round(Number(c.annual) || 0).toLocaleString('en-IN')}`);
@@ -1102,6 +1220,12 @@ async function generatePromotionLetterDoc(
     components,
     justification: opts.justification || details.justification || '',
     responsibilities: opts.responsibilities || details.responsibilities || '',
+    // feat(promotion rating) — "Performance rating: ★★★★☆ Excellent" + remarks.
+    ratingStars: ratingStars(details.rating),
+    ratingLabel: ratingLabel(details.rating),
+    ratingValue: parseRating(details.rating),
+    ratingText: details.rating ? `${ratingStarsAscii(details.rating)} ${ratingLabel(details.rating)} (${details.rating}/5)` : '',
+    ratingRemarks: details.ratingRemarks || '',
     signatoryName: opts.signatory || lh?.signatureName || 'Human Resources',
     signatoryTitle: lh?.signatureTitle || '',
     companyName: lh?.companyName || companyName || 'the Company',
@@ -1114,6 +1238,7 @@ async function generatePromotionLetterDoc(
     `<p><strong>Dear {{employeeName}},</strong></p>`,
     `<p>In recognition of your contribution to the {{companyName}} team, the management has approved your promotion from <strong>{{fromDesignation}}</strong>{{fromLevel}} to <strong>{{toDesignation}}</strong>{{toLevel}}, effective <strong>{{effectiveDate}}</strong>.</p>`,
     `{{justification}}`,
+    `{{ratingPara}}`,
     `<p>In your new role you will report to <strong>{{toManagerName}}</strong>{{toBranchLine}}.</p>`,
     `{{salaryPara}}{{compTable}}`,
     `<p>All other terms and conditions of your employment remain unchanged. We look forward to your continued success in this new chapter.</p>`,
@@ -1127,15 +1252,32 @@ async function generatePromotionLetterDoc(
   const toBranchLine = details.toBranch && details.toBranch !== str(emp.branch)
     ? ` and your place of work will change to <strong>${details.toBranch}</strong>`
     : '';
-  const rendered = renderTemplate(body, {
-    ...merged,
-    fromLevel: fromLevelTxt,
-    toLevel: toLevelTxt,
+  // feat(promotion rating) — the rating line ("Performance rating: ★★★★☆
+  // Excellent (4/5)") plus the optional remarks; remarks are HR free text and
+  // are HTML-escaped (newlines → <br/>).
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\r?\n/g, '<br/>');
+  const rating = parseRating(details.rating);
+  const ratingPara = rating
+    ? [
+        `<p><strong>Performance rating:</strong> ${ratingStars(rating)} ${ratingLabel(rating)} (${rating}/5)</p>`,
+        details.ratingRemarks ? `<p><strong>Rating remarks:</strong> ${esc(details.ratingRemarks)}</p>` : '',
+      ].join('')
+    : '';
+  // renderTemplate() HTML-escapes EVERY value, so HTML fragments (salary
+  // paragraph, component table, justification, rating line) must not travel
+  // through it as values — they were rendering as literal "<p>…" text. They are
+  // swapped in through sentinel tokens after the plain merge fields rendered.
+  const fragments: Record<string, string> = {
     salaryPara,
     compTable,
     toBranchLine,
-    justification: merged.justification ? `<p>${String(merged.justification)}</p>` : '',
-  });
+    justification: merged.justification ? `<p>${esc(String(merged.justification))}</p>` : '',
+    ratingPara,
+  };
+  let tpl = body;
+  for (const key of Object.keys(fragments)) tpl = tpl.split(`{{${key}}}`).join(`\u0000${key}\u0000`);
+  const rendered = renderTemplate(tpl, { ...merged, fromLevel: fromLevelTxt, toLevel: toLevelTxt })
+    .replace(/\u0000([a-zA-Z0-9_]+)\u0000/g, (_m, key: string) => fragments[key] ?? '');
   const content = wrapWithLetterhead(rendered, lh as LetterheadLike, String(merged.companyName || ''));
   const title = `Promotion Letter — ${employeeName}`;
 

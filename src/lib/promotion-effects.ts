@@ -37,7 +37,12 @@ export type PromotionDetails = {
   arrears?: string;
   justification?: string;
   responsibilities?: string;
-  rating?: string;
+  /** Performance rating for this promotion — whole number 1–5 (see promotion-rating.ts). */
+  rating?: number;
+  /** Canonical label of `rating` (Outstanding … Needs Improvement). */
+  ratingLabel?: string;
+  /** Optional HR remarks on the rating (shown in the letter and My Approvals). */
+  ratingRemarks?: string;
   comments?: string;
   rejectedBy?: string;
   proposedComponents?: CompensationComponent[] | null;
