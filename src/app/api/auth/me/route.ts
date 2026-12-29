@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-db';
-import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { verifyToken, getTokenFromHeaders, createToken } from '@/lib/auth';
 import { isLiveMode, isDemoMode } from '@/lib/site-mode';
 import { getHiddenSlugsForRequest } from '@/lib/tenant-filter';
 import { getMeCached, setMeCached, ME_CACHE_MS, invalidateMeCacheForUser } from '@/lib/me-response-cache';
 import { profilePhotoPayloadError } from '@/lib/profile-photo';
 import { broadcastAvatarUpdate } from '@/lib/chat-avatar';
-import { canEditEmployeeRecords } from '@/lib/roleAccess';
+import { canEditEmployeeRecords, isSelfServiceRole } from '@/lib/roleAccess';
 
 function corsHeaders() {
   return {
@@ -45,8 +45,21 @@ export async function GET(request: Request) {
     const tenantSlug = request.headers.get('x-tenant-slug') || '';
     const jwtRole = (decoded.role as string) || '';
     const cacheKey = `${userId}:${request.headers.get('host') || ''}:${jwtRole}`;
+
+    // ─── HRMS_BUG_558 — stale lifecycle claim check ───
+    // The login JWT carries `ls` (lifecycle snapshot) so the Edge middleware
+    // can 403 module APIs for unactivated employees. After HR activates the
+    // employee the OLD token still says "not active" — every module API would
+    // stay locked until the session expired or the user re-logged in. When the
+    // claim is not 'active' and the caller is a self-service role, the cached
+    // response is skipped and the token is re-issued below (x-refreshed-token)
+    // as soon as the live Employee.lifecycleStatus differs from the claim.
+    const claimLs = typeof decoded.ls === 'string' ? decoded.ls.toLowerCase() : null;
+    const lifecycleCheckNeeded = claimLs !== null && claimLs !== 'active' && isSelfServiceRole(jwtRole);
+    let refreshedToken: string | null = null;
+
     const cached = getMeCached(cacheKey);
-    if (cached && Date.now() - cached.at < ME_CACHE_MS) {
+    if (cached && !lifecycleCheckNeeded && Date.now() - cached.at < ME_CACHE_MS) {
       return NextResponse.json(cached.body, {
         headers: { ...corsHeaders(), 'Server-Timing': 'cache;desc="hit"' },
       });
@@ -440,6 +453,32 @@ export async function GET(request: Request) {
             ? { id: employee.reportingManager.id, firstName: employee.reportingManager.firstName, lastName: employee.reportingManager.lastName, employeeId: employee.reportingManager.employeeId }
             : null,
         };
+
+        // ─── HRMS_BUG_558 — refresh the token when its `ls` claim is stale ───
+        // Same identity claims, same remaining lifetime (rounded down to whole
+        // hours), only the lifecycle snapshot is updated. The auth store swaps
+        // the token in and reloads, so the Edge gate + module APIs open right
+        // after activation. Never refreshed for admins (no `ls` claim).
+        if (lifecycleCheckNeeded) {
+          const liveLs = String((employee as Record<string, unknown>).lifecycleStatus ?? '').toLowerCase();
+          if (liveLs !== claimLs) {
+            try {
+              // Strip the jose-managed time claims; createToken re-sets iat/exp.
+              const claims: Record<string, unknown> = { ...decoded };
+              delete claims.exp;
+              delete claims.iat;
+              delete claims.nbf;
+              const claimExp = typeof decoded.exp === 'number' ? decoded.exp : null;
+              const remainingSec = claimExp !== null
+                ? Math.max(60, claimExp - Math.floor(Date.now() / 1000))
+                : 24 * 3600;
+              const hours = Math.max(1, Math.floor(remainingSec / 3600));
+              refreshedToken = await createToken({ ...claims, ls: liveLs }, `${hours}h`);
+            } catch (refreshErr) {
+              console.warn('[Auth/Me] lifecycle token refresh skipped:', refreshErr instanceof Error ? refreshErr.message : refreshErr);
+            }
+          }
+        }
       }
     } catch (empErr) {
       console.error('[Auth/Me] Employee fetch error (non-fatal):', empErr);
@@ -574,9 +613,13 @@ export async function GET(request: Request) {
         createdAt: user.createdAt,
     };
     setMeCached(cacheKey, body);
+    // x-refreshed-token (BUG_558) is per-request — never part of the cached body.
+    const refreshHeaders: Record<string, string> = refreshedToken
+      ? { 'x-refreshed-token': refreshedToken, 'Access-Control-Expose-Headers': 'x-refreshed-token' }
+      : {};
     return NextResponse.json(
       body,
-      { headers: { ...corsHeaders(), 'Server-Timing': `total;dur=${Date.now() - t0}` } }
+      { headers: { ...corsHeaders(), ...refreshHeaders, 'Server-Timing': `total;dur=${Date.now() - t0}` } }
     );
   } catch (error) {
     console.error('Get current user error:', error);

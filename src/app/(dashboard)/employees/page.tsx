@@ -8,6 +8,8 @@ import {
 import './emp-styles.css';
 import { useEmpAccess } from './_empui/use-emp-access';
 import PresenceDot from '@/components/presence/PresenceDot';
+// HRMS_BUG_556 — one shared lifecycle → colour map (portal / ESS / tracker / list).
+import { LIFECYCLE_STATUS_TONES } from '@/lib/status-tones';
 
 /* ────────────────────────────────────────────────────────────────────────────
  * Task 9 — §14 HR Admin Employee Management page
@@ -60,21 +62,10 @@ const LIFECYCLE_LABELS: Record<string, string> = {
   exited: 'Exited',
 };
 
-const LIFECYCLE_TONES: Record<string, 'gray' | 'green' | 'amber' | 'red' | 'blue' | 'purple'> = {
-  draft: 'gray',
-  pending_joining: 'gray',
-  invitation_sent: 'blue',
-  // BUG_483 — danger tone for the honest invite-failure state.
-  invite_failed: 'red',
-  profile_in_progress: 'blue',
-  submitted_for_verification: 'blue',
-  verification_in_progress: 'amber',
-  needs_correction: 'red',
-  resubmitted: 'amber',
-  pending_approval: 'purple',
-  active: 'green',
-  exited: 'gray',
-};
+// HRMS_BUG_556 — derived from the shared map so a status never reads green
+// here and amber on the tracker / portal (submitted = green, awaiting
+// verification or approval = amber, needs correction = red).
+const LIFECYCLE_TONES: Record<string, 'gray' | 'green' | 'amber' | 'red' | 'blue' | 'purple'> = { ...LIFECYCLE_STATUS_TONES };
 
 // §14 — the 8 tabs and the lifecycleStatus values each tab surfaces.
 type TabDef = { key: string; label: string; statuses: string[] | null };

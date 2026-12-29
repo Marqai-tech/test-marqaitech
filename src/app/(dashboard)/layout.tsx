@@ -331,11 +331,18 @@ export default function DashboardLayout({
       return;
     }
     let cancelled = false;
+    // HRMS_BUG_558 — the lock state is held (see render side) until this
+    // request settles, so a stalled status endpoint must not park the shell
+    // on "checking…" forever: abort after 12s and fail OPEN like a network
+    // error (the module APIs still enforce the gate server-side).
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 12000);
     (async () => {
       try {
         const res = await fetch(ESS_STATUS_ENDPOINT, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
           cache: 'no-store',
+          signal: controller.signal,
         });
         if (cancelled) return;
         // 404 = authenticated user with NO Employee record (admin/service
@@ -353,9 +360,11 @@ export default function DashboardLayout({
         setEssLocked(typeof data.essLocked === 'boolean' ? data.essLocked : !isEssActivated(data?.lifecycleStatus));
       } catch {
         if (!cancelled) setEssLocked(false);
+      } finally {
+        clearTimeout(abortTimer);
       }
     })();
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(abortTimer); controller.abort(); };
   }, [user?.id, user?.role, token]);
 
   // ─── BUG_303: ESS route guard ───
@@ -548,6 +557,27 @@ export default function DashboardLayout({
           >
             Complete my profile
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ─── BUG_558: ESS gate — no module flash while the lock state resolves ───
+  // essLocked === null means the status request is still in flight for a
+  // self-service user. Rendering children here would flash the module page
+  // (and fire its API calls, which the Edge gate answers 403) before the
+  // redirect below. Gated paths wait on a neutral panel instead; the two
+  // allowed paths (onboarding portal, notifications) render straight away.
+  if (essLocked === null && !isLoading && !profileGateActive && user?.role && isSelfServiceRole(user.role) && pathname && !isEssAllowedPath(pathname)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-thb-background px-4" role="status" aria-live="polite">
+        <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white shadow-lg p-8 text-center">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+            <FiClock className="h-7 w-7 animate-pulse" />
+          </span>
+          <h1 className="mt-4 text-xl font-bold text-slate-900">Checking your access…</h1>
+          <p className="mt-2 text-sm text-slate-600">Please wait while we confirm your account is ready to use this module.</p>
+          <span className="sr-only">Verifying your onboarding status</span>
         </div>
       </div>
     );

@@ -27,7 +27,10 @@
  *   2. Middleware — path-pattern allow-list (`isEssAllowedApiPath`) plus a
  *      JWT-claim check (`ls` claim): when the login token carries the
  *      lifecycle status and it is not 'active', non-allow-listed dashboard API
- *      calls are rejected 403 at the edge without touching the DB.
+ *      calls are rejected 403 at the edge without touching the DB. The claim
+ *      is a login-time snapshot, so GET /api/auth/me re-issues the token with
+ *      the current lifecycle status (HRMS_BUG_558) the moment it differs — the
+ *      employee's modules open right after activation without a re-login.
  *   3. Dashboard shell — the layout + Sidebar hide every nav entry except
  *      Onboarding Status / Notifications and redirect non-allow-listed routes
  *      to /onboarding-portal.
@@ -96,10 +99,43 @@ export function isEssAllowedPath(pathname?: string | null): boolean {
 // and submits their profile BEFORE activation, that is the whole point of
 // the portal. GET /api/employees/settings-config feeds the portal-access-type
 // check used by the onboarding gate.
-const ESS_ALLOWED_API_RULES: { prefix: string; methods?: string[] }[] = [
+// HRMS_BUG_558 — the wizard itself calls a handful of OWN-record endpoints that
+// are not under the onboarding-portal prefix. Once the login JWT started
+// carrying the `ls` claim, the Edge gate 403'd them and the joiner could no
+// longer accept the invitation, upload a document, view a file or pick a bank
+// from the master while filling the profile. They are allow-listed here; the
+// routes keep enforcing "own record only" for self-service roles, so nothing
+// of another employee becomes reachable:
+//   • /api/employees/invitations/<token>  GET/POST — invitation validate/accept
+//     (token-validated, the joiner's own invitation)
+//   • /api/employees/<id>/documents…     GET/POST/DELETE — the Documents step,
+//     the Bank step's cancelled cheque and the signed View link (the route
+//     checks target.userId === caller for non-HR roles)
+//   • /api/users/profile                  GET/PATCH — the joiner's own avatar
+//   • /api/employee-masters                GET — bank / country name dropdowns
+//   • /api/geo/pincode                    GET — public PIN lookup
+type EssApiRule = { prefix: string; methods?: string[]; exact?: boolean } | { pattern: RegExp; methods?: string[] };
+const ESS_ALLOWED_API_RULES: EssApiRule[] = [
   { prefix: '/api/employees/onboarding-portal' },                 // status + wizard (any method)
   { prefix: '/api/employees/settings-config', methods: ['GET'] }, // portalAccessType for the gate
-  { prefix: '/api/notifications', methods: ['GET', 'PATCH'] },    // feed + mark-read only
+  {
+    // BUG_558 — invitation validate / accept by token (the HR list/create
+    // endpoints on the bare /invitations path stay behind the gate).
+    pattern: /^\/api\/employees\/invitations\/[^/]+$/,
+    methods: ['GET', 'POST'],
+  },
+  {
+    // BUG_558 — own-record document upload / replace / remove / signed view link.
+    // `[id]` is dynamic, so a prefix cannot express it; the route is the guard.
+    pattern: /^\/api\/employees\/[^/]+\/documents(?:\/.*)?$/,
+    methods: ['GET', 'POST', 'DELETE'],
+  },
+  { prefix: '/api/users/profile', methods: ['GET', 'PATCH'] },     // BUG_558 — own avatar / phone
+  { prefix: '/api/employee-masters', methods: ['GET'] },            // BUG_558 — dropdown masters
+  { prefix: '/api/geo/pincode', methods: ['GET'] },                 // BUG_558 — public PIN lookup
+  // Feed + mark-read only. Exact path: the admin sub-resources under
+  // /api/notifications/* (templates, webhooks, log) stay behind the gate.
+  { prefix: '/api/notifications', methods: ['GET', 'PATCH'], exact: true },
   { prefix: '/api/auth/logout' },                                 // always allowed
   { prefix: '/api/auth/me' },                                     // shell identity refresh
   { prefix: '/api/me/context' },                                  // header context dropdown
@@ -113,7 +149,14 @@ export function isEssAllowedApiPath(pathname: string, method?: string): boolean 
   const path = (pathname || '').split('?')[0];
   const m = (method || 'GET').toUpperCase();
   return ESS_ALLOWED_API_RULES.some((rule) => {
-    if (!(path === rule.prefix || path.startsWith(`${rule.prefix}/`))) return false;
+    if ('pattern' in rule) {
+      if (!rule.pattern.test(path)) return false;
+    } else {
+      const match = rule.exact
+        ? path === rule.prefix
+        : (path === rule.prefix || path.startsWith(`${rule.prefix}/`));
+      if (!match) return false;
+    }
     if (rule.methods && !rule.methods.includes(m)) return false;
     return true;
   });

@@ -98,6 +98,8 @@ import {
   type DocumentSlot,
   type DocumentRowLike,
 } from '@/lib/onboarding-validation';
+// HRMS_BUG_556 — shared status colours (same map as the HR tracker / Employees list).
+import { SECTION_STATUS_TONES, lifecycleTone } from '@/lib/status-tones';
 import '../employees/emp-styles.css';
 import './ob-wizard.css';
 
@@ -127,22 +129,15 @@ const WIZARD_SECTIONS: WizardSectionDef[] = [
 ];
 
 /**
- * BUG_301 — explicit status colour semantics, used everywhere in the portal
- * (Submitted screen chips, section tags):
- *   • draft / saved states (not_started, in_progress) = neutral
- *   • submitted / verified / completed states            = GREEN
- *   • awaiting verification (under_review and the like)  = AMBER (waiting only)
- *   • needs correction / fix needed                      = RED
+ * BUG_301 / BUG_556 — section status colours come from the shared map
+ * (@/lib/status-tones) so the portal, the HR tracker and the Employees list
+ * always agree:
+ *   • draft / saved states (not_started, in_progress) = neutral / blue
+ *   • submitted / verified / resubmitted                  = GREEN
+ *   • awaiting verification (under_review)                 = AMBER (waiting only)
+ *   • needs correction                                     = RED
  */
-const SECTION_STATUS_TONES: Record<string, 'gray' | 'blue' | 'amber' | 'green' | 'red' | 'purple'> = {
-  not_started:      'gray',
-  in_progress:      'gray',
-  submitted:        'green',
-  under_review:     'amber',
-  verified:         'green',
-  needs_correction: 'red',
-  resubmitted:      'green',
-};
+// (SECTION_STATUS_TONES itself is imported from @/lib/status-tones — see import above.)
 const SECTION_STATUS_LABELS: Record<string, string> = {
   not_started:      'Not Started',
   in_progress:      'In Progress',
@@ -490,6 +485,8 @@ export default function OnboardingPortalPage() {
         // BUG_302 — the full section rows (name / status / submittedAt / data)
         // come from GET /sections; the submit-status payload only fills gaps.
         sectionRows={sections?.sections || []}
+        // BUG_557/429 — lets the Documents "View details" rows open the file (signed link).
+        employeeId={sections?.employee?.id || String((submitStatus.employee as { id?: string } | undefined)?.id || '')}
         onGoToDashboard={() => router.push('/dashboards/employee')}
         onOpenSection={(key) => { setPendingStepKey(key); setView('form'); }}
       />
@@ -687,11 +684,14 @@ function SubmittedScreen({
   sectionRows,
   onGoToDashboard,
   onOpenSection,
+  employeeId = '',
 }: {
   status: SubmitStatusResponse;
   sectionRows: SectionRow[];
   onGoToDashboard: () => void;
   onOpenSection: (sectionKey: string) => void;
+  /** Employee row id — used by the Documents details to open a file (BUG_557). */
+  employeeId?: string;
 }) {
   const [openKey, setOpenKey] = useState<string | null>(null);
 
@@ -716,17 +716,12 @@ function SubmittedScreen({
         ? 'Please open each section marked below, apply the requested changes and resubmit.'
         : 'HR is reviewing your details and documents. You will be notified as each section is verified.';
 
-  // BUG_301 — colour semantics for the overall lifecycle badge: green once
-  // active, red while corrections are pending, amber ONLY while HR verification
-  // is outstanding ("awaiting verification" is a waiting state), neutral
-  // otherwise. Section chips below use the same rules via SECTION_STATUS_TONES.
-  const tone = isActive
-    ? 'green'
-    : needsCorrection
-      ? 'red'
-      : (ls === 'submitted_for_verification' || ls === 'verification_in_progress' || ls === 'pending_approval')
-        ? 'amber'
-        : 'gray';
+  // BUG_301 / BUG_556 — colour semantics for the overall lifecycle badge come
+  // from the shared map (lifecycleTone): submitted / resubmitted / active read
+  // green, amber only while HR verification or the activation approval is
+  // still outstanding ("awaiting verification"), red while corrections are
+  // pending, neutral otherwise. Section chips below use SECTION_STATUS_TONES.
+  const tone = lifecycleTone(ls);
 
   // Merge the rich rows (GET /sections: name, status, submittedAt, data,
   // verifiedAt/By) with the submit-status payload (GET /submit fills any gap).
@@ -842,11 +837,11 @@ function SubmittedScreen({
                         )}
                         {hasDetails
                           ? <div style={{ paddingTop: r.status === 'needs_correction' && r.remarks ? 12 : 10 }}>
-                              <SectionDetailsView sectionKey={r.sectionKey} data={r.data as Record<string, unknown>} />
+                              <SectionDetailsView sectionKey={r.sectionKey} data={r.data as Record<string, unknown>} employeeId={employeeId} />
                             </div>
                           : r.sectionKey === 'documents'
                             ? <div className="muted xs" style={{ paddingTop: 10 }}>
-                                The uploaded files are listed in the Documents step of your profile — open it from the wizard to view them.
+                                No file list was recorded for this submission — open the Documents step of your profile to see the uploaded files.
                               </div>
                             : <div className="muted xs" style={{ paddingTop: 10 }}>No details recorded for this section.</div>}
                       </div>
@@ -925,7 +920,7 @@ function DetailPairs({ entries }: { entries: [string, unknown][] }) {
   );
 }
 
-function SectionDetailsView({ sectionKey, data }: { sectionKey: string; data: Record<string, unknown> }) {
+function SectionDetailsView({ sectionKey, data, employeeId = '' }: { sectionKey: string; data: Record<string, unknown>; employeeId?: string }) {
   const scalars: [string, unknown][] = [];
   const lists: { key: string; rows: Record<string, unknown>[] }[] = [];
   for (const [k, v] of Object.entries(data)) {
@@ -959,12 +954,24 @@ function SectionDetailsView({ sectionKey, data }: { sectionKey: string; data: Re
       {uploaded.length > 0 && (
         <div style={{ marginTop: 14 }}>
           <div className="obw-subhead" style={{ margin: '6px 0 8px' }}>Uploaded documents</div>
-          {uploaded.map((u, i) => (
-            <div key={i} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5 }}>
-              <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{String(u.name || `Document ${i + 1}`)}</span>
-              <span style={{ fontWeight: 600 }}>{u.uploadedAt ? `Uploaded ${fmtDateDMY(String(u.uploadedAt))}` : 'Uploaded'}</span>
-            </div>
-          ))}
+          {/* BUG_557/429 — every uploaded slot by its label, so a two-sided
+              document (Aadhaar front / back) reads as two distinct rows, each
+              with its own file name, upload date and a read-only View link. */}
+          {uploaded.map((u, i) => {
+            const slot = DOCUMENT_SLOTS.find((s) => s.type === String(u.type ?? '').toLowerCase());
+            const fileName = String(u.name || '');
+            const docId = u.id ? String(u.id) : '';
+            return (
+              <div key={i} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span style={{ flex: 'none', width: 220, color: 'var(--mu)' }}>{slot ? slot.label : String(u.category || 'Document')}</span>
+                <span style={{ fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }}>{fileName || (slot ? slot.label : `Document ${i + 1}`)}</span>
+                <span className="muted xs">{u.uploadedAt ? `Uploaded ${fmtDateDMY(String(u.uploadedAt))}` : 'Uploaded'}</span>
+                {employeeId && docId ? (
+                  <Btn small variant="ghost" icon="eye" onClick={() => openDocument(employeeId, { id: docId, name: fileName })}>View</Btn>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -1748,9 +1755,9 @@ function uploadSizeError(file: File): string | null {
   return file.size > MAX_UPLOAD_BYTES ? 'File too large — maximum 5MB' : null;
 }
 
-function FilePick({ label, hint, file, onPick, onClear, disabled = false }: {
+function FilePick({ label, hint, file, onPick, onClear, disabled = false, err }: {
   label: string; hint: string; file?: { name: string } | null;
-  onPick: (f: File) => void; onClear: () => void; disabled?: boolean;
+  onPick: (f: File) => void; onClear: () => void; disabled?: boolean; err?: string;
 }) {
   const id = `fp-${useId()}`; // stable unique id (no Math.random during render)
   return (
@@ -1777,6 +1784,7 @@ function FilePick({ label, hint, file, onPick, onClear, disabled = false }: {
           <div><b>{label}</b><span>{hint}</span></div>
         </label>
       )}
+      {err ? <span className="obw-err" role="alert">{err}</span> : null}
     </div>
   );
 }
@@ -1936,7 +1944,7 @@ function SectionFields({
     case 'address': return <AddressFields data={data} set={set} emp={emp} errors={err} />;
 
     // ── 3. Bank — BUG_360: no UPI ID; BUG_457: "Salary account created?" gate ──
-    case 'bank': return <BankFields data={data} set={set} errors={err} employeeId={employeeId} readOnly={readOnly} />;
+    case 'bank': return <BankFields data={data} set={set} errors={err} employeeId={employeeId} readOnly={readOnly} reloadDocs={reloadDocs} />;
 
     // ── 4. Emergency ──
     case 'emergency': return <RepeatableContacts data={data} set={set} errors={err} />;
@@ -1989,8 +1997,10 @@ function SectionFields({
 }
 
 // ─── Bank — "Salary account created?" gate (BUG_457) ──────────────────────
-function BankFields({ data, set, errors = {}, employeeId, readOnly = false }: {
+function BankFields({ data, set, errors = {}, employeeId, readOnly = false, reloadDocs }: {
   data: Record<string, unknown>; set: (k: string, v: unknown) => void; errors?: Record<string, string>; employeeId: string; readOnly?: boolean;
+  /** Reloads the live Document rows so the cancelled-cheque check (BUG_458) sees a fresh upload. */
+  reloadDocs?: () => Promise<void>;
 }) {
   // Answer must be explicit — legacy rows without the toggle count as "not answered yet".
   const answered = data.salaryAccountCreated === 'Yes' || data.salaryAccountCreated === 'No';
@@ -2023,6 +2033,12 @@ function BankFields({ data, set, errors = {}, employeeId, readOnly = false }: {
             ? 'No problem — you can add the salary account later from My Profile. HR will follow up before payroll.'
             : 'Select Yes to enter your salary account now, or No to add it later.'}
       />
+      {/* HRMS_BUG_458 — "No" hides the salary-account block entirely (the step
+          then only needs the answer to be complete); "Yes" shows every field as
+          mandatory + the cancelled-cheque proof. Typed values stay in the
+          draft so switching back to "Yes" restores them. */}
+      {!answered || salaryCreated ? (
+        <>
       <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Salary Account</div>
       <F f={{ k: 'accountHolderName', label: 'Account Holder Name', req }} value={data.accountHolderName} onChange={v => set('accountHolderName', v)} err={errors.accountHolderName} />
       {showBankOther ? (
@@ -2055,8 +2071,15 @@ function BankFields({ data, set, errors = {}, employeeId, readOnly = false }: {
       {salaryCreated && (
         <>
           <div className="obw-subhead" style={{ gridColumn: '1/-1' }}>Proof</div>
-          <BankProofPick data={data} set={set} employeeId={employeeId} disabled={readOnly} />
+          <BankProofPick data={data} set={set} employeeId={employeeId} disabled={readOnly} err={errors.bankProof} reloadDocs={reloadDocs} />
         </>
+      )}
+        </>
+      ) : (
+        <div className="info-b" style={{ gridColumn: '1/-1' }}>
+          <Icon name="info" size={15} />
+          <div>No salary account yet — nothing else is needed on this step. You can add the account from <b>My Profile</b> once HR activates your profile; HR will follow up before payroll.</div>
+        </div>
       )}
     </div>
   );
@@ -2185,8 +2208,11 @@ function AddressFields({ data, set, emp, errors = {} }: {
 // (financial / bank_proof) — so the file counts for the mandatory-slot check.
 // The row id is kept in the section data so "clear" removes the Document too
 // (a stale row would otherwise keep the slot "uploaded" after a clear here).
-function BankProofPick({ data, set, employeeId, disabled = false }: {
+function BankProofPick({ data, set, employeeId, disabled = false, err, reloadDocs }: {
   data: Record<string, any>; set: (k: string, v: any) => void; employeeId: string; disabled?: boolean;
+  /** BUG_458 — "Salary account created? Yes" makes this upload mandatory. */
+  err?: string;
+  reloadDocs?: () => Promise<void>;
 }) {
   const fileToDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
@@ -2199,11 +2225,12 @@ function BankProofPick({ data, set, employeeId, disabled = false }: {
     set('bankProofName', '');
     const docId = data.bankProofId ? String(data.bankProofId) : '';
     set('bankProofId', '');
-    if (!docId) return;
+    if (!docId) { await reloadDocs?.(); return; }
     try {
       await fetch(apiUrl(`/api/employees/${encodeURIComponent(employeeId)}/documents?docId=${encodeURIComponent(docId)}`), {
         method: 'DELETE', headers: getAuthHeaders(),
       });
+      await reloadDocs?.(); // BUG_458 — the mandatory-slot check reads the live rows
     } catch { /* the Documents step still offers Remove */ }
   };
   return (
@@ -2224,10 +2251,12 @@ function BankProofPick({ data, set, employeeId, disabled = false }: {
           if (!res.ok) { toast(json.error || 'Upload failed', 'red'); return; }
           set('bankProofName', f.name);
           if (json?.document?.id) set('bankProofId', String(json.document.id));
+          await reloadDocs?.(); // BUG_458 — Save & Continue validates against the live rows
           toast('Bank proof uploaded');
         } catch { toast('Upload failed', 'red'); }
       }}
       onClear={clear}
+      err={err}
     />
   );
 }

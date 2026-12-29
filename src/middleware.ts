@@ -76,12 +76,13 @@ const DEMO_SLUG = '3boxes-hrms-demo'
 //   2. check the JWT — if the login token carries the lifecycle claim `ls`
 //      and it is not 'active', reject every other dashboard API call with
 //      403 {code: NOT_ACTIVATED} before it even hits the route.
-// The `ls` claim is optional: tokens without it (every token issued before
-// login starts embedding it) skip the check, so this gate can never lock out
-// an activated employee or an admin. Follow-up for the /api/auth/login owner:
-// add `lifecycleStatus: true` to the linkedEmp select and `ls:
-// linkedEmp?.lifecycleStatus || ''` to the createToken payload — the check
-// below then becomes live with zero further changes.
+// The `ls` claim is optional: tokens without it skip the check, so this gate
+// can never lock out an admin or an activated employee. The claim is a
+// login-time snapshot of employees.lifecycleStatus: when HR activates the
+// employee the OLD token still says "not active" until it is refreshed —
+// GET /api/auth/me (allow-listed, DB-backed) re-issues the token whenever the
+// claim differs from the live status (HRMS_BUG_558), and the auth store swaps
+// it in, so "everything opens after activation" without a re-login.
 const ESS_JWT_SECRET = new TextEncoder().encode(
   process.env.JWT_SECRET || '3boxes-hrms-fallback-secret'
 ) // mirrors src/lib/auth.ts
