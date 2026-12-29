@@ -297,8 +297,11 @@ export default function TransferPage() {
     return Number.isFinite(lv) && lv > 0 ? lv : null;
   }, [desigObjs, selectedEmp?.designationId, selectedEmp?.designationLevel, curDesig]);
   const lateralDesignations = useMemo(
-    () => filterDesignationsForMove(desigObjs, { title: curDesig, level: curDesigLevel }, 'lateral').map((d: any) => d.title),
-    [desigObjs, curDesig, curDesigLevel],
+    // HRMS_BUG_572 — same grade LEVEL only (master level: 1 = Junior … 4+ =
+    // Manager); the employee's own department is preferred when several rows
+    // share a level. Titles are the option labels; the ids feed the payload.
+    () => filterDesignationsForMove(desigObjs, { title: curDesig, level: curDesigLevel }, 'lateral', { departmentName: curDept }),
+    [desigObjs, curDesig, curDesigLevel, curDept],
   );
 
   const idOf = (name: string, list: any[], key: string) =>
@@ -354,7 +357,10 @@ export default function TransferPage() {
     setSubmitting(true);
     try {
       const newDeptId = idOf(newAssign['Department'] || curDept, deptObjs, 'name');
-      const newDesigId = idOf(newAssign['Designation'] || curDesig, desigObjs, 'title');
+      // HRMS_BUG_572 — a lateral pick resolves to the same-department master
+      // row (titles may repeat across departments).
+      const newDesigId = lateralDesignations.find((d: any) => d.title === (newAssign['Designation'] || curDesig))?.id
+        || idOf(newAssign['Designation'] || curDesig, desigObjs, 'title');
       const newBranchId = idOf(newAssign['Branch'] || curBranch, branchObjs, 'name');
       const mgrName = newAssign['Reporting Manager'] || curMgr;
       const mgrEmp = mgrName ? managerEmployeeByName(mgrName) : null;
@@ -479,8 +485,9 @@ export default function TransferPage() {
         // BUG_521 — Legal Entity row removed entirely.
         ['Branch', curBranch, branches],
         ['Department', curDept, departments],
-        // BUG_317 — lateral designations only (same grade level as today).
-        ['Designation', curDesig, lateralDesignations],
+        // BUG_317 / HRMS_BUG_572 — lateral designations only (same grade
+        // level as today, read from the Designations master).
+        ['Designation', curDesig, lateralDesignations.map((d: any) => d.title)],
         ['Reporting Manager', curMgr, managerOptions],
         ['Cost Center', curCostCentre, costCentres],
       ];
