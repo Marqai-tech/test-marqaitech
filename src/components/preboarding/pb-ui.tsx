@@ -337,14 +337,12 @@ export function FunnelBar({ label, count, total, href, color }: { label: string;
   );
 }
 
-/** Empty state block — colorful 3D illustration + message (per HR's request). */
-export function EmptyState({ icon: Icon, title, text, image = '/preboarding/empty.png' }: { icon?: ComponentType<{ className?: string }>; title: string; text?: string; image?: string | null }) {
+/** Empty state block — icon + message (illustration removed 2026-12-29
+ *  per user request — every Preboarding screen is image-free now). */
+export function EmptyState({ icon: Icon, title, text }: { icon?: ComponentType<{ className?: string }>; title: string; text?: string }) {
   return (
     <div className="flex flex-col items-center justify-center gap-2.5 px-6 py-10 text-center">
-      {image ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={image} alt="" draggable={false} className="h-28 w-28 select-none object-contain" />
-      ) : Icon ? (
+      {Icon ? (
         <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-500">
           <Icon className="h-5 w-5" />
         </span>
