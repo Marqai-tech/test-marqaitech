@@ -401,6 +401,14 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     }
     if (intFail(g.lateMarkWindowMinutes) || g.lateMarkWindowMinutes < 1 || g.lateMarkWindowMinutes > 240) {
       fail("lateMarkWindowMinutes", "Late mark window must be between 1 and 240 minutes");
+    } else if (
+      /* BUG-009: the late mark window starts where the grace period ends —
+       * anything at or below the grace period is not a late window at all.
+       * The rule runs in the client wizard, on Save (validateAll) and on the
+       * server (the POST validates through this same model). */
+      g.lateMarkWindowMinutes <= g.gracePeriodMinutes
+    ) {
+      fail("lateMarkWindowMinutes", "Late mark window must be greater than Grace period");
     }
     if (intFail(g.allowedLateCount) || g.allowedLateCount < 0 || g.allowedLateCount > 31) {
       fail("allowedLateCount", "Allowed late count must be between 0 and 31");

@@ -383,6 +383,44 @@ test("BUG-007: grace period must be a whole number between 0 and 120 minutes", (
   assert.equal(validateStep("grace-late", d).ok, true);
 });
 
+/* ─── BUG-009: late mark window must exceed the grace period (client + server) ─── */
+test("BUG-009: grace 9 / window 1 is blocked on the step with the exact message", () => {
+  const d = createDefaultPolicyDraft();
+  d.graceLate.gracePeriodMinutes = 9;
+  d.graceLate.lateMarkWindowMinutes = 1;
+  d.graceLate.halfDayIfLateBeyondMinutes = 11; // keep the half-day rule satisfied
+  const r = validateStep("grace-late", d);
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.errors.lateMarkWindowMinutes,
+    "Late mark window must be greater than Grace period",
+  );
+});
+
+test("BUG-009: the blocked draft is rejected on Save and through the server validation path", () => {
+  const d = createDefaultPolicyDraft();
+  d.name = "P";
+  d.effectiveFrom = "2026-12-01";
+  d.document = { name: "policy.pdf", size: 1024 };
+  d.graceLate.gracePeriodMinutes = 9;
+  d.graceLate.lateMarkWindowMinutes = 1;
+  d.graceLate.halfDayIfLateBeyondMinutes = 11;
+  // Save gate
+  assert.ok(validateAll(d).errors["grace-late.lateMarkWindowMinutes"]);
+  // server gate — the POST maps the body via draftFromSaved then validateAll
+  const payload = buildSavePayload(d);
+  const serverDraft = draftFromSaved({ ...payload, scope: payload.scope });
+  assert.ok(validateAll(serverDraft).errors["grace-late.lateMarkWindowMinutes"]);
+});
+
+test("BUG-009 + BUG-008: windows above the grace period stay accepted", () => {
+  const d = createDefaultPolicyDraft();
+  d.graceLate.gracePeriodMinutes = 10;
+  d.graceLate.lateMarkWindowMinutes = 20; // > grace — the BUG-008 accepted case
+  d.graceLate.halfDayIfLateBeyondMinutes = 31;
+  assert.equal(validateStep("grace-late", d).ok, true, JSON.stringify(validateStep("grace-late", d).errors));
+});
+
 test("step 3 validation: early login/out buffers must be 0-240 minutes (change 3)", () => {
   const d = createDefaultPolicyDraft();
   d.early.earlyLoginBufferMinutes = -5;
