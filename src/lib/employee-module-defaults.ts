@@ -304,6 +304,14 @@ export interface OnboardingSeparationSection {
   retirementAge: number
   exitInterview: string
   rehireDefault: string
+  /**
+   * HRMS_BUG_584 — Reinstatement grace period (days). A former employee who
+   * returns WITHIN this many days of the last working day is REINSTATED on the
+   * same Employee ID with every record kept; after it the Rejoining flow issues
+   * a new ID from the Employee Code series (old ID archived, HRMS_BUG_587).
+   * 0 disables reinstatement (every return is a rejoin).
+   */
+  reinstatementGraceDays: number
   blockFF: boolean
   autoLetters: boolean
 }
@@ -331,6 +339,7 @@ export const DEFAULT_ONBOARDING_SEPARATION: OnboardingSeparationSection = {
   retirementAge: 58,
   exitInterview: 'Mandatory',
   rehireDefault: 'Decide at exit',
+  reinstatementGraceDays: 30,
   blockFF: true,
   autoLetters: true,
 }
