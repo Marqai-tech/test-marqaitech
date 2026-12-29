@@ -12,9 +12,10 @@
  *  - Compensation — current CTC, hike % slider with the L-band check
  *    (outside 8-25% needs CHRO approval — the approval flow timeline says so),
  *    revised CTC, effective date, arrears, role-probation;
- *  - Justification — reason, latest rating (locked), time in current role
- *    (locked), justification, new responsibilities, supporting documents
- *    dropzone;
+ *  - Justification — reason, performance rating (current rating read from the
+ *    latest appraisal, proposed 1–5 rating with remarks for THIS promotion),
+ *    time in current role (locked), justification, new responsibilities,
+ *    supporting documents dropzone;
  *  - On Approval checks + footer (Save as Draft / Generate Letter / Submit
  *    for Approval);
  *  - right stack — Promotion preview card, Approval flow timeline, In
@@ -63,6 +64,9 @@ import { useAuthStore } from '@/store/authStore';
 import { filterDesignationsForMove, isMoveEligibleEmployee, designationGradeName } from '@/lib/transfer-move-rules';
 // BUG_318 — CTC helpers: default salary structure + honest ₹ formatting.
 import { defaultComponentsFromCtc, formatInrCtc, type CompensationComponent } from '@/lib/employee-compensation';
+// feat(promotion rating) — the 1–5 rating scale shared with the appraisals
+// (labels, star glyphs, validation) — dependency-free, client-safe.
+import { RATING_LABELS, ratingStars, ratingLabel as ratingLabelOf, parseRating, type LatestRating } from '@/lib/promotion-rating';
 import '../emp-styles.css';
 
 const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
@@ -96,6 +100,9 @@ interface PipelineRow {
   letterDeliveredAt?: string | null;
   /** HRMS_BUG_575 — live approval-engine chain when a Promotion workflow is configured. */
   approval?: ApprovalView | null;
+  /** feat(promotion rating) — the 1–5 rating proposed with this promotion. */
+  rating?: number | null;
+  ratingLabel?: string | null;
 }
 
 /** Same shape as the transfer API's approval view (HRMS_BUG_575). */
@@ -162,6 +169,10 @@ interface HistoryRow {
   letterSentAt: string | null;
   /** HRMS_BUG_574 — set when the employee opened the letter. */
   letterDeliveredAt?: string | null;
+  /** feat(promotion rating) — rating recorded with the promotion. */
+  rating?: number | null;
+  ratingLabel?: string | null;
+  ratingRemarks?: string | null;
 }
 
 interface DesignationRow {
@@ -194,6 +205,48 @@ function fmtDate(v: string | null | undefined): string {
 function gradeForDesignation(designations: DesignationRow[], title: string): string {
   const d = designations.find((x) => x.title.trim().toLowerCase() === String(title || '').trim().toLowerCase());
   return d ? designationGradeName(d.level) : '';
+}
+
+/** feat(promotion rating) — '★★★★☆ Excellent' for a 1–5 rating ('' when none). */
+function ratingLine(v: number | null | undefined): string {
+  const r = parseRating(v);
+  return r === null ? '' : `${ratingStars(r)} ${RATING_LABELS[r]}`;
+}
+
+/** feat(promotion rating) — five clickable stars (5 → 1) with their labels. */
+function StarPicker({ value, onChange }: { value: number | null; onChange: (v: number) => void }) {
+  return (
+    <div className="pr-stars" role="radiogroup" aria-label="Performance rating for this promotion">
+      {[5, 4, 3, 2, 1].map((n) => {
+        const filled = value !== null && n <= value;
+        const selected = value === n;
+        return (
+          <button
+            key={n}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            aria-label={`${n} — ${RATING_LABELS[n]}`}
+            title={`${n} — ${RATING_LABELS[n]}`}
+            className={`pr-star${selected ? ' sel' : ''}${filled ? ' fill' : ''}`}
+            onClick={() => onChange(n)}
+          >
+            <Icon name="star" size={22} fill={filled ? 'currentColor' : 'none'} />
+            <span><b>{n}</b>{RATING_LABELS[n]}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** feat(promotion rating) — read-only star row (latest appraisal). */
+function StarReadout({ value }: { value: number }) {
+  return (
+    <span className="pr-ro" aria-hidden="true">
+      {[1, 2, 3, 4, 5].map((n) => <Icon key={n} name="star" size={14} fill={n <= value ? 'currentColor' : 'none'} />)}
+    </span>
+  );
 }
 
 export default function PromotionPage() {
@@ -242,6 +295,13 @@ export default function PromotionPage() {
   const [reason, setReason] = useState(PROMO_REASONS[0]);
   const [just, setJust] = useState('');
   const [resp, setResp] = useState('');
+  // feat(promotion rating) — the employee's latest appraisal rating (read-
+  // only, pre-fills the proposed rating) and the 1–5 rating HR gives THIS
+  // promotion (required before the letter / the submission) + optional remarks.
+  const [latestRating, setLatestRating] = useState<LatestRating | null>(null);
+  const [rating, setRating] = useState<number | null>(null);
+  const [ratingRemarks, setRatingRemarks] = useState('');
+  const [ratingError, setRatingError] = useState<string | null>(null);
 
   // BUG_318 — revised CTC: direct ₹/year input OR hike % (each derives the
   // other). The component table is editable; when untouched it is re-prefilled
@@ -257,7 +317,7 @@ export default function PromotionPage() {
   // Letter modal
   const [letter, setLetter] = useState(false);
   const [style, setStyle] = useState('Classic');
-  const [opts, setOpts] = useState({ salary: true, resp: true, sign: true, ack: true });
+  const [opts, setOpts] = useState({ salary: true, resp: true, sign: true, ack: true, rating: true });
   const [signatory, setSignatory] = useState('HR Head');
   const [gen, setGen] = useState(false);
   // BUG_319 — delivery state of the letter (Send to employee).
@@ -322,9 +382,19 @@ export default function PromotionPage() {
       setCompsDirty(false);
       setRoleChoice(null);
       setGradeChoice(null);
+      // feat(promotion rating) — the proposed rating defaults to the latest appraisal.
+      const lr = (data.latestRating as LatestRating | null) || null;
+      setLatestRating(lr);
+      setRating(lr ? parseRating(lr.value) : null);
+      setRatingRemarks('');
+      setRatingError(null);
     } catch (err) {
       console.error('[Promotion] detail fetch failed:', err);
       setEmp(null);
+      setLatestRating(null);
+      setRating(null);
+      setRatingRemarks('');
+      setRatingError(null);
       toast(err instanceof Error ? err.message : 'Failed to load the employee record', 'red');
     } finally {
       setEmpLoading(false);
@@ -506,6 +576,14 @@ export default function PromotionPage() {
     if (!effectiveRole.trim()) { toast('Proposed designation is required', 'red'); return null; }
     if (!draft && !eff) { toast('Pick the effective date', 'red'); return null; }
     if (!draft && !just.trim()) { toast('Add a justification — it is shown to the approvers', 'red'); return null; }
+    // feat(promotion rating) — the 1–5 rating is required before the promotion
+    // is submitted (inline error below the stars, same as the justification check).
+    if (!draft && rating === null) {
+      setRatingError('Rate the performance (1–5) before submitting the promotion');
+      toast('Rate the performance (1–5) before submitting the promotion', 'red');
+      return null;
+    }
+    setRatingError(null);
     // BUG_318 — component totals must equal the revised CTC (inline + submit).
     if (hasRevision && compsMismatch) {
       setCompError(`Component total (${inr(compsTotal)}) must equal the revised CTC (${inr(safeRevised ?? 0)}) — adjust the rows or use Auto-balance.`);
@@ -549,6 +627,10 @@ export default function PromotionPage() {
           reason,
           justification: just,
           responsibilities: resp,
+          // feat(promotion rating) — 1–5 integer, its label and optional remarks.
+          rating: rating ?? undefined,
+          ratingLabel: rating !== null ? RATING_LABELS[rating] : undefined,
+          ratingRemarks,
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
@@ -556,6 +638,7 @@ export default function PromotionPage() {
         // HRMS_BUG_588 — server per-field message (e.g. the designation rule) renders inline.
         const fe = data?.fieldErrors as Record<string, string> | undefined;
         setDesigError(fe?.designation || null);
+        setRatingError(fe?.rating || null);
         const e = new Error(String(data?.error || 'Failed to save the promotion')) as Error & { fieldErrors?: Record<string, string> };
         e.fieldErrors = fe;
         throw e;
@@ -594,6 +677,9 @@ export default function PromotionPage() {
           signatory,
           justification: just,
           responsibilities: resp,
+          // feat(promotion rating) — keep the row (and so the letter) on the rating shown.
+          rating: rating ?? undefined,
+          ratingRemarks,
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
@@ -620,6 +706,13 @@ export default function PromotionPage() {
 
   const generate = () => {
     if (!just.trim()) { toast('Add a justification before generating the letter', 'red'); return; }
+    // feat(promotion rating) — the letter carries the rating, so it must be set first.
+    if (rating === null) {
+      setRatingError('Rate the performance (1–5) before generating the letter');
+      toast('Rate the performance (1–5) before generating the letter', 'red');
+      return;
+    }
+    setRatingError(null);
     // BUG_319 — every open starts from a clean delivery state.
     setLetterState({ status: 'idle' });
     setGen(true);
@@ -1027,11 +1120,60 @@ export default function PromotionPage() {
           <Section title="Justification">
             <Grid cols={3}>
               <Field label="Reason for Promotion" req><Select value={reason} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setReason(e.target.value)} options={PROMO_REASONS} /></Field>
-              <Field label="Latest Rating"><LockedInput value="Not recorded — connect the appraisal module" /></Field>
+              {/* feat(promotion rating) — the latest appraisal rating (Performance /
+                  Probation reviews, 1–5) is read-only here and pre-fills the rating
+                  for this promotion below; 'Not recorded' when no appraisal exists. */}
+              <Field
+                label="Current rating (latest appraisal)"
+                hint={latestRating
+                  ? `${latestRating.source}${latestRating.cycle && latestRating.cycle !== 'Probation' ? ` · ${latestRating.cycle}` : ''}${latestRating.period ? ` · ${latestRating.period}` : ''}${latestRating.reviewDate ? ` · ${fmtDate(latestRating.reviewDate)}` : ''}${latestRating.status && !['completed', 'reviewed', 'approved', 'acknowledged'].includes(latestRating.status.toLowerCase()) ? ` · ${latestRating.status} (not final)` : ''}`
+                  : 'No appraisal on record — written by the Performance appraisals and the Probation review'}
+              >
+                {latestRating ? (
+                  <div className="pr-cur" title="Latest appraisal rating — read-only" role="img" aria-label={`Current rating ${latestRating.label}, ${latestRating.raw} out of 5`}>
+                    <StarReadout value={latestRating.value} />
+                    <b>{latestRating.label}</b>
+                    <span className="muted xs">{latestRating.raw}/5</span>
+                  </div>
+                ) : (
+                  <LockedInput value="Not recorded" hint="No appraisal rating on record yet" />
+                )}
+              </Field>
               <Field label="Time in Current Role"><LockedInput value={emp?.dateOfJoining ? `Since ${fmtDate(emp.dateOfJoining)}` : '—'} /></Field>
               <Field label="Justification" req span={3} hint="Shown to approvers; a short version is used in the letter">
                 <textarea className="inp" rows={3} value={just} placeholder="Key achievements, impact and why now…" onChange={(e) => setJust(e.target.value)} />
               </Field>
+              {/* feat(promotion rating) — the rating HR gives THIS promotion: five
+                  clickable stars (5 Outstanding … 1 Needs Improvement), defaulting
+                  to the latest appraisal, plus optional remarks. Required before the
+                  letter is generated or the promotion is submitted (inline error).
+                  A plain div.field (not <label>) so the label never adopts a star
+                  button as its control. */}
+              <div className="field" style={{ gridColumn: 'span 3' }}>
+                <span className="lbl">Rating for this promotion<em>*</em></span>
+                <div className="pr-rate">
+                  <StarPicker
+                    value={rating}
+                    onChange={(v) => { setRating(v); setRatingError(null); }}
+                  />
+                  <textarea
+                    className="inp"
+                    rows={3}
+                    aria-label="Rating remarks"
+                    placeholder="Rating remarks (optional) — e.g. exceeded every Q3 target; ready for the next grade"
+                    value={ratingRemarks}
+                    onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRatingRemarks(e.target.value)}
+                  />
+                </div>
+                <span className="hint">
+                  {rating !== null
+                    ? `Selected: ${ratingStars(rating)} ${RATING_LABELS[rating]} (${rating}/5)${latestRating && rating === latestRating.value ? ' — same as the latest appraisal' : ''}`
+                    : latestRating
+                      ? `Pick a rating — the latest appraisal (${ratingLine(latestRating.value)}) is pre-selected; change it if this promotion is based on a different assessment`
+                      : 'Required before the letter is generated or the promotion is submitted'}
+                </span>
+                {ratingError && <div className="xs" style={{ color: '#b91c1c' }} role="alert">{ratingError}</div>}
+              </div>
               <Field label="New Key Responsibilities" span={3}>
                 <textarea className="inp" rows={2} value={resp} placeholder="e.g. Lead the Pune & Chennai warehouses; own vendor SLAs; mentor 2 team leads" onChange={(e) => setResp(e.target.value)} />
               </Field>
@@ -1075,6 +1217,9 @@ export default function PromotionPage() {
                   <dt>Effective</dt><dd>{fmtDate(eff || null)}</dd>
                   <dt>Hike</dt><dd>{hikePct}% · {inr(newCtc)}</dd>
                   <dt>Reports to</dt><dd>{fMgr || '—'}</dd>
+                  {/* feat(promotion rating) — the chosen rating next to the justification. */}
+                  <dt>Rating</dt><dd style={{ whiteSpace: 'nowrap' }}>{rating !== null ? <>{ratingStars(rating)} {RATING_LABELS[rating]} <span className="muted xs">({rating}/5)</span></> : '—'}</dd>
+                  <dt>Justification</dt><dd title={just} style={{ fontWeight: 500, whiteSpace: 'normal' }}>{just.trim() ? (just.trim().length > 90 ? `${just.trim().slice(0, 88)}…` : just.trim()) : '—'}</dd>
                 </dl>
               </div>
             ) : (
@@ -1100,7 +1245,7 @@ export default function PromotionPage() {
                   <div>
                     <b>{p.employeeName}</b>
                     {/* BUG_310 — readable PRM-xxx number on every pipeline row. */}
-                    <span>{p.requestNo ? `${p.requestNo} · ` : ''}{p.fromDesignation || '—'} → {p.toDesignation || '—'}{p.effectiveDate ? ` · ${fmtDate(p.effectiveDate)}` : ''}{p.revisedCtc ? ` · ${inr(p.revisedCtc)}` : ''}</span>
+                    <span>{p.requestNo ? `${p.requestNo} · ` : ''}{p.fromDesignation || '—'} → {p.toDesignation || '—'}{p.effectiveDate ? ` · ${fmtDate(p.effectiveDate)}` : ''}{p.revisedCtc ? ` · ${inr(p.revisedCtc)}` : ''}{p.rating ? ` · ${ratingStars(p.rating)} ${p.ratingLabel || ratingLabelOf(p.rating)}` : ''}</span>
                     {/* BUG_319 / HRMS_BUG_574 — delivery state of the letter. */}
                     {p.letterStatus === 'sent' && <span className="muted xs">Letter sent ✓ {p.letterSentAt ? fmtDate(p.letterSentAt) : ''}</span>}
                     {p.letterStatus === 'delivered' && <span className="muted xs">Letter delivered ✓ {p.letterDeliveredAt ? fmtDate(p.letterDeliveredAt) : (p.letterSentAt ? fmtDate(p.letterSentAt) : '')}</span>}
@@ -1148,6 +1293,7 @@ export default function PromotionPage() {
                       {fmtDate(h.effectiveDate)}
                       {h.proposedCtc ? ` · ${ctcLabel(h.proposedCtc)}` : (h.hikePercent != null ? ` · +${h.hikePercent}%` : '')}
                       {h.promotionType ? ` · ${h.promotionType}` : ''}
+                      {h.rating ? ` · ${ratingStars(h.rating)} ${h.ratingLabel || ratingLabelOf(h.rating)}` : ''}
                       {h.approvedBy ? ` · by ${h.approvedBy}` : ''}
                       {h.letterStatus === 'delivered' ? ' · letter delivered' : h.letterStatus === 'sent' ? ' · letter sent' : ''}
                     </span>
@@ -1206,6 +1352,7 @@ export default function PromotionPage() {
               <div className="stack g8 mt8">
                 <span className="chk" onClick={() => setOpts((o) => ({ ...o, salary: !o.salary }))}><span className={`cbx ${opts.salary ? 'on' : ''}`}>{opts.salary && <Icon name="check" size={11} stroke={3} />}</span>Revised salary annexure</span>
                 <span className="chk" onClick={() => setOpts((o) => ({ ...o, resp: !o.resp }))}><span className={`cbx ${opts.resp ? 'on' : ''}`}>{opts.resp && <Icon name="check" size={11} stroke={3} />}</span>New responsibilities</span>
+                <span className="chk" onClick={() => setOpts((o) => ({ ...o, rating: !o.rating }))}><span className={`cbx ${opts.rating ? 'on' : ''}`}>{opts.rating && <Icon name="check" size={11} stroke={3} />}</span>Performance rating</span>
                 <span className="chk" onClick={() => setOpts((o) => ({ ...o, sign: !o.sign }))}><span className={`cbx ${opts.sign ? 'on' : ''}`}>{opts.sign && <Icon name="check" size={11} stroke={3} />}</span>Digital signature</span>
                 <span className="chk" onClick={() => setOpts((o) => ({ ...o, ack: !o.ack }))}><span className={`cbx ${opts.ack ? 'on' : ''}`}>{opts.ack && <Icon name="check" size={11} stroke={3} />}</span>Employee acknowledgement</span>
               </div>
@@ -1238,6 +1385,13 @@ export default function PromotionPage() {
                     effective <b>{fmtDate(eff || null)}</b>.
                   </p>
                   {just && <p>{just}</p>}
+                  {/* feat(promotion rating) — "Performance rating: ★★★★☆ Excellent" + remarks. */}
+                  {opts.rating && rating !== null && (
+                    <p><strong>Performance rating:</strong> {ratingStars(rating)} {RATING_LABELS[rating]} ({rating}/5)</p>
+                  )}
+                  {opts.rating && rating !== null && ratingRemarks.trim() && (
+                    <p><strong>Rating remarks:</strong> {ratingRemarks.trim()}</p>
+                  )}
                   <p>
                     In your new role you will report to <b>{fMgr || emp.managerName || '—'}</b>
                     {fBranch !== emp.branch ? <>, and your place of work will change to <b>{fBranch}</b></> : <> and continue to be based at <b>{emp.branch}</b></>}
@@ -1300,6 +1454,21 @@ export default function PromotionPage() {
         .pr-step .nw span { color: #15803d; }
         .pr-card .mini { width: 100%; text-align: left; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--bd2); }
         .xf-static { flex: 1; }
+        /* feat(promotion rating) — latest appraisal (read-only) + the 5-star picker with remarks */
+        .pr-cur { min-height: 36px; border: 1px solid var(--bd); border-radius: 8px; padding: 4px 11px; display: flex; align-items: center; gap: 8px; background: #fafcfb; font-size: 12.5px; }
+        .pr-cur b { font-size: 12.5px; }
+        .pr-ro { display: inline-flex; gap: 1px; color: #f59e0b; }
+        .pr-rate { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px 16px; align-items: start; }
+        .pr-stars { display: flex; flex-wrap: wrap; gap: 6px; }
+        .pr-star { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 44px; min-height: 44px; padding: 7px 8px 6px; border: 1px solid var(--bd); border-radius: 9px; background: #fff; cursor: pointer; color: #cbd5d1; transition: .12s; font: inherit; }
+        .pr-star svg { color: #cbd5d1; }
+        .pr-star span { font-size: 10.5px; color: var(--mu); white-space: nowrap; line-height: 1.2; }
+        .pr-star span b { display: block; font-size: 12px; color: var(--tx); }
+        .pr-star:hover { border-color: #f59e0b; background: #fffbeb; }
+        .pr-star.fill svg { color: #f59e0b; }
+        .pr-star.sel { border-color: #f59e0b; background: #fffbeb; box-shadow: 0 0 0 3px #f59e0b22; }
+        .pr-star.sel span { color: #92400e; font-weight: 600; }
+        .pr-star:focus-visible { outline: 2px solid var(--g2); outline-offset: 2px; }
         /* letter */
         .lt-wrap { display: grid; grid-template-columns: 220px 1fr; gap: 18px; margin: -18px; }
         .lt-side { padding: 18px; border-right: 1px solid var(--bd2); }
@@ -1359,6 +1528,7 @@ export default function PromotionPage() {
         @media (max-width: 900px) {
           .pr-comp { grid-template-columns: 1fr; }
           .pr-ctc.nw { text-align: left; }
+          .pr-rate { grid-template-columns: 1fr; }
           .lt-wrap { grid-template-columns: 1fr; }
           .lt-side { border-right: 0; border-bottom: 1px solid var(--bd2); }
         }

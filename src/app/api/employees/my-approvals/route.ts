@@ -38,6 +38,9 @@ import {
   listPendingForApprover, openRequestsByRef, getRequestByNo, decideApprovalStep, refRequestNos, activeProxiesFor,
   APPROVAL_REQUEST_LABELS, type ApprovalRequestInfo,
 } from '@/lib/approvalEngine';
+// feat(promotion rating) — the promotion's 1–5 rating (details JSON) joins the subject line.
+import { parsePromotionDetails } from '@/lib/promotion-effects';
+import { ratingSummary } from '@/lib/promotion-rating';
 
 function corsHeaders() {
   return {
@@ -138,7 +141,7 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
       } else if (refTable === 'promotion' && refId) {
         // HRMS_BUG_575 — Promotion chains: the employee + the move, never a bare id.
         const rows = (await db.$queryRawUnsafe(
-          `SELECT e."firstName", e."lastName", e."employeeId", r."fromDesignation", r."toDesignation", r."requestNo"
+          `SELECT e."firstName", e."lastName", e."employeeId", r."fromDesignation", r."toDesignation", r."requestNo", r."details"
              FROM "Promotion" r
              LEFT JOIN "Employee" e ON e."id" = r."employeeId"
             WHERE r."id" = $1 LIMIT 1`, refId,
@@ -148,7 +151,9 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
           const name = `${r.firstName || ''} ${r.lastName || ''}`.trim();
           if (name) subject = r.employeeId ? `${name} (${r.employeeId})` : name;
           const move = [r.fromDesignation, r.toDesignation].filter(Boolean).join(' → ');
-          subjectSub = [move, r.requestNo ? `Ref. ${r.requestNo}` : null].filter(Boolean).join(' · ') || null;
+          // feat(promotion rating) — "· Rating: Excellent (4/5)" from the details JSON.
+          const ratingTxt = ratingSummary(parsePromotionDetails(r.details).rating);
+          subjectSub = [move, r.requestNo ? `Ref. ${r.requestNo}` : null, ratingTxt ? `Rating: ${ratingTxt}` : null].filter(Boolean).join(' · ') || null;
         }
       } else if (UPDATE_REQUEST_REF_TABLES.includes(refTable) && refId) {
         const row = await db.employeeUpdateRequest?.findUnique({
