@@ -30,6 +30,8 @@ export interface StepProps {
   set: (path: string, value: unknown) => void;
   errors: Record<string, string>;
   scope: ScopeOptions;
+  /** Saved policy code/version pairs — powers the duplicate-code notice (BUG-001). */
+  existingPolicyVersions?: { policyCode: string; version: string }[];
 }
 
 const opts = (values: readonly string[]) => values.map((v) => ({ value: v, label: v }));
@@ -77,17 +79,29 @@ function UnitNumberField({
 /* ─────────────── Step 1 — Policy Information (change 1) ─────────────── */
 export function StepPolicyInfo(p: StepProps) {
   const { draft, set, errors } = p;
+  /* BUG-001: an entered code that already exists keeps the immutable-version
+   * design (save = new version, never an overwrite), but the user must be
+   * told the code is already used instead of a silent save. */
+  const savedPolicies = p.existingPolicyVersions ?? [];
+  const enteredCode = draft.policyCode.trim().toLowerCase();
+  const codeTaken =
+    enteredCode !== '' && savedPolicies.some((s) => s.policyCode.trim().toLowerCase() === enteredCode);
   return (
     <Card
       title="Policy information"
       description="Identity of this policy version. Every save creates a new immutable version — earlier versions are kept for audit and never overwritten."
     >
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <Field label="Policy code" helper="Auto-assigned (APR-001) when left blank.">
+        <Field
+          label="Policy code"
+          helper="Auto-assigned (APR-001) when left blank."
+          error={codeTaken ? 'Policy code already exists — saving will create a new immutable version for this code.' : undefined}
+        >
           <TextInput
             value={draft.policyCode}
             onChange={(v) => set('policyCode', v)}
             placeholder="APR-001"
+            error={codeTaken}
           />
         </Field>
         <Field label="Version" helper="Bumped automatically when this version already exists.">

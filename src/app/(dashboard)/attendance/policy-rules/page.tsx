@@ -667,7 +667,14 @@ export default function AttendancePolicyRulesPage() {
 
       {/* step body */}
       {loaded ? (
-        STEP_BODIES[step]({ draft, set, errors: errorsShown, scope })
+        STEP_BODIES[step]({
+          draft,
+          set,
+          errors: errorsShown,
+          scope,
+          /* BUG-001: saved codes feed the duplicate-code notice in Step 1 */
+          existingPolicyVersions: versions.map((v) => ({ policyCode: v.policyCode, version: v.version })),
+        })
       ) : (
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-10 text-center text-sm text-slate-400">
           Loading policy…
