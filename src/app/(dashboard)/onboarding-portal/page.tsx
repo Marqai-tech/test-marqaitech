@@ -98,6 +98,8 @@ import {
   type DocumentSlot,
   type DocumentRowLike,
 } from '@/lib/onboarding-validation';
+// HRMS_BUG_556 — shared status colours (same map as the HR tracker / Employees list).
+import { SECTION_STATUS_TONES, lifecycleTone } from '@/lib/status-tones';
 import '../employees/emp-styles.css';
 import './ob-wizard.css';
 
@@ -127,22 +129,15 @@ const WIZARD_SECTIONS: WizardSectionDef[] = [
 ];
 
 /**
- * BUG_301 — explicit status colour semantics, used everywhere in the portal
- * (Submitted screen chips, section tags):
- *   • draft / saved states (not_started, in_progress) = neutral
- *   • submitted / verified / completed states            = GREEN
- *   • awaiting verification (under_review and the like)  = AMBER (waiting only)
- *   • needs correction / fix needed                      = RED
+ * BUG_301 / BUG_556 — section status colours come from the shared map
+ * (@/lib/status-tones) so the portal, the HR tracker and the Employees list
+ * always agree:
+ *   • draft / saved states (not_started, in_progress) = neutral / blue
+ *   • submitted / verified / resubmitted                  = GREEN
+ *   • awaiting verification (under_review)                 = AMBER (waiting only)
+ *   • needs correction                                     = RED
  */
-const SECTION_STATUS_TONES: Record<string, 'gray' | 'blue' | 'amber' | 'green' | 'red' | 'purple'> = {
-  not_started:      'gray',
-  in_progress:      'gray',
-  submitted:        'green',
-  under_review:     'amber',
-  verified:         'green',
-  needs_correction: 'red',
-  resubmitted:      'green',
-};
+// (SECTION_STATUS_TONES is re-exported from @/lib/status-tones — see import above.)
 const SECTION_STATUS_LABELS: Record<string, string> = {
   not_started:      'Not Started',
   in_progress:      'In Progress',
@@ -716,17 +711,12 @@ function SubmittedScreen({
         ? 'Please open each section marked below, apply the requested changes and resubmit.'
         : 'HR is reviewing your details and documents. You will be notified as each section is verified.';
 
-  // BUG_301 — colour semantics for the overall lifecycle badge: green once
-  // active, red while corrections are pending, amber ONLY while HR verification
-  // is outstanding ("awaiting verification" is a waiting state), neutral
-  // otherwise. Section chips below use the same rules via SECTION_STATUS_TONES.
-  const tone = isActive
-    ? 'green'
-    : needsCorrection
-      ? 'red'
-      : (ls === 'submitted_for_verification' || ls === 'verification_in_progress' || ls === 'pending_approval')
-        ? 'amber'
-        : 'gray';
+  // BUG_301 / BUG_556 — colour semantics for the overall lifecycle badge come
+  // from the shared map (lifecycleTone): submitted / resubmitted / active read
+  // green, amber only while HR verification or the activation approval is
+  // still outstanding ("awaiting verification"), red while corrections are
+  // pending, neutral otherwise. Section chips below use SECTION_STATUS_TONES.
+  const tone = lifecycleTone(ls);
 
   // Merge the rich rows (GET /sections: name, status, submittedAt, data,
   // verifiedAt/By) with the submit-status payload (GET /submit fills any gap).

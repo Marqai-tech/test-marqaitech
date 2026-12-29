@@ -2236,11 +2236,13 @@ function OnboardDetail({ joiner, banner, setBanner, onRefresh, go }: OnboardDeta
         }
         .ot-secic.s-not_started { border-color: #cbd5d1; background: #fff; color: transparent; }
         .ot-secic.s-in_progress { border-color: var(--blue); background: #eff6ff; color: var(--blue); }
-        .ot-secic.s-submitted { border-color: var(--amber); background: #fffbeb; color: var(--amber); }
+        /* HRMS_BUG_556 — Submitted / Resubmitted read GREEN (completed states);
+           amber is reserved for the waiting state (under review) only. */
+        .ot-secic.s-submitted { border-color: var(--g); background: #f0fdf4; color: var(--g); }
         .ot-secic.s-under_review { border-color: var(--amber); background: #fffbeb; color: var(--amber); }
         .ot-secic.s-verified { background: var(--g); border-color: var(--g); color: #fff; }
         .ot-secic.s-needs_correction { background: var(--red); border-color: var(--red); color: #fff; }
-        .ot-secic.s-resubmitted { border-color: var(--purple); background: #f5f3ff; color: var(--purple); }
+        .ot-secic.s-resubmitted { border-color: var(--g); background: #f0fdf4; color: var(--g); }
         .ot-secremarks {
           margin: 0 14px 12px;
         }

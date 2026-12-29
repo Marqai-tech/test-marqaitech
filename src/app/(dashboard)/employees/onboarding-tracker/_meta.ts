@@ -2,6 +2,11 @@
  * Shared meta for the Onboarding Tracker pages (list + [employeeId] detail).
  * Plain constants + types only — safe to import from client components.
  */
+import { LIFECYCLE_STATUS_TONES, SECTION_STATUS_TONES } from '@/lib/status-tones';
+// HRMS_BUG_556 — status colours come from the ONE shared map (portal, ESS
+// dashboard, tracker and Employees list all agree): submitted / resubmitted /
+// active read green, amber only while verification or approval is pending, red
+// for corrections.
 // ─── Lifecycle status meta (mirrors src/lib/employee-lifecycle.ts) ─────────
 // Only the onboarding-relevant subset (draft + exited are excluded — they don't
 // appear in the tracker).
@@ -28,17 +33,7 @@ export const LIFECYCLE_LABELS: Record<LifecycleStatus, string> = {
   active: 'Active',
 };
 
-export const LIFECYCLE_TONES: Record<LifecycleStatus, string> = {
-  pending_joining: 'gray',
-  invitation_sent: 'blue',
-  profile_in_progress: 'blue',
-  submitted_for_verification: 'amber',
-  verification_in_progress: 'amber',
-  needs_correction: 'red',
-  resubmitted: 'purple',
-  pending_approval: 'purple',
-  active: 'green',
-};
+export const LIFECYCLE_TONES: Record<LifecycleStatus, string> = LIFECYCLE_STATUS_TONES;
 
 // ─── Section status meta (mirrors SECTION_STATUS_LABELS) ──────────────────
 export type SectionStatus =
@@ -60,15 +55,7 @@ export const SECTION_LABELS: Record<SectionStatus, string> = {
   resubmitted: 'Resubmitted',
 };
 
-export const SECTION_TONES: Record<SectionStatus, string> = {
-  not_started: 'gray',
-  in_progress: 'blue',
-  submitted: 'amber',
-  under_review: 'amber',
-  verified: 'green',
-  needs_correction: 'red',
-  resubmitted: 'purple',
-};
+export const SECTION_TONES: Record<SectionStatus, string> = SECTION_STATUS_TONES;
 
 // ─── Section groups (BUG_418/BUG_419) ────────────────────────────────────────
 // Employee-filled sections — the only ones HR verifies. Overview is HR-owned
