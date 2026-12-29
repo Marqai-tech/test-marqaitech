@@ -5,6 +5,7 @@
 import { useState, useEffect } from 'react';
 import { Field, Check, toast, Card } from './ob-ui';
 import { getAuthHeaders } from '@/lib/token-storage';
+import { useCompanyContextStore } from '@/store/companyContextStore';
 
 /* ===== Onboarding data store + workflow engine ===== */
 /* TODAY is LIVE: real current date (was hardcoded '2026-12-17' in the
@@ -454,6 +455,29 @@ const ME = 'Meera Bansal';
 function hist(o, a, by = ME) { o.history.push({ ts: nowStamp(), by, a }); }
 function notify(d, t, page) { d.notifs.unshift({ id: Math.random(), t, ts: 'Just now', page, read: false }); }
 
+/* ─── Policy sync overlay ─────────────────────────────────────────────────
+   The policy library = Policy-table masters (hydrated live) + the synced
+   Leave / Attendance policies from other modules. Leave policies live in
+   the SAME Policy table (category='leave') so their masters already carry
+   them — the LP-* overlay only adds entries whose master is missing (e.g.
+   draft/demo). Attendance policies live in AttendancePolicyVersion, a
+   DIFFERENT table, so they always ride along as the AP-* overlay tagged
+   .synced='Attendance'. Used by setSync AND hydrateLive so the overlay
+   survives every hydration. */
+function applyPolicySync(d) {
+  if (!d.sync) return;
+  const base = (d.policies || []).filter(p => !p.synced);
+  const baseIds = new Set(base.map(p => String(p.id)));
+  const leaveMapped = (d.sync.leavePolicies || [])
+    .filter(p => String(p.status || 'active').toLowerCase() === 'active')
+    .map(p => ({ id: 'LP-' + p.id, name: p.title || 'Leave policy', cat: 'Leave', ver: p.version || 'v1', eff: p.effectiveDate || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Leave policy — synced from Leave → Leave Setup', file: '', pages: 1, synced: 'Leave' }))
+    .filter(p => !baseIds.has(String(p.id.slice(3))));
+  const attMapped = (d.sync.attendancePolicies || [])
+    .filter(p => String(p.policyStatus || 'Active').toLowerCase() === 'active')
+    .map(p => ({ id: 'AP-' + p.id, name: p.name || 'Attendance policy', cat: 'Attendance', ver: p.version || 'v1', eff: p.effectiveFrom || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Attendance policy — synced from Attendance → Policy Rules', file: '', pages: 1, synced: 'Attendance' }));
+  d.policies = [...base, ...leaveMapped, ...attMapped];
+}
+
 /* ─── LIVE persistence (Onboarding List actions) ────────────────────────
    List-screen actions must survive a reload, so when the store is in live
    mode (hydrated from /api/genspark-onboarding/state, which sets live=true
@@ -658,9 +682,19 @@ const OB = {
         });
     }
   },
-  submitHrReview(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'HR Review'; hist(o, 'Submitted for HR completion review'); }, 'Submitted for HR completion review'); },
+  submitHrReview(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.status = 'HR Review'; hist(o, 'Submitted for HR completion review'); }, 'Submitted for HR completion review');
+    /* LIVE: persist the review request so the Approvals tab survives reload
+       and the reviewer sees it on any device. */
+    const lr = liveRow(id);
+    if (lr) goPersist({ action: 'hr-review', employeeDbId: lr.empDbId }).then(() => refreshLive()).catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+  },
   hrClose(id, approve, reason) {
     mut(d => { const o = d.onb.find(x => x.id === id); if (approve) { o.status = 'Completed'; o.closedOn = TODAY; hist(o, 'HR completion review approved — Onboarding Completed. Employee moved to Employee Hub (lifecycle continues).'); } else { o.status = 'Active'; hist(o, 'Returned from HR review — ' + reason); d.tasks.filter(t => t.onb === id && !t.mandatory && t.status !== 'Completed').forEach(t => t.status = 'Returned'); } }, approve ? 'Onboarding closed as Completed 🎉'.replace(' 🎉', '') : 'Returned to task owners', approve ? 'ok' : 'info');
+    /* LIVE: persist the completion decision — approve completes the
+       onboarding (and closes every still-open task), return sends it back
+       to in_progress with the reviewer's reason on the audit trail. */
+    const lr = liveRow(id);
+    if (lr) goPersist({ action: 'hr-close', employeeDbId: lr.empDbId, approve: !!approve, reason: reason || '' }).then(() => refreshLive()).catch(e => toast(`Server save failed: ${e.message}`, 'error'));
   },
   // tasks
   addTask(t) { mut(d => { const id = 'TSK-' + String(d.tasks.length + 1).padStart(4, '0'); const o = d.onb.find(x => x.id === t.onb); d.tasks.push({ id, comments: [], done: '', key: '', status: 'Not Started', phase: phaseOf(diffDays(t.due, o.doj)), ...t }); hist(o, `Task added: ${t.title} → ${t.assignee}`); }, 'Task created and assignee notified');
@@ -672,7 +706,11 @@ const OB = {
         .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
     }
   },
+  /* A DB-backed task id (hydrated tasks carry the real OnboardingTask id).
+     Locally-created tasks still use the TSK-#### prototype ids until the
+     post-save hydration replaces them. */
   taskAct(id, act, note) {
+    const t0 = (getState().tasks || []).find(x => x.id === id);
     mut(d => {
       const t = d.tasks.find(x => x.id === id); const o = d.onb.find(x => x.id === t.onb);
       if (act === 'start') t.status = 'In Progress';
@@ -684,9 +722,36 @@ const OB = {
       if (note) t.comments.push({ by: ME, ts: nowStamp(), text: note });
       hist(o, `Task “${t.title}” — ${{ start: 'started', submit: t.approval ? 'submitted for approval' : 'completed', approve: 'approved', return: 'returned', skip: 'skipped', reopen: 'reopened' }[act]}${note ? ': ' + note : ''}`);
     }, { start: 'Task started', submit: 'Task submitted', approve: 'Task approved & completed', return: 'Task returned to owner', skip: 'Task skipped', reopen: 'Task reopened' }[act]);
+    /* LIVE: persist the workflow transition so Start / Submit / Approve /
+       Return / Skip / Reopen survive a reload and stay in sync for every
+       role working the same queue. */
+    if (t0 && _state.live && !/^TSK-/.test(id)) {
+      const stMap = { start: 'in_progress', submit: t0.approval ? 'submitted' : 'completed', approve: 'completed', return: 'in_progress', skip: 'skipped', reopen: 'in_progress' };
+      goPersist({ action: 'task-status', employeeDbId: (liveRow(t0.onb) || {}).empDbId, taskId: id, status: stMap[act] || 'in_progress', note: note || '' })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
-  updateTask(id, patch, msg) { mut(d => { Object.assign(d.tasks.find(x => x.id === id), patch); }, msg); },
-  comment(id, text) { mut(d => { d.tasks.find(x => x.id === id).comments.push({ by: ME, ts: nowStamp(), text }); }, 'Comment added'); },
+  updateTask(id, patch, msg) { mut(d => { Object.assign(d.tasks.find(x => x.id === id), patch); }, msg);
+    /* LIVE: persist Edit-task changes (title, category, owner role, due
+       date, instructions) so the queue stays consistent across devices. */
+    if (_state.live && !/^TSK-/.test(id)) {
+      goPersist({ action: 'task-update', employeeDbId: (liveRow(patch.onb || (getState().tasks.find(x => x.id === id) || {}).onb) || {}).empDbId, taskId: id, title: patch.title, category: patch.cat, owner: patch.owner, dueDate: patch.due, notes: patch.desc })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
+  comment(id, text) { mut(d => { d.tasks.find(x => x.id === id).comments.push({ by: ME, ts: nowStamp(), text }); }, 'Comment added');
+    /* LIVE: record the comment on the task's audit trail (replayed as
+       Activity Log history for the joiner's onboarding). */
+    if (text && String(text).trim()) {
+      const t0 = (getState().tasks || []).find(x => x.id === id);
+      if (t0 && _state.live && !/^TSK-/.test(id)) {
+        goPersist({ action: 'task-comment', employeeDbId: (liveRow(t0.onb) || {}).empDbId, taskId: id, comment: String(text).trim() })
+          .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+      }
+    }
+  },
   // docs & bgv
   setDoc(id, name, status, reason) { mut(d => { const o = d.onb.find(x => x.id === id); const doc = o.docs.find(x => x.name === name); doc.status = status; doc.reason = reason || ''; doc.on = TODAY; hist(o, `Document “${name}” ${status.toLowerCase()}${reason ? ' — ' + reason : ''}`); }, `Document ${status.toLowerCase()}`); },
   verifyAllDocs(id) { mut(d => { const o = d.onb.find(x => x.id === id); o.docs.forEach(x => { if (x.status === 'Submitted') x.status = 'Verified'; }); hist(o, 'All submitted documents verified'); }, 'All submitted documents verified'); },
@@ -773,9 +838,46 @@ const OB = {
   // payroll
   savePayroll(id, patch, msg, h) { mut(d => { const o = d.onb.find(x => x.id === id); Object.assign(o.payroll, patch); if (h) hist(o, h); }, msg); },
   // policy
-  savePolicy(p) { mut(d => { const i = d.policies.findIndex(x => x.id === p.id); if (i >= 0) d.policies[i] = p; else { p.id = 'POL-' + String(d.policies.length + 1).padStart(2, '0'); d.policies.push(p); } }, 'Policy saved'); },
-  assignPolicy(pid, ids) { mut(d => { ids.forEach(id => { const o = d.onb.find(x => x.id === id); if (!o.policies.find(p => p.id === pid)) { o.policies.push({ id: pid, status: 'Pending', on: '', sig: '' }); hist(o, `Policy ${pid} assigned for acknowledgement`); } }); }, `Policy assigned to ${ids.length} joiner(s)`); },
-  ackPolicy(id, pid, sig) { mut(d => { const o = d.onb.find(x => x.id === id); const p = o.policies.find(x => x.id === pid); Object.assign(p, { status: 'Acknowledged', on: TODAY, sig }); hist(o, `Policy ${pid} acknowledged with e-signature`, o.name); }, 'Policy acknowledged — thank you!'); },
+  savePolicy(p) { mut(d => { const i = d.policies.findIndex(x => x.id === p.id); if (i >= 0) d.policies[i] = p; else { p.id = 'POL-' + String(d.policies.length + 1).padStart(2, '0'); d.policies.push(p); } }, 'Policy saved');
+    /* LIVE: persist module-native policies to the Policy table so they survive
+       a reload and reach every surface (state hydration reads Policy). Leave
+       category posts with category='leave' — the exact API Leave → Leave Setup
+       uses — so the policy is first-class in both modules. Synced overlays
+       (LP-* / AP-*) and local demo ids stay local. */
+    const POLICY_CAT_MAP = { 'HR': 'hr', 'Ethics': 'code_of_conduct', 'Compliance': 'compliance', 'IT & Security': 'it', 'Legal': 'legal', 'Finance': 'finance', 'Leave': 'leave' };
+    const dbCat = POLICY_CAT_MAP[p.cat];
+    const isDbId = p.id && !/^(LP|AP|POL)-/.test(String(p.id));
+    if (_state.live && dbCat && !p.synced) {
+      const body = { title: p.name, category: dbCat, description: p.desc || `${p.name} — published from the onboarding Policy Acknowledgement library`, version: p.ver, status: String(p.status || 'Active').toLowerCase() === 'active' ? 'active' : 'draft', effectiveDate: p.eff || null };
+      fetch('/api/policies', { method: isDbId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) }, credentials: 'include', body: JSON.stringify(isDbId ? { ...body, id: p.id } : body) })
+        .then(async res => { if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'Policy save failed on the server'); } refreshLive(); })
+        .catch(e => toast(`Saved locally — server sync failed: ${e.message}`, 'err'));
+    }
+  },
+  assignPolicy(pid, ids) { mut(d => { ids.forEach(id => { const o = d.onb.find(x => x.id === id); if (!o.policies.find(p => p.id === pid)) { o.policies.push({ id: pid, status: 'Pending', on: '', sig: '' }); hist(o, `Policy ${pid} assigned for acknowledgement`); } }); }, `Policy assigned to ${ids.length} joiner(s)`);
+    /* LIVE: create the “Acknowledge <policy>” compliance task for every
+       joiner through the same API the per-employee Assign Policy uses, so
+       the assignment lands in the joiner portal and survives reload. */
+    if (_state.live && !/^(AP|LP|POL)-/.test(String(pid))) {
+      Promise.allSettled(ids.map(id => {
+        const lr = liveRow(id);
+        if (!lr) return Promise.reject(new Error('not a live onboarding'));
+        return fetch('/api/onboarding/policy-assignments', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) }, credentials: 'include', body: JSON.stringify({ employeeId: lr.empDbId, policyId: pid }) })
+          .then(async res => { if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'assignment failed'); } return j; });
+      }))
+        .then(rs => { const failed = rs.filter(r => r.status === 'rejected').length; if (failed) toast(`${failed} assignment${failed > 1 ? 's' : ''} failed on the server`, 'error'); refreshLive(); });
+    }
+  },
+  ackPolicy(id, pid, sig) { mut(d => { const o = d.onb.find(x => x.id === id); const p = o.policies.find(x => x.id === pid); Object.assign(p, { status: 'Acknowledged', on: TODAY, sig }); hist(o, `Policy ${pid} acknowledged with e-signature`, o.name); }, 'Policy acknowledged — thank you!');
+    /* LIVE: record the acknowledgment on the PolicyAcknowledgment table via
+       the same self-service API the Policies module uses, so the tracker,
+       the profile and the compliance reports all see it after reload. */
+    if (_state.live && !/^(AP|LP|POL)-/.test(String(pid))) {
+      fetch('/api/policies/acknowledgments', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) }, credentials: 'include', body: JSON.stringify({ policyId: pid, action: 'accepted', comments: 'Acknowledged from the onboarding portal' }) })
+        .then(async res => { if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'ack failed on the server'); } refreshLive(); })
+        .catch(e => toast(`Saved locally — server sync failed: ${e.message}`, 'err'));
+    }
+  },
   viewPolicy(id, pid) { mut(d => { const o = d.onb.find(x => x.id === id); const p = o.policies.find(x => x.id === pid); if (p.status === 'Pending') p.status = 'Viewed'; }); },
   // training
   saveSession(s) {
@@ -893,6 +995,23 @@ const OB = {
     } catch (e) { /* silent */ }
   },
   readNotifs() { mut(d => d.notifs.forEach(n => n.read = true)); },
+  /* Re-pull the cross-module sync feed (departments, leave policies,
+     attendance policies, joiners…). Called after a policy was CREATED here
+     through a synced module's form, so the new policy lands in the library
+     (and its own module) immediately. */
+  async refreshSync() {
+    try {
+      let cid = null;
+      try { cid = useCompanyContextStore.getState().effectiveCompanyId?.() || null; } catch (e) { /* context not hydrated */ }
+      const url = '/api/genspark-onboarding/sync-data' + (cid ? `?companyId=${encodeURIComponent(cid)}` : '');
+      const res = await fetch(url, { headers: getAuthHeaders(), credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data === 'object') OB.setSync(data);
+      }
+    } catch (e) { /* silent — the next hydration picks it up */ }
+    refreshLive();
+  },
   addSchedule(s) { mut(d => { d.scheduled.push({ id: 'SCH-' + (d.scheduled.length + 1), ...s }); }, 'Report scheduled'); },
   delSchedule(id) { mut(d => { d.scheduled = d.scheduled.filter(s => s.id !== id); }, 'Schedule removed'); },
   // ─── Live sync from other modules (Employee / Leave / Attendance / Recruitment / Preboarding) ───
@@ -927,13 +1046,11 @@ const OB = {
       at: nowStamp(),
     };
     const manual = (d.policies || []).filter(p => !p.synced);
-    const leaveMapped = (d.sync.leavePolicies || [])
-      .filter(p => String(p.status || 'active').toLowerCase() === 'active')
-      .map(p => ({ id: 'LP-' + p.id, name: p.title || 'Leave policy', cat: 'Leave', ver: p.version || 'v1', eff: p.effectiveDate || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Leave policy — synced from Leave → Leave Setup', file: '', pages: 1, synced: 'Leave' }));
-    const attMapped = (d.sync.attendancePolicies || [])
-      .filter(p => String(p.policyStatus || 'Active').toLowerCase() === 'active')
-      .map(p => ({ id: 'AP-' + p.id, name: p.name || 'Attendance policy', cat: 'Attendance', ver: p.version || 'v1', eff: p.effectiveFrom || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: p.description || 'Attendance policy — synced from Attendance → Policy Rules', file: '', pages: 1, synced: 'Attendance' }));
-    d.policies = [...manual, ...leaveMapped, ...attMapped];
+    d.policies = manual;
+    // Merge the module-native masters with the synced Leave / Attendance
+    // overlays (LP-* only where the master row is missing — leave policies
+    // live in the same Policy table; AP-* always, attendance has its own).
+    applyPolicySync(d);
     if ((d.sync.departments || []).length) d.settings.masters.depts = d.sync.departments;
     applyLiveJoiners(d);
     _state = d;
@@ -967,6 +1084,10 @@ const OB = {
     if (Array.isArray(api.assets)) d.assets = api.assets;
     if (Array.isArray(api.it)) d.it = api.it;
     if (Array.isArray(api.policies)) d.policies = api.policies;
+    // Keep the synced Leave / Attendance policies in the library after the
+    // masters replace the list (attendance lives in its own table; leave
+    // overlays only where the master row is missing).
+    applyPolicySync(d);
     if (Array.isArray(api.sessions)) d.sessions = api.sessions.map(s => ({ ...s, att: s.att || {}, parts: s.parts || [] }));
     if (Array.isArray(api.checkins)) d.checkins = api.checkins;
     if (Array.isArray(api.notifs)) d.notifs = api.notifs;

@@ -94,6 +94,7 @@ function taskStatusOf(s: string | null): string {
   switch (String(s || '')) {
     case 'completed': return 'Completed';
     case 'in_progress': return 'In Progress';
+    case 'submitted': return 'Pending Approval';
     case 'waived': case 'skipped': return 'Skipped';
     default: return 'Not Started';
   }
@@ -516,6 +517,7 @@ export async function GET(request: NextRequest) {
           const ob = String(r.onboardingStatus || '').toLowerCase();
           if (String(r.closureStatus || '') === 'closed' || ob === 'completed') return 'Completed';
           if (ob === 'pending_approval') return 'Pending Approval';
+          if (ob === 'hr_review') return 'HR Review';
           if (ob === 'on_hold') return 'On Hold';
           if (ob === 'cancelled') return 'Withdrawn';
           if (ob === 'rejected') return 'Rejected';

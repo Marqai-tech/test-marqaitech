@@ -6,6 +6,9 @@ import { useState, useEffect } from 'react';
 import { TODAY, addDays, fmtD, fmtDS, inr, moduleDone, DEPTS, PEOPLE, OB } from './ob-store';
 import { Icon, IconCircle, Emp, Btn, Pill, Field, Inp, Sel, TA, Toggle, Check, Seg, Tabs, FSel, SearchBox, RowMenu, Modal, Drawer, Confirm, toast, DataTable, PageHead, Kpi2, HowTo, Empty, Stepper, ExportBtn, validate } from './ob-ui';
 import { activeOnb } from './ob-pages2';
+import LeavePolicyForm from '@/components/leave/LeavePolicyForm';
+import AttendancePolicyWizard from '@/components/attendance/AttendancePolicyWizard';
+import { scopeQuery } from '@/components/emp-ui';
 
 /* ===== Payroll Setup · Policy Acknowledgement · Training & Induction ===== */
 
@@ -118,36 +121,67 @@ function PolicyPage({ s }) {
       <div className="mt12"><div className="row xs"><span className="mut">Acknowledged</span><span className="sp" /><b>{ack}/{assigned.length}</b></div><div className="pbar mt8"><i style={{ width: (assigned.length ? ack / assigned.length * 100 : 0) + '%', background: '#15965f' }} /></div></div>
       <div className="row mt12" style={{ gap: 6 }}><Btn size="xs" icon="edit" onClick={() => setEdit(p)}>Edit</Btn><Btn size="xs" icon="userPlus" disabled={p.status !== 'Active'} onClick={() => setAssign(p)}>Assign</Btn><span className="sp" /><Btn size="xs" v="ghost" icon="eye" onClick={() => toast(`${p.file} opened`, 'info')}>Preview</Btn></div>
     </div>; })}</div>}
-    {edit && <PolicyModal p={edit} onClose={() => setEdit(null)} />}
+    {edit && <PolicyModal s={s} p={edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); }} />}
     {assign && <AssignModal s={s} title={`Assign “${assign.name}”`} already={o => o.policies.some(x => x.id === assign.id)} onClose={() => setAssign(null)} onOk={ids => OB.assignPolicy(assign.id, ids)} />}
   </div>;
 }
-function PolicyModal({ p, onClose }) {
+function PolicyModal({ s, p, onClose, onSaved }) {
   const [f, setF] = useState({ ...p }); const [e, setE] = useState({}); const u = (k, v) => { setF({ ...f, [k]: v }); setE({ ...e, [k]: '' }); };
   const CATS_ALL = ['HR', 'Ethics', 'Compliance', 'IT & Security', 'Legal', 'Finance', 'Leave', 'Attendance'];
   // Leave & Attendance categories AUTO-SYNC from their own modules — picking
-  // them shows the live policy list instead of the manual entry form.
+  // them shows the live policy list AND the full creation form/wizard from
+  // those modules, so a policy can be CREATED here exactly like there.
   const syncedMode = f.cat === 'Leave' || f.cat === 'Attendance';
   const liveList = f.cat === 'Leave' ? (s.sync?.leavePolicies || []) : (s.sync?.attendancePolicies || []);
-  const existingSynced = (s.policies || []).filter(x => x.synced === f.cat).map(x => String(x.id).replace(/^(LP|AP)-/, ''));
+  // In-library check covers every shape a synced policy can take:
+  // the Policy-master row (same DB id), the LP-*/AP-* overlay ids, and
+  // leave policies that arrive from the sync feed with their own id.
+  const inLibrary = pol => (s.policies || []).some(x => String(x.id) === String(pol.id) || x.id === (f.cat === 'Leave' ? 'LP-' : 'AP-') + pol.id);
   const syncOne = (pol) => {
     const id = (f.cat === 'Leave' ? 'LP-' : 'AP-') + pol.id;
     OB.savePolicy({ id, name: f.cat === 'Leave' ? (pol.title || 'Leave policy') : (pol.name || 'Attendance policy'), cat: f.cat, ver: pol.version || 'v1', eff: (f.cat === 'Leave' ? pol.effectiveDate : pol.effectiveFrom) || TODAY, mand: true, sign: false, due: 3, applies: 'All Employees', status: 'Active', desc: pol.description || `${f.cat} policy — synced from ${f.cat === 'Leave' ? 'Leave → Leave Setup' : 'Attendance → Policy Rules'}`, file: '', pages: 1, synced: f.cat });
   };
+  /* Full creation embeds — the SAME forms the Leave / Attendance modules use.
+     Leave → LeavePolicyForm (POST /api/policies?category=leave, identical
+     payload). Attendance → the 8-step wizard (POST
+     /api/attendance-policy-versions, identical payload). After a successful
+     save the server list is re-synced so the new policy lands in the library
+     immediately (and in its own module). */
+  const [createMode, setCreateMode] = useState(''); // '' | 'leave' | 'attendance'
+  const [leaveTypes, setLeaveTypes] = useState([]);
+  const [sq, setSq] = useState('');
+  useEffect(() => {
+    if (createMode !== 'leave') return;
+    /* Same company-scope query string the Leave module passes to every API
+       (scopeQuery reads the shared company-context store). */
+    const q = scopeQuery() || '';
+    setSq(q);
+    try { const t = localStorage.getItem('tb_token'); const h = t ? { Authorization: `Bearer ${t}` } : {};
+      fetch('/api/leave-types?limit=100&includeInactive=1' + (q ? '&' + q : ''), { headers: h }).then(r => r.ok ? r.json() : null).then(j => setLeaveTypes((j && (j.types || j.data || j.leaveTypes)) || [])).catch(() => setLeaveTypes([]));
+    } catch (e3) { setLeaveTypes([]); }
+  }, [createMode]);
+  const afterCreate = () => { setCreateMode(''); onClose(); if (onSaved) onSaved(); OB.refreshSync && OB.refreshSync(); };
   const save = st => { const er = validate(f, { name: { req: 1, label: 'Policy name' }, ver: { req: 1, label: 'Version', pattern: /^v\d+(\.\d+)?$/, msg: 'Use format v1.0' }, eff: { req: 1, label: 'Effective date' }, due: { req: 1, min: 1, label: 'Due days' }, file: { req: 1, label: 'Policy document' } }); setE(er); if (Object.keys(er).length) return; OB.savePolicy({ ...f, status: st || f.status, due: +f.due }); onClose(); };
+  /* Full-screen wide modal while a creation form / wizard is open. */
+  if (syncedMode && createMode) return <Modal title={createMode === 'leave' ? 'Create Leave Policy (Leave Setup form)' : 'Create Attendance Policy (8-step wizard)'} sub={createMode === 'leave' ? 'Exactly the Leave → Leave Setup → Leave Policy form — saving here creates the same policy through the same API.' : 'Exactly the Attendance → Policy Rules → Add Policy wizard — saving here creates the same immutable version through the same API.'} icon="fileCheck" w={1080} onClose={() => setCreateMode('')}>
+    {createMode === 'leave'
+      ? <LeavePolicyForm editId={null} policies={[]} types={leaveTypes} sq={sq} onCancel={() => setCreateMode('')} onSaved={afterCreate} />
+      : <AttendancePolicyWizard onCancel={() => setCreateMode('')} onSaved={afterCreate} />}
+  </Modal>;
   return <Modal title={p.id ? 'Edit Policy' : 'Add Policy'} icon="fileCheck" w={680} onClose={onClose} footer={syncedMode ? <Btn v="primary" icon="check" onClick={onClose}>Done</Btn> : <><Btn onClick={onClose}>Cancel</Btn><Btn onClick={() => save('Draft')}>Save as Draft</Btn><Btn v="primary" icon="check" onClick={() => save('Active')}>Publish</Btn></>}>
     <div className="fgrid f3">
       <Field label="Category" className={syncedMode ? '' : 'span2'} err={e.cat}><Sel value={f.cat} onChange={v => u('cat', v)} options={CATS_ALL} /></Field>
       {syncedMode && <div className="spanAll">
-        <div className="note green mb12"><Icon n="refresh" s={16} />{f.cat === 'Leave' ? 'Leave policies auto-sync from Leave → Leave Setup → Leave Policy.' : 'Attendance policies auto-sync from Attendance → Policy Rules.'} Pick one to add it to the onboarding policy library — filling is automatic, no manual entry needed.</div>
+        <div className="note green mb12"><Icon n="refresh" s={16} />{f.cat === 'Leave' ? 'Leave policies sync from Leave → Leave Setup → Leave Policy.' : 'Attendance policies sync from Attendance → Policy Rules.'} Sync an existing one below, or <b>create a brand-new {f.cat.toLowerCase()} policy right here</b> with the same form that module uses.</div>
+        <div className="row mb12" style={{ gap: 8 }}><Btn v="primary" icon="plus" onClick={() => setCreateMode(f.cat === 'Leave' ? 'leave' : 'attendance')}>{f.cat === 'Leave' ? 'Create new leave policy here' : 'Create attendance policy here (full wizard)'}</Btn></div>
         <div className="col" style={{ gap: 8, maxHeight: 320, overflow: 'auto' }}>
-          {liveList.length ? liveList.map(pol => { const already = existingSynced.includes(String(pol.id)); return <div key={pol.id} className="row card" style={{ padding: 10 }}>
+          {liveList.length ? liveList.map(pol => { const already = inLibrary(pol); return <div key={pol.id} className="row card" style={{ padding: 10 }}>
             <div style={{ flex: 1 }}><div className="sb sm">{f.cat === 'Leave' ? pol.title : pol.name} {pol.version && <span className="tag">{pol.version}</span>}{already && <Pill tone="teal">In library</Pill>}</div>
               <div className="xs mut">{pol.description || (f.cat === 'Leave' ? `Effective ${pol.effectiveDate || '—'}` : `${pol.policyCode || ''} · effective ${pol.effectiveFrom || '—'}`)}</div></div>
             <Btn size="xs" v={already ? 'secondary' : 'primary'} icon={already ? 'check' : 'plus'} onClick={() => syncOne(pol)}>{already ? 'Sync again' : 'Sync here'}</Btn>
-          </div>; }) : <Empty title={`No ${f.cat.toLowerCase()} policies found in their module`} sub={f.cat === 'Leave' ? 'Create one in Leave → Leave Setup → Leave Policy first.' : 'Create one in Attendance → Policy Rules first.'} />}
+          </div>; }) : <Empty title={`No ${f.cat.toLowerCase()} policies found in their module`} sub={f.cat === 'Leave' ? 'Create one here with the form above, or in Leave → Leave Setup → Leave Policy.' : 'Create one here with the wizard above, or in Attendance → Policy Rules.'} />}
         </div>
-        {liveList.length > 1 && <Btn className="mt12" icon="refresh" onClick={() => liveList.forEach(pol => syncOne(pol))}>Sync all {f.cat.toLowerCase()} policies ({liveList.length})</Btn>}
+        {liveList.length > 1 && <Btn className="mt12" icon="refresh" onClick={() => liveList.forEach(pol => { if (!inLibrary(pol)) syncOne(pol); })}>Sync all {f.cat.toLowerCase()} policies ({liveList.length})</Btn>}
       </div>}
       {!syncedMode && <>
       <Field label="Policy Name" req err={e.name} className="span2"><Inp value={f.name} bad={e.name} onChange={x => u('name', x.target.value)} /></Field>

@@ -10,6 +10,16 @@
  *
  *   POST    { action, ... }:
  *     add-task       → OnboardingTask.create (+ employee notification)
+ *     task-status    → OnboardingTask.status (start / submit / approve /
+ *                      return / skip / reopen) + completedDate / submittedAt /
+ *                      evidenceNote stamps (Task Management workflow)
+ *     task-update    → OnboardingTask edit (title, category, owner role,
+ *                      due date, notes) from the Edit-task modal
+ *     task-comment   → AuditLog comment on a task (replayed as Activity Log)
+ *     hr-review      → Employee.onboardingStatus = 'hr_review' (Submit for
+ *                      HR completion review)
+ *     hr-close       → approve → onboardingStatus='completed' + open tasks
+ *                      closed; return → back to 'in_progress' with reason
  *     remind         → lastRemindedAt on open tasks + in-app notification to
  *                      the joiner & their manager + best-effort reminder email
  *     set-status     → Employee.onboardingStatus (on_hold | in_progress |
@@ -459,6 +469,132 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
         employeeId: emp.employeeId, name: emp.name, changes: changes.join(', '), note,
       });
       return Response.json({ ok: true, message: changes.join(', ') || 'no change' }, { headers: GO_CORS });
+    }
+
+    /* ── 6. TASK STATUS (Start / Submit / Approve / Return / Skip / Reopen) ──
+       The Task Management board's workflow buttons land here so every
+       transition survives a reload and stays consistent for every role.
+       status: pending | in_progress | submitted | completed | skipped.
+       completed stamps completedDate; submitted stamps submittedAt and keeps
+       the submit note as evidenceNote. */
+    if (action === 'task-status') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const taskId = String(body.taskId || '');
+      const status = String(body.status || '');
+      const note = String(body.note || '').trim();
+      if (!taskId) return goErr('taskId is required');
+      if (!['pending', 'in_progress', 'submitted', 'completed', 'skipped'].includes(status)) {
+        return goErr('status must be pending | in_progress | submitted | completed | skipped');
+      }
+      const rows = (await db.$queryRawUnsafe(
+        `SELECT "task" FROM "OnboardingTask" WHERE "id" = $1 AND "employeeId" = $2 LIMIT 1`,
+        taskId, emp.id,
+      ).catch(() => [])) as Array<{ task: string }>;
+      if (!rows[0]) return goErr('Task not found for this employee', 404);
+      const upd = await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask" SET
+           "status" = $2,
+           "completedDate" = CASE WHEN $2 = 'completed' THEN COALESCE("completedDate", NOW()) ELSE "completedDate" END,
+           "submittedAt" = CASE WHEN $2 = 'submitted' THEN NOW() ELSE "submittedAt" END,
+           "evidenceNote" = CASE WHEN $3 <> '' THEN $3 ELSE "evidenceNote" END,
+           "updatedAt" = NOW()
+         WHERE "id" = $1 AND "employeeId" = $4`,
+        taskId, status, note, emp.id,
+      ).catch(() => 0);
+      if (!upd) return goErr('Task status update failed', 500);
+      await audit('ONBOARDING_TASK_STATUS', { taskId, title: rows[0].task, status, note: note || undefined });
+      return Response.json({ ok: true, status }, { headers: GO_CORS });
+    }
+
+    /* ── 7. TASK UPDATE (Edit-task modal) ───────────────────────────── */
+    if (action === 'task-update') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const taskId = String(body.taskId || '');
+      if (!taskId) return goErr('taskId is required');
+      const sets: string[] = [];
+      const vals: unknown[] = [];
+      const push = (col: string, v: unknown) => { vals.push(v); sets.push(`"${col}" = $${vals.length}`); };
+      if (body.title !== undefined && String(body.title).trim()) push('task', String(body.title).trim());
+      if (body.category !== undefined && CAT_MAP[String(body.category)]) push('category', CAT_MAP[String(body.category)]);
+      if (body.owner !== undefined && OWNER_MAP[String(body.owner)]) push('ownerRole', OWNER_MAP[String(body.owner)]);
+      if (body.dueDate !== undefined && String(body.dueDate)) {
+        const d = new Date(String(body.dueDate));
+        if (!isNaN(d.getTime())) push('dueDate', d);
+      }
+      if (body.notes !== undefined) push('notes', String(body.notes || ''));
+      if (!sets.length) return goErr('Nothing to update');
+      vals.push(taskId, emp.id);
+      const upd = await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask" SET ${sets.join(', ')}, "updatedAt" = NOW()
+          WHERE "id" = $${vals.length - 1} AND "employeeId" = $${vals.length}`,
+        ...vals,
+      ).catch(() => 0);
+      if (!upd) return goErr('Task not found for this employee', 404);
+      await audit('ONBOARDING_TASK_UPDATED', { taskId, changes: sets.map(s => s.split(' = ')[0]).join(', ') });
+      return Response.json({ ok: true }, { headers: GO_CORS });
+    }
+
+    /* ── 8. TASK COMMENT ───────────────────────────────────────────── */
+    if (action === 'task-comment') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const taskId = String(body.taskId || '');
+      const comment = String(body.comment || '').trim();
+      if (!taskId) return goErr('taskId is required');
+      if (!comment) return goErr('comment is required');
+      await audit('ONBOARDING_TASK_COMMENT', { taskId, comment });
+      return Response.json({ ok: true }, { headers: GO_CORS });
+    }
+
+    /* ── 9. HR COMPLETION REVIEW SUBMIT ──────────────────────────────
+       The joiner / HR flow "Submit for HR completion review" — flips the
+       onboarding to hr_review so the Approvals tab tracks it on any device. */
+    if (action === 'hr-review') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      await db.$executeRawUnsafe(
+        `UPDATE "Employee" SET "onboardingStatus" = 'hr_review', "updatedAt" = NOW() WHERE "id" = $1`,
+        emp.id,
+      );
+      await audit('ONBOARDING_HR_REVIEW_SUBMITTED', { employeeId: emp.employeeId, name: emp.name });
+      await notifyUser(emp.userId, 'Onboarding sent for HR review', 'Your onboarding checklist was submitted for HR completion review.', '/genspark-onboarding?tab=tasks');
+      return Response.json({ ok: true, status: 'hr_review' }, { headers: GO_CORS });
+    }
+
+    /* ── 10. HR CLOSE (Approve & Complete / Return) ──────────────────
+       Approve completes the onboarding (Employee.onboardingStatus=completed —
+       the state endpoint maps it to Completed) and closes every still-open
+       task, mirroring the store's local close behavior. Return sends the
+       onboarding back to in_progress with the reviewer's reason. */
+    if (action === 'hr-close') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const approve = Boolean(body.approve);
+      const reason = String(body.reason || '').trim();
+      if (approve) {
+        await db.$executeRawUnsafe(
+          `UPDATE "Employee" SET "onboardingStatus" = 'completed', "updatedAt" = NOW() WHERE "id" = $1`,
+          emp.id,
+        );
+        const closed = await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask"
+              SET "status" = 'completed', "completedDate" = COALESCE("completedDate", NOW()), "updatedAt" = NOW()
+            WHERE "employeeId" = $1 AND "status" NOT IN ('completed','waived','skipped')`,
+          emp.id,
+        ).catch(() => 0);
+        await audit('ONBOARDING_COMPLETED', { employeeId: emp.employeeId, name: emp.name, tasksClosed: Number(closed) });
+        await notifyUser(emp.userId, 'Onboarding completed', 'Your onboarding was approved and completed by HR. Welcome aboard!', '/home');
+        return Response.json({ ok: true, status: 'completed', tasksClosed: Number(closed) }, { headers: GO_CORS });
+      }
+      if (!reason) return goErr('A reason is required to return from HR review');
+      await db.$executeRawUnsafe(
+        `UPDATE "Employee" SET "onboardingStatus" = 'in_progress', "updatedAt" = NOW() WHERE "id" = $1`,
+        emp.id,
+      );
+      await audit('ONBOARDING_HR_REVIEW_RETURNED', { employeeId: emp.employeeId, name: emp.name, reason });
+      return Response.json({ ok: true, status: 'in_progress' }, { headers: GO_CORS });
     }
 
     return goErr(`Unknown action: ${action || '(none)'}`);
