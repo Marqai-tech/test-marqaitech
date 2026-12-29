@@ -64,6 +64,8 @@ interface TerminationRow {
   approvalHistory?: TermApprovalEntry[] | null;
   approvalTiers?: TermTier[] | null;
   exitChecklist?: ChecklistItem[] | null;
+  /* HRMS_BUG_298 — the employee's revocation request awaiting HR approval */
+  revokeRequest?: { status?: string; reason?: string; requestedAt?: string } | null;
 }
 
 /* BUG_314 — eligible employees for termination (server-filtered).
@@ -259,6 +261,11 @@ export default function TerminationPage() {
   const [revokeRow, setRevokeRow] = useState<TerminationRow | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
   const [revoking, setRevoking] = useState(false);
+  // HRMS_BUG_298 — HR decision on the employee's revocation request
+  const [revokeReqRow, setRevokeReqRow] = useState<TerminationRow | null>(null);
+  const [revokeReqMode, setRevokeReqMode] = useState<'approve' | 'reject'>('approve');
+  const [revokeReqReason, setRevokeReqReason] = useState('');
+  const [revokeReqBusy, setRevokeReqBusy] = useState(false);
   const [showAllItems, setShowAllItems] = useState(false);
 
   // BUG_285 fix: validate evidence uploads — PDF/JPG/PNG only, ≤ 5 MB.
@@ -415,6 +422,39 @@ export default function TerminationPage() {
   };
 
   const openRevoke = (row: TerminationRow) => { setRevokeReason(''); setRevokeRow(row); };
+
+  /* HRMS_BUG_298 — the employee asked HR to revoke this termination (own record,
+     still revocable). HR approves → the termination is revoked; HR rejects → the
+     employee is told why. Both go through PATCH /api/employees/termination/[id]. */
+  const openRevokeRequest = (row: TerminationRow, mode: 'approve' | 'reject') => {
+    setRevokeReqMode(mode); setRevokeReqReason(''); setRevokeReqRow(row);
+  };
+  const decideRevokeRequest = async () => {
+    const row = revokeReqRow;
+    if (!row) return;
+    if (revokeReqMode === 'reject' && !revokeReqReason.trim()) { toast('State why the revocation request is rejected', 'red'); return; }
+    setRevokeReqBusy(true);
+    try {
+      const res = await fetch(apiUrl(`/api/employees/termination/${row.id}`), {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ action: revokeReqMode === 'approve' ? 'approve_revocation' : 'reject_revocation', reason: revokeReqReason.trim() || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        toast(String(data.error || 'Could not decide the revocation request'), 'red');
+      } else {
+        toast(revokeReqMode === 'approve' ? 'Revocation approved — termination revoked' : 'Revocation request rejected');
+        setRevokeReqRow(null);
+        setRevokeReqReason('');
+        setChainRow((prev) => (prev && prev.id === row.id ? { ...prev, status: revokeReqMode === 'approve' ? 'revoked' : prev.status } : prev));
+        loadItems();
+      }
+    } catch {
+      toast('Could not decide the revocation request', 'red');
+    }
+    setRevokeReqBusy(false);
+  };
 
   const doRevoke = async () => {
     const row = revokeRow;
@@ -614,7 +654,20 @@ export default function TerminationPage() {
                       and the signed-in user is the requester / HR-admin (server re-checks) */}
                   <div className="row g8" style={{ alignItems: 'center' }}>
                     <Badge tone={statusTone(it.status)}>{capStatus(it.status)}</Badge>
-                    {mayRevokeRow(it) && (
+                    {/* HRMS_BUG_298 — the employee asked for revocation; HR decides */}
+                    {it.revokeRequest?.status === 'pending' && (
+                      <>
+                        <Badge tone="amber" title={it.revokeRequest.reason || 'Revocation requested by the employee'}>Revocation requested</Badge>
+                        {canEditEmployeeRecords(authUser?.role) && it.status !== 'revoked' && (
+                          <>
+                            <Btn small variant="ghost" icon="check" title={it.revokeRequest.reason || 'Approve the employee request'} aria-label={`Approve revocation request ${it.requestNo || it.id}`} style={{ color: '#1b7f4b' }} onClick={() => openRevokeRequest(it, 'approve')}>Approve revocation</Btn>
+                            <Btn small variant="ghost" icon="x" aria-label={`Reject revocation request ${it.requestNo || it.id}`} onClick={() => openRevokeRequest(it, 'reject')}>Reject request</Btn>
+                          </>
+                        )}
+                      </>
+                    )}
+                    {/* direct Revoke stays available unless the employee's own request is waiting for a decision */}
+                    {mayRevokeRow(it) && it.revokeRequest?.status !== 'pending' && (
                       <Btn small variant="ghost" icon="x" title="Revoke this termination request" aria-label={`Revoke termination ${it.requestNo || it.id}`} style={{ color: '#b91c1c' }} onClick={() => openRevoke(it)}>Revoke</Btn>
                     )}
                     <Btn small variant="ghost" icon="list" onClick={() => setChainRow(it)}>Chain</Btn>
@@ -750,6 +803,38 @@ export default function TerminationPage() {
           </div>
         )}
       </Modal>
+      {/* ── HRMS_BUG_298 — HR decision on the employee's revocation request ── */}
+      <Modal
+        open={Boolean(revokeReqRow)}
+        onClose={() => { if (!revokeReqBusy) { setRevokeReqRow(null); setRevokeReqReason(''); } }}
+        title={revokeReqMode === 'approve' ? 'Approve revocation request' : 'Reject revocation request'}
+        sub={revokeReqRow ? `${revokeReqRow.requestNo || revokeReqRow.id} · ${revokeReqRow.employeeName || 'Unknown'} · ${fmtDate(revokeReqRow.terminationDate)}` : ''}
+        w={520}
+        footer={
+          <div className="row g8">
+            <Btn disabled={revokeReqBusy} onClick={() => { setRevokeReqRow(null); setRevokeReqReason(''); }}>Cancel</Btn>
+            <Btn icon={revokeReqMode === 'approve' ? 'check' : 'x'} disabled={revokeReqBusy} style={revokeReqMode === 'approve' ? { background: '#1b7f4b', borderColor: '#1b7f4b', color: '#fff' } : { background: '#b91c1c', borderColor: '#b91c1c', color: '#fff' }} onClick={() => { void decideRevokeRequest(); }}>
+              {revokeReqBusy ? 'Saving…' : revokeReqMode === 'approve' ? 'Approve — revoke the termination' : 'Reject request'}
+            </Btn>
+          </div>
+        }
+      >
+        {revokeReqRow && (
+          <div className="stack g10">
+            <div className="notice-calc">
+              <div><span>Reason given by the employee: </span><b>{revokeReqRow.revokeRequest?.reason || '—'}</b></div>
+              {revokeReqRow.revokeRequest?.requestedAt ? <div><span>Requested: </span><b>{fmtDate(revokeReqRow.revokeRequest.requestedAt)}</b></div> : null}
+            </div>
+            {revokeReqMode === 'approve' ? (
+              <div className="warn"><Icon name="alert" size={14} />Approving revokes the termination: the record is kept as <b>Revoked</b>, the approvers and the employee are notified and no exit clearance or account actions will run.</div>
+            ) : (
+              <Field label="Reason for rejecting" req hint="Shared with the employee">
+                <Textarea rows={3} value={revokeReqReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRevokeReqReason(e.target.value)} placeholder="Why is the revocation request rejected?" />
+              </Field>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
-  );
+ );
 }

@@ -14,7 +14,7 @@ import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 /* BUG_310 — readable running request numbers (TERM-001 …) for legacy rows */
 import { nextRequestNumber } from '@/lib/request-numbering';
 /* termination: remove Last Working Day field + revoke flow — shared revocable rule + HR/admin audience */
-import { canRevokeTermination, roleCanRevokeTermination } from '@/lib/termination-revoke';
+import { canRevokeTermination, canRequestTerminationRevocation, roleCanRevokeTermination } from '@/lib/termination-revoke';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
@@ -40,6 +40,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const decoded = await verifyToken(token); if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers });
   const id = (await params).id;
   try { await db.$executeRawUnsafe(`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`); } catch {}
+  // HRMS_BUG_298 — the employee's revocation request lives in its own JSONB column; make sure it exists before the row is read (fresh tenants)
+  try { await db.$executeRawUnsafe(`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "revokeRequest" JSONB`); } catch {}
   const row = (await db.$queryRawUnsafe(`SELECT t.*, e."userId" AS "employeeUserId", e."email" AS "employeeEmail", e."personalEmail", e."phone", e."firstName" AS "empFirstName", e."lastName" AS "empLastName", e."employeeId" AS "empCode", d."name" AS "deptName", des."title" AS "desgTitle", su."name" AS "submittedByName" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "Department" d ON d."id"=e."departmentId" LEFT JOIN "Designation" des ON des."id"=e."designationId" LEFT JOIN "User" su ON su."id"=t."submittedById" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0];
   if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
   const role = String(decoded.role || '');
@@ -88,6 +90,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       submittedAt: row.createdAt,
       approvalHistory: Array.isArray(row.approvalHistory) ? row.approvalHistory : [],
       approvalTiers: Array.isArray(row.approvalTiers) ? row.approvalTiers : [],
+      // HRMS_BUG_298 — the employee's revocation request (if any) and whether the
+      // viewer may raise one (own record, approved but not yet effective, nothing pending).
+      revokeRequest: pj(row.revokeRequest) as { status?: string; reason?: string; requestedAt?: string; decidedAt?: string; decisionReason?: string } | null,
+      canRequestRevoke: isOwn && String((pj(row.revokeRequest) as { status?: string } | null)?.status || '') !== 'pending' && canRequestTerminationRevocation(row, new Date()),
       employee: { name: `${row.empFirstName || ''} ${row.empLastName || ''}`.trim(), employeeId: row.empCode || null, department: row.deptName || null, designation: row.desgTitle || null },
     },
     hrContact: hrContact ? { name: hrContact.name || 'HR', email: hrContact.email || null } : null,
@@ -124,8 +130,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   const db = await getDb(request); const token = getTokenFromHeaders(request); if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers }); const decoded = await verifyToken(token); if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers });
   const lifecycle = await loadEmployeeSetting(db, request, 'employee_termination_config', { allowedRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], notificationRoles: ['super_admin', 'tenant_admin', 'ceo', 'admin'], finalStatus: 'terminated', deactivateAccount: true }); const role = decoded.role as string;
   /* BUG_487 — make sure the new columns exist before any UPDATE touches them (ensureSchema lives in the collection route, not here) */
-  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`, /* HRMS_BUG_582 — link to the probation review that raised the request */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "probationReviewId" TEXT`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
-  const id = (await params).id; const body = await request.json(); const action = body.action; if (!['approve','reject','settlement','checklist','revoke'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, revoke, settlement, or checklist' }, { status: 400, headers });
+  try { const ss = [`ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "approvalTiers" JSONB`, `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "exitChecklist" JSONB`, /* BUG_310 — display number */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "requestNo" TEXT`, /* HRMS_BUG_582 — link to the probation review that raised the request */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "probationReviewId" TEXT`, /* HRMS_BUG_298 — employee-requested revocation (request + HR decision) */ `ALTER TABLE "Termination" ADD COLUMN IF NOT EXISTS "revokeRequest" JSONB`]; for (const s of ss) { try { await db.$executeRawUnsafe(s); } catch {} } } catch {}
+  const id = (await params).id; const body = await request.json();
+  /* HRMS_BUG_298 — employee-requested revocation: request_revocation (employee, own record),
+     approve_revocation / reject_revocation (HR / admin). The longer *_revoke_request spellings
+     are accepted as aliases so every client keeps working. */
+  const REVOKE_REQUEST_ALIASES: Record<string, string> = { request_revocation: 'request_revoke', approve_revocation: 'approve_revoke_request', reject_revocation: 'reject_revoke_request' };
+  const action = REVOKE_REQUEST_ALIASES[String(body.action || '')] || body.action;
+  if (!['approve','reject','settlement','checklist','revoke','request_revoke','approve_revoke_request','reject_revoke_request'].includes(action)) return NextResponse.json({ error: 'Action must be approve, reject, revoke, request_revocation, approve_revocation, reject_revocation, settlement, or checklist' }, { status: 400, headers });
   const row = (await db.$queryRawUnsafe(`SELECT t.*,e."userId" AS "employeeUserId",u."email" AS "employeeEmail",e."firstName" AS "empFirstName",e."lastName" AS "empLastName",e."lifecycleStatus" AS "empLifecycleStatus" FROM "Termination" t JOIN "Employee" e ON e."id"=t."employeeId" LEFT JOIN "User" u ON u."id"=e."userId" WHERE t."id"=$1 LIMIT 1`, id) as any[])[0]; if (!row) return NextResponse.json({ error: 'Termination request not found' }, { status: 404, headers });
   /* BUG_310 — legacy rows may still have a NULL requestNo; draw one now (the
      UPDATE below guards against a concurrent draw) so every notification and
@@ -170,6 +182,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
      action, not an approver decision, so the approver gate does not apply to it (the revoke
      branch below enforces its own identity rule: requester / HR-admin / reporting manager). */
   const gateDenied = action === 'revoke'
+    || action === 'request_revoke' || action === 'approve_revoke_request' || action === 'reject_revoke_request'
     ? false
     : gate.configured
       ? !gate.allowed
@@ -306,8 +319,68 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
    * appended to approvalHistory, audited twice (auditLog.create + writeAuditLog) like
    * 'reject', any open engine request is closed defensively, and the approvers / employee
    * are notified through the same notifyDecision helper the decisions use. */
-  if (action === 'revoke') {
-    const reason = body.reason ? sanitizeMultiLineText(body.reason, 2000) : null;
+  /* HRMS_BUG_298 — EMPLOYEE-requested revocation with HR approval.
+   * The employee (own record only) asks HR to revoke a termination that is approved
+   * but has not taken effect yet (canRequestTerminationRevocation): the request is
+   * stored on the row (revokeRequest JSONB: status 'pending' / reason / requestedAt /
+   * requestedById) and HR is notified. HR / admin decide it with approve_revocation
+   * (performs the regular 'revoke' below — status 'revoked', history, audit,
+   * notifications; the employee stays active) or reject_revocation (reason required;
+   * the termination stays in force); the employee is told either way. A pending
+   * request blocks a second one; a plain employee can never decide or revoke directly. */
+  let revokeViaRequest: { reason?: string | null; requestedAt?: string | null; requestedById?: string | null } | null = null;
+  if (action === 'request_revoke') {
+    const own = Boolean(row.employeeUserId) && String(row.employeeUserId) === String(userId);
+    if (!own) return NextResponse.json({ error: 'You can only request revocation of your own termination.' }, { status: 403, headers });
+    if (!canRequestTerminationRevocation(row, now)) {
+      const st = String(row.status || '').toLowerCase();
+      const terminal = ['rejected', 'revoked', 'completed'].includes(st);
+      const msg = terminal ? `This request is already ${row.status}.`
+        : st === 'pending' ? 'The termination is not approved yet — HR or the approvers can still reject it.'
+        : 'Termination already effective — it can no longer be revoked.';
+      return NextResponse.json({ error: msg }, { status: 400, headers });
+    }
+    const prior = pj(row.revokeRequest) as { status?: string } | null;
+    if (prior && prior.status === 'pending') return NextResponse.json({ error: 'Your revocation request is already waiting for HR approval.' }, { status: 409, headers });
+    const reason = sanitizeMultiLineText(body.reason, 2000);
+    if (!reason) return NextResponse.json({ error: 'Please state why the termination should be revoked.' }, { status: 400, headers });
+    const revokeRequest = { status: 'pending', reason, requestedById: userId, requestedAt: now.toISOString() };
+    const updated = await db.$executeRawUnsafe(`UPDATE "Termination" SET "revokeRequest"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2 AND "status" IN ('approved','processing')`, JSON.stringify(revokeRequest), id);
+    if (!updated) return NextResponse.json({ error: 'Termination already effective or not approved yet' }, { status: 400, headers });
+    try { await db.auditLog.create({ data: { userId, action: 'REQUEST_REVOKE_TERMINATION', module: 'employees', details: `Employee requested revocation of termination ${requestNo}: ${reason}` } }); } catch {}
+    try { await writeAuditLog(db, { userId, action: 'termination_revoke_requested', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: String(row.status || 'pending'), reason, approvalStatus: String(row.status || 'pending') }); } catch {}
+    const empName = `${row.empFirstName || ''} ${row.empLastName || ''}`.trim() || 'The employee';
+    await runAfterResponse(() => notifyDecision('Termination Revocation Requested', `${empName} requested revocation of termination ${requestNo}. Reason: ${reason}. Open Employees > Termination to approve or reject the request.`, 'warning', userId));
+    return NextResponse.json({ success: true, action: 'revoke_requested', revokeRequest }, { headers });
+  }
+  if (action === 'approve_revoke_request' || action === 'reject_revoke_request') {
+    // HR / Tenant Admin only — a plain employee (even the requester) can never decide
+    if (!(canEditEmployeeRecords(role) || roleCanRevokeTermination(role))) {
+      return NextResponse.json({ error: 'Only HR / admin can decide a revocation request.' }, { status: 403, headers });
+    }
+    const req = pj(row.revokeRequest) as { status?: string; reason?: string; requestedAt?: string; requestedById?: string } | null;
+    if (!req || req.status !== 'pending') return NextResponse.json({ error: 'There is no pending revocation request on this termination.' }, { status: 409, headers });
+    if (action === 'reject_revoke_request') {
+      const decisionReason = sanitizeMultiLineText(body.reason || body.decisionReason, 2000);
+      if (!decisionReason) return NextResponse.json({ error: 'Please state why the revocation request is rejected.' }, { status: 400, headers });
+      let byName = '';
+      try { const me = await db.user.findUnique({ where: { id: userId }, select: { name: true } }).catch(() => null); byName = String((me as { name?: string | null } | null)?.name || ''); } catch { /* display name is optional */ }
+      const decided = { ...req, status: 'rejected', decidedById: userId, decidedByName: byName || null, decidedAt: now.toISOString(), decisionReason };
+      await db.$executeRawUnsafe(`UPDATE "Termination" SET "revokeRequest"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2`, JSON.stringify(decided), id);
+      try { await db.auditLog.create({ data: { userId, action: 'REJECT_REVOKE_REQUEST', module: 'employees', details: `Rejected the employee's revocation request for termination ${requestNo}: ${decisionReason}` } }); } catch {}
+      try { await writeAuditLog(db, { userId, action: 'termination_revoke_request_rejected', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason: decisionReason }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: String(row.status || 'pending'), reason: decisionReason, approvalStatus: String(row.status || 'pending') }); } catch {}
+      await runAfterResponse(() => notifyDecision('Termination Revocation Request Rejected', `The request to revoke termination ${requestNo} was rejected by ${byName || 'HR'}. Reason: ${decisionReason}.`, 'info', userId));
+      return NextResponse.json({ success: true, action: 'revoke_request_rejected', status: row.status, revokeRequest: decided }, { headers });
+    }
+    // approve → the regular 'revoke' below performs it (status 'revoked', history, audit, notifications)
+    if (!canRequestTerminationRevocation(row, now)) return NextResponse.json({ error: 'Termination already effective — the request can no longer be approved.' }, { status: 400, headers });
+    revokeViaRequest = { reason: req.reason || null, requestedAt: req.requestedAt || null, requestedById: req.requestedById || null };
+  }
+  /* HRMS_BUG_298 — 'revoke' also runs when HR approves the employee's revocation request
+     (revokeViaRequest): same status / history / audit / notification path, the decision is
+     stamped on the stored request and the employee's reason travels as the revoke reason. */
+  if (action === 'revoke' || revokeViaRequest) {
+    const reason = revokeViaRequest ? revokeViaRequest.reason : (body.reason ? sanitizeMultiLineText(body.reason, 2000) : null);
     const status = String(row.status || '').toLowerCase();
     if (!canRevokeTermination(row, now)) {
       const terminal = ['rejected', 'revoked', 'completed'].includes(status);
@@ -327,10 +400,19 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
     let byName = '';
     try { const me = await db.user.findUnique({ where: { id: userId }, select: { name: true } }).catch(() => null); byName = String((me as { name?: string | null } | null)?.name || ''); } catch { /* display name is optional */ }
-    const updated = await db.$executeRawUnsafe(`UPDATE "Termination" SET "status"='revoked',"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb WHERE "id"=$2 AND "status" IN ('pending','approved','processing')`, JSON.stringify([{ action: 'revoked', userId, by: userId, byName: byName || null, at: now.toISOString(), reason }]), id);
+    const historyEntry: Record<string, unknown> = { action: 'revoked', userId, by: userId, byName: byName || null, at: now.toISOString(), reason };
+    let revokeSql = `UPDATE "Termination" SET "status"='revoked',"decisionDate"=NOW(),"updatedAt"=NOW(),"approvalHistory"=COALESCE("approvalHistory",'[]'::jsonb)||$1::jsonb`;
+    const revokeParams: unknown[] = [JSON.stringify([historyEntry]), id];
+    if (revokeViaRequest) {
+      // the approved request is stamped in the same UPDATE (atomic with the status change)
+      revokeSql += `,"revokeRequest"=$3::jsonb`;
+      revokeParams.push(JSON.stringify({ ...revokeViaRequest, status: 'approved', decidedById: userId, decidedByName: byName || null, decidedAt: now.toISOString() }));
+    }
+    revokeSql += ` WHERE "id"=$2 AND "status" IN ('pending','approved','processing')`;
+    const updated = await db.$executeRawUnsafe(revokeSql, ...revokeParams);
     if (!updated) return NextResponse.json({ error: 'Termination already effective' }, { status: 400, headers });
-    try { await db.auditLog.create({ data: { userId, action: 'REVOKE_TERMINATION_REQUEST', module: 'employees', details: `Revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` } }); } catch {}
-    try { await writeAuditLog(db, { userId, action: 'termination_revoked', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason, revokedBy: isRequester ? 'requester' : isReportingManager ? 'reporting_manager' : 'hr_admin' }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'revoked', reason, approvalStatus: 'revoked' }); } catch {}
+    try { await db.auditLog.create({ data: { userId, action: 'REVOKE_TERMINATION_REQUEST', module: 'employees', details: revokeViaRequest ? `Approved the employee's revocation request and revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` : `Revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` } }); } catch {}
+    try { await writeAuditLog(db, { userId, action: 'termination_revoked', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason, revokedBy: isRequester ? 'requester' : isReportingManager ? 'reporting_manager' : 'hr_admin', ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'revoked', reason, approvalStatus: 'revoked' }); } catch {}
     /* Terminations carry their own tier snapshot and normally have no engine ApprovalRequest
        row; if one exists (engine-tracked tenant) it is closed here, mirroring 'reject' which
        leaves the lifecycle row as the single source of truth. */
@@ -343,8 +425,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       }
     } catch { /* no engine request — nothing to close */ }
     /* fan-out after the response; the actor is not notified about their own action */
-    await runAfterResponse(() => notifyDecision('Termination Request Revoked', `Termination request ${requestNo} was revoked by ${byName || 'the requester'}${reason ? `. Reason: ${reason}` : ''}. No further action is required.`, 'info', userId));
-    return NextResponse.json({ success: true, action: 'revoked', status: 'revoked' }, { headers });
+    const revokedMsg = revokeViaRequest
+      ? `Termination request ${requestNo} was revoked on the employee's request (approved by ${byName || 'HR'}${reason ? `. Reason: ${reason}` : ''}). No further action is required.`
+      : `Termination request ${requestNo} was revoked by ${byName || 'the requester'}${reason ? `. Reason: ${reason}` : ''}. No further action is required.`;
+    await runAfterResponse(() => notifyDecision('Termination Request Revoked', revokedMsg, 'info', userId));
+    return NextResponse.json({ success: true, action: 'revoked', status: 'revoked', ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }, { headers });
   }
   if (action === 'reject') {
     const reason = sanitizeMultiLineText(body.rejectionReason, 2000); if (!reason) return NextResponse.json({ error: 'Rejection reason is required.' }, { status: 400, headers });

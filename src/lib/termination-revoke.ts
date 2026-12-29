@@ -40,6 +40,19 @@ export function canRevokeTermination(row: RevocableTerminationRow, now: Date = n
   return effectiveAt > now.getTime();
 }
 
+/**
+ * HRMS_BUG_298 — the EMPLOYEE's own revocation request (ask HR to revoke).
+ * Narrower than `canRevokeTermination`: the termination must already be
+ * APPROVED (or processing) but not yet effective. A pending request is still
+ * HR's / the approvers' to reject, and terminal rows are final; a pending
+ * employee request is tracked on the row (revokeRequest.status) by the API.
+ */
+export function canRequestTerminationRevocation(row: RevocableTerminationRow, now: Date = new Date()): boolean {
+  const status = String(row.status || '').toLowerCase();
+  if (status !== 'approved' && status !== 'processing') return false;
+  return canRevokeTermination(row, now);
+}
+
 /** Roles that may revoke ANY revocable termination (HR / admin audience). */
 export const TERMINATION_REVOKE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'hrhead'];
 
