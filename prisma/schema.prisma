@@ -1081,11 +1081,17 @@ model Interview {
   location   String?
   meetingUrl String?
   interviewer String?
-  status     String @default("scheduled") // scheduled, completed, cancelled, rescheduled
+  status     String @default("scheduled") // scheduled, in_progress, completed, cancelled, rescheduled
   feedback   String?
   score      Int?
   aiScore    Int?
   aiFeedback String?
+
+  // ─── Interviewer lifecycle (accept → start → end → feedback) ───
+  // Set when an assigned panel member presses "Start interview" (status →
+  // in_progress) / "End interview" (status → completed).
+  startedAt DateTime?
+  endedAt   DateTime?
 
   // ─── Multi-round scheduling (used by /api/interviews raw SQL) ───
   round               Int?      // auto-computed per job application (1, 2, 3…)

@@ -17,11 +17,12 @@
      PATCH /api/interviews  { id, action: 'hr_decision', decision, reason, nextRound, sendHoldEmail }
    ═══════════════════════════════════════════════════════════════════════════ */
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
   FiChevronRight, FiLoader, FiAlertCircle, FiCheckCircle, FiSend,
   FiCalendar, FiClock, FiMail, FiClipboard, FiMessageSquare, FiArrowRight,
+  FiStar,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
@@ -36,6 +37,15 @@ function getAuthHeaders() {
 interface PanelMember {
   id: string; userId: string; name: string; designation: string; hasFeedback?: boolean;
   feedbackRating?: number | null; feedbackRecommendation?: string | null;
+}
+interface PanelFeedback {
+  id?: string; userId: string; memberName?: string | null; memberEmail?: string | null;
+  rating?: number | null; recommendation?: string | null;
+  technicalSkills?: string | null; problemSolving?: string | null; experience?: string | null;
+  communication?: string | null; roleSuitability?: string | null; culturalFit?: string | null;
+  strengths?: string | null; concerns?: string | null; comments?: string | null;
+  customFields?: Array<{ name: string; value: string }> | string | null;
+  submittedAt?: string | null;
 }
 interface InterviewRow {
   id: string; jobApplicationId: string; type: string; date: string;
@@ -71,6 +81,7 @@ export default function HRDecisionPage() {
   const isHr = HR_ROLES.includes(user?.role || '');
 
   const [rounds, setRounds] = useState<InterviewRow[]>([]);
+  const [panelFeedback, setPanelFeedback] = useState<PanelFeedback[]>([]);
   const [loading, setLoading] = useState(true);
   const [decision, setDecision] = useState('');
   const [reason, setReason] = useState('');
@@ -93,6 +104,23 @@ export default function HRDecisionPage() {
     } catch { toast.error('Failed to load the candidate rounds'); }
     finally { setLoading(false); }
   }, [appId]);
+
+  /* Panel feedback review — the ACTUAL submitted feedback forms for the last
+   * round, so HR reads every interviewer's rating + recommendation + notes
+   * BEFORE recording the decision (next round loop / offer). */
+  const lastRoundId = useMemo(() => rounds[rounds.length - 1]?.id || '', [rounds]);
+  useEffect(() => {
+    if (!lastRoundId) { setPanelFeedback([]); return; }
+    (async () => {
+      try {
+        const res = await fetch(`/api/interviews/${lastRoundId}/feedback`, { headers: getAuthHeaders() });
+        if (res.ok) {
+          const d = await res.json();
+          setPanelFeedback(Array.isArray(d.feedback) ? d.feedback : []);
+        } else setPanelFeedback([]);
+      } catch { setPanelFeedback([]); }
+    })();
+  }, [lastRoundId]);
 
   useEffect(() => { queueMicrotask(() => load()); }, [load]);
 
@@ -138,7 +166,7 @@ export default function HRDecisionPage() {
   if (rounds.length === 0 || !isHr) {
     return (
       <div className="min-w-0 flex-1">
-        <div className="mb-3 flex items-center gap-2 text-[11px] font-semibold text-slate-400"><BackButton fallback="/interviews" /> Recruitment <FiChevronRight className="h-3 w-3" /> Interview Management <FiChevronRight className="h-3 w-3" /> HR decision</div>
+        <div className="mb-3 flex items-center gap-2 text-[11px] font-semibold text-slate-400"><BackButton fallbackHref="/interviews" /> Recruitment <FiChevronRight className="h-3 w-3" /> Interview Management <FiChevronRight className="h-3 w-3" /> HR decision</div>
         <div className={`${CARD_CLS} p-8 text-center`}>
           <FiAlertCircle className="mx-auto h-8 w-8 text-amber-400" />
           <p className="mt-2 text-[13px] font-bold text-amber-700">{rounds.length === 0 ? 'No interview rounds found for this candidate' : 'Only HR/Admin can record the hiring decision'}</p>
@@ -153,7 +181,7 @@ export default function HRDecisionPage() {
       {/* header */}
       <div className="mb-4">
         <div className="mb-1 flex items-center gap-2 text-[11px] font-semibold text-slate-400">
-          <BackButton fallback="/interviews" /> Recruitment <FiChevronRight className="h-3 w-3" /> Interview Management <FiChevronRight className="h-3 w-3" /> HR decision
+          <BackButton fallbackHref="/interviews" /> Recruitment <FiChevronRight className="h-3 w-3" /> Interview Management <FiChevronRight className="h-3 w-3" /> HR decision
         </div>
         <h1 className="text-xl font-extrabold tracking-tight text-slate-900">Record HR decision</h1>
         <p className="mt-1 text-[12px] text-slate-500">Set the candidate’s hiring stage after reviewing completed interview rounds.</p>
@@ -179,6 +207,73 @@ export default function HRDecisionPage() {
             {roundFeedbackSent && (
               <p className="border-t border-slate-100 px-4 py-2 text-[10.5px] font-semibold text-green-700">Round feedback sent to the candidate ✓</p>
             )}
+          </section>
+
+          {/* Panel feedback review — read every interviewer's submitted form
+              before recording the decision (next round loop / offer) */}
+          <section className={CARD_CLS}>
+            <header className="border-b border-slate-100 px-4 py-3">
+              <h2 className="text-[13px] font-extrabold text-slate-900">Panel feedback review — Round {lastRound?.round || rounds.length}</h2>
+              <p className="text-[10.5px] text-slate-500">The interviewers' private assessment forms for the latest round. Review them, then record the decision below.</p>
+            </header>
+            <div className="divide-y divide-slate-100">
+              {panelFeedback.length === 0 && (
+                <p className="px-4 py-3 text-[11.5px] text-slate-500">No interviewer feedback submitted yet for this round. Once the interview ends, each panel member fills their feedback form — it lands here for your review.</p>
+              )}
+              {panelFeedback.map((f, idx) => (
+                <article key={f.id || idx} className="px-4 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-100 text-[9px] font-extrabold text-slate-600">
+                        {(f.memberName || f.memberEmail || 'P').slice(0, 2).toUpperCase()}
+                      </span>
+                      <div>
+                        <p className="text-[12px] font-bold text-slate-800">{f.memberName || f.memberEmail || 'Panel member'}</p>
+                        {f.submittedAt && <p className="text-[9.5px] text-slate-400">Submitted {new Date(f.submittedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}</p>}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {f.rating != null && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-extrabold text-amber-700 ring-1 ring-amber-200">
+                          <FiStar className="h-3 w-3" /> {f.rating}/5
+                        </span>
+                      )}
+                      {f.recommendation && (
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ring-1 ${
+                          ['strong_hire', 'hire', 'next_round'].includes(String(f.recommendation)) ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                          : String(f.recommendation) === 'reject' ? 'bg-rose-50 text-rose-700 ring-rose-200'
+                          : 'bg-slate-100 text-slate-600 ring-slate-200'}`}>
+                          {String(f.recommendation).replace(/_/g, ' ')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {([
+                      ['Technical', f.technicalSkills], ['Problem solving', f.problemSolving],
+                      ['Experience', f.experience], ['Communication', f.communication],
+                      ['Role fit', f.roleSuitability], ['Cultural fit', f.culturalFit],
+                    ] as Array<[string, string | null | undefined]>).filter(([, v]) => v).map(([label, v]) => (
+                      <span key={label} className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-600">{label}: {String(v).replace(/_/g, ' ')}</span>
+                    ))}
+                  </div>
+                  {(f.strengths || f.concerns || f.comments) && (
+                    <div className="mt-2 space-y-1.5">
+                      {f.strengths && <p className="text-[11px] leading-relaxed text-slate-600"><b className="text-emerald-700">Strengths:</b> {f.strengths}</p>}
+                      {f.concerns && <p className="text-[11px] leading-relaxed text-slate-600"><b className="text-rose-700">Concerns:</b> {f.concerns}</p>}
+                      {f.comments && <p className="text-[11px] leading-relaxed text-slate-600"><b className="text-slate-700">Notes:</b> {f.comments}</p>}
+                    </div>
+                  )}
+                  {Array.isArray(f.customFields) && f.customFields.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {f.customFields.map((cf: { name: string; value: string }) => (
+                        <span key={cf.name} className="rounded-full border border-dashed border-slate-300 px-2 py-0.5 text-[10px] font-bold text-slate-500">{cf.name}: {cf.value}</span>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
           </section>
 
           {/* decision choices */}

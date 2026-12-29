@@ -112,7 +112,7 @@ export default function MyInterviewsPage() {
   const today = new Date().toISOString().slice(0, 10);
   const kpis = useMemo(() => {
     const todayList = mine
-      .filter(i => i.date?.slice(0, 10) === today && ['scheduled', 'rescheduled'].includes(i.status))
+      .filter(i => i.date?.slice(0, 10) === today && ['scheduled', 'rescheduled', 'in_progress'].includes(i.status))
       .sort((a, b) => (a.time || '').localeCompare(b.time || ''));
     /* Await my reply: a panel invite needs a response whether the round is
      * freshly 'scheduled' OR 'rescheduled' (HR moving the slot resets panel
@@ -131,6 +131,7 @@ export default function MyInterviewsPage() {
       if (!me || me.hasFeedback) return false;
       if (['declined', 'replaced', 'requested_reschedule'].includes(String(me.confirmationStatus))) return false;
       if (i.status === 'completed') return true;
+      if (i.status === 'in_progress') return true;
       return ['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i) && me.confirmationStatus === 'accepted';
     });
     const completed = mine.filter(i => i.status === 'completed');
@@ -145,13 +146,13 @@ export default function MyInterviewsPage() {
     return Array.from({ length: 7 }, (_, i) => {
       const d = new Date(monday); d.setDate(monday.getDate() + i);
       const iso = d.toISOString().slice(0, 10);
-      const onDay = mine.filter(x => x.date?.slice(0, 10) === iso && ['scheduled', 'rescheduled'].includes(x.status));
+      const onDay = mine.filter(x => x.date?.slice(0, 10) === iso && ['scheduled', 'rescheduled', 'in_progress'].includes(x.status));
       return { iso, label: d.toLocaleDateString('en-IN', { weekday: 'short' }), num: d.getDate(), count: onDay.length, isToday: iso === today };
     });
   }, [mine, today]);
 
   const dayInterviews = useMemo(() => mine
-    .filter(i => i.date?.slice(0, 10) === selectedDay && ['scheduled', 'rescheduled'].includes(i.status))
+    .filter(i => i.date?.slice(0, 10) === selectedDay && ['scheduled', 'rescheduled', 'in_progress'].includes(i.status))
     .sort((a, b) => (a.time || '').localeCompare(b.time || '')), [mine, selectedDay]);
 
   const dayLabel = new Date(selectedDay).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
@@ -190,10 +191,12 @@ export default function MyInterviewsPage() {
     finally { setRespondingTo(null); }
   };
 
+  const liveCount = useMemo(() => mine.filter(i => i.status === 'in_progress').length, [mine]);
+
   return (
     <div className="interview-mock recruitment-interview route-content">
       {/* Header */}
-      <div className="top"><span><BackButton fallback="/recruitment" /> Recruitment &nbsp;›&nbsp; My Interviews</span><span className="sample">LIVE DATA</span></div>
+      <div className="top"><span><BackButton fallbackHref="/recruitment" /> Recruitment &nbsp;›&nbsp; My Interviews</span><span className="sample">LIVE DATA</span></div>
       <div className="head">
         <div>
           <h1>My Interviews</h1>
@@ -238,27 +241,27 @@ export default function MyInterviewsPage() {
                 const events = dayInterviews.filter(i => Number((i.time || '09:00').split(':')[0]) === hour);
                 return <div className="calcell" key={hour}>{events.map(i => {
                   const me = myRow(i);
-                  return <div className={`cal-event ${i.mode === 'onsite' ? 'amber' : ''}`} key={i.id}>
-                    <b>{fmtTime(i.time)} · {i.candidateName} — {i.type} R{i.round}</b>
+                  return <div className={`cal-event ${i.mode === 'onsite' ? 'amber' : ''} ${i.status === 'in_progress' ? 'live' : ''}`} key={i.id}>
+                    <b>{fmtTime(i.time)} · {i.candidateName} — {i.type} R{i.round}{i.status === 'in_progress' ? ' · IN PROGRESS' : ''}</b>
                     <small>{i.jobTitle} · {modeTxt(i)} · {i.duration || 60} min · You {me?.confirmationStatus || '—'}</small>
-                    <div className="calendar-actions">{canPage('view') && <button onClick={() => router.push(`/interviews/candidate/${i.jobApplicationId}`)}>View profile</button>}{i.meetingUrl && <a href={i.meetingUrl} target="_blank" rel="noreferrer">Join interview</a>}{!i.meetingUrl && i.mode === 'onsite' && i.location && <span className="locnote">Report at: {i.location}</span>}{!i.meetingUrl && i.mode === 'phone' && <span className="locnote">Phone the candidate</span>}</div>
+                    <div className="calendar-actions">{canPage('view') && <button onClick={() => router.push(`/my-interviews/${i.id}`)}>Open interview</button>}{canPage('view') && <button onClick={() => router.push(`/interviews/candidate/${i.jobApplicationId}`)}>View profile</button>}{i.meetingUrl && <a href={i.meetingUrl} target="_blank" rel="noreferrer">Join interview</a>}{!i.meetingUrl && i.mode === 'onsite' && i.location && <span className="locnote">Report at: {i.location}</span>}{!i.meetingUrl && i.mode === 'phone' && <span className="locnote">Phone the candidate</span>}</div>
                   </div>;
                 })}</div>;
               })}</div>
             </div>
           )}
-          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div>{canPage('submit') && (() => { const me = myRow(i); return me && !me.hasFeedback && !['declined', 'replaced', 'requested_reschedule'].includes(String(me.confirmationStatus)) && (i.status === 'completed' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i) && me.confirmationStatus === 'accepted')) ? <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>{i.status === 'completed' ? 'Open feedback →' : 'Interview held — give feedback →'}</button> : null; })()}</div>)}
+          {dayInterviews.map(i => <div className="attention" key={`detail-${i.id}`}><div><b>{i.candidateName} · {i.jobTitle}</b><small>Round {i.round} of {i.planTotal || '—'} · Panel: {(i.panelMembers || []).map(p => p.name).join(', ')}</small></div><div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>{canPage('view') && <button onClick={() => router.push(`/my-interviews/${i.id}`)}>{i.status === 'in_progress' ? 'Interview live — open session →' : 'Open interview session →'}</button>}{canPage('submit') && (() => { const me = myRow(i); return me && !me.hasFeedback && !['declined', 'replaced', 'requested_reschedule'].includes(String(me.confirmationStatus)) && (i.status === 'completed' || i.status === 'in_progress' || (['scheduled', 'rescheduled'].includes(i.status) && timeArrived(i) && me.confirmationStatus === 'accepted')) ? <button onClick={() => router.push(`/my-interviews/feedback/${i.id}`)}>{i.status === 'completed' ? 'Open feedback →' : 'Interview held — give feedback →'}</button> : null; })()}</div></div>)}
         </section>
 
       {/* My action list */}
       <section className="block">
-        <div className="blockhead"><div><h2>My action list</h2><p>Only your own panel replies and feedback.</p></div>
+        <div className="blockhead"><div><h2>My action list</h2><p>Only your own panel replies, live sessions and feedback.</p></div>
           <span className="pill green">
-            {kpis.awaiting + kpis.feedback} actions
+            {kpis.awaiting + kpis.feedback + liveCount} actions
           </span>
         </div>
         <div className="dayactions">
-          {kpis.awaiting + kpis.feedback === 0 && (
+          {kpis.awaiting + kpis.feedback === 0 && liveCount === 0 && (
             <p className="taskrow">All caught up — nothing waiting on you.</p>
           )}
           {canPage('submit') && kpis.awaitingList.map(i => (
@@ -273,6 +276,15 @@ export default function MyInterviewsPage() {
                   {respondingTo === i.id ? 'Saving…' : 'Decline'}
                 </button>
                 <button className="alt" onClick={() => router.push(`/interviews/${i.id}/request-time`)}>Request new time</button>
+              </div>
+            </article>
+          ))}
+          {canPage('view') && mine.filter(i => i.status === 'in_progress').map(i => (
+            <article key={`live-${i.id}`} className="actioncard">
+              <div className="atop"><b>{i.candidateName} · {i.type} R{i.round}</b><span className="pill purple">Interview in progress</span></div>
+              <p>{i.jobTitle} · {fmtDate(i.date)} · {fmtTime(i.time)} — the session is live. End it when it finishes, then fill your feedback form.</p>
+              <div className="buttons">
+                <button onClick={() => router.push(`/my-interviews/${i.id}`)}>Open interview session →</button>
               </div>
             </article>
           ))}

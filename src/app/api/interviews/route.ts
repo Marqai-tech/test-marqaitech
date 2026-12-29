@@ -417,7 +417,7 @@ export async function POST(req: NextRequest) {
         `SELECT "id", "type", "date", "time", "round", "status"
          FROM "Interview"
          WHERE "jobApplicationId" = $1
-           AND "status" IN ('scheduled', 'rescheduled')
+           AND "status" IN ('scheduled', 'rescheduled', 'in_progress')
          ORDER BY "date" DESC, "createdAt" DESC
          LIMIT 1`,
         jobApplicationId,
@@ -657,6 +657,8 @@ export async function POST(req: NextRequest) {
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "hrDecisionAt" TIMESTAMP(3)',
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "panelLeadRecommendation" TEXT',
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "panelLeadNotes" TEXT',
+      'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "startedAt" TIMESTAMP(3)',
+      'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "endedAt" TIMESTAMP(3)',
     ];
     for (const sql of extendCols) {
       try { await db.$executeRawUnsafe(sql); } catch {}
@@ -912,6 +914,8 @@ export async function PATCH(req: NextRequest) {
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "hrDecisionAt" TIMESTAMP(3)',
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "panelLeadRecommendation" TEXT',
       'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "panelLeadNotes" TEXT',
+      'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "startedAt" TIMESTAMP(3)',
+      'ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "endedAt" TIMESTAMP(3)',
     ];
     for (const sql of extendCols) {
       try { await db.$executeRawUnsafe(sql); } catch {}
@@ -1324,6 +1328,194 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: true, message: 'Final feedback saved and sent to the candidate (portal + email)' }, { headers: corsHeaders() });
     }
 
+    // ─── Action: START INTERVIEW ─────────────────────────────────────────
+    // The assigned panel member opens the interview session at its scheduled
+    // time (status → 'in_progress'). Server-side timing gate: the interview
+    // can only be started on/after its scheduled date & time (2-minute early
+    // grace, same as feedback). A declined/replaced panelist cannot start it.
+    if (action === 'start_interview') {
+      const callerIsHr = HR_ROLES.includes((decoded.role as string) || '');
+      let callerPanelUserId: string | null = null;
+      if (!callerIsHr) {
+        const pmRows = await db.$queryRawUnsafe(
+          `SELECT pm."userId", pm."status" FROM "InterviewPanelMember" pm
+            WHERE pm."interviewId" = $1 AND pm."userId" = $2 LIMIT 1`,
+          id, decoded.userId,
+        ).catch(() => []) as any[];
+        if (!pmRows[0]) {
+          const emRows = await db.$queryRawUnsafe(
+            `SELECT pm."userId", pm."status" FROM "InterviewPanelMember" pm
+               JOIN "User" u ON u."id" = pm."userId"
+              WHERE pm."interviewId" = $1 AND LOWER(u."email") = LOWER($2) LIMIT 1`,
+            id, String(decoded.email || ''),
+          ).catch(() => []) as any[];
+          if (emRows[0]) pmRows.push(emRows[0]);
+        }
+        if (!pmRows[0]) {
+          return NextResponse.json({ error: 'Only an assigned panel member or HR can start this interview' }, { status: 403, headers: corsHeaders() });
+        }
+        if (['declined', 'replaced'].includes(String(pmRows[0].status))) {
+          return NextResponse.json({ error: 'You declined this interview and can no longer start it.' }, { status: 403, headers: corsHeaders() });
+        }
+        callerPanelUserId = String(pmRows[0].userId);
+      }
+
+      const existingRows = await db.$queryRawUnsafe(
+        `SELECT "id", "status", "date", "time", "jobApplicationId"
+           FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+      ) as any[];
+      if (!existingRows[0]) {
+        return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+      }
+      if (existingRows[0].status === 'in_progress') {
+        return NextResponse.json({ error: 'This interview is already in progress', code: 'ALREADY_IN_PROGRESS' }, { status: 409, headers: corsHeaders() });
+      }
+      if (!['scheduled', 'rescheduled'].includes(String(existingRows[0].status))) {
+        return NextResponse.json({ error: `Cannot start an interview with status "${existingRows[0].status}".` }, { status: 409, headers: corsHeaders() });
+      }
+
+      {
+        const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+        const gate = gateInterviewStart({ date: existingRows[0].date, time: existingRows[0].time });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            { error: gate.message || 'This interview is not open yet — it starts at its scheduled time.', startsInMs: gate.startsInMs },
+            { status: 423, headers: corsHeaders() },
+          );
+        }
+      }
+
+      await db.$executeRawUnsafe(
+        `UPDATE "Interview" SET "status" = 'in_progress', "startedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $1`,
+        id,
+      );
+      if (callerPanelUserId) {
+        await db.$executeRawUnsafe(
+          `UPDATE "InterviewPanelMember" SET "attendance" = 'present', "updatedAt" = NOW()
+            WHERE "interviewId" = $1 AND "userId" = $2`,
+          id, callerPanelUserId,
+        ).catch(() => null);
+      }
+      await db.auditLog.create({
+        data: {
+          userId: decoded.userId as string,
+          action: 'INTERVIEW_STARTED',
+          module: 'recruitment',
+          details: `Panel member ${decoded.email} started interview ${id}`,
+        },
+      }).catch(() => null);
+      return NextResponse.json({ success: true, status: 'in_progress' }, { headers: corsHeaders() });
+    }
+
+    // ─── Action: END INTERVIEW ───────────────────────────────────────────
+    // The assigned panel member closes the session (status → 'completed').
+    // After this the feedback form opens for every accepted panel member and
+    // HR sees the round as feedback-due. Allowed from 'in_progress' (normal
+    // Start → End path) and defensively from 'scheduled'/'rescheduled' (a
+    // panelist who never pressed Start can still close the held session).
+    if (action === 'end_interview') {
+      const callerIsHr = HR_ROLES.includes((decoded.role as string) || '');
+      let callerPanelUserId: string | null = null;
+      if (!callerIsHr) {
+        const pmRows = await db.$queryRawUnsafe(
+          `SELECT pm."userId", pm."status" FROM "InterviewPanelMember" pm
+            WHERE pm."interviewId" = $1 AND pm."userId" = $2 LIMIT 1`,
+          id, decoded.userId,
+        ).catch(() => []) as any[];
+        if (!pmRows[0]) {
+          const emRows = await db.$queryRawUnsafe(
+            `SELECT pm."userId", pm."status" FROM "InterviewPanelMember" pm
+               JOIN "User" u ON u."id" = pm."userId"
+              WHERE pm."interviewId" = $1 AND LOWER(u."email") = LOWER($2) LIMIT 1`,
+            id, String(decoded.email || ''),
+          ).catch(() => []) as any[];
+          if (emRows[0]) pmRows.push(emRows[0]);
+        }
+        if (!pmRows[0]) {
+          return NextResponse.json({ error: 'Only an assigned panel member or HR can end this interview' }, { status: 403, headers: corsHeaders() });
+        }
+        if (['declined', 'replaced'].includes(String(pmRows[0].status))) {
+          return NextResponse.json({ error: 'You declined this interview and can no longer end it.' }, { status: 403, headers: corsHeaders() });
+        }
+        callerPanelUserId = String(pmRows[0].userId);
+      }
+
+      const existingRows = await db.$queryRawUnsafe(
+        `SELECT "id", "status", "date", "time" FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+      ) as any[];
+      if (!existingRows[0]) {
+        return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+      }
+      if (existingRows[0].status === 'completed') {
+        return NextResponse.json({ error: 'This interview is already completed', code: 'ALREADY_COMPLETED' }, { status: 409, headers: corsHeaders() });
+      }
+      if (!['in_progress', 'scheduled', 'rescheduled'].includes(String(existingRows[0].status))) {
+        return NextResponse.json({ error: `Cannot end an interview with status "${existingRows[0].status}".` }, { status: 409, headers: corsHeaders() });
+      }
+
+      {
+        const { gateInterviewStart } = await import('@/lib/interview-time-gate');
+        const gate = gateInterviewStart({ date: existingRows[0].date, time: existingRows[0].time });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            { error: gate.message || 'This interview is not open yet — it can only be held and ended at its scheduled time.', startsInMs: gate.startsInMs },
+            { status: 423, headers: corsHeaders() },
+          );
+        }
+      }
+
+      await db.$executeRawUnsafe(
+        `UPDATE "Interview" SET "status" = 'completed', "endedAt" = NOW(),
+              "candidateAttendance" = COALESCE("candidateAttendance", 'attended'),
+              "updatedAt" = NOW()
+           WHERE "id" = $1`,
+        id,
+      );
+      if (callerPanelUserId) {
+        await db.$executeRawUnsafe(
+          `UPDATE "InterviewPanelMember" SET "attendance" = 'present', "updatedAt" = NOW()
+            WHERE "interviewId" = $1 AND "userId" = $2`,
+          id, callerPanelUserId,
+        ).catch(() => null);
+      }
+
+      // ─── Notify the other accepted panel members: feedback is now due ───
+      try {
+        const ctxRows = await db.$queryRawUnsafe(
+          `SELECT ja."candidateName", i."round", i."type"
+             FROM "Interview" i JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
+            WHERE i."id" = $1 LIMIT 1`, id,
+        ) as any[];
+        const candName = ctxRows[0]?.candidateName || 'the candidate';
+        const roundNo = Number(ctxRows[0]?.round || 1);
+        const pendingCols = await db.$queryRawUnsafe(
+          `SELECT pm."userId" FROM "InterviewPanelMember" pm
+            WHERE pm."interviewId" = $1 AND pm."status" = 'accepted'
+              AND NOT EXISTS (SELECT 1 FROM "InterviewFeedback" f WHERE f."interviewId" = $1 AND f."userId" = pm."userId")`,
+          id,
+        ) as any[];
+        for (const col of pendingCols) {
+          if (!col.userId) continue;
+          await createNotification({
+            tenantId: decoded.tenantId as string, userId: col.userId,
+            title: `Feedback due — interview completed: ${candName}`,
+            message: `The interview with ${candName} (Round ${roundNo}) has ended. Please submit your feedback form so HR can review it and decide the next round.`,
+            type: 'info', category: 'recruitment', link: '/my-interviews',
+          }).catch(() => null);
+        }
+      } catch { /* non-fatal */ }
+
+      await db.auditLog.create({
+        data: {
+          userId: decoded.userId as string,
+          action: 'INTERVIEW_ENDED',
+          module: 'recruitment',
+          details: `Panel member ${decoded.email} ended interview ${id}`,
+        },
+      }).catch(() => null);
+      return NextResponse.json({ success: true, status: 'completed' }, { headers: corsHeaders() });
+    }
+
     // ─── Action: MARK COMPLETED ─────────────────────────────────────────
     // HR marks the interview as completed. Optionally records attendance in
     // the same call (so HR doesn't have to do two PATCH calls).
@@ -1712,7 +1904,7 @@ export async function PATCH(req: NextRequest) {
     let pIdx = 1;
 
     if (status !== undefined) {
-      const validStatuses = ['scheduled', 'completed', 'cancelled', 'rescheduled'];
+      const validStatuses = ['scheduled', 'in_progress', 'completed', 'cancelled', 'rescheduled'];
       if (!validStatuses.includes(status)) {
         return NextResponse.json({ error: `Invalid status. Must be: ${validStatuses.join(', ')}` }, { status: 400, headers: corsHeaders() });
       }

@@ -341,7 +341,7 @@ export async function POST(
         `UPDATE "Interview" SET "status" = 'completed',
             "candidateAttendance" = COALESCE("candidateAttendance", 'attended'),
             "updatedAt" = NOW()
-         WHERE "id" = $1 AND "status" IN ('scheduled', 'rescheduled')`,
+         WHERE "id" = $1 AND "status" IN ('scheduled', 'rescheduled', 'in_progress')`,
         id,
       );
       await db.$executeRawUnsafe(

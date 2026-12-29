@@ -2913,6 +2913,12 @@ async function main() {
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "videoInterviewRetakeLimit" INTEGER NOT NULL DEFAULT 2`,
     `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "videoRetentionDays" INTEGER NOT NULL DEFAULT 90`,
 
+    // ─── Interviewer lifecycle (2026-12-29): accept → START → END → feedback ───
+    // Interview.status gains 'in_progress'; startedAt/endedAt record when the
+    // assigned panel member pressed Start / End on the interview detail page.
+    `ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "startedAt" TIMESTAMP(3)`,
+    `ALTER TABLE "Interview" ADD COLUMN IF NOT EXISTS "endedAt" TIMESTAMP(3)`,
+
     // One-time upgrade: flip existing tenant rows to the demo-friendly defaults
     // so HR can try Talent Pool / AI Feedback without an admin having to enable
     // them first. Idempotent — only updates rows where the flag is still false/0.

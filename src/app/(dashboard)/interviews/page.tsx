@@ -156,7 +156,7 @@ export default function InterviewManagementPage() {
   const cols = useMemo(() => {
     const q = search.trim().toLowerCase();
     const match = (c: PipelineCandidate) => !q || `${c.candidateName} ${c.jobTitle} ${c.candidateEmail}`.toLowerCase().includes(q);
-    const scheduled = live.filter(i => i.status === 'scheduled' || i.status === 'rescheduled');
+    const scheduled = live.filter(i => ['scheduled', 'rescheduled', 'in_progress'].includes(i.status));
     return {
       r1: (pipeline?.round1Ready || []).filter(match),
       next: (pipeline?.nextRoundReady || []).flatMap(b => b.candidates.map(c => ({ ...c, nextRound: b.nextRound, isFinal: b.isFinal }))).filter(match),
@@ -186,7 +186,7 @@ export default function InterviewManagementPage() {
   return (
     <div className="interview-mock recruitment-interview route-content">
       {/* Header */}
-      <div className="top"><span><BackButton fallback="/recruitment" /> Recruitment &nbsp;›&nbsp; Interview Management</span><span className="sample">LIVE DATA</span></div>
+      <div className="top"><span><BackButton fallbackHref="/recruitment" /> Recruitment &nbsp;›&nbsp; Interview Management</span><span className="sample">LIVE DATA</span></div>
       <div className="head">
         <div>
           <h1>Interview Management</h1>
@@ -242,11 +242,12 @@ export default function InterviewManagementPage() {
             ))}
           </PipelineColumn>
 
-          {/* Column 3 — Interview scheduled */}
-          <PipelineColumn tone="three" title="Interview scheduled" sub="Panel or feedback in progress" count={cols.scheduled.length}>
+          {/* Column 3 — Interview scheduled / in progress */}
+          <PipelineColumn tone="three" title="Interview scheduled" sub="Scheduled, live or feedback in progress" count={cols.scheduled.length}>
             {cols.scheduled.map(i => {
               const accepted = (i.panelMembers || []).filter(p => p.confirmationStatus === 'accepted').length;
               const pending = (i.panelMembers || []).filter(p => p.confirmationStatus === 'pending').length;
+              const inProgress = i.status === 'in_progress';
               return (
                 <div key={i.id} className="boardcard scheduled-card">
                   <div className="scheduled-card-heading">
@@ -254,8 +255,8 @@ export default function InterviewManagementPage() {
                       <h3>{i.candidateName}</h3>
                       <p>{i.jobTitle} · {fmtDate(i.date)} · {fmtTime(i.time)}</p>
                     </div>
-                    <span className={`pill ${pending > 0 ? 'amber' : 'green'}`}>
-                      {pending > 0 ? `${pending} pending` : 'Panel accepted'}
+                    <span className={`pill ${inProgress ? 'purple' : pending > 0 ? 'amber' : 'green'}`}>
+                      {inProgress ? 'In progress' : pending > 0 ? `${pending} pending` : 'Panel accepted'}
                     </span>
                   </div>
                   <div className="scheduled-card-meta">

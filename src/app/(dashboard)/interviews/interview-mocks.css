@@ -148,3 +148,7 @@
 .recruitment-interview .attention button,.recruitment-interview .taskrow button,.recruitment-interview .actioncard button,.recruitment-interview .calendar-actions button,.recruitment-interview .calendar-actions a{font-size:12px;padding:7px 9px}
 .recruitment-interview .sidefoot{font-size:12px}
 @media(max-width:700px){.recruitment-interview .head h1{font-size:20px}.recruitment-interview .head p{font-size:13px}.recruitment-interview .button{font-size:13px}.recruitment-interview .tabs a{font-size:13px}}
+
+/* Interviewer lifecycle (accept → start → end → feedback): a live session */
+.interview-mock .cal-event.live{border-color:#e08a2e;background:#fff4e3;box-shadow:0 0 0 2px #f3c98b55}
+.interview-mock .cal-event.live b{color:#a4650a}
