@@ -67,7 +67,7 @@ import { createNotification } from '@/lib/notifications';
 // feat(promotion rating) — 1–5 performance rating shared with the appraisals:
 // the current rating is read from PerformanceReview, the proposed one travels
 // with the promotion (details JSON → approval chain → letter → My Approvals).
-import { parseRating, ratingLabel, ratingStars, ratingStarsAscii, latestRatingFromReviews } from '@/lib/promotion-rating';
+import { parseRating, ratingLabel, ratingStars, ratingStarsAscii, latestRatingFromReviews, readRatingsInput, normalizeRatings, ratingsForStorage, ratingParameterLines, ratingOverallLine, type RatingsResult } from '@/lib/promotion-rating';
 
 const READ_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'manager'];
 const WRITE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
@@ -102,8 +102,24 @@ function num(v: unknown): number | null {
    `ratingLabel` is normalised to the canonical label of that point and
    `ratingRemarks` is optional free text. Both are persisted in the details
    JSON next to the justification, exactly like the other promotion extras. */
-type RatingInput = { rating: number | null; label: string; remarks: string; error: string | null };
+type RatingInput = { rating: number | null; label: string; remarks: string; error: string | null; ratings?: RatingsResult };
 function readRatingInput(body: Record<string, unknown>, required: boolean): RatingInput {
+  // HRMS_BUG_299 — multi-parameter ratings (Behaviour, Attitude, …): the overall
+  // rating is the average unless HR overrides it (`ratings.overall`); when the
+  // payload carries `ratings` the whole-point result becomes the promotion's
+  // `rating`, so every existing reader keeps working. Without `ratings` the
+  // single-rating contract below is unchanged.
+  if (body.ratings !== undefined && body.ratings !== null) {
+    const read = readRatingsInput(body.ratings, required);
+    if (read.error) return { rating: null, label: '', remarks: str(body.ratingRemarks).trim().slice(0, 2000), error: read.error, ratings: read.result };
+    return {
+      rating: read.result.overall,
+      label: read.result.overall !== null ? ratingLabel(read.result.overall) : '',
+      remarks: str(body.ratingRemarks).trim().slice(0, 2000),
+      error: null,
+      ratings: read.result,
+    };
+  }
   const raw = body.rating;
   const provided = raw !== undefined && raw !== null && String(raw).trim() !== '';
   const rating = parseRating(raw);
@@ -134,6 +150,11 @@ async function persistPromotionRating(
     details.ratingLabel = input.label;
   }
   details.ratingRemarks = input.remarks || undefined;
+  // HRMS_BUG_299 — parameter ratings persisted next to the overall rating.
+  if (input.ratings) {
+    // shape: { parameters: [{ name, score }], average, overall, overridden? }
+    details.ratings = ratingsForStorage(input.ratings);
+  }
   const json = JSON.stringify(details);
   await db.$executeRawUnsafe(
     `UPDATE "Promotion" SET "details" = $1::jsonb, "updatedAt" = NOW() WHERE "id" = $2`,
@@ -852,6 +873,7 @@ export async function POST(request: Request) {
           promotionType: details.promotionType,
           rating: details.rating ?? null, // feat(promotion rating)
           ratingLabel: details.ratingLabel || null,
+          ratings: details.ratings ?? null, // HRMS_BUG_299
         }),
         targetEmployeeId: employeeId,
         fieldName: 'promotion',
@@ -889,6 +911,7 @@ export async function POST(request: Request) {
               rating: details.rating ?? null, // feat(promotion rating) — shown to the approvers
               ratingLabel: details.ratingLabel || null,
               ratingRemarks: details.ratingRemarks || null,
+              ratings: details.ratings ?? null, // HRMS_BUG_299 — parameter ratings
               requestNo,
               note: `Promotion ${requestNo || ''} for ${[str(emp.firstName), str(emp.lastName)].filter(Boolean).join(' ')} — ${str(emp.designation) || '—'} → ${toDesignation}`.trim(),
             },
@@ -984,7 +1007,7 @@ export async function PATCH(request: Request) {
     // feat(promotion rating) — HR / the approver may set or correct the rating
     // on an open row: merged into the details JSON BEFORE the decision so the
     // approval record, the letter and the growth entry carry the final rating.
-    if (body.rating !== undefined || body.ratingRemarks !== undefined) {
+    if (body.rating !== undefined || body.ratingRemarks !== undefined || body.ratings !== undefined) { // HRMS_BUG_299 — parameter ratings may be corrected too
       const ratingIn = readRatingInput(body, false);
       if (ratingIn.error) {
         return NextResponse.json({ error: ratingIn.error, fieldErrors: { rating: ratingIn.error } }, { status: 400, headers: corsHeaders() });
@@ -1229,6 +1252,9 @@ async function generatePromotionLetterDoc(
     ratingValue: parseRating(details.rating),
     ratingText: details.rating ? `${ratingStarsAscii(details.rating)} ${ratingLabel(details.rating)} (${details.rating}/5)` : '',
     ratingRemarks: details.ratingRemarks || '',
+    // HRMS_BUG_299 — parameter ratings (Behaviour, Attitude, …) + overall line
+    ratingParameterLines: ratingParameterLines(normalizeRatings(details.ratings)),
+    ratingOverallLine: ratingOverallLine(normalizeRatings(details.ratings)),
     signatoryName: opts.signatory || lh?.signatureName || 'Human Resources',
     signatoryTitle: lh?.signatureTitle || '',
     companyName: lh?.companyName || companyName || 'the Company',
@@ -1260,9 +1286,16 @@ async function generatePromotionLetterDoc(
   // are HTML-escaped (newlines → <br/>).
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\r?\n/g, '<br/>');
   const rating = parseRating(details.rating);
+  // HRMS_BUG_299 — the parameter table travels with the rating paragraph.
+  const ratingsRes = normalizeRatings(details.ratings);
+  const ratingRows = ratingParameterLines(ratingsRes);
+  const ratingsTable = ratingRows.length
+    ? `<table style="border-collapse:collapse;margin:6px 0 8px 0;font-size:13px">${ratingRows.map((line) => { const i = line.indexOf(':'); return `<tr><td style="padding:2px 12px 2px 0">${esc(line.slice(0, i))}</td><td style="padding:2px 0">${esc(line.slice(i + 1).trim())}</td></tr>`; }).join('')}${ratingsRes.overall !== null ? `<tr><td style="padding:2px 12px 2px 0"><strong>Overall</strong></td><td style="padding:2px 0"><strong>${esc(ratingOverallLine(ratingsRes).replace(/^Overall: /, ''))}</strong></td></tr>` : ''}</table>`
+    : '';
   const ratingPara = rating
     ? [
         `<p><strong>Performance rating:</strong> ${ratingStars(rating)} ${ratingLabel(rating)} (${rating}/5)</p>`,
+        ratingsTable,
         details.ratingRemarks ? `<p><strong>Rating remarks:</strong> ${esc(details.ratingRemarks)}</p>` : '',
       ].join('')
     : '';

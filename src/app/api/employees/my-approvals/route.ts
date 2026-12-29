@@ -40,7 +40,7 @@ import {
 } from '@/lib/approvalEngine';
 // feat(promotion rating) — the promotion's 1–5 rating (details JSON) joins the subject line.
 import { parsePromotionDetails } from '@/lib/promotion-effects';
-import { ratingSummary } from '@/lib/promotion-rating';
+import { ratingSummary, normalizeRatings, type RatingsResult } from '@/lib/promotion-rating';
 
 function corsHeaders() {
   return {
@@ -111,6 +111,8 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
     for (const s of q.steps || []) if (s.decidedBy) userIds.add(s.decidedBy);
   }
   const byId = new Map<string, string>();
+  // HRMS_BUG_299 — promotion parameter ratings per request id (filled while resolving subjects)
+  const promotionRatings = new Map<string, RatingsResult>();
   if (userIds.size) {
     try {
       const users = await db.user.findMany({ where: { id: { in: [...userIds].slice(0, 200) } }, select: { id: true, name: true, email: true } });
@@ -152,7 +154,11 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
           if (name) subject = r.employeeId ? `${name} (${r.employeeId})` : name;
           const move = [r.fromDesignation, r.toDesignation].filter(Boolean).join(' → ');
           // feat(promotion rating) — "· Rating: Excellent (4/5)" from the details JSON.
-          const ratingTxt = ratingSummary(parsePromotionDetails(r.details).rating);
+          const promoDetails = parsePromotionDetails(r.details);
+          const ratingTxt = ratingSummary(promoDetails.rating);
+          // HRMS_BUG_299 — parameter ratings (Behaviour, Attitude, …) + average / overall for the detail panel
+          const ratings = normalizeRatings(promoDetails.ratings);
+          promotionRatings.set(q.id, ratings);
           subjectSub = [move, r.requestNo ? `Ref. ${r.requestNo}` : null, ratingTxt ? `Rating: ${ratingTxt}` : null].filter(Boolean).join(' · ') || null;
         }
       } else if (UPDATE_REQUEST_REF_TABLES.includes(refTable) && refId) {
@@ -174,6 +180,8 @@ async function enrichEngineRequests(db: any, requests: ApprovalRequestInfo[]): P
     }
     (q as any).subject = subject;
     (q as any).subjectSub = subjectSub;
+    // HRMS_BUG_299 — the promotion's parameter ratings travel with the queue item (null for other types)
+    (q as any).ratings = promotionRatings.get(q.id) ?? null;
     (q as any).typeLabel = ENGINE_TYPE_LABELS[q.requestType] || q.requestType;
     (q as any).requesterName = q.requesterUserId ? (byId.get(q.requesterUserId) || null) : null;
     for (const s of q.steps || []) {

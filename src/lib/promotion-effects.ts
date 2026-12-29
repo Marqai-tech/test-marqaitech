@@ -43,6 +43,8 @@ export type PromotionDetails = {
   ratingLabel?: string;
   /** Optional HR remarks on the rating (shown in the letter and My Approvals). */
   ratingRemarks?: string;
+  /** HRMS_BUG_299 — parameter ratings { parameters: [{ name, score }], average, overall, overridden? } (see promotion-rating.ts). */
+  ratings?: { parameters?: unknown; average?: number | null; overall?: number | null; overridden?: boolean } | null;
   comments?: string;
   rejectedBy?: string;
   proposedComponents?: CompensationComponent[] | null;

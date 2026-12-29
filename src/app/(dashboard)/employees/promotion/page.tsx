@@ -66,7 +66,7 @@ import { filterDesignationsForMove, isMoveEligibleEmployee, designationGradeName
 import { defaultComponentsFromCtc, formatInrCtc, type CompensationComponent } from '@/lib/employee-compensation';
 // feat(promotion rating) — the 1–5 rating scale shared with the appraisals
 // (labels, star glyphs, validation) — dependency-free, client-safe.
-import { RATING_LABELS, ratingStars, ratingLabel as ratingLabelOf, parseRating, type LatestRating } from '@/lib/promotion-rating';
+import { RATING_LABELS, ratingStars, ratingLabel as ratingLabelOf, parseRating, type LatestRating, DEFAULT_RATING_PARAMETERS, RATING_PARAMETER_LIMIT, RATING_PARAMETER_NAME_MAX, cleanRatingParameterName, ratingsAverage, overallFromAverage, type RatingParameter } from '@/lib/promotion-rating';
 import '../emp-styles.css';
 
 const ALLOWED_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
@@ -249,6 +249,31 @@ function StarReadout({ value }: { value: number }) {
   );
 }
 
+/** HRMS_BUG_299 — compact five-star picker for ONE rating parameter (1 → 5). */
+function StarRow({ value, onChange, label }: { value: number | null; onChange: (v: number) => void; label: string }) {
+  return (
+    <span className="pr-rt-stars" role="radiogroup" aria-label={label}>
+      {[1, 2, 3, 4, 5].map((n) => {
+        const filled = value !== null && n <= value;
+        return (
+          <button
+            key={n}
+            type="button"
+            role="radio"
+            aria-checked={value === n}
+            aria-label={`${n} — ${RATING_LABELS[n]}`}
+            title={`${n} — ${RATING_LABELS[n]}`}
+            className={`pr-rt-star${filled ? ' fill' : ''}`}
+            onClick={() => onChange(n)}
+          >
+            <Icon name="star" size={18} fill={filled ? 'currentColor' : 'none'} />
+          </button>
+        );
+      })}
+    </span>
+  );
+}
+
 export default function PromotionPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -302,6 +327,11 @@ export default function PromotionPage() {
   const [rating, setRating] = useState<number | null>(null);
   const [ratingRemarks, setRatingRemarks] = useState('');
   const [ratingError, setRatingError] = useState<string | null>(null);
+  // HRMS_BUG_299 — parameter ratings (editable list); the overall `rating` follows
+  // the average of the scores unless HR ticks the override and picks it.
+  const [ratings, setRatings] = useState<RatingParameter[]>(() => DEFAULT_RATING_PARAMETERS.map((name) => ({ name, score: null })));
+  const [overrideOverall, setOverrideOverall] = useState(false);
+  const [newParam, setNewParam] = useState('');
 
   // BUG_318 — revised CTC: direct ₹/year input OR hike % (each derives the
   // other). The component table is editable; when untouched it is re-prefilled
@@ -382,16 +412,22 @@ export default function PromotionPage() {
       setCompsDirty(false);
       setRoleChoice(null);
       setGradeChoice(null);
-      // feat(promotion rating) — the proposed rating defaults to the latest appraisal.
+      // feat(promotion rating) — the latest appraisal is shown read-only; HRMS_BUG_299:
+      // the parameters start unrated (one click pre-fills them from the appraisal)
+      // and the overall rating follows their average.
       const lr = (data.latestRating as LatestRating | null) || null;
       setLatestRating(lr);
-      setRating(lr ? parseRating(lr.value) : null);
+      setRatings(DEFAULT_RATING_PARAMETERS.map((name) => ({ name, score: null })));
+      setOverrideOverall(false);
+      setRating(null);
       setRatingRemarks('');
       setRatingError(null);
     } catch (err) {
       console.error('[Promotion] detail fetch failed:', err);
       setEmp(null);
       setLatestRating(null);
+      setRatings(DEFAULT_RATING_PARAMETERS.map((name) => ({ name, score: null })));
+      setOverrideOverall(false);
       setRating(null);
       setRatingRemarks('');
       setRatingError(null);
@@ -570,17 +606,51 @@ export default function PromotionPage() {
   const outOfBand = hikePct < 8 || hikePct > 25;
   const refNo = `MQ/HR/PRM/${new Date().getFullYear()}/${(emp?.code || '0000').replace(/\D/g, '').slice(-4) || '0000'}`;
 
+  // ─── HRMS_BUG_299 — Ratings panel helpers ───
+  const syncOverall = (next: RatingParameter[]) => { if (!overrideOverall) setRating(overallFromAverage(ratingsAverage(next))); };
+  const setRatingScore = (index: number, score: number) => {
+    const next = ratings.map((p, i) => (i === index ? { ...p, score } : p));
+    setRatings(next); syncOverall(next); setRatingError(null);
+  };
+  const removeRatingParameter = (index: number) => {
+    const next = ratings.filter((_, i) => i !== index);
+    setRatings(next); syncOverall(next);
+  };
+  const addRatingParameter = () => {
+    const name = cleanRatingParameterName(newParam);
+    if (!name) return;
+    if (ratings.some((p) => p.name.toLowerCase() === name.toLowerCase())) { setRatingError(`"${name}" is already in the ratings list`); return; }
+    if (ratings.length >= RATING_PARAMETER_LIMIT) { setRatingError(`At most ${RATING_PARAMETER_LIMIT} rating parameters are allowed`); return; }
+    setRatings([...ratings, { name, score: null }]); setNewParam(''); setRatingError(null);
+  };
+  const useLatestForAll = () => {
+    if (!latestRating) return;
+    const v = parseRating(latestRating.value);
+    const next = ratings.map((p) => ({ ...p, score: v }));
+    setRatings(next); setRating(v); setRatingError(null);
+  };
+  const toggleOverride = (on: boolean) => {
+    setOverrideOverall(on);
+    if (!on || rating === null) setRating(overallFromAverage(ratingsAverage(ratings)));
+  };
+  const unratedParameters = ratings.filter((p) => p.score === null).map((p) => p.name);
+  const ratingRequiredMessage = () => (unratedParameters.length
+    ? `Rate every parameter (1–5) — missing: ${unratedParameters.join(', ')}`
+    : 'Set the overall rating (1–5)');
+
   // ─── Submit paths ───
   const post = async (draft: boolean): Promise<string | null> => {
     if (!emp) { toast('Select an employee first', 'red'); return null; }
     if (!effectiveRole.trim()) { toast('Proposed designation is required', 'red'); return null; }
     if (!draft && !eff) { toast('Pick the effective date', 'red'); return null; }
     if (!draft && !just.trim()) { toast('Add a justification — it is shown to the approvers', 'red'); return null; }
-    // feat(promotion rating) — the 1–5 rating is required before the promotion
-    // is submitted (inline error below the stars, same as the justification check).
-    if (!draft && rating === null) {
-      setRatingError('Rate the performance (1–5) before submitting the promotion');
-      toast('Rate the performance (1–5) before submitting the promotion', 'red');
+    // feat(promotion rating) + HRMS_BUG_299 — every parameter must be rated (and so
+    // the overall rating set) before the promotion is submitted (inline error below
+    // the panel, same as the justification check); drafts may stay partial.
+    if (!draft && (unratedParameters.length > 0 || rating === null)) {
+      const msg = `${ratingRequiredMessage()} before submitting the promotion`;
+      setRatingError(msg);
+      toast(msg, 'red');
       return null;
     }
     setRatingError(null);
@@ -631,6 +701,8 @@ export default function PromotionPage() {
           rating: rating ?? undefined,
           ratingLabel: rating !== null ? RATING_LABELS[rating] : undefined,
           ratingRemarks,
+          // HRMS_BUG_299 — parameter ratings [{ name, score }]; `overall` only when HR overrides the average.
+          ratings: { parameters: ratings, ...(overrideOverall && rating !== null ? { overall: rating } : {}) },
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
@@ -680,6 +752,8 @@ export default function PromotionPage() {
           // feat(promotion rating) — keep the row (and so the letter) on the rating shown.
           rating: rating ?? undefined,
           ratingRemarks,
+          // HRMS_BUG_299 — the parameter list travels with the letter too.
+          ratings: { parameters: ratings, ...(overrideOverall && rating !== null ? { overall: rating } : {}) },
         }),
       });
       const data = (await res.json()) as Record<string, unknown>;
@@ -706,10 +780,12 @@ export default function PromotionPage() {
 
   const generate = () => {
     if (!just.trim()) { toast('Add a justification before generating the letter', 'red'); return; }
-    // feat(promotion rating) — the letter carries the rating, so it must be set first.
-    if (rating === null) {
-      setRatingError('Rate the performance (1–5) before generating the letter');
-      toast('Rate the performance (1–5) before generating the letter', 'red');
+    // feat(promotion rating) + HRMS_BUG_299 — the letter carries the parameter ratings
+    // and the overall rating, so every parameter must be rated first.
+    if (rating === null || unratedParameters.length > 0) {
+      const msg = `${ratingRequiredMessage()} before generating the letter`;
+      setRatingError(msg);
+      toast(msg, 'red');
       return;
     }
     setRatingError(null);
@@ -1143,19 +1219,46 @@ export default function PromotionPage() {
               <Field label="Justification" req span={3} hint="Shown to approvers; a short version is used in the letter">
                 <textarea className="inp" rows={3} value={just} placeholder="Key achievements, impact and why now…" onChange={(e) => setJust(e.target.value)} />
               </Field>
-              {/* feat(promotion rating) — the rating HR gives THIS promotion: five
-                  clickable stars (5 Outstanding … 1 Needs Improvement), defaulting
-                  to the latest appraisal, plus optional remarks. Required before the
-                  letter is generated or the promotion is submitted (inline error).
-                  A plain div.field (not <label>) so the label never adopts a star
-                  button as its control. */}
+              {/* HRMS_BUG_299 — Ratings panel: an editable list of parameters (default
+                  Behaviour, Attitude, Communication, Teamwork, Initiative, Quality of
+                  work), each scored 1–5; the average is shown and becomes the overall
+                  rating unless HR ticks the override and picks it. Every parameter must
+                  be rated before the letter is generated or the promotion is submitted
+                  (inline error). A plain div.field (not <label>) so the label never
+                  adopts a star button as its control. */}
               <div className="field" style={{ gridColumn: 'span 3' }}>
-                <span className="lbl">Rating for this promotion<em>*</em></span>
-                <div className="pr-rate">
-                  <StarPicker
-                    value={rating}
-                    onChange={(v) => { setRating(v); setRatingError(null); }}
-                  />
+                <span className="lbl">Ratings<em>*</em></span>
+                <div className="pr-ratings">
+                  <div className="pr-rt-head" aria-hidden="true"><span>Parameter</span><span>Score (1–5)</span><span>Rating</span><span /></div>
+                  {ratings.map((p, i) => (
+                    <div className="pr-rt-row" key={p.name}>
+                      <span className="pr-rt-name">{p.name}</span>
+                      <StarRow label={`Rate ${p.name}`} value={p.score} onChange={(v) => setRatingScore(i, v)} />
+                      <span className="pr-rt-val">{p.score === null ? <span className="muted xs">Not rated</span> : <>{ratingStars(p.score)} {RATING_LABELS[p.score]} ({p.score}/5)</>}</span>
+                      <Btn small variant="ghost" icon="x" aria-label={`Remove ${p.name} from the ratings`} title={`Remove ${p.name}`} onClick={() => removeRatingParameter(i)} />
+                    </div>
+                  ))}
+                  <div className="row g8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                    <Input placeholder="Add a parameter — e.g. Leadership" aria-label="New rating parameter" maxLength={RATING_PARAMETER_NAME_MAX} value={newParam} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewParam(e.target.value)} onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => { if (e.key === 'Enter') { e.preventDefault(); addRatingParameter(); } }} style={{ maxWidth: 300 }} />
+                    <Btn small icon="plus" onClick={addRatingParameter}>Add parameter</Btn>
+                    {latestRating && ratings.every((p) => p.score === null) && (
+                      <Btn small variant="ghost" icon="star" onClick={useLatestForAll} title="Pre-fill every parameter with the latest appraisal rating">Use latest appraisal ({ratingLine(latestRating.value)}) for all</Btn>
+                    )}
+                  </div>
+                  <div className="pr-rt-avg">
+                    <span>Average of the ratings: <b>{ratingsAverage(ratings) ?? '—'}</b></span>
+                    <span>Overall rating: <b>{rating !== null ? <>{ratingStars(rating)} {RATING_LABELS[rating]} ({rating}/5)</> : '—'}</b></span>
+                    <span className="muted xs">{overrideOverall ? 'set by HR (overrides the average)' : 'average of the parameters, rounded'}</span>
+                    <label className="chk" style={{ margin: 0 }}>
+                      <input type="checkbox" checked={overrideOverall} onChange={(e) => toggleOverride(e.target.checked)} />
+                      Override the overall rating
+                    </label>
+                    {overrideOverall && (
+                      <div style={{ flexBasis: '100%' }}>
+                        <StarPicker value={rating} onChange={(v) => { setRating(v); setRatingError(null); }} />
+                      </div>
+                    )}
+                  </div>
                   <textarea
                     className="inp"
                     rows={3}
@@ -1166,11 +1269,9 @@ export default function PromotionPage() {
                   />
                 </div>
                 <span className="hint">
-                  {rating !== null
-                    ? `Selected: ${ratingStars(rating)} ${RATING_LABELS[rating]} (${rating}/5)${latestRating && rating === latestRating.value ? ' — same as the latest appraisal' : ''}`
-                    : latestRating
-                      ? `Pick a rating — the latest appraisal (${ratingLine(latestRating.value)}) is pre-selected; change it if this promotion is based on a different assessment`
-                      : 'Required before the letter is generated or the promotion is submitted'}
+                  {ratings.some((p) => p.score === null)
+                    ? `Rate every parameter (1–5) before the letter is generated or the promotion is submitted — missing: ${ratings.filter((p) => p.score === null).map((p) => p.name).join(', ')}`
+                    : `Overall rating ${rating !== null ? `${ratingStars(rating)} ${RATING_LABELS[rating]} (${rating}/5)` : ''} = ${overrideOverall ? 'set by HR' : `the average (${ratingsAverage(ratings)}) of the parameter ratings rounded to the nearest point`}${latestRating && rating === latestRating.value ? ' — same as the latest appraisal' : ''}`}
                 </span>
                 {ratingError && <div className="xs" style={{ color: '#b91c1c' }} role="alert">{ratingError}</div>}
               </div>
@@ -1218,7 +1319,14 @@ export default function PromotionPage() {
                   <dt>Hike</dt><dd>{hikePct}% · {inr(newCtc)}</dd>
                   <dt>Reports to</dt><dd>{fMgr || '—'}</dd>
                   {/* feat(promotion rating) — the chosen rating next to the justification. */}
-                  <dt>Rating</dt><dd style={{ whiteSpace: 'nowrap' }}>{rating !== null ? <>{ratingStars(rating)} {RATING_LABELS[rating]} <span className="muted xs">({rating}/5)</span></> : '—'}</dd>
+                  <dt>Rating</dt><dd style={{ whiteSpace: 'nowrap' }}>{rating !== null ? <>{ratingStars(rating)} {RATING_LABELS[rating]} <span className="muted xs">({rating}/5){overrideOverall ? ' · set by HR' : ratingsAverage(ratings) !== null ? ` · avg ${ratingsAverage(ratings)}` : ''}</span></> : '—'}</dd>
+                  {/* HRMS_BUG_299 — the parameter ratings under the overall rating */}
+                  {ratings.some((p) => p.score !== null) && (
+                    <>
+                      <dt>Ratings</dt>
+                      <dd style={{ whiteSpace: 'normal' }}>{ratings.map((p) => `${p.name}: ${p.score === null ? '—' : `${p.score}/5`}`).join(' · ')}</dd>
+                    </>
+                  )}
                   <dt>Justification</dt><dd title={just} style={{ fontWeight: 500, whiteSpace: 'normal' }}>{just.trim() ? (just.trim().length > 90 ? `${just.trim().slice(0, 88)}…` : just.trim()) : '—'}</dd>
                 </dl>
               </div>
@@ -1387,7 +1495,15 @@ export default function PromotionPage() {
                   {just && <p>{just}</p>}
                   {/* feat(promotion rating) — "Performance rating: ★★★★☆ Excellent" + remarks. */}
                   {opts.rating && rating !== null && (
-                    <p><strong>Performance rating:</strong> {ratingStars(rating)} {RATING_LABELS[rating]} ({rating}/5)</p>
+                    <p><strong>Performance rating:</strong> {ratingStars(rating)} {RATING_LABELS[rating]} ({rating}/5){overrideOverall ? ' · set by HR' : ratingsAverage(ratings) !== null ? ` · average ${ratingsAverage(ratings)}` : ''}</p>
+                  )}
+                  {/* HRMS_BUG_299 — parameter list under the Performance rating line (same as the letter) */}
+                  {opts.rating && ratings.some((p) => p.score !== null) && (
+                    <div style={{ margin: '-4px 0 8px 0' }}>
+                      {ratings.map((p) => (
+                        <p key={p.name} style={{ margin: '2px 0 0 12px', fontSize: 12 }}>{p.name}: {p.score === null ? 'Not rated' : `${ratingStars(p.score)} ${RATING_LABELS[p.score]} (${p.score}/5)`}</p>
+                      ))}
+                    </div>
                   )}
                   {opts.rating && rating !== null && ratingRemarks.trim() && (
                     <p><strong>Rating remarks:</strong> {ratingRemarks.trim()}</p>
@@ -1469,6 +1585,22 @@ export default function PromotionPage() {
         .pr-star.sel { border-color: #f59e0b; background: #fffbeb; box-shadow: 0 0 0 3px #f59e0b22; }
         .pr-star.sel span { color: #92400e; font-weight: 600; }
         .pr-star:focus-visible { outline: 2px solid var(--g2); outline-offset: 2px; }
+        /* HRMS_BUG_299 — Ratings panel: parameter rows with compact star pickers */
+        .pr-ratings { display: flex; flex-direction: column; gap: 8px; }
+        .pr-rt-head, .pr-rt-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 190px 34px; gap: 10px; align-items: center; }
+        .pr-rt-head { font-size: 11px; color: var(--mu); text-transform: uppercase; letter-spacing: .04em; padding: 0 0 2px; }
+        .pr-rt-row { padding: 5px 0; border-bottom: 1px dashed var(--bd2); }
+        .pr-rt-name { font-weight: 600; font-size: 13px; }
+        .pr-rt-stars { display: inline-flex; gap: 2px; }
+        .pr-rt-star { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: #cbd5d1; cursor: pointer; border-radius: 6px; }
+        .pr-rt-star svg { color: #cbd5d1; }
+        .pr-rt-star.fill svg { color: #f59e0b; }
+        .pr-rt-star:hover { background: #fffbeb; }
+        .pr-rt-star:focus-visible { outline: 2px solid var(--g2); outline-offset: 1px; }
+        .pr-rt-val { font-size: 12px; color: var(--tx); white-space: nowrap; }
+        .pr-rt-avg { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding: 10px 12px; background: #f8fafc; border: 1px solid var(--bd2); border-radius: 8px; font-size: 13px; }
+        .pr-rt-avg b { color: var(--tx); }
+        @media (max-width: 720px) { .pr-rt-head { display: none; } .pr-rt-row { grid-template-columns: minmax(0, 1fr) auto 34px; } .pr-rt-val { grid-column: 1 / -1; } }
         /* letter */
         .lt-wrap { display: grid; grid-template-columns: 220px 1fr; gap: 18px; margin: -18px; }
         .lt-side { padding: 18px; border-right: 1px solid var(--bd2); }
