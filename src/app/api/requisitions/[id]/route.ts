@@ -292,8 +292,10 @@ export async function GET(
     try {
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
+      // BUG-REC-008: cost centre must exist before the SELECT below reads it
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
       const extraRows = await db.$queryRawUnsafe(
-        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
         id,
       ) as any[];
       if (extraRows[0]) Object.assign(requisition as any, extraRows[0]);
@@ -497,7 +499,8 @@ export async function PATCH(
     const { action, comments, departmentId, designationId, positionType, numberOfOpenings,
             employmentType, skillsRequired, experienceRequired, qualification,
             salaryBudget, priority, expectedJoiningDate, reason, interviewPlan,
-            grade, shiftTimings, branchId, shiftId, hiringManagerId } = body;
+            grade, shiftTimings, branchId, shiftId, hiringManagerId,
+            costCentre } = body;
     // 2026-12: Finance return-for-correction payload — the tier approver may
     // attach the budget fields they want changed along with the return.
     const returnFieldsInput = (body.returnFields && typeof body.returnFields === 'object') ? body.returnFields : null;
@@ -575,6 +578,8 @@ export async function PATCH(
     if (salaryBudget !== undefined) updateData.salaryBudget = salaryBudget || null;
     if (grade !== undefined) updateData.grade = grade || null;
     if (shiftTimings !== undefined) updateData.shiftTimings = shiftTimings || null;
+    // BUG-REC-008: cost centre is part of the financial picture Finance reviews
+    if (costCentre !== undefined) updateData.costCentre = costCentre || null;
     // 2026-11 redesign: company-module sourced Location (branch) and Shift.
     // shiftId is a runtime-added column (not in the Prisma schema) — the raw
     // SQL fallback below handles it; branchId IS in the schema.
@@ -679,6 +684,14 @@ export async function PATCH(
             `r."departmentId" = $2`,
             `r."approvalStatus" = ANY($3::text[])`,
             `(r."status" IS NULL OR r."status" NOT IN ('filled','closed','cancelled'))`,
+            // BUG-REC-007 close-out: a requisition whose LINKED job posting was
+            // already filled/closed is a consumed opening — never blocks a
+            // resubmission (covers legacy rows whose status was never synced).
+            `NOT EXISTS (
+              SELECT 1 FROM "JobPosting" jp
+               WHERE jp."requisitionId" = r."id"
+                 AND jp."status" IN ('filled','closed','cancelled')
+            )`,
           ];
           const dupParams: unknown[] = [id, (existing as any).departmentId, ['pending', 'hr_approved', 'tier_2_approved', 'tier_3_approved', 'tier_4_approved', 'tier_5_approved', 'tier_6_approved', 'tier_7_approved', 'tier_8_approved', 'tier_9_approved', 'budget_approved']];
           if ((existing as any).designationId) {
@@ -917,6 +930,8 @@ export async function PATCH(
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
+      // BUG-REC-008: cost centre persistence on edit
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
     } catch { /* already exists */ }
     const requisition = await db.requisition.update({
       where: { id },

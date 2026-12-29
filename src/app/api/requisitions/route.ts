@@ -130,13 +130,15 @@ export async function GET(request: Request) {
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
+      // BUG-REC-008: cost centre read-back for list + detail views
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
       const reqIds = (requisitions as any[]).map((r) => r.id).filter(Boolean);
       if (reqIds.length > 0) {
         const ptRows = await db.$queryRawUnsafe(
-          `SELECT "id", "positionTitle", "grade", "shiftTimings", "reason", "shiftId" FROM "Requisition" WHERE "id" IN (${reqIds.map((_, i) => `$${i + 1}`).join(',')})`,
+          `SELECT "id", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre" FROM "Requisition" WHERE "id" IN (${reqIds.map((_, i) => `$${i + 1}`).join(',')})`,
           ...reqIds,
         ) as any[];
-        const ptMap = new Map<string, { positionTitle: string | null; grade: string | null; shiftTimings: string | null; reason: string | null; shiftId: string | null }>(ptRows.map((row: any) => [row.id, { positionTitle: row.positionTitle ?? null, grade: row.grade ?? null, shiftTimings: row.shiftTimings ?? null, reason: row.reason ?? null, shiftId: row.shiftId ?? null }]));
+        const ptMap = new Map<string, { positionTitle: string | null; grade: string | null; shiftTimings: string | null; reason: string | null; shiftId: string | null; costCentre: string | null }>(ptRows.map((row: any) => [row.id, { positionTitle: row.positionTitle ?? null, grade: row.grade ?? null, shiftTimings: row.shiftTimings ?? null, reason: row.reason ?? null, shiftId: row.shiftId ?? null, costCentre: row.costCentre ?? null }]));
         for (const r of requisitions as any[]) {
           const extra = ptMap.get(r.id);
           if (extra) {
@@ -145,6 +147,7 @@ export async function GET(request: Request) {
             r.shiftTimings = extra.shiftTimings;
             r.reason = extra.reason;
             r.shiftId = extra.shiftId;
+            r.costCentre = extra.costCentre; // BUG-REC-008
           }
         }
         // Location → Branch master object (id / name / city) for the rows that have one.
@@ -378,6 +381,7 @@ export async function POST(request: Request) {
       shiftTimings, // company-module linked: shift name + timings from Company → Shifts
       shiftId, // 2026-11 redesign: Shift master id from Company → Shifts
       hiringManagerId, // 2026-12: raised ON BEHALF of this manager (Hiring-manager dropdown)
+      costCentre, // BUG-REC-008: finance reviews the cost centre alongside the budget
     } = body;
     // E2E fix: salaryBudget column is TEXT — clients sending a JS number caused
     // a Prisma "Invalid value" 500. Coerce numbers to string; empty → null.
@@ -587,6 +591,11 @@ export async function POST(request: Request) {
           `SELECT r."requisitionId", r."approvalStatus", r."status" FROM "Requisition" r
             WHERE ${dupConditions.join(' AND ')}
               AND (r."status" IS NULL OR r."status" NOT IN ('filled','closed','cancelled'))
+              AND NOT EXISTS (
+                SELECT 1 FROM "JobPosting" jp
+                 WHERE jp."requisitionId" = r."id"
+                   AND jp."status" IN ('filled','closed','cancelled')
+              )
             ORDER BY r."createdAt" DESC LIMIT 1`,
           ...dupParams,
         ) as any[];
@@ -611,6 +620,8 @@ export async function POST(request: Request) {
       // Company-module linked fields (grade / shift timings) — same additive pattern
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "grade" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
+      // BUG-REC-008: cost centre is part of the financial picture Finance reviews
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
       // 2026-11 redesign: hiring reason + Shift master link
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
@@ -672,6 +683,7 @@ export async function POST(request: Request) {
         shiftTimings: shiftTimings || null,
         reason: reason || null,
         shiftId: shiftId || null,
+        costCentre: costCentre || null, // BUG-REC-008
         interviewPlan: normalizedInterviewPlan,
       } as any, // cast to any to allow optional fields not in the Prisma schema yet
       include: {
@@ -686,14 +698,14 @@ export async function POST(request: Request) {
         `INSERT INTO "Requisition" ("id", "requisitionId", "companyId", "branchId", "departmentId", "designationId",
           "hiringManagerId", "positionType", "replacementEmployeeId", "numberOfOpenings", "employmentType",
           "skillsRequired", "experienceRequired", "qualification", "salaryBudget", "projectId", "clientId",
-          "priority", "expectedJoiningDate", "approvalStatus", "status", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "interviewPlan", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, NOW(), NOW())`,
+          "priority", "expectedJoiningDate", "approvalStatus", "status", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "interviewPlan", "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, NOW(), NOW())`,
         id, requisitionId, resolvedCompanyId, branchId || null, resolvedDepartmentId, resolvedDesignationId || null,
         resolvedHiringManagerId, positionType || 'new', replacementEmployeeId || null, numberOfOpenings ?? 1, employmentType || 'full-time',
         skillsRequired || null, experienceRequired || null, qualification || null, salaryBudget || null,
         projectId || null, clientId || null, priority || 'medium',
         expectedJoiningDate ? new Date(expectedJoiningDate) : null,
-        approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, normalizedInterviewPlan
+        approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, costCentre || null, normalizedInterviewPlan
       );
       return { id, requisitionId, ...body, positionTitle, department: { name: departmentId }, designation: { title: positionTitle || designationId || '' } };
     });

@@ -359,6 +359,29 @@ export async function PUT(req: NextRequest) {
       },
     }).catch(() => null);
 
+    // BUG-REC-007 close-out (2026-12-29): when the job posting created from a
+    // requisition is FILLED or CLOSED, the linked requisition must follow —
+    // otherwise the duplicate-active-requisition guard would block any new
+    // requisition for that position forever (the guard treats an active
+    // requisition row as a live opening). Syncing the status marks the
+    // opening consumed, so the position becomes eligible for a new request
+    // per company policy ("closed / filled / cancelled → allow replacement").
+    // Only fully-approved requisitions (budget_approved) are synced — never
+    // touch rows that are still inside the approval flow.
+    if ((updateData.status === 'filled' || updateData.status === 'closed') && existing.requisitionId) {
+      try {
+        await db.$executeRawUnsafe(
+          `UPDATE "Requisition"
+             SET "status" = $1, "updatedAt" = NOW()
+             WHERE "id" = $2 AND "approvalStatus" = 'budget_approved'`,
+          updateData.status === 'filled' ? 'filled' : 'closed',
+          existing.requisitionId,
+        );
+      } catch (syncErr) {
+        console.warn('[Jobs PATCH] requisition status sync skipped:', (syncErr as Error).message);
+      }
+    }
+
     return NextResponse.json(jobPosting);
   } catch (error) {
     console.error('Jobs PUT error:', error);

@@ -25,6 +25,7 @@ function getAuthHeaders() {
 interface Requisition {
   id: string; requisitionId: string; positionType: string; numberOfOpenings: number; employmentType: string; priority: string; approvalStatus: string; status: string;
   skillsRequired: string | null; experienceRequired: string | null; qualification: string | null; salaryBudget: string | null;
+  costCentre?: string | null; // BUG-REC-008: financial field Finance reviews
   expectedJoiningDate: string | null; interviewPlan?: string | null; companyId?: string; hiringManagerId?: string; positionTitle?: string;
   grade?: string | null; reason?: string | null; createdAt?: string;
   // BUG-REC-006: resolved server-side — the display name of the employee who
@@ -76,7 +77,7 @@ const QUALIFICATION_OPTIONS = [
 
 const initialForm = {
   departmentId: '', designationId: '', positionTitle: '', positionType: 'new', numberOfOpenings: 1, employmentType: 'full-time',
-  skillsRequired: '', experienceRequired: '', qualification: '', salaryBudget: '', priority: 'medium', expectedJoiningDate: '', reason: '',
+  skillsRequired: '', experienceRequired: '', qualification: '', salaryBudget: '', costCentre: '', priority: 'medium', expectedJoiningDate: '', reason: '',
   hiringManagerId: '',
   branchId: '', grade: '', shiftId: '',
   interviewPlan: JSON.stringify([{ sequence: 1, name: 'Technical Round 1', type: 'technical' }, { sequence: 2, name: 'HR Round', type: 'hr' }], null, 2),
@@ -532,6 +533,7 @@ function RequisitionsInner() {
       experienceRequired: (item.experienceRequired || '').replace(/\s*years?\.?\s*$/i, '').trim(),
       qualification: item.qualification || '',
       salaryBudget: item.salaryBudget || '',
+      costCentre: (item as any).costCentre || '', // BUG-REC-008
       priority: item.priority || 'medium',
       expectedJoiningDate: item.expectedJoiningDate ? new Date(item.expectedJoiningDate).toISOString().split('T')[0] : '',
       reason: item.reason || '',
@@ -1191,7 +1193,7 @@ function RequisitionsInner() {
                 <div className="rq-hint2">Allow ~45–60 days for notice periods + interviews.</div>
               </div>
             </div>
-            <div className="rq-r2" style={{ marginTop: 12 }}>
+            <div className="rq-r3" style={{ marginTop: 12 }}>
               <div className="rq-f"><label>Hiring manager <span className="req">*</span></label>
                 <select value={form.hiringManagerId} onChange={(e) => setForm({ ...form, hiringManagerId: e.target.value })} className="rq-inp">
                   <option value="">Select hiring manager…</option>
@@ -1202,6 +1204,11 @@ function RequisitionsInner() {
                   ))}
                 </select>
                 <div className="rq-hint2">The requisition is raised for this manager — every department head is listed; approvers follow the configured chain.</div>
+              </div>
+              <div className="rq-f"><label>Cost centre</label>
+                {/* BUG-REC-008: the cost centre is part of the financial picture Finance reviews — capture it on the requisition and show it in the approval views */}
+                <input value={form.costCentre} onChange={(e) => setForm({ ...form, costCentre: e.target.value })} placeholder="e.g. CC-2400 — Engineering" className="rq-inp" />
+                <div className="rq-hint2">Budget owner code for this hire — Finance validates the spend against it.</div>
               </div>
               <div className="rq-f"><label>Justification (optional)</label>
                 <input value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Why this hire, in one line" className="rq-inp" />
@@ -1565,6 +1572,7 @@ function RequisitionsInner() {
           <div className="rq-dmeta">
             <div className="rq-dm"><div className="l">Priority</div><div className="v" style={{ textTransform: 'capitalize' }}>{r.priority}</div></div>
             <div className="rq-dm"><div className="l">Budget</div><div className="v">{r.salaryBudget || 'Not specified'}</div></div>
+            <div className="rq-dm"><div className="l">Cost centre</div><div className="v">{(r as any).costCentre || '—'}</div></div>
             <div className="rq-dm"><div className="l">Grade</div><div className="v">{r.grade || '—'}</div></div>
             <div className="rq-dm"><div className="l">Tentative joining date</div><div className="v">{r.expectedJoiningDate ? new Date(r.expectedJoiningDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'}</div></div>
             <div className="rq-dm"><div className="l">Location</div><div className="v">{r.branch ? `${r.branch.name}${r.branch.city ? ` — ${r.branch.city}` : ''}` : '—'}</div></div>
