@@ -20,6 +20,7 @@ export const dynamic = 'force-dynamic';
 
 const CATEGORY = 'genspark-onboarding';
 const KEY = 'approvalWorkflow';
+const KEY_MODULE = 'moduleSettings';
 
 const ALLOWED_APPROVER_TYPES = [
   'reporting_manager', 'department_head', 'hr_admin', 'tenant_admin', 'finance', 'specific_user',
@@ -89,6 +90,26 @@ async function readSetting(db: any, tenantId: string, companyId: string | null) 
   }
 }
 
+/* The module's own Settings-tab configuration (general timeline, workflow
+   stages, notification rules, payroll rules, BGV, training, portal toggles,
+   master data) — stored as one JSON Setting row so every HR user and every
+   device sees the same configuration (was browser-local only). */
+async function readModuleSettings(db: any, tenantId: string, companyId: string | null) {
+  const row = await db.setting
+    .findFirst({
+      where: { tenantId, category: CATEGORY, key: KEY_MODULE, companyId: companyId ?? null },
+      select: { value: true, updatedAt: true },
+    })
+    .catch(() => null);
+  if (!row) return { source: 'default', settings: null, updatedAt: null };
+  try {
+    const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+    return { source: 'saved', settings: parsed?.settings ?? parsed, updatedAt: row.updatedAt };
+  } catch {
+    return { source: 'default', settings: null, updatedAt: null };
+  }
+}
+
 export async function GET(req: NextRequest) {
   try {
     const db = await getDb(req);
@@ -98,11 +119,12 @@ export async function GET(req: NextRequest) {
     if (!decoded?.userId) return goErr('Invalid or expired token', 401);
     await withSchemaSync(() => Promise.resolve());
     const tenantId = await resolveTenantId(db, req, decoded);
-    if (!tenantId) return NextResponse.json({ approvalWorkflow: { tiers: DEFAULT_TIERS, source: 'default' } }, { headers: GO_CORS });
+    if (!tenantId) return NextResponse.json({ approvalWorkflow: { tiers: DEFAULT_TIERS, source: 'default' }, moduleSettings: { source: 'default', settings: null } }, { headers: GO_CORS });
     const { searchParams } = new URL(req.url);
     const companyId = searchParams.get('companyId') || null;
     const wf = await readSetting(db, tenantId, companyId);
-    return NextResponse.json({ approvalWorkflow: wf }, { headers: GO_CORS });
+    const mod = await readModuleSettings(db, tenantId, companyId);
+    return NextResponse.json({ approvalWorkflow: wf, moduleSettings: mod }, { headers: GO_CORS });
   } catch (error) {
     console.error('[genspark-onboarding/settings] GET error:', error);
     return goErr('Failed to load approval workflow', 500);
@@ -126,6 +148,39 @@ export async function PUT(req: NextRequest) {
     if (!tenantId) return goErr('Tenant could not be resolved', 400);
 
     const body = await req.json().catch(() => null);
+
+    /* ── Module settings save (Settings tab → Save Settings) ──
+       { moduleSettings: { general, workflow, notif, payroll, bgv, training, portal, masters, roles } }
+       — stored under key 'moduleSettings'. No tier normalization here. */
+    if (body?.moduleSettings && typeof body.moduleSettings === 'object' && !body?.tiers) {
+      const { searchParams } = new URL(req.url);
+      const companyId = searchParams.get('companyId') || null;
+      const serialized = JSON.stringify({ settings: body.moduleSettings });
+      const existing = await db.setting
+        .findFirst({ where: { tenantId, category: CATEGORY, key: KEY_MODULE, companyId } })
+        .catch(() => null);
+      if (existing) {
+        await db.setting.update({ where: { id: existing.id }, data: { value: serialized, dataType: 'json', version: { increment: 1 } } });
+      } else {
+        await db.setting.create({
+          data: {
+            tenantId, companyId, category: CATEGORY, key: KEY_MODULE,
+            value: serialized, dataType: 'json', description: 'Onboarding module settings (timeline, workflow, notifications, rules, masters)',
+          },
+        });
+      }
+      await db.auditLog.create({
+        data: {
+          userId: decoded.userId,
+          action: 'UPDATE_ONBOARDING_MODULE_SETTINGS',
+          module: 'onboarding',
+          details: 'Onboarding module settings saved from the Settings tab',
+        },
+      }).catch(() => null);
+      const mod = await readModuleSettings(db, tenantId, companyId);
+      return NextResponse.json({ moduleSettings: mod }, { headers: GO_CORS });
+    }
+
     const norm = normalizeTiers(body?.tiers);
     if (!norm.ok) return goErr(norm.error, 400);
 

@@ -562,6 +562,186 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
       return Response.json({ ok: true, persisted: Number(upd) > 0 }, { headers: GO_CORS });
     }
 
+    /* ── 8b. FOLLOW-UP REVIEW: SCHEDULE ────────────────────────────────
+       Persists an HR-scheduled 30/60/90-day follow-up review as the SAME
+       OnboardingTask row the state endpoint hydrates reviews from
+       (task title "<N>-day review", category follow_up). The meeting
+       details (date/time/mode/platform/link/notes) ride in the notes
+       JSONB so the Reviews tab restores them after reload. Reuses the
+       open review task when one already exists (idempotent re-schedule). */
+    if (action === 'schedule-review') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const revType = Number(body.type || 0);
+      if (![30, 60, 90].includes(revType)) return goErr('type must be 30, 60 or 90');
+      const dueDate = String(body.dueDate || body.meeting?.date || '');
+      if (!dueDate || isNaN(new Date(dueDate).getTime())) return goErr('A valid dueDate is required');
+      const meeting = body.meeting && typeof body.meeting === 'object' ? body.meeting : {};
+      const notes = JSON.stringify({ kind: 'review', type: revType, meeting, scheduledBy: who, scheduledAt: new Date().toISOString() });
+      const existing = (await db.$queryRawUnsafe(
+        `SELECT "id" FROM "OnboardingTask"
+          WHERE "employeeId" = $1 AND "category" = 'follow_up' AND LOWER("task") LIKE $2
+            AND "status" NOT IN ('completed','waived','skipped')
+          ORDER BY "dueDate" ASC NULLS LAST LIMIT 1`,
+        emp.id, `${revType}-day%`,
+      ).catch(() => [])) as Array<{ id: string }>;
+      let taskId: string;
+      if (existing[0]?.id) {
+        await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask" SET "dueDate" = $2, "notes" = $3, "updatedAt" = NOW() WHERE "id" = $1`,
+          existing[0].id, new Date(dueDate), notes,
+        ).catch(() => 0);
+        taskId = existing[0].id;
+      } else {
+        const t = await db.onboardingTask.create({
+          data: {
+            employeeId: emp.id,
+            task: `${revType}-day review`,
+            category: 'follow_up',
+            status: 'pending',
+            dueDate: new Date(dueDate),
+            assignedBy: who,
+            notes,
+            ownerRole: 'manager',
+          },
+        });
+        taskId = t.id;
+      }
+      await notifyUser(
+        emp.userId,
+        `${revType}-day review scheduled`,
+        `Your ${revType}-day review meeting is scheduled for ${dueDate}${meeting.time ? ` at ${String(meeting.time)}` : ''} with ${emp.manager || 'your reporting manager'}.`,
+        '/candidate-portal/onboarding?tab=reviews',
+      );
+      await notifyUser(
+        emp.managerUserId,
+        `${revType}-day review scheduled — ${emp.name}`,
+        `Review ${emp.name} (${emp.title || emp.dept || 'joiner'}) on ${dueDate}${meeting.time ? ` at ${String(meeting.time)}` : ''}.`,
+        '/genspark-onboarding?tab=reviews',
+      );
+      await audit('ONBOARDING_REVIEW_SCHEDULED', { employeeId: emp.employeeId, name: emp.name, type: revType, due: dueDate, taskId });
+      return Response.json({ ok: true, taskId }, { headers: GO_CORS });
+    }
+
+    /* ── 8c. FOLLOW-UP REVIEW: SUBMIT (manager/HR completes the review) ──
+       Marks the "<N>-day review" OnboardingTask completed and stores the
+       outcome, ratings, comments and follow-up actions in the notes JSONB,
+       so the Reviews tab shows the REAL submitted content after reload
+       (previously everything except a hardcoded "On Track" was lost). */
+    if (action === 'submit-review') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const revType = Number(body.type || 0);
+      if (![30, 60, 90].includes(revType)) return goErr('type must be 30, 60 or 90');
+      const rows = (await db.$queryRawUnsafe(
+        `SELECT "id", "notes" FROM "OnboardingTask"
+          WHERE "employeeId" = $1 AND "category" = 'follow_up' AND LOWER("task") LIKE $2
+          ORDER BY ("status" = 'completed') ASC, "dueDate" DESC NULLS LAST LIMIT 1`,
+        emp.id, `${revType}-day%`,
+      ).catch(() => [])) as Array<{ id: string; notes: string | null }>;
+      let prevMeeting: unknown = null;
+      const oldNotes = rows[0]?.notes ? (typeof rows[0].notes === 'string' ? JSON.parse(rows[0].notes) : rows[0].notes) : null;
+      if (oldNotes && typeof oldNotes === 'object' && (oldNotes as Record<string, unknown>).meeting) prevMeeting = (oldNotes as Record<string, unknown>).meeting;
+      const merged = {
+        kind: 'review',
+        type: revType,
+        meeting: prevMeeting,
+        outcome: String(body.outcome || 'On Track'),
+        ratings: body.ratings && typeof body.ratings === 'object' ? body.ratings : null,
+        comments: String(body.comments || ''),
+        actions: String(body.actions || ''),
+        employeeNote: String(body.emp || ''),
+        submittedBy: who,
+        submittedAt: new Date().toISOString(),
+      };
+      let taskId = rows[0]?.id;
+      if (!taskId) {
+        const t = await db.onboardingTask.create({
+          data: {
+            employeeId: emp.id,
+            task: `${revType}-day review`,
+            category: 'follow_up',
+            status: 'completed',
+            dueDate: new Date(Date.now() - revType * 86400000),
+            assignedBy: who,
+            notes: JSON.stringify(merged),
+            ownerRole: 'manager',
+          },
+        });
+        taskId = t.id;
+      } else {
+        await db.$executeRawUnsafe(
+          `UPDATE "OnboardingTask" SET
+             "status" = 'completed',
+             "completedDate" = COALESCE("completedDate", NOW()),
+             "notes" = $2,
+             "updatedAt" = NOW()
+           WHERE "id" = $1`,
+          taskId, JSON.stringify(merged),
+        ).catch(() => 0);
+      }
+      await notifyUser(
+        emp.managerUserId,
+        `${revType}-day review submitted — ${emp.name}`,
+        `The ${revType}-day review for ${emp.name} was submitted with outcome "${merged.outcome}".`,
+        '/genspark-onboarding?tab=reviews',
+      );
+      await audit('ONBOARDING_REVIEW_SUBMITTED', { employeeId: emp.employeeId, name: emp.name, type: revType, outcome: merged.outcome, taskId });
+      return Response.json({ ok: true, taskId }, { headers: GO_CORS });
+    }
+
+    /* ── 8d. FOLLOW-UP REVIEW: RESCHEDULE ──────────────────────────────
+       Moves the review meeting: updates the task dueDate and the meeting
+       block inside the notes JSONB (keeps outcome data if the review was
+       already completed). */
+    if (action === 'reschedule-review') {
+      const emp = await loadEmp();
+      if (!emp) return goErr('Employee not found', 404);
+      const revType = Number(body.type || 0);
+      if (![30, 60, 90].includes(revType)) return goErr('type must be 30, 60 or 90');
+      const date = String(body.date || '');
+      if (!date || isNaN(new Date(date).getTime())) return goErr('A valid date is required');
+      const meeting = body.meeting && typeof body.meeting === 'object' ? body.meeting : null;
+      const rows = (await db.$queryRawUnsafe(
+        `SELECT "id", "notes" FROM "OnboardingTask"
+          WHERE "employeeId" = $1 AND "category" = 'follow_up' AND LOWER("task") LIKE $2
+          ORDER BY ("status" = 'completed') ASC, "dueDate" DESC NULLS LAST LIMIT 1`,
+        emp.id, `${revType}-day%`,
+      ).catch(() => [])) as Array<{ id: string; notes: string | null }>;
+      if (!rows[0]?.id) return goErr(`No ${revType}-day review task found for this employee`, 404);
+      const oldNotes = rows[0].notes ? (typeof rows[0].notes === 'string' ? JSON.parse(rows[0].notes) : rows[0].notes) : null;
+      const merged = {
+        kind: 'review',
+        type: revType,
+        meeting: meeting || (oldNotes && typeof oldNotes === 'object' ? (oldNotes as Record<string, unknown>).meeting : null),
+        outcome: oldNotes && typeof oldNotes === 'object' ? (oldNotes as Record<string, unknown>).outcome ?? '' : '',
+        ratings: oldNotes && typeof oldNotes === 'object' ? (oldNotes as Record<string, unknown>).ratings ?? null : null,
+        comments: oldNotes && typeof oldNotes === 'object' ? (oldNotes as Record<string, unknown>).comments ?? '' : '',
+        actions: oldNotes && typeof oldNotes === 'object' ? (oldNotes as Record<string, unknown>).actions ?? '' : '',
+        rescheduledBy: who,
+        rescheduledAt: new Date().toISOString(),
+      };
+      await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask" SET "dueDate" = $2, "notes" = $3, "updatedAt" = NOW()
+          WHERE "id" = $1`,
+        rows[0].id, new Date(date), JSON.stringify(merged),
+      ).catch(() => 0);
+      await notifyUser(
+        emp.userId,
+        `${revType}-day review rescheduled`,
+        `Your ${revType}-day review meeting moved to ${date}${meeting?.time ? ` at ${String(meeting.time)}` : ''}.`,
+        '/candidate-portal/onboarding?tab=reviews',
+      );
+      await notifyUser(
+        emp.managerUserId,
+        `${revType}-day review rescheduled — ${emp.name}`,
+        `Review ${emp.name} now on ${date}${meeting?.time ? ` at ${String(meeting.time)}` : ''}.`,
+        '/genspark-onboarding?tab=reviews',
+      );
+      await audit('ONBOARDING_REVIEW_RESCHEDULED', { employeeId: emp.employeeId, name: emp.name, type: revType, due: date, taskId: rows[0].id });
+      return Response.json({ ok: true, taskId: rows[0].id }, { headers: GO_CORS });
+    }
+
     /* ── 9. HR COMPLETION REVIEW SUBMIT ──────────────────────────────
        The joiner / HR flow "Submit for HR completion review" — flips the
        onboarding to hr_review so the Approvals tab tracks it on any device. */

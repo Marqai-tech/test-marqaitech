@@ -189,12 +189,12 @@ export async function GET(request: NextRequest) {
       id: string; employeeId: string; task: string; category: string; status: string;
       dueDate: string | Date | null; completedDate: string | Date | null;
       ownerRole: string | null; priority: string; assignedBy: string | null; doj: string | Date;
-      comments: unknown | null;
+      comments: unknown | null; notes: string | null;
     };
     const taskRows = empIds.length
       ? (await db.$queryRawUnsafe(
           `SELECT t."id", t."employeeId", t."task", t."category", t."status", t."dueDate", t."completedDate",
-                  t."ownerRole", t."priority", t."assignedBy", e."dateOfJoining" AS doj, t."comments"
+                  t."ownerRole", t."priority", t."assignedBy", e."dateOfJoining" AS doj, t."comments", t."notes"
              FROM "OnboardingTask" t JOIN "Employee" e ON e."id" = t."employeeId"
             WHERE t."employeeId" = ANY($1::text[])`,
           empIds,
@@ -511,20 +511,48 @@ export async function GET(request: NextRequest) {
         };
       });
 
-      // reviews — 30/60/90 follow-up tasks (Upcoming Follow-ups)
-      const reviews = empTasks
-        .filter(t => ['r30', 'r60', 'r90'].includes(keyOf(t.task, t.category)))
-        .map(t => {
-          const k = keyOf(t.task, t.category);
+      // reviews — 30/60/90 follow-up tasks (Upcoming Follow-ups).
+      // The task's notes JSONB carries the REAL scheduled meeting details
+      // and the submitted outcome/ratings/comments (schedule-review /
+      // submit-review actions in list-actions persist them there).
+      // Dedupe by review type: a joiner can carry BOTH the template-generated
+      // "<N>-day follow-up review" task and an HR-scheduled "<N>-day review"
+      // task — prefer a COMPLETED one (real submitted content), else the one
+      // with review notes (meeting details), else the earliest.
+      const reviewRows = empTasks
+        .filter(t => ['r30', 'r60', 'r90'].includes(keyOf(t.task, t.category)));
+      const seenTypes = new Map<number, { t: TaskRow; k: string; done: boolean; hasNotes: boolean }>();
+      for (const t of reviewRows) {
+        const k = keyOf(t.task, t.category);
+        const type = Number(k.slice(1));
+        let notes: Record<string, unknown> = {};
+        try { notes = t.notes ? (typeof t.notes === 'string' ? JSON.parse(t.notes) : t.notes) : {}; } catch { /* legacy plain-text notes */ }
+        const done = t.status === 'completed';
+        const hasNotes = !!(notes && typeof notes === 'object' && (notes as Record<string, unknown>).kind === 'review');
+        const prev = seenTypes.get(type);
+        const better = !prev
+          || (done && !prev.done)
+          || (done === prev.done && hasNotes && !prev.hasNotes);
+        if (better) seenTypes.set(type, { t, k, done, hasNotes });
+      }
+      const reviews = [...seenTypes.values()].map(({ t, k, done }) => {
+          let notes: Record<string, unknown> = {};
+          try { notes = t.notes ? (typeof t.notes === 'string' ? JSON.parse(t.notes) : t.notes) : {}; } catch { /* legacy plain-text notes */ }
+          const isReviewNotes = notes && typeof notes === 'object' && (notes as Record<string, unknown>).kind === 'review';
+          const nr = isReviewNotes ? (notes as Record<string, unknown>) : {};
           return {
+            _dbId: t.id,
             type: Number(k.slice(1)),
             due: iso(t.dueDate),
             reviewer: r.manager || hrName,
-            status: t.status === 'completed' ? 'Completed' : 'Scheduled',
-            outcome: t.status === 'completed' ? 'On Track' : '',
-            ratings: t.status === 'completed' ? { role: 4, team: 4, goals: 4, learning: 4 } : null,
-            comments: '', actions: '', emp: '',
-            on: t.status === 'completed' ? iso(t.completedDate) : '',
+            status: done ? 'Completed' : 'Scheduled',
+            outcome: done ? String(nr.outcome ?? 'On Track') : String(nr.outcome ?? ''),
+            ratings: done ? (nr.ratings ? nr.ratings : { role: 4, team: 4, goals: 4, learning: 4 }) : (nr.ratings ?? null),
+            comments: String(nr.comments ?? ''),
+            actions: String(nr.actions ?? ''),
+            emp: String((nr.employeeNote ?? nr.emp) ?? ''),
+            meeting: nr.meeting ?? null,
+            on: done ? iso(t.completedDate) : '',
           };
         });
 

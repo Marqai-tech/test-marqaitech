@@ -28,6 +28,14 @@ const COMPANIES = ['TechNova Solutions', 'TechNova Labs'];
 const PHASES = ['Pre-boarding', 'Day 1', 'Week 1', 'Month 1', 'Month 2–3'];
 const OWNER_ROLES = ['HR', 'IT', 'Reporting Manager', 'Buddy', 'Payroll', 'Facilities', 'New Joiner'];
 const CATS = ['Documents', 'BGV', 'IT & Assets', 'Payroll', 'Policy', 'Training', 'Manager & Buddy', 'Review', 'General'];
+/* Store ↔ server vocabulary for template tasks — the exact inverse of the
+   CAT_MAP / OWNER_MAP used by /api/genspark-onboarding/list-actions, so a
+   template saved from the module round-trips through OnboardingTemplatePackage
+   and hydrates back with the same labels. */
+const GO_CAT_OUT = { 'Documents': 'hr_docs', 'BGV': 'bgv', 'IT & Assets': 'it_setup', 'Payroll': 'payroll_setup', 'Policy': 'compliance', 'Training': 'training', 'Manager & Buddy': 'buddy_setup', 'Review': 'follow_up', 'General': 'general' };
+const GO_CAT_IN = { 'hr_docs': 'Documents', 'documentation': 'Documents', 'document': 'Documents', 'bgv': 'BGV', 'it_setup': 'IT & Assets', 'project_allocation': 'IT & Assets', 'payroll_setup': 'Payroll', 'finance': 'Payroll', 'compliance': 'Policy', 'training': 'Training', 'introduction': 'Training', 'buddy_setup': 'Manager & Buddy', 'follow_up': 'Review', 'checkin': 'Review', 'review': 'Review' };
+const GO_OWNER_OUT = { 'HR': 'hr', 'IT': 'it', 'Reporting Manager': 'manager', 'Buddy': 'buddy', 'Payroll': 'finance', 'Facilities': 'hr', 'New Joiner': 'employee' };
+const GO_OWNER_IN = { 'hr': 'HR', 'trainer': 'HR', 'it': 'IT', 'manager': 'Reporting Manager', 'buddy': 'Buddy', 'finance': 'Payroll', 'payroll': 'Payroll', 'employee': 'New Joiner' };
 const MODULE_KEYS = {
   docs_submit: { label: 'All mandatory documents submitted', page: 'bgv', mod: 'Documents & BGV' },
   docs: { label: 'All mandatory documents verified', page: 'bgv', mod: 'Documents & BGV' },
@@ -987,7 +995,17 @@ const OB = {
   savePool(pool) { mut(d => { d.buddyPool = pool; }, 'Buddy pool updated'); },
   logCheckin(c) { mut(d => { d.checkins.unshift({ id: 'CHK-' + (d.checkins.length + 1), ...c }); const o = d.onb.find(x => x.id === c.onb); hist(o, `${c.type} check-in logged by ${c.by}`); const t = d.tasks.find(t => t.onb === c.onb && /buddy check-in/i.test(t.title) && t.status !== 'Completed'); if (t && c.type === 'Buddy') { t.status = 'Completed'; t.done = TODAY; } }, 'Check-in logged'); },
   // reviews
-  submitReview(id, type, data) { mut(d => { const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); Object.assign(r, data, { status: 'Completed', on: TODAY }); hist(o, `${type}-day review submitted — outcome: ${data.outcome}`, r.reviewer); if (data.outcome === 'At Risk') notify(d, `${o.name} flagged At Risk in ${type}-day review`, 'reviews'); }, `${type}-day review submitted`); },
+  submitReview(id, type, data) { mut(d => { const o = d.onb.find(x => x.id === id); const r = o.reviews.find(x => x.type === type); Object.assign(r, data, { status: 'Completed', on: TODAY }); hist(o, `${type}-day review submitted — outcome: ${data.outcome}`, r.reviewer); if (data.outcome === 'At Risk') notify(d, `${o.name} flagged At Risk in ${type}-day review`, 'reviews'); }, `${type}-day review submitted`);
+    /* LIVE: persist the submitted review on the same OnboardingTask row the
+       state endpoint hydrates reviews from — outcome/ratings/comments/actions
+       ride in the notes JSONB so the content survives reload (was lost). */
+    const lr = liveRow(id);
+    if (lr) {
+      goPersist({ action: 'submit-review', employeeDbId: lr.empDbId, type, outcome: data.outcome || 'On Track', ratings: data.ratings || null, comments: data.comments || '', actions: data.actions || '', emp: data.emp || '' })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
+  },
   // Schedule a follow-up review session for a joiner (HR side). The 30/60/90
   // due dates are computed automatically from the joining date; the meeting
   // is assigned to the reporting manager. Both manager & joiner are notified.
@@ -1006,6 +1024,15 @@ const OB = {
       return rev;
     }, null);
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: persist the scheduled meeting as the "<N>-day review"
+       OnboardingTask row (category follow_up) the state endpoint hydrates
+       reviews from — meeting details ride in notes JSONB. */
+    const lrS = liveRow(p.id);
+    if (lrS && r) {
+      goPersist({ action: 'schedule-review', employeeDbId: lrS.empDbId, type: p.type, dueDate: (r.meeting && r.meeting.date) || p.due, meeting: r.meeting || {} })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
     return r;
   },
   rescheduleReview(id, type, date, meeting) {
@@ -1018,12 +1045,132 @@ const OB = {
       if (ids.length) notifySpec = { title: `${type}-day review rescheduled — ${o.name}`, message: `New schedule: ${meeting && meeting.date ? fmtD(meeting.date) + (meeting.time ? ' at ' + meeting.time : '') : fmtD(date)}${r.meeting && r.meeting.link ? ' · ' + r.meeting.link : ''}.`, link: '/genspark-onboarding?tab=reviews', category: 'onboarding', employeeIds: [...new Set(ids)] };
     }, 'Review rescheduled — manager & joiner notified');
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: persist the new date/meeting on the review task row. */
+    const lrR = liveRow(id);
+    if (lrR) {
+      goPersist({ action: 'reschedule-review', employeeDbId: lrR.empDbId, type, date, meeting: meeting || null })
+        .then(() => refreshLive())
+        .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
+    }
   },
   addSurvey(s) { mut(d => { d.survey.unshift(s); }, 'Thanks for your feedback!'); },
   // templates & settings
-  saveTemplate(t) { mut(d => { t.updated = TODAY; t.by = ME; if (!t.tasks || !t.tasks.length) t.tasks = withIds(BASE_TASKS, 'ts' + Date.now()); const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } }, 'Template saved'); },
-  delTemplate(id) { mut(d => { d.templates = d.templates.filter(t => t.id !== id); }, 'Template deleted'); },
-  saveSettings(s) { mut(d => { d.settings = s; }, 'Settings saved'); },
+  /* ── Task C/D LIVE WIRING: templates persist to OnboardingTemplatePackage ──
+     Save → POST (new) / PATCH (existing, via the DB id) on
+     /api/onboarding/template-packages — the SAME API the real HRMS template
+     library uses, so templates survive reload and are shared across devices.
+     Store task vocabulary (CATS / OWNER_ROLES) maps to the server vocabulary
+     with the exact inverse maps used by list-actions. */
+  saveTemplate(t) {
+    let saved = null; let dbId = t._dbId || (t.id && !/^TPL-/.test(String(t.id)) ? t.id : '');
+    mut(d => { t.updated = TODAY; t.by = ME; if (!t.tasks || !t.tasks.length) t.tasks = withIds(BASE_TASKS, 'ts' + Date.now()); const i = d.templates.findIndex(x => x.id === t.id); if (t.isDefault) d.templates.forEach(x => x.isDefault = false); if (i >= 0) d.templates[i] = t; else { t.id = 'TPL-' + String(d.templates.length + 1).padStart(3, '0'); d.templates.push(t); } saved = t; }, 'Template saved');
+    if (!_state.live || !saved) return;
+    (async () => {
+      try {
+        const st = getState();
+        const polName = pid => { const p = (st.policies || []).find(x => x.id === pid); return { policyId: pid, title: p ? p.name : pid, version: p ? p.ver : '' }; };
+        const sesName = sid => { const x = (st.sessions || []).find(y => y.id === sid); return { title: x ? x.title : String(sid) }; };
+        const payload = {
+          name: saved.name,
+          description: saved.desc || '',
+          department: (saved.depts && saved.depts[0]) || null,
+          employmentType: (saved.types && saved.types[0]) || null,
+          workMode: (saved.locations && saved.locations[0]) || null,
+          targetDays: Number(saved.duration) || 14,
+          requiredPolicies: (saved.policies || []).map(polName),
+          requiredTrainings: (saved.sessions || []).map(sesName),
+          followUpSchedule: saved.reviews || [30, 60, 90],
+          tasks: (saved.tasks || []).map(x => ({ task: x.title, category: GO_CAT_OUT[x.cat] || x.cat || 'general', ownerRole: GO_OWNER_OUT[x.owner] || null, dueOffsetDays: Number(x.due) || 0, priority: 'medium', mandatory: true })),
+        };
+        const isDb = Boolean(dbId);
+        const res = await fetch(isDb ? `/api/onboarding/template-packages/${dbId}` : '/api/onboarding/template-packages', {
+          method: isDb ? 'PATCH' : 'POST',
+          headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+          credentials: 'include',
+          body: JSON.stringify(payload),
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(j.error || 'template save failed');
+        mut(d => { const rec = d.templates.find(x => x.id === saved.id); if (rec && j.package && j.package.id) rec._dbId = j.package.id; }, null);
+        toast('Template saved — synced for every device', 'ok');
+        refreshLive();
+      } catch (e) {
+        toast(`Saved locally — server sync failed: ${e.message}`, 'err');
+      }
+    })();
+  },
+  delTemplate(id) {
+    const t = (getState().templates || []).find(x => x.id === id);
+    mut(d => { d.templates = d.templates.filter(x => x.id !== id); }, 'Template deleted');
+    const dbId = t && (t._dbId || (t.id && !/^TPL-/.test(String(t.id)) ? t.id : ''));
+    if (_state.live && dbId) {
+      fetch(`/api/onboarding/template-packages/${dbId}`, { method: 'DELETE', headers: getAuthHeaders() || {}, credentials: 'include' })
+        .then(async res => { if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'delete failed'); } refreshLive(); })
+        .catch(e => toast(`Deleted locally — server sync failed: ${e.message}`, 'err'));
+    }
+  },
+  /* Server template packages → the module's template shape. Docs / BGV
+     package / session slots fall back to the standard template defaults when
+     the package does not carry them, so "Start Onboarding" keeps working for
+     hydrated templates. */
+  hydrateTemplates(packages) {
+    if (!Array.isArray(packages)) return;
+    const base = (getState().templates || []).find(x => x.id === 'TPL-001');
+    mut(d => {
+      d.templates = packages.map(p => ({
+        id: p.id,
+        _dbId: p.id,
+        name: p.name,
+        desc: p.description || '',
+        depts: p.department ? [p.department] : [],
+        types: p.employmentType ? [p.employmentType] : [],
+        locations: p.workMode ? [p.workMode] : [],
+        duration: Number(p.targetDays) || 90,
+        active: String(p.status || 'active') === 'active',
+        isDefault: Boolean(p.followUpSchedule && Array.isArray(p.followUpSchedule) && p.followUpSchedule.length && false),
+        buddy: true,
+        reviews: Array.isArray(p.followUpSchedule) && p.followUpSchedule.length ? p.followUpSchedule.filter(n => [30, 45, 60, 90, 180].includes(Number(n))).map(Number) : (base ? base.reviews : [30, 60, 90]),
+        bgvPkg: base ? base.bgvPkg : ['Identity', 'Address', 'Education', 'Employment', 'Criminal Record'],
+        docs: base ? base.docs.map(x => x) : [],
+        policies: Array.isArray(p.requiredPolicies) ? p.requiredPolicies.map(x => (x && x.policyId) || x).filter(Boolean) : [],
+        sessions: Array.isArray(p.requiredTrainings) ? p.requiredTrainings.map(x => (x && x.title) || x) : [],
+        tasks: (p.tasks || []).map((x, i) => ({ id: 'sv' + (i + 1), title: x.task, cat: GO_CAT_IN[String(x.category).toLowerCase()] || 'General', owner: GO_OWNER_IN[String(x.ownerRole || '').toLowerCase()] || 'HR', due: Number(x.dueOffsetDays) || 0 })),
+        updated: p.updatedAt ? String(p.updatedAt).slice(0, 10) : '',
+        by: p.createdByName || '—',
+      }));
+    }, null);
+  },
+  /* Server module settings (Settings tab) → the store. Keeps local defaults
+     for any section the server row does not carry yet. */
+  hydrateModuleSettings(mod) {
+    if (!mod || typeof mod !== 'object' || !mod.settings) return;
+    mut(d => {
+      const sv = mod.settings;
+      const merged = structuredClone(d.settings);
+      for (const k of Object.keys(sv || {})) {
+        if (sv[k] && typeof sv[k] === 'object' && !Array.isArray(sv[k]) && merged[k] && typeof merged[k] === 'object' && !Array.isArray(merged[k])) merged[k] = { ...merged[k], ...sv[k] };
+        else merged[k] = sv[k];
+      }
+      d.settings = merged;
+      try { localStorage.setItem('ob_module_settings', JSON.stringify(mod)); } catch (e2) { }
+    }, null);
+  },
+  /* Settings tab → Save Settings. Local state updates instantly; the whole
+     configuration block also persists server-side (Setting row key
+     'moduleSettings', /api/genspark-onboarding/settings) so it is shared
+     across devices and survives reloads (was browser-local only). */
+  saveSettings(s) {
+    mut(d => { d.settings = s; }, 'Settings saved');
+    if (!_state.live) return;
+    fetch('/api/genspark-onboarding/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+      credentials: 'include',
+      body: JSON.stringify({ moduleSettings: s }),
+    })
+      .then(async res => { if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'settings save failed'); } })
+      .catch(e => toast(`Saved locally — server sync failed: ${e.message}`, 'err'));
+  },
   addCandidate(c) {
     let srvId = '';
     mut(d => { const rec = { id: 'CAN-' + (2100 + d.candidates.length), status: 'Offer Accepted', accepted: TODAY, offer: TODAY, ...c }; d.candidates.unshift(rec); srvId = rec.id; }, 'Joiner added to Ready to Onboard');

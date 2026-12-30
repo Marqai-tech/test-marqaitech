@@ -64,12 +64,33 @@ function EmbeddedOnboarding() {
       // so the Dashboard (and every screen) renders REAL data.
       try {
         const res = await fetch('/api/genspark-onboarding/state', { headers: getAuthHeaders(), credentials: 'include' });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (alive && data && typeof data === 'object' && Array.isArray(data.onb)) {
-          OB.hydrateLive(data);
+        if (res.ok) {
+          const data = await res.json();
+          if (alive && data && typeof data === 'object' && Array.isArray(data.onb)) {
+            OB.hydrateLive(data);
+          }
         }
       } catch (e) { /* silent — local demo data stays */ }
+      // ── LIVE WIRING: Templates tab reads the real OnboardingTemplatePackage
+      //    rows (shared across devices; Save/Delete persist through the same
+      //    API the HRMS template library uses). ──
+      try {
+        const res = await fetch('/api/onboarding/template-packages', { headers: getAuthHeaders(), credentials: 'include' });
+        if (res.ok) {
+          const data = await res.json();
+          if (alive && data && Array.isArray(data.packages) && data.packages.length) OB.hydrateTemplates(data.packages);
+        }
+      } catch (e) { /* silent — seeded templates stay */ }
+      // ── LIVE WIRING: Settings tab restores the saved module configuration
+      //    (general timeline, workflow, notifications, rules, masters). ──
+      try {
+        let cid2 = null; try { cid2 = useCompanyContextStore.getState().effectiveCompanyId?.() || null; } catch (e2) { /* not hydrated */ }
+        const res = await fetch('/api/genspark-onboarding/settings' + (cid2 ? `?companyId=${encodeURIComponent(cid2)}` : ''), { headers: getAuthHeaders(), credentials: 'include' });
+        if (res.ok) {
+          const data = await res.json();
+          if (alive && data && data.moduleSettings) OB.hydrateModuleSettings(data.moduleSettings);
+        }
+      } catch (e) { /* silent — default settings stay */ }
     })();
     return () => { alive = false; };
   }, []);
