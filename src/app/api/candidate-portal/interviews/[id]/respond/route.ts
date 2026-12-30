@@ -241,9 +241,28 @@ export async function POST(
         // tenant context.
         let sharedTenantId = (decoded as any).tenantId || '';
         if (!sharedTenantId) {
+          // QA BUG-006 (2026-12-30): JobApplication carries NO tenantId column,
+          // so the old `SELECT ja."tenantId"` silently resolved '' and every
+          // candidate confirm/reschedule/withdraw notification was dropped
+          // (createNotification with an empty tenantId fails and the error is
+          // swallowed by .catch(null)) — HR never learned about candidate
+          // responses. Resolve the owning tenant from the tenant-linked rows
+          // the interview actually HAS: the application's recruiter, the
+          // candidate user, or any assigned panel member (all are tenant
+          // users with a tenantId).
           try {
             const tRows = await sharedDb.$queryRawUnsafe(
-              `SELECT ja."tenantId" FROM "Interview" i JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId" WHERE i."id" = $1 LIMIT 1`,
+              `SELECT COALESCE(ru."tenantId", cu."tenantId", pu."tenantId") AS "tenantId"
+                 FROM "Interview" i
+                 JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
+                 LEFT JOIN "User" ru ON ru."id" = ja."recruiterId"
+                 LEFT JOIN "User" cu ON cu."email" = ja."candidateEmail"
+                 LEFT JOIN "User" pu ON pu."id" = (
+                   SELECT pm."userId" FROM "InterviewPanelMember" pm
+                    WHERE pm."interviewId" = i."id" AND pm."userId" IS NOT NULL
+                    LIMIT 1)
+                WHERE i."id" = $1
+                LIMIT 1`,
               id,
             ) as any[];
             sharedTenantId = tRows[0]?.tenantId || '';
