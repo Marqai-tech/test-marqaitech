@@ -528,6 +528,23 @@ test("BUG_012: full-day 480 + half-day 500 is blocked with the exact message", (
   );
 });
 
+/* ─── BUG_013: cleared Step-4 fields say "This field is required" ─── */
+test("BUG_013: a cleared Step-4 number field reports 'This field is required'", () => {
+  const d = createDefaultPolicyDraft();
+  for (const field of ["minFullDayMinutes", "halfDayMinutes", "policyBreakMinutes"]) {
+    const fresh = createDefaultPolicyDraft();
+    fresh.workingHours[field as keyof typeof fresh.workingHours] = Number.NaN as never;
+    const r = validateStep("working-hours", fresh);
+    assert.equal(
+      r.errors[field],
+      "This field is required",
+      `${field} cleared (NaN committed) must say 'This field is required'`,
+    );
+  }
+  // the draft itself stays untouched
+  assert.equal(Number.isNaN(d.workingHours.minFullDayMinutes), false);
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();

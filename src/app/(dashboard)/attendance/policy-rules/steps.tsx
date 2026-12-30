@@ -40,6 +40,8 @@ const num = (s: string): number | null => {
   const n = Number(s);
   return s.trim() !== '' && Number.isFinite(n) ? n : null;
 };
+/* BUG_013: NaN (a cleared field) renders blank — never the text "NaN". */
+const numText = (n: number): string => (Number.isFinite(n) ? String(n) : '');
 
 /* unit-aware number field: draft stores MINUTES, the segmented unit only
  * changes what the user sees and types (480 min ↔ 8 hours). */
@@ -65,7 +67,7 @@ function UnitNumberField({
   const minutes = Number(
     path.split('.').reduce<unknown>((acc, k) => (acc as Record<string, unknown>)?.[k], draft)
   );
-  const value = unit === 'hours' ? minutesToHoursDisplay(minutes) : String(minutes ?? '');
+  const value = unit === 'hours' ? minutesToHoursDisplay(minutes) : Number.isFinite(minutes) ? String(minutes) : '';
   const parse = unit === 'hours' ? hoursInputToMinutes : num;
   const err = errors[path.split('.').pop() as string];
   return (
@@ -373,7 +375,7 @@ export function StepGraceLate(p: StepProps) {
           helper="Up to 4 late markings per month."
         >
           <NumberInput
-            value={String(draft.graceLate.allowedLateCount ?? '')}
+            value={numText(draft.graceLate.allowedLateCount)}
             parse={num}
             onCommit={(n) => set('graceLate.allowedLateCount', n)}
             error={!!errors.allowedLateCount}
@@ -513,7 +515,7 @@ export function StepWorkingHours(p: StepProps) {
           {/* change 4: renamed to Lunch Break(Minutes) */}
           <Field label="Lunch Break(Minutes)" required helper="Fixed daily lunch break duration.">
             <NumberInput
-              value={String(draft.workingHours.policyBreakMinutes ?? '')}
+              value={numText(draft.workingHours.policyBreakMinutes)}
               parse={num}
               onCommit={(n) => set('workingHours.policyBreakMinutes', n)}
             />
@@ -543,7 +545,7 @@ export function StepWorkingHours(p: StepProps) {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
         <Field label="LOP weight for half day" error={p.errors.lopWeightHalfDay} helper="0.5 = half a lost-pay day per half-day mark.">
           <NumberInput
-            value={String(draft.workingHours.lopWeightHalfDay ?? '')}
+            value={numText(draft.workingHours.lopWeightHalfDay)}
             parse={num}
             onCommit={(n) => set('workingHours.lopWeightHalfDay', n)}
             error={!!p.errors.lopWeightHalfDay}
@@ -641,7 +643,7 @@ export function StepOvertime(p: StepProps) {
         />
         <Field label="Overtime multiplier" error={errors.multiplier}>
           <NumberInput
-            value={String(draft.overtime.multiplier ?? '')}
+            value={numText(draft.overtime.multiplier)}
             parse={num}
             onCommit={(n) => set('overtime.multiplier', n)}
             error={!!errors.multiplier}
@@ -737,7 +739,7 @@ export function StepWeekendRules(p: StepProps) {
         </Field>
         <Field label="Week-off OT multiplier" error={errors.weekOffOtMultiplier} helper="Applied when the week-off work is overtime.">
           <NumberInput
-            value={String(draft.weekend.weekOffOtMultiplier ?? '')}
+            value={numText(draft.weekend.weekOffOtMultiplier)}
             parse={num}
             onCommit={(n) => set('weekend.weekOffOtMultiplier', n)}
             error={!!errors.weekOffOtMultiplier}
@@ -750,7 +752,7 @@ export function StepWeekendRules(p: StepProps) {
           helper="Below this week-off work is not counted for comp-off / OT."
         >
           <NumberInput
-            value={String(draft.weekend.minMinutesForWeekOffWork ?? '')}
+            value={numText(draft.weekend.minMinutesForWeekOffWork)}
             parse={num}
             onCommit={(n) => set('weekend.minMinutesForWeekOffWork', n)}
             error={!!errors.minMinutesForWeekOffWork}
@@ -758,7 +760,7 @@ export function StepWeekendRules(p: StepProps) {
         </Field>
         <Field label="Comp-off credit for full week-off day" helper="1 = one full compensatory off day.">
           <NumberInput
-            value={String(draft.weekend.compOffCreditFullDay ?? '')}
+            value={numText(draft.weekend.compOffCreditFullDay)}
             parse={num}
             onCommit={(n) => set('weekend.compOffCreditFullDay', n)}
           />
@@ -818,7 +820,7 @@ export function StepAutoPresent(p: StepProps) {
           helper="Usually the shift duration, e.g. 480 for 09:00-17:30."
         >
           <NumberInput
-            value={String(draft.autoPresent.minutesCreditedPerDay ?? '')}
+            value={numText(draft.autoPresent.minutesCreditedPerDay)}
             parse={num}
             onCommit={(n) => set('autoPresent.minutesCreditedPerDay', n)}
             error={!!errors.minutesCreditedPerDay}
@@ -831,7 +833,7 @@ export function StepAutoPresent(p: StepProps) {
           helper="How far back a missed auto-present day is generated."
         >
           <NumberInput
-            value={String(draft.autoPresent.backfillWindowDays ?? '')}
+            value={numText(draft.autoPresent.backfillWindowDays)}
             parse={num}
             onCommit={(n) => set('autoPresent.backfillWindowDays', n)}
             error={!!errors.backfillWindowDays}

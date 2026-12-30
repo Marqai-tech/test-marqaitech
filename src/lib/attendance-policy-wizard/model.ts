@@ -440,7 +440,11 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "working-hours") {
     const w = d.workingHours;
-    if (intFail(w.minFullDayMinutes) || w.minFullDayMinutes < 1 || w.minFullDayMinutes > 1440) {
+    /* BUG_013: a cleared field (NaN committed by the input) is a required
+     * error; only real numbers get their range messages. */
+    if (intFail(w.minFullDayMinutes)) {
+      fail("minFullDayMinutes", "This field is required");
+    } else if (w.minFullDayMinutes < 1 || w.minFullDayMinutes > 1440) {
       fail("minFullDayMinutes", "Minimum full-day must be between 1 and 1440 minutes");
     }
     /* BUG_012: exact wording from the bug report; NaN (cleared field) is a
@@ -450,7 +454,9 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     } else if (w.halfDayMinutes < 1 || w.halfDayMinutes >= w.minFullDayMinutes) {
       fail("halfDayMinutes", "Half-day threshold must be less than minimum full-day");
     }
-    if (intFail(w.policyBreakMinutes) || w.policyBreakMinutes < 0 || w.policyBreakMinutes > 240) {
+    if (intFail(w.policyBreakMinutes)) {
+      fail("policyBreakMinutes", "This field is required"); // BUG_013
+    } else if (w.policyBreakMinutes < 0 || w.policyBreakMinutes > 240) {
       fail("policyBreakMinutes", "Lunch break must be between 0 and 240 minutes");
     }
     if (w.breakType !== "Included" && w.breakType !== "Excluded") {
