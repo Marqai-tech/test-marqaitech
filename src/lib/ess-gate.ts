@@ -147,6 +147,12 @@ const ESS_ALLOWED_API_RULES: EssApiRule[] = [
   // never widen access beyond the caller's own rows.
   { prefix: '/api/interviews', methods: ['GET', 'PATCH'] },
   { pattern: /^\/api\/interviews\/[^/]+\/accept-decline$/, methods: ['POST'] },
+  // QA BUG-007 (2026-12-30): a panel member who accepted and completed their
+  // round must be able to SUBMIT FEEDBACK even while their own onboarding is
+  // still pending — "FEEDBACKS DUE" blocked ESS-locked interviewers with 403
+  // NOT_ACTIVATED. The route enforces panel membership, the completed/timing
+  // gate and per-user identity server-side, so this is own-data only.
+  { pattern: /^\/api\/interviews\/[^/]+\/feedback$/, methods: ['POST', 'PUT', 'PATCH'] },
   { prefix: '/api/employee-masters', methods: ['GET'] },            // BUG_558 — dropdown masters
   { prefix: '/api/geo/pincode', methods: ['GET'] },                 // BUG_558 — public PIN lookup
   // Feed + mark-read only. Exact path: the admin sub-resources under
