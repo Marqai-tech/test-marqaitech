@@ -556,6 +556,13 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           const extNotif = await createNotification({ tenantId: String((decoded as any).tenantId), userId: uid, title, message, type: 'workflow', category: 'performance', link: '/employees/probation' }).catch(() => null);
           const approver = await db.user.findUnique({ where: { id: uid }, select: { email: true } }).catch(() => null);
           if (approver?.email && extNotif?.id) await sendNotificationEmail(db, String((decoded as any).tenantId), extNotif, approver.email, title, `<p>Hi,</p><p>${actor?.name || 'HR'} has recommended extending this employee's probation.</p><p><strong>Employee:</strong> ${empName}<br/><strong>Employee ID:</strong> ${(reviewForName as any).employee?.employeeId || '—'}<br/><strong>Current Probation End Date:</strong> ${currentEnd.toLocaleDateString('en-IN')}<br/><strong>Proposed Revised End Date:</strong> ${proposedEnd.toLocaleDateString('en-IN')}<br/><strong>Extension Reason:</strong> ${comments || '—'}<br/><strong>Status:</strong> Awaiting MD Approval</p><p>Please open HRMS to approve or reject the extension.</p>`).catch(() => null);
+        }
+        // QA cycle E — the loop above used to swallow the rest of this branch:
+        // its closing brace sat AFTER the return, so (a) only the first resolved
+        // next-tier approver was notified, (b) the final-tier finalizer below
+        // was nested inside this non-final branch and never ran — a decision on
+        // the LAST tier of the configured chain fell through to the legacy
+        // HR → MD stage code instead of finalizing the review.
 
         // ─── Task 93: route the next-step notification through the
         // Notification Center (in-app + email, duplicate-guarded). An HR
@@ -1151,7 +1158,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     return NextResponse.json({
       error: `This probation review has already been completed. Workflow stage: ${currentStage}`,
     }, { status: 400, headers: corsHeaders() });
-    }
   } catch (error) {
     console.error('Approve/Reject probation review error:', error);
     // Persistent, inspectable error trace: the runtime logs are not reachable
