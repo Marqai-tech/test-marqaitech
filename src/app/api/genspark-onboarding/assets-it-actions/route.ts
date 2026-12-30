@@ -132,6 +132,10 @@ export async function POST(request: NextRequest) {
       const device = ['Laptop', 'Desktop', 'BYOD', 'None'].includes(String(body.device)) ? String(body.device) : 'Laptop';
       const itOwner = String(body.itOwner || '').trim() || 'IT Admin';
       const remarks = String(body.remarks || '').trim();
+      /* Role profile is CHOSEN on the form (Company module roles) — it must
+         not silently fall back to the employee's designation, which made
+         every row read "Technical Interviewer". */
+      const roleProfile = String(body.roleProfile || '').trim();
 
       /* One active request per employee — a rejected one is replaced. */
       const existing = (await db.$queryRawUnsafe(
@@ -147,26 +151,35 @@ export async function POST(request: NextRequest) {
         emailId: email,
         loginUsername: username,
         applicationAccess: apps.join(', '),
-        roleProfile: emp.title || '',
+        roleProfile,
         vpnAccess: body.vpn === false ? 'not_required' : 'granted',
         status: 'pending',
         notes: remarks || null,
         device,
         itOwner,
       };
+
+      /* Human-readable request number (ITP-000N) — unique, sequential,
+         stable: what the Requests table shows as the Request ID. */
+      const nextNumRows = (await db.$queryRawUnsafe(
+        `SELECT COALESCE(MAX(NULLIF(regexp_replace("requestNumber", '\\D', '', 'g'), '')::int), 0) + 1 AS n FROM "ItProvisioning"`,
+      ).catch(() => [{ n: 1 }])) as Array<{ n: number }>;
+      const requestNumber = 'ITP-' + String(Math.max(1, Number(nextNumRows[0]?.n) || 1)).padStart(4, '0');
+
       let requestId: string;
       if (existing[0]) {
         await db.$executeRawUnsafe(
           `UPDATE "ItProvisioning" SET "emailId"=$2, "loginUsername"=$3, "applicationAccess"=$4,
              "roleProfile"=$5, "vpnAccess"=$6, "status"='pending', "notes"=$7, "device"=$8, "itOwner"=$9,
+             "requestNumber" = COALESCE("requestNumber", $10),
              "updatedAt"=NOW()
            WHERE "id"=$1`,
           existing[0].id, payload.emailId, payload.loginUsername, payload.applicationAccess,
-          payload.roleProfile, payload.vpnAccess, payload.notes, payload.device, payload.itOwner,
+          payload.roleProfile, payload.vpnAccess, payload.notes, payload.device, payload.itOwner, requestNumber,
         );
         requestId = existing[0].id;
       } else {
-        const created = await db.itProvisioning.create({ data: payload });
+        const created = await db.itProvisioning.create({ data: { ...payload, requestNumber } });
         requestId = created.id;
       }
 
@@ -197,10 +210,10 @@ export async function POST(request: NextRequest) {
       );
       await audit('ONBOARDING_IT_REQUESTED', {
         employeeId: emp.employeeId, name: emp.name, email, username,
-        apps, device, itOwner,
-        requestNo: 'ITP-' + requestId.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase(),
+        apps, device, itOwner, roleProfile,
+        requestNo: requestNumber,
       }, emp.id);
-      return Response.json({ ok: true, requestId }, { headers: GO_CORS });
+      return Response.json({ ok: true, requestId, requestNumber }, { headers: GO_CORS });
     }
 
     /* ── 2. SET IT REQUEST STATUS (Start / Mark Provisioned / Reject) ── */
@@ -352,10 +365,22 @@ export async function POST(request: NextRequest) {
       const serialNumber = String(body.serialNumber || '').trim().toUpperCase();
       const category = String(body.category || 'Laptop').trim();
       const brand = String(body.brand || '').trim();
+      const model = String(body.model || '').trim();
+      const location = String(body.location || '').trim();
       const condLabel = String(body.condition || 'Good');
+      const notes = String(body.notes || '').trim();
       if (!assetTag) return goErr('Asset ID is required');
       if (!name) return goErr('Asset name is required');
       if (!serialNumber) return goErr('Serial number is required');
+
+      /* Optional procurement fields — captured so the inventory record is
+         complete from day one (Add Asset internal field completeness). */
+      const pd = new Date(String(body.purchaseDate || ''));
+      const we = new Date(String(body.warrantyExpiry || ''));
+      const purchaseDate = body.purchaseDate && !isNaN(pd.getTime()) ? pd : null;
+      const warrantyExpiry = body.warrantyExpiry && !isNaN(we.getTime()) ? we : null;
+      const costRaw = body.purchaseCost;
+      const purchaseCost = costRaw !== undefined && costRaw !== null && costRaw !== '' && Number.isFinite(Number(costRaw)) && Number(costRaw) >= 0 ? Number(costRaw) : null;
 
       const dupTag = (await db.$queryRawUnsafe(
         `SELECT 1 FROM "Asset" WHERE UPPER("assetTag") = $1 LIMIT 1`, assetTag,
@@ -370,13 +395,19 @@ export async function POST(request: NextRequest) {
         data: {
           assetTag, name, serialNumber, category,
           brand: brand || null,
+          model: model || null,
+          location: location || null,
+          purchaseDate,
+          purchaseCost,
+          warrantyExpiry,
           condition: condOfAsset(condLabel),
           status: 'available',
-          notes: `Added from Onboarding → Assets & IT inventory by ${who}`,
+          notes: notes || `Added from Onboarding → Assets & IT inventory by ${who}`,
         },
       });
       await audit('ONBOARDING_ASSET_ADDED', {
-        assetTag, name, category, serialNumber, brand,
+        assetTag, name, category, serialNumber, brand, model, location,
+        purchaseDate: iso(purchaseDate), purchaseCost, warrantyExpiry: iso(warrantyExpiry),
       }, null);
       return Response.json({ ok: true, assetId: asset.id }, { headers: GO_CORS });
     }

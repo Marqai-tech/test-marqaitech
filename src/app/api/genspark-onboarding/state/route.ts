@@ -230,27 +230,66 @@ export async function GET(request: NextRequest) {
        a) it_setup OnboardingTask rows that pre-date the ItProvisioning
           table (requests auto-raised from Start Onboarding) get their
           ItProvisioning record created — apps / IT owner parsed from the
-          task notes the start wizard wrote.
+          task notes the start wizard wrote. ONLY tasks whose notes carry
+          the "Auto-raised from Start Onboarding" marker (with a parseable
+          app list) are migrated — template-generated it_setup tasks must
+          NOT become requests with an empty Application Access column.
+          One row per employee (earliest task wins) and every migrated row
+          gets a unique human requestNumber (ITP-000N).
        b) Asset.status drift healed: an asset with an ACTIVE assignment
           is 'assigned'; one without is 'available'. */
     try {
+      /* requestNumber column (ITP-000N display ID) may be missing on
+         databases provisioned before it was added to the schema. */
+      await db.$queryRawUnsafe(
+        `ALTER TABLE "ItProvisioning" ADD COLUMN IF NOT EXISTS "requestNumber" TEXT`,
+      ).catch(() => null);
+      const baseRows = (await db.$queryRawUnsafe(
+        `SELECT COALESCE(MAX(NULLIF(regexp_replace("requestNumber", '\\D', '', 'g'), '')::int), 0) AS base
+           FROM "ItProvisioning"`,
+      ).catch(() => [{ base: 0 }])) as Array<{ base: number }>;
+      const itpBase = Number(baseRows[0]?.base || 0) + 1;
       await db.$queryRawUnsafe(
         `INSERT INTO "ItProvisioning"
            ("id","employeeId","emailId","loginUsername","applicationAccess","roleProfile","vpnAccess",
-            "status","device","itOwner","notes","createdAt","updatedAt")
-         SELECT 'itp-' || t."id", t."employeeId", e."email", split_part(e."email",'@',1),
-                NULLIF(substring(t."notes" from 'apps: (.*?) \\('), ''),
-                dg."title", 'not_required',
-                CASE t."status" WHEN 'completed' THEN 'completed' WHEN 'in_progress' THEN 'in_progress' ELSE 'pending' END,
-                'Laptop',
-                NULLIF(substring(t."notes" from 'IT owner: ([^)]+)'), ''),
+            "status","device","itOwner","notes","requestNumber","createdAt","updatedAt")
+         SELECT 'itp-' || md5(s."id" || ':' || s."employeeId"), s."employeeId", s."email", s."username",
+                s."apps", s."role", 'not_required', s."status", 'Laptop', s."owner",
                 'Migrated from the onboarding checklist (auto-raised)',
-                t."createdAt", NOW()
-           FROM "OnboardingTask" t
-           JOIN "Employee" e ON e."id" = t."employeeId"
-           LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
-          WHERE t."category" = 'it_setup'
-            AND NOT EXISTS (SELECT 1 FROM "ItProvisioning" p WHERE p."employeeId" = t."employeeId")`
+                'ITP-' || lpad((($1::int + row_number() OVER (ORDER BY s."createdAt"))::text), 4, '0'),
+                s."createdAt", NOW()
+           FROM (
+             SELECT DISTINCT ON (t."employeeId")
+                    t."id", t."employeeId", t."createdAt", e."email",
+                    split_part(e."email",'@',1) AS "username",
+                    NULLIF(substring(t."notes" from 'apps: (.*?) \\('), '') AS "apps",
+                    dg."title" AS "role",
+                    CASE t."status" WHEN 'completed' THEN 'completed' WHEN 'in_progress' THEN 'in_progress' ELSE 'pending' END AS "status",
+                    NULLIF(substring(t."notes" from 'IT owner: ([^)]+)'), '') AS "owner"
+               FROM "OnboardingTask" t
+               JOIN "Employee" e ON e."id" = t."employeeId"
+               LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
+              WHERE t."category" = 'it_setup'
+                AND t."notes" LIKE 'Auto-raised from Start Onboarding%'
+                AND NOT EXISTS (SELECT 1 FROM "ItProvisioning" p WHERE p."employeeId" = t."employeeId")
+              ORDER BY t."employeeId", t."createdAt" ASC
+           ) s`,
+        itpBase,
+      ).catch(() => null);
+      /* Give rows created before the requestNumber column existed a
+         stable, unique display ID too (ITP-000N by creation date). */
+      const baseRows2 = (await db.$queryRawUnsafe(
+        `SELECT COALESCE(MAX(NULLIF(regexp_replace("requestNumber", '\\D', '', 'g'), '')::int), 0) AS base
+           FROM "ItProvisioning"`,
+      ).catch(() => [{ base: 0 }])) as Array<{ base: number }>;
+      const itpBase2 = Number(baseRows2[0]?.base || 0) + 1;
+      await db.$queryRawUnsafe(
+        `UPDATE "ItProvisioning" p
+            SET "requestNumber" = 'ITP-' || lpad((($1::int + sub.rn)::text), 4, '0')
+           FROM (SELECT "id", row_number() OVER (ORDER BY "createdAt") AS rn
+                   FROM "ItProvisioning" WHERE "requestNumber" IS NULL) sub
+          WHERE p."id" = sub."id"`,
+        itpBase2,
       ).catch(() => null);
       await db.$executeRawUnsafe(
         `UPDATE "Asset" a SET "status" = 'assigned', "updatedAt" = NOW()
@@ -266,7 +305,7 @@ export async function GET(request: NextRequest) {
 
     /* The REAL IT provisioning requests (ItProvisioning table). */
     const itRows = (await db.$queryRawUnsafe(
-      `SELECT p."id", p."emailId", p."loginUsername", p."applicationAccess", p."roleProfile",
+      `SELECT p."id", p."requestNumber", p."emailId", p."loginUsername", p."applicationAccess", p."roleProfile",
               p."vpnAccess", p."device", p."itOwner", p."status", p."notes", p."createdAt",
               e."id" AS "empId", e."email" AS "empEmail", (e."firstName" || ' ' || e."lastName") AS name,
               d."name" AS dept, dg."title" AS title
@@ -276,7 +315,7 @@ export async function GET(request: NextRequest) {
          LEFT JOIN "Designation" dg ON dg."id" = e."designationId"
         ORDER BY p."createdAt" DESC LIMIT 200`,
     ).catch(() => [])) as Array<{
-      id: string; emailId: string | null; loginUsername: string | null; applicationAccess: string | null;
+      id: string; requestNumber: string | null; emailId: string | null; loginUsername: string | null; applicationAccess: string | null;
       roleProfile: string | null; vpnAccess: string | null; device: string | null; itOwner: string | null;
       status: string; notes: string | null; createdAt: Date; empId: string; empEmail: string;
       name: string | null; dept: string | null; title: string | null;
@@ -285,7 +324,8 @@ export async function GET(request: NextRequest) {
     /* Full inventory: every Asset + its active assignment (if any). */
     type InvRow = {
       assetDbId: string; assetTag: string; name: string; category: string; serialNumber: string | null;
-      brand: string | null; condition: string; invStatus: string;
+      brand: string | null; model: string | null; condition: string; invStatus: string;
+      location: string | null; purchaseDate: Date | null; purchaseCost: number | null; warrantyExpiry: Date | null; notes: string | null;
       assignmentId: string | null; assignedDate: Date | null; expectedReturn: Date | null;
       assignCond: string | null; issuedByName: string | null; acknowledgedAt: Date | null;
       acknowledgedByName: string | null; signatureData: string | null; assignEmpId: string | null;
@@ -294,7 +334,8 @@ export async function GET(request: NextRequest) {
     const invAll = (await db.$queryRawUnsafe(
       `SELECT DISTINCT ON (a."id")
               a."id" AS "assetDbId", a."assetTag", a."name", a."category", a."serialNumber", a."brand",
-              a."condition", a."status" AS "invStatus",
+              a."model", a."condition", a."status" AS "invStatus",
+              a."location", a."purchaseDate", a."purchaseCost", a."warrantyExpiry", a."notes",
               aa."id" AS "assignmentId", aa."assignedDate", aa."expectedReturn",
               aa."condition" AS "assignCond", aa."issuedByName", aa."acknowledgedAt",
               aa."acknowledgedByName", aa."signatureData", aa."employeeId" AS "assignEmpId",
@@ -305,6 +346,17 @@ export async function GET(request: NextRequest) {
         ORDER BY a."id", aa."assignedDate" DESC
         LIMIT 500`,
     ).catch(() => [])) as InvRow[];
+    /* Inventory guard: legacy flows once wrote a second Asset row with the
+       same assetTag, which made the Inventory tab show an asset twice
+       (one Allocated + one Available). The assetTag is unique in the
+       schema now; this display-level dedupe keeps the board clean even
+       if a stale duplicate row survives somewhere. The row with the ACTIVE
+       assignment wins. */
+    const invByTag = new Map<string, InvRow>();
+    for (const r of invAll) {
+      const prev = invByTag.get(r.assetTag);
+      if (!prev || (!prev.assignmentId && r.assignmentId)) invByTag.set(r.assetTag, r);
+    }
 
     /* ── 6. Training / induction sessions ── */
     const trainRows = (await db.$queryRawUnsafe(
@@ -599,7 +651,7 @@ export async function GET(request: NextRequest) {
     // assets[] — the FULL inventory: every Asset with its live assignment
     // status (Allocated rows carry the assignment details + acknowledgement
     // + stored digital signature; the rest map their inventory status).
-    const assets = invAll.map(a => {
+    const assets = [...invByTag.values()].map(a => {
       const allocated = Boolean(a.assignmentId);
       const st = allocated
         ? 'Allocated'
@@ -616,6 +668,12 @@ export async function GET(request: NextRequest) {
         cat: cap(String(a.category || 'other')),
         serial: a.serialNumber || '',
         brand: a.brand || '',
+        model: a.model || '',
+        loc: a.location || '',
+        pur: iso(a.purchaseDate),
+        cost: a.purchaseCost ?? null,
+        war: iso(a.warrantyExpiry),
+        notes: a.notes || '',
         cond: cap(String((allocated && a.assignCond) || a.condition || 'good')),
         status: st,
         to: a.assignEmpId ? codeOf(a.assignEmpId) : '',
@@ -632,16 +690,18 @@ export async function GET(request: NextRequest) {
     });
 
     // it[] — the REAL IT provisioning requests (ItProvisioning table).
+    // Display ID = the human requestNumber (ITP-000N) when present; the
+    // last-8-of-cuid form stays only as a fallback so nothing regresses.
     const it = itRows.map(p => {
       const st = String(p.status || 'pending');
       return {
-        id: 'ITP-' + String(p.id).replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase(),
+        id: p.requestNumber || ('ITP-' + String(p.id).replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase()),
         _dbId: p.id,
         onb: codeOf(p.empId),
         email: p.emailId || p.empEmail || '',
         username: p.loginUsername || (p.emailId || p.empEmail || '').split('@')[0],
         apps: String(p.applicationAccess || '').split(',').map(s => s.trim()).filter(Boolean),
-        role: p.roleProfile || p.title || '',
+        role: p.roleProfile || '',
         vpn: String(p.vpnAccess || '') !== 'not_required',
         device: p.device || 'Laptop',
         itOwner: p.itOwner || 'IT Admin',

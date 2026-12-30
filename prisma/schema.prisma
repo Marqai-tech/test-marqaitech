@@ -1241,6 +1241,10 @@ model ItProvisioning {
   // Assets & IT screen — device requirement + owning IT person (2026-12-28)
   device           String?  // Laptop | Desktop | BYOD | None
   itOwner          String?  // who owns the provisioning request
+  // Human-readable unique request number (ITP-0001…) — the display Request ID.
+  // Backfilled at runtime by /state for rows created before the column
+  // existed; new rows get one from the add-it action.
+  requestNumber    String?  // ITP-0001, ITP-0002, …
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
