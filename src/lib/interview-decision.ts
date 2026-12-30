@@ -165,6 +165,7 @@ async function loadAndVerifyInterview(
     date: string;
     time: string | null;
     round: number | null;
+    interviewer?: string;
   };
   application: {
     id: string;
@@ -181,7 +182,7 @@ async function loadAndVerifyInterview(
   // scope the lookup so a tenant admin can't operate on another tenant's
   // interview by guessing the id.
   const rows = await db.$queryRawUnsafe(
-    `SELECT i."id", i."jobApplicationId", i."status", i."type", i."date", i."time", i."round",
+    `SELECT i."id", i."jobApplicationId", i."status", i."type", i."date", i."time", i."round", i."interviewer",
             ja."candidateName", ja."candidateEmail", ja."status" AS "appStatus",
             ja."jobPostingId",
             jp."title" AS "jobTitle"
@@ -193,7 +194,7 @@ async function loadAndVerifyInterview(
     interviewId,
   ).catch(() => []) as Array<{
     id: string; jobApplicationId: string; status: string; type: string;
-    date: string; time: string | null; round: number | null;
+    date: string; time: string | null; round: number | null; interviewer: string | null;
     candidateName: string; candidateEmail: string; appStatus: string;
     jobPostingId: string | null; jobTitle: string | null;
   }>;
@@ -210,6 +211,7 @@ async function loadAndVerifyInterview(
       date: r.date,
       time: r.time,
       round: r.round ?? 1,
+      interviewer: r.interviewer || '',
     },
     application: {
       id: r.jobApplicationId,
@@ -438,9 +440,32 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
         prevFeedbackAt = dlRows[0]?.feedbackDeadline ?? null;
       } catch { /* columns missing on legacy tenants — leave null */ }
 
+      // WORKFLOW RULE (user requirement): every scheduled round must have a
+      // panel — the "candidate accepts + EVERY panelist accepts → confirmed"
+      // flow stalls forever on an unassigned round. When the caller does not
+      // send panelMemberIds, carry over the CURRENT round's panel:
+      //   1. InterviewPanelMember rows of this interview,
+      //   2. legacy fallback: the comma-separated `interviewer` CSV column.
+      const effectivePanelIds: string[] = await (async () => {
+        const sent = Array.isArray(nextRound.panelMemberIds)
+          ? nextRound.panelMemberIds.filter(Boolean).map(String)
+          : [];
+        if (sent.length > 0) return sent;
+        try {
+          const prevPanel = await db.$queryRawUnsafe(
+            `SELECT "userId" FROM "InterviewPanelMember" WHERE "interviewId" = $1 AND "userId" IS NOT NULL`,
+            interview.id,
+          ).catch(() => []) as Array<{ userId: string | null }>;
+          const ids = (prevPanel || []).map(x => String(x.userId || '')).filter(Boolean);
+          if (ids.length > 0) return ids;
+        } catch { /* panel table missing — legacy tenant */ }
+        const legacyCsv = String(interview.interviewer || '');
+        return legacyCsv.split(',').map(s => s.trim()).filter(Boolean);
+      })();
+
       // Create the new Interview row.
       const newId = `int-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const interviewerCsv = (nextRound.panelMemberIds || []).join(',');
+      const interviewerCsv = effectivePanelIds.join(',');
       await db.$executeRawUnsafe(
         `INSERT INTO "Interview" ("id", "jobApplicationId", "type", "date", "time", "duration",
                                   "location", "meetingUrl", "interviewer", "status", "round",
@@ -479,7 +504,7 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
 
       // Create InterviewPanelMember rows for each new panel member (so they
       // appear in the panel-availability list + can accept/decline).
-      for (const userId of nextRound.panelMemberIds || []) {
+      for (const userId of effectivePanelIds) {
         if (!userId) continue;
         const pmId = `pm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         await db.$executeRawUnsafe(
@@ -502,10 +527,10 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
 
       // Notify the new panel members via in-app notification (uses the same
       // path as the schedule-interview flow, but with a "Round N" tag).
-      if ((nextRound.panelMemberIds || []).length > 0) {
+      if (effectivePanelIds.length > 0) {
         try {
           const { createNotification } = await import('@/lib/notifications');
-          for (const userId of nextRound.panelMemberIds || []) {
+          for (const userId of effectivePanelIds) {
             if (!userId) continue;
             await createNotification({
               tenantId, userId,
@@ -518,7 +543,7 @@ export async function recordHrDecision(ctx: DecisionContext): Promise<DecisionRe
       }
 
       auditAction = 'INTERVIEW_HR_DECISION_NEXT_ROUND';
-      auditDetails = `HR decision: next_round. Created new interview ${newId} (round ${nextRoundNumber}) for application ${interview.jobApplicationId}.`;
+      auditDetails = `HR decision: next_round. Created new interview ${newId} (round ${nextRoundNumber}) for application ${interview.jobApplicationId}. Panel: ${effectivePanelIds.length} member(s)${Array.isArray(nextRound.panelMemberIds) && nextRound.panelMemberIds.length > 0 ? ' (caller-specified)' : ' (carried over from the current round)'}.`;
       break;
     }
 
