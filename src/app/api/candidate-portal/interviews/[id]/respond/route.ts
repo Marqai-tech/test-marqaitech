@@ -54,6 +54,37 @@ export async function POST(
     }
 
     const candidateEmail = (decoded as any).email || '';
+
+    // ─── STRICT RULE: reschedule requests only ≥ 1 day before ──────────
+    // The candidate can ask to reschedule only while the interview is at
+    // least one full day away — same window as HR rescheduling.
+    if (action === 'reschedule') {
+      try {
+        const ivRow = await platformDb.$queryRawUnsafe(
+          `SELECT i."date", i."time", i."status" FROM "Interview" i WHERE i."id" = $1 LIMIT 1`,
+          id,
+        ).catch(() => [] as any[]) as any[];
+        const iv = ivRow[0];
+        if (iv?.date) {
+          const timeStr = typeof iv.time === 'string' ? iv.time : '';
+          const [hh, mm] = timeStr ? timeStr.split(':').map((x: string) => parseInt(x, 10) || 0) : [0, 0];
+          const start = new Date(new Date(iv.date));
+          start.setHours(hh || 0, mm || 0, 0, 0);
+          if (Date.now() > start.getTime() - 24 * 60 * 60 * 1000) {
+            return NextResponse.json(
+              { error: 'Strict rule: interviews can only be rescheduled at least 1 day before the scheduled time. Please contact HR directly for same-day changes.', code: 'RESCHEDULE_WINDOW_CLOSED' },
+              { status: 400, headers: corsHeaders() },
+            );
+          }
+          if (!['scheduled', 'rescheduled'].includes(String(iv.status || ''))) {
+            return NextResponse.json(
+              { error: 'This interview can no longer be rescheduled (it is not in an active state).' },
+              { status: 409, headers: corsHeaders() },
+            );
+          }
+        }
+      } catch { /* interview not visible from platform DB — tenant sweep below handles it */ }
+    }
     const candidateResponseMap: Record<string, string> = {
       confirm: 'confirmed',
       reschedule: 'reschedule_requested',

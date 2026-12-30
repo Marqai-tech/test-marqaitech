@@ -479,8 +479,15 @@ export async function POST(request: NextRequest) {
     }
 
     /* ── HR raises / applies actions ──────────────────────────────── */
-    if (!canPerformBgvAccessAction(role)) {
-      return NextResponse.json({ error: 'Forbidden — only HR Admin can perform BGV access actions' }, { status: 403, headers: CORS });
+    // USER RULE: hold / revoke are requested by the RECRUITER (or HR Admin);
+    // they always go through the dynamic approval chain, so recruiters may
+    // raise the request but never apply it directly. Direct actions
+    // (resume / restore_credentials) remain HR-Admin only.
+    const isRequestAction = action === 'hold' || action === 'revoke_credentials';
+    const isRecruiterActor = ['recruiter', 'recruiter_admin'].includes(role);
+    const allowedToAct = canPerformBgvAccessAction(role) || (isRequestAction && isRecruiterActor);
+    if (!allowedToAct) {
+      return NextResponse.json({ error: 'Forbidden — only HR Admin (or Recruiter, for hold/revoke requests) can perform BGV access actions' }, { status: 403, headers: CORS });
     }
     if (!employeeId) return NextResponse.json({ error: 'employeeId is required' }, { status: 400, headers: CORS });
     if (!reason) return NextResponse.json({ error: 'A reason is required for this action' }, { status: 400, headers: CORS });
@@ -510,8 +517,11 @@ export async function POST(request: NextRequest) {
     const empName = `${employee.firstName} ${employee.lastName}`.trim();
     const cfg = await resolveBgvActionConfig(db, tenantId, null) as BgvActionApprovalConfig;
 
-    /* Request path — hold / revoke go through the configured chain (5.11). */
-    if ((action === 'hold' || action === 'revoke_credentials') && cfg?.enabled !== false) {
+    /* Request path — hold / revoke go through the configured chain (5.11).
+     * Recruiter-raised requests ALWAYS go through the chain (a recruiter can
+     * never apply the effect directly), even when the chain is disabled for
+     * HR Admins. */
+    if ((action === 'hold' || action === 'revoke_credentials') && (cfg?.enabled !== false || isRecruiterActor)) {
       const open = await db.onboarding2BgvAction.findFirst({
         where: { employeeId, status: 'pending' },
       }).catch(() => null);

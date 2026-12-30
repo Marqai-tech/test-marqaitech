@@ -3,6 +3,7 @@ import { getDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification, sendNotificationEmail } from '@/lib/notifications';
 import { sendConfiguredEmail } from '@/lib/configured-email';
+import { rolesForApprovalTier } from '@/lib/recruitment-workflow';
 
 function corsHeaders() {
   return {
@@ -875,12 +876,71 @@ export async function POST(req: NextRequest) {
  *
  * Body variants:
  *   { id, status?, feedback?, score? }                                     — basic update
- *   { id, action: 'reschedule', newDate, newTime, newDuration? }           — reschedule
+ *   { id, action: 'reschedule', newDate, newTime, newDuration? }           — reschedule (≥1 day before, strict)
  *   { id, action: 'cancel', cancelReason }                                 — cancel with reason
  *   { id, action: 'attendance', candidateAttendance?, panelAttendance? }  — record attendance
  *   { id, action: 'hr_decision', decision, reason? }                       — HR final decision
+ *      (recruiter decisions route into the dynamic feedback approval chain)
+ *   { id, action: 'feedback_approval_decide', requestId, approvalDecision, comments? } — approve/reject at current tier
  *   { id, action: 'panel_lead_recommendation', recommendation, notes? }   — panel lead debrief
  */
+
+/** Ensure the dynamic interview-feedback-approval table exists (runtime table, no migration needed). */
+async function ensureFeedbackApprovalTable(db: any) {
+  await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "InterviewFeedbackApproval" (
+    "id" TEXT PRIMARY KEY,
+    "tenantId" TEXT,
+    "interviewId" TEXT NOT NULL,
+    "jobApplicationId" TEXT,
+    "action" TEXT NOT NULL,
+    "reason" TEXT,
+    "nextRound" TEXT,
+    "sendHoldEmail" TEXT,
+    "tiers" TEXT NOT NULL,
+    "currentTier" INT NOT NULL DEFAULT 1,
+    "status" TEXT NOT NULL DEFAULT 'pending',
+    "requestedById" TEXT,
+    "requestedByName" TEXT,
+    "requestedAt" TIMESTAMP(3) DEFAULT NOW(),
+    "tierHistory" TEXT,
+    "decidedById" TEXT,
+    "decidedByName" TEXT,
+    "decidedAt" TIMESTAMP(3),
+    "decisionReason" TEXT,
+    "executedAt" TIMESTAMP(3),
+    "updatedAt" TIMESTAMP(3) DEFAULT NOW()
+  )`);
+  for (const col of ['"jobApplicationId" TEXT', '"nextRound" TEXT', '"sendHoldEmail" TEXT', '"tierHistory" TEXT', '"executedAt" TIMESTAMP(3)', '"updatedAt" TIMESTAMP(3) DEFAULT NOW()', '"decisionReason" TEXT', '"decidedById" TEXT', '"decidedByName" TEXT', '"decidedAt" TIMESTAMP(3)']) {
+    await db.$executeRawUnsafe(`ALTER TABLE "InterviewFeedbackApproval" ADD COLUMN IF NOT EXISTS ${col}`).catch(() => null);
+  }
+}
+
+/** Resolve the user ids allowed to act at a tier of a feedback/bgv-style chain. */
+async function resolveTierApproverIds(db: any, tenantId: string, tier: { approverType: string; approverUserId?: string | null }): Promise<string[]> {
+  const { roles, specificUserId } = rolesForApprovalTier(tier as any);
+  if (specificUserId) {
+    const u = await db.user.findUnique({ where: { id: specificUserId }, select: { id: true } }).catch(() => null);
+    return u ? [u.id] : [];
+  }
+  if (!roles.length) return [];
+  const rows = await db.user.findMany({
+    where: { tenantId: tenantId || undefined, role: { in: roles }, status: 'active' },
+    select: { id: true },
+  }).catch(() => [] as any[]);
+  return (rows as any[]).map(r => r.id);
+}
+
+/** Can this user act at the CURRENT tier of the stored chain? */
+function canActAtStoredTier(tiers: any[], currentTier: number, userRole: string, userId: string): boolean {
+  const tier = (tiers || []).find((t: any) => Number(t.tier) === Number(currentTier));
+  if (!tier) return false;
+  if (tier.approverType === 'specific_user') return String(tier.approverUserId || '') === String(userId);
+  if (tier.approverType === 'reporting_manager') return false; // decide via specific_user instead
+  if (tier.approverType === 'department_head') return ['super_admin', 'tenant_admin', 'admin', 'hr_admin'].includes(userRole);
+  const { roles } = rolesForApprovalTier(tier);
+  return roles.includes(userRole) || ['super_admin', 'tenant_admin'].includes(userRole);
+}
+
 export async function PATCH(req: NextRequest) {
   const db = await getDb(req);
   try {
@@ -936,6 +996,31 @@ export async function PATCH(req: NextRequest) {
       if (new Date(newDate + 'T00:00:00') < today) {
         return NextResponse.json({ error: 'Cannot reschedule to a past date' }, { status: 400, headers: corsHeaders() });
       }
+
+      // ─── STRICT RULE (user requirement): reschedule ≥ 1 day before ───
+      // The CURRENT scheduled interview can only be rescheduled at least one
+      // full day before its scheduled date+time. Same-day / last-minute
+      // rescheduling is rejected for every actor (HR, recruiter, candidate
+      // request). Cancel + rebook is the only way out inside the window.
+      try {
+        const curRows = await db.$queryRawUnsafe(
+          `SELECT "date", "time" FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+        ) as any[];
+        const cur = curRows[0];
+        if (cur?.date) {
+          const timeStr = typeof cur.time === 'string' ? cur.time : '';
+          const [hh, mm] = timeStr ? timeStr.split(':').map((x: string) => parseInt(x, 10) || 0) : [0, 0];
+          const start = new Date(new Date(cur.date));
+          start.setHours(hh || 0, mm || 0, 0, 0);
+          const cutoff = start.getTime() - 24 * 60 * 60 * 1000; // 1 day before
+          if (Date.now() > cutoff) {
+            return NextResponse.json(
+              { error: 'Strict rule: interviews can only be rescheduled at least 1 day before the scheduled time. Cancel this interview and book a new one instead.', code: 'RESCHEDULE_WINDOW_CLOSED' },
+              { status: 400, headers: corsHeaders() },
+            );
+          }
+        }
+      } catch { /* interview row missing — the UPDATE below will no-op */ }
 
       // ─── Offline interview support: optional mode change while rescheduling ───
       // When HR switches an interview to on-site ('onsite'), a location (new
@@ -1828,6 +1913,83 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
+      // ─── DYNAMIC FEEDBACK APPROVAL (user requirement) ─────────────────
+      // A recruiter/recruiter_admin cannot take the decision directly: their
+      // decision request is routed into the dynamically configured feedback
+      // approval chain (Settings → Workflow Configuration → Feedback
+      // Approval). Every tier signs in sequence; once the final tier approves
+      // the stored decision executes automatically and the recruiter is
+      // notified. HR Admins and above may still decide directly (they are the
+      // approvers themselves).
+      const actorRole = String(decoded.role || '');
+      if (actorRole === 'recruiter' || actorRole === 'recruiter_admin') {
+        const { resolveFeedbackConfig } = await import('@/lib/recruitment-workflow');
+        const fbCfg = await resolveFeedbackConfig(db, (decoded.tenantId as string) || null);
+        if (fbCfg.enabled && fbCfg.tiers.length > 0) {
+          await ensureFeedbackApprovalTable(db);
+          const dup = await db.$queryRawUnsafe(
+            `SELECT "id" FROM "InterviewFeedbackApproval" WHERE "interviewId" = $1 AND "status" = 'pending' LIMIT 1`,
+            id,
+          ) as any[];
+          if (dup[0]) {
+            return NextResponse.json(
+              { error: 'A decision request for this interview is already pending approval.', code: 'FEEDBACK_APPROVAL_PENDING', requestId: dup[0].id },
+              { status: 409, headers: corsHeaders() },
+            );
+          }
+          const requestId = `ifa${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+          const requester = await db.user.findUnique({ where: { id: String(decoded.userId || '') }, select: { name: true, email: true } }).catch(() => null);
+          await db.$executeRawUnsafe(
+            `INSERT INTO "InterviewFeedbackApproval"
+               ("id","tenantId","interviewId","jobApplicationId","action","reason","nextRound","sendHoldEmail","tiers","currentTier","status","requestedById","requestedByName","requestedAt")
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'pending',$10,$11,NOW())`,
+            requestId,
+            String(decoded.tenantId || ''),
+            String(id),
+            nextRound ? String(nextRound.applicationId || body.jobApplicationId || '') : String(body.jobApplicationId || ''),
+            String(decision),
+            decisionReason || null,
+            nextRound ? JSON.stringify(nextRound) : null,
+            sendHoldEmail === true ? 'true' : 'false',
+            JSON.stringify(fbCfg.tiers),
+            String(decoded.userId || ''),
+            requester?.name || 'Recruiter',
+          );
+          // Notify tier-1 approvers
+          const tier1 = fbCfg.tiers[0];
+          const approverIds = await resolveTierApproverIds(db, String(decoded.tenantId || ''), tier1);
+          const interviewInfo = await db.$queryRawUnsafe(
+            `SELECT ja."candidateName", ja."candidateEmail", jp."title" FROM "Interview" i
+               JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
+               LEFT JOIN "JobPosting" jp ON jp."id" = ja."jobPostingId"
+               WHERE i."id" = $1 LIMIT 1`, id,
+          ).catch(() => [] as any[]) as any[];
+          const candName = interviewInfo[0]?.candidateName || 'the candidate';
+          for (const ap of approverIds) {
+            await createNotification({
+              tenantId: decoded.tenantId as string, userId: ap,
+              title: 'Interview Decision Approval Required',
+              message: `${requester?.name || 'A recruiter'} requests approval for decision "${decision}" on ${candName}'s interview (Tier 1). Open Interview Management → Decision to review.`,
+              type: 'workflow', category: 'recruitment', link: `/interviews/decision/${id}`,
+            }).catch(() => null);
+          }
+          await db.auditLog.create({
+            data: { userId: decoded.userId as string, action: 'INTERVIEW_FEEDBACK_APPROVAL_REQUESTED', module: 'recruitment',
+              details: `Decision "${decision}" on interview ${id} routed to feedback approval chain (Tier 1: ${tier1.label || tier1.approverType})` },
+          }).catch(() => null);
+          return NextResponse.json(
+            {
+              success: true,
+              code: 'FEEDBACK_APPROVAL_REQUIRED',
+              requestId,
+              message: 'Recruiter decisions require approval — the request was sent to the configured approver chain. It will execute automatically once approved.',
+              decision,
+            },
+            { status: 202, headers: corsHeaders() },
+          );
+        }
+      }
+
       const result = await recordHrDecision({
         db,
         tenantId: String(decoded.tenantId || ''),
@@ -1863,6 +2025,129 @@ export async function PATCH(req: NextRequest) {
         },
         { headers: corsHeaders() },
       );
+    }
+
+    // ─── Action: FEEDBACK APPROVAL DECISION (dynamic chain signing) ────
+    // Approvers configured in the feedback approval chain sign here:
+    //   { id, action: 'feedback_approval_decide', requestId, approvalDecision: 'approve'|'reject', comments? }
+    // Approve → advances to the next tier; on the FINAL tier the stored
+    // decision (next_round / shortlist / hold / reject / offer …) executes
+    // automatically via recordHrDecision and the requester is notified.
+    if (action === 'feedback_approval_decide') {
+      await ensureFeedbackApprovalTable(db);
+      const { requestId, approvalDecision, comments: approvalComments } = body;
+      if (!requestId || !['approve', 'reject'].includes(String(approvalDecision))) {
+        return NextResponse.json({ error: 'requestId and approvalDecision (approve|reject) are required' }, { status: 400, headers: corsHeaders() });
+      }
+      const rows = await db.$queryRawUnsafe(
+        `SELECT * FROM "InterviewFeedbackApproval" WHERE "id" = $1 LIMIT 1`, requestId,
+      ) as any[];
+      const reqRow = rows[0];
+      if (!reqRow) return NextResponse.json({ error: 'Approval request not found' }, { status: 404, headers: corsHeaders() });
+      if (reqRow.status !== 'pending') {
+        return NextResponse.json({ error: `This request is already ${reqRow.status}` }, { status: 409, headers: corsHeaders() });
+      }
+      const actorRole = String(decoded.role || '');
+      const actorUserId = String(decoded.userId || '');
+      const tiers = (() => { try { return JSON.parse(reqRow.tiers || '[]'); } catch { return []; } })();
+      const currentTier = Number(reqRow.currentTier || 1);
+      if (!canActAtStoredTier(tiers, currentTier, actorRole, actorUserId)) {
+        return NextResponse.json({ error: `Not authorized — approval at Tier ${currentTier} is reserved for the configured approver (${(tiers.find((t: any) => Number(t.tier) === currentTier) || {}).label || 'the approver'})` }, { status: 403, headers: corsHeaders() });
+      }
+      const actor = await db.user.findUnique({ where: { id: actorUserId }, select: { name: true } }).catch(() => null);
+      const actorName = actor?.name || 'Approver';
+      const historyEntry = JSON.stringify({ tier: currentTier, action: approvalDecision, by: actorName, byId: actorUserId, at: new Date().toISOString(), comments: approvalComments || null });
+      const prevHistory = (() => { try { return JSON.parse(reqRow.tierHistory || '[]'); } catch { return []; } })();
+
+      if (approvalDecision === 'reject') {
+        await db.$executeRawUnsafe(
+          `UPDATE "InterviewFeedbackApproval" SET "status" = 'rejected', "tierHistory" = $1, "decidedById" = $2, "decidedByName" = $3, "decidedAt" = NOW(), "decisionReason" = $4, "updatedAt" = NOW() WHERE "id" = $5`,
+          JSON.stringify([...prevHistory, JSON.parse(historyEntry)]), actorUserId, actorName, approvalComments || null, requestId,
+        );
+        await createNotification({
+          tenantId: decoded.tenantId as string, userId: reqRow.requestedById,
+          title: 'Interview Decision Request Rejected',
+          message: `Your "${reqRow.action}" decision request was rejected by ${actorName} (Tier ${currentTier}). ${approvalComments || ''}`.trim(),
+          type: 'warning', category: 'recruitment', link: `/interviews/decision/${reqRow.interviewId}`,
+        }).catch(() => null);
+        await db.auditLog.create({
+          data: { userId: actorUserId, action: 'INTERVIEW_FEEDBACK_APPROVAL_REJECTED', module: 'recruitment',
+            details: `Request ${requestId} (${reqRow.action}) rejected at Tier ${currentTier} by ${actorName}` },
+        }).catch(() => null);
+        return NextResponse.json({ success: true, status: 'rejected', message: 'Decision request rejected — the recruiter has been notified.' }, { headers: corsHeaders() });
+      }
+
+      // APPROVE — advance tier or execute final decision
+      const totalTiers = (tiers || []).length;
+      if (currentTier < totalTiers) {
+        const nextTier = currentTier + 1;
+        await db.$executeRawUnsafe(
+          `UPDATE "InterviewFeedbackApproval" SET "currentTier" = $1, "tierHistory" = $2 WHERE "id" = $3`,
+          nextTier, JSON.stringify([...prevHistory, JSON.parse(historyEntry)]), requestId,
+        );
+        const nextTierDef = (tiers || []).find((t: any) => Number(t.tier) === nextTier);
+        const nextApproverIds = await resolveTierApproverIds(db, String(decoded.tenantId || ''), nextTierDef);
+        for (const ap of nextApproverIds) {
+          await createNotification({
+            tenantId: decoded.tenantId as string, userId: ap,
+            title: 'Interview Decision Approval Required',
+            message: `Tier ${currentTier} approved by ${actorName}. Your approval is now required (Tier ${nextTier}) for the "${reqRow.action}" decision request.`,
+            type: 'workflow', category: 'recruitment', link: `/interviews/decision/${reqRow.interviewId}`,
+          }).catch(() => null);
+        }
+        await createNotification({
+          tenantId: decoded.tenantId as string, userId: reqRow.requestedById,
+          title: 'Interview Decision Approval Progress',
+          message: `Tier ${currentTier} approved by ${actorName}. Your "${reqRow.action}" request is waiting on Tier ${nextTier} (${nextTierDef?.label || nextTierDef?.approverType}).`,
+          type: 'info', category: 'recruitment', link: `/interviews/decision/${reqRow.interviewId}`,
+        }).catch(() => null);
+        await db.auditLog.create({
+          data: { userId: actorUserId, action: 'INTERVIEW_FEEDBACK_APPROVAL_TIER', module: 'recruitment',
+            details: `Request ${requestId}: Tier ${currentTier} approved by ${actorName}, advanced to Tier ${nextTier}` },
+        }).catch(() => null);
+        return NextResponse.json({ success: true, status: 'pending', currentTier: nextTier, totalTiers, message: `Tier ${currentTier} approved — now waiting on Tier ${nextTier}.` }, { headers: corsHeaders() });
+      }
+
+      // FINAL tier — execute the stored decision
+      const { recordHrDecision, HR_DECISIONS } = await import('@/lib/interview-decision');
+      const decisionToRun = String(reqRow.action || '');
+      if (!HR_DECISIONS.includes(decisionToRun)) {
+        return NextResponse.json({ error: `Stored decision "${decisionToRun}" is no longer valid` }, { status: 400, headers: corsHeaders() });
+      }
+      let nextRoundPayload: any = null;
+      if (reqRow.nextRound) { try { nextRoundPayload = JSON.parse(reqRow.nextRound); } catch {} }
+      const result = await recordHrDecision({
+        db,
+        tenantId: String(decoded.tenantId || ''),
+        actingUserId: String(reqRow.requestedById || actorUserId),
+        actingUserEmail: '',
+        interviewId: String(reqRow.interviewId),
+        decision: decisionToRun,
+        reason: reqRow.reason || undefined,
+        nextRound: nextRoundPayload,
+        sendHoldEmail: reqRow.sendHoldEmail === 'true',
+        origin: new URL(req.url).origin,
+      });
+      await db.$executeRawUnsafe(
+        `UPDATE "InterviewFeedbackApproval" SET "status" = 'approved', "tierHistory" = $1, "decidedById" = $2, "decidedByName" = $3, "decidedAt" = NOW(), "executedAt" = NOW() WHERE "id" = $4`,
+        JSON.stringify([...prevHistory, JSON.parse(historyEntry)]), actorUserId, actorName, requestId,
+      );
+      await createNotification({
+        tenantId: decoded.tenantId as string, userId: reqRow.requestedById,
+        title: 'Interview Decision Approved — Executed',
+        message: `Your "${reqRow.action}" decision was fully approved (final tier by ${actorName}) and has been applied. ${result.success ? `Candidate status is now "${result.newAppStatus}".` : `Execution note: ${result.error}`}`,
+        type: 'success', category: 'recruitment', link: `/interviews/decision/${reqRow.interviewId}`,
+      }).catch(() => null);
+      await db.auditLog.create({
+        data: { userId: actorUserId, action: 'INTERVIEW_FEEDBACK_APPROVAL_EXECUTED', module: 'recruitment',
+          details: `Request ${requestId}: final tier approved by ${actorName}; decision "${decisionToRun}" executed on interview ${reqRow.interviewId}` },
+      }).catch(() => null);
+      return NextResponse.json({
+        success: true, status: 'approved', executed: result.success,
+        executionError: result.success ? null : result.error,
+        newAppStatus: result.success ? result.newAppStatus : null,
+        message: result.success ? `Approval complete — decision "${decisionToRun}" executed automatically.` : `Approval complete but execution failed: ${result.error}`,
+      }, { headers: corsHeaders() });
     }
 
     // ─── Action: PANEL LEAD RECOMMENDATION (pt 18) ────────────────────

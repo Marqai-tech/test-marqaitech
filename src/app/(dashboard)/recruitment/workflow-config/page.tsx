@@ -32,7 +32,7 @@ function getAuthHeaders() {
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
 }
 
-type WfType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'offer' | 'interview-panel' | 'bgv_action';
+type WfType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'offer' | 'interview-panel' | 'bgv_action' | 'feedback';
 
 const TABS: { key: WfType; label: string; hint: string }[] = [
   { key: 'recruitment', label: 'Recruitment Pipeline', hint: 'Application stages & offer approval chain' },
@@ -43,6 +43,7 @@ const TABS: { key: WfType; label: string; hint: string }[] = [
   { key: 'offer', label: 'Offer Approvals & Rules', hint: 'Dynamic offer approval levels + offer rules — change anytime' },
   { key: 'interview-panel', label: 'Interview Panel', hint: 'Mark employees as interviewers — they see the "My Interviews" tab' },
   { key: 'bgv_action', label: 'BGV Action Approval', hint: 'Onboarding → BGV Result — who approves On hold / Revoke requests' },
+  { key: 'feedback', label: 'Interview Feedback Approval', hint: 'Recruiter interview decisions (next round / offer …) — who approves them' },
 ];
 
 const STAGE_COLORS = ['slate', 'blue', 'amber', 'violet', 'green', 'red', 'cyan', 'pink'];
@@ -73,6 +74,7 @@ interface OnboardingCfg { generateFromTemplates: boolean; buddyEnabled?: boolean
 interface RequisitionCfg { tiers: Tier[]; skipFinanceBelowBudget?: number | null; allowManagerSubmit?: boolean }
 interface JobCfg { enabled?: boolean; tiers: Tier[] }
 interface BgvActionCfg { enabled: boolean; tiers: Tier[] }
+interface FeedbackCfg { enabled: boolean; tiers: Tier[] }
 
 // ─── Offer approvals & rules (OfferWorkflowConfig — /api/offers/workflow-config) ───
 // Levels are fully dynamic: tenants add/remove/reorder levels and pick the
@@ -188,6 +190,8 @@ export default function WorkflowConfigPage() {
   const [jobCfg, setJobCfg] = useState<JobCfg | null>(null);
   // BGV action approval chain (workflowType='bgv_action') — Onboarding → BGV Result
   const [bgvCfg, setBgvCfg] = useState<BgvActionCfg | null>(null);
+  // Interview feedback approval chain (workflowType='feedback') — recruiter decisions
+  const [fbCfg, setFbCfg] = useState<FeedbackCfg | null>(null);
   // Offer approvals & rules — OfferWorkflowConfig via /api/offers/workflow-config
   const [offerCfg, setOfferCfg] = useState<OfferCfg | null>(null);
   const [users, setUsers] = useState<Array<{ id: string; name: string }>>([]);
@@ -196,7 +200,7 @@ export default function WorkflowConfigPage() {
     setLoading(true);
     try {
       const headers = getAuthHeaders();
-      const [r1, r2, r3, r4, r5, r6, r7] = await Promise.all([
+      const [r1, r2, r3, r4, r5, r6, r7, r8] = await Promise.all([
         fetch('/api/recruitment/workflow-config?type=recruitment', { headers }),
         fetch('/api/recruitment/workflow-config?type=preboarding', { headers }),
         fetch('/api/recruitment/workflow-config?type=onboarding', { headers }),
@@ -204,6 +208,7 @@ export default function WorkflowConfigPage() {
         fetch('/api/recruitment/workflow-config?type=job', { headers }),
         fetch('/api/offers/workflow-config', { headers }),
         fetch('/api/recruitment/workflow-config?type=bgv_action', { headers }),
+        fetch('/api/recruitment/workflow-config?type=feedback', { headers }),
       ]);
       if (r1.ok) { const j = await r1.json(); setRecCfg(j.effective); setCustomized((p) => ({ ...p, recruitment: !!j.saved })); }
       if (r2.ok) { const j = await r2.json(); setPbCfg(j.effective); setCustomized((p) => ({ ...p, preboarding: !!j.saved })); }
@@ -211,6 +216,7 @@ export default function WorkflowConfigPage() {
       if (r4.ok) { const j = await r4.json(); setReqCfg(j.effective); setCustomized((p) => ({ ...p, requisition: !!j.saved })); }
       if (r5.ok) { const j = await r5.json(); setJobCfg(j.effective); setCustomized((p) => ({ ...p, job: !!j.saved })); }
       if (r7.ok) { const j = await r7.json(); setBgvCfg(j.effective); setCustomized((p) => ({ ...p, bgv_action: !!j.saved })); }
+      if (r8?.ok) { const j = await r8.json(); setFbCfg(j.effective); setCustomized((p) => ({ ...p, feedback: !!j.saved })); }
       if (r6.ok) {
         const j = await r6.json();
         if (j.config) {
@@ -269,7 +275,7 @@ export default function WorkflowConfigPage() {
       }
       return;
     }
-    const cfg = type === 'recruitment' ? recCfg : type === 'preboarding' ? pbCfg : type === 'onboarding' ? onbCfg : type === 'requisition' ? reqCfg : type === 'job' ? jobCfg : type === 'bgv_action' ? bgvCfg : null;
+    const cfg = type === 'recruitment' ? recCfg : type === 'preboarding' ? pbCfg : type === 'onboarding' ? onbCfg : type === 'requisition' ? reqCfg : type === 'job' ? jobCfg : type === 'bgv_action' ? bgvCfg : type === 'feedback' ? fbCfg : null;
     if (!cfg) return;
     setSaving(true);
     try {
@@ -772,6 +778,97 @@ export default function WorkflowConfigPage() {
               </div>
 
               <SaveBar onSave={() => save('bgv_action')} saving={saving} />
+            </div>
+          )}
+
+          {activeTab === 'feedback' && fbCfg && (
+            <div className="space-y-4">
+              <div className="thb-card p-5">
+                <div className="flex items-center justify-between mb-1">
+                  <h2 className="text-sm font-bold text-thb-text-primary">Interview Feedback Approval Chain — dynamic</h2>
+                  <button onClick={() => reset('feedback')} className="text-[11px] text-thb-text-muted hover:text-red-500 flex items-center gap-1"><FiRotateCcw className="w-3 h-3" /> Reset to defaults</button>
+                </div>
+                <p className="text-[11px] text-thb-text-muted mb-4">
+                  A <b>Recruiter</b> cannot take the final interview decision alone. When the recruiter chooses a decision
+                  (move to next round / shortlist / hold / reject / offer) on Interview Management → Decision, the request is routed to
+                  <b> this approval chain</b>. Tiers sign in order — the <b>final tier&apos;s approval executes the decision automatically</b> and the recruiter is notified.
+                  Add or reorder tiers and pick <b>any approver</b> (HR Admin, Tenant Admin, CEO, Finance, a specific user…). HR Admins and above can still decide directly.
+                </p>
+                <label className="flex items-center gap-2 text-xs font-semibold text-thb-text-secondary cursor-pointer mb-4">
+                  <input
+                    type="checkbox"
+                    checked={fbCfg.enabled}
+                    onChange={(e) => setFbCfg({ ...fbCfg, enabled: e.target.checked })}
+                    className="accent-emerald-600"
+                  />
+                  Route recruiter interview decisions through this approval chain
+                </label>
+                {fbCfg.enabled && <div className="space-y-2">
+                  {fbCfg.tiers.map((t, i) => (
+                    <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg border border-thb-border bg-slate-50/60 px-3 py-2.5">
+                      <span className="w-6 h-6 rounded-full bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">{i + 1}</span>
+                      <select
+                        value={t.approverType}
+                        onChange={(e) => {
+                          const next = [...fbCfg.tiers];
+                          const type = e.target.value;
+                          next[i] = { ...t, approverType: type, approverUserId: type === 'specific_user' ? t.approverUserId : null };
+                          setFbCfg({ ...fbCfg, tiers: next });
+                        }}
+                        className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[150px]"
+                      >
+                        {APPROVER_TYPES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
+                      </select>
+                      {t.approverType === 'specific_user' && (
+                        <select
+                          value={t.approverUserId || ''}
+                          onChange={(e) => { const next = [...fbCfg.tiers]; next[i] = { ...t, approverUserId: e.target.value || null }; setFbCfg({ ...fbCfg, tiers: next }); }}
+                          className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[160px]"
+                        >
+                          <option value="">Select user…</option>
+                          {users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                        </select>
+                      )}
+                      <input
+                        value={t.label || ''}
+                        onChange={(e) => { const next = [...fbCfg.tiers]; next[i] = { ...t, label: e.target.value }; setFbCfg({ ...fbCfg, tiers: next }); }}
+                        className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white flex-1 min-w-[120px]"
+                        placeholder="Label (e.g. HR Admin Approval)"
+                      />
+                      <div className="flex items-center gap-0.5 ml-auto">
+                        <button onClick={() => setFbCfg({ ...fbCfg, tiers: move(fbCfg.tiers, i, -1) })} className="p-1.5 rounded hover:bg-slate-200 text-thb-text-muted" title="Move up"><FiArrowUp className="w-3.5 h-3.5" /></button>
+                        <button onClick={() => setFbCfg({ ...fbCfg, tiers: move(fbCfg.tiers, i, 1) })} className="p-1.5 rounded hover:bg-slate-200 text-thb-text-muted" title="Move down"><FiArrowDown className="w-3.5 h-3.5" /></button>
+                        <button
+                          onClick={() => setFbCfg({ ...fbCfg, tiers: fbCfg.tiers.filter((_, j) => j !== i) })}
+                          className="p-1.5 rounded hover:bg-red-50 text-red-400"
+                          title="Remove tier"
+                          disabled={fbCfg.tiers.length <= 1}
+                        >
+                          <FiTrash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <button
+                    onClick={() => setFbCfg({ ...fbCfg, tiers: [...fbCfg.tiers, { tier: fbCfg.tiers.length + 1, approverType: 'hr_admin', approverUserId: null, label: '' }] })}
+                    className="text-xs text-emerald-600 font-semibold flex items-center gap-1 hover:underline"
+                  >
+                    <FiPlus className="w-3.5 h-3.5" /> Add approval tier
+                  </button>
+                </div>}
+              </div>
+
+              <div className="thb-card p-5">
+                <h2 className="text-sm font-bold text-thb-text-primary mb-1">How decisions move</h2>
+                <p className="text-[11px] text-thb-text-muted leading-relaxed">
+                  Recruiter picks the decision on the interview Decision screen → the request is created (nothing is applied yet) →
+                  Tier 1 approvers are notified → each tier approves in order → the <b>final tier&apos;s approval runs the decision</b>
+                  (candidate moves to next round / offer / shortlist / reject automatically, emails go out) and the recruiter is notified.
+                  Any tier can reject with a reason — the recruiter is notified and nothing is applied.
+                </p>
+              </div>
+
+              <SaveBar onSave={() => save('feedback')} saving={saving} />
             </div>
           )}
 

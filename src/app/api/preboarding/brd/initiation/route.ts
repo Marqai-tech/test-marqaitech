@@ -269,6 +269,30 @@ export async function POST(req: NextRequest) {
         ? checklist.documents.filter((d: any) => d && d.type && d.label)
         : (config.invitationDocuments || DEFAULT_DOCS);
 
+    // ─── USER RULE: granular MANDATORY education documents ─────────────
+    // When the checklist contains a generic education item ("Educational
+    // Certificate" / "Education Certificates"), expand it into the three
+    // specific certificates — 10th, Intermediate/12th, Degree (BTech/any
+    // graduation) — and they are ALWAYS mandatory (never optional). Identity
+    // documents keep their explicit labels (Aadhaar Card, PAN Card, Passport,
+    // Driving License …) so the candidate sees exactly what to upload.
+    const expandEducationDocs = (
+      docs: Array<{ type: string; label: string; required: boolean }>,
+    ): Array<{ type: string; label: string; required: boolean }> => {
+      const out: Array<{ type: string; label: string; required: boolean }> = [];
+      for (const d of docs) {
+        const label = String(d.label || '');
+        const type = String(d.type || '');
+        const isGenericEducation = /educat/i.test(label) && !/10th|12th|intermediate|degree|btech|graduation|diploma/i.test(label);
+        if (!isGenericEducation) { out.push(d); continue; }
+        out.push({ type: 'education_10th', label: '10th Certificate (Marks Card)', required: true });
+        out.push({ type: 'education_12th', label: 'Intermediate / 12th Certificate (Marks Card)', required: true });
+        out.push({ type: 'education_degree', label: 'Degree Certificate (BTech / Graduation — final year)', required: true });
+      }
+      return out;
+    };
+    const finalDocuments = expandEducationDocs(documents);
+
     // ── save-draft: upsert (draft only) ──
     if (action === 'save-draft') {
       const draft = await loadActiveInitiation(db, offerId);
@@ -446,7 +470,7 @@ export async function POST(req: NextRequest) {
           jDate, offerId, applicationId, portalUserId, companyEmail, companyId, branchId, userId,
         );
 
-        for (const doc of documents) {
+        for (const doc of finalDocuments) {
           await tx.$executeRawUnsafe(
             `INSERT INTO "OnboardingDocument"
                ("id","preboardingCandidateId","candidateEmail","documentType","documentLabel","required","status","createdAt","updatedAt")
@@ -504,7 +528,7 @@ export async function POST(req: NextRequest) {
     if (communication.sendEmail !== false) {
       try {
         // Template-driven preboarding initiation email (Notification Center)
-        const requiredDocumentList = documents
+        const requiredDocumentList = finalDocuments
           .filter((doc: any) => doc.required !== false)
           .map((doc: any) => `• ${doc.label || doc.type}`)
           .join('\n') || 'See the checklist in your portal';
@@ -540,7 +564,7 @@ export async function POST(req: NextRequest) {
       preboardingCandidateId: pbId,
       preboardingId,
       companyEmail,
-      documentsSeeded: documents.length,
+      documentsSeeded: finalDocuments.length,
       emailSent,
       status: 'invited',
     }, { status: 201, headers: CORS });

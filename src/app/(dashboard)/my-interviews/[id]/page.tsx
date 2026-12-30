@@ -196,8 +196,11 @@ export default function MyInterviewDetailPage() {
 
   const canStart = (status === 'scheduled' || status === 'rescheduled') && accepted && timeArrived(iv);
   const canEnd = status === 'in_progress';
-  const canFeedback = (status === 'completed' || status === 'in_progress' || (['scheduled', 'rescheduled'].includes(status) && timeArrived(iv)))
+  // USER RULE: feedback unlocks ONLY after the interview call ends (status 'completed').
+  const canFeedback = status === 'completed'
     && !myRow?.hasFeedback && !['declined', 'replaced', 'requested_reschedule'].includes(myStatus);
+  const feedbackLocked = !['declined', 'replaced', 'requested_reschedule'].includes(myStatus)
+    && ['scheduled', 'rescheduled', 'in_progress'].includes(status) && !myRow?.hasFeedback;
 
   const modeTxt = iv.mode === 'onsite' ? 'In-Person' : iv.mode === 'phone' ? 'Phone call' : 'Video (online)';
 
@@ -299,8 +302,22 @@ export default function MyInterviewDetailPage() {
                 <p className="text-[11.5px] text-slate-500"><FiClock className="mr-1 inline h-3.5 w-3.5" /> The interview opens at its scheduled time ({fmtDate(iv.date)} {fmtTime(iv.time)}) — come back here to start it.</p>
               )}
               {canFeedback && (
-                <button className={myRow?.hasFeedback ? BTN_GHOST : BTN_PRI} onClick={() => router.push(`/my-interviews/feedback/${iv.id}`)}>
-                  <FiFileText className="h-3.5 w-3.5" /> {myRow?.hasFeedback ? 'View submitted feedback' : 'Open feedback form →'}
+                <button className={BTN_PRI} onClick={() => router.push(`/my-interviews/feedback/${iv.id}`)}>
+                  <FiFileText className="h-3.5 w-3.5" /> Open feedback form →
+                </button>
+              )}
+              {myRow?.hasFeedback && (
+                <button className={BTN_GHOST} onClick={() => router.push(`/my-interviews/feedback/${iv.id}`)}>
+                  <FiFileText className="h-3.5 w-3.5" /> View submitted feedback
+                </button>
+              )}
+              {feedbackLocked && (
+                <button
+                  disabled
+                  title="Locked — feedback unlocks when the interview call ends"
+                  className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-[11.5px] font-bold text-slate-400 opacity-60 blur-[0.5px]"
+                >
+                  <FiFileText className="h-3.5 w-3.5" /> Open feedback form →
                 </button>
               )}
               {myRow?.hasFeedback && (

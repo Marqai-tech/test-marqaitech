@@ -172,10 +172,11 @@ function FeedbackCell({ interview, given }: { interview: Interview; given: { rat
       </Badge>
     );
   }
-  if (interview.status === "scheduled" || interview.status === "rescheduled") {
+  if (interview.status === "scheduled" || interview.status === "rescheduled" || interview.status === "in_progress") {
     return (
       <Badge variant="outline" className="whitespace-nowrap border-border bg-muted font-medium text-muted-foreground">
-        After Interview
+        <Clock className="size-3" aria-hidden />
+        Locked — call not ended
       </Badge>
     );
   }
@@ -223,6 +224,14 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
     setRecommendation("");
     setComments("");
   };
+
+  /** USER RULE: the feedback button is always visible but DISABLED + BLURRED
+   * until the interview call ends (status flips to 'completed'); it then
+   * enables automatically. Declined/replaced members never get it. */
+  const canShowFeedbackButton = (iv: Interview) =>
+    !["declined", "replaced"].includes(myMember(iv)?.confirmationStatus ?? "") &&
+    ["scheduled", "rescheduled", "in_progress", "completed"].includes(iv.status);
+  const feedbackUnlocked = (iv: Interview) => iv.status === "completed";
 
   const submitFeedback = () => {
     if (!rating) {
@@ -428,8 +437,14 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
                               </a>
                             </Button>
                           )}
-                          {iv.status === "completed" && !feedbackFor(iv) && (
-                            <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
+                          {canShowFeedbackButton(iv) && !feedbackFor(iv) && (
+                            <Button
+                              size="sm"
+                              disabled={!feedbackUnlocked(iv)}
+                              onClick={() => openFeedback(iv)}
+                              title={feedbackUnlocked(iv) ? "Submit your interview feedback" : "Locked — feedback unlocks when the interview call ends"}
+                              className={cn("whitespace-nowrap", !feedbackUnlocked(iv) && "cursor-not-allowed opacity-45 blur-[0.7px]")}
+                            >
                               <Star className="size-4" aria-hidden />
                               Submit Feedback
                             </Button>
@@ -530,8 +545,14 @@ export function MyInterviewsPanel({ interviews }: { interviews: Interview[] }) {
                       </a>
                     </Button>
                   )}
-                  {iv.status === "completed" && !feedbackFor(iv) && (
-                    <Button size="sm" onClick={() => openFeedback(iv)} className="whitespace-nowrap">
+                  {canShowFeedbackButton(iv) && !feedbackFor(iv) && (
+                    <Button
+                      size="sm"
+                      disabled={!feedbackUnlocked(iv)}
+                      onClick={() => openFeedback(iv)}
+                      title={feedbackUnlocked(iv) ? "Submit your interview feedback" : "Locked — feedback unlocks when the interview call ends"}
+                      className={cn("whitespace-nowrap", !feedbackUnlocked(iv) && "cursor-not-allowed opacity-45 blur-[0.7px]")}
+                    >
                       <Star className="size-4" aria-hidden />
                       Submit Feedback
                     </Button>

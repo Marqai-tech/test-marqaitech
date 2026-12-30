@@ -18,9 +18,9 @@
 
 // ─────────────────────────── Types ───────────────────────────
 
-export type WorkflowType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'bgv_action';
+export type WorkflowType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'bgv_action' | 'feedback';
 
-export const WORKFLOW_TYPES: WorkflowType[] = ['recruitment', 'preboarding', 'onboarding', 'requisition', 'job', 'bgv_action'];
+export const WORKFLOW_TYPES: WorkflowType[] = ['recruitment', 'preboarding', 'onboarding', 'requisition', 'job', 'bgv_action', 'feedback'];
 
 export interface PipelineStage {
   key: string;        // persisted JobApplication.status value
@@ -157,6 +157,20 @@ export interface BgvActionApprovalConfig {
   tiers: RequisitionApprovalTier[];   // sequential; minimum 1 when enabled
 }
 
+// ─────────────────────── Interview feedback approval (dynamic chain) ───────────────────────
+//
+// When enabled, a recruiter/recruiter_admin CANNOT execute an interview
+// decision (move to next round / shortlist / hold / reject / offer) directly.
+// Their hr_decision request is routed into a dynamically configured approval
+// chain (any approver: HR Admin, Tenant Admin, CEO, a specific user…) —
+// every tier signs in sequence and the decision executes once the final tier
+// approves. Fully editable in Settings → Workflow Configuration → Feedback
+// Approval (same dynamic tier model as requisitions / BGV actions).
+export interface FeedbackApprovalConfig {
+  enabled: boolean;
+  tiers: RequisitionApprovalTier[];   // sequential; minimum 1 when enabled
+}
+
 // ─────────────────────── System stage keys ───────────────────────
 
 /** JobApplication.status values (see prisma schema comment). */
@@ -275,13 +289,24 @@ export const DEFAULT_BGV_ACTION_CONFIG: BgvActionApprovalConfig = {
   ],
 };
 
-export const DEFAULT_CONFIGS: Record<WorkflowType, RecruitmentWorkflowConfig | PreboardingWorkflowConfig | OnboardingWorkflowConfig | RequisitionWorkflowConfig | JobApprovalWorkflowConfig | BgvActionApprovalConfig> = {
+export const DEFAULT_FEEDBACK_CONFIG: FeedbackApprovalConfig = {
+  // Default: a recruiter's interview decision needs HR Admin approval, then
+  // Tenant Admin approval — editable to any approver(s) in Workflow Settings.
+  enabled: true,
+  tiers: [
+    { tier: 1, approverType: 'hr_admin', label: 'HR Admin Approval' },
+    { tier: 2, approverType: 'tenant_admin', label: 'Tenant Admin Approval' },
+  ],
+};
+
+export const DEFAULT_CONFIGS: Record<WorkflowType, RecruitmentWorkflowConfig | PreboardingWorkflowConfig | OnboardingWorkflowConfig | RequisitionWorkflowConfig | JobApprovalWorkflowConfig | BgvActionApprovalConfig | FeedbackApprovalConfig> = {
   recruitment: DEFAULT_RECRUITMENT_CONFIG,
   preboarding: DEFAULT_PREBOARDING_CONFIG,
   onboarding: DEFAULT_ONBOARDING_CONFIG,
   requisition: DEFAULT_REQUISITION_CONFIG,
   job: DEFAULT_JOB_CONFIG,
   bgv_action: DEFAULT_BGV_ACTION_CONFIG,
+  feedback: DEFAULT_FEEDBACK_CONFIG,
 };
 
 // ─────────────────────────── Validation ───────────────────────────
@@ -436,6 +461,7 @@ export function validateWorkflowConfig(type: WorkflowType, cfg: unknown) {
     case 'requisition': return validateRequisitionConfig(cfg);
     case 'job': return validateJobApprovalConfig(cfg);
     case 'bgv_action': return validateBgvActionConfig(cfg);
+    case 'feedback': return validateFeedbackConfig(cfg);
   }
 }
 
@@ -525,6 +551,42 @@ export function validateJobApprovalConfig(cfg: unknown): { ok: true; value: JobA
 }
 
 // ─────────────── BGV action approval config validation (Onboarding → BGV Result) ───────────────
+
+export function validateFeedbackConfig(cfg: unknown): { ok: true; value: FeedbackApprovalConfig } | { ok: false; error: string } {
+  if (!cfg || typeof cfg !== 'object') return { ok: false, error: 'Config must be an object' };
+  const c = cfg as Record<string, unknown>;
+  if (!Array.isArray(c.tiers) || c.tiers.length === 0) {
+    return { ok: false, error: 'At least one approval tier is required when the feedback approval chain is enabled' };
+  }
+  const allowed = ['reporting_manager', 'department_head', 'hr_admin', 'tenant_admin', 'ceo', 'finance', 'specific_user'];
+  const tiers: RequisitionApprovalTier[] = [];
+  let tierNo = 0;
+  for (const raw of c.tiers) {
+    if (!raw || typeof raw !== 'object') return { ok: false, error: 'Each tier must be an object' };
+    const t = raw as Record<string, unknown>;
+    if (!isStr(t.approverType) || !allowed.includes(t.approverType)) {
+      return { ok: false, error: `Invalid approverType "${String(t.approverType)}" — allowed: ${allowed.join(', ')}` };
+    }
+    tierNo += 1;
+    if (t.approverType === 'specific_user' && !isStr(t.approverUserId)) {
+      return { ok: false, error: `Tier ${tierNo}: specific_user requires approverUserId` };
+    }
+    tiers.push({
+      tier: tierNo,
+      approverType: t.approverType as RequisitionApprovalTier['approverType'],
+      approverUserId: isStr(t.approverUserId) ? t.approverUserId : null,
+      label: isStr(t.label) ? t.label.slice(0, 80) : undefined,
+    });
+  }
+  if (tiers.length > 10) return { ok: false, error: 'Too many tiers (max 10)' };
+  return {
+    ok: true,
+    value: {
+      enabled: c.enabled !== false,
+      tiers,
+    },
+  };
+}
 
 export function validateBgvActionConfig(cfg: unknown): { ok: true; value: BgvActionApprovalConfig } | { ok: false; error: string } {
   if (!cfg || typeof cfg !== 'object') return { ok: false, error: 'Config must be an object' };
@@ -659,7 +721,7 @@ export async function resolveWorkflowConfig(
   tenantId: string | null | undefined,
   type: WorkflowType,
   companyId?: string | null
-): Promise<RecruitmentWorkflowConfig | PreboardingWorkflowConfig | OnboardingWorkflowConfig | RequisitionWorkflowConfig | JobApprovalWorkflowConfig | BgvActionApprovalConfig> {
+): Promise<RecruitmentWorkflowConfig | PreboardingWorkflowConfig | OnboardingWorkflowConfig | RequisitionWorkflowConfig | JobApprovalWorkflowConfig | BgvActionApprovalConfig | FeedbackApprovalConfig> {
   const defaults = DEFAULT_CONFIGS[type];
   if (!tenantId) return defaults;
   try {
@@ -707,6 +769,11 @@ export async function resolveWorkflowConfig(
       const v = validateBgvActionConfig(parsed);
       return v.ok ? v.value : defaults;
     }
+    if (type === 'feedback') {
+      // Same replace-merge strategy (tier list has no stable keys).
+      const v = validateFeedbackConfig(parsed);
+      return v.ok ? v.value : defaults;
+    }
     const v = validateOnboardingConfig({ ...defaults, ...(parsed as object) });
     return v.ok ? v.value : defaults;
   } catch {
@@ -726,6 +793,9 @@ export async function resolveOnboardingConfig(db: any, tenantId: string | null |
 }
 export async function resolveRequisitionConfig(db: any, tenantId: string | null | undefined, companyId?: string | null): Promise<RequisitionWorkflowConfig> {
   return (await resolveWorkflowConfig(db, tenantId, 'requisition', companyId)) as RequisitionWorkflowConfig;
+}
+export async function resolveFeedbackConfig(db: any, tenantId: string | null | undefined, companyId?: string | null): Promise<FeedbackApprovalConfig> {
+  return (await resolveWorkflowConfig(db, tenantId, 'feedback', companyId)) as FeedbackApprovalConfig;
 }
 export async function resolveBgvActionConfig(db: Parameters<typeof resolveWorkflowConfig>[0], tenantId: string | null | undefined, companyId?: string | null): Promise<BgvActionApprovalConfig> {
   return (await resolveWorkflowConfig(db, tenantId, 'bgv_action', companyId)) as BgvActionApprovalConfig;
