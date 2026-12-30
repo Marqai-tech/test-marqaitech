@@ -763,16 +763,17 @@ const OB = {
   addIt(r) {
     let notifySpec = null;
     mut(d => {
-      d.it.unshift({ id: 'ITP-00' + (300 + d.it.length), date: TODAY, status: 'Requested', ...r });
+      d.it.unshift({ id: 'ITP-00' + (300 + d.it.length), date: TODAY, status: 'Requested', role: r.roleProfile || r.role || '', ...r });
       const o = d.onb.find(x => x.id === r.onb); hist(o, 'IT account provisioning request raised');
       if (o && o.empDbId) notifySpec = { title: 'IT account setup started', message: `Your official email (${r.email}) and application access are being provisioned by IT.`, link: '/genspark-onboarding?tab=assets', category: 'onboarding', employeeIds: [o.empDbId] };
     }, 'IT provisioning request submitted');
     if (notifySpec) pushNotify(notifySpec);
     /* LIVE: persist the request (ItProvisioning row + it_setup task +
-       joiner notification) so it survives a reload. */
+       joiner notification) so it survives a reload. roleProfile is the
+       profile chosen on the form (never a designation fallback). */
     const lr = liveRow(r.onb);
     if (lr) {
-      goPersist({ action: 'add-it', employeeDbId: lr.empDbId, email: r.email, username: r.username, apps: r.apps, vpn: r.vpn, device: r.device, itOwner: r.itOwner, remarks: r.remarks }, GO_ASSETS_URL)
+      goPersist({ action: 'add-it', employeeDbId: lr.empDbId, email: r.email, username: r.username, apps: r.apps, roleProfile: r.roleProfile || r.role || '', vpn: r.vpn, device: r.device, itOwner: r.itOwner, remarks: r.remarks }, GO_ASSETS_URL)
         .then(() => refreshLive())
         .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
     }
@@ -830,8 +831,10 @@ const OB = {
     }
   },
   addAsset(a) { mut(d => { d.assets.push({ status: 'Available', to: '', date: '', by: '', ack: '', ackBy: '', ackOn: '', sig: '', ret: '', ...a }); }, 'Asset added to inventory');
-    /* LIVE: create the real Asset row (available in inventory). */
-    goPersist({ action: 'add-asset', assetTag: a.id, name: a.name, category: a.cat, serialNumber: a.serial, brand: a.brand || '', condition: a.cond || 'Good' }, GO_ASSETS_URL)
+    /* LIVE: create the real Asset row (available in inventory) — with the
+       full procurement detail: model, location, purchase date/cost,
+       warranty expiry and notes (Add Asset field completeness). */
+    goPersist({ action: 'add-asset', assetTag: a.id, name: a.name, category: a.cat, serialNumber: a.serial, brand: a.brand || '', model: a.model || '', location: a.loc || '', condition: a.cond || 'Good', purchaseDate: a.pur || '', purchaseCost: a.cost === '' || a.cost === undefined || a.cost === null ? null : Number(a.cost), warrantyExpiry: a.war || '', notes: a.notes || '' }, GO_ASSETS_URL)
       .then(() => refreshLive())
       .catch(e => toast(`Server save failed: ${e.message}`, 'error'));
   },
@@ -1034,6 +1037,7 @@ const OB = {
       managers: data.managers || [],
       employees: data.employees || [],
       itOwners: data.itOwners || [],
+      roleProfiles: data.roleProfiles || [],
       hrTeam: data.hrTeam || [],
       payrollOwners: data.payrollOwners || [],
       locations: data.locations || [],

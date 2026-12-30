@@ -97,6 +97,7 @@ export async function GET(req: NextRequest) {
       employees,
       requisitions,
       approvalRow,
+      roleRows,
     ] = await Promise.all([
       db.department
         .findMany({
@@ -172,6 +173,16 @@ export async function GET(req: NextRequest) {
           select: { value: true, dataType: true },
         })
         .catch(() => null),
+      // Role profiles (Company → Roles & Permissions) — the Role Profile
+      // picker on Assets & IT → IT Provisioning sources these names.
+      db.role
+        .findMany({
+          where: { status: 'active', OR: [{ companyId: null }, ...(companyId ? [{ companyId }] : [])] },
+          orderBy: { level: 'asc' },
+          select: { name: true, key: true },
+          take: 60,
+        })
+        .catch(() => []),
     ]);
 
     // Departments: dedupe by name (same rule as /api/departments).
@@ -382,6 +393,18 @@ export async function GET(req: NextRequest) {
       } catch { /* keep default */ }
     }
 
+    // Role profiles for the IT provisioning picker — deduped display names
+    // (the Role table can hold both "IT Admin" and "IT Administrator").
+    const seenRole = new Set<string>();
+    const roleProfiles = (roleRows as Array<{ name: string; key: string }>)
+      .filter((r) => {
+        const k = (r.name || '').toLowerCase().trim();
+        if (!k || seenRole.has(k)) return false;
+        seenRole.add(k);
+        return true;
+      })
+      .map((r) => r.name);
+
     return NextResponse.json(
       {
         departments: deptNames,
@@ -417,6 +440,7 @@ export async function GET(req: NextRequest) {
         managers: managersOut,
         employees: employeesOut,
         itOwners: itOwnersOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
+        roleProfiles,
         hrTeam: hrTeamOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
         payrollOwners: payrollOwnersOut.map((e) => ({ id: e.id, name: e.name, employeeId: e.employeeId, designation: e.designation })),
         locations,

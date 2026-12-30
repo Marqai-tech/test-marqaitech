@@ -182,6 +182,10 @@ function TaskDrawer({ s, t, nav, onClose }) {
 /* ---------------- ASSETS & IT ---------------- */
 function AssetsPage({ s, nav, params }) {
   const [tab, setTab] = useState(params.tab || 'overview');
+  /* Status filter preset for the IT Provisioning tab — set when the HR user
+     clicks the "IT Requests Open" KPI so the KPI number and the rows the
+     table shows always agree (Open = Requested + In Progress). */
+  const [itFs, setItFs] = useState('');
   useEffect(() => { if (params.tab) setTab(params.tab); }, [params.tab]);
   const alloc = s.assets.filter(a => a.status === 'Allocated');
   const ackRate = alloc.length ? Math.round(alloc.filter(a => a.ack === 'Acknowledged').length / alloc.length * 100) : 0;
@@ -190,13 +194,13 @@ function AssetsPage({ s, nav, params }) {
     <PageHead crumbs={['Assets & IT']} icon="monitor" title="Equipment & IT Readiness Board" sub="Make sure every joiner has accounts and equipment ready before Day 1" right={<Btn icon="calendar">Last 30 Days</Btn>} />
     <div className="grid g4 mb16">
       <Kpi2 icon="monitor" tone="blue" l="Total Assets Allocated" v={alloc.length} onClick={() => setTab('overview')} />
-      <Kpi2 icon="key" tone="green" l="IT Requests Open" v={s.it.filter(r => !['Provisioned', 'Rejected'].includes(r.status)).length} onClick={() => setTab('it')} />
+      <Kpi2 icon="key" tone="green" l="IT Requests Open" v={s.it.filter(r => !['Provisioned', 'Rejected'].includes(r.status)).length} onClick={() => { setItFs('Open'); setTab('it'); }} />
       <Kpi2 icon="clock" tone="amber" l="Joiners Awaiting Laptop" v={pendingAlloc} onClick={() => setTab('alloc')} />
       <Kpi2 icon="shieldCheck" tone="purple" l="Acknowledgement Rate" v={ackRate + '%'} onClick={() => setTab('overview')} />
     </div>
     <Tabs value={tab} onChange={setTab} tabs={[{ id: 'overview', label: 'Assets Overview', icon: 'grid' }, { id: 'it', label: 'IT Account Provisioning', icon: 'user' }, { id: 'alloc', label: 'Asset Allocation', icon: 'layers' }, { id: 'inv', label: 'Inventory', icon: 'inbox', count: s.assets.filter(a => a.status === 'Available').length }]} />
     {tab === 'overview' && <AssetOverview s={s} />}
-    {tab === 'it' && <ItProvision s={s} pre={params.id} />}
+    {tab === 'it' && <ItProvision s={s} pre={params.id} fs={itFs} />}
     {tab === 'alloc' && <AssetAlloc s={s} pre={params.id} />}
     {tab === 'inv' && <Inventory s={s} />}
   </div>;
@@ -214,7 +218,7 @@ function AssetOverview({ s }) {
       { k: 'cond', label: 'Condition', r: a => <Pill tone={a.cond === 'Excellent' ? 'blue' : 'green'}>{a.cond}</Pill> },
       { k: 'ack', label: 'Acknowledgement', r: a => a.ack === 'Acknowledged' ? <a onClick={() => setSigV(a)}>View Signature</a> : <Pill s="Pending" dot /> },
       { k: 'x', label: 'Actions', nosort: true, stop: true, r: a => <div className="row" style={{ gap: 4 }}><button className="iconbtn" style={{ width: 28, height: 28, color: 'var(--g)' }} onClick={() => setView(a)}><Icon n="eye" s={15} /></button><RowMenu items={[{ label: 'View Details', icon: 'eye', onClick: () => setView(a) }, a.ack === 'Pending' && { label: 'Send acknowledgement reminder', icon: 'send', onClick: () => OB.remind([a.to], 'asset acknowledgement') }, a.ack === 'Pending' && { label: 'Acknowledge with signature', icon: 'pen', onClick: () => setAckM(a) }, { label: 'Download Assignment Receipt', icon: 'download', onClick: () => toast('Assignment receipt downloaded') }, '-', { label: 'Return / Revoke Asset', icon: 'refresh', danger: true, onClick: () => setRet(a) }]} /></div> }]} />
-    {view && <Modal title={view.name} sub={`${view.id} · ${view.serial || 'no serial'}`} icon="laptop" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Assigned to</dt><dd>{onbName(s, view.to) || view.assignName || '—'}</dd><dt>Brand / Model</dt><dd>{view.brand || '—'}</dd><dt>Serial number</dt><dd>{view.serial || '—'}</dd><dt>Category</dt><dd>{view.cat}</dd><dt>Issued</dt><dd>{fmtD(view.date)} by {view.by}</dd><dt>Condition</dt><dd>{view.cond}</dd><dt>Expected return</dt><dd>{view.ret ? fmtD(view.ret) : 'Not applicable'}</dd><dt>Acknowledgement</dt><dd>{view.ack === 'Acknowledged' ? <>Acknowledged{view.ackBy ? ` by ${view.ackBy}` : ''}{view.ackOn ? ` · ${fmtD(view.ackOn)}` : ''} — <a onClick={() => { setView(null); setSigV(view); }}>view signature</a></> : <Pill s="Pending" />}</dd><dt>History</dt><dd style={{ fontWeight: 400 }}>Purchased → In inventory → Allocated {fmtD(view.date)}</dd></dl></Modal>}
+    {view && <Modal title={view.name} sub={`${view.id} · ${view.serial || 'no serial'}`} icon="laptop" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Assigned to</dt><dd>{onbName(s, view.to) || view.assignName || '—'}</dd><dt>Brand / Model</dt><dd>{[view.brand, view.model].filter(Boolean).join(' · ') || '—'}</dd><dt>Serial number</dt><dd>{view.serial || '—'}</dd><dt>Category</dt><dd>{view.cat}</dd><dt>Issued</dt><dd>{fmtD(view.date)} by {view.by}</dd><dt>Condition</dt><dd>{view.cond}</dd><dt>Expected return</dt><dd>{view.ret ? fmtD(view.ret) : 'Not applicable'}</dd><dt>Acknowledgement</dt><dd>{view.ack === 'Acknowledged' ? <>Acknowledged{view.ackBy ? ` by ${view.ackBy}` : ''}{view.ackOn ? ` · ${fmtD(view.ackOn)}` : ''} — <a onClick={() => { setView(null); setSigV(view); }}>view signature</a></> : <Pill s="Pending" />}</dd><dt>History</dt><dd style={{ fontWeight: 400 }}>Purchased → In inventory → Allocated {fmtD(view.date)}</dd></dl></Modal>}
     {ret && <ReturnModal a={ret} onClose={() => setRet(null)} />}
     {ackM && <AckAssetModal a={ackM} s={s} onClose={() => setAckM(null)} />}
     {sigV && <SigViewModal a={sigV} s={s} onClose={() => setSigV(null)} />}
@@ -258,14 +262,20 @@ function SigViewModal({ a, s, onClose }) {
     </div> : <div className="note amber"><Icon n="alert" s={16} />No signature image stored for this acknowledgement — re-acknowledge to capture one.</div>}
   </Modal>;
 }
-function ItProvision({ s, pre }) {
-  const blank = { onb: pre || '', email: '', username: '', apps: [], vpn: true, device: 'Laptop', itOwner: (s.sync?.itOwners?.[0]?.name) || 'Ramesh K', remarks: '' };
-  const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [fs, setFs] = useState(''); const [view, setView] = useState(null); const [rej, setRej] = useState(null);
+function ItProvision({ s, pre, fs: fsPreset }) {
+  const blank = { onb: pre || '', email: '', username: '', apps: [], roleProfile: '', vpn: true, device: 'Laptop', itOwner: (s.sync?.itOwners?.[0]?.name) || 'Ramesh K', remarks: '' };
+  const [f, setF] = useState(blank); const [e, setE] = useState({}); const [q, setQ] = useState(''); const [fs, setFs] = useState(fsPreset || ''); const [view, setView] = useState(null); const [rej, setRej] = useState(null);
+  useEffect(() => { setFs(fsPreset || ''); }, [fsPreset]);
+  /* Role profiles come from the Company module (Roles & Permissions) via
+     live sync — NOT the employee's designation. */
+  const roleOpts = (s.sync?.roleProfiles?.length ? s.sync.roleProfiles : ['Employee', 'Manager', 'HR Administrator', 'IT Administrator', 'Recruiter', 'Finance', 'Read-only']);
   const o = s.onb.find(x => x.id === f.onb);
   const pick = id => { const x = s.onb.find(y => y.id === id); setF({ ...f, onb: id, email: x ? x.workEmail : '', username: x ? x.workEmail.split('@')[0] : '' }); setE({}); };
   useEffect(() => { if (pre) pick(pre); }, [pre]);
-  const submit = () => { const er = validate(f, { onb: { req: 1, label: 'Employee' }, email: { req: 1, email: 1, label: 'Official email', fn: v => s.it.some(r => r.email === v && r.status !== 'Rejected') ? 'A request already exists for this email' : '' }, username: { req: 1, label: 'Login username', pattern: /^[a-z0-9._]+$/, msg: 'Use lowercase letters, numbers, dot or underscore' }, apps: { req: 1, label: 'At least one application' }, itOwner: { req: 1, label: 'IT owner' } }); setE(er); if (Object.keys(er).length) return; OB.addIt(f); setF(blank); };
-  const rows = s.it.map(r => ({ ...r, _o: s.onb.find(x => x.id === r.onb) || {} })).filter(r => (r._o.name + r.email + r.id).toLowerCase().includes(q.toLowerCase()) && (!fs || r.status === fs));
+  const submit = () => { const er = validate(f, { onb: { req: 1, label: 'Employee' }, email: { req: 1, email: 1, label: 'Official email', fn: v => s.it.some(r => r.email === v && r.status !== 'Rejected') ? 'A request already exists for this email' : '' }, username: { req: 1, label: 'Login username', pattern: /^[a-z0-9._]+$/, msg: 'Use lowercase letters, numbers, dot or underscore' }, apps: { req: 1, label: 'At least one application' }, roleProfile: { req: 1, label: 'Role profile' }, itOwner: { req: 1, label: 'IT owner' } }); setE(er); if (Object.keys(er).length) return; OB.addIt(f); setF(blank); };
+  /* "Open" = Requested + In Progress (matches the IT Requests Open KPI). */
+  const OPEN = 'Open (Requested + In Progress)';
+  const rows = s.it.map(r => ({ ...r, _o: s.onb.find(x => x.id === r.onb) || {} })).filter(r => (r._o.name + r.email + r.id).toLowerCase().includes(q.toLowerCase()) && (!fs || (fs === OPEN ? ['Requested', 'In Progress'].includes(r.status) : r.status === fs)));
   const next = { Requested: 'In Progress', 'In Progress': 'Provisioned' };
   // ── Provisioning clarity for HR: who is DONE vs who is NOT ──
   const active = activeOnb(s);
@@ -288,19 +298,20 @@ function ItProvision({ s, pre }) {
         <Field label="Device Requirement"><Sel value={f.device} onChange={v => setF({ ...f, device: v })} options={['Laptop', 'Desktop', 'BYOD', 'None']} /></Field>
         <Field label="IT Owner" req err={e.itOwner}><Sel value={f.itOwner} onChange={v => setF({ ...f, itOwner: v })} options={itOwnerOpts} /></Field>
         <Field label="Application Access" req err={e.apps} className="span3"><ChipSel value={f.apps} options={['Microsoft 365', 'Google Workspace', 'Slack', 'Jira', 'Confluence', 'GitHub', 'Salesforce', 'HubSpot', 'Workday', 'Zoho Books', 'Figma']} onChange={v => setF({ ...f, apps: v })} /></Field>
+        <Field label="Role Profile" req err={e.roleProfile} hint="From Company → Roles & Permissions"><Sel value={f.roleProfile} bad={e.roleProfile} onChange={v => setF({ ...f, roleProfile: v })} options={roleOpts} placeholder="Select role profile" /></Field>
         <Field label="VPN Access"><div className="row" style={{ height: 36 }}><Toggle on={f.vpn} onChange={v => setF({ ...f, vpn: v })} /><span className="sm">{f.vpn ? 'Enabled' : 'Disabled'}</span></div></Field>
         <Field label="Remarks"><Inp value={f.remarks} onChange={x => setF({ ...f, remarks: x.target.value })} placeholder="Optional" /></Field>
       </div>
       <div className="row mt16" style={{ justifyContent: 'flex-end' }}><Btn icon="refresh" onClick={() => { setF(blank); setE({}); }}>Reset</Btn><Btn v="primary" icon="send" onClick={submit}>Submit Request</Btn></div>
     </div></div>
-    <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><b>IT Provisioning Requests ({rows.length})</b><span className="sp" /><SearchBox value={q} onChange={setQ} placeholder="Search by employee, email or request ID…" /><FSel icon="filter" label="Status" value={fs} onChange={setFs} options={['Requested', 'In Progress', 'Provisioned', 'Rejected']} /><ExportBtn rows={rows} name="IT Provisioning Requests" cols={[{ k: 'id', label: 'Request ID' }, { k: 'n', label: 'Employee', x: r => r._o.name }, { k: 'email', label: 'Official Email' }, { k: 'username', label: 'Username' }, { k: 'apps', label: 'Applications', x: r => r.apps.join('; ') }, { k: 'role', label: 'Role' }, { k: 'vpn', label: 'VPN', x: r => r.vpn ? 'Yes' : 'No' }, { k: 'device', label: 'Device' }, { k: 'status', label: 'Status' }, { k: 'date', label: 'Request Date', x: r => fmtD(r.date) }]} /></div>
+    <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><b>IT Provisioning Requests ({rows.length}{fs === OPEN ? ' open' : ''})</b><span className="sp" /><SearchBox value={q} onChange={setQ} placeholder="Search by employee, email or request ID…" /><FSel icon="filter" label="Status" value={fs} onChange={setFs} options={[OPEN, 'Requested', 'In Progress', 'Provisioned', 'Rejected']} /><ExportBtn rows={rows} name="IT Provisioning Requests" cols={[{ k: 'id', label: 'Request ID' }, { k: 'n', label: 'Employee', x: r => r._o.name }, { k: 'email', label: 'Official Email' }, { k: 'username', label: 'Username' }, { k: 'apps', label: 'Applications', x: r => r.apps.join('; ') }, { k: 'role', label: 'Role Profile' }, { k: 'vpn', label: 'VPN', x: r => r.vpn ? 'Yes' : 'No' }, { k: 'device', label: 'Device' }, { k: 'status', label: 'Status' }, { k: 'date', label: 'Request Date', x: r => fmtD(r.date) }]} /></div>
       <DataTable rows={rows} cols={[
         { k: 'id', label: 'Request ID', r: r => <span className="sb">{r.id}</span> }, { k: 'n', label: 'Employee', r: r => <Emp name={r._o.name || '—'} sub={r._o.emp} s={26} /> }, { k: 'd', label: 'Department', r: r => r._o.dept },
-        { k: 'email', label: 'Official Email', r: r => <span className="sm">{r.email}</span> }, { k: 'apps', label: 'Application Access', nosort: true, r: r => <span className="sm">{r.apps.slice(0, 2).join(', ')}{r.apps.length > 2 ? ` +${r.apps.length - 2}` : ''}</span> },
-        { k: 'role', label: 'Role Profile' }, { k: 'vpn', label: 'VPN', r: r => r.vpn ? <Icon n="checkCircle" s={16} c="#15965f" /> : <Icon n="xCircle" s={16} c="#cf3434" /> }, { k: 'device', label: 'Device' },
+        { k: 'email', label: 'Official Email', r: r => <span className="sm">{r.email}</span> }, { k: 'apps', label: 'Application Access', nosort: true, r: r => <span className="sm">{r.apps.length ? r.apps.slice(0, 2).join(', ') + (r.apps.length > 2 ? ` +${r.apps.length - 2}` : '') : '—'}</span> },
+        { k: 'role', label: 'Role Profile', r: r => <span className="sm">{r.role || '—'}</span> }, { k: 'vpn', label: 'VPN', r: r => r.vpn ? <Icon n="checkCircle" s={16} c="#15965f" /> : <Icon n="xCircle" s={16} c="#cf3434" /> }, { k: 'device', label: 'Device' },
         { k: 'status', label: 'Status', r: r => <Pill s={r.status} /> }, { k: 'date', label: 'Request Date', r: r => fmtD(r.date) },
         { k: 'a', label: 'Actions', nosort: true, stop: true, r: r => <div className="row" style={{ gap: 4 }}><button className="lnk" onClick={() => setView(r)}><Icon n="eye" s={13} />View</button>{next[r.status] && <Btn size="xs" v="primary" onClick={() => OB.setIt(r.id, next[r.status])}>{r.status === 'Requested' ? 'Start' : 'Mark Provisioned'}</Btn>}{r.status === 'Requested' && <Btn size="xs" v="danger" onClick={() => setRej(r)}>Reject</Btn>}</div> }]} /></div>
-    {view && <Modal title={view.id} sub={view._o.name} icon="key" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Official email</dt><dd>{view.email}</dd><dt>Username</dt><dd>{view.username}</dd><dt>Applications</dt><dd>{view.apps.join(', ')}</dd><dt>Role profile</dt><dd>{view.role}</dd><dt>VPN</dt><dd>{view.vpn ? 'Enabled' : 'No'}</dd><dt>Device</dt><dd>{view.device}</dd><dt>IT owner</dt><dd>{view.itOwner}</dd><dt>Status</dt><dd><Pill s={view.status} /></dd><dt>Remarks</dt><dd>{view.remarks || '—'}</dd></dl></Modal>}
+    {view && <Modal title={view.id} sub={view._o.name} icon="key" onClose={() => setView(null)} footer={<Btn onClick={() => setView(null)}>Close</Btn>}><dl className="kv" style={{ margin: 0 }}><dt>Official email</dt><dd>{view.email}</dd><dt>Username</dt><dd>{view.username}</dd><dt>Applications</dt><dd>{view.apps.join(', ')}</dd><dt>Role profile</dt><dd>{view.role || '—'}</dd><dt>VPN</dt><dd>{view.vpn ? 'Enabled' : 'No'}</dd><dt>Device</dt><dd>{view.device}</dd><dt>IT owner</dt><dd>{view.itOwner}</dd><dt>Status</dt><dd><Pill s={view.status} /></dd><dt>Remarks</dt><dd>{view.remarks || '—'}</dd></dl></Modal>}
     {rej && <Confirm title="Reject IT request" danger withReason msg="HR will be notified to correct and resubmit." okLabel="Reject" onClose={() => setRej(null)} onOk={r => OB.setIt(rej.id, 'Rejected', r)} />}
   </div>;
 }
@@ -320,8 +331,8 @@ function AssetAlloc({ s, pre }) {
       <div className="fgrid f5">
         <Field label="Asset Type / Category"><Sel value={f.cat} onChange={v => setF({ ...f, cat: v, asset: '' })} options={['Laptop', 'Monitor', 'Accessory', 'Mobile']} placeholder="All categories" /></Field>
         <Field label="Asset ID" req err={e.asset} className="span2"><Sel value={f.asset} bad={e.asset} onChange={v => { setF({ ...f, asset: v }); setE({ ...e, asset: '' }); }} options={avail.map(x => ({ value: x.id, label: `${x.id} - ${x.name}` }))} placeholder={avail.length ? 'Select available asset' : 'No assets available'} /></Field>
-        <Field label="Serial Number"><Inp readOnly value={a?.serial || ''} placeholder="Auto" /></Field>
-        <Field label="Brand / Model"><Inp readOnly value={a?.brand || ''} placeholder="Auto" /></Field>
+        <Field label="Serial Number"><Inp readOnly value={a?.serial || ''} placeholder="Auto — from the asset record" /></Field>
+        <Field label="Brand / Model"><Inp readOnly value={[a?.brand, a?.model].filter(Boolean).join(' · ') || ''} placeholder="Auto — from the asset record" /></Field>
         <Field label="Employee" req err={e.onb} className="span2"><Sel value={f.onb} bad={e.onb} onChange={v => { setF({ ...f, onb: v }); setE({ ...e, onb: '' }); }} options={activeOnb(s).map(o => ({ value: o.id, label: `${o.emp} - ${o.name}` }))} placeholder="Select employee" /></Field>
         <Field label="Employee ID"><Inp readOnly value={(s.onb.find(x => x.id === f.onb) || {}).emp || ''} placeholder="Auto — from preboarding" /></Field>
         <Field label="Department"><Inp readOnly value={(s.onb.find(x => x.id === f.onb) || {}).dept || ''} placeholder="Auto" /></Field>
@@ -348,7 +359,7 @@ function AssetAlloc({ s, pre }) {
   </div>;
 }
 function Inventory({ s }) {
-  const [add, setAdd] = useState(false); const [f, setF] = useState({ id: '', name: '', cat: 'Laptop', serial: '', brand: '', cond: 'Good' }); const [e, setE] = useState({}); const [fs, setFs] = useState('');
+  const [add, setAdd] = useState(false); const [f, setF] = useState({ id: '', name: '', cat: 'Laptop', serial: '', brand: '', model: '', cond: 'Good', loc: '', pur: '', cost: '', war: '', notes: '' }); const [e, setE] = useState({}); const [fs, setFs] = useState('');
   const rows = s.assets.filter(a => !fs || a.status === fs);
   /* Category cards — the canonical four plus any category actually present
      in inventory (e.g. Mouse, Keyboard…), with proper plurals. Stock chips:
@@ -357,12 +368,26 @@ function Inventory({ s }) {
   const PLURAL = { Laptop: 'Laptops', Monitor: 'Monitors', Accessory: 'Accessories', Mobile: 'Mobiles', Mouse: 'Mice', Keyboard: 'Keyboards', Headset: 'Headsets', Desktop: 'Desktops', Tablet: 'Tablets', Dock: 'Docks' };
   const extraCats = [...new Set(s.assets.map(a => a.cat))].filter(c => !['Laptop', 'Monitor', 'Accessory', 'Mobile'].includes(c));
   const cats = [...['Laptop', 'Monitor', 'Accessory', 'Mobile'], ...extraCats].slice(0, 8);
+  const LOC_OPTS = ['Hyderabad HQ', 'Bangalore Office', 'Mumbai BKC', 'Chennai Office', 'Remote / WFH Stock', 'Vendor'];
   return <div>
     <div className="grid g4 mb16">{cats.map(c => { const all = s.assets.filter(a => a.cat === c); const av = all.filter(a => a.status === 'Available').length; return <div key={c} className="card pad"><div className="row"><b>{PLURAL[c] || (c + 's')}</b><span className="sp" />{all.length > 0 && av === 0 && <Pill tone="red">Out of stock</Pill>}{av > 0 && av <= 2 && <Pill tone="amber">Low stock</Pill>}</div><div className="row mt8"><span style={{ fontSize: 22, fontWeight: 800 }}>{av}</span><span className="sm mut">available of {all.length}</span></div></div>; })}</div>
     <div className="card"><div className="row" style={{ padding: 12, gap: 10 }}><b>Asset Inventory</b><FSel icon="filter" label="Status" value={fs} onChange={setFs} options={['Available', 'Allocated', 'In Repair', 'Retired']} /><span className="sp" /><Btn v="primary" size="sm" icon="plus" onClick={() => setAdd(true)}>Add Asset</Btn></div>
-      <DataTable rows={rows} cols={[{ k: 'id', label: 'Asset ID' }, { k: 'name', label: 'Name' }, { k: 'cat', label: 'Category' }, { k: 'serial', label: 'Serial' }, { k: 'brand', label: 'Brand' }, { k: 'cond', label: 'Condition' }, { k: 'status', label: 'Status', r: a => <Pill s={a.status} /> }, { k: 'to', label: 'Assigned To', r: a => a.to ? onbName(s, a.to) : (a.assignName || '—') }]} /></div>
-    {add && <Modal title="Add Asset to Inventory" icon="plus" onClose={() => setAdd(false)} footer={<><Btn onClick={() => setAdd(false)}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate(f, { id: { req: 1, label: 'Asset ID', fn: v => s.assets.some(a => a.id === v) ? 'Asset ID already exists' : '' }, name: { req: 1, label: 'Name' }, serial: { req: 1, label: 'Serial number', fn: v => s.assets.some(a => a.serial === v) ? 'Serial already exists' : '' } }); setE(er); if (Object.keys(er).length) return; OB.addAsset(f); setAdd(false); }}>Add</Btn></>}>
-      <div className="fgrid f2"><Field label="Asset ID" req err={e.id}><Inp value={f.id} bad={e.id} onChange={x => setF({ ...f, id: x.target.value.toUpperCase() })} placeholder="AST-00xxx" /></Field><Field label="Category" req><Sel value={f.cat} onChange={v => setF({ ...f, cat: v })} options={cats} /></Field><Field label="Asset Name" req err={e.name}><Inp value={f.name} bad={e.name} onChange={x => setF({ ...f, name: x.target.value })} /></Field><Field label="Serial Number" req err={e.serial}><Inp value={f.serial} bad={e.serial} onChange={x => setF({ ...f, serial: x.target.value.toUpperCase() })} /></Field><Field label="Brand / Model"><Inp value={f.brand} onChange={x => setF({ ...f, brand: x.target.value })} /></Field><Field label="Condition"><Sel value={f.cond} onChange={v => setF({ ...f, cond: v })} options={['Excellent', 'Good', 'Fair']} /></Field></div>
+      <DataTable rows={rows} cols={[{ k: 'id', label: 'Asset ID' }, { k: 'name', label: 'Name' }, { k: 'cat', label: 'Category' }, { k: 'serial', label: 'Serial' }, { k: 'brand', label: 'Brand' }, { k: 'cond', label: 'Condition' }, { k: 'loc', label: 'Location' }, { k: 'war', label: 'Warranty', r: a => <span className="sm">{a.war ? fmtD(a.war) : '—'}</span> }, { k: 'status', label: 'Status', r: a => <Pill s={a.status} /> }, { k: 'to', label: 'Assigned To', r: a => a.to ? onbName(s, a.to) : (a.assignName || '—') }]} /></div>
+    {add && <Modal title="Add Asset to Inventory" icon="plus" w={640} onClose={() => setAdd(false)} footer={<><Btn onClick={() => setAdd(false)}>Cancel</Btn><Btn v="primary" onClick={() => { const er = validate(f, { id: { req: 1, label: 'Asset ID', fn: v => s.assets.some(a => a.id === v) ? 'Asset ID already exists' : '' }, name: { req: 1, label: 'Name' }, serial: { req: 1, label: 'Serial number', fn: v => s.assets.some(a => a.serial === v) ? 'Serial already exists' : '' }, cost: { fn: v => v !== '' && v !== null && (!Number.isFinite(Number(v)) || Number(v) < 0) ? 'Enter a valid non-negative amount' : '' } }); setE(er); if (Object.keys(er).length) return; OB.addAsset({ ...f, cost: f.cost === '' ? '' : Number(f.cost) }); setAdd(false); }}>Add</Btn></>}>
+      <div className="fgrid f2">
+        <Field label="Asset ID" req err={e.id}><Inp value={f.id} bad={e.id} onChange={x => setF({ ...f, id: x.target.value.toUpperCase() })} placeholder="AST-00xxx" /></Field>
+        <Field label="Category" req><Sel value={f.cat} onChange={v => setF({ ...f, cat: v })} options={cats} /></Field>
+        <Field label="Asset Name" req err={e.name}><Inp value={f.name} bad={e.name} onChange={x => setF({ ...f, name: x.target.value })} /></Field>
+        <Field label="Serial Number" req err={e.serial}><Inp value={f.serial} bad={e.serial} onChange={x => setF({ ...f, serial: x.target.value.toUpperCase() })} /></Field>
+        <Field label="Brand"><Inp value={f.brand} onChange={x => setF({ ...f, brand: x.target.value })} placeholder="e.g. Dell / Apple / Lenovo" /></Field>
+        <Field label="Model"><Inp value={f.model} onChange={x => setF({ ...f, model: x.target.value })} placeholder="e.g. Latitude 5540 / MacBook Pro 14" /></Field>
+        <Field label="Condition"><Sel value={f.cond} onChange={v => setF({ ...f, cond: v })} options={['Excellent', 'Good', 'Fair']} /></Field>
+        <Field label="Location"><Sel value={f.loc} onChange={v => setF({ ...f, loc: v })} options={LOC_OPTS} placeholder="Where the asset is kept" /></Field>
+        <Field label="Purchase Date"><Inp type="date" value={f.pur} onChange={x => setF({ ...f, pur: x.target.value })} /></Field>
+        <Field label="Purchase Cost (₹)" err={e.cost}><Inp type="number" value={f.cost} bad={e.cost} onChange={x => setF({ ...f, cost: x.target.value })} placeholder="e.g. 85000" /></Field>
+        <Field label="Warranty Expiry"><Inp type="date" value={f.war} onChange={x => setF({ ...f, war: x.target.value })} /></Field>
+        <Field label="Notes" className="span2"><Inp value={f.notes} onChange={x => setF({ ...f, notes: x.target.value })} placeholder="Optional — accessories, config, remarks…" /></Field>
+      </div>
     </Modal>}
   </div>;
 }
