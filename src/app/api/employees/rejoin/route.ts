@@ -82,19 +82,28 @@ export async function GET(request: Request) {
     ].filter(Boolean).join('\n         ');
     const rejoinRows = (await db.$queryRawUnsafe(`SELECT DISTINCT "employeeId" FROM "Rejoin" WHERE "status" IN ('pending','approved','processing')`) as any[]) || [];
     const inFlight = new Set<string>(rejoinRows.map((r) => String(r.employeeId || '')));
+    // QA cycle F — only reference the lateral aliases that were actually joined.
+    // On a tenant where nobody has raised a Termination yet the "Termination"
+    // table does not exist, and the unconditional tt.* references made Postgres
+    // fail the whole query ("missing FROM-clause entry for table tt") — the
+    // catch below then returned an EMPTY former-employee list with a 200.
+    const selTerm = hasTerm ? `tt."termLwd", tt."termExitType", tt."termReason"` : `NULL::timestamp AS "termLwd", NULL::text AS "termExitType", NULL::text AS "termReason"`;
+    const selRes = hasRes ? `rr."resLwd", rr."resReason"` : `NULL::timestamp AS "resLwd", NULL::text AS "resReason"`;
+    const lwdExpr = [hasTerm ? 'tt."termLwd"' : null, hasRes ? 'rr."resLwd"' : null].filter(Boolean);
+    const orderBy = lwdExpr.length ? `ORDER BY COALESCE(${lwdExpr.join(', ')}) DESC NULLS LAST, e."firstName" ASC` : `ORDER BY e."firstName" ASC`;
     const rows = (await db.$queryRawUnsafe(
       `SELECT e."id", e."firstName", e."lastName", e."employeeId" AS "code", e."status", e."lifecycleStatus", e."userId",
               e."dateOfBirth", e."phone", e."personalEmail", e."address",
               e."panNumber", e."aadhaarNumber", e."bankName", e."bankAccountNo", e."bankIfscCode",
               e."emergencyContactName", e."emergencyContactPhone", e."dateOfJoining",
               d."name" AS "deptName", des."title" AS "desgTitle",
-              tt."termLwd", tt."termExitType", tt."termReason", rr."resLwd", rr."resReason"
+              ${selTerm}, ${selRes}
          FROM "Employee" e
          LEFT JOIN "Department" d ON d."id" = e."departmentId"
          LEFT JOIN "Designation" des ON des."id" = e."designationId"
          ${lateral}
         WHERE ${conds.join(' AND ')}
-        ORDER BY COALESCE(tt."termLwd", rr."resLwd") DESC NULLS LAST, e."firstName" ASC LIMIT 200`,
+        ${orderBy} LIMIT 200`,
       ...params,
     )) as any[];
     const ids = rows.map((r) => String(r.id));
