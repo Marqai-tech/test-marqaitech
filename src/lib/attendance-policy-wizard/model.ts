@@ -443,8 +443,12 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     if (intFail(w.minFullDayMinutes) || w.minFullDayMinutes < 1 || w.minFullDayMinutes > 1440) {
       fail("minFullDayMinutes", "Minimum full-day must be between 1 and 1440 minutes");
     }
-    if (intFail(w.halfDayMinutes) || w.halfDayMinutes < 1 || w.halfDayMinutes >= w.minFullDayMinutes) {
-      fail("halfDayMinutes", "Half-day threshold must be below the full-day minimum");
+    /* BUG_012: exact wording from the bug report; NaN (cleared field) is a
+     * separate "required" case handled below (BUG_013). */
+    if (intFail(w.halfDayMinutes)) {
+      fail("halfDayMinutes", "This field is required"); // BUG_013
+    } else if (w.halfDayMinutes < 1 || w.halfDayMinutes >= w.minFullDayMinutes) {
+      fail("halfDayMinutes", "Half-day threshold must be less than minimum full-day");
     }
     if (intFail(w.policyBreakMinutes) || w.policyBreakMinutes < 0 || w.policyBreakMinutes > 240) {
       fail("policyBreakMinutes", "Lunch break must be between 0 and 240 minutes");

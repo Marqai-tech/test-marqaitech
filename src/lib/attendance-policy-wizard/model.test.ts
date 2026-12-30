@@ -515,6 +515,19 @@ test("step 4 validation: half-day below full-day; LOP weight 0-1", () => {
   assert.ok(validateStep("working-hours", d).errors.lopWeightHalfDay);
 });
 
+/* ─── BUG_012: half-day above full-day shows the exact message ─── */
+test("BUG_012: full-day 480 + half-day 500 is blocked with the exact message", () => {
+  const d = createDefaultPolicyDraft();
+  d.workingHours.minFullDayMinutes = 480;
+  d.workingHours.halfDayMinutes = 500;
+  const r = validateStep("working-hours", d);
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.errors.halfDayMinutes,
+    "Half-day threshold must be less than minimum full-day",
+  );
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();
