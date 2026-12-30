@@ -9,29 +9,15 @@ import { getAuthHeaders } from '@/lib/token-storage';
 import { useCompanyContextStore } from '@/store/companyContextStore';
 import './ob-styles.css';
 
+// Preboarding embedded screens REMOVED (2026-12-30 user request — the
+// Preboarding tab group is gone from the module sidebar; /preboarding/*
+// routes stay alive standalone for RBAC but are no longer embedded here).
+// Kept: the REAL BGV Result screen (renamed from "Documents & BGV"). Waits
+// for the vendor BGV result; Failed rows let HR request On hold / Revoke
+// credentials through the configured business approval chain (server-enforced
+// Failed gate + approval history).
 const preScreens = {
-  'pre-dashboard': dynamic(() => import('@/app/(dashboard)/preboarding/page')),
-  'pre-invitation': dynamic(() => import('@/app/(dashboard)/preboarding/invitation/page')),
-  'pre-documents': dynamic(() => import('@/app/(dashboard)/preboarding/documents/page')),
-  'pre-bgv': dynamic(() => import('@/app/(dashboard)/preboarding/bgv/page')),
-  'pre-employee': dynamic(() => import('@/app/(dashboard)/preboarding/employee/page')),
-  'pre-reports': dynamic(() => import('@/app/(dashboard)/preboarding/reports/page')),
-  'pre-settings': dynamic(() => import('@/app/(dashboard)/preboarding/settings/page')),
-  // Onboarding — BGV Result (renamed from "Documents & BGV"): REAL BGV results
-  // screen (was the prototype mock). Waits for the vendor BGV result; Failed
-  // rows let HR request On hold / Revoke credentials through the configured
-  // business approval chain (server-enforced Failed gate + approval history).
   'bgv': dynamic(() => import('@/app/(dashboard)/genspark-onboarding/bgv/page')),
-};
-
-const preRoutes = {
-  '/preboarding': 'pre-dashboard',
-  '/preboarding/invitation': 'pre-invitation',
-  '/preboarding/documents': 'pre-documents',
-  '/preboarding/bgv': 'pre-bgv',
-  '/preboarding/employee': 'pre-employee',
-  '/preboarding/reports': 'pre-reports',
-  '/preboarding/settings': 'pre-settings',
 };
 
 const screens = new Set([
@@ -88,22 +74,9 @@ function EmbeddedOnboarding() {
     return () => { alive = false; };
   }, []);
 
-  function handlePreNavigation(event) {
-    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const target = event.target;
-    const link = target instanceof Element ? target.closest('a[href]') : null;
-    if (!(link instanceof HTMLAnchorElement) || link.target || link.hasAttribute('download')) return;
-    const url = new URL(link.href, window.location.href);
-    if (url.origin !== window.location.origin || url.search || url.hash) return;
-    const tab = preRoutes[url.pathname];
-    if (!tab) return;
-    event.preventDefault();
-    router.push('/genspark-onboarding?tab=' + tab);
-  }
-
-  if (PreScreen) return <div onClickCapture={handlePreNavigation}><PreScreen /></div>;
+  if (PreScreen) return <PreScreen />;
   return <App embeddedPage={page} onNavigate={tab => {
-    // 'bgv' now routes to the REAL BGV Result screen (preScreens) — it is
+    // 'bgv' routes to the REAL BGV Result screen (preScreens) — it is
     // no longer in the mock screens set, so accept it here too.
     if (screens.has(tab) || tab === 'bgv') router.push('/genspark-onboarding?tab=' + encodeURIComponent(tab));
   }} />;

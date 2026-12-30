@@ -596,18 +596,17 @@ export const navSections: NavSection[] = [
   },
 
   // ─── 8. PREBOARDING MODULE — REMOVED (2026-12-29 user request).
-  // Preboarding lives INSIDE the Onboarding module (left sidebar
-  // "Preboarding" group, pre-* tabs embedding the /preboarding pages).
-  // The standalone top-level Preboarding module entry is gone; the
-  // /preboarding/* routes stay alive for the embedded tabs + RBAC.
+  // The standalone top-level Preboarding module entry is gone.
 
-  // ─── 9. ONBOARDING MODULE — renamed "Pre Boarding & Onboarding"
-  // (2026-12-29 user request: one module covering preboarding + onboarding —
-  // Admin View: Dashboard, Start Onboarding, Onboarding List, Assets & IT,
+  // ─── 9. ONBOARDING MODULE — "Pre Boarding & Onboarding"
+  // (2026-12-29 user request: rename + remove the embedded Preboarding
+  // tab group entirely — the left sidebar now shows ONLY the Onboarding
+  // tabs: Dashboard, Start Onboarding, Onboarding List, Assets & IT,
   // Payroll Setup, Task Management, Policy Acknowledgement, Training & Induction,
-  // Manager & Buddy, Follow-up Reviews, BGV Result (after Follow-up Reviews), Templates,
-  // Reports, Settings) + Employee (New Joiner) portal in one self-contained
-  // shell with its own sidebar & topbar.) ───
+  // Manager & Buddy, Follow-up Reviews, BGV Result, Templates, Reports, Settings.
+  // Joiner pipeline logic (offer-accepted → ready-to-onboard) stays server-side;
+  // joiners are created from Recruitment offer-accept or Start Onboarding → Add.)
+  // + Employee (New Joiner) portal in one self-contained shell.) ───
   {
     key: 'genspark-onboarding',
     label: 'Pre Boarding & Onboarding',
@@ -615,15 +614,6 @@ export const navSections: NavSection[] = [
     sectionColor: C.onboarding,
     description: 'Full onboarding module — Admin & Employee portal in one shell',
     items: [
-      { label: "Preboarding", href: "/genspark-onboarding?tab=pre-dashboard", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding", children: [
-        { label: "Dashboard", href: "/genspark-onboarding?tab=pre-dashboard", icon: <FiGrid className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Send Invitation", href: "/genspark-onboarding?tab=pre-invitation", icon: <FiMail className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Review Documents", href: "/genspark-onboarding?tab=pre-documents", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Initiate BGV", href: "/genspark-onboarding?tab=pre-bgv", icon: <FiShield className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Create Employee", href: "/genspark-onboarding?tab=pre-employee", icon: <FiUserPlus className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Reports", href: "/genspark-onboarding?tab=pre-reports", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Settings", href: "/genspark-onboarding?tab=pre-settings", icon: <FiSettings className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-      ] },
       { label: "Onboarding", href: "/genspark-onboarding?tab=dashboard", icon: <FiUserCheck className="w-4 h-4" />, moduleKey: "genspark-onboarding", children: [
         { label: "Dashboard", href: "/genspark-onboarding?tab=dashboard", icon: <FiGrid className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Start Onboarding", href: "/genspark-onboarding?tab=start", icon: <FiUserPlus className="w-4 h-4" />, moduleKey: "genspark-onboarding" },

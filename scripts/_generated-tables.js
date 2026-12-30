@@ -266,6 +266,7 @@ module.exports = [
   "notes" TEXT,
   "device" TEXT,
   "itOwner" TEXT,
+  "requestNumber" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "ItProvisioning_pkey" PRIMARY KEY ("id")
@@ -4434,10 +4435,18 @@ module.exports = [
   "actorUserId" TEXT,
   "actorName" TEXT,
   "actorRole" TEXT,
+  "status" TEXT NOT NULL DEFAULT 'applied',
+  "currentTier" INTEGER,
+  "decidedByUserId" TEXT,
+  "decidedByName" TEXT,
+  "decidedAt" TIMESTAMP(3),
+  "decisionReason" TEXT,
+  "appliedAt" TIMESTAMP(3),
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "Onboarding2BgvAction_pkey" PRIMARY KEY ("id")
 )`,
   `CREATE INDEX IF NOT EXISTS "Onboarding2BgvAction_employeeId_idx" ON "Onboarding2BgvAction"("employeeId")`,
+  `CREATE INDEX IF NOT EXISTS "Onboarding2BgvAction_status_idx" ON "Onboarding2BgvAction"("status")`,
   `CREATE TABLE IF NOT EXISTS "EmployeeLifecycleHistory" (
   "id" TEXT NOT NULL,
   "employeeId" TEXT NOT NULL,
@@ -5142,6 +5151,7 @@ module.exports = [
   `CREATE TABLE IF NOT EXISTS "QrPass" (
   "id" TEXT NOT NULL,
   "tokenHash" TEXT NOT NULL,
+  "manualCode" TEXT,
   "purpose" TEXT NOT NULL,
   "subjectRef" TEXT,
   "requestId" TEXT,
@@ -5171,6 +5181,7 @@ module.exports = [
   CONSTRAINT "QrPass_pkey" PRIMARY KEY ("id")
 )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "QrPass_tokenHash_key" ON "QrPass"("tokenHash")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "QrPass_manualCode_key" ON "QrPass"("manualCode")`,
   `CREATE INDEX IF NOT EXISTS "QrPass_purpose_expiresAt_idx" ON "QrPass"("purpose", "expiresAt")`,
   `CREATE INDEX IF NOT EXISTS "QrPass_subjectRef_idx" ON "QrPass"("subjectRef")`,
   `CREATE INDEX IF NOT EXISTS "QrPass_requestId_idx" ON "QrPass"("requestId")`,
