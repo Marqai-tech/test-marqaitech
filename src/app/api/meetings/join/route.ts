@@ -29,13 +29,19 @@ import { mirotalkConfigured, mirotalkRoomBaseUrl } from '@/lib/mirotalk';
  *   2. Meeting checks: cancelled → 403 · completed → 403 · in-person → 403.
  *   3. Authorization: organizer OR invited participant OR Meetings admin
  *      (same admin-tier role list that gates the admin Meetings sidebar).
- *   4. Room = the EXISTING calling engine (CallLog row, code mtgm-<meetingId>)
+ *   4. ENGINE POLICY — scheduled meetings run EXCLUSIVELY on the MiroTalk SFU
+ *      (MIROTALK_URL + MIROTALK_API_KEY configured). When the SFU is NOT
+ *      configured, the join is refused with 503 + code
+ *      MEETINGS_SFU_NOT_CONFIGURED — a meaningful, actionable error instead
+ *      of a silent fallback to the native WebRTC P2P mesh, which cannot carry
+ *      cross-network meetings reliably and is not allowed for the Meetings
+ *      module. Chat calls, onboarding meetings and lobby instant rooms are
+ *      NOT affected — they keep their existing engine behavior.
+ *   5. Room = the EXISTING calling engine (CallLog row, code mtgm-<meetingId>)
  *      — lazily provisioned on first join and REUSED forever; a room whose
  *      previous session ended is REOPENED (same row, same code — never a
- *      duplicate). Engine per deployment: MiroTalk SFU when
- *      MIROTALK_URL+MIROTALK_API_KEY are configured (the room URL is then
- *      minted per-participant by the accept route, exactly like chat calls),
- *      otherwise the native WebRTC mesh.
+ *      duplicate), and a room provisioned BEFORE the SFU was configured
+ *      (legacy native_webrtc row) is MIGRATED to the SFU on the next join.
  *
  * Response: { room, callId, callType, presenter, name, email, title? }
  */
@@ -111,6 +117,22 @@ export async function POST(request: NextRequest) {
       const isMeetingsAdmin = MEETINGS_ADMIN_ROLES.map(r => r.toLowerCase()).includes(role);
       if (!isOrganizer && !isParticipant && !isMeetingsAdmin) {
         return NextResponse.json({ error: 'You are not invited to this meeting' }, { status: 403 });
+      }
+
+      /* SFU-only engine policy (see route docblock). Authorized participant,
+       * but no SFU configured → refuse with an actionable error rather than
+       * silently degrading to the native P2P mesh. */
+      if (!mirotalkConfigured()) {
+        return NextResponse.json(
+          {
+            error:
+              'Meetings run on the MiroTalk SFU video server, which is not configured for this deployment. ' +
+              'Ask your administrator to set MIROTALK_URL (the SFU base URL, e.g. https://sfu.your-domain.com) ' +
+              'and MIROTALK_API_KEY in the server environment and deploy again. Chat calls are not affected.',
+            code: 'MEETINGS_SFU_NOT_CONFIGURED',
+          },
+          { status: 503 },
+        );
       }
 
       targetCode = scheduledMeetingCode(meeting.id);
@@ -226,6 +248,21 @@ export async function POST(request: NextRequest) {
     }
 
     isHost = isHost || call.initiatorId === employee.id;
+
+    /* Engine migration (scheduled meetings only): a room provisioned BEFORE
+     * the SFU was configured (legacy native_webrtc row) is switched to the
+     * SFU now — the deterministic room name (mtgm-<meetingId>) stays the same,
+     * so everyone still lands in the same meeting and the accept route mints
+     * each participant's signed SFU join URL. */
+    if (scheduledId && useMiroTalk && call.provider === 'native_webrtc') {
+      call = await db.callLog
+        .update({
+          where: { id: call.id },
+          data: { provider: 'mirotalksfu', meetingUrl: mirotalkRoomBaseUrl(targetCode) },
+          include: { participants: { select: { userId: true } } },
+        })
+        .catch(() => call);
+    }
 
     /* ── Presenter: meeting host OR HR/Admin-tier role ── */
     const isHrAdmin = ONB2_HR_ADMIN_ROLES.map(r => r.toLowerCase()).includes(role);

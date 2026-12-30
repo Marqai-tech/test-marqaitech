@@ -60,12 +60,14 @@ import {
   TbPhoneCalling,
   TbPhoneIncoming,
   TbPhoneOff,
+  TbRefresh,
   TbScreenShare,
   TbSubtitles,
   TbUserPlus,
   TbUsers,
   TbVideo,
   TbVideoOff,
+  TbAlertTriangle,
 } from 'react-icons/tb';
 import toast from 'react-hot-toast';
 import {
@@ -165,6 +167,9 @@ const IDLE_STATE: MiroCallState = {
 const RING_TIMEOUT_MS = 30_000;
 /** Signal poll cadence. */
 const POLL_MS = 1_200;
+/** SFU room iframe load window — beyond this the video server is deemed
+ * unreachable and the overlay surfaces an error + retry (see MiroCallOverlay). */
+const SFU_IFRAME_TIMEOUT_MS = 25_000;
 /** Micro-batch window for outgoing signaling (ICE storms). */
 const FLUSH_MS = 120;
 /** Mesh size cap — beyond this an SFU would be required. */
@@ -1531,6 +1536,33 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
   // Issue 3 — "Add Teammates" slide-over on the ACTIVE call screen.
   const [showAddTeammates, setShowAddTeammates] = useState(false);
 
+  /* MiroTalk SFU engine mode — the meeting UI lives inside the SFU's iframe.
+   * (Derived here so the iframe watchdog effect below can depend on it.) */
+  const miroMode = state.provider === 'mirotalksfu' && Boolean(state.meetingUrl);
+  const isConnecting = state.status === 'connecting';
+
+  /* SFU iframe watchdog — "If SFU connection fails, display a meaningful
+   * error and retry option" (Meetings engine policy): when the SFU room page
+   * has not finished loading within the window below, the video server is
+   * unreachable (dead DNS, wrong MIROTALK_URL, TLS failure…). Instead of
+   * spinning on "Connecting…" forever, show an error card with Retry / Leave.
+   * Failure is keyed to the current attempt (<meetingUrl>#<attempt>) so a
+   * retry (or a fresh meeting) cleanly re-arms the watchdog without reset
+   * effects; a successful load flips the status to connected via
+   * markIframeMeetingJoined() and clears the failure key. */
+  const [iframeAttempt, setIframeAttempt] = useState(0);
+  const [iframeFailedKey, setIframeFailedKey] = useState<string | null>(null);
+  const iframeAttemptKey = `${state.meetingUrl}#${iframeAttempt}`;
+  const iframeFailed = miroMode && isConnecting && iframeFailedKey === iframeAttemptKey;
+  useEffect(() => {
+    if (!miroMode || !isConnecting) return;
+    const t = setTimeout(
+      () => setIframeFailedKey(`${state.meetingUrl}#${iframeAttempt}`),
+      SFU_IFRAME_TIMEOUT_MS,
+    );
+    return () => clearTimeout(t);
+  }, [miroMode, isConnecting, iframeAttempt, state.meetingUrl]);
+
   const activeRemoteCount = useMemo(
     () => state.participants.filter(p => !p.isSelf).length,
     [state.participants],
@@ -1550,7 +1582,6 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
 
   const isIncoming = state.status === 'ringing' && !state.isInitiator;
   const isRingingOut = state.status === 'calling' && state.isInitiator;
-  const isConnecting = state.status === 'connecting';
   const meetingActive = state.status === 'connected';
 
   const statusLine = isIncoming
@@ -1568,7 +1599,6 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
   /* MiroTalk SFU mode — the meeting UI (tiles, mic/camera/share controls,
      chat, reactions) lives inside the SFU's own interface, rendered in a
      permission-granted iframe instead of the local mesh grid. */
-  const miroMode = state.provider === 'mirotalksfu' && Boolean(state.meetingUrl);
   const showGrid = !miroMode && (isConnecting || meetingActive) && state.participants.length > 0;
 
   return (
@@ -1636,6 +1666,7 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
       {miroMode && (isConnecting || meetingActive) && (
         <div className="relative flex-1 overflow-hidden">
           <iframe
+            key={iframeAttempt}
             src={state.meetingUrl || ''}
             title={`MiroTalk meeting with ${state.peerName}`}
             className="h-full w-full"
@@ -1643,13 +1674,45 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
             allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
             onLoad={() => {
               // The SFU room UI finishing its load is our best "joined" signal.
+              setIframeFailedKey(null);
               controller.markIframeMeetingJoined();
             }}
           />
-          {isConnecting && (
+          {isConnecting && !iframeFailed && (
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#16131F]">
               <span className="h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-[#5B3FD4]" aria-hidden="true" />
               <p className="text-sm text-white/70">Connecting to the meeting server…</p>
+            </div>
+          )}
+          {isConnecting && iframeFailed && (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-[#16131F] px-6 text-center">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500/15">
+                <TbAlertTriangle className="h-7 w-7 text-red-400" aria-hidden="true" />
+              </span>
+              <div>
+                <p className="text-base font-semibold text-white">Couldn&apos;t reach the video meeting server</p>
+                <p className="mt-1 max-w-md text-sm leading-relaxed text-white/70">
+                  The MiroTalk SFU at this meeting&apos;s address did not respond in time. It may be
+                  down, restarting, or the server URL may be misconfigured. Nothing was sent over a
+                  peer-to-peer fallback — retry once it is back.
+                </p>
+              </div>
+              <div className="mt-1 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIframeAttempt(a => a + 1)}
+                  className="flex items-center gap-2 rounded-xl bg-[#5B3FD4] px-5 py-2.5 text-sm font-semibold text-white shadow-lg transition-all hover:bg-[#4C35B8]"
+                >
+                  <TbRefresh className="h-4 w-4" aria-hidden="true" /> Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => controller.endCall()}
+                  className="flex items-center gap-2 rounded-xl bg-red-500 px-5 py-2.5 text-sm font-semibold text-white shadow-lg transition-all hover:bg-red-600"
+                >
+                  <TbPhoneOff className="h-4 w-4" aria-hidden="true" /> Leave
+                </button>
+              </div>
             </div>
           )}
         </div>

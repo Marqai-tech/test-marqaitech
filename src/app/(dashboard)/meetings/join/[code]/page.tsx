@@ -13,10 +13,14 @@
  *      onboarding meetings use; the backend resolves the meeting, checks
  *      cancelled/completed/in-person, authorizes organizer/participant/
  *      meetings-admin and lazily provisions (or reopens) the engine room.
+ *      Scheduled meetings run EXCLUSIVELY on the MiroTalk SFU: when the SFU
+ *      is not configured for the deployment (MIROTALK_URL missing) the API
+ *      answers 503 MEETINGS_SFU_NOT_CONFIGURED and this page shows a clear
+ *      admin-facing explanation with a Retry — it never silently falls back
+ *      to a peer-to-peer mesh.
  *   2. miro.joinMeeting(…)               — the SAME engine the chat and the
- *      lobby use (native WebRTC mesh, or the MiroTalk SFU when
- *      MIROTALK_URL + MIROTALK_API_KEY are configured — decided server-side
- *      at provisioning time, invisible here).
+ *      lobby use; for these meetings the SFU join URL is minted per
+ *      participant by the accept route (decided server-side, invisible here).
  *   3. MiroCallOverlay                    — the full in-meeting screen
  *      (participant tiles, mic/camera/screen-share, captions, Add Teammates).
  *
@@ -26,7 +30,7 @@
 
 import { useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { TbArrowLeft, TbCopy, TbVideo, TbAlertCircle } from 'react-icons/tb';
+import { TbArrowLeft, TbCopy, TbVideo, TbAlertCircle, TbServerOff, TbRefresh } from 'react-icons/tb';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
 import { useMiroCall, MiroCallOverlay } from '@/components/collaboration/MiroCall';
@@ -40,6 +44,8 @@ interface JoinResponse {
   presenter?: boolean;
   title?: string | null;
   error?: string;
+  /** Stable machine-readable error code (e.g. MEETINGS_SFU_NOT_CONFIGURED). */
+  code?: string;
 }
 
 export default function ScheduledMeetingJoinPage() {
@@ -58,6 +64,8 @@ export default function ScheduledMeetingJoinPage() {
 
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState('');
+  /* SFU-not-configured state — rendered as its own actionable banner. */
+  const [sfuMissing, setSfuMissing] = useState(false);
 
   const validCode = useMemo(() => ROOM_CODE_RE.test(code), [code]);
   const inRoom = miro.state.status !== 'idle';
@@ -74,6 +82,7 @@ export default function ScheduledMeetingJoinPage() {
   const join = async () => {
     setJoining(true);
     setError('');
+    setSfuMissing(false);
     try {
       const token = typeof window !== 'undefined' ? localStorage.getItem('tb_token') : null;
       const r = await fetch('/api/meetings/join', {
@@ -82,7 +91,10 @@ export default function ScheduledMeetingJoinPage() {
         body: JSON.stringify({ room: code }),
       });
       const d = (await r.json().catch(() => ({}))) as JoinResponse;
-      if (!r.ok) throw new Error(d.error || 'Failed to join the meeting');
+      if (!r.ok) {
+        if (r.status === 503 && d.code === 'MEETINGS_SFU_NOT_CONFIGURED') setSfuMissing(true);
+        throw new Error(d.error || 'Failed to join the meeting');
+      }
       await miro.joinMeeting({
         callId: String(d.callId),
         callType: d.callType === 'audio' ? 'audio' : 'video',
@@ -131,7 +143,36 @@ export default function ScheduledMeetingJoinPage() {
           </button>
         </div>
 
-        {error && (
+        {sfuMissing && (
+          <div className="mt-4 rounded-xl border border-[#F0DFC0] bg-[#FDF8EE] px-3.5 py-3" role="alert">
+            <div className="flex items-start gap-2.5">
+              <TbServerOff className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#92400E]">Video server not configured</p>
+                <p className="mt-1 text-xs leading-relaxed text-[#92400E]">
+                  Meetings run on the MiroTalk SFU video server, and this deployment has no SFU configured
+                  (<span className="font-mono">MIROTALK_URL</span> is not set on the server). Meeting rooms are
+                  opened only after the SFU is connected — nothing is wrong with this meeting or your invite.
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#92400E]/80">
+                  Administrator action: set <span className="font-mono">MIROTALK_URL</span> and
+                  {' '}<span className="font-mono">MIROTALK_API_KEY</span> in the server environment (Vercel →
+                  Settings → Environment Variables) and redeploy. Chat calling keeps working in the meantime.
+                </p>
+                <button
+                  type="button"
+                  disabled={joining}
+                  onClick={() => void join()}
+                  className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-[#E7D5B0] bg-white px-3 py-1.5 text-xs font-semibold text-[#92400E] transition-colors hover:bg-[#FBF3E2] disabled:opacity-60"
+                >
+                  <TbRefresh className="h-3.5 w-3.5" aria-hidden="true" /> Retry
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {error && !sfuMissing && (
           <div className="mt-4 flex items-start gap-2 rounded-xl border border-[#F3C7C7] bg-[#FDF2F2] px-3 py-2.5 text-sm text-[#B91C1C]">
             <TbAlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
