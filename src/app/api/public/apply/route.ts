@@ -3,6 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { ensureSchemaSynced, withSchemaSync } from '@/lib/schema-sync';
 import { parseResumeFromDataUrl } from '@/lib/resume-parser';
 import { resolveAssignedRecruiterId } from '@/lib/recruiter-ownership';
+import { pickActiveApplication, DUPLICATE_APPLICATION_MESSAGE } from '@/lib/application-dedupe';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -145,19 +146,28 @@ export async function POST(req: NextRequest) {
       }
     } catch { /* non-fatal — allow if closingDate column doesn't exist */ }
 
-    // ===== Idempotency: prevent duplicate applications from same email =====
-    const existing = await db.jobApplication.findFirst({
+    // ===== Idempotency: ONE ACTIVE application per candidate per Job ID =====
+    // QA 2026-12-30 (user requirement): a candidate must not be able to apply
+    // again while a previous application for the SAME job is still in progress
+    // (Applied / Shortlisted / Interview / Offered / BGV / Hired …). Once every
+    // prior application for this job is TERMINAL (rejected / withdrawn / offer
+    // declined / offer expired) re-applying is allowed — and this NEVER blocks
+    // applications for a different Job ID.
+    const priorApplications = await db.jobApplication.findMany({
       where: {
         jobPostingId,
         candidateEmail: { equals: String(candidateEmail).toLowerCase().trim(), mode: 'insensitive' },
       },
-      select: { id: true },
+      select: { id: true, status: true },
+      orderBy: { appliedDate: 'desc' },
     });
-    if (existing) {
+    const activeApplication = pickActiveApplication(priorApplications);
+    if (activeApplication) {
       return NextResponse.json(
         {
-          error: "You've already applied for this position. We'll be in touch soon!",
-          existingApplicationId: existing.id,
+          error: DUPLICATE_APPLICATION_MESSAGE,
+          existingApplicationId: activeApplication.id,
+          existingStatus: activeApplication.status,
         },
         { status: 409, headers: corsHeaders }
       );

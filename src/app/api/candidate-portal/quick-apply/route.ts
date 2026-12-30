@@ -24,6 +24,7 @@
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { requireCandidate, ok, fail, OPTIONS, parseBody } from '@/lib/candidate-auth';
 import { resolveAssignedRecruiterId } from '@/lib/recruiter-ownership';
+import { pickActiveApplication, DUPLICATE_APPLICATION_MESSAGE } from '@/lib/application-dedupe';
 
 export { OPTIONS };
 
@@ -69,16 +70,22 @@ export async function POST(request: Request) {
     return fail('This job is no longer accepting applications', 410);
   }
 
-  // 2. Idempotency: prevent duplicate applications
-  const existing = await db.jobApplication.findFirst({
+  // 2. Idempotency: ONE ACTIVE application per candidate per Job ID
+  //    (QA 2026-12-30): blocks re-apply while a previous application is in
+  //    progress at ANY stage (Applied → Hired); re-apply is allowed once
+  //    every prior application for this job is terminal (rejected /
+  //    withdrawn / offer declined / offer expired).
+  const priorApps = await db.jobApplication.findMany({
     where: {
       jobPostingId,
       candidateEmail: { equals: candidate.email, mode: 'insensitive' },
     },
-    select: { id: true, appliedDate: true },
+    select: { id: true, status: true, appliedDate: true },
+    orderBy: { appliedDate: 'desc' },
   });
-  if (existing) {
-    return fail("You've already applied for this position.", 409);
+  const activeApp = pickActiveApplication(priorApps);
+  if (activeApp) {
+    return fail(DUPLICATE_APPLICATION_MESSAGE, 409);
   }
 
   // 3. Pull candidate info + resume from their most recent prior application.

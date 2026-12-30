@@ -3,7 +3,7 @@ import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { isTestPlatformHost } from '@/lib/tenant-filter';
 import { sendConfiguredEmail } from '@/lib/configured-email';
-import { releaseLegacyPendingApprovals } from '@/lib/job-approval';
+import { releaseLegacyPendingApprovals, notifyJobGoneLive } from '@/lib/job-approval';
 
 function corsHeaders() {
   return {
@@ -386,46 +386,14 @@ export async function PUT(
       },
     }).catch(() => null);
 
-    // ─── BUG-JOB-PUBLISH-NOTIF (QA 2026-12, user requirement "all notification") ───
-    // The publish screen promises "Who gets notified: hiring manager · you
-    // (assigned)" — deliver on it. When a posting goes live (status → 'open'),
-    // notify the requisition's assigned recruiter and hiring manager.
+    // ─── QA 2026-12-30 (user requirement #5): job-goes-live notifications ───
+    // When a posting goes live on the Career Portal (Publish now OR clearing a
+    // schedule), the Hiring Manager, the Requester and the HR Team are all
+    // notified automatically — with the Job Title and Job ID (see
+    // notifyJobGoneLive in job-approval.ts; the same helper the scheduled
+    // release pass uses, so every publish path notifies identically).
     if (updateData.status === 'open') {
-      try {
-        const reqRows = jobPosting.requisitionId
-          ? await db.$queryRawUnsafe(
-              `SELECT "assignedRecruiterId", "hiringManagerId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
-              String(jobPosting.requisitionId),
-            ) as Array<{ assignedRecruiterId: string | null; hiringManagerId: string | null }>
-          : [];
-        const req = reqRows?.[0];
-        const recipientIds = Array.from(new Set([req?.assignedRecruiterId, req?.hiringManagerId]
-          .filter((v): v is string => !!v)));
-        if (recipientIds.length > 0) {
-          // Keep only ids that resolve to real users (hiringManagerId may point
-          // at an employee row on some tenants — skip those silently).
-          const users = await db.user.findMany({
-            where: { id: { in: recipientIds }, status: 'active' },
-            select: { id: true },
-          });
-          if (users.length > 0) {
-            const { dispatchNotification } = await import('@/lib/notification-center');
-            await dispatchNotification({
-              tenantId: decoded.tenantId as string,
-              module: 'recruitment',
-              eventKey: 'recruitment.job.posted',
-              recipients: users.map((u) => ({ userId: u.id })),
-              vars: {
-                Job_Title: jobPosting.title,
-                Department: jobPosting.department?.name || '—',
-                Published_By: String(decoded.name || decoded.email || 'HR'),
-              },
-              entity: { type: 'job_posting', id, link: `/recruitment/${id}` },
-              origin: request.headers.get('origin') || undefined,
-            }).catch(() => null);
-          }
-        }
-      } catch { /* publish notification is best-effort — never block the publish */ }
+      await notifyJobGoneLive(db, jobPosting, String(decoded.name || decoded.email || 'HR'));
     }
 
     return NextResponse.json(

@@ -10,6 +10,7 @@ import {
   FiHeart, FiShare2, FiChevronRight, FiExternalLink,
   FiGrid, FiZap, FiAward, FiTarget, FiLayers,
   FiShield, FiCpu, FiUnlock, FiAlertCircle, FiLogOut, FiArrowLeft,
+  FiCalendar, FiHash,
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 
@@ -42,6 +43,9 @@ interface PublicJob {
   // preference from the posting (see /api/public/jobs).
   workMode?: string | null;
   showPayRange?: boolean | null;
+  // QA-2026-12-30: the human Job ID (JOB-<requisitionId>) shown to candidates
+  // on the published posting (user requirement #4).
+  jobCode?: string | null;
   description: string;
   requirements?: string | null;
   vacancies: number;
@@ -677,11 +681,9 @@ export default function CareersPage() {
       const data = await res.json();
       if (!res.ok) {
         if (res.status === 409) {
-          // Already-applied is still a "success" from the candidate's POV —
-          // they have an application on file. Show the post-apply success
-          // modal so they get the CTA to set up their candidate portal
-          // (they likely never completed that step on their first apply).
-          toast.success(data.error || "You've already applied — we'll be in touch!");
+          // QA-2026-12-30: the candidate already holds an ACTIVE application
+          // for this job — show the clear under-process message (server-enforced).
+          toast(data.error || 'You have already applied for this job. Your application is currently under process.', { icon: 'ℹ️' });
           setSubmittedEmail(form.candidateEmail.trim());
           closeApply();
           return;
@@ -1337,6 +1339,13 @@ function JobCard({ job, onView, isReferred }: { job: PublicJob; onView: () => vo
             <FiDollarSign className="w-3 h-3" /> {job.salary}
           </span>
         )}
+        {/* QA-2026-12-30 (Browse Jobs #2): APPLY BY deadline tag on the job
+            card too — pulled from the configured Last Date to Apply. */}
+        {job.closingDate && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 text-[11px] font-semibold ring-1 ring-rose-100">
+            <FiCalendar className="w-3 h-3" /> Apply by {new Date(job.closingDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+          </span>
+        )}
         {job.vacancies > 0 && (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
             <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
@@ -1365,7 +1374,7 @@ function JobCard({ job, onView, isReferred }: { job: PublicJob; onView: () => vo
               : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:shadow-md hover:shadow-emerald-500/30'
           }`}
         >
-          Apply Job <FiArrowRight className="w-3 h-3" />
+          APPLY NOW <FiArrowRight className="w-3 h-3" />
         </button>
       </div>
     </div>
@@ -1478,6 +1487,14 @@ function JobDetailFullScreen({ job, onBack, onApply, isReferred }: {
                 <FiMapPin className="w-3 h-3" /> <span className="capitalize">{job.workMode}</span>
               </span>
             )}
+            {/* QA-2026-12-30 (Browse Jobs #2): the "APPLY BY" deadline is shown
+                below the job title alongside the other job information tags —
+                fetched from the configured Last Date to Apply (closingDate). */}
+            {job.closingDate && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 text-[11px] font-semibold ring-1 ring-rose-100">
+                <FiCalendar className="w-3 h-3" /> APPLY BY {new Date(job.closingDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+              </span>
+            )}
             {job.vacancies > 0 && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 text-[11px] font-semibold ring-1 ring-teal-100">
                 <FiUsers className="w-3 h-3" /> {job.vacancies} opening{job.vacancies === 1 ? '' : 's'}
@@ -1488,6 +1505,11 @@ function JobDetailFullScreen({ job, onBack, onApply, isReferred }: {
             <span className="flex items-center gap-1"><FiClock className="w-3 h-3" /> Posted {formatRelativeTime(job.postedDate)}</span>
             {job.applicants > 0 && (
               <span className="flex items-center gap-1"><FiUsers className="w-3 h-3" /> {job.applicants} applied</span>
+            )}
+            {/* QA-2026-12-30 (user requirement #4): the Job ID is visible on
+                the published posting next to the posted/applicant counts. */}
+            {job.jobCode && (
+              <span className="flex items-center gap-1"><FiHash className="w-3 h-3" /> Job ID: <b className="font-semibold text-slate-700">{job.jobCode}</b></span>
             )}
           </div>
         </div>

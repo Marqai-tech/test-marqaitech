@@ -120,16 +120,19 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         // BUG-JOB-PUBLISH-NOTIF (QA 2026-12): the Post Jobs publish screen
         // promises "Who gets notified: hiring manager · you (assigned)" but no
         // publish notification existed — only the create-time admin ping.
+        // QA 2026-12-30 (user requirement #5): the go-live notification now
+        // reaches the Hiring Manager, the Requester AND the HR Team, and
+        // carries the Job Title + Job ID.
         eventKey: 'recruitment.job.posted',
         name: 'Recruitment — Job Posted / Published',
-        description: 'A job posting goes live on the careers portal → the assigned recruiter and hiring manager are notified.',
+        description: 'A job posting goes live on the careers portal → the hiring manager, requester, assigned recruiter and the HR team are notified.',
         defaultChannels: ['in_app', 'email'],
-        recipients: 'Assigned recruiter + hiring manager',
-        placeholders: [...STD, 'Job_Title', 'Department', 'Published_By'],
-        subject: 'Job posted: {{Job_Title}}',
-        body: 'Hi {{Recipient_Name}},\n\nThe job "{{Job_Title}}" ({{Department}}) is now live on the company careers page — published by {{Published_By}}. Applications will start landing in Find Candidates.',
-        slack: '🚀 *Job live:* {{Job_Title}} ({{Department}}) — published by {{Published_By}}.',
-        sms: '3Boxes HRMS: "{{Job_Title}}" is now live on the careers portal.',
+        recipients: 'Hiring Manager + Requester + assigned recruiter + HR Team',
+        placeholders: [...STD, 'Job_Title', 'Job_ID', 'Department', 'Published_By'],
+        subject: 'Job published: {{Job_Title}} ({{Job_ID}})',
+        body: 'Hi {{Recipient_Name}},\n\nThe job "{{Job_Title}}" (Job ID: {{Job_ID}}, {{Department}}) has been successfully published and is now live on the company careers page — published by {{Published_By}}. Candidates can view the complete job description and apply before the last date to apply. Applications will start landing in Find Candidates.',
+        slack: '🚀 *Job live:* {{Job_Title}} ({{Job_ID}}, {{Department}}) — published by {{Published_By}}.',
+        sms: '3Boxes HRMS: "{{Job_Title}}" ({{Job_ID}}) is now live on the careers portal.',
       },
       {
         eventKey: 'recruitment.requisition.submitted',

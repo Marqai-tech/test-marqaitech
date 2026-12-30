@@ -27,7 +27,6 @@ export type { JobApprovalWorkflowConfig };
 
 let columnsEnsured = false;
 let legacyReleased = false;
-let scheduledReleased = false;
 
 /** Runtime additive-column guard (Postgres only — cheap IF NOT EXISTS). */
 export async function ensureJobApprovalColumns(db: Record<string, any>): Promise<void> {
@@ -55,25 +54,163 @@ export async function ensureJobApprovalColumns(db: Record<string, any>): Promise
 }
 
 /**
- * Fix-6 (2026-12): flip scheduled postings whose go-live moment has arrived
- * to 'open'. Runs at most once per server instance per list request — cheap,
- * idempotent, no-op when nothing is due. The posting's postedDate is stamped
- * to the release moment so "posted just now" is truthful.
+ * Fix-6 / QA-2026-12-30 (user requirement): flip scheduled postings whose
+ * go-live moment has arrived to 'open' — and NOTIFY the Hiring Manager,
+ * Requester and HR Team that the job is live.
+ *
+ * Previously this ran at most ONCE per server instance (`scheduledReleased`
+ * flag) and only from the AUTHENTICATED /api/recruitment GET — so a job
+ * scheduled through the careers-facing window never went live on the
+ * Career Portal: the public /api/public/jobs endpoint (the careers page's
+ * only data source) never called the release pass. Now:
+ *   • the gate is removed — every call is a cheap indexed UPDATE / findMany;
+ *   • the pass is ALSO invoked from GET /api/public/jobs (careers portal);
+ *   • each flip stamps postedDate = release moment (truthful "posted just now")
+ *     and fires the go-live notification (recruitment.job.posted) to hiring
+ *     manager + requester + HR team with the Job Title and Job ID.
  */
 export async function releaseDueScheduledPostings(db: Record<string, any>): Promise<void> {
-  if (scheduledReleased) return;
-  scheduledReleased = true;
+  let due: Array<Record<string, any>> = [];
   try {
-    await db.$executeRawUnsafe(
-      `UPDATE "JobPosting"
-          SET "status" = 'open', "postedDate" = NOW()
-        WHERE "status" = 'scheduled'
-          AND "goLiveAt" IS NOT NULL
-          AND "goLiveAt" <= NOW()`,
-    );
+    due = await (db as any).jobPosting.findMany({
+      where: { status: 'scheduled', goLiveAt: { lte: new Date() } },
+      include: {
+        department: { select: { id: true, name: true } },
+      },
+    });
   } catch {
-    /* non-fatal — column may not exist on an old tenant */
+    // Prisma client without the goLiveAt column (pre-sync tenant) — raw fallback
+    try {
+      const rows = await db.$queryRawUnsafe(
+        `SELECT jp."id" FROM "JobPosting" jp
+          WHERE jp."status" = 'scheduled' AND jp."goLiveAt" IS NOT NULL AND jp."goLiveAt" <= NOW()`,
+      ) as any[];
+      due = rows.map((r) => ({ id: r.id }));
+    } catch { return; }
   }
+  for (const posting of due) {
+    try {
+      await db.jobPosting.update({
+        where: { id: posting.id },
+        data: { status: 'open', postedDate: new Date() },
+      });
+    } catch {
+      try {
+        await db.$executeRawUnsafe(
+          `UPDATE "JobPosting" SET "status" = 'open', "postedDate" = NOW() WHERE "id" = $1 AND "status" = 'scheduled'`,
+          posting.id,
+        );
+      } catch { continue; }
+    }
+    try {
+      await notifyJobGoneLive(db, { ...posting, status: 'open' }, 'Automatic schedule');
+    } catch { /* notification failures must never break the release */ }
+  }
+}
+
+/** The human-facing Job ID shown to recruiters and candidates: JOB-<requisitionId>. */
+export function resolveJobPublicCode(job: { id: string; requisitionId?: string | null; requisition?: { requisitionId?: string | null } | null }): string {
+  const reqCode = job.requisition?.requisitionId || null;
+  if (reqCode) return `JOB-${reqCode}`;
+  return `JOB-${job.id.slice(-8).toUpperCase()}`;
+}
+
+/**
+ * QA 2026-12-30 (user requirement #5): when a job posting goes live on the
+ * Career Portal, automatically notify the Hiring Manager, the Requester and
+ * the HR Team that the job has been successfully published — including the
+ * Job Title and Job ID. Used by BOTH publish paths: the recruiter's
+ * "Publish now" (PUT status → open) and the automatic scheduled release
+ * (releaseDueScheduledPostings). Non-fatal by design.
+ */
+export async function notifyJobGoneLive(
+  db: Record<string, any>,
+  job: { id: string; title?: string | null; department?: { name?: string | null } | null; departmentId?: string | null; requisitionId?: string | null; requisition?: { requisitionId?: string | null } | null },
+  publishedBy: string,
+): Promise<void> {
+  try {
+    const tenantIdRow = await db.$queryRawUnsafe(
+      `SELECT cg."tenantId" FROM "JobPosting" jp
+         JOIN "Department" d ON d."id" = jp."departmentId"
+         JOIN "Company" c ON c."id" = d."companyId"
+         JOIN "CompanyGroup" cg ON cg."id" = c."companyGroupId"
+        WHERE jp."id" = $1 LIMIT 1`,
+      job.id,
+    ).catch(() => [] as any[]) as Array<{ tenantId?: string }>;
+    const tenantId = tenantIdRow[0]?.tenantId;
+    if (!tenantId) return;
+
+    // Resolve the requisition's hiring manager + assigned recruiter + requester.
+    let hiringManagerId: string | null = null;
+    let assignedRecruiterId: string | null = null;
+    let requesterUserId: string | null = null;
+    const reqId = job.requisitionId || null;
+    if (reqId) {
+      const reqRows = await db.$queryRawUnsafe(
+        `SELECT "hiringManagerId", "assignedRecruiterId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+        reqId,
+      ).catch(() => [] as any[]) as Array<{ hiringManagerId?: string | null; assignedRecruiterId?: string | null }>;
+      hiringManagerId = reqRows[0]?.hiringManagerId || null;
+      assignedRecruiterId = reqRows[0]?.assignedRecruiterId || null;
+      // Requester = the user who RAISED the requisition (audit-trail creator,
+      // same resolution the requisitions list uses for requesterName).
+      try {
+        const creatorRows = await db.$queryRawUnsafe(
+          `SELECT al."userId" FROM "AuditLog" al
+            WHERE al."module" = 'recruitment'
+              AND al."action" IN ('CREATE_REQUISITION', 'SUBMIT_REQUISITION')
+              AND al."details" ILIKE '%' || (SELECT "requisitionId" FROM "Requisition" WHERE "id" = $1 LIMIT 1) || '%'
+              AND al."userId" IS NOT NULL
+            ORDER BY al."createdAt" ASC LIMIT 1`,
+          reqId,
+        ).catch(() => [] as any[]) as Array<{ userId?: string | null }>;
+        requesterUserId = creatorRows[0]?.userId || null;
+      } catch { /* non-fatal */ }
+    }
+
+    // HR Team = every active HR/Admin user in the tenant.
+    const hrTeam = await db.user.findMany({
+      where: { tenantId, role: { in: ['hr_admin', 'company_hr_admin', 'admin', 'tenant_admin', 'super_admin', 'ceo'] }, status: 'active' },
+      select: { id: true },
+    }).catch(() => [] as Array<{ id: string }>);
+
+    // Candidate recipients may carry Employee ids (hiring manager) — map
+    // Employee.id → User.id, keep User ids as-is, then dedupe.
+    const directIds = Array.from(new Set([hiringManagerId, assignedRecruiterId, requesterUserId].filter((v): v is string => !!v)));
+    const userIds = new Set<string>(hrTeam.map((u: { id: string }) => u.id));
+    if (directIds.length > 0) {
+      const rows = await db.$queryRawUnsafe(
+        `SELECT "id", "userId" FROM "User" WHERE "id" = ANY($1::text[])`,
+        directIds,
+      ).catch(() => [] as any[]) as Array<{ id: string; userId?: null }>;
+      const foundUserIds = new Set(rows.map((r) => r.id));
+      for (const id of directIds) if (foundUserIds.has(id)) userIds.add(id);
+      const missing = directIds.filter((id) => !foundUserIds.has(id));
+      if (missing.length > 0) {
+        const empRows = await db.$queryRawUnsafe(
+          `SELECT e."id", u."id" AS "userId" FROM "Employee" e LEFT JOIN "User" u ON u."id" = e."userId" WHERE e."id" = ANY($1::text[])`,
+          missing,
+        ).catch(() => [] as any[]) as Array<{ id: string; userId?: string | null }>;
+        for (const r of empRows) if (r.userId) userIds.add(r.userId);
+      }
+    }
+
+    if (userIds.size === 0) return;
+    const { dispatchNotification } = await import('@/lib/notification-center');
+    await dispatchNotification({
+      tenantId,
+      module: 'recruitment',
+      eventKey: 'recruitment.job.posted',
+      recipients: Array.from(userIds).map((userId) => ({ userId })),
+      vars: {
+        Job_Title: job.title || 'Untitled position',
+        Job_ID: resolveJobPublicCode(job as { id: string }),
+        Department: job.department?.name || '—',
+        Published_By: publishedBy,
+      },
+      entity: { type: 'job_posting', id: job.id, link: `/recruitment/${job.id}` },
+    }).catch(() => null);
+  } catch { /* notification failures must never break the publish */ }
 }
 
 /**

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
+import { releaseDueScheduledPostings, resolveJobPublicCode } from '@/lib/job-approval';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -40,6 +41,12 @@ export async function GET(req: NextRequest) {
       where: { status: 'open', closingDate: { lte: new Date() } },
       data: { status: 'closed' },
     }).catch(() => null);
+    // QA-2026-12-30 (user requirement #4): the careers page is the ONLY
+    // consumer that must see a scheduled job go live — so the scheduled→open
+    // release pass runs HERE too (it previously ran only on the authenticated
+    // /api/recruitment GET, which the public portal never calls, so jobs sat
+    // in 'scheduled' forever on the Career Portal). Cheap + idempotent.
+    await releaseDueScheduledPostings(db).catch(() => null);
     const url = new URL(req.url);
     // The tenantSlug can come from:
     //   1. Explicit ?tenantSlug=xxx query param (highest priority — used by /careers/[tenantSlug])
@@ -126,6 +133,7 @@ export async function GET(req: NextRequest) {
             },
           },
           _count: { select: { applications: true } },
+          requisition: { select: { requisitionId: true, salaryBudget: true } },
         },
       }),
       db.jobPosting.count({ where }),
@@ -139,7 +147,23 @@ export async function GET(req: NextRequest) {
       location: j.location,
       type: j.type,
       experience: j.experience,
-      salary: j.salary,
+      // BUG-POS-015 / QA-2026-12-30 (user requirement #3 — "Show the pay range
+      // to candidates" must WORK): when the recruiter enabled the range, the
+      // candidate ALWAYS sees a range — the posting's salary text first, and
+      // when that is empty / "Competitive" (e.g. the requisition budget never
+      // got copied into the salary field) it falls back to the APPROVED
+      // requisition budget. When the range is disabled the field stays as-is
+      // and the careers page renders the "Shared at offer stage" note.
+      salary: (() => {
+        const wantsRange = typeof (j as { showPayRange?: boolean | null }).showPayRange === 'boolean'
+          ? (j as { showPayRange?: boolean | null }).showPayRange
+          : !!(j.salary && j.salary !== 'Competitive' && j.salary !== '—' && j.salary.trim() !== '');
+        if (!wantsRange) return j.salary;
+        const own = (j.salary || '').trim();
+        if (own && own !== 'Competitive' && own !== '—') return own;
+        const reqBudget = ((j as unknown as { requisition?: { salaryBudget?: string | null } }).requisition?.salaryBudget || '').trim();
+        return reqBudget || own || null;
+      })(),
       // BUG-POS-011 (2026-12-28): the selected work type (on-site / hybrid /
       // remote) shown as a chip on the candidate-facing posting.
       workMode: (j as { workMode?: string | null }).workMode || null,
@@ -154,6 +178,10 @@ export async function GET(req: NextRequest) {
       description: j.description,
       requirements: j.requirements,
       vacancies: j.vacancies,
+      // QA-2026-12-30 (user requirement #4): candidates must see the Job ID
+      // on the published posting — JOB-<requisitionId> (same code the
+      // recruiter's publish screen promises), with a cuid fallback.
+      jobCode: resolveJobPublicCode(j as unknown as Parameters<typeof resolveJobPublicCode>[0]),
       postedDate: j.postedDate,
       closingDate: j.closingDate,
       applicants: j._count?.applications || 0,
