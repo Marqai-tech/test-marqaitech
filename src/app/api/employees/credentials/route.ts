@@ -678,6 +678,12 @@ export async function POST(request: Request) {
     if (mode === 'selected' && (!employeeIds || employeeIds.length === 0)) {
       return NextResponse.json({ error: 'selected mode requires at least one employeeId' }, { status: 400, headers: corsHeaders() });
     }
+    // QA cycle G — every id must be a non-empty string; a null / undefined entry
+    // (a draft employee that was never saved) used to reach Prisma's `in` filter
+    // and surface as a generic 500 instead of a validation error.
+    if (Array.isArray(employeeIds) && !employeeIds.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)) {
+      return NextResponse.json({ error: 'employeeIds must contain valid employee ids' }, { status: 400, headers: corsHeaders() });
+    }
 
     // Get admin user — try resolved db, then platform DB
     let admin = await db.user.findUnique({
