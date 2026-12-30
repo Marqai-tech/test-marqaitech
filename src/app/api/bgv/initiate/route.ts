@@ -120,16 +120,24 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── QA gate: BGV can only be initiated when ALL of the candidate's
-    //    documents are approved. The Initiate BGV screen already hides the
-    //    button, this makes the rule impossible to bypass with a direct API
-    //    call (pending / rejected / re-uploading documents block initiation).
+    // ── QA gate: BGV can only be initiated when every document that MUST be
+    //    verified is approved:
+    //      • every MANDATORY (required=true) document must be approved, and
+    //      • every document the candidate actually UPLOADED (has a file) must
+    //        be approved — HR may not leave uploaded documents unreviewed.
+    //    Optional documents the candidate never submitted (e.g. Passport /
+    //    Driving License when marked Optional) do NOT block BGV — they are
+    //    simply not part of the verification package.
+    //    The Initiate BGV screen already hides the button, this makes the rule
+    //    impossible to bypass with a direct API call (pending / rejected /
+    //    re-uploading documents block initiation).
     const gateRows = await db.$queryRawUnsafe(
       `SELECT
          COUNT(*)::int AS total,
          COUNT(*) FILTER (WHERE "status" = 'approved')::int AS approved
        FROM "OnboardingDocument"
-        WHERE "preboardingCandidateId" = $1 AND "candidateEmail" = $2`,
+        WHERE "preboardingCandidateId" = $1 AND "candidateEmail" = $2
+          AND ("required" = TRUE OR COALESCE("fileUrl", '') <> '' OR COALESCE("fileData", '') <> '')`,
       preboardingCandidateId, candidateEmail,
     ).catch(() => []) as any[];
     const docGate = gateRows[0] || { total: 0, approved: 0 };
@@ -141,7 +149,7 @@ export async function POST(req: NextRequest) {
     }
     if (docGate.approved < docGate.total) {
       return NextResponse.json(
-        { error: `BGV can only be initiated after ALL documents are approved — ${docGate.approved}/${docGate.total} approved. Clear the pending/rejected documents in Preboarding → Documents first.` },
+        { error: `BGV can only be initiated after all mandatory documents are approved — ${docGate.approved}/${docGate.total} approved. Clear the pending/rejected documents in Preboarding → Documents first.` },
         { status: 409, headers: CORS },
       );
     }

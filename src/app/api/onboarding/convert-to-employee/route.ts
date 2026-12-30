@@ -218,14 +218,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: `An employee record (${existingByPb[0].employeeId}) is already linked to this candidate.`, code: 'ALREADY_CONVERTED' }, { status: 409, headers: CORS });
     }
 
-    // ─── Gate 2: ALL documents reviewed & accepted (approved) by HR ───
+    // ─── Gate 2: all MANDATORY documents reviewed & accepted (approved) by HR ───
+    // findJoiningBlockers already encodes the semantics: required (or
+    // required-unknown) documents that are not approved block joining;
+    // optional documents the candidate never submitted never block. The raw
+    // all-documents filter below previously re-blocked on OPTIONAL docs.
     if (docs.length === 0) {
       return NextResponse.json({ error: 'The candidate has not uploaded any documents yet.', code: 'NO_DOCUMENTS' }, { status: 409, headers: CORS });
     }
     const blockers = await findJoiningBlockers(db, preboardingCandidateId);
-    const notApproved = docs.filter((d: any) => d.status !== 'approved');
-    if (blockers.length > 0 || notApproved.length > 0) {
-      const labels = (blockers.length ? blockers : notApproved).map((b: any) => b.documentLabel).join(', ');
+    if (blockers.length > 0) {
+      const labels = blockers.map((b: any) => b.documentLabel).join(', ');
       return NextResponse.json({
         error: `Documents must be reviewed and accepted by HR before creating the employee. Not approved yet: ${labels}.`,
         code: 'DOCUMENTS_NOT_APPROVED', blockers,
