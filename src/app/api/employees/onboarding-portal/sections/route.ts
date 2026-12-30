@@ -25,6 +25,7 @@ import {
   BANK_ACCOUNT_TAKEN_MESSAGE,
   isExperiencedJoiner,
   loadDocumentCheckContext,
+  loadDocumentRequirements,
 } from '../_lib/mandatory-docs';
 
 /**
@@ -332,10 +333,14 @@ export async function POST(request: Request) {
       // that step (validateSectionData reports it as fields.bankProof).
       let missingDocumentLabels: string[] = [];
       if (sectionKey === 'documents' || sectionKey === 'bank') {
-        const docCtx = await loadDocumentCheckContext(db, employee.id);
+        // Document Requirements — the tenant's HR-configured slot list decides
+        // which documents exist and which are mandatory (null → built-in list).
+        const configured = await loadDocumentRequirements(db, auth.tenantId);
+        const docCtx = await loadDocumentCheckContext(db, employee.id, undefined, configured);
         ctx.documents = docCtx.documents;
         ctx.experienced = docCtx.experienced;
         ctx.salaryAccountNotCreated = docCtx.salaryAccountNotCreated;
+        ctx.configured = configured;
         if (sectionKey === 'documents' && docCtx.missing.length > 0) {
           missingDocumentLabels = docCtx.missing.map((s) => s.label);
         }

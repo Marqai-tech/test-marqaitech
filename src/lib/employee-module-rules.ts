@@ -17,6 +17,8 @@
  *   • map_company    → mandatory org-level validation on employee create
  *   • onboarding_separation → exit rules bridged into the termination flow
  *   • login_credentials → account disable-on-LWD bridging
+ *   • document_requirements → which documents joiners upload (read by the
+ *     onboarding portal / validator through src/lib/document-requirements.ts)
  *
  * A short in-process cache keeps hot paths (dashboard loads) fast; it is
  * busted automatically whenever a section is saved through the config API.
@@ -42,6 +44,7 @@ import {
   type InviteSection,
   type BulkOperationsSection,
   type MapCompanySection,
+  type DocumentRequirementsSection,
 } from './employee-module-defaults'
 
 // ─── Shape of the merged rules ────────────────────────────────────────
@@ -57,6 +60,7 @@ export interface EmpModuleRules {
   invite: InviteSection
   bulkOperations: BulkOperationsSection
   mapCompany: MapCompanySection
+  documentRequirements: DocumentRequirementsSection
 }
 
 /**
@@ -109,9 +113,10 @@ const RULES_KEY_OF: Record<SectionKey, keyof EmpModuleRules> = {
   invite: 'invite',
   bulk_operations: 'bulkOperations',
   map_company: 'mapCompany',
+  document_requirements: 'documentRequirements',
 }
 
-/** The ten section defaults re-keyed onto the camelCase EmpModuleRules shape. */
+/** The section defaults (SECTION_KEYS) re-keyed onto the camelCase EmpModuleRules shape. */
 function defaultsAsRules(): EmpModuleRules {
   const out = {} as EmpModuleRules
   for (const key of SECTION_KEYS) {

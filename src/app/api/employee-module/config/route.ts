@@ -21,7 +21,7 @@ import {
  *
  * Backs /employees/configuration and /employees/settings.
  *
- * GET  → { sections: {...all 10 sections merged with defaults...},
+ * GET  → { sections: {...all sections (SECTION_KEYS) merged with defaults...},
  *          series: [...EmployeeCodeSeries rows...],
  *          customFields: [...EmployeeCustomField rows...],
  *          departments: [{ id, name, code }],
@@ -95,6 +95,16 @@ export async function GET(request: NextRequest) {
         fixed.channels = ['Email'];
       }
       sections.login_credentials = fixed;
+    }
+    // Document Requirements — `slots` is stored as a whole array, so a built-in
+    // slot shipped AFTER the tenant saved the list (e.g. Voter ID) is appended
+    // on read; HR then decides to keep, deactivate or make it optional.
+    const docReq = sections.document_requirements as { slots?: unknown } | undefined;
+    if (docReq) {
+      const storedSlots = Array.isArray(docReq.slots) ? (docReq.slots as Array<{ key?: unknown }>) : [];
+      const storedKeys = new Set(storedSlots.map((s) => String(s?.key ?? '')));
+      const newBuiltins = (SECTION_DEFAULTS.document_requirements as { slots: Array<{ key: string }> }).slots.filter((s) => !storedKeys.has(s.key));
+      sections.document_requirements = { ...docReq, slots: [...storedSlots, ...newBuiltins] };
     }
 
     // ── ID series (seed on first read) ──

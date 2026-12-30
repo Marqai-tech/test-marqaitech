@@ -15,6 +15,7 @@ import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 import { loadWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, APPROVER_TYPE_LABELS, type WorkflowTier } from '@/lib/approverResolve';
 // BUG_476 — required-document slot summary (same numbers as the ESS dashboard / My Profile)
 import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
+import { loadDocumentRequirements } from '@/lib/document-requirements';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import type { PrismaClient } from '@prisma/client';
 
@@ -805,9 +806,15 @@ export async function GET(
         return d && typeof d === 'object' ? d as Record<string, any> : null;
       };
       const docRows = Array.isArray(employee.documents) ? employee.documents as Array<Record<string, any>> : [];
+      // Document Requirements — the HR-configured slot list (Settings > Employee
+      // Settings > Document Requirements) decides the required documents; null
+      // when the tenant never saved it → the built-in list. Exposed so the HR
+      // view's Documents tab renders the same configured list.
+      const documentRequirements = await loadDocumentRequirements(db, (__gateDecoded.tenantId as string) || null);
       const requiredSlots: DocumentSlot[] = requiredDocumentSlots({
         experienced: experiencedFromSectionData(secDataOf('experience')),
         salaryAccountNotCreated: bankSalaryAccountNotCreated(secDataOf('bank')),
+        configured: documentRequirements,
       });
       const countedDocs = docRows.filter((d) => String(d.status || '') !== 'requested');
       const docTypeSet = new Set(countedDocs.map((d) => String(d.type || '').toLowerCase()));
@@ -833,6 +840,7 @@ export async function GET(
         directReports,
         probation,
         documentsSummary,
+        documentRequirements,
         // HRMS_BUG_580 — null while the employee has no approved separation
         separation,
       };

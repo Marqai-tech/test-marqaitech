@@ -1335,9 +1335,11 @@ export default function EmployeeDetailPage() {
       {/* ─── Documents tab (BUG_476 — the required checklist with versions, exact X/Y; BUG_438 — same list as My Profile) ─── */}
       {tab === 'Documents' && (() => {
         const docs = Array.isArray(emp.documents) ? emp.documents as any[] : [];
+        // Document Requirements — HR-configured slots (Settings); null → built-in list.
         const required = requiredDocumentSlots({
           experienced: experiencedFromSectionData(profileSectionData('experience')),
           salaryAccountNotCreated: bankSalaryAccountNotCreated(profileSectionData('bank')),
+          configured: Array.isArray(emp.documentRequirements) ? emp.documentRequirements : null,
         });
         const uploadedCount = required.filter((s) => slotDocs(s, docs).length > 0).length;
         const missingLabels = required.filter((s) => slotDocs(s, docs).length === 0).map((s) => s.label);

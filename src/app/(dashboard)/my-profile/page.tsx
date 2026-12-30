@@ -39,7 +39,7 @@ import {
 import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
 // BUG_476 — the shared required-document slot spec (no Driving Licence).
-import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
+import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot, type DocumentRequirement } from '@/lib/onboarding-validation';
 import './portal-me-styles.css';
 import './portal-styles.css';
 
@@ -322,6 +322,8 @@ export default function MyProfilePage() {
   const status = me.status === 'active' ? 'Active' : me.status || 'Active';
   const documents = Array.isArray(data.documents) ? data.documents : [];
   const documentsSummary = data.documentsSummary || null;
+  // Document Requirements — HR-configured upload slots (Settings); null → built-in list.
+  const documentRequirements: DocumentRequirement[] | null = Array.isArray(data.documentRequirements) ? data.documentRequirements : null;
   const dependents = Array.isArray(data.dependents) ? data.dependents : [];
   const assets = Array.isArray(data.assets) ? data.assets : [];
   const strength = data.profileStrength;
@@ -403,7 +405,7 @@ export default function MyProfilePage() {
         {tab === 'Education' && <EducationTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Experience' && <ExperienceTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
-        {tab === 'Documents' && <DocumentsTab documents={documents} summary={documentsSummary} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} />}
+        {tab === 'Documents' && <DocumentsTab documents={documents} summary={documentsSummary} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} configured={documentRequirements} />}
         {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} api={policiesApi} />}
         {tab === 'Assets' && <AssetsTab assets={assets} onChanged={loadMe} />}
       </div>
@@ -963,15 +965,18 @@ function slotDocs(slot: DocumentSlot, documents: any[]): any[] {
   });
 }
 
-function DocumentsTab({ documents, summary, experienced, salaryAccountNotCreated }: {
+function DocumentsTab({ documents, summary, experienced, salaryAccountNotCreated, configured = null }: {
   documents: any[]; summary: { required: number; uploaded: number; missing: string[] } | null;
   experienced: boolean; salaryAccountNotCreated: boolean;
+  /** Document Requirements — HR-configured slots (Settings); null → built-in list. */
+  configured?: DocumentRequirement[] | null;
 }) {
   // BUG_378 — real uploaded documents (no fake static cards).
   // BUG_476 — the tab is the REQUIRED checklist (shared onboarding slot spec —
   // no Driving Licence): "X of Y required uploaded" is exact and every upload
   // shows its version. Anything HR has requested back is listed separately.
-  const slots = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryAccountNotCreated });
+  // Document Requirements — the list follows what HR configured (same as the portal).
+  const slots = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryAccountNotCreated, configured });
   const uploadedCount = slots.filter((s) => slotHasUpload(s, documents)).length;
   const requestedByHr = documents.filter((d) => d.status === 'requested');
   const toneOf = (s: string) => (s === 'verified' ? 'green' : s === 'needs_correction' ? 'red' : 'blue');

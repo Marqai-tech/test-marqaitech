@@ -11,7 +11,7 @@ import {
 import { createNotification } from '@/lib/notifications';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { portalSectionsFromInvite } from '@/lib/employee-module-defaults';
-import { describeSlots, loadDocumentCheckContext } from '../_lib/mandatory-docs';
+import { describeSlots, loadDocumentCheckContext, loadDocumentRequirements } from '../_lib/mandatory-docs';
 
 // BUG_367 — sections that are optional by nature in the wizard (Overseas is
 // explicitly optional and can be saved blank). They are never part of the
@@ -108,7 +108,10 @@ export async function POST(request: Request) {
     // section JSON decide which slots are mandatory). A joiner can remove a
     // file after saving the step, so the final submit re-checks it here.
     if (requiredKeys.includes('documents')) {
-      const docCtx = await loadDocumentCheckContext(db, employee.id, sections);
+      // Document Requirements — the HR-configured slot list decides which
+      // documents are mandatory (null → the built-in list).
+      const configured = await loadDocumentRequirements(db, auth.tenantId);
+      const docCtx = await loadDocumentCheckContext(db, employee.id, sections, configured);
       if (docCtx.missing.length > 0) {
         return NextResponse.json({
           error: `Please upload the mandatory documents before submitting: ${describeSlots(docCtx.missing)}`,
