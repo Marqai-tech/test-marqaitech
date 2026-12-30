@@ -37,6 +37,7 @@
  * ======================================================================= */
 import { sendEmail } from '@/lib/email';
 import { fmtDate, fmtRange, durationLabel, weekday } from './utils';
+import { absoluteMeetingLink, isInternalMeetingLink } from './join-link';
 
 /** Reminder cooldown (minutes). Default 4h; override via env for tuning. */
 const REMINDER_COOLDOWN_MIN = Number(process.env.MEETING_REMINDER_COOLDOWN_MIN || 240);
@@ -92,6 +93,23 @@ function emailProviderConfigured(): boolean {
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/** Prisma DateTime (or ISO string) → 'YYYY-MM-DD'.
+ * PRE-EXISTING BUG FIX: `String(date).slice(0,10)` on a Prisma Date object
+ * yields "Mon Jan 0…" — fmtDate/weekday then rendered "Invalid Date" in
+ * the invitation notification + email. This normalizer feeds them a real
+ * ISO date regardless of how the driver returned the column. */
+function meetingDateISO(value: unknown): string {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(value ?? '');
+  const m = s.match(/\d{4}-\d{2}-\d{2}/);
+  return m ? m[0] : s.slice(0, 10);
 }
 
 /** Parse the participants JSON column on a Meeting row. */
@@ -163,7 +181,7 @@ function inviteHtml(f: MailFacts): string {
            <p style="margin:12px 0 0;font-size:11.5px;color:#94a3b8;font-family:${FONT}">You will be asked to sign in to 3Boxes HRMS first — your response is always authenticated and applied to your own invitation only.</p>
          </td></tr>`;
 
-  const joinCard = f.joinLink
+  const joinCard = f.joinLink && f.mode !== 'cancel'
     ? `<tr><td colspan="2" style="padding:4px 22px 14px">
          <div style="background:${BRAND_SOFT};border:1px solid #c9dcfb;border-radius:10px;padding:14px">
            <div style="font:700 13px/1.2 ${FONT};color:${BRAND_BLUE}">Join the meeting</div>
@@ -343,7 +361,8 @@ async function notifyAttendees(
   try {
     const { createNotification } = await import('@/lib/notifications');
     const title = clean(context.meeting.title) || 'Meeting';
-    const when = `${fmtDate(String(context.meeting.date).slice(0, 10))}, ${fmtRange(clean(context.meeting.startTime), clean(context.meeting.endTime))}`;
+    const dateISO = meetingDateISO(context.meeting.date);
+    const when = `${fmtDate(dateISO)}, ${fmtRange(clean(context.meeting.startTime), clean(context.meeting.endTime))}`;
     const text =
       mode === 'cancel'
         ? `A meeting you were invited to has been cancelled: ${title} (${when}).`
@@ -453,17 +472,23 @@ export async function sendMeetingInvitationEmails(opts: SendInvitationsOpts): Pr
         continue;
       }
 
+      const dateISO = meetingDateISO(meeting.date);
       const facts: MailFacts = {
         brand: context.brand,
         attendeeName,
         title: clean(meeting.title) || 'Meeting',
         description: clean(meeting.agenda) || clean(meeting.description),
-        dateLabel: `${weekday(String(meeting.date).slice(0, 10))}, ${fmtDate(String(meeting.date).slice(0, 10))}`,
+        dateLabel: `${weekday(dateISO)}, ${fmtDate(dateISO)}`,
         timeLabel: fmtRange(clean(meeting.startTime), clean(meeting.endTime)),
         duration: durationLabel(clean(meeting.startTime), clean(meeting.endTime)),
         organizerName: context.organizerName,
         location: locationLabel(meeting, context.roomName),
-        joinLink: clean(meeting.meetingLink) || null,
+        /* Stored internal links are RELATIVE (/meetings/join/mtgm-…, portable
+         * across tenant domains) — compose them with this send's origin; a
+         * legacy absolute link (meet.3boxes.com / Google Meet) is used as-is. */
+        joinLink: isInternalMeetingLink(clean(meeting.meetingLink))
+          ? absoluteMeetingLink(clean(meeting.meetingLink), opts.origin)
+          : clean(meeting.meetingLink) || null,
         origin: opts.origin,
         meetingId: opts.meetingId,
         mode: opts.mode,

@@ -6,7 +6,8 @@
  * downloads use the authorization-checked attachment endpoint.
  * ======================================================================= */
 import React from 'react';
-import { CalendarDays, Clock, MapPin, Users, Link2, ExternalLink, Copy, FileText } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { CalendarDays, Clock, MapPin, Users, Link2, ExternalLink, Copy, FileText, Video } from 'lucide-react';
 import type { Meeting } from '@/lib/meetings/types';
 import { meetingPhase, canJoinNow, PHASE_BADGES } from '@/lib/meetings/status';
 import { fmtDate, fmtRange, durationLabel, fmtDateShort, weekday, meetingLocation } from '@/lib/meetings/utils';
@@ -14,8 +15,10 @@ import { downloadBlob, fmtBytes, extKind } from '@/lib/meetings/utils';
 import { useMyMeetings } from './MyDataProvider';
 import RsvpControls from './RsvpControls';
 import { Avatar, FacePile, Modal } from './ui';
+import { openMeetingLink } from '@/lib/meetings/join-link';
 
 function JoinCard({ meeting, onToast, joinable }: { meeting: Meeting; onToast: (t: string, k?: 'success' | 'error' | 'info') => void; joinable: boolean }) {
+  const router = useRouter();
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(meeting.meetingLink || '');
@@ -32,6 +35,11 @@ function JoinCard({ meeting, onToast, joinable }: { meeting: Meeting; onToast: (
       </div>
       <div style={{ fontSize: 11.5, margin: '7px 0 10px', wordBreak: 'break-all', color: '#1e40af' }}>{meeting.meetingLink}</div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {/* Internal links join INSIDE the app (router.push); legacy external
+         * links keep opening in a new tab — openMeetingLink decides. */}
+        <button className="btn primary sm" onClick={() => openMeetingLink(meeting.meetingLink, router)}>
+          <Video size={12} /> Join Meeting
+        </button>
         <button className="btn soft sm" onClick={() => meeting.meetingLink && window.open(meeting.meetingLink, '_blank', 'noopener')}>
           <ExternalLink size={12} /> Open link
         </button>

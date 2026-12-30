@@ -703,6 +703,12 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
     '/meetings/rooms',
     '/meetings/minutes',
     '/meetings/actions',
+    // Scheduled-meeting JOIN screen (/meetings/join/mtgm-<meetingId> — the
+    // value stored on Meeting.meetingLink). Invited employees (self-service
+    // roles) open it from My Meetings / invitation emails; the page carries
+    // no admin UI and the backend re-authorizes organizer/participant/
+    // meetings-admin on every join.
+    '/meetings/join',
     '/email',
     '/todo',
     '/notes',

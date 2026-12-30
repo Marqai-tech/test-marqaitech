@@ -6,7 +6,7 @@
  * ======================================================================= */
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { CalendarPlus, CheckCircle2, Send, CalendarDays, ChevronRight, Sparkles } from 'lucide-react';
+import { CalendarPlus, CheckCircle2, Send, CalendarDays, ChevronRight, Sparkles, Link2, Copy } from 'lucide-react';
 import { useApp } from '@/components/meetings/DataProvider';
 import PageBanner from '@/components/meetings/PageBanner';
 import MeetingForm, { emptyForm, toMeetingInput, validate, suggestedSlots, slotFree, endTimeOf, type FormState } from '@/components/meetings/MeetingForm';
@@ -19,7 +19,7 @@ export default function ScheduleMeeting() {
   const [form, setForm] = useState<FormState | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [selectedSlot, setSelectedSlot] = useState(0);
-  const [done, setDone] = useState<{ title: string; date: string; time: string } | null>(null);
+  const [done, setDone] = useState<{ title: string; date: string; time: string; link: string | null } | null>(null);
 
   // form initialises after db hydrates
   const f: FormState =
@@ -44,7 +44,7 @@ export default function ScheduleMeeting() {
     const input = toMeetingInput(f);
     const created = await actions.createMeeting(input);
     if (created) {
-      setDone({ title: created.title, date: created.date, time: fmtRange(created.startTime, created.endTime) });
+      setDone({ title: created.title, date: created.date, time: fmtRange(created.startTime, created.endTime), link: created.meetingLink ?? null });
     }
   };
 
@@ -60,6 +60,28 @@ export default function ScheduleMeeting() {
           <p style={{ fontSize: 12, color: 'var(--muted)', margin: '8px 0 4px' }}>
             “{done.title}” — {fmtDate(done.date)}, {done.time}
           </p>
+          {done.link && (
+            <div style={{ margin: '12px auto 0', maxWidth: 360, border: '1px solid var(--border)', borderRadius: 10, padding: '10px 12px', background: 'var(--blue-soft, #f0f4ff)', textAlign: 'left' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 800, color: 'var(--blue)' }}>
+                <Link2 size={12} /> In-app meeting room
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                <code style={{ flex: 1, fontSize: 11, wordBreak: 'break-all', color: '#1e40af' }}>{done.link}</code>
+                <button
+                  className="btn soft sm"
+                  title="Copy join link"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(`${window.location.origin}${done.link}`);
+                  }}
+                >
+                  <Copy size={11} /> Copy
+                </button>
+              </div>
+              <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 6 }}>
+                Everyone invited can join from their invitation — this room stays the same even if you reschedule.
+              </div>
+            </div>
+          )}
           <p style={{ fontSize: 11, color: 'var(--muted)' }}>
             The KPIs, calendar, upcoming list and rooms availability were updated automatically.
           </p>

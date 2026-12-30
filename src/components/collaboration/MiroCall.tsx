@@ -1333,6 +1333,18 @@ export function useMiroCall(options: UseMiroCallOptions) {
     screenStreamRef.current?.getTracks().forEach(t => t.stop());
   }, [clearPoll, clearRingPoll, clearMiroStatusPoll]);
 
+  /* ─── SFU iframe signal: the room UI finished loading → we're in the meeting.
+     BUG FIX (SFU mode crash): the overlay's iframe onLoad used to call a
+     setState closure that does not exist in the overlay's scope, crashing
+     the React tree the moment the SFU room iframe loaded — i.e. on every
+     MiroTalk SFU call. Exposed through the controller so the overlay can
+     flip connecting → connected without touching private hook state. */
+  const markIframeMeetingJoined = useCallback(() => {
+    setState(prev => (prev.status === 'connecting'
+      ? { ...prev, status: 'connected', connectedAt: Date.now() }
+      : prev));
+  }, []);
+
   return {
     state,
     startCall,
@@ -1343,6 +1355,7 @@ export function useMiroCall(options: UseMiroCallOptions) {
     toggleMic,
     toggleCamera,
     toggleScreenShare,
+    markIframeMeetingJoined,
     handleSocketIncoming,
     handleSocketAccepted,
     handleSocketRejected,
@@ -1630,9 +1643,7 @@ export function MiroCallOverlay({ controller }: { controller: MiroCallController
             allow="camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write; autoplay"
             onLoad={() => {
               // The SFU room UI finishing its load is our best "joined" signal.
-              setState(prev => (prev.status === 'connecting'
-                ? { ...prev, status: 'connected', connectedAt: Date.now() }
-                : prev));
+              controller.markIframeMeetingJoined();
             }}
           />
           {isConnecting && (
