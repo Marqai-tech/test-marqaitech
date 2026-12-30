@@ -209,6 +209,20 @@ export async function assertEssActivated(
   // activated employees in practice).
   const r = String(role || '').toLowerCase();
   if (r && !['employee', 'finance', 'candidate', 'job_seeker'].includes(r)) {
+    // QA cycle G — the ONBOARDING gate does not apply to non-employee roles, but
+    // account DEACTIVATION does (the login route already refuses such accounts
+    // whatever their role string). The exit check is DB-backed; the in-memory
+    // registry verifyToken uses is cleared by a server restart, so a separated
+    // employee whose login carries a custom role (e.g. a role-master name) could
+    // keep calling module APIs with a stored token until the next sweep ran.
+    if (r !== 'super_admin') {
+      try {
+        const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId, role });
+        if (exit.deactivated) {
+          return { ok: false, status: 403, body: ACCOUNT_DEACTIVATED_BODY, lifecycleStatus: 'exited' };
+        }
+      } catch { /* exit lookup failed — keep the role-based pass (fail-open like the other gates) */ }
+    }
     return { ok: true, employeeId: null };
   }
 
