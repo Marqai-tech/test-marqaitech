@@ -209,6 +209,11 @@ const PROMOTION_DDL = [
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterId" TEXT`,
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterError" TEXT`,
   `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "letterDeliveredAt" TIMESTAMP(3)`,
+  // QA cycle D — promotion-effects.ts and the level-up branch of PATCH mirror the
+  // engine's progress here (same column the Transfer route carries). Without the
+  // DDL every such UPDATE failed with "column does not exist" and was swallowed,
+  // so the row never reflected the current approval level of a multi-tier chain.
+  `ALTER TABLE "Promotion" ADD COLUMN IF NOT EXISTS "currentApprovalLevel" INTEGER NOT NULL DEFAULT 0`,
 ];
 
 async function ensurePromotionSchema(db: { $executeRawUnsafe: (sql: string) => Promise<unknown> }): Promise<void> {
