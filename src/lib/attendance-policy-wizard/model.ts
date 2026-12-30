@@ -512,6 +512,10 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     // change 6 — free day selection: entries must be real days, any count (incl. 0)
     if (!Array.isArray(w.offDays) || w.offDays.some((day) => !WEEK_DAYS.includes(day as never))) {
       fail("offDays", "Weekly off days must be selected from the days of the week");
+    } else if (w.offDays.length >= WEEK_DAYS.length) {
+      /* BUG_017: every day off means nobody ever works — block the save
+       * with a clear message instead of allowing it silently. */
+      fail("offDays", "At least one working day is required — every day cannot be a weekly off");
     }
     if (!WEEK_DAYS.includes(w.weekStartsOn as never)) {
       fail("weekStartsOn", "Week starts on must be a day of the week"); // change 6

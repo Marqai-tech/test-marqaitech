@@ -723,11 +723,15 @@ export function StepWeekendRules(p: StepProps) {
         </p>
         {/* change 6: free day selection replaces the fixed pattern dropdown */}
         <DayToggleChips offDays={draft.weekend.offDays} onToggle={toggleDay} />
-        <p className="text-xs text-slate-400 mt-2">
-          {draft.weekend.offDays.length === 0
-            ? 'All days working (no weekly off).'
-            : `${draft.weekend.offDays.length} weekly off day${draft.weekend.offDays.length > 1 ? 's' : ''}: ${draft.weekend.offDays.join(', ')}.`}
-        </p>
+        {errors.offDays ? (
+          <p className="text-xs text-red-600 mt-2">{errors.offDays}</p>
+        ) : (
+          <p className="text-xs text-slate-400 mt-2">
+            {draft.weekend.offDays.length === 0
+              ? 'All days working (no weekly off).'
+              : `${draft.weekend.offDays.length} weekly off day${draft.weekend.offDays.length > 1 ? 's' : ''}: ${draft.weekend.offDays.join(', ')}.`}
+          </p>
+        )}
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
         <Field label="If an employee works on a week-off" required>

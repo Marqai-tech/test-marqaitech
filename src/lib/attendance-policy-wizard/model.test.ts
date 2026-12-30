@@ -666,6 +666,29 @@ test("step 6 validation: offDays entries must be real day names; empty (all work
   assert.equal(validateStep("weekend", d).ok, true);
 });
 
+/* ─── BUG_017: every day cannot be a weekly off ─── */
+test("BUG_017: all seven days as weekly off is blocked with a clear message", () => {
+  const d = createDefaultPolicyDraft();
+  d.weekend.offDays = [...WEEK_DAYS];
+  const r = validateStep("weekend", d);
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.errors.offDays,
+    "At least one working day is required — every day cannot be a weekly off",
+  );
+
+  // one working day left is fine
+  d.weekend.offDays = WEEK_DAYS.slice(0, 6);
+  assert.equal(validateStep("weekend", d).ok, true);
+
+  // and the block also guards Save / the server (validateAll path)
+  d.weekend.offDays = [...WEEK_DAYS];
+  d.name = "P";
+  d.effectiveFrom = "2026-12-01";
+  d.document = { name: "policy.pdf", size: 1024 };
+  assert.ok(validateAll(d).errors["weekend.offDays"]);
+});
+
 test("step 6 validation: weekStartsOn must be a real day", () => {
   const d = createDefaultPolicyDraft();
   (d.weekend as unknown as { weekStartsOn: string }).weekStartsOn = "Someday";
