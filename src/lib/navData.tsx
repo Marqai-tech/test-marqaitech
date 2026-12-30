@@ -603,9 +603,9 @@ export const navSections: NavSection[] = [
 
   // ─── 9. ONBOARDING MODULE — renamed "Pre Boarding & Onboarding"
   // (2026-12-29 user request: one module covering preboarding + onboarding —
-  // Admin View: Dashboard, Start Onboarding, Onboarding List, Documents & BGV,
-  // Assets & IT, Payroll Setup, Task Management, Policy Acknowledgement,
-  // Training & Induction, Manager & Buddy, Follow-up Reviews, Templates,
+  // Admin View: Dashboard, Start Onboarding, Onboarding List, Assets & IT,
+  // Payroll Setup, Task Management, Policy Acknowledgement, Training & Induction,
+  // Manager & Buddy, Follow-up Reviews, BGV Result (after Follow-up Reviews), Templates,
   // Reports, Settings) + Employee (New Joiner) portal in one self-contained
   // shell with its own sidebar & topbar.) ───
   {
@@ -628,7 +628,6 @@ export const navSections: NavSection[] = [
         { label: "Dashboard", href: "/genspark-onboarding?tab=dashboard", icon: <FiGrid className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Start Onboarding", href: "/genspark-onboarding?tab=start", icon: <FiUserPlus className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Onboarding List", href: "/genspark-onboarding?tab=list", icon: <FiUsers className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
-        { label: "Documents & BGV", href: "/genspark-onboarding?tab=bgv", icon: <FiShield className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Assets & IT", href: "/genspark-onboarding?tab=assets", icon: <FiMonitor className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Payroll Setup", href: "/genspark-onboarding?tab=payroll", icon: <FiBriefcase className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Task Management", href: "/genspark-onboarding?tab=tasks", icon: <FiCheckSquare className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
@@ -636,6 +635,7 @@ export const navSections: NavSection[] = [
         { label: "Training & Induction", href: "/genspark-onboarding?tab=training", icon: <FiBookOpen className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Manager & Buddy", href: "/genspark-onboarding?tab=buddy", icon: <FiHeart className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Follow-up Reviews", href: "/genspark-onboarding?tab=reviews", icon: <FiCalendar className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
+        { label: "BGV Result", href: "/genspark-onboarding?tab=bgv", icon: <FiShield className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Templates", href: "/genspark-onboarding?tab=templates", icon: <FiLayers className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Reports", href: "/genspark-onboarding?tab=reports", icon: <FiFileText className="w-4 h-4" />, moduleKey: "genspark-onboarding" },
         { label: "Settings", href: "/genspark-onboarding?tab=settings", icon: <FiSettings className="w-4 h-4" />, moduleKey: "genspark-onboarding" },

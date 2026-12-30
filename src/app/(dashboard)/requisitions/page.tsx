@@ -25,7 +25,10 @@ function getAuthHeaders() {
 interface Requisition {
   id: string; requisitionId: string; positionType: string; numberOfOpenings: number; employmentType: string; priority: string; approvalStatus: string; status: string;
   skillsRequired: string | null; experienceRequired: string | null; qualification: string | null; salaryBudget: string | null;
-  costCentre?: string | null; // BUG-REC-008: financial field Finance reviews
+  // REQ-DRAFT-OWNER (QA 2026-12): the user who RAISED the requisition —
+  // stable through the whole draft lifecycle even when raised on behalf of
+  // a different hiring manager. Legacy rows fall back to hiringManagerId.
+  requesterId?: string | null;
   expectedJoiningDate: string | null; interviewPlan?: string | null; companyId?: string; hiringManagerId?: string; positionTitle?: string;
   grade?: string | null; reason?: string | null; createdAt?: string;
   // BUG-REC-006: resolved server-side — the display name of the employee who
@@ -77,7 +80,7 @@ const QUALIFICATION_OPTIONS = [
 
 const initialForm = {
   departmentId: '', designationId: '', positionTitle: '', positionType: 'new', numberOfOpenings: 1, employmentType: 'full-time',
-  skillsRequired: '', experienceRequired: '', qualification: '', salaryBudget: '', costCentre: '', priority: 'medium', expectedJoiningDate: '', reason: '',
+  skillsRequired: '', experienceRequired: '', qualification: '', salaryBudget: '', priority: 'medium', expectedJoiningDate: '', reason: '',
   hiringManagerId: '',
   branchId: '', grade: '', shiftId: '',
   interviewPlan: JSON.stringify([{ sequence: 1, name: 'Technical Round 1', type: 'technical' }, { sequence: 2, name: 'HR Round', type: 'hr' }], null, 2),
@@ -533,7 +536,6 @@ function RequisitionsInner() {
       experienceRequired: (item.experienceRequired || '').replace(/\s*years?\.?\s*$/i, '').trim(),
       qualification: item.qualification || '',
       salaryBudget: item.salaryBudget || '',
-      costCentre: (item as any).costCentre || '', // BUG-REC-008
       priority: item.priority || 'medium',
       expectedJoiningDate: item.expectedJoiningDate ? new Date(item.expectedJoiningDate).toISOString().split('T')[0] : '',
       reason: item.reason || '',
@@ -807,6 +809,25 @@ function RequisitionsInner() {
     }
     return counts;
   }, [requisitions, stages, tierLabels]);
+  // JOURNEY-UI (QA 2026-12 requirement 1): per-step status aggregates so the
+  // hiring-request journey shows, for every stage: how many requisitions have
+  // PASSED it, how many are WAITING on it right now, plus the pipeline-wide
+  // returned / rejected / draft counts. Waiting = currently sits at that
+  // approval step; passed = fully-approved rows have cleared every stage.
+  const journeyStats = useMemo(() => {
+    const waiting = stages.map(() => 0);
+    let returned = 0, rejected = 0, drafts = 0, fullyApproved = 0;
+    for (const r of requisitions) {
+      const s = r.approvalStatus || 'pending';
+      if (s === 'rejected') { rejected += 1; continue; }
+      if (s === 'returned') { returned += 1; continue; }
+      if (s === 'draft') { drafts += 1; continue; }
+      if (s === 'budget_approved') { fullyApproved += 1; continue; }
+      const idx = stageIndexOf(r, tierLabels.length, stages.length);
+      if (idx >= 0 && idx < waiting.length) waiting[idx] += 1;
+    }
+    return { waiting, returned, rejected, drafts, fullyApproved };
+  }, [requisitions, stages, tierLabels]);
 
   const filteredRequisitions = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -820,7 +841,7 @@ function RequisitionsInner() {
       let matchesQuick = true;
       if (quickFilter === 'awaiting') matchesQuick = !!r.nextTier?.eligible;
       else if (quickFilter === 'returned') matchesQuick = s === 'returned';
-      else if (quickFilter === 'mine') matchesQuick = r.hiringManagerId === user?.id;
+      else if (quickFilter === 'mine') matchesQuick = isRequesterOf(r);
       else if (quickFilter === 'approved') matchesQuick = s === 'budget_approved';
       // BUG-REC-008: Finance's dedicated pending budget-approval list —
       // requisitions currently waiting at a FINANCE tier (budget review).
@@ -832,7 +853,10 @@ function RequisitionsInner() {
   const hasActiveFilters = !!(search || deptFilter || priorityFilter || quickFilter || stepFilter !== null);
   const clearAllFilters = () => { setSearch(''); setDeptFilter(''); setPriorityFilter(''); setQuickFilter(''); setStepFilter(null); };
 
-  const isRequesterOf = (r: Requisition) => r.hiringManagerId === user?.id;
+  // REQ-DRAFT-OWNER (QA 2026-12): ownership follows Requisition.requesterId
+  // (the user who RAISED it) with hiringManagerId as the legacy fallback —
+  // fixes "Manager raises draft → resumes → 'Only the requester can submit'".
+  const isRequesterOf = (r: Requisition) => (r.requesterId || r.hiringManagerId) === user?.id;
   // BUG-REC-008: pure-FINANCE viewer (finance_admin / finance) — sees the
   // dedicated "Budget approvals" quick filter; HR/Admin see the other chips.
   const isFinanceOnly = userRole === 'finance_admin' || userRole === 'finance';
@@ -884,8 +908,16 @@ function RequisitionsInner() {
 .rq-stp:hover .b{border-color:var(--rqbrand);color:var(--rqbrand);}
 .rq-stp.sel .b{background:var(--rqbrand);border-color:var(--rqbrand);color:#fff;}
 .rq-stp.sel .t{color:var(--rqbrand2);}
+/* JOURNEY-UI (QA 2026-12 requirement 1): stage status indicators —
+   .b.cur = current stage (requisitions waiting on THIS approver),
+   .b.done = stage cleared by approved requisitions,
+   .rq-sbar.ok = completed connector between cleared stages. */
+.rq-stp .b.cur{background:var(--rqbrand);border-color:var(--rqbrand);color:#fff;box-shadow:0 0 0 4px rgba(79,70,229,.15);animation:rqPulse 1.6s infinite;}
+.rq-stp .b.done{background:#16a34a;border-color:#16a34a;color:#fff;}
 .rq-sbar{height:2px;background:var(--rqline);flex:1;margin-top:16px;min-width:8px;}
 .rq-sbar.f{background:var(--rqbrand);}
+.rq-sbar.ok{background:linear-gradient(90deg,#16a34a,#4ade80);}
+@keyframes rqPulse{0%,100%{box-shadow:0 0 0 3px rgba(79,70,229,.22);}50%{box-shadow:0 0 0 7px rgba(79,70,229,.08);}}
 .rq-chead{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--rqline);flex-wrap:wrap;}
 .rq-chead h3{font-size:14px;}
 .rq-fchip{border:1px solid var(--rqline);border-radius:18px;padding:5px 12px;font-size:11.5px;background:#f8fafc;color:var(--rqink2);}
@@ -1204,11 +1236,6 @@ function RequisitionsInner() {
                   ))}
                 </select>
                 <div className="rq-hint2">The requisition is raised for this manager — every department head is listed; approvers follow the configured chain.</div>
-              </div>
-              <div className="rq-f"><label>Cost centre</label>
-                {/* BUG-REC-008: the cost centre is part of the financial picture Finance reviews — capture it on the requisition and show it in the approval views */}
-                <input value={form.costCentre} onChange={(e) => setForm({ ...form, costCentre: e.target.value })} placeholder="e.g. CC-2400 — Engineering" className="rq-inp" />
-                <div className="rq-hint2">Budget owner code for this hire — Finance validates the spend against it.</div>
               </div>
               <div className="rq-f"><label>Justification (optional)</label>
                 <input value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Why this hire, in one line" className="rq-inp" />
@@ -1572,7 +1599,6 @@ function RequisitionsInner() {
           <div className="rq-dmeta">
             <div className="rq-dm"><div className="l">Priority</div><div className="v" style={{ textTransform: 'capitalize' }}>{r.priority}</div></div>
             <div className="rq-dm"><div className="l">Budget</div><div className="v">{r.salaryBudget || 'Not specified'}</div></div>
-            <div className="rq-dm"><div className="l">Cost centre</div><div className="v">{(r as any).costCentre || '—'}</div></div>
             <div className="rq-dm"><div className="l">Grade</div><div className="v">{r.grade || '—'}</div></div>
             <div className="rq-dm"><div className="l">Tentative joining date</div><div className="v">{r.expectedJoiningDate ? new Date(r.expectedJoiningDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'}</div></div>
             <div className="rq-dm"><div className="l">Location</div><div className="v">{r.branch ? `${r.branch.name}${r.branch.city ? ` — ${r.branch.city}` : ''}` : '—'}</div></div>
@@ -1720,17 +1746,53 @@ function RequisitionsInner() {
           <span className="tg">▾</span>
         </div>
         <div className="st-body">
+          {/* JOURNEY-UI (QA 2026-12 requirement 1): status legend — every stage
+              state is color-keyed so approvers can read the pipeline at a
+              glance: completed, waiting-on-approver, not started, returned,
+              rejected. */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 10.5, color: 'var(--rqmut)', marginBottom: 10, fontWeight: 600 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '50%', background: '#16a34a', display: 'inline-block' }} />Completed stage</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '50%', background: 'var(--rqbrand)', display: 'inline-block', boxShadow: '0 0 0 3px rgba(79,70,229,.18)' }} />Current — waiting for approval</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '50', border: '2px solid var(--rqline)', background: '#fff', display: 'inline-block' }} />Not started yet</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '2px', background: '#f59e0b', display: 'inline-block' }} />↩ Returned for changes ({journeyStats.returned})</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '2px', background: 'var(--rqbad)', display: 'inline-block' }} />✕ Rejected ({journeyStats.rejected})</span>
+            {journeyStats.drafts > 0 && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '2px', background: 'var(--rqline)', display: 'inline-block' }} />Drafts ({journeyStats.drafts})</span>
+            )}
+          </div>
           <div className="rq-steps">
             {stages.map((sName, i) => {
               const badge = i < stages.length - 1 ? i + 1 : '✓';
+              // A stage shows GREEN (completed) when at least one requisition
+              // has fully cleared the approval chain; INDIGO (current) when
+              // any requisition is waiting on it right now; grey otherwise.
+              const isApprovalStage = i >= 1 && i <= tierLabels.length;
+              const hasWaiting = isApprovalStage && (journeyStats.waiting[i] || 0) > 0;
+              const hasCleared = journeyStats.fullyApproved > 0 && i <= tierLabels.length;
+              const dotClass = hasWaiting ? 'cur' : hasCleared ? 'done' : '';
               return (
                 <Fragment key={sName}>
-                  <div className={`rq-stp ${stepFilter === i ? 'sel' : ''}`} onClick={() => setStepFilter(stepFilter === i ? null : i)}>
-                    <div className="b">{badge}</div>
+                  <div
+                    className={`rq-stp ${stepFilter === i ? 'sel' : ''}`}
+                    onClick={() => setStepFilter(stepFilter === i ? null : i)}
+                    title={hasWaiting
+                      ? `${journeyStats.waiting[i]} requisition(s) currently waiting for approval at this stage — click to filter`
+                      : hasCleared
+                        ? 'This stage has been cleared by approved requisitions'
+                        : 'No requisitions waiting at this stage yet'}
+                  >
+                    <div className={`b ${dotClass}`}>{badge}</div>
                     <div className="t">{sName}</div>
-                    <div className="c">{stageCounts[i]}</div>
+                    <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
+                      <div className="c">{stageCounts[i]}</div>
+                      {hasWaiting && (
+                        <div className="c" style={{ background: 'var(--rqwarnsoft)', color: 'var(--rqwarn)' }} title="waiting for approval">
+                          ⏳ {journeyStats.waiting[i]}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  {i < stages.length - 1 && <div className={`rq-sbar ${stepFilter !== null && i < stepFilter ? 'f' : ''}`} />}
+                  {i < stages.length - 1 && <div className={`rq-sbar ${stepFilter !== null && i < stepFilter ? 'f' : ''} ${hasCleared && !hasWaiting ? 'ok' : ''}`} />}
                 </Fragment>
               );
             })}

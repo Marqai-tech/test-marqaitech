@@ -151,6 +151,15 @@ const DDL: string[] = [
     CONSTRAINT "Onboarding2BgvAction_pkey" PRIMARY KEY ("id")
   )`,
   `CREATE INDEX IF NOT EXISTS "Onboarding2BgvAction_employeeId_idx" ON "Onboarding2BgvAction"("employeeId")`,
+  // QA onboarding 5.11 — approval workflow columns for BGV Result requests.
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'applied'`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "currentTier" INTEGER`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "decidedByUserId" TEXT`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "decidedByName" TEXT`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "decidedAt" TIMESTAMP(3)`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "decisionReason" TEXT`,
+  `ALTER TABLE "Onboarding2BgvAction" ADD COLUMN IF NOT EXISTS "appliedAt" TIMESTAMP(3)`,
+  `CREATE INDEX IF NOT EXISTS "Onboarding2BgvAction_status_idx" ON "Onboarding2BgvAction"("status")`,
 ];
 
 const g = globalThis as unknown as { __onb2SchemaReady?: Promise<void> };

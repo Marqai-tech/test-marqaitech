@@ -32,7 +32,7 @@ function getAuthHeaders() {
   return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
 }
 
-type WfType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'offer' | 'interview-panel';
+type WfType = 'recruitment' | 'preboarding' | 'onboarding' | 'requisition' | 'job' | 'offer' | 'interview-panel' | 'bgv_action';
 
 const TABS: { key: WfType; label: string; hint: string }[] = [
   { key: 'recruitment', label: 'Recruitment Pipeline', hint: 'Application stages & offer approval chain' },
@@ -42,6 +42,7 @@ const TABS: { key: WfType; label: string; hint: string }[] = [
   { key: 'job', label: 'Job Approval', hint: 'Removed — job postings publish directly; requisition approval is their authorization' },
   { key: 'offer', label: 'Offer Approvals & Rules', hint: 'Dynamic offer approval levels + offer rules — change anytime' },
   { key: 'interview-panel', label: 'Interview Panel', hint: 'Mark employees as interviewers — they see the "My Interviews" tab' },
+  { key: 'bgv_action', label: 'BGV Action Approval', hint: 'Onboarding → BGV Result — who approves On hold / Revoke requests' },
 ];
 
 const STAGE_COLORS = ['slate', 'blue', 'amber', 'violet', 'green', 'red', 'cyan', 'pink'];
@@ -71,6 +72,7 @@ interface OnbPhase { key: string; label: string; tasks: OnbTask[] }
 interface OnboardingCfg { generateFromTemplates: boolean; buddyEnabled?: boolean; phases: OnbPhase[] }
 interface RequisitionCfg { tiers: Tier[]; skipFinanceBelowBudget?: number | null; allowManagerSubmit?: boolean }
 interface JobCfg { enabled?: boolean; tiers: Tier[] }
+interface BgvActionCfg { enabled: boolean; tiers: Tier[] }
 
 // ─── Offer approvals & rules (OfferWorkflowConfig — /api/offers/workflow-config) ───
 // Levels are fully dynamic: tenants add/remove/reorder levels and pick the
@@ -184,6 +186,8 @@ export default function WorkflowConfigPage() {
   const [reqCfg, setReqCfg] = useState<RequisitionCfg | null>(null);
   // Job approval chain — same engine family as requisition (workflowType='job')
   const [jobCfg, setJobCfg] = useState<JobCfg | null>(null);
+  // BGV action approval chain (workflowType='bgv_action') — Onboarding → BGV Result
+  const [bgvCfg, setBgvCfg] = useState<BgvActionCfg | null>(null);
   // Offer approvals & rules — OfferWorkflowConfig via /api/offers/workflow-config
   const [offerCfg, setOfferCfg] = useState<OfferCfg | null>(null);
   const [users, setUsers] = useState<Array<{ id: string; name: string }>>([]);
@@ -192,19 +196,21 @@ export default function WorkflowConfigPage() {
     setLoading(true);
     try {
       const headers = getAuthHeaders();
-      const [r1, r2, r3, r4, r5, r6] = await Promise.all([
+      const [r1, r2, r3, r4, r5, r6, r7] = await Promise.all([
         fetch('/api/recruitment/workflow-config?type=recruitment', { headers }),
         fetch('/api/recruitment/workflow-config?type=preboarding', { headers }),
         fetch('/api/recruitment/workflow-config?type=onboarding', { headers }),
         fetch('/api/recruitment/workflow-config?type=requisition', { headers }),
         fetch('/api/recruitment/workflow-config?type=job', { headers }),
         fetch('/api/offers/workflow-config', { headers }),
+        fetch('/api/recruitment/workflow-config?type=bgv_action', { headers }),
       ]);
       if (r1.ok) { const j = await r1.json(); setRecCfg(j.effective); setCustomized((p) => ({ ...p, recruitment: !!j.saved })); }
       if (r2.ok) { const j = await r2.json(); setPbCfg(j.effective); setCustomized((p) => ({ ...p, preboarding: !!j.saved })); }
       if (r3.ok) { const j = await r3.json(); setOnbCfg(j.effective); setCustomized((p) => ({ ...p, onboarding: !!j.saved })); }
       if (r4.ok) { const j = await r4.json(); setReqCfg(j.effective); setCustomized((p) => ({ ...p, requisition: !!j.saved })); }
       if (r5.ok) { const j = await r5.json(); setJobCfg(j.effective); setCustomized((p) => ({ ...p, job: !!j.saved })); }
+      if (r7.ok) { const j = await r7.json(); setBgvCfg(j.effective); setCustomized((p) => ({ ...p, bgv_action: !!j.saved })); }
       if (r6.ok) {
         const j = await r6.json();
         if (j.config) {
@@ -263,7 +269,7 @@ export default function WorkflowConfigPage() {
       }
       return;
     }
-    const cfg = type === 'recruitment' ? recCfg : type === 'preboarding' ? pbCfg : type === 'onboarding' ? onbCfg : type === 'requisition' ? reqCfg : type === 'job' ? jobCfg : null;
+    const cfg = type === 'recruitment' ? recCfg : type === 'preboarding' ? pbCfg : type === 'onboarding' ? onbCfg : type === 'requisition' ? reqCfg : type === 'job' ? jobCfg : type === 'bgv_action' ? bgvCfg : null;
     if (!cfg) return;
     setSaving(true);
     try {
@@ -682,6 +688,93 @@ export default function WorkflowConfigPage() {
           )}
 
           {/* ═══════════ REQUISITION APPROVAL (C-32) ═══════════ */}
+          {activeTab === 'bgv_action' && bgvCfg && (
+            <div className="space-y-4">
+              <div className="thb-card p-5">
+                <div className="flex items-center justify-between mb-1">
+                  <h2 className="text-sm font-bold text-thb-text-primary">BGV Action Approval Chain — Onboarding → BGV Result</h2>
+                  <button onClick={() => reset('bgv_action')} className="text-[11px] text-thb-text-muted hover:text-red-500 flex items-center gap-1"><FiRotateCcw className="w-3 h-3" /> Reset to defaults</button>
+                </div>
+                <p className="text-[11px] text-thb-text-muted mb-4">
+                  When a vendor BGV result comes back <b>Failed</b>, HR requests <b>On hold</b> or <b>Revoke credentials</b> from Onboarding → BGV Result.
+                  With the chain <b>enabled</b>, the request stays <b>pending</b> until the designated approver reviews it — the effect applies only after the final tier approves.
+                  With the chain <b>disabled</b>, HR Admin actions apply directly (legacy behavior).
+                </p>
+                <label className="flex items-center gap-2 text-xs font-semibold text-thb-text-secondary cursor-pointer mb-4">
+                  <input
+                    type="checkbox"
+                    checked={bgvCfg.enabled}
+                    onChange={(e) => setBgvCfg({ ...bgvCfg, enabled: e.target.checked })}
+                    className="accent-emerald-600"
+                  />
+                  Route On hold / Revoke requests through this approval chain
+                </label>
+                {bgvCfg.enabled && <div className="space-y-2">
+                  {bgvCfg.tiers.map((t, i) => (
+                    <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg border border-thb-border bg-slate-50/60 px-3 py-2.5">
+                      <span className="w-6 h-6 rounded-full bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">{i + 1}</span>
+                      <select
+                        value={t.approverType}
+                        onChange={(e) => {
+                          const next = [...bgvCfg.tiers];
+                          const type = e.target.value;
+                          next[i] = { ...t, approverType: type, approverUserId: type === 'specific_user' ? t.approverUserId : null };
+                          setBgvCfg({ ...bgvCfg, tiers: next });
+                        }}
+                        className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[150px]"
+                      >
+                        {APPROVER_TYPES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
+                      </select>
+                      {t.approverType === 'specific_user' && (
+                        <select
+                          value={t.approverUserId || ''}
+                          onChange={(e) => { const next = [...bgvCfg.tiers]; next[i] = { ...t, approverUserId: e.target.value || null }; setBgvCfg({ ...bgvCfg, tiers: next }); }}
+                          className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white min-w-[160px]"
+                        >
+                          <option value="">Select user…</option>
+                          {users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                        </select>
+                      )}
+                      <input
+                        value={t.label || ''}
+                        onChange={(e) => { const next = [...bgvCfg.tiers]; next[i] = { ...t, label: e.target.value }; setBgvCfg({ ...bgvCfg, tiers: next }); }}
+                        className="px-2.5 py-1.5 border border-thb-border rounded-lg text-xs bg-white flex-1 min-w-[120px]"
+                        placeholder="Label (e.g. Management Approval)"
+                      />
+                      <div className="flex items-center gap-0.5 ml-auto">
+                        <button onClick={() => setBgvCfg({ ...bgvCfg, tiers: move(bgvCfg.tiers, i, -1) })} className="p-1.5 rounded hover:bg-slate-200 text-thb-text-muted" title="Move up"><FiArrowUp className="w-3.5 h-3.5" /></button>
+                        <button onClick={() => setBgvCfg({ ...bgvCfg, tiers: move(bgvCfg.tiers, i, 1) })} className="p-1.5 rounded hover:bg-slate-200 text-thb-text-muted" title="Move down"><FiArrowDown className="w-3.5 h-3.5" /></button>
+                        <button
+                          onClick={() => setBgvCfg({ ...bgvCfg, tiers: bgvCfg.tiers.filter((_, j) => j !== i) })}
+                          className="p-1.5 rounded hover:bg-red-50 text-red-400"
+                          title="Remove tier"
+                          disabled={bgvCfg.tiers.length <= 1}
+                        >
+                          <FiTrash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <button
+                    onClick={() => setBgvCfg({ ...bgvCfg, tiers: [...bgvCfg.tiers, { tier: bgvCfg.tiers.length + 1, approverType: 'tenant_admin', approverUserId: null, label: '' }] })}
+                    className="text-xs text-emerald-600 font-semibold flex items-center gap-1 hover:underline"
+                  >
+                    <FiPlus className="w-3.5 h-3.5" /> Add approval tier
+                  </button>
+                </div>}
+              </div>
+
+              <div className="thb-card p-5">
+                <h2 className="text-sm font-bold text-thb-text-primary mb-1">How requests move</h2>
+                <p className="text-[11px] text-thb-text-muted leading-relaxed">
+                  HR Admin raises the request (reason required) → the Tier 1 approvers are notified → each tier approves in order → the <b>final tier&apos;s approval applies the effect</b> (employee placed on hold, or their HRMS login credentials revoked). Any tier can reject with a reason — the request then stays in the BGV Result approval history as rejected and nothing is applied. Pending and in-progress BGV checks never block ordinary onboarding activities.
+                </p>
+              </div>
+
+              <SaveBar onSave={() => save('bgv_action')} saving={saving} />
+            </div>
+          )}
+
           {activeTab === 'requisition' && reqCfg && (
             <div className="space-y-4">
               <div className="thb-card p-5">

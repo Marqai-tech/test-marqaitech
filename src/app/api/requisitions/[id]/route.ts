@@ -170,7 +170,31 @@ async function ensureRecruiterColumns(db: Record<string, any>) {
     await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "assignedAt" TIMESTAMP(3)`);
     await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "assignedBy" TEXT`);
     await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "returnFields" TEXT`);
+    // REQ-DRAFT-OWNER (QA 2026-12): the original requester who raised the
+    // requisition. The Requisition table has this column but the Prisma
+    // model does not, so make sure it exists before the raw reads/writes.
+    await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "requesterId" TEXT`);
   } catch { /* already exist */ }
+}
+
+// REQ-DRAFT-OWNER: the user who RAISED the requisition. New rows carry
+// Requisition.requesterId; legacy rows fall back to hiringManagerId (the
+// original implicit-owner convention). Returns the userId or null.
+async function resolveRequesterId(db: Record<string, any>, row: { id?: string; requesterId?: string | null; hiringManagerId?: string | null }): Promise<string | null> {
+  try {
+    const rid = row?.requesterId || null;
+    if (rid) return String(rid);
+    if (row?.hiringManagerId) return String(row.hiringManagerId);
+    if (!row?.id) return null;
+    const rows = await db.$queryRawUnsafe(
+      `SELECT "requesterId", "hiringManagerId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+      row.id,
+    ) as any[];
+    const r0 = rows?.[0];
+    return r0?.requesterId || r0?.hiringManagerId || null;
+  } catch {
+    return row?.hiringManagerId ? String(row.hiringManagerId) : null;
+  }
 }
 
 // Resolve the recruiter's display info for a requisition (loose column — no
@@ -295,8 +319,10 @@ export async function GET(
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
       // BUG-REC-008: cost centre must exist before the SELECT below reads it
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
+      // REQ-DRAFT-OWNER: requesterId must exist before the SELECT reads it
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "requesterId" TEXT`);
       const extraRows = await db.$queryRawUnsafe(
-        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "requesterId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
         id,
       ) as any[];
       if (extraRows[0]) Object.assign(requisition as any, extraRows[0]);
@@ -313,9 +339,10 @@ export async function GET(
       // Requested By (Req-4 + BUG-REC-006): resolve display names for the
       // detail header. managerName = hiring manager (Employee record first,
       // User.name fallback, email last); requesterName = the employee who
-      // ACTUALLY raised the requisition (creator on the first CREATE audit
-      // entry) so the approval view shows the real requester even when HR
-      // raised it on behalf of a manager.
+      // ACTUALLY raised the requisition. REQ-DRAFT-OWNER: prefer the persisted
+      // Requisition.requesterId (stable through the whole draft lifecycle);
+      // fall back to the creator on the first CREATE audit entry for legacy
+      // rows, then to the hiring manager.
       const mgrIdVal = (requisition as any).hiringManagerId;
       const nameSelect = `COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "name"`;
       if (mgrIdVal) {
@@ -326,21 +353,35 @@ export async function GET(
         if (mgr) (requisition as any).managerName = mgr.name || null;
       }
       try {
-        const createRow = (await db.$queryRawUnsafe(
-          `SELECT "userId" FROM "AuditLog"
-            WHERE "module" = 'requisitions' AND "action" IN ('CREATE_REQUISITION','CREATE_REQUISITION_DRAFT')
-              AND "details" LIKE $1
-            ORDER BY "createdAt" ASC LIMIT 1`,
-          `%${(requisition as any).requisitionId || ''}%`,
-        ) as any[])[0];
-        if (createRow?.userId) {
-          const creator = (await db.$queryRawUnsafe(
+        // 1) Stable source of truth: Requisition.requesterId
+        const reqIdVal = (requisition as any).requesterId;
+        if (reqIdVal) {
+          const reqUser = (await db.$queryRawUnsafe(
             `SELECT ${nameSelect} FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id" WHERE u."id" = $1 LIMIT 1`,
-            createRow.userId,
+            reqIdVal,
           ) as any[])[0];
-          (requisition as any).requesterName = creator?.name || (requisition as any).managerName || null;
-        } else {
-          (requisition as any).requesterName = (requisition as any).managerName || null;
+          if (reqUser?.name) {
+            (requisition as any).requesterName = reqUser.name;
+          }
+        }
+        // 2) Legacy fallback: creator on the first CREATE audit entry
+        if (!(requisition as any).requesterName) {
+          const createRow = (await db.$queryRawUnsafe(
+            `SELECT "userId" FROM "AuditLog"
+              WHERE "module" = 'requisitions' AND "action" IN ('CREATE_REQUISITION','CREATE_REQUISITION_DRAFT')
+                AND "details" LIKE $1
+              ORDER BY "createdAt" ASC LIMIT 1`,
+            `%${(requisition as any).requisitionId || ''}%`,
+          ) as any[])[0];
+          if (createRow?.userId) {
+            const creator = (await db.$queryRawUnsafe(
+              `SELECT ${nameSelect} FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id" WHERE u."id" = $1 LIMIT 1`,
+              createRow.userId,
+            ) as any[])[0];
+            (requisition as any).requesterName = creator?.name || (requisition as any).managerName || null;
+          } else {
+            (requisition as any).requesterName = (requisition as any).managerName || null;
+          }
         }
       } catch { (requisition as any).requesterName = (requisition as any).managerName || null; }
     } catch { /* best-effort annotation */ }
@@ -524,7 +565,18 @@ export async function PATCH(
     // tier's approverType decides who can approve — so the global
     // isFinance flag is no longer needed. FINANCE_ROLES is still kept
     // (above) because rolesForTier() uses it internally.
-    const isRequester = existing.hiringManagerId === decoded.userId;
+    //
+    // REQ-DRAFT-OWNER (QA 2026-12): "A Manager raises a requisition, saves it
+    // as a draft, resumes it and submits — the system says 'Only the requester
+    // can submit'." Root cause: ownership was tied to hiringManagerId, so a
+    // manager raising on behalf of a different hiring manager (or after the
+    // hiring-manager dropdown changed) was locked out of their OWN draft.
+    // The original requester is now persisted on Requisition.requesterId and
+    // every requester check uses it (hiringManagerId only as legacy fallback).
+    const requesterId = await resolveRequesterId(db, existing as any);
+    (existing as any).requesterId = requesterId || (existing as any).requesterId || null;
+    const isRequester = requesterId === decoded.userId
+      || existing.hiringManagerId === decoded.userId; // legacy rows without requesterId
 
     // C-32: resolve the tenant's configured requisition approval workflow.
     // Falls back to DEFAULT_REQUISITION_CONFIG (the original hardcoded
@@ -784,6 +836,14 @@ export async function PATCH(
         if (currentStatus === 'draft' || currentStatus === 'returned' || currentStatus === 'rejected' || currentStatus === 'budget_approved') {
           return NextResponse.json({ error: `Cannot reject: current status is ${currentStatus}` }, { status: 400, headers: corsHeaders() });
         }
+        // ─── Reject (current tier): the rejection reason is MANDATORY ───
+        // (QA 2026-12 requirement — "Reject: Reject the requisition with a
+        // mandatory rejection reason".) Without a reason the requester
+        // cannot know what to change; reject also blocks resubmission of the
+        // same record, so the reason must be explicit.
+        if (!comments || !String(comments).trim()) {
+          return NextResponse.json({ error: 'Rejection reason is required — tell the requester why the requisition is being rejected' }, { status: 400, headers: corsHeaders() });
+        }
         const tierIdxDone = STATUS_TO_TIER_INDEX[currentStatus] ?? 0;
         const currentTierIdx = tierIdxDone;
         if (currentTierIdx >= effectiveTotalTiers) {
@@ -1037,7 +1097,7 @@ export async function PATCH(
     if (action && decoded.tenantId) {
       try {
         const { dispatchNotification } = await import('@/lib/notification-center');
-        const empName = decoded.name || decoded.email || 'Approver';
+        const empName = String(decoded.name || decoded.email || 'Approver');
 
         // ─── 2026-12: notify the assigned recruiter ───
         // BUG-REC-ASSIGN-NOTIF (QA 2026-12): this previously dispatched the
@@ -1045,20 +1105,71 @@ export async function PATCH(
         // approve, reject, or return it") to the recruiter — an instruction
         // the recruiter cannot act on and that pollutes their approval
         // filters. Use the dedicated recruiter-assignment event instead.
+        //
+        // REQ-EMAIL-FIX (QA 2026-12): BOTH the assigned recruiter AND the
+        // requesting manager must be notified on recruiter assignment (the
+        // manager's copy uses the "Requisition Approved & Recruiter Assigned"
+        // event). Vars are resolved from the DB (real job title / department
+        // / requester + recruiter display names) — never the raw-SQL
+        // fallback's partial objects.
         if (action === 'assign_recruiter' && updateData.assignedRecruiterId) {
+          // Resolve real display values for both emails.
+          const assignDisplayRows = await db.$queryRawUnsafe(
+            `SELECT COALESCE(NULLIF(r."positionTitle", ''), des."title", r."requisitionId") AS "jobTitle",
+                    d."name" AS "deptName", r."numberOfOpenings",
+                    COALESCE(NULLIF(u_req."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e_req."firstName", '') || ' ' || COALESCE(e_req."lastName", '')), ''), NULLIF(u_req."email", '')) AS "requesterName",
+                    COALESCE(NULLIF(u_rec."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e_rec."firstName", '') || ' ' || COALESCE(e_rec."lastName", '')), ''), NULLIF(u_rec."email", '')) AS "recruiterName"
+               FROM "Requisition" r
+               LEFT JOIN "Department" d ON d."id" = r."departmentId"
+               LEFT JOIN "Designation" des ON des."id" = r."designationId"
+               LEFT JOIN "User" u_req ON u_req."id" = COALESCE(NULLIF(r."requesterId", ''), r."hiringManagerId")
+               LEFT JOIN "Employee" e_req ON e_req."userId" = u_req."id"
+               LEFT JOIN "User" u_rec ON u_rec."id" = $1
+               LEFT JOIN "Employee" e_rec ON e_rec."userId" = u_rec."id"
+              WHERE r."id" = $2 LIMIT 1`,
+            String(updateData.assignedRecruiterId), id,
+          ).catch(() => []) as any[];
+          const jobTitle = String(assignDisplayRows[0]?.jobTitle || existing.requisitionId);
+          const deptName = String(assignDisplayRows[0]?.deptName || '—');
+          const requesterName = String(assignDisplayRows[0]?.requesterName || '—');
+          const recruiterName = String(assignDisplayRows[0]?.recruiterName || 'Recruiter');
+          const openings = String(assignDisplayRows[0]?.numberOfOpenings ?? existing.numberOfOpenings ?? 1);
+          const assignVars = {
+            Requisition_ID: existing.requisitionId,
+            Job_Title: jobTitle,
+            Department: deptName,
+            Requester_Name: requesterName,
+            Requested_By: requesterName,
+            Recruiter_Name: recruiterName,
+            Assigned_By: empName,
+            Openings: openings,
+            Requisition_Title: `${jobTitle} (${existing.requisitionId})`,
+          };
+          // 1) The recruiter — "New Job Requisition Assigned to You"
           await dispatchNotification({
             tenantId: decoded.tenantId as string,
             module: 'recruitment',
             eventKey: 'recruitment.requisition.recruiter_assigned',
             recipients: [{ userId: String(updateData.assignedRecruiterId) }],
-            vars: {
-              Requisition_Title: `${(requisition as any).designation?.title || existing.requisitionId} (${existing.requisitionId})`,
-              Department: (requisition as any).department?.name || '—',
-              Assigned_By: empName,
-            },
+            vars: assignVars,
             entity: { type: 'requisition', id, link: '/requisitions' },
             origin: request.headers.get('origin') || undefined,
           }).catch(() => null);
+          // 2) The requesting manager — "Requisition Approved & Recruiter
+          //    Assigned" (skip when the requester IS the recruiter, or when
+          //    the requester is the HR admin who just did the assignment).
+          const managerNotifyId = (existing as any).requesterId || existing.hiringManagerId;
+          if (managerNotifyId && managerNotifyId !== String(updateData.assignedRecruiterId)) {
+            await dispatchNotification({
+              tenantId: decoded.tenantId as string,
+              module: 'recruitment',
+              eventKey: 'recruitment.requisition.recruiter_assigned_requester',
+              recipients: [{ userId: String(managerNotifyId) }],
+              vars: assignVars,
+              entity: { type: 'requisition', id, link: '/requisitions' },
+              origin: request.headers.get('origin') || undefined,
+            }).catch(() => null);
+          }
         }
 
         // Notify the requester (Manager) of any decision
@@ -1222,6 +1333,19 @@ export async function PATCH(
         // C-32: use the FIRST effective tier's approver roles (instead
         // of always HR_ROLES) so a tenant that reconfigures Tier 1 to
         // e.g. 'department_head' will notify those users on submit.
+        //
+        // REQ-EMAIL-FIX (QA 2026-12): the resubmission email previously
+        // rendered as "mallesh@marqaitech.com submitted a job requisition
+        // for REQ-0010 (—) with {{Openings}} opening(s)" — three bugs:
+        // (a) Openings var was never passed → raw placeholder in the mail,
+        // (b) the post-update object lacks the department/designation
+        //     relations in the raw-SQL fallback path → "—" department and
+        //     title-less subject line,
+        // (c) Requested_By fell back to the EMAIL address (no display name).
+        // Fix: resolve the real title/department/requester name from the DB,
+        // pass the full var set, and use the dedicated RESUBMITTED event
+        // (different subject + "after completing the requested corrections"
+        // body) when the requisition was previously returned.
         if (action === 'submit') {
           let firstTierApprovers: Array<{ id: string; email: string }> = [];
           if (effectiveTiers.length > 0) {
@@ -1246,16 +1370,42 @@ export async function PATCH(
             }
           }
           if (firstTierApprovers.length > 0) {
+            // Resolve the real business values (never the raw-SQL fallback's
+            // partial object): job title, department name, requester display
+            // name, openings — straight from the database.
+            const displayRows = await db.$queryRawUnsafe(
+              `SELECT COALESCE(NULLIF(r."positionTitle", ''), des."title", r."requisitionId") AS "jobTitle",
+                      d."name" AS "deptName",
+                      COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u2."name", ''), u2."email") AS "requesterName"
+                 FROM "Requisition" r
+                 LEFT JOIN "Department" d ON d."id" = r."departmentId"
+                 LEFT JOIN "Designation" des ON des."id" = r."designationId"
+                 LEFT JOIN "User" u ON u."id" = $1
+                 LEFT JOIN "Employee" e ON e."userId" = u."id"
+                 LEFT JOIN "User" u2 ON u2."id" = $1
+                WHERE r."id" = $2 LIMIT 1`,
+              decoded.userId, id,
+            ).catch(() => []) as any[];
+            const jobTitle = String(displayRows[0]?.jobTitle || existing.requisitionId);
+            const deptName = String(displayRows[0]?.deptName || '');
+            const requesterName = String(displayRows[0]?.requesterName || decoded.name || decoded.email || 'Manager');
+            const isResubmission = prevApprovalStatus === 'returned';
+            const commonVars = {
+              Requisition_ID: existing.requisitionId,
+              Job_Title: jobTitle,
+              Department: deptName || '—',
+              Requester_Name: requesterName,
+              Requested_By: requesterName,
+              Openings: String((requisition as any)?.numberOfOpenings ?? existing.numberOfOpenings ?? 1),
+              // legacy var kept in sync so any older custom template still renders
+              Requisition_Title: `${jobTitle} (${existing.requisitionId})`,
+            };
             await dispatchNotification({
               tenantId: decoded.tenantId as string,
               module: 'recruitment',
-              eventKey: 'recruitment.requisition.submitted',
+              eventKey: isResubmission ? 'recruitment.requisition.resubmitted' : 'recruitment.requisition.submitted',
               recipients: firstTierApprovers.map((u: { id: string }) => ({ userId: u.id })),
-              vars: {
-                Requisition_Title: `${requisition.designation?.title || existing.requisitionId}`,
-                Department: requisition.department?.name || '—',
-                Requested_By: decoded.name || decoded.email || 'Manager',
-              },
+              vars: commonVars,
               entity: { type: 'requisition', id, link: '/requisitions' },
               origin: request.headers.get('origin') || undefined,
             }).catch(() => null);
@@ -1294,7 +1444,8 @@ export async function DELETE(
     // Phase 3 fix: Only requester or HR/Admin can delete, and only if draft/returned
     const userRole = (decoded.role as string) || '';
     const isHrOrAdmin = HR_ROLES.includes(userRole);
-    const isRequester = existing.hiringManagerId === decoded.userId;
+    const isRequester = (await resolveRequesterId(db, existing as any)) === decoded.userId
+      || existing.hiringManagerId === decoded.userId; // legacy rows without requesterId
     if (!isRequester && !isHrOrAdmin) {
       return NextResponse.json({ error: 'Only the requester or HR/Admin can delete a requisition' }, { status: 403, headers: corsHeaders() });
     }

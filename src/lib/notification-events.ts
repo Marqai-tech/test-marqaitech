@@ -94,11 +94,27 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         description: 'HR assigns a fully-approved requisition to a recruiter → the recruiter is notified to start sourcing.',
         defaultChannels: ['in_app', 'email'],
         recipients: 'Assigned recruiter',
-        placeholders: [...STD, 'Requisition_Title', 'Department', 'Assigned_By'],
-        subject: 'You are the recruiter for {{Requisition_Title}}',
-        body: 'Hi {{Recipient_Name}},\n\n{{Assigned_By}} assigned you as the recruiter for {{Requisition_Title}} ({{Department}}). The requisition is fully approved — open it to see the role details and interview rounds, post the job from Post Jobs, and start sourcing candidates.',
-        slack: '🙋 *Recruiter assigned:* {{Requisition_Title}} ({{Department}}) → {{Recipient_Name}} — start sourcing.',
-        sms: '3Boxes HRMS: You are now the recruiter for "{{Requisition_Title}}".',
+        placeholders: [...STD, 'Requisition_ID', 'Job_Title', 'Department', 'Requester_Name', 'Recruiter_Name', 'Assigned_By', 'Openings'],
+        subject: 'New Job Requisition Assigned to You – {{Requisition_ID}}',
+        body: 'Hi {{Recipient_Name}},\n\nA new approved job requisition has been assigned to you.\n\nRequisition ID: {{Requisition_ID}}\nJob Title: {{Job_Title}}\nOpenings: {{Openings}}\nRequested By: {{Requester_Name}}\nDepartment: {{Department}}\n\nPlease review the requisition and initiate the recruitment process.',
+        slack: '🙋 *Recruiter assigned:* {{Job_Title}} ({{Requisition_ID}}) → {{Recipient_Name}} — start sourcing.',
+        sms: '3Boxes HRMS: You are now the recruiter for "{{Job_Title}}" ({{Requisition_ID}}).',
+      },
+      {
+        // REQ-EMAIL-FIX (QA 2026-12): the REQUESTING MANAGER's copy of the
+        // recruiter-assignment notification — "Requisition Approved & Recruiter
+        // Assigned". Previously only the recruiter was notified and the
+        // requester never learned who now owns their requisition.
+        eventKey: 'recruitment.requisition.recruiter_assigned_requester',
+        name: 'Job Requisition — Approved & Recruiter Assigned (Requester Notice)',
+        description: 'A recruiter is assigned to the requester\u2019s fully-approved requisition → the requesting manager is notified.',
+        defaultChannels: ['in_app', 'email'],
+        recipients: 'Requesting manager',
+        placeholders: [...STD, 'Requisition_ID', 'Job_Title', 'Recruiter_Name', 'Assigned_By', 'Openings'],
+        subject: 'Requisition Approved & Recruiter Assigned – {{Requisition_ID}}',
+        body: 'Hi {{Recipient_Name}},\n\nYour job requisition for {{Job_Title}} ({{Requisition_ID}}) has successfully completed the required approval stages.\n\nRecruiter {{Recruiter_Name}} has been assigned to your requisition. The recruitment process will proceed accordingly.\n\nOpenings: {{Openings}}\nAssigned by: {{Assigned_By}}',
+        slack: '✅ *Requisition approved:* {{Job_Title}} ({{Requisition_ID}}) — recruiter {{Recruiter_Name}} assigned.',
+        sms: '3Boxes HRMS: Your requisition "{{Job_Title}}" ({{Requisition_ID}}) is approved; {{Recruiter_Name}} is the recruiter.',
       },
       {
         // BUG-JOB-PUBLISH-NOTIF (QA 2026-12): the Post Jobs publish screen
@@ -121,11 +137,27 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         description: 'Manager submits a requisition → HR is notified to review.',
         defaultChannels: ['in_app', 'email'],
         recipients: 'HR / Admin approvers',
-        placeholders: [...STD, 'Requisition_Title', 'Department', 'Requested_By', 'Openings'],
-        subject: 'New requisition submitted: {{Requisition_Title}}',
-        body: 'Hi {{Recipient_Name}},\n\n{{Requested_By}} submitted a job requisition for {{Requisition_Title}} ({{Department}}) with {{Openings}} opening(s).\n\nPlease review and approve, reject, or return it for correction.',
-        slack: '📋 *New requisition:* {{Requisition_Title}} ({{Department}}) — {{Requested_By}}',
-        sms: '3Boxes HRMS: New requisition "{{Requisition_Title}}" submitted for your review.',
+        placeholders: [...STD, 'Requisition_ID', 'Job_Title', 'Department', 'Requester_Name', 'Openings', 'Priority', 'Budget'],
+        subject: 'Job Requisition Pending HR Approval – {{Requisition_ID}}',
+        body: 'Hi {{Recipient_Name}},\n\n{{Requester_Name}} has submitted a job requisition for {{Job_Title}} ({{Requisition_ID}}) with {{Openings}} opening(s).\n\nDepartment: {{Department}}\nPriority: {{Priority}}\nProposed budget: {{Budget}}\n\nPlease review the requisition and take the appropriate approval action.',
+        slack: '📋 *New requisition:* {{Job_Title}} ({{Requisition_ID}}) — {{Requester_Name}}, {{Openings}} opening(s)',
+        sms: '3Boxes HRMS: New requisition "{{Job_Title}}" ({{Requisition_ID}}) submitted for your review.',
+      },
+      {
+        // REQ-EMAIL-FIX (QA 2026-12): dedicated resubmission event — HR must
+        // clearly see the requisition came back after requested corrections
+        // (previously the resubmission reused the plain "submitted" template
+        // with broken placeholders like {{Openings}}).
+        eventKey: 'recruitment.requisition.resubmitted',
+        name: 'Job Requisition — Resubmitted for HR Approval',
+        description: 'Requester resubmits a returned requisition after corrections → HR is notified to re-review.',
+        defaultChannels: ['in_app', 'email'],
+        recipients: 'HR / Admin approvers',
+        placeholders: [...STD, 'Requisition_ID', 'Job_Title', 'Department', 'Requester_Name', 'Openings'],
+        subject: 'Requisition Resubmitted for HR Approval – {{Requisition_ID}}',
+        body: 'Hi {{Recipient_Name}},\n\n{{Requester_Name}} has resubmitted the job requisition for {{Job_Title}} ({{Requisition_ID}}) with {{Openings}} opening(s) after completing the requested corrections.\n\nDepartment: {{Department}}\n\nPlease review the updated requisition and take the appropriate action.',
+        slack: '📋 *Requisition resubmitted:* {{Job_Title}} ({{Requisition_ID}}) — {{Requester_Name}}',
+        sms: '3Boxes HRMS: Requisition "{{Job_Title}}" ({{Requisition_ID}}) was resubmitted for your review.',
       },
       {
         eventKey: 'recruitment.requisition.finance_approval_required',

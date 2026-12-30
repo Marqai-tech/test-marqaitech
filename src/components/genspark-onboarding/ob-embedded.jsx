@@ -17,9 +17,10 @@ const preScreens = {
   'pre-employee': dynamic(() => import('@/app/(dashboard)/preboarding/employee/page')),
   'pre-reports': dynamic(() => import('@/app/(dashboard)/preboarding/reports/page')),
   'pre-settings': dynamic(() => import('@/app/(dashboard)/preboarding/settings/page')),
-  // Onboarding — Documents & BGV: REAL BGV results screen (was the prototype
-  // mock). Waits for the vendor BGV result; Failed rows give HR the On hold /
-  // Revoke credentials actions (server-enforced Failed gate + audit trail).
+  // Onboarding — BGV Result (renamed from "Documents & BGV"): REAL BGV results
+  // screen (was the prototype mock). Waits for the vendor BGV result; Failed
+  // rows let HR request On hold / Revoke credentials through the configured
+  // business approval chain (server-enforced Failed gate + approval history).
   'bgv': dynamic(() => import('@/app/(dashboard)/genspark-onboarding/bgv/page')),
 };
 
@@ -102,7 +103,7 @@ function EmbeddedOnboarding() {
 
   if (PreScreen) return <div onClickCapture={handlePreNavigation}><PreScreen /></div>;
   return <App embeddedPage={page} onNavigate={tab => {
-    // 'bgv' now routes to the REAL Documents & BGV screen (preScreens) — it is
+    // 'bgv' now routes to the REAL BGV Result screen (preScreens) — it is
     // no longer in the mock screens set, so accept it here too.
     if (screens.has(tab) || tab === 'bgv') router.push('/genspark-onboarding?tab=' + encodeURIComponent(tab));
   }} />;

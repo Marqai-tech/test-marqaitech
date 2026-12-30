@@ -10228,9 +10228,22 @@ model Onboarding2BgvAction {
   actorUserId String?
   actorName   String?
   actorRole   String?
+  // ── BGV Result approval workflow (QA onboarding 5.11) ──
+  // Historical rows and direct (approval-disabled) actions: 'applied'.
+  // Requests routed through the configured chain: 'pending' → 'approved' | 'rejected'.
+  status           String    @default("applied")
+  // 1-based tier the pending request is currently waiting on.
+  currentTier      Int?
+  decidedByUserId  String?
+  decidedByName    String?
+  decidedAt       DateTime?
+  decisionReason   String?
+  // Set when the approved effect was actually applied to the employee.
+  appliedAt        DateTime?
   createdAt  DateTime @default(now())
 
   @@index([employeeId])
+  @@index([status])
 }
 
 // ─── Employee Module — Functional Document Implementation (§4–§15) ───

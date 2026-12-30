@@ -73,10 +73,12 @@ export async function GET(request: Request) {
     if (approvalStatus) where.approvalStatus = approvalStatus;
     if (status) where.status = status;
     if (priority) where.priority = priority;
-    // Task 164: 'mine' filter — Manager can track their own requests
-    if (scope === 'mine' && decoded.userId) {
-      where.hiringManagerId = decoded.userId;
-    }
+    // Task 164: 'mine' filter — Manager can track their own requests.
+    // REQ-DRAFT-OWNER (QA 2026-12): ownership follows Requisition.requesterId
+    // (the user who RAISED it) with hiringManagerId as the legacy fallback.
+    // requesterId is a runtime column not in the Prisma model, so the match
+    // is applied AFTER the annotation step (below) rather than in `where`.
+    const scopeMine = scope === 'mine' && decoded.userId;
     // ─── 2026-12: recruiters only see requisitions assigned to them ───
     // The assigned recruiter owns everything downstream (posting, candidates,
     // interviews, offer) — the requisition list is scoped accordingly.
@@ -133,13 +135,15 @@ export async function GET(request: Request) {
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
       // BUG-REC-008: cost centre read-back for list + detail views
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
+      // REQ-DRAFT-OWNER: requester read-back for list + detail views
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "requesterId" TEXT`);
       const reqIds = (requisitions as any[]).map((r) => r.id).filter(Boolean);
       if (reqIds.length > 0) {
         const ptRows = await db.$queryRawUnsafe(
-          `SELECT "id", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre" FROM "Requisition" WHERE "id" IN (${reqIds.map((_, i) => `$${i + 1}`).join(',')})`,
+          `SELECT "id", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "requesterId" FROM "Requisition" WHERE "id" IN (${reqIds.map((_, i) => `$${i + 1}`).join(',')})`,
           ...reqIds,
         ) as any[];
-        const ptMap = new Map<string, { positionTitle: string | null; grade: string | null; shiftTimings: string | null; reason: string | null; shiftId: string | null; costCentre: string | null }>(ptRows.map((row: any) => [row.id, { positionTitle: row.positionTitle ?? null, grade: row.grade ?? null, shiftTimings: row.shiftTimings ?? null, reason: row.reason ?? null, shiftId: row.shiftId ?? null, costCentre: row.costCentre ?? null }]));
+        const ptMap = new Map<string, { positionTitle: string | null; grade: string | null; shiftTimings: string | null; reason: string | null; shiftId: string | null; costCentre: string | null; requesterId: string | null }>(ptRows.map((row: any) => [row.id, { positionTitle: row.positionTitle ?? null, grade: row.grade ?? null, shiftTimings: row.shiftTimings ?? null, reason: row.reason ?? null, shiftId: row.shiftId ?? null, costCentre: row.costCentre ?? null, requesterId: row.requesterId ?? null }]));
         for (const r of requisitions as any[]) {
           const extra = ptMap.get(r.id);
           if (extra) {
@@ -149,6 +153,7 @@ export async function GET(request: Request) {
             r.reason = extra.reason;
             r.shiftId = extra.shiftId;
             r.costCentre = extra.costCentre; // BUG-REC-008
+            r.requesterId = extra.requesterId || r.hiringManagerId || null; // REQ-DRAFT-OWNER
           }
         }
         // Location → Branch master object (id / name / city) for the rows that have one.
@@ -353,7 +358,17 @@ export async function GET(request: Request) {
       }
     } catch { /* non-fatal */ }
 
-    return NextResponse.json({ requisitions, workflowTiers: wfTiers, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } }, { headers: corsHeaders() });
+    // REQ-DRAFT-OWNER: apply the 'mine' scope AFTER requesterId annotation
+    // (ownership = requesterId first, hiringManagerId as legacy fallback).
+    let mineRequisitions = requisitions as any[];
+    let mineTotal = total;
+    if (scopeMine) {
+      mineRequisitions = mineRequisitions.filter((r) =>
+        (r.requesterId && r.requesterId === decoded.userId) || r.hiringManagerId === decoded.userId);
+      mineTotal = mineRequisitions.length;
+    }
+
+    return NextResponse.json({ requisitions: mineRequisitions, workflowTiers: wfTiers, pagination: { page, limit, total: mineTotal, totalPages: Math.ceil(mineTotal / limit) } }, { headers: corsHeaders() });
   } catch (error) {
     console.error('Get requisitions error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
@@ -708,17 +723,36 @@ export async function POST(request: Request) {
         `INSERT INTO "Requisition" ("id", "requisitionId", "companyId", "branchId", "departmentId", "designationId",
           "hiringManagerId", "positionType", "replacementEmployeeId", "numberOfOpenings", "employmentType",
           "skillsRequired", "experienceRequired", "qualification", "salaryBudget", "projectId", "clientId",
-          "priority", "expectedJoiningDate", "approvalStatus", "status", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "interviewPlan", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, NOW(), NOW())`,
+          "priority", "expectedJoiningDate", "approvalStatus", "status", "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "interviewPlan", "requesterId", "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, NOW(), NOW())`,
         id, requisitionId, resolvedCompanyId, branchId || null, resolvedDepartmentId, resolvedDesignationId || null,
         resolvedHiringManagerId, positionType || 'new', replacementEmployeeId || null, numberOfOpenings ?? 1, employmentType || 'full-time',
         skillsRequired || null, experienceRequiredClean || null, qualification || null, salaryBudget || null,
         projectId || null, clientId || null, priority || 'medium',
         expectedJoiningDate ? new Date(expectedJoiningDate) : null,
-        approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, costCentre || null, normalizedInterviewPlan
+        approvalStatus, isDraft ? 'draft' : 'open', positionTitle || null, grade || null, shiftTimings || null, reason || null, shiftId || null, costCentre || null, normalizedInterviewPlan, decoded.userId,
       );
       return { id, requisitionId, ...body, positionTitle, department: { name: departmentId }, designation: { title: positionTitle || designationId || '' } };
     });
+
+    // ─── REQ-DRAFT-OWNER (QA 2026-12): persist the ORIGINAL requester ───
+    // The requisition's ownership must survive the whole draft lifecycle even
+    // when raised on behalf of a DIFFERENT hiring manager. hiringManagerId can
+    // change as the requester edits; requesterId never does. Written via raw
+    // SQL because the Prisma model does not carry the column. For the raw-SQL
+    // fallback path above it is inserted directly; this UPDATE is idempotent
+    // and covers the Prisma path.
+    try {
+      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "requesterId" TEXT`);
+      if ((requisition as any)?.id) {
+        await db.$executeRawUnsafe(
+          `UPDATE "Requisition" SET "requesterId" = $1 WHERE "id" = $2 AND ("requesterId" IS NULL OR "requesterId" = '')`,
+          decoded.userId, (requisition as any).id,
+        );
+      }
+    } catch (reqOwnerErr) {
+      console.warn('[Requisitions POST] requesterId stamp failed (non-fatal):', reqOwnerErr instanceof Error ? reqOwnerErr.message : reqOwnerErr);
+    }
 
     await db.auditLog.create({
       data: {
@@ -730,6 +764,14 @@ export async function POST(request: Request) {
     }).catch(() => null);
 
     // Task 164: notify HR on submit (NOT on draft)
+    // REQ-EMAIL-FIX (QA 2026-12): the previous HR email rendered
+    // "mallesh@marqaitech.com submitted a job requisition for UI/UX Trainee
+    // (REQ-0010) (cmxk9tjlg000208jrcugryzoa) with 1 opening(s)" — the random
+    // code was the DEPARTMENT'S cuid, leaked because the raw-SQL create
+    // fallback returns department:{name: departmentId}. Now the real business
+    // values (job title, department NAME, requester display name, openings)
+    // are resolved straight from the database, and the professional template
+    // "Job Requisition Pending HR Approval – REQ-XXXX" is used.
     if (!isDraft && decoded.tenantId) {
       try {
         const { dispatchNotification } = await import('@/lib/notification-center');
@@ -739,16 +781,40 @@ export async function POST(request: Request) {
           select: { id: true, email: true },
         }).catch(() => []);
         if (hrUsers.length > 0) {
+          // Resolve the REAL display values from the DB — never the partial
+          // raw-SQL fallback object (which substitutes cuids for names).
+          const displayRows = await db.$queryRawUnsafe(
+            `SELECT COALESCE(NULLIF(r."positionTitle", ''), des."title", r."requisitionId") AS "jobTitle",
+                    d."name" AS "deptName", r."numberOfOpenings", r."priority", r."salaryBudget",
+                    COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "requesterName"
+               FROM "Requisition" r
+               LEFT JOIN "Department" d ON d."id" = r."departmentId"
+               LEFT JOIN "Designation" des ON des."id" = r."designationId"
+               LEFT JOIN "User" u ON u."id" = $1
+               LEFT JOIN "Employee" e ON e."userId" = u."id"
+              WHERE r."id" = $2 LIMIT 1`,
+            decoded.userId, (requisition as any)?.id,
+          ).catch(() => []) as any[];
+          const jobTitle = String(displayRows[0]?.jobTitle || positionTitle || 'Position');
+          const deptName = String(displayRows[0]?.deptName || '');
+          const requesterName = String(displayRows[0]?.requesterName || decoded.name || decoded.email || 'Manager');
+          const openingsCount = String(displayRows[0]?.numberOfOpenings ?? numberOfOpenings ?? 1);
           await dispatchNotification({
             tenantId: decoded.tenantId as string,
             module: 'recruitment',
             eventKey: 'recruitment.requisition.submitted',
             recipients: hrUsers.map((u: { id: string }) => ({ userId: u.id })),
             vars: {
-              Requisition_Title: `${requisition.designation?.title || 'Position'} (${requisitionId})`,
-              Department: requisition.department?.name || '—',
-              Requested_By: decoded.name || decoded.email || 'Manager',
-              Openings: String(numberOfOpenings ?? 1),
+              Requisition_ID: requisitionId,
+              Job_Title: jobTitle,
+              Department: deptName || '—',
+              Requester_Name: requesterName,
+              Requested_By: requesterName,
+              Openings: openingsCount,
+              Priority: String(displayRows[0]?.priority || priority || 'medium'),
+              Budget: String(displayRows[0]?.salaryBudget || salaryBudget || '—'),
+              // legacy var kept in sync so any older custom template still renders
+              Requisition_Title: `${jobTitle} (${requisitionId})`,
             },
             entity: { type: 'requisition', id: requisition.id, link: `/requisitions` },
             origin: request.headers.get('origin') || undefined,
