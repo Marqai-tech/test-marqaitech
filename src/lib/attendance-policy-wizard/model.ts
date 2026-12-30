@@ -500,13 +500,20 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "weekend") {
     const w = d.weekend;
-    if (intFail(w.weekOffOtMultiplier) || w.weekOffOtMultiplier < 0.5 || w.weekOffOtMultiplier > 4) {
+    /* BUG_019: cleared fields say required; wrong numbers keep their ranges */
+    if (intFail(w.weekOffOtMultiplier)) {
+      fail("weekOffOtMultiplier", "This field is required");
+    } else if (w.weekOffOtMultiplier < 0.5 || w.weekOffOtMultiplier > 4) {
       fail("weekOffOtMultiplier", "Week-off OT multiplier must be between 0.5 and 4");
     }
-    if (intFail(w.minMinutesForWeekOffWork) || w.minMinutesForWeekOffWork < 1 || w.minMinutesForWeekOffWork > 1440) {
+    if (intFail(w.minMinutesForWeekOffWork)) {
+      fail("minMinutesForWeekOffWork", "This field is required");
+    } else if (w.minMinutesForWeekOffWork < 1 || w.minMinutesForWeekOffWork > 1440) {
       fail("minMinutesForWeekOffWork", "Minimum minutes must be between 1 and 1440");
     }
-    if (intFail(w.compOffCreditFullDay) || w.compOffCreditFullDay < 0.5 || w.compOffCreditFullDay > 2) {
+    if (intFail(w.compOffCreditFullDay)) {
+      fail("compOffCreditFullDay", "This field is required");
+    } else if (w.compOffCreditFullDay < 0.5 || w.compOffCreditFullDay > 2) {
       fail("compOffCreditFullDay", "Comp-off credit must be between 0.5 and 2");
     }
     // change 6 — free day selection: entries must be real days, any count (incl. 0)

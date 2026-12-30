@@ -695,6 +695,25 @@ test("step 6 validation: weekStartsOn must be a real day", () => {
   assert.ok(validateStep("weekend", d).errors.weekStartsOn);
 });
 
+/* ─── BUG_019: wrong Step-6 numbers get messages; cleared says required ─── */
+test("BUG_019: Step-6 number fields — required on empty, range on wrong values", () => {
+  const d = createDefaultPolicyDraft();
+  for (const field of ["weekOffOtMultiplier", "minMinutesForWeekOffWork", "compOffCreditFullDay"] as const) {
+    const fresh = createDefaultPolicyDraft();
+    fresh.weekend[field] = Number.NaN; // cleared field
+    assert.equal(
+      validateStep("weekend", fresh).errors[field],
+      "This field is required",
+      `${field} cleared must say 'This field is required'`,
+    );
+  }
+  d.weekend.weekOffOtMultiplier = -1;
+  assert.match(validateStep("weekend", d).errors.weekOffOtMultiplier ?? "", /must be between 0\.5 and 4/);
+  d.weekend.weekOffOtMultiplier = 2;
+  d.weekend.minMinutesForWeekOffWork = 0;
+  assert.match(validateStep("weekend", d).errors.minMinutesForWeekOffWork ?? "", /must be between 1 and 1440/);
+});
+
 /* ─── change 7: Auto-Present (unchanged model) ─── */
 test("step 7 defaults and validation unchanged", () => {
   const d = createDefaultPolicyDraft();
