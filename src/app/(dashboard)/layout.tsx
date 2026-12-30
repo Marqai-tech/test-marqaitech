@@ -268,7 +268,7 @@ export default function DashboardLayout({
     if (!user?.role || !pathname || isLoading) return;
     if (!isSelfServiceRole(user.role)) return;
     const search = searchParams?.toString() ? `?${searchParams.toString()}` : '';
-    if (!isSelfServicePathAllowed(pathname, search)) {
+    if (!isSelfServicePathAllowed(pathname, search, user.role)) {
       // BRD §3.1 — IT Admin is an onboarding stakeholder. The Genspark
       // Onboarding module's MODULE_ACCESS list explicitly grants it_admin
       // (IT provisioning + asset allocation queue), so the self-service
