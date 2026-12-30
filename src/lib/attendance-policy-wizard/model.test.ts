@@ -562,6 +562,17 @@ test("BUG_014: OT buffer rejects -1 / 2.5 / empty with clear messages", () => {
   assert.equal(validateStep("overtime", d).errors.otBufferMinutes, undefined);
 });
 
+/* ─── BUG_015: daily > weekly OT threshold — exact message ─── */
+test("BUG_015: daily 3000 / weekly 2880 shows the exact message", () => {
+  const d = createDefaultPolicyDraft();
+  d.overtime.dailyThresholdMinutes = 3000;
+  d.overtime.weeklyThresholdMinutes = 2880;
+  assert.equal(
+    validateStep("overtime", d).errors.dailyThresholdMinutes,
+    "Daily OT threshold cannot be more than weekly threshold",
+  );
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();

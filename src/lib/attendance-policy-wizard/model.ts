@@ -482,7 +482,8 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
       !intFail(o.dailyThresholdMinutes) && !intFail(o.weeklyThresholdMinutes) &&
       o.dailyThresholdMinutes > o.weeklyThresholdMinutes
     ) {
-      fail("dailyThresholdMinutes", "Daily OT threshold cannot exceed the weekly OT threshold (daily → weekly is rejected)");
+      /* BUG_015: exact wording from the bug report */
+      fail("dailyThresholdMinutes", "Daily OT threshold cannot be more than weekly threshold");
     } else if (!dailyInRange) {
       fail("dailyThresholdMinutes", "Daily OT threshold must be between 1 and 1440 minutes");
     }
