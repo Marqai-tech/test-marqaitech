@@ -508,8 +508,10 @@ function ApprovalWorkflowsContent() {
         })}
       </div>
 
-      {/* Task 161 — release the regularization window for all employees */}
-      <RegularizationReleasePanel />
+      {/* Task 161 — release the regularization window for all employees.
+       * BUG_028: the panel belongs to the REGULARIZATION workflow only — it
+       * was rendered above every request-type group's wizard. */}
+      {group === 'REGULARIZATION' && <RegularizationReleasePanel />}
 
       {/* wizard title (screens 2–8) — follows the selected group */}
       <div>
