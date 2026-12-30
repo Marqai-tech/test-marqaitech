@@ -215,6 +215,9 @@ export default function OnboardingBgvPage() {
         <button onClick={() => void load()} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-bold text-slate-600 hover:bg-slate-50">
           <FiRefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
         </button>
+        <button onClick={() => router.push('/genspark-onboarding?tab=pre-bgv')} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-bold text-white hover:bg-emerald-700">
+          <FiShield className="h-3.5 w-3.5" /> Preboarding · Initiate BGV
+        </button>
       </div>
     </div>
 
