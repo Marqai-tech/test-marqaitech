@@ -106,7 +106,7 @@ const ADVERT_SECTION_FIELDS: Array<{ key: 'about' | 'review' | 'doing' | 'lookin
   { key: 'commitment', label: 'Our commitment to you', placeholder: 'Closing commitment paragraph…', rows: 3 },
 ];
 
-type View = 'assigned' | 'post' | 'preview' | 'publish' | 'published' | 'applicants';
+type View = 'assigned' | 'post' | 'preview' | 'publish' | 'published' | 'applicants' | 'schedule';
 type CardState = 'not_started' | 'draft' | 'ready';
 
 // ── Applicants view (2026-12 user requirement): HR sees every applicant of a
@@ -135,6 +135,44 @@ function getAuthHeaders() {
 
 const fmtDate = (v?: string | null) =>
   v ? new Date(v).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+
+/* ── QA-2026-12-30 (user requirement #7): timezone-correct scheduling ──
+ * The recruiter picks a slot in a <input type="datetime-local">, which has NO
+ * timezone — the browser interprets the value in the USER'S local timezone.
+ * Previous bug: the raw local string was stored as-is, so the server (UTC)
+ * read "11:45" as 11:45 UTC = 5:15 PM IST — the exact "scheduled 11:45 AM but
+ * displayed 5:16 PM" report. Fixes:
+ *   • goLiveAt is always SENT as a full ISO instant (new Date(x).toISOString())
+ *     so the stored UTC instant equals the recruiter's picked local moment;
+ *   • displays use toLocaleString (browser local = the recruiter's tz);
+ *   • editing a schedule converts the stored ISO back to the local
+ *     datetime-local value (toLocalInputValue);
+ *   • the input's min is computed in LOCAL time (localInputMin) — the old
+ *     UTC-based min disabled valid slots. */
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** ISO instant → value for a datetime-local input in the user's local tz. */
+function toLocalInputValue(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** datetime-local local value → ISO instant (browser converts via local tz). */
+function localInputToIso(value: string): string | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** Local-timezone minimum slot (now + 5 min) for the datetime-local input. */
+function localInputMin(): string {
+  return toLocalInputValue(new Date(Date.now() + 5 * 60 * 1000).toISOString());
+}
+
+const fmtGoLive = (v?: string | null) =>
+  v ? new Date(v).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
 
 const wordCount = (s: string) => (s.trim() ? s.trim().split(/\s+/).length : 0);
 
@@ -191,22 +229,9 @@ const CHANNELS: Array<{ key: string; name: string; desc: string; cost: string; o
 // feedback form on the published screen.
 const RATING_LABELS: Record<number, string> = { 1: '1 — Hard', 2: '2 — Not easy', 3: '3 — Okay', 4: '4 — Easy', 5: '5 — Very easy' };
 
-// BUG-POS-012 (2026-12-28): the Posting Guide — a real overlay opened from
-// the "Posting guide" button (it was a dead button with no handler).
-const POSTING_GUIDE_STEPS: Array<{ n: string; title: string; body: string }> = [
-  { n: '1', title: 'Start from an approved requisition', body: 'Every job begins as an approved requisition. Once HR and Finance approve it, it lands on this screen under “Assigned to you” with its approved pay band, headcount and timeline already fixed.' },
-  { n: '2', title: 'Draft the advert', body: 'The advert is auto-created from the role template using the company JD structure — About the company, Role Review, What you will do, Basic qualifications, Preferred Qualifications and Our commitment to you. Use “Draft with AI” to tailor it, upload your JD document (.docx / .pdf / .txt) to replace the sections, or edit every field by hand. Pick the Work type (On-site / Hybrid / Remote) and add the skills that power candidate ranking.' },
-  { n: '3', title: 'Decide the pay range', body: 'Choose whether candidates see the approved salary range or a “Competitive” note. Showing the range typically pulls up to 40% more applications — your call, saved with the draft.' },
-  { n: '4', title: 'Preview exactly what candidates see', body: '“Continue to preview” shows the advert exactly as it appears on the careers page and on mobile — check it before anything goes live. Nothing is public until you publish.' },
-  { n: '5', title: 'Publish now or schedule', body: 'Publish puts the job live on the company careers page in about 2 minutes, or pick an exact date and time and it goes live automatically. Applications then collect in Find candidates automatically.' },
-];
-const POSTING_GUIDE_TIPS: string[] = [
-  'Drafts are never public — save at any point and continue later from the “In draft” filter.',
-  'The advert can only promise what the approved requisition allows — pay band and headcount stay locked.',
-  'Published jobs are locked to keep the listing stable; open “View” on a posted job to read it back.',
-  'Skills you add power the search ranking candidates receive — keep them precise.',
-  'Use “Delete Test Candidate” (admin) to wipe a test candidate’s records end-to-end before a demo.',
-];
+/* ── QA-2026-12-30 (user requirement #2): the Posting Guide section was
+ * REMOVED from the Post Jobs screen (button + overlay + copy). The 5-step
+ * ProcessSteps rail already explains the flow on the screen itself. */
 
 // ───────────────────────────── small ui pieces ─────────────────────────────
 
@@ -281,9 +306,6 @@ export function JobsToPostFlow() {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [deletingCandidate, setDeletingCandidate] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  // ── BUG-POS-012 (2026-12-28): the "Posting guide" button was a dead button ──
-  // it now opens a real guide overlay explaining the whole posting flow.
-  const [guideOpen, setGuideOpen] = useState(false);
   // ── BUG-POS-016 (2026-12-28): "Was this easy? (Give Feedback)" was a toast ──
   // it is now a real feedback form persisted through /api/recruitment/posting-feedback.
   const [fbRating, setFbRating] = useState<number | null>(null);
@@ -297,6 +319,13 @@ export function JobsToPostFlow() {
   const [applicantsLoading, setApplicantsLoading] = useState(false);
   const [expandedApplicant, setExpandedApplicant] = useState<Applicant | null>(null);
   const [resumeBusy, setResumeBusy] = useState(false);
+  // ── QA-2026-12-30 (user requirement #6): scheduled-posting management ──
+  // the recruiter can Edit details / change date & time / Hold / Cancel /
+  // Publish immediately on a scheduled posting; the actions disappear once
+  // the job is live. schedulePosting = the job being managed in the
+  // 'schedule' view; scheduleAtEdit = the datetime-local edit value.
+  const [schedulePosting, setSchedulePosting] = useState<JobPosting | null>(null);
+  const [scheduleAtEdit, setScheduleAtEdit] = useState('');
 
   // ─── Delete Test Candidate (restored on the Post Jobs screen) ───
   // Prompts for a candidate email and permanently wipes EVERY record that
@@ -460,7 +489,10 @@ export function JobsToPostFlow() {
   // through "Continue to preview" (module-scope marker helpers above).
   const cardState = useCallback((r: Requisition): CardState => {
     const p = postingById(r.jobPostingId);
-    if (!p || p.status === 'open' || p.status === 'closed' || p.status === 'filled' || p.status === 'scheduled') return 'not_started';
+    // QA-2026-12-30: 'on_hold' (a paused scheduled posting) is decided too —
+    // it stays out of the to-do list and shows under Recently posted with
+    // Resume / Publish now / Cancel actions.
+    if (!p || p.status === 'open' || p.status === 'closed' || p.status === 'filled' || p.status === 'scheduled' || p.status === 'on_hold') return 'not_started';
     // saved draft posting → In draft until explicitly progressed to Ready
     if (readReadyMarker(p.id)) return 'ready';
     return 'draft';
@@ -470,9 +502,9 @@ export function JobsToPostFlow() {
     if (r.approvalStatus !== 'budget_approved') return false;
     const p = postingById(r.jobPostingId);
     // posted jobs leave the assigned list — they live in "Recently posted"
-    // (a 'scheduled' job has been decided too: it stays out of the to-do list
-    // and shows under Recently posted with its go-live moment)
-    if (p && ['open', 'closed', 'filled', 'scheduled'].includes(p.status)) return false;
+    // (a 'scheduled' or held job has been decided too: it stays out of the
+    // to-do list and shows under Recently posted with its go-live moment)
+    if (p && ['open', 'closed', 'filled', 'scheduled', 'on_hold'].includes(p.status)) return false;
     return true;
   }), [requisitions, postingById]);
 
@@ -482,7 +514,7 @@ export function JobsToPostFlow() {
     return filter === 'not_started' ? st === 'not_started' : filter === 'in_draft' ? st === 'draft' : st === 'ready';
   }), [assignedReqs, filter, cardState]);
 
-  const postedList = useMemo(() => postings.filter((p) => ['open', 'closed', 'filled', 'scheduled'].includes(p.status)), [postings]);
+  const postedList = useMemo(() => postings.filter((p) => ['open', 'closed', 'filled', 'scheduled', 'on_hold'].includes(p.status)), [postings]);
 
   // Draft progress per posting — sections done out of 4
   const draftProgress = useCallback((p: JobPosting): { done: number; total: number } => {
@@ -630,13 +662,19 @@ export function JobsToPostFlow() {
     setView('post');
   }, [postings, makeDraft]);
 
-  /** POST (new draft) or PUT (existing) — returns the posting id or null. */
+  /** POST (new draft) or PUT (existing) — returns the posting id or null.
+   * QA-2026-12-30 (user requirement #6): when the recruiter edits a posting
+   * that is already SCHEDULED, saving keeps it scheduled (same go-live slot) —
+   * editing the details never silently cancels the schedule. */
   const persistDraft = async (status: 'draft' | 'open'): Promise<string | null> => {
     if (!draft || !activeReq) return null;
     if (!draft.about.trim()) { toast.error('Write the "About the role" section before saving'); return null; }
     setSaving(true);
     try {
-      const payload = {
+      // QA-2026-12-30: editing a SCHEDULED posting preserves its schedule.
+      const editingPosting = draft.postingId ? postings.find((x) => x.id === draft.postingId) || null : null;
+      const keepScheduled = editingPosting?.status === 'scheduled' && !!editingPosting.goLiveAt;
+      const payload: Record<string, unknown> = {
         title: activeReq.designation?.title || activeReq.positionTitle || 'Untitled position',
         departmentId: activeReq.department?.id || '',
         position: activeReq.designation?.title || activeReq.positionTitle || '',
@@ -666,9 +704,10 @@ export function JobsToPostFlow() {
           if (rp && typeof rp === 'object') return JSON.stringify(rp);
           return JSON.stringify([{ sequence: 1, name: 'Technical Round 1', type: 'technical' }, { sequence: 2, name: 'HR Round', type: 'hr' }]);
         })(),
-        status,
+        status: keepScheduled ? 'scheduled' : status,
         requisitionId: activeReq.id,
       };
+      if (keepScheduled) payload.goLiveAt = editingPosting?.goLiveAt;
       let res: Response;
       if (draft.postingId) {
         res = await fetch(`/api/recruitment/${draft.postingId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(payload) });
@@ -769,12 +808,16 @@ export function JobsToPostFlow() {
     }
     setSaving(true);
     try {
+      // QA-2026-12-30 (user requirement #7): send a full ISO instant — the
+      // browser converts the picked local slot to UTC correctly, so the
+      // stored moment EQUALS what the recruiter chose (11:45 AM IST stays
+      // 11:45 AM IST everywhere; it no longer drifts to 5:15 PM).
       const res = await fetch(`/api/recruitment/${pid}`, {
         method: 'PUT',
         headers: getAuthHeaders(),
         body: JSON.stringify({
           status: 'scheduled',
-          goLiveAt: draft.scheduleAt,
+          goLiveAt: localInputToIso(draft.scheduleAt as string),
           requirements: buildRequirements(draft.skills, `Posted to: ${CHANNELS.filter((c) => draft.channels[c.key]).map((c) => c.name).join(', ')}`),
         }),
       });
@@ -796,6 +839,8 @@ export function JobsToPostFlow() {
 
   const viewPostedJob = (p: JobPosting) => {
     // Posted jobs are LOCKED — open the published screen in read-only mode.
+    // QA-2026-12-30: a SCHEDULED posting opens the schedule-management view
+    // (edit / reschedule / hold / cancel / publish now are still available).
     setPublishedPosting(p);
     const r = requisitions.find((x) => x.jobPostingId === p.id);
     const ad = parseAdvert(p.description || '');
@@ -807,7 +852,95 @@ export function JobsToPostFlow() {
     const workType: 'on-site' | 'hybrid' | 'remote' = p.workMode === 'on-site' || p.workMode === 'remote' ? p.workMode : 'hybrid';
     setDraft(r ? makeDraft(r, p.id, ad, showPay, workType) : null);
     setNextJobId(null);
+    if (p.status === 'scheduled' || p.status === 'on_hold') {
+      setSchedulePosting(p);
+      setScheduleAtEdit(toLocalInputValue(p.goLiveAt));
+      setView('schedule');
+      return;
+    }
     setView('published');
+  };
+
+  // ── QA-2026-12-30 (user requirement #6): scheduled-posting actions ──
+  // Before the scheduled moment the assigned recruiter can: edit the posting
+  // details, change the scheduled date & time, hold/pause, cancel, and
+  // publish immediately (removing the schedule). Once the job is LIVE these
+  // actions disappear (viewPostedJob routes live jobs to the locked view).
+
+  const openScheduleManager = (p: JobPosting) => {
+    setSchedulePosting(p);
+    setScheduleAtEdit(toLocalInputValue(p.goLiveAt));
+    setNextJobId(null);
+    const r = requisitions.find((x) => x.jobPostingId === p.id);
+    const ad = parseAdvert(p.description || '');
+    const showPay: 'hidden' | 'show' = typeof p.showPayRange === 'boolean'
+      ? (p.showPayRange ? 'show' : 'hidden')
+      : ((p.salary && p.salary !== 'Competitive' && p.salary !== '—') ? 'show' : 'hidden');
+    const workType: 'on-site' | 'hybrid' | 'remote' = p.workMode === 'on-site' || p.workMode === 'remote' ? p.workMode : 'hybrid';
+    setDraft(r ? makeDraft(r, p.id, ad, showPay, workType) : null);
+    setView('schedule');
+  };
+
+  const putPosting = async (pid: string, body: Record<string, unknown>, successMsg: string): Promise<JobPosting | null> => {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/recruitment/${pid}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(body) });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'Update failed'); }
+      const fresh = await fetch('/api/recruitment?limit=100', { headers: getAuthHeaders() });
+      const jd = fresh.ok ? await fresh.json() : { jobPostings: [] };
+      const list = (jd.jobPostings || []) as JobPosting[];
+      setPostings(list);
+      const updated = list.find((x) => x.id === pid) || null;
+      setSchedulePosting(updated);
+      toast.success(successMsg);
+      return updated;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Update failed');
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  /** Publish immediately — removes the schedule and goes live right away. */
+  const publishScheduledNow = async (p: JobPosting) => {
+    const updated = await putPosting(p.id, { status: 'open', goLiveAt: null }, 'Job published immediately — it is live on the Job Board');
+    if (updated) {
+      setPublishedPosting(updated);
+      setSchedulePosting(null);
+      setDraft(null);
+      setView('published');
+    }
+  };
+
+  /** Change the scheduled date & time (kept in the recruiter's local tz). */
+  const updateScheduleAt = async (p: JobPosting) => {
+    const iso = localInputToIso(scheduleAtEdit);
+    if (!iso) { toast.error('Pick a valid date and time'); return; }
+    if (new Date(iso).getTime() <= Date.now()) { toast.error('Pick a future date and time'); return; }
+    await putPosting(p.id, { status: 'scheduled', goLiveAt: iso }, `Schedule updated — the job goes live ${fmtGoLive(iso)}`);
+  };
+
+  /** Hold/pause the scheduled posting (hidden from the Board until resumed). */
+  const holdScheduled = async (p: JobPosting) => {
+    await putPosting(p.id, { status: 'on_hold' }, 'Scheduled posting paused — nothing is public while held');
+  };
+
+  /** Resume a held posting (only when its slot is still in the future). */
+  const resumeScheduled = async (p: JobPosting) => {
+    const when = p.goLiveAt ? new Date(p.goLiveAt).getTime() : 0;
+    if (!p.goLiveAt || when <= Date.now()) {
+      toast.error('The original slot has passed — pick a new go-live date and time first');
+      setScheduleAtEdit('');
+      return;
+    }
+    await putPosting(p.id, { status: 'scheduled', goLiveAt: p.goLiveAt }, 'Schedule resumed — the job goes live ' + fmtGoLive(p.goLiveAt));
+  };
+
+  /** Cancel the schedule — the posting returns to an editable draft. */
+  const cancelSchedule = async (p: JobPosting) => {
+    const updated = await putPosting(p.id, { status: 'draft', goLiveAt: null }, 'Schedule cancelled — the job is back in your drafts');
+    if (updated) { setSchedulePosting(null); setDraft(null); setView('assigned'); }
   };
 
   // ─────────────────────────── 01 · ASSIGNED ───────────────────────────
@@ -835,7 +968,6 @@ export function JobsToPostFlow() {
               if (st === 'not_started') startNewDraft(target);
               else continueDraft(target);
             }}><FiPlus className="h-3.5 w-3.5" />Create Job</Btn>
-            <Btn tone="ghost" onClick={() => setGuideOpen(true)}><FiInfo className="h-3.5 w-3.5" />Posting guide</Btn>
             <Btn tone="danger" onClick={handleDeleteTestCandidate} disabled={deletingCandidate} title="Testing/admin: enter a candidate email and permanently delete ALL their records from the recruitment module">
               {deletingCandidate ? <FiRefreshCw className="h-3.5 w-3.5 animate-spin" /> : <FiTrash2 className="h-3.5 w-3.5" />}
               Delete Test Candidate
@@ -963,7 +1095,9 @@ export function JobsToPostFlow() {
                         <b className="font-bold text-slate-900">{p.title}</b>
                         {p.status === 'scheduled'
                           ? <span className="ml-1.5 rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[10px] font-bold text-amber-700" title={p.goLiveAt ? `Goes live ${new Date(p.goLiveAt).toLocaleString('en-IN')}` : ''}>⏰ scheduled</span>
-                          : <span className="ml-1.5 rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-bold text-slate-500">live</span>}
+                          : p.status === 'on_hold'
+                            ? <span className="ml-1.5 rounded border border-slate-300 bg-slate-100 px-1 py-0.5 text-[10px] font-bold text-slate-600" title="Scheduled publishing paused — nothing is public">⏸ on hold</span>
+                            : <span className="ml-1.5 rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-bold text-slate-500">live</span>}
                         <div className="mt-0.5 text-[11px] text-slate-400">{p.department?.name || '—'} · <span className="capitalize">{p.type || 'full-time'}</span></div>
                       </td>
                       <td className="px-2.5 py-2.5 text-xs text-slate-600">{nCh} channels</td>
@@ -976,9 +1110,14 @@ export function JobsToPostFlow() {
                         </button>
                       </td>
                       <td className="px-2.5 py-2.5 text-xs text-slate-600">{fmtDate(p.postedDate)}</td>
-                      <td className="px-2.5 py-2.5">{p.status === 'open' ? <Chip tone="ok">Live</Chip> : p.status === 'scheduled' ? <Chip tone="warn">Goes live {p.goLiveAt ? new Date(p.goLiveAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'soon'}</Chip> : p.status === 'closed' ? <Chip tone="neutral">Closed — filled</Chip> : <Chip tone="neutral">{p.status}</Chip>}</td>
+                      <td className="px-2.5 py-2.5">{p.status === 'open' ? <Chip tone="ok">Live</Chip> : p.status === 'scheduled' ? <Chip tone="warn">Goes live {p.goLiveAt ? new Date(p.goLiveAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'soon'}</Chip> : p.status === 'on_hold' ? <Chip tone="neutral">Paused — on hold</Chip> : p.status === 'closed' ? <Chip tone="neutral">Closed — filled</Chip> : <Chip tone="neutral">{p.status}</Chip>}</td>
                       <td className="px-2.5 py-2.5 text-right">
-                        <button className="text-xs font-semibold text-green-700 hover:underline" onClick={() => viewPostedJob(p)}>View</button>
+                        {/* QA-2026-12-30 (user requirement #6): scheduled and held
+                            postings expose the pre-publication management actions;
+                            once LIVE only the read-only View remains. */}
+                        {['scheduled', 'on_hold'].includes(p.status)
+                          ? <button className="text-xs font-semibold text-green-700 hover:underline" onClick={() => openScheduleManager(p)}>Manage</button>
+                          : <button className="text-xs font-semibold text-green-700 hover:underline" onClick={() => viewPostedJob(p)}>View</button>}
                       </td>
                     </tr>
                   );
@@ -988,50 +1127,8 @@ export function JobsToPostFlow() {
           )}
         </div>
 
-        {/* BUG-POS-012 (2026-12-28): the Posting Guide overlay — the button on
-            this screen previously had NO handler and did nothing. It now opens
-            the full posting guide (5 steps + tips) in a dismissible overlay. */}
-        {guideOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Posting guide"
-            onClick={(e) => { if (e.target === e.currentTarget) setGuideOpen(false); }}
-          >
-            <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl">
-              <div className="sticky top-0 flex items-start justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-green-700 to-green-600 px-5 py-4 text-white">
-                <div>
-                  <h3 className="text-base font-bold tracking-tight">Posting guide — how a job goes live</h3>
-                  <p className="mt-0.5 text-[11px] text-green-100">Five steps from approved requisition to live posting — about 4 minutes per job.</p>
-                </div>
-                <button type="button" aria-label="Close the posting guide" onClick={() => setGuideOpen(false)} className="flex h-8 w-8 flex-none items-center justify-center rounded-full bg-white/15 text-lg font-bold leading-none transition hover:bg-white/25">✕</button>
-              </div>
-              <div className="space-y-3.5 px-5 py-5">
-                {POSTING_GUIDE_STEPS.map((s) => (
-                  <div key={s.n} className="flex items-start gap-3">
-                    <span className="flex h-6 w-6 flex-none items-center justify-center rounded-md bg-green-600 text-[11px] font-bold text-white">{s.n}</span>
-                    <div>
-                      <b className="block text-[13px] font-bold text-slate-900">{s.title}</b>
-                      <p className="mt-0.5 text-xs leading-relaxed text-slate-600">{s.body}</p>
-                    </div>
-                  </div>
-                ))}
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                  <b className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">Good to know</b>
-                  <ul className="mt-2 space-y-1.5">
-                    {POSTING_GUIDE_TIPS.map((t) => (
-                      <li key={t} className="flex items-start gap-2 text-xs leading-relaxed text-slate-600"><span className="mt-1 h-1.5 w-1.5 flex-none rounded-full bg-green-500" />{t}</li>
-                    ))}
-                  </ul>
-                </div>
-                <div className="flex justify-end pt-1">
-                  <Btn onClick={() => setGuideOpen(false)}>Got it — start posting</Btn>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        {/* QA-2026-12-30 (user requirement #2): the Posting Guide overlay was
+            REMOVED from this screen. */}
       </div>
     );
   }
@@ -1181,7 +1278,7 @@ export function JobsToPostFlow() {
                   <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900"><span className="flex h-5 w-5 items-center justify-center rounded-md bg-green-600 text-[11px] font-bold text-white">3</span>Skills required for this role</h3>
                   <p className="mt-1 max-w-xl text-xs text-slate-500">Skills power search and ranking on the portals — candidates matching them surface first.</p>
                 </div>
-                <Btn tone="line" sm onClick={() => { const s = window.prompt('Add a skill:'); if (s && s.trim()) setDraft((d) => d && ({ ...d, skills: Array.from(new Set([...d.skills, s.trim()])) })); }}><FiPlus className="h-3.5 w-3.5" />+ Add skill</Btn>
+                <Btn tone="line" sm onClick={() => { const s = window.prompt('Add a skill:'); if (s && s.trim()) setDraft((d) => d && ({ ...d, skills: Array.from(new Set([...d.skills, s.trim()])) })); }}><FiPlus className="h-3.5 w-3.5" />Add skill</Btn>
               </div>
               <div className="px-4 py-4">
                 <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">Skills ({draft.skills.length})</div>
@@ -1405,15 +1502,15 @@ export function JobsToPostFlow() {
                     <label className="block text-[11px] font-bold uppercase tracking-wide text-green-800" htmlFor="goLiveAt">Goes live at</label>
                     <input
                       id="goLiveAt" type="datetime-local" value={draft.scheduleAt || ''}
-                      min={new Date(Date.now() + 5 * 60 * 1000).toISOString().slice(0, 16)}
+                      min={localInputMin()}
                       onChange={(e) => setDraft((d) => d && ({ ...d, scheduleAt: e.target.value }))}
                       className="mt-1.5 w-full rounded-lg border border-green-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-green-500"
                     />
-                    <p className="mt-1 text-[11px] text-green-700">The job stays hidden until this moment, then publishes itself automatically — no one has to press anything.</p>
+                    <p className="mt-1 text-[11px] text-green-700">Shown exactly as picked — your local date and time are preserved (no timezone drift). The job stays hidden until this moment, then publishes itself automatically.</p>
                   </div>
                 )}
                 <div className="mt-3 space-y-1 text-xs">
-                  {[['Applications from all channels', 'Appear in Candidates in ~10 min, duplicates removed by email'], ['Who gets notified', `${activeReq.managerName || 'Hiring manager'} (hiring manager) · you (assigned)`], ['Job ID', `JOB-${activeReq.requisitionId}`]].map(([k, v]) => (
+                  {[['Applications from all channels', 'Appear in Candidates in ~10 min, duplicates removed by email'], ['Who gets notified', 'Hiring manager · Requester · HR Team — automatically, with the Job Title and Job ID'], ['Job ID', `JOB-${activeReq.requisitionId}`]].map(([k, v]) => (
                     <div key={k} className="flex items-start justify-between gap-3 border-b border-slate-50 py-1.5 last:border-0"><span className="text-slate-400">{k}</span><b className="min-w-0 text-right font-semibold text-slate-800">{v}</b></div>
                   ))}
                 </div>
@@ -1457,6 +1554,117 @@ export function JobsToPostFlow() {
     );
   }
 
+  // ───────────────── 04b · SCHEDULE MANAGEMENT (QA-2026-12-30) ─────────────────
+  // Pre-publication control room for a scheduled/held posting: change the
+  // date & time, hold, cancel, publish immediately, or jump into the wizard
+  // to edit the posting details. NOT reachable for live jobs (viewPostedJob
+  // routes those to the locked published screen — actions removed once live).
+
+  if (view === 'schedule' && schedulePosting) {
+    const p = schedulePosting;
+    const r = requisitions.find((x) => x.jobPostingId === p.id) || null;
+    const held = p.status === 'on_hold';
+    return (
+      <div className="min-w-0 space-y-4 p-1 text-[13px] text-slate-900">
+        <div className="text-xs text-slate-500">Jobs to post &nbsp;›&nbsp; {p.title} &nbsp;›&nbsp; <b className="font-semibold text-slate-700">Scheduled posting</b></div>
+        {/* hero */}
+        <div className="flex flex-nowrap items-start gap-4 rounded-xl bg-gradient-to-r from-slate-700 to-slate-500 p-5 text-white shadow-md shadow-slate-600/20">
+          <span className="flex h-12 w-12 flex-none items-center justify-center rounded-full bg-white/20 text-xl font-bold">{held ? '⏸' : '⏰'}</span>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-xl font-bold tracking-tight">{held ? <>“{p.title}” is paused</> : <>“{p.title}” is scheduled</>}</h1>
+            <p className="mt-1 text-xs leading-relaxed text-green-100">
+              {held
+                ? <>The scheduled publish is on hold — nothing is public. Pick a new go-live moment below and resume, or publish immediately.</>
+                : <>Goes live automatically {fmtGoLive(p.goLiveAt)} — nobody has to press anything. Until then you can edit the posting, change the slot, hold it, cancel it, or publish it right now.</>}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
+          <div className="min-w-0 flex-1 space-y-3.5">
+            {/* change date & time */}
+            <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3.5">
+                <h3 className="text-sm font-bold text-slate-900">Scheduled date &amp; time</h3>
+                <Chip tone="warn">Goes live {fmtGoLive(p.goLiveAt)}</Chip>
+              </div>
+              <div className="px-4 py-4">
+                <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-400" htmlFor="scheduleAtEdit">New go-live date and time</label>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <input
+                    id="scheduleAtEdit"
+                    type="datetime-local"
+                    value={scheduleAtEdit}
+                    min={localInputMin()}
+                    onChange={(e) => setScheduleAtEdit(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-green-500"
+                  />
+                  <Btn onClick={() => void updateScheduleAt(p)} disabled={saving || !scheduleAtEdit || held}>{saving ? 'Saving…' : 'Update schedule'}</Btn>
+                  {held && (
+                    <Btn tone="line" onClick={() => void resumeScheduled(p)} disabled={saving || !scheduleAtEdit}>Resume with this time</Btn>
+                  )}
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-500">Shown and saved exactly as picked — your local date and time (no timezone drift). Changes take effect immediately.</p>
+                {held && (
+                  <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                    This posting is <b>on hold</b> — the countdown is paused and nothing is public. Resume it (with the same or a new slot) or publish immediately.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* what recruiters can still do before the slot */}
+            <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
+              <div className="border-b border-slate-100 px-4 py-3.5"><h3 className="text-sm font-bold text-slate-900">Before it goes live you can</h3></div>
+              <div className="grid grid-cols-1 gap-2.5 px-4 py-4 sm:grid-cols-2">
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <b className="block text-xs text-slate-900">Edit the posting details</b>
+                  <p className="mt-1 text-[11px] text-slate-500">{r ? 'Open the Post wizard — the advert, skills, work type and pay-range choice stay editable. The schedule is preserved.' : 'Only jobs created from a requisition can be edited in the wizard.'}</p>
+                  {r && <Btn tone="line" sm className="mt-2" onClick={() => { if (r) { continueDraft(r); setView('post'); } }} disabled={saving}><FiEdit2 className="h-3.5 w-3.5" />Edit posting</Btn>}
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <b className="block text-xs text-slate-900">Publish it right now</b>
+                  <p className="mt-1 text-[11px] text-slate-500">Removes the scheduled date &amp; time and puts the job live on the Job Board immediately.</p>
+                  <Btn tone="line" sm className="mt-2" onClick={() => void publishScheduledNow(p)} disabled={saving}><FiArrowRight className="h-3.5 w-3.5" />Publish immediately</Btn>
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <b className="block text-xs text-slate-900">Hold / pause</b>
+                  <p className="mt-1 text-[11px] text-slate-500">Pauses the countdown — the job stays hidden until you resume it with the same or a new slot.</p>
+                  {held
+                    ? <Btn tone="line" sm className="mt-2" onClick={() => void resumeScheduled(p)} disabled={saving || !p.goLiveAt || (p.goLiveAt ? new Date(p.goLiveAt).getTime() <= Date.now() : true)}><FiRotateCcw className="h-3.5 w-3.5" />Resume schedule</Btn>
+                    : <Btn tone="line" sm className="mt-2" onClick={() => void holdScheduled(p)} disabled={saving}><FiClock className="h-3.5 w-3.5" />Hold posting</Btn>}
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <b className="block text-xs text-slate-900">Cancel the schedule</b>
+                  <p className="mt-1 text-[11px] text-slate-500">Sends the job back to your drafts (In draft) — nothing is published and the slot is removed.</p>
+                  <Btn tone="danger" sm className="mt-2" onClick={() => void cancelSchedule(p)} disabled={saving}><FiTrash2 className="h-3.5 w-3.5" />Cancel schedule</Btn>
+                </div>
+              </div>
+              <div className="mx-4 mb-4 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-700">
+                <FiInfo className="mt-0.5 h-3.5 w-3.5 flex-none text-green-600" />
+                <div>Once the job is <b>live</b>, all pre-publication actions are removed automatically — the posting is locked and only viewable.</div>
+              </div>
+            </div>
+          </div>
+
+          {/* right rail */}
+          <div className="w-full flex-none space-y-3 lg:w-[300px]">
+            <RailCard title="Live status">
+              <Tick ok={!held}>{held ? 'Paused — hidden from candidates' : 'Waiting — hidden from candidates'}</Tick>
+              <Tick ok>Advert, skills and pay-range choice saved</Tick>
+              <Tick ok={!!p.goLiveAt}>Go-live moment {fmtGoLive(p.goLiveAt)}</Tick>
+              <Tick ok={false}>Not live yet — no applications can arrive</Tick>
+            </RailCard>
+            <RailCard title="After the slot passes">
+              <p className="text-[11px] leading-relaxed text-slate-500">The job publishes itself: it appears on the Career Portal with the complete JD, the Job ID and the Apply-by date, its status flips to <b>Published/Live</b>, and the Hiring Manager, Requester and HR Team are notified automatically.</p>
+            </RailCard>
+            <Btn tone="line" onClick={() => { setSchedulePosting(null); setDraft(null); setView('assigned'); }} className="w-full justify-center"><FiArrowLeft className="h-3.5 w-3.5" />Back to Jobs to post</Btn>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // ─────────────────────────── 05 · PUBLISHED ───────────────────────────
 
   if (view === 'published') {
@@ -1483,8 +1691,22 @@ export function JobsToPostFlow() {
             </p>
           </div>
           <div className="flex flex-none gap-2 pt-1">
-            <Btn tone="bright" onClick={() => router.push('/recruitment?tab=candidates&single=candidates')}><FiUsers className="h-3.5 w-3.5" />See candidates</Btn>
-            <Btn onClick={() => window.open('/careers', '_blank')} className="!border-green-300 !bg-transparent !text-white hover:!bg-green-600"><FiExternalLink className="h-3.5 w-3.5" />View job</Btn>
+            {/* QA-2026-12-30 (user requirement #6): before the scheduled moment
+                the recruiter can still Edit the schedule / Publish immediately /
+                Cancel — the actions vanish once the job is live. */}
+            {p?.status === 'scheduled' && (
+              <>
+                <Btn tone="bright" onClick={() => { setSchedulePosting(p); setScheduleAtEdit(toLocalInputValue(p.goLiveAt)); setView('schedule'); }}><FiClock className="h-3.5 w-3.5" />Edit schedule</Btn>
+                <Btn tone="bright" onClick={() => void publishScheduledNow(p)} disabled={saving}>Publish now</Btn>
+                <Btn tone="bright" onClick={() => void cancelSchedule(p)} disabled={saving}>Cancel schedule</Btn>
+              </>
+            )}
+            {p?.status !== 'scheduled' && (
+              <>
+                <Btn tone="bright" onClick={() => router.push('/recruitment?tab=candidates&single=candidates')}><FiUsers className="h-3.5 w-3.5" />See candidates</Btn>
+                <Btn onClick={() => window.open('/careers', '_blank')} className="!border-green-300 !bg-transparent !text-white hover:!bg-green-600"><FiExternalLink className="h-3.5 w-3.5" />View job</Btn>
+              </>
+            )}
           </div>
         </div>
 

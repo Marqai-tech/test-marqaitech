@@ -42,6 +42,17 @@ interface PanelMember {
   confirmationStatus: string; hasFeedback?: boolean;
   feedbackRating?: number | null; feedbackRecommendation?: string | null;
 }
+/* QA-2026-12-30 (user requirement: HR/recruiter must see WHAT is inside the
+ * feedback, not just a "feedback given" flag): the raw InterviewFeedback rows
+ * fetched from GET /api/interviews/[id]/feedback. */
+interface FeedbackRow {
+  id?: string; userId?: string | null; memberName?: string | null; memberEmail?: string | null;
+  technicalSkills?: string | null; communication?: string | null; experience?: string | null;
+  problemSolving?: string | null; roleSuitability?: string | null; culturalFit?: string | null;
+  strengths?: string | null; concerns?: string | null; comments?: string | null;
+  rating?: number | null; recommendation?: string | null; customFields?: Array<{ name?: string; value?: string }> | null;
+  submittedAt?: string | null; interviewerName?: string | null;
+}
 interface InterviewRow {
   id: string; jobApplicationId: string; type: string; date: string; time: string | null;
   status: string; candidateName: string | null; candidateEmail?: string | null;
@@ -81,6 +92,9 @@ export default function HRRoundFeedbackPage() {
   const [outcome, setOutcome] = useState('');
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
+  // QA-2026-12-30: the panel's FULL feedback content (per interviewer)
+  const [feedbackRows, setFeedbackRows] = useState<FeedbackRow[]>([]);
+  const [openFbUserId, setOpenFbUserId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -92,6 +106,15 @@ export default function HRRoundFeedbackPage() {
         if (row?.finalDecision) setOutcome(row.finalDecision);
         if (row?.finalFeedback) setMessage(row.finalFeedback);
       }
+      // QA-2026-12-30: fetch the full feedback CONTENT for this round —
+      // the panel summary above only carries rating / recommendation flags.
+      try {
+        const fbRes = await fetch(`/api/interviews/${interviewId}/feedback`, { headers: getAuthHeaders() });
+        if (fbRes.ok) {
+          const fbData = await fbRes.json();
+          setFeedbackRows(Array.isArray(fbData?.feedback) ? fbData.feedback as FeedbackRow[] : []);
+        }
+      } catch { /* non-fatal — summary still renders */ }
     } catch { toast.error('Failed to load the interview'); }
     finally { setLoading(false); }
   }, [interviewId]);
@@ -181,24 +204,88 @@ export default function HRRoundFeedbackPage() {
             </header>
             <div className="divide-y divide-slate-50">
               {panel.length === 0 && <p className="px-4 py-4 text-center text-[11.5px] text-slate-400">No panel members were assigned to this round.</p>}
-              {panel.map(p => (
-                <div key={p.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-green-500 to-teal-600 text-[11px] font-extrabold text-white">
-                    {p.name.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase()}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[12px] font-bold text-slate-800">{p.name} <span className="font-medium text-slate-400">· {p.designation || 'Panel member'}</span></p>
-                    {p.hasFeedback ? (
-                      <p className="text-[10.5px] text-slate-500">{p.feedbackRating ? `${p.feedbackRating}/5 · ` : ''}{RECO_LABEL[p.feedbackRecommendation || ''] || 'Feedback'} · submitted</p>
-                    ) : (
-                      <p className="text-[10.5px] font-semibold text-amber-600">Feedback outstanding</p>
+              {panel.map(p => {
+                // QA-2026-12-30: the full feedback row submitted by THIS panel
+                // member (match on userId; fallback to email identity).
+                const fb = feedbackRows.find(f => (f.userId && f.userId === p.userId) || (!f.userId && (f.memberEmail || '').toLowerCase() === (p.email || '').toLowerCase())) || null;
+                const open = openFbUserId === p.userId;
+                return (
+                  <div key={p.id} className="px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-green-500 to-teal-600 text-[11px] font-extrabold text-white">
+                        {p.name.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase()}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[12px] font-bold text-slate-800">{p.name} <span className="font-medium text-slate-400">· {p.designation || 'Panel member'}</span></p>
+                        {p.hasFeedback ? (
+                          <p className="text-[10.5px] text-slate-500">{p.feedbackRating ? `${p.feedbackRating}/5 · ` : ''}{RECO_LABEL[p.feedbackRecommendation || ''] || 'Feedback'} · submitted</p>
+                        ) : (
+                          <p className="text-[10.5px] font-semibold text-amber-600">Feedback outstanding</p>
+                        )}
+                      </div>
+                      {p.hasFeedback && (
+                        <button
+                          type="button"
+                          onClick={() => setOpenFbUserId(open ? null : p.userId)}
+                          className="shrink-0 rounded-md border border-green-200 bg-white px-2.5 py-1 text-[10px] font-bold text-green-700 transition hover:bg-green-50"
+                        >
+                          {open ? 'Hide feedback' : 'View feedback'}
+                        </button>
+                      )}
+                      <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[9.5px] font-bold ${p.hasFeedback ? 'border-green-200 bg-green-50 text-green-700' : 'border-amber-200 bg-amber-50 text-amber-700'}`}>
+                        {p.hasFeedback ? 'Received' : 'Pending'}
+                      </span>
+                    </div>
+                    {/* QA-2026-12-30: the feedback CONTENT — every field the
+                        interviewer submitted, visible to HR and recruiters. */}
+                    {p.hasFeedback && open && (
+                      fb ? (
+                        <div className="mt-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                          <div className="flex flex-wrap gap-1.5 text-[10px] font-bold">
+                            <span className="rounded-full border border-green-200 bg-green-50 px-2 py-0.5 text-green-700">Rating: {fb.rating ?? p.feedbackRating ?? '—'}{fb.rating || p.feedbackRating ? '/5' : ''}</span>
+                            <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-slate-600">Recommendation: {RECO_LABEL[fb.recommendation || p.feedbackRecommendation || ''] || '—'}</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {([
+                              ['Technical skills', fb.technicalSkills],
+                              ['Communication', fb.communication],
+                              ['Experience', fb.experience],
+                              ['Problem solving', fb.problemSolving],
+                              ['Role suitability', fb.roleSuitability],
+                              ['Cultural fit', fb.culturalFit],
+                              ['Strengths', fb.strengths],
+                              ['Concerns', fb.concerns],
+                              ['Comments', fb.comments],
+                            ] as Array<[string, string | null | undefined]>).map(([label, val]) => (
+                              val && String(val).trim() ? (
+                                <div key={label} className="rounded-md border border-slate-100 bg-white px-2.5 py-1.5">
+                                  <p className="text-[9px] font-extrabold uppercase tracking-wide text-slate-400">{label}</p>
+                                  <p className="mt-0.5 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-700">{val}</p>
+                                </div>
+                              ) : null
+                            ))}
+                          </div>
+                          {Array.isArray(fb.customFields) && fb.customFields.filter(cf => cf?.name && cf?.value).length > 0 && (
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              {fb.customFields.filter(cf => cf?.name && cf?.value).map((cf, i) => (
+                                <div key={i} className="rounded-md border border-slate-100 bg-white px-2.5 py-1.5">
+                                  <p className="text-[9px] font-extrabold uppercase tracking-wide text-slate-400">{cf.name}</p>
+                                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-700">{cf.value}</p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <p className="text-[9.5px] text-slate-400">Submitted by {fb.memberName || fb.interviewerName || p.name}{fb.submittedAt ? ` · ${new Date(fb.submittedAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : ''}</p>
+                        </div>
+                      ) : (
+                        <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[10.5px] font-semibold text-amber-700">
+                          Flagged as submitted, but the feedback content could not be loaded — retry in a moment.
+                        </p>
+                      )
                     )}
                   </div>
-                  <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[9.5px] font-bold ${p.hasFeedback ? 'border-green-200 bg-green-50 text-green-700' : 'border-amber-200 bg-amber-50 text-amber-700'}`}>
-                    {p.hasFeedback ? 'Received' : 'Pending'}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
 

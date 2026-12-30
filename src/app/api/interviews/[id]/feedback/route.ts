@@ -461,7 +461,13 @@ export async function GET(
 
     const { id } = await params;
 
-    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin'];
+    // QA-2026-12-30 (user requirement: "hr/recruiter cannot see the feedback —
+    // they see only 'feedback is given' but cannot see what's inside"):
+    // recruiters were missing from this allowlist, so the GET scoped them to
+    // "their own" feedback (which they never submit via the interviewer UI)
+    // and every downstream viewer rendered an EMPTY list. Recruiters own the
+    // candidate end-to-end and now see the full panel feedback content too.
+    const HR_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin', 'company_hr_admin', 'recruiter', 'recruiter_admin'];
     const isHr = HR_ROLES.includes((decoded.role as string) || '');
 
     let sql = `SELECT f.*, u."name" AS "memberName", u."email" AS "memberEmail"

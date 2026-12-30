@@ -7,6 +7,7 @@ import { validateEmail, validatePhone } from '@/lib/validators';
 import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
 import { resolveRecruitmentConfig } from '@/lib/recruitment-workflow';
 import { ensureJobApprovalColumns, releaseLegacyPendingApprovals, releaseDueScheduledPostings } from '@/lib/job-approval';
+import { pickActiveApplication, DUPLICATE_APPLICATION_MESSAGE } from '@/lib/application-dedupe';
 
 // Release postings stranded by the removed job-posting approval flow once per
 // process (idempotent SQL — a no-op when no rows are stuck in pending_approval).
@@ -515,6 +516,10 @@ export async function POST(request: Request) {
       // falls under that requisition's assigned recruiter — they own the whole
       // flow (screening → interviews → offer → hire). Column guard keeps old
       // tenant DBs working before the build-time schema sync reaches them.
+      // QA 2026-12-30: duplicate guard FIRST — the candidate may hold only one
+      // ACTIVE application per job (any stage incl. Interview/Offer). The
+      // HR-side path previously skipped this check entirely, so the same
+      // candidate could be re-added to a job already at interview stage.
       let applicationRecruiterId: string | null = null;
       try {
         await db.$executeRawUnsafe(`ALTER TABLE "JobApplication" ADD COLUMN IF NOT EXISTS "recruiterId" TEXT`);
@@ -540,6 +545,31 @@ export async function POST(request: Request) {
           applicationRecruiterId = reqRow[0]?.assignedRecruiterId || null;
         }
       } catch { /* non-fatal — application still created without ownership */ }
+
+      // ─── QA 2026-12-30: ONE ACTIVE application per candidate per Job ID ───
+      // Checked here too so EVERY apply path (public portal, quick apply and
+      // this HR-side add) enforces the same rule with the same message.
+      try {
+        const priorApps = await db.jobApplication.findMany({
+          where: {
+            jobPostingId,
+            candidateEmail: { equals: String(candidateEmail).toLowerCase().trim(), mode: 'insensitive' },
+          },
+          select: { id: true, status: true },
+          orderBy: { appliedDate: 'desc' },
+        });
+        const activeApp = pickActiveApplication(priorApps);
+        if (activeApp) {
+          return NextResponse.json(
+            {
+              error: DUPLICATE_APPLICATION_MESSAGE,
+              existingApplicationId: activeApp.id,
+              existingStatus: activeApp.status,
+            },
+            { status: 409, headers: corsHeaders() },
+          );
+        }
+      } catch { /* dedupe is best-effort — table may be pre-sync */ }
 
       const application = await db.jobApplication.create({
         data: {

@@ -186,7 +186,30 @@ export default function CandidateRegisterPage() {
               <div className="grid gap-2 sm:grid-cols-2"><Field icon={<FiUser />} label="First name" value={form.firstName} onChange={value => updateField('firstName', value)} autoComplete="given-name" error={errors.firstName} /><Field icon={<FiUser />} label="Last name" value={form.lastName} onChange={value => updateField('lastName', value)} autoComplete="family-name" error={errors.lastName} /></div>
               <Field icon={<FiMail />} label="Email" type="email" value={form.email} onChange={value => updateField('email', value)} autoComplete="email" error={errors.email} />
               <p className="text-xs text-slate-500">Use an email you check regularly for verification and application updates.</p>
-              <div className="relative"><Field icon={<FiLock />} label="Password" type={showPassword ? 'text' : 'password'} value={form.password} onChange={value => updateField('password', value)} autoComplete="new-password" error={errors.password} /><button type="button" onClick={() => setShowPassword(value => !value)} className="absolute right-4 top-10 text-slate-500" aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <FiEyeOff /> : <FiEye />}</button></div>
+              {/* QA-2026-12-30: the eye toggle lives INSIDE the input's own
+                  relative container, vertically centered (top-1/2 + translate)
+                  and consistently inset (right-3) at every screen size — the
+                  old absolutely-positioned button sat at a fixed top-10 offset
+                  from the OUTER wrapper, so it drifted below the field center. */}
+              <Field
+                icon={<FiLock />}
+                label="Password"
+                type={showPassword ? 'text' : 'password'}
+                value={form.password}
+                onChange={value => updateField('password', value)}
+                autoComplete="new-password"
+                error={errors.password}
+                trailing={
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(value => !value)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 transition hover:text-emerald-700"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                }
+              />
               <p className="text-xs text-slate-500">Use at least 8 characters, including a letter and a number.</p>
               <Field icon={<FiLock />} label="Confirm password" type="password" value={form.confirmPassword} onChange={value => updateField('confirmPassword', value)} autoComplete="new-password" error={errors.confirmPassword} />
               <button disabled={submitting || jobLoading || (!!jobId && !job)} className="mt-1 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 py-2.5 text-sm font-bold text-white shadow-lg shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"><FiCheckCircle />{submitting ? 'Sending code…' : 'Create Account & Verify Email'}</button>
@@ -218,8 +241,12 @@ export default function CandidateRegisterPage() {
 /* Green-by-default field — calm emerald border and a quiet "Looks good" hint
  * while the value is fine; turns red with a specific message only when there
  * is a real validation problem (reported issue: fields showed red warnings
- * before being touched). Same layout/design as before. */
-function Field({ icon, label, value, onChange, type = 'text', autoComplete, error, hint }: { icon: ReactNode; label: string; value: string; onChange: (value: string) => void; type?: string; autoComplete?: string; error?: string; hint?: string }) {
+ * before being touched). Same layout/design as before.
+ * QA-2026-12-30: optional `trailing` slot — renders INSIDE the input's
+ * relative container (vertically centered), with right padding reserved on
+ * the input so text never runs under the icon. Used for the password
+ * show/hide eye toggle. */
+function Field({ icon, label, value, onChange, type = 'text', autoComplete, error, hint, trailing }: { icon: ReactNode; label: string; value: string; onChange: (value: string) => void; type?: string; autoComplete?: string; error?: string; hint?: string; trailing?: ReactNode }) {
   const filled = value.trim().length > 0;
   const showError = !!error;
   return (
@@ -233,12 +260,15 @@ function Field({ icon, label, value, onChange, type = 'text', autoComplete, erro
           onChange={event => onChange(event.target.value)}
           autoComplete={autoComplete}
           aria-invalid={showError}
-          className={`min-w-0 w-full rounded-lg border py-2 pl-9 pr-3 text-sm outline-none transition focus:ring-2 ${
+          className={`min-w-0 w-full rounded-lg border py-2 pl-9 text-sm outline-none transition focus:ring-2 ${
+            trailing ? 'pr-10' : 'pr-3'
+          } ${
             showError
               ? 'border-red-400 text-slate-900 focus:border-red-500 focus:ring-red-500/15'
               : 'border-emerald-300 text-slate-900 focus:border-emerald-500 focus:ring-emerald-500/15'
           }`}
         />
+        {trailing}
       </span>
       {showError ? (
         <span className="mt-0.5 block text-[11px] font-semibold text-red-600">{error}</span>

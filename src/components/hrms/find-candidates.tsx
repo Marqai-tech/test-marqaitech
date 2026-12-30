@@ -313,6 +313,14 @@ export function FindCandidates() {
   const [fbSending, setFbSending] = useState(false);
   const [fbHistory, setFbHistory] = useState<FeedbackNote[]>([]);
   const [fbLoading, setFbLoading] = useState(false);
+  // QA-2026-12-30 (user requirement: "they see only 'feedback is given' but
+  // cannot see what's inside"): clicking the Feedback-given chip fetches the
+  // interview's full panel feedback (GET /api/interviews/[id]/feedback) and
+  // expands it inline, per panelist — rating, recommendation, strengths,
+  // concerns, comments, every structured field.
+  const [panelFbOpen, setPanelFbOpen] = useState<string | null>(null);   // interview id expanded
+  const [panelFbRows, setPanelFbRows] = useState<Array<Record<string, unknown>>>([]);
+  const [panelFbLoading, setPanelFbLoading] = useState(false);
   /* Interviews for the panel visibility card (QA feedback: after scheduling,
      the candidate view had no way to see WHO the panel interviewers are). */
   const [interviews, setInterviews] = useState<InterviewRow[]>([]);
@@ -1117,7 +1125,25 @@ export function FindCandidates() {
                                     {conf}
                                   </span>
                                   {pm.hasFeedback && (
-                                    <span className="inline-flex h-[20px] items-center rounded-full border border-blue-200 bg-blue-50 px-2 text-[10px] font-bold text-blue-700">Feedback given</span>
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        if (panelFbOpen === iv.id) { setPanelFbOpen(null); return; }
+                                        setPanelFbOpen(iv.id);
+                                        setPanelFbLoading(true);
+                                        setPanelFbRows([]);
+                                        try {
+                                          const res = await fetch(`/api/interviews/${iv.id}/feedback`, { headers: getAuthHeaders() });
+                                          const d = await res.json().catch(() => ({}));
+                                          setPanelFbRows(Array.isArray(d?.feedback) ? d.feedback : []);
+                                        } catch { setPanelFbRows([]); }
+                                        finally { setPanelFbLoading(false); }
+                                      }}
+                                      title="View this interviewer's full feedback"
+                                      className={`inline-flex h-[20px] items-center rounded-full border px-2 text-[10px] font-bold transition ${panelFbOpen === iv.id ? 'border-green-300 bg-green-600 text-white' : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'}`}
+                                    >
+                                      Feedback given · view
+                                    </button>
                                   )}
                                 </div>
                               </div>
@@ -1126,6 +1152,59 @@ export function FindCandidates() {
                             <p className="text-[11px] text-slate-400">No panel members assigned to this round.</p>
                           )}
                         </div>
+                        {/* QA-2026-12-30: the interviewers' full feedback CONTENT —
+                            what HR/recruiter previously could not see ("feedback
+                            given" carried no detail). Expandable inline per round. */}
+                        {panelFbOpen === iv.id && (
+                          <div className="mt-2 rounded-md border border-blue-200 bg-blue-50/50 p-2.5">
+                            <p className="text-[10px] font-extrabold uppercase tracking-wide text-blue-700">Panel feedback — full content</p>
+                            {panelFbLoading ? (
+                              <p className="mt-1.5 text-[11px] text-slate-500">Loading feedback…</p>
+                            ) : panelFbRows.length === 0 ? (
+                              <p className="mt-1.5 text-[11px] text-slate-500">No feedback records returned for this round.</p>
+                            ) : (
+                              <div className="mt-1.5 space-y-2">
+                                {panelFbRows.map((fb, idx) => {
+                                  const who = (fb.memberName || fb.interviewerName || 'Panel member') as string;
+                                  const rating = fb.rating as number | null | undefined;
+                                  const reco = (fb.recommendation as string | null | undefined) || '';
+                                  const fields: Array<[string, string]> = [];
+                                  for (const key of ['technicalSkills', 'communication', 'experience', 'problemSolving', 'roleSuitability', 'culturalFit', 'strengths', 'concerns', 'comments']) {
+                                    const v = fb[key];
+                                    if (typeof v === 'string' && v.trim()) fields.push([key.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()), v]);
+                                  }
+                                  const custom = Array.isArray(fb.customFields) ? (fb.customFields as Array<{ name?: string; value?: string }>) : [];
+                                  return (
+                                    <div key={fb.id as string || idx} className="rounded-md border border-slate-200 bg-white p-2.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <b className="text-[11px] font-bold text-slate-800">{who}</b>
+                                        {rating != null && <span className="rounded-full border border-green-200 bg-green-50 px-2 py-0.5 text-[9.5px] font-bold text-green-700">{rating}/5</span>}
+                                        {reco && <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[9.5px] font-bold text-slate-600">{reco.replace(/_/g, ' ')}</span>}
+                                      </div>
+                                      {fields.length > 0 && (
+                                        <div className="mt-1.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                          {fields.map(([label, val]) => (
+                                            <div key={label} className="rounded border border-slate-100 bg-slate-50/70 px-2 py-1">
+                                              <p className="text-[8.5px] font-extrabold uppercase tracking-wide text-slate-400">{label}</p>
+                                              <p className="mt-0.5 whitespace-pre-wrap text-[10.5px] leading-relaxed text-slate-700">{val}</p>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {custom.filter(cf => cf?.name && cf?.value).length > 0 && (
+                                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                          {custom.filter(cf => cf?.name && cf?.value).map((cf, i) => (
+                                            <span key={i} className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600"><b>{cf.name}:</b> {cf.value}</span>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
                         {panel.length > 0 && (
                           <p className="mt-1.5 text-[10px] font-semibold text-slate-500">
                             Panel acceptance: {acceptedCount} of {panel.length} accepted
