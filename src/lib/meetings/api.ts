@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenantById, getTenantSlugFromRequest, getClientSchema } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { sendMeetingInvitationEmails, meetingChanged, originFromRequest } from '@/lib/meetings/invite-mail';
+import { scheduledMeetingJoinPath } from '@/lib/meetings/join-link';
 
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -528,7 +529,9 @@ function validateMeetingInput(input: Record<string, unknown>): string | null {
   if (cleanParticipantIds(input.participantIds).length === 0) return 'At least one participant is required.';
   const type = String(input.type);
   if (type !== 'online' && !input.roomId) return 'A meeting room is required for in-person and hybrid meetings.';
-  if (type !== 'in-person' && !String(input.meetingLink ?? '').trim()) return 'A meeting link is required for online and hybrid meetings.';
+  /* NOTE: a meeting link is NO LONGER a required input — online/hybrid
+   * meetings automatically get an in-app room link (see the create/update
+   * paths: Meeting.meetingLink = /meetings/join/mtgm-<meetingId>). */
   return null;
 }
 
@@ -915,6 +918,19 @@ async function dispatch(request: Request, method: string, path: string[]): Promi
             companyId,
           },
         });
+        /* ─── Auto room link (create→update) ───
+         * The room code derives from the meeting's OWN id, so the link can
+         * only be minted after the row exists: create first, then update the
+         * link onto the record. Online/hybrid → in-app join URL
+         * (/meetings/join/mtgm-<id>, stable across reschedules); in-person →
+         * none. Deterministic — a reschedule/edit keeps the SAME link. */
+        const autoLinkType = String(created.type ?? input.type ?? 'online');
+        const createdWithLink = autoLinkType === 'in-person'
+          ? created
+          : await db.meeting.update({
+              where: { id: created.id },
+              data: { meetingLink: scheduledMeetingJoinPath(created.id) },
+            }).catch(() => created);
         /* Auto-generate the invitation rows for every selected participant
          * (shown to them on the Employee-Side Meetings dashboard). */
         let createdPids: string[] = [];
@@ -956,7 +972,7 @@ async function dispatch(request: Request, method: string, path: string[]): Promi
           }
         }
 
-        return json({ meeting: mapMeeting(created as unknown as Record<string, unknown>), ...(emailDelivery ? { emailDelivery } : {}) }, 201);
+        return json({ meeting: mapMeeting(createdWithLink as unknown as Record<string, unknown>), ...(emailDelivery ? { emailDelivery } : {}) }, 201);
       } catch (e) {
         console.error('[meetings] create meeting error:', e);
         return bad('Could not create the meeting.', 500);
@@ -1008,7 +1024,10 @@ async function dispatch(request: Request, method: string, path: string[]): Promi
             attendance: JSON.stringify(attendance),
             department: String(input.department ?? ''),
             roomId: (input.roomId as string) || null,
-            meetingLink: (input.meetingLink as string) || null,
+            /* In-app room link, deterministic from the meeting id → the SAME
+             * link across reschedules/edits (create→update did the same on
+             * create). In-person meetings have no online room → no link. */
+            meetingLink: String(input.type ?? 'online') === 'in-person' ? null : scheduledMeetingJoinPath(id),
             attachments: JSON.stringify(Array.isArray(input.attachments) ? input.attachments : []),
           },
         });

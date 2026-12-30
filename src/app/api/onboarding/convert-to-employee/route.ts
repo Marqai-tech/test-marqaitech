@@ -139,9 +139,17 @@ export async function GET(req: NextRequest) {
         onboardingStatus: pb.onboardingStatus || 'candidate',
         employeeLinked: alreadyLinked,
       },
-      // The employee ID that will be issued on create (auto — continues from
-      // the last Marq number, e.g. Marq018 → Marq019).
-      nextEmployeeCode: await nextMarqEmployeeCode(db),
+      // The employee ID that will be issued on create — from the tenant's
+      // configurable employee-code series (prefix/suffix/next number) when
+      // configured, otherwise the MarqNNN sequence (continues from last).
+      nextEmployeeCode: (await (async () => {
+        try {
+          const { peekEmployeeCode } = await import('@/lib/employee-module-rules');
+          const p = await peekEmployeeCode(db, String((decoded as any).tenantId || '') || null);
+          if (p?.code) return p.code;
+        } catch { /* fall through */ }
+        return await nextMarqEmployeeCode(db);
+      })()),
       readiness: {
         documentsTotal: docs.length,
         documentsApproved: docs.filter((d: any) => d.status === 'approved').length,
@@ -276,8 +284,24 @@ export async function POST(req: NextRequest) {
     const loginEmail = String(pb.companyEmail || pb.candidateEmail || '').toLowerCase();
 
     // ─── Employee ID — suggested automatically, optionally overridden by HR ───
+    // USER RULE: the ID comes from the tenant's CONFIGURABLE employee-code
+    // series (Employees → Configuration → Employee Code: prefix / suffix /
+    // next number, continuing from where the counter is and editable), when
+    // one is configured. Otherwise the platform default MarqNNN sequence is
+    // used. HR can still override the ID manually (validated below).
     const requestedEmployeeCode = String(body.employeeCode || '').trim();
-    const empCode = requestedEmployeeCode || await nextMarqEmployeeCode(db);
+    let empCode = '';
+    try {
+      const { nextEmployeeCode } = await import('@/lib/employee-module-rules');
+      const seriesResult = await nextEmployeeCode(db, String((decoded as any).tenantId || '') || null, { manualId: requestedEmployeeCode || null });
+      if (seriesResult?.code) empCode = seriesResult.code;
+    } catch (seriesErr) {
+      // Manual ID rejected by series rules, or series misconfigured — surface a clear error
+      return NextResponse.json({ error: (seriesErr as Error)?.message || 'Employee ID generation failed' }, { status: 400, headers: CORS });
+    }
+    if (!empCode) {
+      empCode = requestedEmployeeCode || await nextMarqEmployeeCode(db);
+    }
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/.test(empCode)) {
       return NextResponse.json({ error: 'Employee ID must be 2–40 characters and contain only letters, numbers, hyphens, or underscores.' }, { status: 400, headers: CORS });
     }

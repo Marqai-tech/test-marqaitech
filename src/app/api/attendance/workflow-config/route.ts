@@ -98,12 +98,34 @@ export async function PUT(request: Request) {
     if (!rules) return fail('rules object is required');
 
     // Sanitize levels
+    /* BUG_029: the wizard's Edit-level modal must re-open with the saved
+     * values — persist the level scope (organization/department/grade/
+     * approver person), actions and toggles alongside the engine fields.
+     * The engine reads only its own keys, so the extra fields are inert. */
+    const cleanLevelScope = (s: unknown): { organizationId: string; departmentId: string; gradeId: string; approverPerson: string } => {
+      const o = s && typeof s === 'object' && !Array.isArray(s) ? (s as Record<string, unknown>) : {};
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
+      return {
+        organizationId: str(o.organizationId),
+        departmentId: str(o.departmentId),
+        gradeId: str(o.gradeId),
+        approverPerson: str(o.approverPerson),
+      };
+    };
     const cleanLevels = levels.map((l: Record<string, unknown>, i: number) => ({
       level: i + 1,
       actorType: String(l.actorType || 'reporting_manager'),
       label: String(l.label || `Level ${i + 1}`),
       slaHours: Math.max(0, Number(l.slaHours) || 0),
       onSla: ['none', 'auto_approve', 'auto_escalate'].includes(String(l.onSla)) ? String(l.onSla) : 'none',
+      /* BUG_029: scope + actions + toggles survive the save so the edit
+       * popup prefills with the saved level instead of opening blank. */
+      scope: cleanLevelScope(l.scope),
+      actions: Array.isArray(l.actions)
+        ? (l.actions as unknown[]).map(String).filter((a: string) => ['approve', 'reject', 'recommend'].includes(a))
+        : ['approve', 'reject'],
+      commentOnReject: l.commentOnReject !== false,
+      mandatory: l.mandatory !== false,
       skipIf: l.skipIf && (l.skipIf as Record<string, unknown>).field ? l.skipIf : null,
       autoApproveIf: l.autoApproveIf && (l.autoApproveIf as Record<string, unknown>).field ? l.autoApproveIf : null,
     }));

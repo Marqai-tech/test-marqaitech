@@ -65,6 +65,36 @@ export async function POST(
       return NextResponse.json({ error: `A reason is required for ${action === 'decline' ? 'declining' : 'requesting a reschedule'}.` }, { status: 400, headers: corsHeaders() });
     }
 
+    // ─── STRICT RULE: reschedule requests only ≥ 1 day before ──────────
+    // An interviewer can ask to reschedule only while the interview is at
+    // least one full day away — same window as HR rescheduling.
+    if (action === 'request_reschedule') {
+      try {
+        const ivRow = await db.$queryRawUnsafe(
+          `SELECT "date", "time", "status" FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+        ) as any[];
+        const iv = ivRow[0];
+        if (iv?.date) {
+          const timeStr = typeof iv.time === 'string' ? iv.time : '';
+          const [hh, mm] = timeStr ? timeStr.split(':').map((x: string) => parseInt(x, 10) || 0) : [0, 0];
+          const start = new Date(new Date(iv.date));
+          start.setHours(hh || 0, mm || 0, 0, 0);
+          if (Date.now() > start.getTime() - 24 * 60 * 60 * 1000) {
+            return NextResponse.json(
+              { error: 'Strict rule: interviews can only be rescheduled at least 1 day before the scheduled time. Please contact HR directly for same-day changes.', code: 'RESCHEDULE_WINDOW_CLOSED' },
+              { status: 400, headers: corsHeaders() },
+            );
+          }
+          if (!['scheduled', 'rescheduled'].includes(String(iv.status || ''))) {
+            return NextResponse.json(
+              { error: 'This interview can no longer be rescheduled (it is not in an active state).' },
+              { status: 409, headers: corsHeaders() },
+            );
+          }
+        }
+      } catch { /* interview row unavailable — fall through */ }
+    }
+
     // Ensure the InterviewPanelMember table exists
     try {
       await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "InterviewPanelMember" (

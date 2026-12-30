@@ -136,13 +136,20 @@ function ApprovalWorkflowsContent() {
         return null;
       }
     };
-    const [departments, employees] = await Promise.all([
+    const [departments, employees, companies] = await Promise.all([
       safe<{ data: { id: string; name: string }[] }>('/api/departments?limit=100'),
       safe<{ employees: { id: string; firstName: string; lastName: string; employeeId?: string }[] }>(
         '/api/employees?limit=100&status=active',
       ),
+      /* BUG_029: the edit-level modal's Organization picker needs the real
+       * company list — a saved organizationId cannot display without it. */
+      safe<{ companies: { id: string; name: string }[] }>('/api/companies'),
     ]);
     return {
+      organizations: [
+        { value: '', label: 'All organizations' },
+        ...(companies?.companies ?? []).map((c) => ({ value: c.id, label: c.name })),
+      ],
       departments: [
         { value: 'all', label: 'All departments' },
         ...(departments?.data ?? []).map((d) => ({ value: d.id, label: d.name })),
@@ -162,7 +169,11 @@ function ApprovalWorkflowsContent() {
       const res = await fetch('/api/attendance/workflow-config', { headers: getSessionAuthHeaders() });
       if (!res.ok) return;
       const j = await res.json();
-      const cfg = j?.configs?.[groupKey];
+      /* BUG_029: the UNIFIED group is saved onto its WFH member (see onSave)
+      * — load it back from there so the card shows the saved chain instead
+      * of an empty default draft. */
+      const cfgKey = groupKey === 'UNIFIED' ? 'WFH' : groupKey;
+      const cfg = j?.configs?.[cfgKey];
       if (cfg?.levels) {
         const saved = {
           group: groupKey,
@@ -337,6 +348,12 @@ function ApprovalWorkflowsContent() {
             label: l.label,
             slaHours: l.slaHours,
             onSla: l.onSla,
+            /* BUG_029: keep the level's saved scope + actions + toggles so the
+             * edit popup reopens with the saved values. */
+            scope: l.scope,
+            actions: l.actions,
+            commentOnReject: l.commentOnReject,
+            mandatory: l.mandatory,
           })),
           rules: {
             // untouched engine defaults for the rule fields the wizard does not own
@@ -369,6 +386,11 @@ function ApprovalWorkflowsContent() {
                   label: l.label,
                   slaHours: l.slaHours,
                   onSla: l.onSla,
+                  /* BUG_029: UNIFIED fan-out keeps the same saved fields. */
+                  scope: l.scope,
+                  actions: l.actions,
+                  commentOnReject: l.commentOnReject,
+                  mandatory: l.mandatory,
                 })),
                 rules: {
                   windowDays: 5,
@@ -508,8 +530,10 @@ function ApprovalWorkflowsContent() {
         })}
       </div>
 
-      {/* Task 161 — release the regularization window for all employees */}
-      <RegularizationReleasePanel />
+      {/* Task 161 — release the regularization window for all employees.
+       * BUG_028: the panel belongs to the REGULARIZATION workflow only — it
+       * was rendered above every request-type group's wizard. */}
+      {group === 'REGULARIZATION' && <RegularizationReleasePanel />}
 
       {/* wizard title (screens 2–8) — follows the selected group */}
       <div>

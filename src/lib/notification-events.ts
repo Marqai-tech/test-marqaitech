@@ -1241,7 +1241,11 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         recipients: 'All employees',
         placeholders: [...STD, 'Cutoff_Date', 'Released_By', 'Note'],
         subject: 'Attendance regularization is now open — apply before {{Cutoff_Date}}',
-        body: 'Hi {{Recipient_Name}},\n\nThe attendance regularization window has been released by {{Released_By}}. You can now submit regularization requests for any missed punches from Attendance → My Attendance → Regularize.\n\nPlease apply before the payroll cut-off: {{Cutoff_Date}}.\n{{Note}}',
+        /* BUG_025: the note leads the message. It used to sit at the very end
+         * of the body, so every truncated employee surface (bell dropdown and
+         * toast popups clamp to 2 lines, the dashboard panel to 1) cut it
+         * off — employees never saw it. */
+        body: 'Hi {{Recipient_Name}},\n\nAttendance regularization is now open — released by {{Released_By}}.\n\nNote from HR: {{Note}}\n\nYou can now submit regularization requests for any missed punches from Attendance → My Attendance → Regularize. Please apply before the payroll cut-off: {{Cutoff_Date}}.',
         slack: '⏱️ Regularization window open — apply before {{Cutoff_Date}}.',
         sms: '3Boxes HRMS: Regularization window open — apply before {{Cutoff_Date}}.',
       },

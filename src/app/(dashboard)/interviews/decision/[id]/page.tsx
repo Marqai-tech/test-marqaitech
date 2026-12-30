@@ -91,6 +91,45 @@ export default function HRDecisionPage() {
   const [nextTime, setNextTime] = useState('10:00');
   const [nextDuration, setNextDuration] = useState(60);
   const [submitting, setSubmitting] = useState(false);
+  /* dynamic feedback approval state (recruiter decisions routed for approval) */
+  const [approvalRow, setApprovalRow] = useState<any>(null);
+
+  const loadApproval = useCallback(async () => {
+    try {
+      const res = await fetch('/api/interviews/feedback-approval', { headers: getAuthHeaders() });
+      if (res.ok) {
+        const d = await res.json();
+        const rows = (d.requests || []).filter((r: any) => (r.tiers || []).length >= 0);
+        // match by the LAST round id of this application (the decision target)
+        const ids = new Set<string>();
+        try {
+          const r2 = await fetch('/api/interviews?limit=200', { headers: getAuthHeaders() });
+          if (r2.ok) { const dd = await r2.json(); (dd.data || []).filter((x: InterviewRow) => x.jobApplicationId === appId).forEach((x: InterviewRow) => ids.add(x.id)); }
+        } catch {}
+        const mine = (d.requests || []).filter((r: any) => ids.has(r.interviewId));
+        setApprovalRow(mine.find((r: any) => r.status === 'pending') || mine[0] || null);
+      }
+    } catch { /* non-fatal */ }
+  }, [appId]);
+
+  const decideApproval = async (verdict: 'approve' | 'reject') => {
+    if (!approvalRow) return;
+    const comments = verdict === 'reject' ? (window.prompt('Rejection reason (required):') || '') : (window.prompt('Approval comments (optional):') || '');
+    if (verdict === 'reject' && !comments.trim()) return;
+    try {
+      const res = await fetch('/api/interviews', {
+        method: 'PATCH', headers: getAuthHeaders(),
+        body: JSON.stringify({
+          id: approvalRow.interviewId, action: 'feedback_approval_decide',
+          requestId: approvalRow.id, approvalDecision: verdict, comments: comments.trim() || undefined,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'Failed to record approval');
+      toast.success(d.message || `Approval recorded (${verdict})`);
+      loadApproval(); load();
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Failed to record approval'); }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -122,7 +161,7 @@ export default function HRDecisionPage() {
     })();
   }, [lastRoundId]);
 
-  useEffect(() => { queueMicrotask(() => load()); }, [load]);
+  useEffect(() => { queueMicrotask(() => load()); queueMicrotask(() => loadApproval()); }, [load, loadApproval]);
 
   const completed = rounds.filter(r => r.status === 'completed');
   const planTotal = rounds[0]?.planTotal || completed.length;
@@ -152,6 +191,11 @@ export default function HRDecisionPage() {
         }),
       });
       const d = await res.json();
+      if (res.status === 202 && d.code === 'FEEDBACK_APPROVAL_REQUIRED') {
+        toast.success('Decision sent for approval — the configured approver chain will sign it. It executes automatically once approved.');
+        loadApproval();
+        return;
+      }
       if (!res.ok) throw new Error(d.error || 'Failed to record decision');
       toast.success(`Decision recorded: ${decision.replace(/_/g, ' ')}${d.newInterviewId ? ' — next round created' : ''}`);
       router.push(`/interviews/candidate/${appId}`);
@@ -206,6 +250,32 @@ export default function HRDecisionPage() {
             </div>
             {roundFeedbackSent && (
               <p className="border-t border-slate-100 px-4 py-2 text-[10.5px] font-semibold text-green-700">Round feedback sent to the candidate ✓</p>
+            )}
+            {/* ─── Dynamic feedback approval status (recruiter decisions) ─── */}
+            {approvalRow && (
+              <div className={`border-t border-slate-100 px-4 py-3 ${approvalRow.status === 'pending' ? 'bg-amber-50/70' : approvalRow.status === 'approved' ? 'bg-emerald-50/70' : 'bg-red-50/70'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11.5px] font-extrabold text-slate-800">
+                      {approvalRow.status === 'pending'
+                        ? `Decision "${String(approvalRow.action || '').replace(/_/g, ' ')}" awaiting approval — Tier ${approvalRow.currentTier} (${approvalRow.currentTierLabel})`
+                        : approvalRow.status === 'approved'
+                          ? `Decision "${String(approvalRow.action || '').replace(/_/g, ' ')}" approved & executed ✓`
+                          : `Decision "${String(approvalRow.action || '').replace(/_/g, ' ')}" request rejected ✕`}
+                    </p>
+                    <p className="text-[10.5px] text-slate-500">
+                      Requested by {approvalRow.requestedByName || 'recruiter'} · chain: {(approvalRow.tiers || []).map((t: any, i: number) => `${i + 1}. ${t.label || t.approverType}`).join(' → ')}
+                      {approvalRow.status === 'pending' ? ' — nothing is applied until every tier approves.' : ''}
+                    </p>
+                  </div>
+                  {approvalRow.status === 'pending' && approvalRow.canDecide && (
+                    <div className="flex items-center gap-2">
+                      <button onClick={() => decideApproval('approve')} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700">Approve Tier {approvalRow.currentTier}</button>
+                      <button onClick={() => decideApproval('reject')} className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-[11px] font-bold text-red-600 hover:bg-red-50">Reject</button>
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </section>
 

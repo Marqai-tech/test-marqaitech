@@ -401,7 +401,7 @@ export default function CandidatePreboardingWizardPage() {
     try {
       const reader = new FileReader();
       reader.onload = async () => {
-        const res = await fetch('/api/onboarding/documents/upload', {
+        const res = await fetch('/api/onboarding/documents/upload-v2', {
           method: 'POST', headers: getPortalHeaders(),
           body: JSON.stringify({
             documentId: docId, fileDataUrl: reader.result, fileName: file.name, fileSize: file.size, mimeType: file.type,
@@ -422,7 +422,7 @@ export default function CandidatePreboardingWizardPage() {
   const saveDocDetails = async (docId: string, meta: { documentNumber?: string; issueDate?: string; expiryDate?: string }) => {
     setSavingDocId(docId);
     try {
-      const res = await fetch('/api/onboarding/documents/upload', {
+      const res = await fetch('/api/onboarding/documents/upload-v2', {
         method: 'PATCH', headers: getPortalHeaders(),
         body: JSON.stringify({ documentId: docId, ...meta }),
       });

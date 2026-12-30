@@ -1,5 +1,7 @@
 // Build: task152-152fix-cachebust-2026-10-25 (fresh build cache for missing API routes)
-// Build: 3boxes-hrms-favicon-fix-2026-08-06
+// Build: e2e-cachebust-2026-12-30 — bust stale Vercel build cache that dropped
+//   src/app/api/onboarding/documents/upload/route.ts from the production bundle
+//   (candidate document upload 200s an HTML catch-all instead of the API).
 import type { NextConfig } from "next";
 import createNextIntlPlugin from 'next-intl/plugin';
 

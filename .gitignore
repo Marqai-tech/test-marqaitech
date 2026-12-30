@@ -75,3 +75,6 @@ download/
 .env
 *.log
 .zscripts/dev.pid
+
+# Local embedded-postgres data dir (dev database)
+pgdata/

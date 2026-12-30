@@ -232,6 +232,12 @@ function EditLevelModal({
   onClose: () => void;
 }) {
   const err = (k: string) => errors[`levels.${index}.${k}`];
+  /* BUG_030: edits stay in a temporary copy — the level card behind the
+   * popup must not change while the title is being typed. The copy is
+   * applied to the wizard draft only when "Save level" is clicked;
+   * Cancel, × and the overlay close without applying anything. */
+  const [edited, setEdited] = useState<ApprovalLevelDraft>(level);
+  const commit = (patch: Partial<ApprovalLevelDraft>) => setEdited((e) => ({ ...e, ...patch }));
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
       <div
@@ -253,43 +259,43 @@ function EditLevelModal({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
           <Field label="Organization / Company" required error={err('organizationId')}>
             <SelectInput
-              value={level.organizationId}
-              onChange={(v) => onChange({ organizationId: v })}
+              value={edited.organizationId}
+              onChange={(v) => commit({ organizationId: v })}
               options={[ALL_ORG, ...scope.organizations]}
               error={!!err('organizationId')}
             />
           </Field>
           <Field label="Department" required>
             <SelectInput
-              value={level.departmentScope}
-              onChange={(v) => onChange({ departmentScope: v })}
+              value={edited.departmentScope}
+              onChange={(v) => commit({ departmentScope: v })}
               options={[ALL_DEPT, ...scope.departments]}
             />
           </Field>
           <Field label="Grade" required>
             <SelectInput
-              value={level.gradeScope}
-              onChange={(v) => onChange({ gradeScope: v })}
+              value={edited.gradeScope}
+              onChange={(v) => commit({ gradeScope: v })}
               options={[ALL_GRADE, ...scope.grades]}
             />
           </Field>
           <Field label="Approver Role / Name" required error={err('approverRole')}>
             <SelectInput
-              value={level.approverRole}
-              onChange={(v) => onChange({ approverRole: v })}
+              value={edited.approverRole}
+              onChange={(v) => commit({ approverRole: v })}
               options={[{ value: '', label: 'Select Approver' }, ...scope.approvers]}
               error={!!err('approverRole')}
             />
           </Field>
           <Field label="Level behaviour" required>
             <SelectInput
-              value={level.levelBehaviour}
-              onChange={(v) => onChange({ levelBehaviour: v })}
+              value={edited.levelBehaviour}
+              onChange={(v) => commit({ levelBehaviour: v })}
               options={LEVEL_BEHAVIOURS}
             />
           </Field>
           <Field label="Title">
-            <TextInput value={level.title} onChange={(v) => onChange({ title: v })} placeholder="Level 2" />
+            <TextInput value={edited.title} onChange={(v) => commit({ title: v })} placeholder="Level 2" />
           </Field>
         </div>
 
@@ -298,7 +304,7 @@ function EditLevelModal({
           <p className="text-sm font-medium text-slate-700 mb-2">Available actions</p>
           <div className="flex flex-wrap items-center gap-4">
             {AW_LEVEL_ACTIONS.map((a) => {
-              const on = level.actions.includes(a);
+              const on = edited.actions.includes(a);
               return (
                 <label key={a} className="inline-flex items-center gap-1.5 text-sm text-slate-700 cursor-pointer">
                   <input
@@ -306,9 +312,9 @@ function EditLevelModal({
                     checked={on}
                     onChange={() => {
                       const next = on
-                        ? level.actions.filter((x) => x !== a)
-                        : [...level.actions, a];
-                      onChange({ actions: next });
+                        ? edited.actions.filter((x) => x !== a)
+                        : [...edited.actions, a];
+                      commit({ actions: next });
                     }}
                     className="w-4 h-4 rounded border-slate-300 accent-emerald-600"
                   />
@@ -317,11 +323,11 @@ function EditLevelModal({
               );
             })}
             <label className="inline-flex items-center gap-1.5 text-sm text-slate-700 cursor-pointer ml-2">
-              <Toggle checked={level.commentOnReject} onChange={() => onChange({ commentOnReject: !level.commentOnReject })} />
+              <Toggle checked={edited.commentOnReject} onChange={() => commit({ commentOnReject: !edited.commentOnReject })} />
               Comment mandatory on reject
             </label>
             <label className="inline-flex items-center gap-1.5 text-sm text-slate-700 cursor-pointer">
-              <Toggle checked={level.mandatory} onChange={() => onChange({ mandatory: !level.mandatory })} />
+              <Toggle checked={edited.mandatory} onChange={() => commit({ mandatory: !edited.mandatory })} />
               Mandatory level
             </label>
           </div>
@@ -336,9 +342,14 @@ function EditLevelModal({
           >
             Cancel
           </button>
+          {/* BUG_030: the temporary copy is applied to the wizard draft only
+           * here — clicking Save level. */}
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              onChange(edited);
+              onClose();
+            }}
             className="h-10 px-5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700"
           >
             Save level

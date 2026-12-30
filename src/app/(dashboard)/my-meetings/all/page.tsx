@@ -16,6 +16,8 @@ import MeetingDetailModal from '@/components/my-meetings/MeetingDetailModal';
 import RsvpControls from '@/components/my-meetings/RsvpControls';
 import { useMyMeetings } from '@/components/my-meetings/MyDataProvider';
 import { FacePile } from '@/components/my-meetings/ui';
+import { canJoinNow } from '@/lib/meetings/status';
+import { openMeetingLink } from '@/lib/meetings/join-link';
 
 const STATUS: (MeetingPhase | 'all')[] = ['all', 'upcoming', 'ongoing', 'completed', 'missed', 'cancelled'];
 const TYPES: (MeetingType | 'all')[] = ['all', 'online', 'in-person', 'hybrid'];
@@ -221,9 +223,18 @@ function AllMyMeetings() {
                       </span>
                     </td>
                     <td style={{ textAlign: 'right' }}>
-                      <button className="btn-details" onClick={() => setModalMeeting(m)}>
-                        Details <ChevronRight size={9} />
-                      </button>
+                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                        {/* In-app meeting room → join straight from the list
+                         * (router.push); legacy external links open a new tab. */}
+                        {m.meetingLink && canJoinNow(m, now) && (
+                          <button className="btn-join" onClick={() => openMeetingLink(m.meetingLink, router)}>
+                            ▶ Join
+                          </button>
+                        )}
+                        <button className="btn-details" onClick={() => setModalMeeting(m)}>
+                          Details <ChevronRight size={9} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

@@ -20,7 +20,7 @@
  *    View shows the read-only configuration; Delete removes the row.
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FiChevronLeft, FiChevronRight, FiCheck, FiEdit2, FiEye, FiFileText,
   FiPlus, FiSave, FiSearch, FiSliders, FiTrash2,
@@ -37,6 +37,7 @@ import {
   nextVersion,
   buildSavePayload,
   summarizeForReview,
+  reviewNameLookupsFromOptions,
   SCOPE_ALL,
   type PolicyDraft,
 } from '@/lib/attendance-policy-wizard/model';
@@ -133,6 +134,10 @@ export default function AttendancePolicyRulesPage() {
   const [visited, setVisited] = useState(0);
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
+  /* BUG_023: the Save button's disabled={saving} only takes effect after a
+   * re-render, so a fast double-click fires onSave twice. A ref is checked
+   * synchronously — the second click returns before any request is sent. */
+  const savingRef = useRef(false);
   const [loaded, setLoaded] = useState(false);
   const [scope, setScope] = useState<ScopeOptions>(EMPTY_SCOPE);
 
@@ -301,6 +306,10 @@ export default function AttendancePolicyRulesPage() {
 
   /* ── save: new immutable version, then back to the list ── */
   const onSave = async () => {
+    /* BUG_023: synchronous re-entry guard — a double-clicked Save must send
+     * exactly one request. */
+    if (savingRef.current) return;
+    savingRef.current = true;
     const v = validateAll(draft);
     if (!v.ok) {
       setShowErrors(true);
@@ -311,6 +320,7 @@ export default function AttendancePolicyRulesPage() {
         setVisited((x) => Math.max(x, firstStep));
       }
       toast.error('Fix the highlighted fields before saving');
+      savingRef.current = false;
       return;
     }
     setSaving(true);
@@ -342,6 +352,7 @@ export default function AttendancePolicyRulesPage() {
     } catch {
       toast.error('Save failed — network error');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -542,7 +553,8 @@ export default function AttendancePolicyRulesPage() {
   /* ───────────────────────── VIEW MODE ───────────────────────── */
   if (mode === 'view' && viewing) {
     const d = draftFromSaved(viewing as unknown as Record<string, unknown>);
-    const sections = summarizeForReview(d);
+    /* BUG_022: view mode shows branch/department/shift/employee names too */
+    const sections = summarizeForReview(d, reviewNameLookupsFromOptions(scope));
     return (
       <div className="space-y-4">
         <div className="flex items-center justify-between">
@@ -602,10 +614,11 @@ export default function AttendancePolicyRulesPage() {
   }
 
   /* ───────────────────────── WIZARD MODE ───────────────────────── */
-  /* BUG-007: on the grace-late step the Next button is disabled while the
-   * step is invalid, so errors would never show if gated on showErrors —
-   * show them live there so the message under each field states the reason. */
-  const errorsShown = showErrors || stepKey === 'grace-late' ? stepErrors.errors : {};
+  /* BUG_012: the Next button is disabled while a step is invalid, so errors
+   * gated on a Next click would never show — steps 2-8 display their step
+   * errors live so a disabled Next is always explained. The pristine entry
+   * step (Policy Information) keeps the show-after-attempt behaviour. */
+  const errorsShown = stepKey !== 'policy-info' || showErrors ? stepErrors.errors : {};
   return (
     <div className="space-y-6">
       {/* header + back */}

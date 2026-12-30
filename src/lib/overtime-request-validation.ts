@@ -1,5 +1,6 @@
 import { localMinutesSinceMidnight, resolveTimezone } from '@/lib/timezone-utils';
 import { todayInTimezone } from '@/lib/working-days';
+import { weekOffWorkBelowMinimum } from '@/lib/attendance-policy-resolution';
 import type { PrismaClient } from '@/generated/prisma/client';
 
 type Db = PrismaClient;
@@ -137,6 +138,36 @@ export async function validateOvertimeRequest(
   const estimatedHours = Math.round(durationHours * 100) / 100;
   if (!Number.isFinite(estimatedHours) || estimatedHours <= 0) {
     return { error: 'Enter a valid overtime duration greater than zero.', status: 422 };
+  }
+
+  /* BUG_018: week-off work counts for OT / comp-off only when the worked
+   * minutes reach the policy's "Minimum minutes to count week-off work"
+   * (Attendance Policy Rules → Weekend rules). Sub-threshold week-off work
+   * is refused instead of being counted. */
+  const policyVersion = await db.attendancePolicyVersion
+    .findFirst({
+      where: { status: 'active', ...(input.employee.companyId ? { companyId: input.employee.companyId } : {}) },
+      orderBy: { createdAt: 'desc' },
+      select: { weekendJson: true },
+    })
+    .catch(() => null);
+  if (policyVersion?.weekendJson) {
+    try {
+      const weekend = JSON.parse(policyVersion.weekendJson) as {
+        offDays?: unknown;
+        minMinutesForWeekOffWork?: unknown;
+      };
+      const workedMinutes = estimatedHours * 60;
+      const violatedMinimum = weekOffWorkBelowMinimum(dateText, workedMinutes, weekend);
+      if (violatedMinimum !== null) {
+        return {
+          error: `Week-off work is only counted from ${violatedMinimum} minutes (policy minimum) — this request covers ${Math.round(workedMinutes)} minutes.`,
+          status: 422,
+        };
+      }
+    } catch {
+      /* unparsable policy JSON → keep the legacy behaviour */
+    }
   }
 
   const date = new Date(`${dateText}T00:00:00.000Z`);

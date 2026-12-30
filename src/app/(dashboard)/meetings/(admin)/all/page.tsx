@@ -16,6 +16,7 @@ import PageBanner from '@/components/meetings/PageBanner';
 import MeetingModal from '@/components/meetings/MeetingModal';
 import { FacePile, Menu } from '@/components/meetings/ui';
 import { fmtRange, fmtDate, fmtDateShort, weekday, meetingLocation } from '@/lib/meetings/utils';
+import { openMeetingLink } from '@/lib/meetings/join-link';
 
 const STATUS: (MeetingPhase | 'all')[] = ['all', 'upcoming', 'ongoing', 'completed', 'missed', 'cancelled'];
 const TYPES: (MeetingType | 'all')[] = ['all', 'online', 'in-person', 'hybrid'];
@@ -217,7 +218,7 @@ function AllMeetings() {
                     <td style={{ textAlign: 'right' }}>
                       <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', position: 'relative' }}>
                         {m.meetingLink && canJoinNow(m, now) && (
-                          <button className="btn-join" onClick={() => setModalMeeting(m)}>
+                          <button className="btn-join" onClick={() => openMeetingLink(m.meetingLink, router)}>
                             ▶ Join
                           </button>
                         )}

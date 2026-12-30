@@ -440,13 +440,23 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "working-hours") {
     const w = d.workingHours;
-    if (intFail(w.minFullDayMinutes) || w.minFullDayMinutes < 1 || w.minFullDayMinutes > 1440) {
+    /* BUG_013: a cleared field (NaN committed by the input) is a required
+     * error; only real numbers get their range messages. */
+    if (intFail(w.minFullDayMinutes)) {
+      fail("minFullDayMinutes", "This field is required");
+    } else if (w.minFullDayMinutes < 1 || w.minFullDayMinutes > 1440) {
       fail("minFullDayMinutes", "Minimum full-day must be between 1 and 1440 minutes");
     }
-    if (intFail(w.halfDayMinutes) || w.halfDayMinutes < 1 || w.halfDayMinutes >= w.minFullDayMinutes) {
-      fail("halfDayMinutes", "Half-day threshold must be below the full-day minimum");
+    /* BUG_012: exact wording from the bug report; NaN (cleared field) is a
+     * separate "required" case handled below (BUG_013). */
+    if (intFail(w.halfDayMinutes)) {
+      fail("halfDayMinutes", "This field is required"); // BUG_013
+    } else if (w.halfDayMinutes < 1 || w.halfDayMinutes >= w.minFullDayMinutes) {
+      fail("halfDayMinutes", "Half-day threshold must be less than minimum full-day");
     }
-    if (intFail(w.policyBreakMinutes) || w.policyBreakMinutes < 0 || w.policyBreakMinutes > 240) {
+    if (intFail(w.policyBreakMinutes)) {
+      fail("policyBreakMinutes", "This field is required"); // BUG_013
+    } else if (w.policyBreakMinutes < 0 || w.policyBreakMinutes > 240) {
       fail("policyBreakMinutes", "Lunch break must be between 0 and 240 minutes");
     }
     if (w.breakType !== "Included" && w.breakType !== "Excluded") {
@@ -459,8 +469,11 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "overtime") {
     const o = d.overtime;
-    if (intFail(o.otBufferMinutes) || o.otBufferMinutes < 0 || o.otBufferMinutes > 240) {
-      fail("otBufferMinutes", "OT buffer must be between 0 and 240 minutes");
+    /* BUG_014: whole-number buffer with a required message for cleared fields */
+    if (intFail(o.otBufferMinutes)) {
+      fail("otBufferMinutes", "This field is required");
+    } else if (!Number.isInteger(o.otBufferMinutes) || o.otBufferMinutes < 0 || o.otBufferMinutes > 240) {
+      fail("otBufferMinutes", "OT buffer must be a whole number between 0 and 240 minutes");
     }
     const dailyInRange = !intFail(o.dailyThresholdMinutes) && o.dailyThresholdMinutes >= 1 && o.dailyThresholdMinutes <= 1440;
     const weeklyInRange = !intFail(o.weeklyThresholdMinutes) && o.weeklyThresholdMinutes >= 1 && o.weeklyThresholdMinutes <= 10080;
@@ -469,32 +482,47 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
       !intFail(o.dailyThresholdMinutes) && !intFail(o.weeklyThresholdMinutes) &&
       o.dailyThresholdMinutes > o.weeklyThresholdMinutes
     ) {
-      fail("dailyThresholdMinutes", "Daily OT threshold cannot exceed the weekly OT threshold (daily → weekly is rejected)");
+      /* BUG_015: exact wording from the bug report */
+      fail("dailyThresholdMinutes", "Daily OT threshold cannot be more than weekly threshold");
     } else if (!dailyInRange) {
       fail("dailyThresholdMinutes", "Daily OT threshold must be between 1 and 1440 minutes");
     }
     if (!weeklyInRange) {
       fail("weeklyThresholdMinutes", "Weekly OT threshold must be between 1 and 10080 minutes");
     }
-    if (intFail(o.multiplier) || o.multiplier < 0.5 || o.multiplier > 4) {
+    /* BUG_016: allowed values in the message; cleared fields say required */
+    if (intFail(o.multiplier)) {
+      fail("multiplier", "This field is required");
+    } else if (o.multiplier < 0.5 || o.multiplier > 4) {
       fail("multiplier", "Overtime multiplier must be between 0.5 and 4");
     }
   }
 
   if (stepKey === "weekend") {
     const w = d.weekend;
-    if (intFail(w.weekOffOtMultiplier) || w.weekOffOtMultiplier < 0.5 || w.weekOffOtMultiplier > 4) {
+    /* BUG_019: cleared fields say required; wrong numbers keep their ranges */
+    if (intFail(w.weekOffOtMultiplier)) {
+      fail("weekOffOtMultiplier", "This field is required");
+    } else if (w.weekOffOtMultiplier < 0.5 || w.weekOffOtMultiplier > 4) {
       fail("weekOffOtMultiplier", "Week-off OT multiplier must be between 0.5 and 4");
     }
-    if (intFail(w.minMinutesForWeekOffWork) || w.minMinutesForWeekOffWork < 1 || w.minMinutesForWeekOffWork > 1440) {
+    if (intFail(w.minMinutesForWeekOffWork)) {
+      fail("minMinutesForWeekOffWork", "This field is required");
+    } else if (w.minMinutesForWeekOffWork < 1 || w.minMinutesForWeekOffWork > 1440) {
       fail("minMinutesForWeekOffWork", "Minimum minutes must be between 1 and 1440");
     }
-    if (intFail(w.compOffCreditFullDay) || w.compOffCreditFullDay < 0.5 || w.compOffCreditFullDay > 2) {
+    if (intFail(w.compOffCreditFullDay)) {
+      fail("compOffCreditFullDay", "This field is required");
+    } else if (w.compOffCreditFullDay < 0.5 || w.compOffCreditFullDay > 2) {
       fail("compOffCreditFullDay", "Comp-off credit must be between 0.5 and 2");
     }
     // change 6 — free day selection: entries must be real days, any count (incl. 0)
     if (!Array.isArray(w.offDays) || w.offDays.some((day) => !WEEK_DAYS.includes(day as never))) {
       fail("offDays", "Weekly off days must be selected from the days of the week");
+    } else if (w.offDays.length >= WEEK_DAYS.length) {
+      /* BUG_017: every day off means nobody ever works — block the save
+       * with a clear message instead of allowing it silently. */
+      fail("offDays", "At least one working day is required — every day cannot be a weekly off");
     }
     if (!WEEK_DAYS.includes(w.weekStartsOn as never)) {
       fail("weekStartsOn", "Week starts on must be a day of the week"); // change 6
@@ -503,10 +531,17 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "auto-present") {
     const a = d.autoPresent;
-    if (intFail(a.minutesCreditedPerDay) || a.minutesCreditedPerDay < 1 || a.minutesCreditedPerDay > 1440) {
-      fail("minutesCreditedPerDay", "Minutes credited per day must be between 1 and 1440");
+    /* BUG_020: only 1-1440 minutes; cleared fields say required */
+    if (intFail(a.minutesCreditedPerDay)) {
+      fail("minutesCreditedPerDay", "This field is required");
+    } else if (a.minutesCreditedPerDay < 1 || a.minutesCreditedPerDay > 1440) {
+      fail("minutesCreditedPerDay", "Minutes credited per day must be between 1 and 1440 minutes");
     }
-    if (intFail(a.backfillWindowDays) || a.backfillWindowDays < 0 || a.backfillWindowDays > 365) {
+    /* BUG_021: cleared/unparseable fields say required; wrong numbers keep
+     * the range message — the message is shown live under the field. */
+    if (intFail(a.backfillWindowDays)) {
+      fail("backfillWindowDays", "This field is required");
+    } else if (a.backfillWindowDays < 0 || a.backfillWindowDays > 365) {
       fail("backfillWindowDays", "Back-fill window must be between 0 and 365 days");
     }
     if (!TIME_RE.test(a.generationTime)) fail("generationTime", "Generation time must be HH:MM");
@@ -621,21 +656,88 @@ export function buildSavePayload(d: PolicyDraft): PolicySavePayload {
   };
 }
 
+/* ─── BUG_023: server-side duplicate-save detection ───
+ * A double-clicked Save fires the same payload twice. The POST route bumps
+ * the version when it is already taken, which silently created a second
+ * (v2) version. When the requested (policyCode, version) row already exists
+ * AND the content is identical, the route must return that row instead of
+ * creating another one. The comparison mirrors exactly how the route
+ * serializes the payload columns. */
+export interface PolicyVersionRowLike {
+  name: unknown;
+  policyStatus: unknown;
+  scopeJson: unknown;
+  graceLateJson: unknown;
+  workingHoursJson: unknown;
+  overtimeJson: unknown;
+  weekendJson: unknown;
+  autoPresentJson: unknown;
+}
+
+export function policyContentMatchesRow(
+  payload: Record<string, unknown>,
+  row: PolicyVersionRowLike,
+): boolean {
+  const graceLate = (payload.graceLate ?? {}) as Record<string, unknown>;
+  const early = (payload.early ?? {}) as Record<string, unknown>;
+  return (
+    String(row.name ?? "") === String(payload.name ?? "").trim() &&
+    String(row.policyStatus ?? "Active") === String(payload.policyStatus ?? "Active") &&
+    String(row.scopeJson ?? "") === JSON.stringify(payload.scope ?? {}) &&
+    String(row.graceLateJson ?? "") === JSON.stringify({ ...graceLate, early }) &&
+    String(row.workingHoursJson ?? "") === JSON.stringify(payload.workingHours ?? {}) &&
+    String(row.overtimeJson ?? "") === JSON.stringify(payload.overtime ?? {}) &&
+    String(row.weekendJson ?? "") === JSON.stringify(payload.weekend ?? {}) &&
+    String(row.autoPresentJson ?? "") === JSON.stringify(payload.autoPresent ?? {})
+  );
+}
+
 /* ─── review summary (step 8 — change 8: reflects every revision) ─── */
 
 export interface ReviewRow { label: string; value: string }
 export interface ReviewSection { title: string; fields: ReviewRow[] }
 
+/* BUG_022: the draft scope stores branch/department/shift/employee IDs
+ * (cuid codes). The Review step must display the human names, so the page
+ * passes name lookups built from the same option lists the pickers use. */
+export interface ReviewNameLookups {
+  branchNames?: Record<string, string>;
+  departmentNames?: Record<string, string>;
+  shiftNames?: Record<string, string>;
+  employeeNames?: Record<string, string>;
+}
+
+/** id → display name; unknown/missing ids fall back to the raw value. */
+const lookupName = (names: Record<string, string> | undefined, id: string): string =>
+  (id && names && names[id]) || id;
+
+/** Build ReviewNameLookups from picker option lists (wildcards excluded). */
+export function reviewNameLookupsFromOptions(options: {
+  locations?: { value: string; label: string }[];
+  departments?: { value: string; label: string }[];
+  shifts?: { value: string; label: string }[];
+  employees?: { value: string; label: string }[];
+}): ReviewNameLookups {
+  const map = (list?: { value: string; label: string }[]): Record<string, string> =>
+    Object.fromEntries((list ?? []).filter((o) => o.value).map((o) => [o.value, o.label]));
+  return {
+    branchNames: map(options.locations),
+    departmentNames: map(options.departments),
+    shiftNames: map(options.shifts),
+    employeeNames: map(options.employees),
+  };
+}
+
 const onOff = (b: boolean): string => (b ? "On" : "Off");
 
-export function summarizeForReview(d: PolicyDraft): ReviewSection[] {
-  const scopeAll = (v: string, allLabel: string): string =>
-    isScopeWildcard(v) ? allLabel : v;
-  const scopeRow = (v: string, required: boolean, allLabel: string): string => {
+export function summarizeForReview(d: PolicyDraft, lookups: ReviewNameLookups = {}): ReviewSection[] {
+  const scopeAll = (v: string, allLabel: string, names?: Record<string, string>): string =>
+    isScopeWildcard(v) ? allLabel : lookupName(names, v);
+  const scopeRow = (v: string, required: boolean, allLabel: string, names?: Record<string, string>): string => {
     /* BUG-005: a required-toggle-OFF dimension is disabled — its stored value
      * is never applied, so the Review shows the All label for it. */
     if (isScopeWildcard(v) || !required) return allLabel;
-    return v + " (applied in rule validation)";
+    return lookupName(names, v) + " (applied in rule validation)";
   };
   return [
     {
@@ -654,12 +756,12 @@ export function summarizeForReview(d: PolicyDraft): ReviewSection[] {
     {
       title: "Policy applicability",
       fields: [
-        { label: "Branch/Location", value: scopeRow(d.scope.locationId, d.scope.branchRequired, "All branches") },
+        { label: "Branch/Location", value: scopeRow(d.scope.locationId, d.scope.branchRequired, "All branches", lookups.branchNames) },
         { label: "Employment type", value: scopeAll(d.scope.employmentType, "All types") },
-        { label: "Department", value: scopeRow(d.scope.departmentId, d.scope.departmentRequired, "All departments") },
+        { label: "Department", value: scopeRow(d.scope.departmentId, d.scope.departmentRequired, "All departments", lookups.departmentNames) },
         { label: "Grade", value: scopeRow(d.scope.gradeCategory, d.scope.gradeRequired, "All grades") },
-        { label: "Shift", value: scopeAll(d.scope.shiftId, "All shifts") },
-        { label: "Employee exception", value: scopeAll(d.scope.employeeExceptionId, "None — apply to the scope above") },
+        { label: "Shift", value: scopeAll(d.scope.shiftId, "All shifts", lookups.shiftNames) },
+        { label: "Employee exception", value: scopeAll(d.scope.employeeExceptionId, "None — apply to the scope above", lookups.employeeNames) },
       ],
     },
     {

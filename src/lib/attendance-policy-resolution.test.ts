@@ -19,6 +19,9 @@ import {
   resolveAttendancePolicyVersions,
   parsePolicyVersionRow,
   resolveAttendanceRulesForEmployee,
+  dayNameOfDate,
+  isWeeklyOffDay,
+  weekOffWorkBelowMinimum,
   type EmployeeScopeContext,
   type AttendancePolicyVersionRow,
 } from "./attendance-policy-resolution.ts";
@@ -366,4 +369,40 @@ test("scope.companyId narrows a policy to that company's employees only", () => 
   assert.ok(!scopeMatchesEmployee(SCOPE({ companyId: "c_2" }), EMP({ companyId: "c_1" })));
   assert.ok(scopeMatchesEmployee(SCOPE(), EMP({ companyId: "c_2" })), "wildcard company matches any company");
   assert.ok(scopeMatchesEmployee(SCOPE({ companyId: "" }), EMP({ companyId: "c_1" })), "legacy empty company behaves as wildcard");
+});
+
+/* ─── BUG_018: week-off work minimum (policy Weekend rules) ─── */
+test("BUG_018: dayNameOfDate / isWeeklyOffDay map calendar dates onto the policy off days", () => {
+  assert.equal(dayNameOfDate("2026-12-27"), "Sunday");
+  assert.equal(dayNameOfDate("2026-12-29"), "Tuesday");
+  assert.equal(dayNameOfDate("not-a-date"), null);
+  const weekend = { offDays: ["Saturday", "Sunday"] };
+  assert.equal(isWeeklyOffDay("2026-12-26", weekend), true, "2026-12-26 is a Saturday");
+  assert.equal(isWeeklyOffDay("2026-12-27", weekend), true, "2026-12-27 is a Sunday");
+  assert.equal(isWeeklyOffDay("2026-12-29", weekend), false, "Tuesday is a working day");
+  // rotational off days follow the free day selection, not the calendar weekend
+  const rotational = { offDays: ["Wednesday"] };
+  assert.equal(isWeeklyOffDay("2026-12-30", rotational), true, "2026-12-30 is a Wednesday");
+  assert.equal(isWeeklyOffDay("2026-12-27", rotational), false, "Sunday is a working day here");
+  // legacy rows without offDays keep the Sat/Sun convention
+  assert.equal(isWeeklyOffDay("2026-12-26", {}), true);
+  assert.equal(isWeeklyOffDay("2026-12-26", undefined), true);
+  assert.equal(isWeeklyOffDay("2026-12-29", {}), false);
+});
+
+test("BUG_018: week-off work below minMinutesForWeekOffWork is not counted", () => {
+  const weekend = { offDays: ["Saturday", "Sunday"], minMinutesForWeekOffWork: 240 };
+  // 120 minutes on a week-off day is below the 240 minimum → not counted
+  assert.equal(weekOffWorkBelowMinimum("2026-12-26", 120, weekend), 240);
+  // exactly the minimum counts ("240 or more")
+  assert.equal(weekOffWorkBelowMinimum("2026-12-26", 240, weekend), null);
+  assert.equal(weekOffWorkBelowMinimum("2026-12-26", 300, weekend), null);
+  // a working day is never gated
+  assert.equal(weekOffWorkBelowMinimum("2026-12-29", 10, weekend), null);
+  // no minimum configured → everything counts
+  assert.equal(weekOffWorkBelowMinimum("2026-12-26", 60, { offDays: ["Saturday"] }), null);
+  // legacy weekend shape (no offDays) still applies the minimum on Sat/Sun
+  assert.equal(weekOffWorkBelowMinimum("2026-12-27", 60, { minMinutesForWeekOffWork: 240 }), 240);
+  // no policy at all → nothing is gated
+  assert.equal(weekOffWorkBelowMinimum("2026-12-26", 60, undefined), null);
 });

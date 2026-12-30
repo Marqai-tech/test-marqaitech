@@ -37,6 +37,8 @@ import {
   summarizeForReview,
   draftFromSaved,
   SCOPE_ALL,
+  reviewNameLookupsFromOptions,
+  policyContentMatchesRow,
   isScopeWildcard,
 } from "./model.ts";
 
@@ -95,6 +97,33 @@ test("policy status: the chosen status survives draft → payload → saved row 
     assert.equal(payload.policyStatus, status, `${status} must be sent to the save payload`);
     const reloaded = draftFromSaved({ ...payload, scope: payload.scope });
     assert.equal(reloaded.policyStatus, status, `${status} must round-trip from a saved row`);
+  }
+});
+
+/* ─── BUG_011 (confirm row): special approval outcome ─── */
+test("BUG_011: special approval outcome options are listed and the choice round-trips", () => {
+  assert.deepEqual(OPTION_SETS.specialApprovalOutcome, [
+    "Cover all late marks as full day",
+    "Leave as late marks",
+  ]);
+  for (const option of OPTION_SETS.specialApprovalOutcome) {
+    const d = createDefaultPolicyDraft();
+    d.name = "P";
+    d.effectiveFrom = "2026-12-01";
+    d.document = { name: "policy.pdf", size: 1024 };
+    d.graceLate.specialApprovalOutcome = option;
+    const payload = buildSavePayload(d);
+    assert.equal(
+      payload.graceLate.specialApprovalOutcome,
+      option,
+      `${option} must be sent to the save payload (kept)`,
+    );
+    const reloaded = draftFromSaved({ ...payload, scope: payload.scope });
+    assert.equal(
+      reloaded.graceLate.specialApprovalOutcome,
+      option,
+      `${option} must round-trip from a saved row (saved)`,
+    );
   }
 });
 
@@ -488,6 +517,81 @@ test("step 4 validation: half-day below full-day; LOP weight 0-1", () => {
   assert.ok(validateStep("working-hours", d).errors.lopWeightHalfDay);
 });
 
+/* ─── BUG_012: half-day above full-day shows the exact message ─── */
+test("BUG_012: full-day 480 + half-day 500 is blocked with the exact message", () => {
+  const d = createDefaultPolicyDraft();
+  d.workingHours.minFullDayMinutes = 480;
+  d.workingHours.halfDayMinutes = 500;
+  const r = validateStep("working-hours", d);
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.errors.halfDayMinutes,
+    "Half-day threshold must be less than minimum full-day",
+  );
+});
+
+/* ─── BUG_013: cleared Step-4 fields say "This field is required" ─── */
+test("BUG_013: a cleared Step-4 number field reports 'This field is required'", () => {
+  const d = createDefaultPolicyDraft();
+  for (const field of ["minFullDayMinutes", "halfDayMinutes", "policyBreakMinutes"]) {
+    const fresh = createDefaultPolicyDraft();
+    fresh.workingHours[field as keyof typeof fresh.workingHours] = Number.NaN as never;
+    const r = validateStep("working-hours", fresh);
+    assert.equal(
+      r.errors[field],
+      "This field is required",
+      `${field} cleared (NaN committed) must say 'This field is required'`,
+    );
+  }
+  // the draft itself stays untouched
+  assert.equal(Number.isNaN(d.workingHours.minFullDayMinutes), false);
+});
+
+/* ─── BUG_014: OT buffer — clear message for every wrong value ─── */
+test("BUG_014: OT buffer rejects -1 / 2.5 / empty with clear messages", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [-1, 2.5, 9999]) {
+    d.overtime.otBufferMinutes = bad;
+    assert.match(
+      validateStep("overtime", d).errors.otBufferMinutes ?? "",
+      /whole number between 0 and 240 minutes/,
+      `OT buffer ${bad} must be rejected with the whole-number message`,
+    );
+  }
+  d.overtime.otBufferMinutes = Number.NaN; // cleared field
+  assert.equal(validateStep("overtime", d).errors.otBufferMinutes, "This field is required");
+  d.overtime.otBufferMinutes = 60;
+  assert.equal(validateStep("overtime", d).errors.otBufferMinutes, undefined);
+});
+
+/* ─── BUG_015: daily > weekly OT threshold — exact message ─── */
+test("BUG_015: daily 3000 / weekly 2880 shows the exact message", () => {
+  const d = createDefaultPolicyDraft();
+  d.overtime.dailyThresholdMinutes = 3000;
+  d.overtime.weeklyThresholdMinutes = 2880;
+  assert.equal(
+    validateStep("overtime", d).errors.dailyThresholdMinutes,
+    "Daily OT threshold cannot be more than weekly threshold",
+  );
+});
+
+/* ─── BUG_016: overtime multiplier — message with allowed values ─── */
+test("BUG_016: overtime multiplier wrong values get messages, cleared says required", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [0, -1, 5]) {
+    d.overtime.multiplier = bad;
+    assert.match(
+      validateStep("overtime", d).errors.multiplier ?? "",
+      /must be between 0\.5 and 4/,
+      `multiplier ${bad} must show the allowed values`,
+    );
+  }
+  d.overtime.multiplier = Number.NaN; // empty / abc
+  assert.equal(validateStep("overtime", d).errors.multiplier, "This field is required");
+  d.overtime.multiplier = 2;
+  assert.equal(validateStep("overtime", d).errors.multiplier, undefined);
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();
@@ -564,10 +668,71 @@ test("step 6 validation: offDays entries must be real day names; empty (all work
   assert.equal(validateStep("weekend", d).ok, true);
 });
 
+/* ─── BUG_017: every day cannot be a weekly off ─── */
+test("BUG_017: all seven days as weekly off is blocked with a clear message", () => {
+  const d = createDefaultPolicyDraft();
+  d.weekend.offDays = [...WEEK_DAYS];
+  const r = validateStep("weekend", d);
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.errors.offDays,
+    "At least one working day is required — every day cannot be a weekly off",
+  );
+
+  // one working day left is fine
+  d.weekend.offDays = WEEK_DAYS.slice(0, 6);
+  assert.equal(validateStep("weekend", d).ok, true);
+
+  // and the block also guards Save / the server (validateAll path)
+  d.weekend.offDays = [...WEEK_DAYS];
+  d.name = "P";
+  d.effectiveFrom = "2026-12-01";
+  d.document = { name: "policy.pdf", size: 1024 };
+  assert.ok(validateAll(d).errors["weekend.offDays"]);
+});
+
 test("step 6 validation: weekStartsOn must be a real day", () => {
   const d = createDefaultPolicyDraft();
   (d.weekend as unknown as { weekStartsOn: string }).weekStartsOn = "Someday";
   assert.ok(validateStep("weekend", d).errors.weekStartsOn);
+});
+
+/* ─── BUG_019: wrong Step-6 numbers get messages; cleared says required ─── */
+test("BUG_019: Step-6 number fields — required on empty, range on wrong values", () => {
+  const d = createDefaultPolicyDraft();
+  for (const field of ["weekOffOtMultiplier", "minMinutesForWeekOffWork", "compOffCreditFullDay"] as const) {
+    const fresh = createDefaultPolicyDraft();
+    fresh.weekend[field] = Number.NaN; // cleared field
+    assert.equal(
+      validateStep("weekend", fresh).errors[field],
+      "This field is required",
+      `${field} cleared must say 'This field is required'`,
+    );
+  }
+  d.weekend.weekOffOtMultiplier = -1;
+  assert.match(validateStep("weekend", d).errors.weekOffOtMultiplier ?? "", /must be between 0\.5 and 4/);
+  d.weekend.weekOffOtMultiplier = 2;
+  d.weekend.minMinutesForWeekOffWork = 0;
+  assert.match(validateStep("weekend", d).errors.minMinutesForWeekOffWork ?? "", /must be between 1 and 1440/);
+});
+
+/* ─── BUG_020: minutes credited per day — only 1 to 1440 minutes ─── */
+test("BUG_020: minutes credited per day accepts 1-1440 only, with messages", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [0, -1, 2000]) {
+    d.autoPresent.minutesCreditedPerDay = bad;
+    assert.match(
+      validateStep("auto-present", d).errors.minutesCreditedPerDay ?? "",
+      /must be between 1 and 1440 minutes/,
+      `minutes credited ${bad} must be rejected with the range message`,
+    );
+  }
+  d.autoPresent.minutesCreditedPerDay = Number.NaN; // abc / empty
+  assert.equal(validateStep("auto-present", d).errors.minutesCreditedPerDay, "This field is required");
+  for (const good of [1, 480, 1440]) {
+    d.autoPresent.minutesCreditedPerDay = good;
+    assert.equal(validateStep("auto-present", d).errors.minutesCreditedPerDay, undefined);
+  }
 });
 
 /* ─── change 7: Auto-Present (unchanged model) ─── */
@@ -589,6 +754,121 @@ test("step 7 defaults and validation unchanged", () => {
   d.autoPresent.generationTime = "23:30";
   d.autoPresent.backfillWindowDays = 400;
   assert.ok(validateStep("auto-present", d).errors.backfillWindowDays);
+});
+
+/* ─── BUG_021: back-fill window — clear message for -1 / abc / empty ─── */
+test("BUG_021: back-fill window rejects -1/abc/empty with clear messages", () => {
+  const d = createDefaultPolicyDraft();
+  d.autoPresent.backfillWindowDays = -1;
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "Back-fill window must be between 0 and 365 days",
+    "-1 is rejected with the range message",
+  );
+  d.autoPresent.backfillWindowDays = Number.NaN; // abc / cleared
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "This field is required",
+    "cleared or unparseable input says 'This field is required'",
+  );
+  for (const good of [0, 30, 365]) {
+    d.autoPresent.backfillWindowDays = good;
+    assert.equal(validateStep("auto-present", d).errors.backfillWindowDays, undefined);
+  }
+  d.autoPresent.backfillWindowDays = 366;
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "Back-fill window must be between 0 and 365 days",
+  );
+  /* server-side path: validateAll covers the same rule */
+  d.autoPresent.backfillWindowDays = -1;
+  assert.match(validateAll(d).errors["auto-present.backfillWindowDays"] ?? "", /between 0 and 365/);
+});
+
+/* ─── BUG_022: Review shows branch/department/shift/employee names, not IDs ─── */
+test("BUG_022: review resolves scope IDs to names via lookups", () => {
+  const d = createDefaultPolicyDraft();
+  d.scope.branchRequired = true;
+  d.scope.departmentRequired = true;
+  d.scope.locationId = "cmwvrowy200052cu86yruhlni";
+  d.scope.departmentId = "cmwx0aaa00006zu86yruhlni2";
+  d.scope.shiftId = "cmwy1bbb00007zu86yruhlni3";
+  d.scope.employeeExceptionId = "cmwz2ccc00008zu86yruhlni4";
+
+  const lookups = reviewNameLookupsFromOptions({
+    locations: [
+      { value: SCOPE_ALL, label: "All locations" },
+      { value: "cmwvrowy200052cu86yruhlni", label: "Hyderabad — HITEC City" },
+    ],
+    departments: [
+      { value: SCOPE_ALL, label: "All departments" },
+      { value: "cmwx0aaa00006zu86yruhlni2", label: "Engineering" },
+    ],
+    shifts: [
+      { value: SCOPE_ALL, label: "All shifts" },
+      { value: "cmwy1bbb00007zu86yruhlni3", label: "General (09:30-18:30)" },
+    ],
+    employees: [
+      { value: "", label: "None — apply to the scope above" },
+      { value: "cmwz2ccc00008zu86yruhlni4", label: "Aarav Sharma — EMP001" },
+    ],
+  });
+
+  const sections = summarizeForReview(d, lookups);
+  const applicability = sections.find((s) => s.title === "Policy applicability");
+  const row = (label: string) => applicability?.fields.find((f) => f.label === label)?.value;
+  assert.equal(row("Branch/Location"), "Hyderabad — HITEC City (applied in rule validation)");
+  assert.equal(row("Department"), "Engineering (applied in rule validation)");
+  assert.equal(row("Shift"), "General (09:30-18:30)");
+  assert.equal(row("Employee exception"), "Aarav Sharma — EMP001");
+
+  /* without lookups the raw id survives (option lists failed to load) */
+  const raw = summarizeForReview(d);
+  const rawRow = (label: string) =>
+    raw.find((s) => s.title === "Policy applicability")?.fields.find((f) => f.label === label)?.value;
+  assert.equal(rawRow("Branch/Location"), "cmwvrowy200052cu86yruhlni (applied in rule validation)");
+
+  /* wildcard selections keep their All/None labels */
+  const d2 = createDefaultPolicyDraft();
+  const wild = summarizeForReview(d2, lookups);
+  const wildRow = (label: string) =>
+    wild.find((s) => s.title === "Policy applicability")?.fields.find((f) => f.label === label)?.value;
+  assert.equal(wildRow("Branch/Location"), "All branches");
+  assert.equal(wildRow("Employee exception"), "None — apply to the scope above");
+});
+
+/* ─── BUG_023: double-clicked Save must not create a second version ─── */
+test("BUG_023: identical save payload matches the stored row — duplicate detectable server-side", () => {
+  const draft = createDefaultPolicyDraft();
+  draft.name = "Hyderabad Policy";
+  const payload = JSON.parse(JSON.stringify(buildSavePayload(draft))) as Record<string, unknown>;
+
+  /* the row exactly as the POST route serializes it */
+  const row = {
+    name: String(payload.name ?? "").trim(),
+    policyStatus: "Active",
+    scopeJson: JSON.stringify(payload.scope ?? {}),
+    graceLateJson: JSON.stringify({ ...(payload.graceLate as object), early: payload.early ?? {} }),
+    workingHoursJson: JSON.stringify(payload.workingHours ?? {}),
+    overtimeJson: JSON.stringify(payload.overtime ?? {}),
+    weekendJson: JSON.stringify(payload.weekend ?? {}),
+    autoPresentJson: JSON.stringify(payload.autoPresent ?? {}),
+  };
+  assert.equal(policyContentMatchesRow(payload, row), true, "double-clicked identical payload is recognized");
+
+  const edited = { ...payload, name: "Hyderabad Policy (edited)" };
+  assert.equal(policyContentMatchesRow(edited, row), false, "edited payload is not a duplicate");
+
+  const reScope = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+  (reScope.scope as Record<string, unknown>).locationId = "other-branch";
+  assert.equal(policyContentMatchesRow(reScope, row), false, "changed scope is not a duplicate");
+
+  /* round-trip: a save built from an edited draft never matches the old row */
+  const draft2 = createDefaultPolicyDraft();
+  draft2.name = "Hyderabad Policy";
+  draft2.graceLate.gracePeriodMinutes = draft.graceLate.gracePeriodMinutes + 5;
+  const payload2 = JSON.parse(JSON.stringify(buildSavePayload(draft2))) as Record<string, unknown>;
+  assert.equal(policyContentMatchesRow(payload2, row), false, "changed grace period is not a duplicate");
 });
 
 /* ─── whole-draft validation drives the glowing Next button ─── */

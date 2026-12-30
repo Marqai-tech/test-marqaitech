@@ -40,6 +40,9 @@ export default function RegularizationReleasePanel() {
 
   const [state, setState] = useState<WindowState | null>(null);
   const [loading, setLoading] = useState(true);
+  /* BUG_024: a failed load must be visible — an inline error in the status
+   * box, not an eternal "Loading window state…" spinner. */
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'release' | 'close' | null>(null);
   const [cutoffDay, setCutoffDay] = useState<string>('');
   const [note, setNote] = useState<string>('');
@@ -59,8 +62,11 @@ export default function RegularizationReleasePanel() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to load the regularization window');
       applyWindowState(d as WindowState);
+      setError(null);
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to load the regularization window');
+      const message = e instanceof Error ? e.message : 'Failed to load the regularization window';
+      setError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
@@ -68,14 +74,14 @@ export default function RegularizationReleasePanel() {
 
   useEffect(() => {
     if (!canManage) return;
-    let alive = true;
-    // Mount fetch (async callbacks only — no synchronous setState in effect)
-    fetch('/api/attendance/regularization-release', { headers: getAuthHeaders() })
-      .then(r => r.json())
-      .then(d => { if (alive && d && typeof d.open === 'boolean') applyWindowState(d as WindowState); })
-      .catch(() => { /* window state is optional */ });
-    return () => { alive = false; };
-  }, [canManage, applyWindowState]);
+    /* BUG_024: the initial fetch must run through load() so the `loading`
+     * flag ALWAYS settles. The previous bespoke mount fetch applied the
+     * window state but never cleared `loading` — the box was stuck on
+     * "Loading window state…" until Refresh was clicked, and a failed load
+     * was swallowed silently. load() clears the flag in a finally block and
+     * surfaces load errors inline. */
+    void load();
+  }, [canManage, load]);
 
   const act = async (action: 'release' | 'close') => {
     if (action === 'release' && !confirm('Release the regularization window for ALL employees? Every active employee will receive an email + in-app notification inviting them to apply before the payroll cut-off.')) return;
@@ -98,7 +104,20 @@ export default function RegularizationReleasePanel() {
       } else {
         toast.success('Regularization window closed');
       }
-      setState((prev) => ({ ...(d as WindowState), payrollCutoffDayDefault: d.payrollCutoffDayDefault ?? prev?.payrollCutoffDayDefault ?? null }));
+      if (action === 'close') {
+        /* BUG_026: after closing, re-read the persisted window state from the
+         * server so the status box definitively shows CLOSED — the old
+         * window's dates never linger as active state. */
+        await load();
+      } else {
+        /* BUG_027: a successful release updates the status box immediately —
+         * no page reload. The full window state (open + cut-off date +
+         * days-left + release info, and the control prefill) is applied
+         * through the same applier the loader uses, and a stale load error
+         * is cleared. */
+        applyWindowState(d as WindowState);
+        setError(null);
+      }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Action failed');
     } finally {
@@ -133,6 +152,11 @@ export default function RegularizationReleasePanel() {
           <div className="mt-3 rounded-xl border border-thb-border p-3.5 bg-slate-50/60">
             {loading ? (
               <p className="text-sm text-slate-500">Loading window state…</p>
+            ) : error ? (
+              <p className="text-sm text-red-600 inline-flex items-start gap-2">
+                <FiAlertCircle className="w-4 h-4 text-red-500 mt-0.5 flex-shrink-0" />
+                {error} — use Refresh to try again.
+              </p>
             ) : !state || state.legacy ? (
               <p className="text-sm text-slate-600 inline-flex items-start gap-2">
                 <FiAlertCircle className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" />

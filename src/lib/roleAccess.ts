@@ -588,10 +588,23 @@ export function isSelfServiceRole(role?: string | null): boolean {
 }
 
 /** Paths employee / finance / IT self-service users may open. */
-export function isSelfServicePathAllowed(pathname: string, search = ''): boolean {
+export function isSelfServicePathAllowed(pathname: string, search = '', role?: string | null): boolean {
   const path = (pathname.replace(/\/+$/, '') || '/').split('?')[0];
   const query = search.startsWith('?') ? search.slice(1) : search;
   const viewSelf = new URLSearchParams(query).get('view') === 'self';
+
+  // QA BUG-001 (2026-12-30): role 'finance' is a self-service role BY DESIGN,
+  // yet the requisition approval chain assigns the Finance (budget) tier to
+  // finance users and /requisitions already scopes them to the dedicated
+  // "💰 Budget approvals" list with Approve/Return actions (BUG-REC-008). The
+  // layout guard used to bounce them to /my-profile before the list rendered,
+  // so the budget approval could never be actioned from the UI. Allow the
+  // requisitions screens for finance roles — the page and the
+  // /api/requisitions routes enforce the finance-only scoping server-side.
+  const r = (role || '').toLowerCase();
+  if ((r === 'finance' || r === 'finance_admin') && (path === '/requisitions' || path.startsWith('/requisitions/'))) {
+    return true;
+  }
 
   if (path === '/employees' && viewSelf) return true;
   if (path === '/employees/dashboard') return true;
@@ -703,6 +716,12 @@ export function isSelfServicePathAllowed(pathname: string, search = ''): boolean
     '/meetings/rooms',
     '/meetings/minutes',
     '/meetings/actions',
+    // Scheduled-meeting JOIN screen (/meetings/join/mtgm-<meetingId> — the
+    // value stored on Meeting.meetingLink). Invited employees (self-service
+    // roles) open it from My Meetings / invitation emails; the page carries
+    // no admin UI and the backend re-authorizes organizer/participant/
+    // meetings-admin on every join.
+    '/meetings/join',
     '/email',
     '/todo',
     '/notes',

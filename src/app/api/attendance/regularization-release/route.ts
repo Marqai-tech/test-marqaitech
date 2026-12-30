@@ -134,6 +134,32 @@ export async function POST(request: Request) {
 
     after(async () => {
       const { dispatchNotification } = await import('@/lib/notification-center');
+      /* BUG_025: resolveTemplate prefers the DB-seeded notificationTemplate
+       * row over the code catalog, and ensureTemplatesSeeded only creates
+       * MISSING rows — databases that already seeded this event keep the
+       * old body forever (with the note buried at the end where every
+       * truncated notification view cuts it off). Re-seed the GLOBAL row
+       * from the catalog before dispatching so existing tenants send the
+       * reordered body. Tenant-level admin overrides are untouched — they
+       * still win in resolveTemplate. */
+      try {
+        const { NOTIFICATION_MODULES } = await import('@/lib/notification-events');
+        const ev = NOTIFICATION_MODULES
+          .find((m) => m.module === 'attendance')
+          ?.events.find((e) => e.eventKey === 'attendance.regularization_released');
+        if (ev) {
+          await db.notificationTemplate.updateMany({
+            where: { tenantId: null, module: 'attendance', eventKey: ev.eventKey },
+            data: {
+              subject: ev.subject,
+              bodyEmail: ev.body,
+              bodyInApp: ev.body,
+              bodySms: ev.sms,
+              bodySlack: ev.slack,
+            },
+          });
+        }
+      } catch { /* best-effort sync — dispatch still uses the stored template */ }
       let sent = 0;
       let failed = 0;
       const CONCURRENCY = 6;

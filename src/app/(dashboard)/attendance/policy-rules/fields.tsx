@@ -154,7 +154,10 @@ export function NumberInput({
   const handle = (s: string) => {
     setText(s);
     const n = parse(s);
-    if (n !== null && Number.isFinite(n)) onCommit(n);
+    /* BUG_013: an emptied or unparseable field must reach the draft so the
+     * model can flag it — commit NaN; validation shows "This field is
+     * required" and the value display stays blank (never "NaN"). */
+    onCommit(n !== null && Number.isFinite(n) ? n : Number.NaN);
   };
   const normalize = () => {
     const n = parse(text);

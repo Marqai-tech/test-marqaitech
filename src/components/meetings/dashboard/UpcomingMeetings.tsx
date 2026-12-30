@@ -10,6 +10,7 @@ import type { Meeting } from '@/lib/meetings/types';
 import { getUpcomingByPhase } from '@/lib/meetings/status';
 import { fmtRange, fmtDateShort, weekday, meetingLocation } from '@/lib/meetings/utils';
 import { FacePile, Menu } from '../ui';
+import { openMeetingLink } from '@/lib/meetings/join-link';
 
 export default function UpcomingMeetings({ onOpenMeeting }: { onOpenMeeting: (m: Meeting) => void }) {
   const { db, actions, now } = useApp();
@@ -54,15 +55,14 @@ export default function UpcomingMeetings({ onOpenMeeting }: { onOpenMeeting: (m:
               </div>
             </div>
             <FacePile ids={m.participantIds} employees={db.employees} />
-            {/* Reference behaviour: any meeting with a link shows the green
-             * Join button (no time-window gating) and joins the call directly
-             * in a new tab. */}
+            {/* Internal in-app meeting links join directly inside the app
+             * (router.push); legacy external links keep the new-tab behavior. */}
             {m.meetingLink ? (
               <button
                 className="btn-join"
                 onClick={(e) => {
                   e.stopPropagation();
-                  window.open(m.meetingLink, '_blank', 'noopener,noreferrer');
+                  openMeetingLink(m.meetingLink, router);
                 }}
               >
                 ▶ Join
