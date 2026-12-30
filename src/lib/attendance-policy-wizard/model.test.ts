@@ -754,6 +754,35 @@ test("step 7 defaults and validation unchanged", () => {
   assert.ok(validateStep("auto-present", d).errors.backfillWindowDays);
 });
 
+/* ─── BUG_021: back-fill window — clear message for -1 / abc / empty ─── */
+test("BUG_021: back-fill window rejects -1/abc/empty with clear messages", () => {
+  const d = createDefaultPolicyDraft();
+  d.autoPresent.backfillWindowDays = -1;
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "Back-fill window must be between 0 and 365 days",
+    "-1 is rejected with the range message",
+  );
+  d.autoPresent.backfillWindowDays = Number.NaN; // abc / cleared
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "This field is required",
+    "cleared or unparseable input says 'This field is required'",
+  );
+  for (const good of [0, 30, 365]) {
+    d.autoPresent.backfillWindowDays = good;
+    assert.equal(validateStep("auto-present", d).errors.backfillWindowDays, undefined);
+  }
+  d.autoPresent.backfillWindowDays = 366;
+  assert.equal(
+    validateStep("auto-present", d).errors.backfillWindowDays,
+    "Back-fill window must be between 0 and 365 days",
+  );
+  /* server-side path: validateAll covers the same rule */
+  d.autoPresent.backfillWindowDays = -1;
+  assert.match(validateAll(d).errors["auto-present.backfillWindowDays"] ?? "", /between 0 and 365/);
+});
+
 /* ─── whole-draft validation drives the glowing Next button ─── */
 test("default draft fails validation on exactly the new mandatory fields", () => {
   const d = createDefaultPolicyDraft();

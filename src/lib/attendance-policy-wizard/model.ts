@@ -537,7 +537,11 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     } else if (a.minutesCreditedPerDay < 1 || a.minutesCreditedPerDay > 1440) {
       fail("minutesCreditedPerDay", "Minutes credited per day must be between 1 and 1440 minutes");
     }
-    if (intFail(a.backfillWindowDays) || a.backfillWindowDays < 0 || a.backfillWindowDays > 365) {
+    /* BUG_021: cleared/unparseable fields say required; wrong numbers keep
+     * the range message — the message is shown live under the field. */
+    if (intFail(a.backfillWindowDays)) {
+      fail("backfillWindowDays", "This field is required");
+    } else if (a.backfillWindowDays < 0 || a.backfillWindowDays > 365) {
       fail("backfillWindowDays", "Back-fill window must be between 0 and 365 days");
     }
     if (!TIME_RE.test(a.generationTime)) fail("generationTime", "Generation time must be HH:MM");
