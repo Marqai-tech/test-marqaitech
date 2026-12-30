@@ -10,7 +10,7 @@
  *  GET  /api/candidate-portal/onboarding          — wizard state + documents
  *  PUT  /api/candidate-portal/onboarding          — save one section (save & resume)
  *  POST /api/candidate-portal/onboarding/submit   — Review & Declaration → Submit to HR
- *  POST /api/onboarding/documents/upload          — document upload / re-upload
+ *  POST /api/onboarding/documents/upload-v2      — document upload / re-upload
  */
 
 import { useEffect, useState, useCallback, useMemo } from 'react';
@@ -401,6 +401,11 @@ export default function CandidatePreboardingWizardPage() {
     try {
       const reader = new FileReader();
       reader.onload = async () => {
+        // QA BUG-008 (2026-12-30): the original /api/onboarding/documents/upload
+        // route is dead in production (Next serves the HTML shell for it), so
+        // every candidate upload failed with "Upload failed". Point both the
+        // upload (POST) and the details save (PATCH) at the working
+        // upload-v2 route.
         const res = await fetch('/api/onboarding/documents/upload-v2', {
           method: 'POST', headers: getPortalHeaders(),
           body: JSON.stringify({

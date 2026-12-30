@@ -125,3 +125,63 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Internal server error', debug: errMsg, steps: debugSteps }, { status: 500, headers: CORS });
   }
 }
+
+const HR_ADMIN_ROLES = ['super_admin','tenant_admin','admin','hr_admin','company_hr_admin'];
+
+/**
+ * PATCH /api/onboarding/documents/upload-v2 — document metadata update
+ * (document number / issue date / expiry date) without replacing the file.
+ *
+ * QA BUG-008 (2026-12-30): the original /api/onboarding/documents/upload
+ * route is dead in production (Next serves the HTML shell for it — the
+ * route is not in the build manifest), so the candidate preboarding portal's
+ * "Save details" (PATCH) and file uploads (POST) both failed. The candidate
+ * preboarding page now calls THIS route for both operations; the PATCH
+ * handler below replicates the original route's ownership checks, the
+ * approved-lock, the duplicate document-number guard and the metadata update.
+ */
+export async function PATCH(req: NextRequest) {
+  const db = await getDb(req);
+  const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, PATCH, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
+  try {
+    const token = getTokenFromHeaders(req as unknown as Request);
+    const decoded = token ? await verifyToken(token) : null;
+    if (!decoded) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: CORS });
+    const userEmail = (decoded as any).email || '';
+    const isAdmin = HR_ADMIN_ROLES.includes((decoded as any).role || '');
+
+    const body = await req.json().catch(() => ({}));
+    const documentId = String(body?.documentId || '');
+    if (!documentId) return NextResponse.json({ error: 'documentId required' }, { status: 400, headers: CORS });
+    const documentNumber = typeof body?.documentNumber === 'string' ? body.documentNumber.trim() : null;
+    const issueDate = body?.issueDate ? new Date(body.issueDate) : null;
+    const expiryDate = body?.expiryDate ? new Date(body.expiryDate) : null;
+    if (issueDate && Number.isNaN(issueDate.getTime())) return NextResponse.json({ error: 'Invalid issue date' }, { status: 400, headers: CORS });
+    if (expiryDate && Number.isNaN(expiryDate.getTime())) return NextResponse.json({ error: 'Invalid expiry date' }, { status: 400, headers: CORS });
+
+    const docs = await db.$queryRawUnsafe(`SELECT * FROM "OnboardingDocument" WHERE "id" = $1 LIMIT 1`, documentId).catch(() => []) as any[];
+    if (!docs.length) return NextResponse.json({ error: 'Document not found' }, { status: 404, headers: CORS });
+    const doc = docs[0];
+    if (!isAdmin && doc.candidateEmail !== userEmail) return NextResponse.json({ error: 'You do not own this document' }, { status: 403, headers: CORS });
+    if (doc.status === 'approved' && !isAdmin) {
+      return NextResponse.json({ error: 'This document has been approved by HR and is locked.', code: 'APPROVED_LOCKED' }, { status: 409, headers: CORS });
+    }
+
+    if (documentNumber) {
+      const dupHits = await findDuplicates(db, doc.candidateEmail, documentId, null, documentNumber);
+      if (dupHits.length) {
+        return NextResponse.json({ error: `Duplicate document number: "${documentNumber}" is already used as "${dupHits[0].documentLabel}".`, code: 'DUPLICATE_DOCUMENT' }, { status: 409, headers: CORS });
+      }
+    }
+
+    await db.$executeRawUnsafe(
+      `UPDATE "OnboardingDocument" SET "documentNumber"=$1,"issueDate"=$2,"expiryDate"=$3,"updatedAt"=NOW() WHERE "id"=$4`,
+      documentNumber ?? doc.documentNumber ?? null, issueDate || doc.issueDate || null, expiryDate || doc.expiryDate || null, documentId,
+    ).catch(() => 0);
+
+    return NextResponse.json({ message: 'Document details updated', documentId }, { headers: CORS });
+  } catch (error) {
+    console.error('Document metadata update error:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: CORS });
+  }
+}
