@@ -12,6 +12,7 @@ import {
   bankSalaryAccountNotCreated,
   type DocumentSlot,
 } from '@/lib/onboarding-validation';
+import { loadDocumentRequirements } from '@/lib/document-requirements';
 
 /**
  * GET /api/my-profile — everything the ESS My Profile page needs, in one call.
@@ -387,7 +388,10 @@ export async function GET(request: Request) {
     const secData = (k: string) => sections.find((s) => s.sectionKey === k)?.data || null;
     const experienced = experiencedFromSectionData(secData('experience') as Record<string, any> | null);
     const salaryNotCreated = bankSalaryAccountNotCreated(secData('bank') as Record<string, any> | null);
-    const requiredSlots: DocumentSlot[] = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryNotCreated });
+    // Document Requirements — the HR-configured slot list decides the required
+    // documents (null → built-in list); exposed for the page's Documents tab.
+    const documentRequirements = await loadDocumentRequirements(db, auth.tenantId);
+    const requiredSlots: DocumentSlot[] = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryNotCreated, configured: documentRequirements });
     const counted = documents.filter((d) => d.status !== 'requested');
     const docTypes = new Set(counted.map((d) => d.type.toLowerCase()));
     const slotUploaded = (slot: DocumentSlot): boolean => {
@@ -565,6 +569,7 @@ export async function GET(request: Request) {
       dependents,
       documents,
       documentsSummary,
+      documentRequirements,
       assets,
       probation,
       profileStrength,

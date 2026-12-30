@@ -25,6 +25,7 @@ import { EmpCodeSettings, type SectionCtx } from '../_empui/sections-config'
 import {
   LoginCredSettings, InviteSettings, BulkOpsSettings, MapCompanySettings, CustomFieldSettings,
 } from '../_empui/sections-settings'
+import { DocumentRequirementsSettings, documentRequirementsIssue, documentRequirementsOf } from '../_empui/section-documents'
 import { useEmpModuleConfig } from '../_empui/use-emp-module-config'
 import { useEmpAccess } from '../_empui/use-emp-access'
 
@@ -44,6 +45,8 @@ const GROUPS: ShellGroup[] = [
     items: [
       { k: 'bulk', l: 'Bulk Operations', s: 'Import, update, invite, transfer', ic: 'layers' },
       { k: 'map', l: 'Map Company', s: 'Company → plant → branch mapping', ic: 'building' },
+      // Document Requirements — which documents joiners must upload (mandatory * / optional)
+      { k: 'documents', l: 'Document Requirements', s: 'What joiners must upload', ic: 'file' },
       { k: 'custom', l: 'Custom Fields', s: 'Extra profile fields', ic: 'wand' },
     ],
   },
@@ -56,6 +59,7 @@ const SECTION_OF: Record<string, string | null> = {
   invite: 'invite',
   bulk: 'bulk_operations',
   map: 'map_company',
+  documents: 'document_requirements',
   custom: null, // row-based CRUD — saves immediately
 }
 
@@ -126,12 +130,25 @@ export default function EmployeeSettingsPage() {
       case 'invite': return <InviteSettings ctx={ctx} />
       case 'bulk': return <BulkOpsSettings ctx={ctx} />
       case 'map': return <MapCompanySettings ctx={ctx} />
+      case 'documents': return <DocumentRequirementsSettings ctx={ctx} />
       case 'custom': return <CustomFieldSettings ctx={ctx} />
       default: return null
     }
   }
 
   const sectionKey = SECTION_OF[cur]
+
+  // Document Requirements — a nameless / duplicated row would silently vanish
+  // from the portal (effectiveDocumentSlots skips it), so the list is checked
+  // before the section is saved.
+  const saveSection = () => {
+    if (!sectionKey) { toast('Custom fields save automatically', { icon: '✓' }); return }
+    if (sectionKey === 'document_requirements') {
+      const issue = documentRequirementsIssue(documentRequirementsOf(ctx.sections))
+      if (issue) { toast.error(issue); return }
+    }
+    cfg.saveSection(sectionKey)
+  }
 
   return (
     <div className="empui">
@@ -144,11 +161,7 @@ export default function EmployeeSettingsPage() {
         setCur={setTab}
         dirty={sectionKey ? cfg.isDirty(sectionKey) : false}
         saving={cfg.saving}
-        onSave={() =>
-          sectionKey
-            ? cfg.saveSection(sectionKey)
-            : toast('Custom fields save automatically', { icon: '✓' })
-        }
+        onSave={saveSection}
         onReset={() => sectionKey && cfg.resetSection(sectionKey)}
       >
         {renderBody()}

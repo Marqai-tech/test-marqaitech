@@ -3,11 +3,18 @@
  * (BUG_459/460/429) — shared by
  *   • POST /api/employees/onboarding-portal/sections  (documents step submit)
  *   • POST /api/employees/onboarding-portal/submit     (final submit)
+ *   • GET  /api/employees/onboarding-portal/documents  (slot list + missing keys)
  *
  * The Documents step is validated against the joiner's LIVE Document rows (not
- * the section JSON), plus two facts that change which slots are mandatory:
+ * the section JSON), plus the facts that change which slots are mandatory:
+ *   • Document Requirements — the HR-configured slot list of Settings >
+ *     Employee Settings > Document Requirements (section
+ *     `document_requirements`, loader in src/lib/document-requirements.ts)
+ *     decides WHICH documents exist and which of them are mandatory / optional
+ *     / experienced-only / deactivated. No stored section → the built-in
+ *     DOCUMENT_SLOTS list applies;
  *   • experienced joiner (Experience rows or a filled employer in the
- *     Experience section) → relieving letter + payslips are mandatory;
+ *     Experience section) → experienced-only slots are mandatory;
  *   • bank step answered "No" to "Salary account created?" → a cancelled
  *     cheque cannot exist yet, so it is not demanded.
  *
@@ -18,9 +25,13 @@ import {
   bankSalaryAccountNotCreated,
   experiencedFromSectionData,
   missingDocumentSlots,
+  type DocumentRequirement,
   type DocumentRowLike,
   type DocumentSlot,
 } from '@/lib/onboarding-validation';
+import { loadDocumentRequirements } from '@/lib/document-requirements';
+
+export { loadDocumentRequirements };
 
 export interface DocumentCheckContext {
   /** Live Document rows (category / type / status / fileUrl) of the joiner. */
@@ -29,6 +40,8 @@ export interface DocumentCheckContext {
   salaryAccountNotCreated: boolean;
   /** Mandatory slots currently without an uploaded file. */
   missing: DocumentSlot[];
+  /** The HR-configured slot list the check ran with (null = built-in list). */
+  configured: DocumentRequirement[] | null;
 }
 
 /** Minimal shape of the Prisma client this helper needs (keeps the file free of `any`). */
@@ -67,11 +80,14 @@ export async function isExperiencedJoiner(db: DbLike, employeeId: string, experi
 /**
  * Build the context from the employee's Document rows and the Experience /
  * Bank section JSON. `sectionRows` is optional — when omitted the rows are read here.
+ * `configured` is the HR-defined Document Requirements list (see
+ * loadDocumentRequirements); omitted / null → the built-in slot list applies.
  */
 export async function loadDocumentCheckContext(
   db: DbLike,
   employeeId: string,
   sectionRows?: Array<{ sectionKey: string; data: string | null }>,
+  configured?: DocumentRequirement[] | null,
 ): Promise<DocumentCheckContext> {
   let documents: DocumentRowLike[] = [];
   try {
@@ -99,8 +115,8 @@ export async function loadDocumentCheckContext(
   const dataFor = (key: string) => parseSectionJson(rows?.find((r) => r.sectionKey === key)?.data);
   const experienced = await isExperiencedJoiner(db, employeeId, dataFor('experience'));
   const notCreated = bankSalaryAccountNotCreated(dataFor('bank'));
-  const missing = missingDocumentSlots(documents, { experienced, salaryAccountNotCreated: notCreated });
-  return { documents, experienced, salaryAccountNotCreated: notCreated, missing };
+  const missing = missingDocumentSlots(documents, { experienced, salaryAccountNotCreated: notCreated, configured });
+  return { documents, experienced, salaryAccountNotCreated: notCreated, missing, configured: configured ?? null };
 }
 
 /** Human-readable list for the error responses / audit trail. */

@@ -45,6 +45,12 @@ export interface SectionValidationContext {
   salaryAccountNotCreated?: boolean;
   /** Employee date of joining (HR-owned) — BUG_441: DOB must be before it. */
   dateOfJoining?: string | null;
+  /**
+   * Document Requirements — HR-defined upload slots (Settings > Document
+   * Requirements, section 'document_requirements'). `null` / `undefined` → the
+   * built-in DOCUMENT_SLOTS list applies.
+   */
+  configured?: DocumentRequirement[] | null;
 }
 
 // ─── Documents step — upload slots (BUG_459/460/429) ──────────────────────
@@ -97,6 +103,33 @@ export interface DocumentSlot {
   identityChoice?: Array<{ value: string; label: string }>;
 }
 
+/**
+ * Document Requirements — one HR-defined upload slot of Settings > Employee
+ * Settings > Document Requirements (settings section `document_requirements`,
+ * value `{ slots: DocumentRequirement[] }`).
+ *
+ * `mandatory` → the portal marks the document with a red * and blocks Save &
+ * Continue / the final submit until it is uploaded; optional documents can be
+ * skipped. `appliesTo: 'experienced'` narrows a slot to joiners with previous
+ * employment. `active: false` hides a built-in slot (custom rows are removed).
+ * `effectiveDocumentSlots` turns the list into DocumentSlots for the validator.
+ */
+export interface DocumentRequirement {
+  /** Stable slot key — inline error keys (`doc-<key>`) and the missing list. */
+  key: string;
+  label: string;
+  /** Document.category as stored by /api/employees/[id]/documents */
+  category: string;
+  /** Document.type as stored by /api/employees/[id]/documents */
+  type: string;
+  note?: string;
+  mandatory: boolean;
+  active: boolean;
+  appliesTo: 'all' | 'experienced';
+  /** true for the shipped slots (deactivated, never deleted); false for HR-added rows. */
+  builtin: boolean;
+}
+
 /** A slot definition before expansion: two-sided documents declare `sides` and produce one slot per side. */
 type DocumentSlotSpec = Omit<DocumentSlot, 'key' | 'side'> & { key?: string; sides?: Array<'front' | 'back'> };
 
@@ -120,9 +153,16 @@ const DOCUMENT_SLOT_SPECS: DocumentSlotSpec[] = [
   { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree — final-year consolidated marks card', note: 'Consolidated marks card of the final year / all semesters', required: true },
   { key: 'photo', category: 'identification', type: 'id_proof', label: 'Passport-size photo', note: 'Recent, white background', required: true },
   { key: 'offer_letter', category: 'onboarding', type: 'contract', label: 'Signed offer letter', note: 'Signed copy of the offer letter', required: true },
-  { key: 'relieving_letter', category: 'qualifications', type: 'experience', label: 'Relieving letter', note: 'From your most recent employer', required: false, experiencedOnly: true },
-  { key: 'payslips', category: 'financial', type: 'payslip', label: 'Payslips', note: 'Last three months salary slips', required: false, experiencedOnly: true },
+  // Document Requirements — experienced-only slots carry required: true: the
+  // slot is DEMANDED (mandatory *) for experienced joiners only — the demanded
+  // filter below narrows it through experiencedOnly (same behaviour as before,
+  // now expressed the way Settings > Document Requirements stores it:
+  // mandatory + appliesTo 'experienced').
+  { key: 'relieving_letter', category: 'qualifications', type: 'experience', label: 'Relieving letter', note: 'From your most recent employer', required: true, experiencedOnly: true },
+  { key: 'payslips', category: 'financial', type: 'payslip', label: 'Payslips', note: 'Last three months salary slips', required: true, experiencedOnly: true },
   { key: 'other', category: 'lifecycle', type: 'other', label: 'Other document', note: 'Anything HR requested', required: false },
+  // Document Requirements — Voter ID ships as an optional built-in slot.
+  { key: 'voter_id', category: 'identification', type: 'voter_id', label: 'Voter ID', note: 'Election Commission photo identity card', required: false },
 ];
 
 function expandSlots(specs: DocumentSlotSpec[]): DocumentSlot[] {
@@ -143,16 +183,74 @@ function expandSlots(specs: DocumentSlotSpec[]): DocumentSlot[] {
 
 export const DOCUMENT_SLOTS: DocumentSlot[] = expandSlots(DOCUMENT_SLOT_SPECS);
 
+/** Index of the built-in slots by key — behaviour flags (two-sided, identity selector, salary-account gate) survive a configured list. */
+const BUILTIN_SLOT_BY_KEY: Map<string, DocumentSlot> = new Map(DOCUMENT_SLOTS.map((s) => [s.key, s]));
+
+/**
+ * Document Requirements — the upload slots that apply for a tenant: the ACTIVE
+ * entries of the HR-configured list (Settings > Document Requirements), or the
+ * built-in DOCUMENT_SLOTS when the tenant has no configuration (`configured`
+ * is null / undefined / not an array). An empty configured list is honoured as
+ * "HR deactivated every document".
+ *
+ * `required = mandatory`, `experiencedOnly = appliesTo === 'experienced'`;
+ * well-formed built-in keys keep their behaviour flags (side, identityChoice,
+ * needsSalaryAccount) and default note; malformed rows and duplicate keys are
+ * skipped.
+ */
+export function effectiveDocumentSlots(configured?: DocumentRequirement[] | null): DocumentSlot[] {
+  if (!Array.isArray(configured)) return DOCUMENT_SLOTS;
+  const out: DocumentSlot[] = [];
+  const seen = new Set<string>();
+  for (const c of configured) {
+    if (!c || typeof c !== 'object') continue;
+    const key = String(c.key ?? '').trim();
+    const label = String(c.label ?? '').trim();
+    const category = String(c.category ?? '').trim();
+    const type = String(c.type ?? '').trim();
+    if (!key || !label || !category || !type) continue;
+    if (c.active === false || seen.has(key)) continue;
+    seen.add(key);
+    const builtin = BUILTIN_SLOT_BY_KEY.get(key);
+    const slot: DocumentSlot = {
+      key,
+      label,
+      category,
+      type,
+      note: String(c.note ?? builtin?.note ?? ''),
+      required: c.mandatory === true,
+    };
+    if (c.appliesTo === 'experienced' || builtin?.experiencedOnly) slot.experiencedOnly = true;
+    if (builtin?.side) slot.side = builtin.side;
+    if (builtin?.needsSalaryAccount) slot.needsSalaryAccount = true;
+    if (builtin?.identityChoice) slot.identityChoice = builtin.identityChoice;
+    out.push(slot);
+  }
+  return out;
+}
+
 export interface RequiredSlotsOptions {
   experienced?: boolean;
   salaryAccountNotCreated?: boolean;
+  /** Document Requirements — HR-configured slots (see effectiveDocumentSlots); omitted → built-in list. */
+  configured?: DocumentRequirement[] | null;
+}
+
+/**
+ * Whether a slot is DEMANDED from the joiner (red * on the Documents step):
+ * mandatory, narrowed to experienced joiners when it applies to them only, and
+ * not demanded while the salary account does not exist yet (cancelled cheque).
+ */
+export function documentSlotIsDemanded(slot: DocumentSlot, opts: RequiredSlotsOptions = {}): boolean {
+  if (!slot.required) return false;
+  if (slot.experiencedOnly && !opts.experienced) return false;
+  if (opts.salaryAccountNotCreated && slot.needsSalaryAccount) return false;
+  return true;
 }
 
 /** The slots the joiner must upload before the Documents step can be submitted. */
 export function requiredDocumentSlots(opts: RequiredSlotsOptions = {}): DocumentSlot[] {
-  return DOCUMENT_SLOTS
-    .filter(s => s.required || (!!opts.experienced && !!s.experiencedOnly))
-    .filter(s => !(opts.salaryAccountNotCreated && s.needsSalaryAccount));
+  return effectiveDocumentSlots(opts.configured).filter(s => documentSlotIsDemanded(s, opts));
 }
 
 /**
@@ -176,6 +274,8 @@ const DOC_TYPE_ALIASES: Record<string, string[]> = {
   offer_letter: ['contract', 'offer_letter', 'offer'],
   relieving_letter: ['relieving_letter', 'relieving', 'experience'],
   payslips: ['payslips', 'payslip', 'salary_slip'],
+  // Document Requirements — Voter ID built-in slot ('voter' accepted as a legacy alias).
+  voter_id: ['voter_id', 'voter'],
 };
 
 export interface SatisfiedSlotSummary {
@@ -503,7 +603,7 @@ export function validateSectionData(
       // wizard passes ctx.documents; the sections API loads them on 'submit'.
       // With "No" nothing here applies — the step never blocks the submission.
       if (salaryCreated && ctx.documents !== undefined) {
-        const missingProof = missingDocumentSlots(ctx.documents, { experienced: !!ctx.experienced })
+        const missingProof = missingDocumentSlots(ctx.documents, { experienced: !!ctx.experienced, configured: ctx.configured })
           .filter((s) => s.needsSalaryAccount);
         for (const slot of missingProof) e.bankProof = `${slot.label} is required`;
       }
@@ -632,6 +732,8 @@ export function validateSectionData(
       const missing = missingDocumentSlots(ctx.documents, {
         experienced: !!ctx.experienced,
         salaryAccountNotCreated: !!ctx.salaryAccountNotCreated,
+        // Document Requirements — the HR-configured slot list decides what is mandatory.
+        configured: ctx.configured,
       });
       for (const slot of missing) e[`doc-${slot.key}`] = `${slot.label} is required`;
       break;

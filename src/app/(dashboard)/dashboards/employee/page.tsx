@@ -11,6 +11,7 @@ import {
   bankSalaryAccountNotCreated,
   experiencedFromSectionData,
   summarizeRequiredDocumentSlots,
+  type DocumentRequirement,
 } from '@/lib/onboarding-validation';
 import './portal-me-styles.css';
 import './portal-styles.css';
@@ -77,6 +78,8 @@ interface MyProfileResponse {
   sections?: ProfileSectionRow[];
   documents?: ProfileDocumentRow[];
   profileStrength?: { pct?: number; complete?: number; total?: number };
+  /** Document Requirements — HR-configured upload slots (Settings); null/absent → built-in list. */
+  documentRequirements?: DocumentRequirement[] | null;
 }
 
 interface RequestChangeField {
@@ -162,6 +165,7 @@ function asMyProfile(json: unknown): MyProfileResponse | null {
     documents: Array.isArray(j.documents) ? j.documents : [],
     profileStrength:
       j.profileStrength && typeof j.profileStrength === 'object' ? j.profileStrength : undefined,
+    documentRequirements: Array.isArray(j.documentRequirements) ? j.documentRequirements : null,
   };
 }
 
@@ -355,9 +359,11 @@ export default function EmployeeDashboardPage() {
   const salaryNotCreated = bankSalaryAccountNotCreated(sectionData('bank'));
   // Documents X/Y — required slots from the shared spec, satisfied with the
   // tolerant type aliases (my-profile document summaries carry no fileUrl).
+  // Document Requirements — the list follows what HR configured (null → built-in).
   const docSummary = summarizeRequiredDocumentSlots(profile?.documents, {
     experienced,
     salaryAccountNotCreated: salaryNotCreated,
+    configured: profile?.documentRequirements ?? null,
   });
 
   // Profile strength — server-computed from real fields (BUG_377 payload).

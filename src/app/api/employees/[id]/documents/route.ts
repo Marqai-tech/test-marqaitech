@@ -20,6 +20,7 @@ import { sanitizeMultiLineText, isSafeDocumentUrl } from '@/lib/sanitize';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { writeAuditLog, hashFileBuffer } from '@/lib/employee-lifecycle';
+import { activeDocumentTypeKeys, loadDocumentRequirements } from '@/lib/document-requirements';
 
 function corsHeaders() {
   return {
@@ -40,9 +41,11 @@ const VALID_CATEGORIES = ['identification', 'onboarding', 'qualifications', 'fin
 // payslip slot of the Documents step (BUG_459).
 const VALID_TYPES = ['offer_letter', 'id_proof', 'contract', 'certificate', 'policy', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'bank_proof', 'payslip', 'passport', 'visa', 'education', 'experience', 'resume', 'medical', 'other',
   // HRMS_BUG_295 — 10th / 12th marks card slots of the Documents step.
-  'tenth_marks_card', 'twelfth_marks_card'];
+  'tenth_marks_card', 'twelfth_marks_card',
+  // Document Requirements — Voter ID built-in slot.
+  'voter_id'];
 const CATEGORY_TYPES: Record<string, string[]> = {
-  identification: ['id_proof', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'passport', 'visa'],
+  identification: ['id_proof', 'aadhaar', 'aadhaar_front', 'aadhaar_back', 'pan_card', 'passport', 'visa', 'voter_id'],
   onboarding: ['offer_letter', 'contract', 'policy'],
   qualifications: ['certificate', 'education', 'experience', 'resume', 'tenth_marks_card', 'twelfth_marks_card'],
   financial: ['pan_card', 'bank_proof', 'payslip'],
@@ -128,7 +131,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // document (e.g. collected during onboarding) with no digital file yet.
     const fileUrl = String(body.fileUrl || '');
     const category = VALID_CATEGORIES.includes(String(body.category)) ? String(body.category) : 'other';
-    const type = VALID_TYPES.includes(String(body.type)) ? String(body.type) : 'other';
+    // Document Requirements — a custom document type HR configured (type =
+    // slug of its label) is accepted for its category; anything else outside
+    // the whitelist falls back to 'other'.
+    const requestedType = String(body.type || '');
+    const configuredTypes = activeDocumentTypeKeys(await loadDocumentRequirements(db, auth.tenantId));
+    const configuredOk = configuredTypes.has(`${category}/${requestedType}`);
+    const type = VALID_TYPES.includes(requestedType) || configuredOk ? requestedType : 'other';
     const name = sanitizeMultiLineText(body.name, 200).replace(/[<>]/g, '') || `${category} - ${type}`;
     const description = sanitizeMultiLineText(body.description, 500);
     const expiryDate = body.expiryDate ? new Date(body.expiryDate) : null;
@@ -137,7 +146,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (!name) {
       return NextResponse.json({ error: 'Name is required' }, { status: 400, headers: corsHeaders() });
     }
-    if (!CATEGORY_TYPES[category]?.includes(type)) {
+    if (!CATEGORY_TYPES[category]?.includes(type) && !configuredOk) {
       return NextResponse.json({ error: 'The selected document type is not valid for this category.' }, { status: 400, headers: corsHeaders() });
     }
     // QA — Document Link Security: only safe http(s) URLs and non-executable

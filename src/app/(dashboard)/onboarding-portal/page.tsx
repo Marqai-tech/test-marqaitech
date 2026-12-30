@@ -51,6 +51,13 @@
  *     LIGHT /onboarding-portal/documents list (no base64 payloads) — the old
  *     list carried every file inline, which is why it "loaded" for minutes.
  *     View streams one file via the signed-link endpoint.
+ *   • Document Requirements — the Documents step renders exactly the slot list
+ *     HR configured in Settings > Employee Settings > Document Requirements
+ *     (section `document_requirements`): mandatory documents carry a red * and
+ *     block Save & Continue / submit, optional ones can be skipped. The list
+ *     travels in the documents API response (`slots`); the built-in
+ *     DOCUMENT_SLOTS list applies when the tenant has no configuration, and the
+ *     same list drives the "Keep handy" rail and the client-side validator.
  *
  * QA report v10 (WS-portal):
  *   • BUG_455 — the stepper is ONE horizontal row of status pills above the
@@ -91,6 +98,9 @@ import {
   validateSectionData,
   DOCUMENT_SLOTS,
   missingDocumentSlots,
+  // Document Requirements — HR-configured upload slots (Settings > Employee Settings)
+  effectiveDocumentSlots,
+  documentSlotIsDemanded,
   // HRMS_BUG_294 — identity document type selector + HR verification status
   IDENTITY_DOCUMENT_TYPES,
   HR_VERIFICATION_LABELS,
@@ -99,6 +109,7 @@ import {
   bankSalaryAccountNotCreated,
   fieldLabelFor,
   normalizeMobile,
+  type DocumentRequirement,
   type DocumentSlot,
   type DocumentRowLike,
 } from '@/lib/onboarding-validation';
@@ -963,13 +974,18 @@ function SectionDetailsView({ sectionKey, data, employeeId = '' }: { sectionKey:
               with its own file name, upload date and a read-only View link. */}
           {uploaded.map((u, i) => {
             const rowType = String(u.type ?? '').toLowerCase();
+            // Document Requirements — the slot label recorded at save time wins
+            // (custom HR-added documents have no built-in slot); built-ins are
+            // resolved by type for snapshots saved before the label existed.
+            const recorded = String(u.label ?? '').trim();
             let slot = DOCUMENT_SLOTS.find((s) => s.type === rowType);
             // HRMS_BUG_294 — identity uploads (aadhaar / pan_card / passport) carry the chosen type.
             const identity = IDENTITY_DOCUMENT_TYPES.find((c) => c.value === rowType);
             if (!slot && identity) slot = DOCUMENT_SLOTS.find((s) => s.key === 'identity_document');
             const fileName = String(u.name || '');
             const docId = u.id ? String(u.id) : '';
-            const rowLabel = slot ? (identity ? `${slot.label} — ${identity.label}` : slot.label) : String(u.category || 'Document');
+            const rowLabel = recorded
+              || (slot ? (identity ? `${slot.label} — ${identity.label}` : slot.label) : String(u.category || 'Document'));
             const v = hrVerificationStatus(u.status);
             return (
               <div key={i} style={{ display: 'flex', gap: 12, padding: '3.5px 0', fontSize: 12.5, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -996,19 +1012,63 @@ function SectionDetailsView({ sectionKey, data, employeeId = '' }: { sectionKey:
 // The design-matched wizard
 // ═══════════════════════════════════════════════════════════════════════════
 
-// "Keep handy" checklist from the design's right rail — mirrors the mandatory
-// Documents slots (BUG_459)
-const KEEP_HANDY = [
-  'PAN card',
-  'Aadhaar card (front & back)',
-  'Cancelled cheque or passbook first page',
-  'Degree certificate',
-  'Passport-size photograph',
-  'Signed offer letter',
-  'Relieving letter & payslips (experienced hires)',
-];
+// "Keep handy" checklist from the design's right rail — derived from the
+// Document Requirements the joiner must upload (BUG_459): every mandatory slot,
+// two-sided documents collapsed to one line, experienced-only slots grouped.
+function keepHandyList(slots: DocumentSlot[]): string[] {
+  const demanded = slots.filter((s) => s.required);
+  const everyone: string[] = [];
+  const seen = new Set<string>();
+  for (const s of demanded.filter((x) => !x.experiencedOnly)) {
+    // Aadhaar card — front / Aadhaar card — back → "Aadhaar card (front & back)"
+    const base = s.side ? s.label.replace(/\s*—\s*(front|back)\s*$/i, '').trim() : s.label;
+    const line = s.side ? `${base} (front & back)` : base;
+    if (!seen.has(line)) { seen.add(line); everyone.push(line); }
+  }
+  const experienced = demanded.filter((x) => x.experiencedOnly).map((x) => x.label);
+  if (experienced.length) everyone.push(`${experienced.join(' & ')} (experienced hires)`);
+  return everyone;
+}
 
 // BUG_366 validation lives in @/lib/onboarding-validation (shared with the server).
+
+/** One upload slot as returned by GET /api/employees/onboarding-portal/documents (Document Requirements). */
+type PortalDocSlot = {
+  key?: unknown; label?: unknown; category?: unknown; type?: unknown; note?: unknown;
+  mandatory?: unknown; experiencedOnly?: unknown;
+};
+
+/**
+ * Document Requirements — the portal renders exactly the slot list the
+ * documents API returns (`slots`, from Settings > Employee Settings > Document
+ * Requirements). Mapped back to the validator's DocumentRequirement shape so
+ * the client-side check uses the same effectiveDocumentSlots rules as the
+ * server (built-in behaviour flags are restored by key). No list in the
+ * response → null → the built-in DOCUMENT_SLOTS list applies.
+ */
+function configuredFromApiSlots(slots: unknown): DocumentRequirement[] | null {
+  if (!Array.isArray(slots)) return null;
+  const list: DocumentRequirement[] = [];
+  for (const raw of slots as PortalDocSlot[]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const key = String(raw.key ?? '').trim();
+    const label = String(raw.label ?? '').trim();
+    const category = String(raw.category ?? '').trim();
+    const type = String(raw.type ?? '').trim();
+    if (!key || !label || !category || !type) continue;
+    list.push({
+      key, label, category, type,
+      note: typeof raw.note === 'string' ? raw.note : undefined,
+      mandatory: raw.mandatory === true,
+      active: true,
+      appliesTo: raw.experiencedOnly === true ? 'experienced' : 'all',
+      builtin: false,
+    });
+  }
+  return list.length ? list : null;
+}
+
+type PortalDocumentsResponse = { documents: DocumentRowLike[]; configured: DocumentRequirement[] | null };
 
 // ─── Live document rows of the joiner (Documents step) ─────────────────────
 // Loaded once per wizard mount and reloaded after every upload / remove. A
@@ -1023,7 +1083,7 @@ const KEEP_HANDY = [
  * never an endless skeleton.
  */
 const DOCS_REQUEST_TIMEOUT_MS = 20000;
-async function fetchEmployeeDocuments(): Promise<DocumentRowLike[]> {
+async function fetchEmployeeDocuments(): Promise<PortalDocumentsResponse> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), DOCS_REQUEST_TIMEOUT_MS) : null;
   try {
@@ -1038,7 +1098,10 @@ async function fetchEmployeeDocuments(): Promise<DocumentRowLike[]> {
       throw new Error(detail || `Request failed (${res.status})`);
     }
     const json = await res.json();
-    return Array.isArray(json?.documents) ? json.documents : [];
+    return {
+      documents: Array.isArray(json?.documents) ? json.documents : [],
+      configured: configuredFromApiSlots(json?.slots),
+    };
   } catch (e) {
     if (controller?.signal.aborted) throw new Error('The server took too long to respond');
     throw e instanceof Error ? e : new Error('Network error');
@@ -1049,6 +1112,8 @@ async function fetchEmployeeDocuments(): Promise<DocumentRowLike[]> {
 
 function useEmployeeDocuments(employeeId: string) {
   const [docs, setDocs] = useState<DocumentRowLike[]>([]);
+  // Document Requirements — the HR-configured slot list (null = not loaded / none → built-in list)
+  const [configured, setConfigured] = useState<DocumentRequirement[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>('');
 
@@ -1059,9 +1124,10 @@ function useEmployeeDocuments(employeeId: string) {
       // A different employee (admin previewing another record) → start from a clean skeleton.
       queueMicrotask(() => { if (!cancelled) { setLoading(true); setError(''); } });
       try {
-        const rows = await fetchEmployeeDocuments();
+        const res = await fetchEmployeeDocuments();
         if (cancelled) return;
-        setDocs(rows);
+        setDocs(res.documents);
+        setConfigured(res.configured);
         setError('');
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Network error');
@@ -1076,7 +1142,9 @@ function useEmployeeDocuments(employeeId: string) {
   const reload = useCallback(async () => {
     if (!employeeId) return;
     try {
-      setDocs(await fetchEmployeeDocuments());
+      const res = await fetchEmployeeDocuments();
+      setDocs(res.documents);
+      setConfigured(res.configured);
       setError('');
     } catch (e) {
       // Keep the last known list — only flag the failure so the step can retry.
@@ -1092,7 +1160,7 @@ function useEmployeeDocuments(employeeId: string) {
     await reload();
   }, [reload]);
 
-  return { docs, loading, error, reload, retry };
+  return { docs, configured, loading, error, reload, retry };
 }
 
 /** Shape of a Document row as returned by GET /api/employees/onboarding-portal/documents. */
@@ -1185,7 +1253,13 @@ function OnboardingWizard({
   // submit re-check against the Document table.
   const missingDocs: DocumentSlot[] = (docState.loading || docState.error)
     ? []
-    : missingDocumentSlots(docState.docs, { experienced, salaryAccountNotCreated: salaryNotCreated });
+    : missingDocumentSlots(docState.docs, { experienced, salaryAccountNotCreated: salaryNotCreated, configured: docState.configured });
+  // Document Requirements — the Documents step renders exactly the HR-configured
+  // slot list (Settings > Employee Settings > Document Requirements); the
+  // built-in DOCUMENT_SLOTS list applies until the documents API answered (or
+  // when the tenant has no configuration).
+  const documentSlots: DocumentSlot[] = useMemo(() => effectiveDocumentSlots(docState.configured), [docState.configured]);
+  const keepHandy = useMemo(() => keepHandyList(documentSlots), [documentSlots]);
 
   // Context shared with the server-side validator (same rules on both sides).
   // Plain object — cheap to build, and the values come straight from state.
@@ -1195,6 +1269,7 @@ function OnboardingWizard({
     documents: documentsReady ? docState.docs : undefined,
     experienced,
     salaryAccountNotCreated: salaryNotCreated,
+    configured: docState.configured,
   };
 
   // A step counts as done once submitted — unless HR sent it back or the
@@ -1275,11 +1350,21 @@ function OnboardingWizard({
     }
     // Documents: the section JSON keeps a snapshot of what was uploaded at
     // save time (HR sees it in previousData); validation uses the live rows.
+    // Document Requirements — each row records its slot label so the Review /
+    // submitted screen names custom HR-added documents too.
     const payload = activeStep.key === 'documents'
       ? {
           uploaded: docState.docs.map((d) => {
             const row = d as UploadedDocRow;
-            return { id: row.id, name: row.name, category: d.category, type: d.type, uploadedAt: row.createdAt || row.uploadedAt || null };
+            const docType = String(d.type || '').toLowerCase();
+            const slot = documentSlots.find((s) => s.category === d.category
+              && (String(s.type).toLowerCase() === docType || (s.identityChoice || []).some((c) => c.value === docType)));
+            const identity = slot?.identityChoice ? IDENTITY_DOCUMENT_TYPES.find((c) => c.value === docType) : null;
+            return {
+              id: row.id, name: row.name, category: d.category, type: d.type,
+              label: slot ? (identity ? `${slot.label} — ${identity.label}` : slot.label) : null,
+              uploadedAt: row.createdAt || row.uploadedAt || null,
+            };
           }),
         }
       : dataMap[activeStep.key] || {};
@@ -1584,6 +1669,7 @@ function OnboardingWizard({
                   reloadDocs={docState.reload}
                   retryDocs={docState.retry}
                   missingDocs={missingDocs}
+                  docSlots={documentSlots}
                   salaryNotCreated={salaryNotCreated}
                   experienced={experienced}
                   readOnly={readOnly}
@@ -1639,9 +1725,14 @@ function OnboardingWizard({
           <div className="obw-card hand-card">
             <div className="c-head"><Icon name="info" size={13} />Keep handy</div>
             <div className="c-body">
-              <ul className="obw-handy">
-                {KEEP_HANDY.map(h => <li key={h}><i />{h}</li>)}
-              </ul>
+              {/* Document Requirements — the mandatory documents HR configured for this tenant */}
+              {keepHandy.length ? (
+                <ul className="obw-handy">
+                  {keepHandy.map(h => <li key={h}><i />{h}</li>)}
+                </ul>
+              ) : (
+                <div className="muted xs">No documents are mandatory for onboarding.</div>
+              )}
             </div>
           </div>
 
@@ -1876,7 +1967,7 @@ function ProfilePhotoPick({ value, onName, disabled = false }: { value?: string;
 
 function SectionFields({
   step, data, set, emp, employeeId, errors = {},
-  docs = [], docsLoading = false, docsError = '', reloadDocs, retryDocs, missingDocs = [], salaryNotCreated = false, experienced = false, readOnly = false,
+  docs = [], docsLoading = false, docsError = '', reloadDocs, retryDocs, missingDocs = [], docSlots, salaryNotCreated = false, experienced = false, readOnly = false,
 }: {
   step: WizardSectionDef;
   data: Record<string, unknown>;
@@ -1891,6 +1982,8 @@ function SectionFields({
   reloadDocs?: () => Promise<void>;
   retryDocs?: () => Promise<void>;
   missingDocs?: DocumentSlot[];
+  /** Document Requirements — the upload slots the step renders (HR-configured list; built-in list as fallback). */
+  docSlots?: DocumentSlot[];
   /** Bank step answered "No" → the cancelled cheque is not demanded yet (BUG_457). */
   salaryNotCreated?: boolean;
   /** Experienced joiner → relieving letter + payslips are mandatory (BUG_459). */
@@ -1988,7 +2081,8 @@ function SectionFields({
     // ── 7. Experience — employment history + education (reference design) ──
     case 'experience': return <ExperienceFields data={data} set={set} employeeId={employeeId} errors={err} readOnly={readOnly} />;
 
-    // ── 8. Documents — BUG_364: no Driving Licence slot; BUG_459/460/461 ──
+    // ── 8. Documents — BUG_364: no Driving Licence slot; BUG_459/460/461;
+    //    Document Requirements: the HR-configured slot list ──
     case 'documents': return (
       <DocumentsFields
         employeeId={employeeId}
@@ -1998,6 +2092,7 @@ function SectionFields({
         reload={reloadDocs}
         retry={retryDocs}
         missing={missingDocs}
+        slots={docSlots}
         errors={err}
         salaryNotCreated={salaryNotCreated}
         experienced={experienced}
@@ -2682,7 +2777,7 @@ function DocumentSkeletonRow() {
 }
 
 function DocumentsFields({
-  employeeId, docs = [], loading = false, error = '', reload, retry, missing = [], errors = {}, salaryNotCreated = false, experienced = false, readOnly = false,
+  employeeId, docs = [], loading = false, error = '', reload, retry, missing = [], slots, errors = {}, salaryNotCreated = false, experienced = false, readOnly = false,
 }: {
   employeeId: string;
   docs?: DocumentRowLike[];
@@ -2691,12 +2786,19 @@ function DocumentsFields({
   reload?: () => Promise<void>;
   retry?: () => Promise<void>;
   missing?: DocumentSlot[];
+  /**
+   * Document Requirements — the upload slots to render: the HR-configured list
+   * (Settings > Employee Settings > Document Requirements) exactly as the
+   * validator sees it; the built-in DOCUMENT_SLOTS list when no configuration exists.
+   */
+  slots?: DocumentSlot[];
   errors?: Record<string, string>;
   salaryNotCreated?: boolean;
   experienced?: boolean;
   /** Lifecycle `active` → View only, no upload / replace / remove (BUG_479). */
   readOnly?: boolean;
 }) {
+  const slotList: DocumentSlot[] = Array.isArray(slots) && slots.length ? slots : DOCUMENT_SLOTS;
   const [uploading, setUploading] = useState<string | null>(null);
   // HRMS_BUG_294 — chosen type of the identity-document slot (Aadhaar / PAN / Passport).
   const [identityType, setIdentityType] = useState<string>(IDENTITY_DOCUMENT_TYPES[0]?.value || 'aadhaar');
@@ -2763,12 +2865,17 @@ function DocumentsFields({
     } catch { toast('Network error', 'red'); }
   };
 
-  // How a slot is labelled: mandatory for everyone, mandatory for experienced
-  // joiners, or mandatory once the salary account exists (BUG_457).
+  // How a slot is labelled (Document Requirements: mandatory → red *, optional →
+  // grey chip; experienced-only and salary-account-gated slots follow the same
+  // "demanded" rule as the validator, documentSlotIsDemanded).
+  const demandedOpts = { experienced, salaryAccountNotCreated: salaryNotCreated };
   const tagFor = (slot: DocumentSlot): { text: string; tone: 'req' | 'opt' } => {
-    if (slot.required) return { text: 'Required', tone: 'req' };
-    if (slot.experiencedOnly) return { text: experienced ? 'Required — experienced hire' : 'Experienced hires', tone: experienced ? 'req' : 'opt' };
-    if (slot.needsSalaryAccount) return { text: salaryNotCreated ? 'Later — no salary account yet' : 'Required', tone: salaryNotCreated ? 'opt' : 'req' };
+    if (documentSlotIsDemanded(slot, demandedOpts)) {
+      if (slot.experiencedOnly) return { text: 'Required — experienced hire', tone: 'req' };
+      return { text: 'Required', tone: 'req' };
+    }
+    if (slot.experiencedOnly) return { text: 'Experienced hires', tone: 'opt' };
+    if (slot.needsSalaryAccount) return { text: salaryNotCreated ? 'Later — no salary account yet' : 'Optional', tone: 'opt' };
     return { text: 'Optional', tone: 'opt' };
   };
 
@@ -2782,7 +2889,7 @@ function DocumentsFields({
             ? <>Read-only copy of the documents you submitted. HR verified every file before your profile was activated.</>
             : (
               <>
-                Upload clear copies — PDF, JPG or PNG up to 5MB each. Every document marked <b>Required</b> must be uploaded before you can continue.
+                Upload clear copies — PDF, JPG or PNG up to 5MB each. Every document marked <b>Required</b> (<span className="req">*</span>) must be uploaded before you can continue; documents marked <b>Optional</b> can be skipped.
                 HR verifies every document before your profile is approved. Replacing a file keeps the earlier version (v1, v2…) on record.
               </>
             )}
@@ -2812,9 +2919,12 @@ function DocumentsFields({
           {[0, 1, 2, 3].map((i) => <DocumentSkeletonRow key={i} />)}
           <span className="sr-only">Loading your documents…</span>
         </div>
+      ) : slotList.length === 0 ? (
+        // Document Requirements — HR deactivated every document
+        <div className="info-b"><Icon name="file" size={15} /><div>No documents are required for your onboarding — nothing to upload here.</div></div>
       ) : (
         <div className="obw-fgrid">
-          {DOCUMENT_SLOTS.map((slot) => {
+          {slotList.map((slot) => {
             const mine = docsFor(slot);
             // HRMS_BUG_294 — identity slot: the upload type follows the selector.
             const isIdentity = !!slot.identityChoice;
@@ -2823,8 +2933,9 @@ function DocumentsFields({
             const slotErr = errors[`doc-${slot.key}`];
             const isUploading = uploading === key;
             const tag = tagFor(slot);
-            const hint = `${slot.note} · PDF / JPG / PNG · max 5MB`;
-            const mandatory = slot.required || (!!slot.experiencedOnly && experienced) || (!!slot.needsSalaryAccount && !salaryNotCreated);
+            const hint = `${slot.note ? `${slot.note} · ` : ''}PDF / JPG / PNG · max 5MB`;
+            // Document Requirements — the red * marks exactly the documents HR made mandatory
+            const mandatory = documentSlotIsDemanded(slot, demandedOpts);
             return (
               <div className="obw-f wide" key={slot.key}>
                 <label>

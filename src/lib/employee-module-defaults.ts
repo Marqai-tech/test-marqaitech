@@ -10,6 +10,10 @@
  * set/emp-settings.jsx, set/common.jsx).
  */
 
+// Document Requirements — the default list is derived from the built-in upload
+// slots of the onboarding validator (pure module, safe on the client too).
+import { DOCUMENT_SLOTS, type DocumentRequirement } from './onboarding-validation'
+
 // ─── Employee Code ────────────────────────────────────────────────────
 export interface EmployeeCodeSection {
   prefix: string
@@ -553,6 +557,32 @@ export const DEFAULT_MAP_COMPANY: MapCompanySection = {
   defaultCompany: 'Ask every time',
 }
 
+// ─── Document Requirements (what joiners must upload) ──────────────────
+// HR-defined upload slots of the onboarding portal's Documents step. The
+// validator (src/lib/onboarding-validation.ts → effectiveDocumentSlots) reads
+// this list: `mandatory` documents show a red * and block submission, optional
+// ones can be skipped, `active: false` hides a built-in slot.
+export type { DocumentRequirement } from './onboarding-validation'
+
+export interface DocumentRequirementsSection {
+  slots: DocumentRequirement[]
+}
+
+/** Default list = every built-in Documents-step slot (incl. the optional Voter ID), all active, mandatory as shipped. */
+export const DEFAULT_DOCUMENT_REQUIREMENTS: DocumentRequirementsSection = {
+  slots: DOCUMENT_SLOTS.map((slot) => ({
+    key: slot.key,
+    label: slot.label,
+    category: slot.category,
+    type: slot.type,
+    note: slot.note,
+    mandatory: slot.required,
+    active: true,
+    appliesTo: slot.experiencedOnly ? 'experienced' : 'all',
+    builtin: true,
+  })),
+}
+
 // ─── Section registry ─────────────────────────────────────────────────
 export const SECTION_KEYS = [
   'employee_code',
@@ -565,6 +595,7 @@ export const SECTION_KEYS = [
   'invite',
   'bulk_operations',
   'map_company',
+  'document_requirements',
 ] as const
 export type SectionKey = (typeof SECTION_KEYS)[number]
 
@@ -579,6 +610,7 @@ export const SECTION_DEFAULTS: Record<SectionKey, unknown> = {
   invite: DEFAULT_INVITE,
   bulk_operations: DEFAULT_BULK_OPERATIONS,
   map_company: DEFAULT_MAP_COMPANY,
+  document_requirements: DEFAULT_DOCUMENT_REQUIREMENTS,
 }
 
 /**
