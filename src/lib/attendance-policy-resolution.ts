@@ -36,6 +36,48 @@ export interface EmployeeScopeContext {
   companyId: string | null; // the employee's company (company-group member)
 }
 
+/* ─── BUG_018: week-off work minimum (policy Weekend rules step) ───
+ * Week-off work counts for OT / comp-off only when the worked minutes reach
+ * the policy's "Minimum minutes to count week-off work". Pure decisions so
+ * the OT request validation can enforce them without duplicating logic. */
+
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/** Calendar weekday name of a YYYY-MM-DD date. A calendar date is a specific
+ *  day, so noon-UTC parsing is timezone-independent. */
+export function dayNameOfDate(dateText: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateText)) return null;
+  return DAY_NAMES[new Date(`${dateText}T12:00:00.000Z`).getUTCDay()] ?? null;
+}
+
+/** Does the policy's weekend rule mark this calendar day as a weekly off?
+ *  offDays comes from the wizard's free day selection; rows without it
+ *  (legacy) keep the Saturday/Sunday convention. */
+export function isWeeklyOffDay(
+  dateText: string,
+  weekend: { offDays?: unknown } | null | undefined,
+): boolean {
+  const dayName = dayNameOfDate(dateText);
+  if (!dayName) return false;
+  const offDays = Array.isArray(weekend?.offDays) ? (weekend?.offDays as unknown[]).map(String) : null;
+  if (offDays) return offDays.includes(dayName);
+  return dayName === "Saturday" || dayName === "Sunday";
+}
+
+/** BUG_018 gate: returns the violated minimum in minutes when the week-off
+ *  work is too short to count, or null when the work counts (the day is a
+ *  working day, the minutes reach the minimum, or no minimum is set). */
+export function weekOffWorkBelowMinimum(
+  dateText: string,
+  workedMinutes: number,
+  weekend: { offDays?: unknown; minMinutesForWeekOffWork?: unknown } | null | undefined,
+): number | null {
+  if (!isWeeklyOffDay(dateText, weekend)) return null;
+  const min = Number(weekend?.minMinutesForWeekOffWork);
+  if (!Number.isFinite(min) || min <= 0) return null;
+  return Number.isFinite(workedMinutes) && workedMinutes < min ? min : null;
+}
+
 /* wizard labels ("Full-time") → Employee.employeeType values ("full_time") */
 export function normalizeEmploymentType(v: unknown): string {
   if (v === null || v === undefined) return "";
