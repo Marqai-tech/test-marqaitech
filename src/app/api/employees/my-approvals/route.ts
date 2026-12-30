@@ -733,9 +733,14 @@ export async function GET(req: NextRequest) {
           const decided = `pr."status" NOT IN ('pending','in_progress') AND pr."comments"::text LIKE '%${me}%'`;
           whereParts.push(`(${[...sub, decided].join(' OR ')})`);
         }
+        // QA cycle E — this queue's FROM alias is `pr`, not `r`: the shared
+        // empJoin (r."employeeId") made Postgres fail the whole statement
+        // ("missing FROM-clause entry for table r") and the catch below
+        // returned an EMPTY probation queue — pending probation reviews never
+        // reached the approver's My Approvals page.
         const sql = `SELECT pr.*, ${nameCols}, d."name" AS "deptName", des."title" AS "desgTitle"
           FROM "PerformanceReview" pr
-          ${empJoin}
+          LEFT JOIN "Employee" e ON e."id" = pr."employeeId"
           LEFT JOIN "Department" d ON d."id" = e."departmentId"
           LEFT JOIN "Designation" des ON des."id" = e."designationId"
           WHERE ${whereParts.join(' AND ')}

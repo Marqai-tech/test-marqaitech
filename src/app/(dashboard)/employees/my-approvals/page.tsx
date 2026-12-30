@@ -195,7 +195,9 @@ export default function MyApprovalsPage() {
             type: r.status === 'extended' ? 'Probation Extension' : 'Probation Confirmation',
             // HRMS_BUG_595 — server bucket: 'acted' = I decided at an earlier level and the
             // request now waits at a later level → Completed tab as In Progress (no action buttons)
-            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
+            // QA cycle E — the API writes 'completed' for a confirmed review (never 'confirmed');
+            // without that branch a decided review fell to 'Pending' and stayed in "Assigned to me".
+            status: r.status === 'pending' ? (r._bucket === 'acted' ? 'In Progress' : 'Pending') : r.status === 'completed' || r.status === 'confirmed' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending',
             empName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || r.employeeName || '—',
             empId: emp.employeeId || r.employeeCode || '',
             empDesig: emp.designation?.title || r.designation || '—',
