@@ -104,7 +104,14 @@ export default function RegularizationReleasePanel() {
       } else {
         toast.success('Regularization window closed');
       }
-      setState((prev) => ({ ...(d as WindowState), payrollCutoffDayDefault: d.payrollCutoffDayDefault ?? prev?.payrollCutoffDayDefault ?? null }));
+      if (action === 'close') {
+        /* BUG_026: after closing, re-read the persisted window state from the
+         * server so the status box definitively shows CLOSED — the old
+         * window's dates never linger as active state. */
+        await load();
+      } else {
+        setState((prev) => ({ ...(d as WindowState), payrollCutoffDayDefault: d.payrollCutoffDayDefault ?? prev?.payrollCutoffDayDefault ?? null }));
+      }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Action failed');
     } finally {
