@@ -714,6 +714,25 @@ test("BUG_019: Step-6 number fields — required on empty, range on wrong values
   assert.match(validateStep("weekend", d).errors.minMinutesForWeekOffWork ?? "", /must be between 1 and 1440/);
 });
 
+/* ─── BUG_020: minutes credited per day — only 1 to 1440 minutes ─── */
+test("BUG_020: minutes credited per day accepts 1-1440 only, with messages", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [0, -1, 2000]) {
+    d.autoPresent.minutesCreditedPerDay = bad;
+    assert.match(
+      validateStep("auto-present", d).errors.minutesCreditedPerDay ?? "",
+      /must be between 1 and 1440 minutes/,
+      `minutes credited ${bad} must be rejected with the range message`,
+    );
+  }
+  d.autoPresent.minutesCreditedPerDay = Number.NaN; // abc / empty
+  assert.equal(validateStep("auto-present", d).errors.minutesCreditedPerDay, "This field is required");
+  for (const good of [1, 480, 1440]) {
+    d.autoPresent.minutesCreditedPerDay = good;
+    assert.equal(validateStep("auto-present", d).errors.minutesCreditedPerDay, undefined);
+  }
+});
+
 /* ─── change 7: Auto-Present (unchanged model) ─── */
 test("step 7 defaults and validation unchanged", () => {
   const d = createDefaultPolicyDraft();

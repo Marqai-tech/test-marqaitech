@@ -531,8 +531,11 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "auto-present") {
     const a = d.autoPresent;
-    if (intFail(a.minutesCreditedPerDay) || a.minutesCreditedPerDay < 1 || a.minutesCreditedPerDay > 1440) {
-      fail("minutesCreditedPerDay", "Minutes credited per day must be between 1 and 1440");
+    /* BUG_020: only 1-1440 minutes; cleared fields say required */
+    if (intFail(a.minutesCreditedPerDay)) {
+      fail("minutesCreditedPerDay", "This field is required");
+    } else if (a.minutesCreditedPerDay < 1 || a.minutesCreditedPerDay > 1440) {
+      fail("minutesCreditedPerDay", "Minutes credited per day must be between 1 and 1440 minutes");
     }
     if (intFail(a.backfillWindowDays) || a.backfillWindowDays < 0 || a.backfillWindowDays > 365) {
       fail("backfillWindowDays", "Back-fill window must be between 0 and 365 days");
