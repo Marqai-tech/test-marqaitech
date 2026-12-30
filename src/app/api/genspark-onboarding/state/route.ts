@@ -114,12 +114,19 @@ export async function GET(request: NextRequest) {
   const { db, userId } = scope;
 
   try {
-    /* ── 0. Who is asking (their name becomes the owning HR on records) ── */
+    /* ── 0. Who is asking (their name becomes the owning HR on records) ──
+       Resolve the signed-in user's display name: their Employee profile
+       when linked, else the User account name (tenant admins often have no
+       Employee row), else a sane fallback. Sent as `me` so the client store
+       signs comments / task actions / history with the REAL operator. */
     const meRows = (await db.$queryRawUnsafe(
-      `SELECT ("firstName" || ' ' || "lastName") AS name FROM "Employee" WHERE "userId" = $1 LIMIT 1`,
+      `SELECT COALESCE(NULLIF(TRIM(("firstName" || ' ' || "lastName")), ''), u."name") AS name
+         FROM "User" u
+         LEFT JOIN "Employee" e ON e."userId" = u."id"
+        WHERE u."id" = $1 LIMIT 1`,
       userId,
-    ).catch(() => [])) as Array<{ name?: string }>;
-    const hrName = (meRows[0]?.name || 'HR Admin').trim();
+    ).catch(() => [])) as Array<{ name?: string | null }>;
+    const hrName = ((meRows[0]?.name as string) || 'HR Admin').trim() || 'HR Admin';
 
     /* ── 1. The onboarding population (mirrors /api/onboarding/dashboard) ── */
   type EmpRow = {
@@ -172,16 +179,22 @@ export async function GET(request: NextRequest) {
     const empById = new Map(onboarded.map(r => [r.id, r]));
     const empIds = onboarded.map(r => r.id);
 
-    /* ── 2. Real tasks (OnboardingTask) ── */
+    /* ── 2. Real tasks (OnboardingTask) ──
+       comments column is self-healing: added here for databases provisioned
+       before it existed (same pattern as ItProvisioning.requestNumber). */
+    await db.$queryRawUnsafe(
+      `ALTER TABLE "OnboardingTask" ADD COLUMN IF NOT EXISTS "comments" JSONB`,
+    ).catch(() => null);
     type TaskRow = {
       id: string; employeeId: string; task: string; category: string; status: string;
       dueDate: string | Date | null; completedDate: string | Date | null;
       ownerRole: string | null; priority: string; assignedBy: string | null; doj: string | Date;
+      comments: unknown | null;
     };
     const taskRows = empIds.length
       ? (await db.$queryRawUnsafe(
           `SELECT t."id", t."employeeId", t."task", t."category", t."status", t."dueDate", t."completedDate",
-                  t."ownerRole", t."priority", t."assignedBy", e."dateOfJoining" AS doj
+                  t."ownerRole", t."priority", t."assignedBy", e."dateOfJoining" AS doj, t."comments"
              FROM "OnboardingTask" t JOIN "Employee" e ON e."id" = t."employeeId"
             WHERE t."employeeId" = ANY($1::text[])`,
           empIds,
@@ -621,7 +634,9 @@ export async function GET(request: NextRequest) {
         approval: false, approver: '',
         key: keyOf(t.task, t.category),
         status: taskStatusOf(t.status),
-        comments: [] as string[],
+        /* Threaded comments persisted on the task row (they used to be
+           client-only and vanished on every reload / re-hydrate). */
+        comments: (Array.isArray(t.comments) ? t.comments : []) as Array<{ by?: string; ts?: string; text?: string }>,
         done: t.status === 'completed' ? iso(t.completedDate) : '',
       };
     });
@@ -751,6 +766,9 @@ export async function GET(request: NextRequest) {
     return Response.json({
       today,
       live: true,
+      /* The signed-in operator's display name — the client signs comments,
+         task actions and history with this (was a hardcoded demo name). */
+      me: hrName,
       onb,
       tasks,
       candidates,

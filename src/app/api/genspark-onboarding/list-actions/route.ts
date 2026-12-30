@@ -536,7 +536,10 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
       return Response.json({ ok: true }, { headers: GO_CORS });
     }
 
-    /* ── 8. TASK COMMENT ───────────────────────────────────────────── */
+    /* ── 8. TASK COMMENT ─────────────────────────────────────────────
+       Persists the comment ON the task row (comments JSONB: [{by, ts, text}])
+       so the thread survives reloads / re-hydration — plus the audit row the
+       Activity Log replays. */
     if (action === 'task-comment') {
       const emp = await loadEmp();
       if (!emp) return goErr('Employee not found', 404);
@@ -544,8 +547,19 @@ ${open.length ? `<p>${listTxt}</p>` : '<p>Your onboarding checklist is waiting f
       const comment = String(body.comment || '').trim();
       if (!taskId) return goErr('taskId is required');
       if (!comment) return goErr('comment is required');
-      await audit('ONBOARDING_TASK_COMMENT', { taskId, comment });
-      return Response.json({ ok: true }, { headers: GO_CORS });
+      await db.$queryRawUnsafe(
+        `ALTER TABLE "OnboardingTask" ADD COLUMN IF NOT EXISTS "comments" JSONB`,
+      ).catch(() => null);
+      const appended = JSON.stringify([{ by: who, ts: new Date().toISOString(), text: comment }]);
+      const upd = await db.$executeRawUnsafe(
+        `UPDATE "OnboardingTask"
+            SET "comments" = COALESCE("comments", '[]'::jsonb) || $2::jsonb,
+                "updatedAt" = NOW()
+          WHERE "id" = $1`,
+        taskId, appended,
+      ).catch(() => 0);
+      await audit('ONBOARDING_TASK_COMMENT', { taskId, comment, persisted: Number(upd) > 0 });
+      return Response.json({ ok: true, persisted: Number(upd) > 0 }, { headers: GO_CORS });
     }
 
     /* ── 9. HR COMPLETION REVIEW SUBMIT ──────────────────────────────

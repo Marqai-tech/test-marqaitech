@@ -451,7 +451,10 @@ function useStore() {
   useEffect(() => { _subs.add(set); return () => _subs.delete(set); }, []);
   return s;
 }
-const ME = 'Meera Bansal';
+/* The signed-in operator's display name — hydrated from /state (api.me) so
+   comments, task actions and history show the REAL user (HR admin, manager,
+   buddy…). Falls back to a neutral label until the first hydration lands. */
+let ME = 'HR Admin';
 function hist(o, a, by = ME) { o.history.push({ ts: nowStamp(), by, a }); }
 function notify(d, t, page) { d.notifs.unshift({ id: Math.random(), t, ts: 'Just now', page, read: false }); }
 
@@ -894,6 +897,64 @@ const OB = {
       if (ids.length || trainerIds.length) notifySpec = { title: `${isNew ? 'Invited' : 'Updated'}: ${s.title}`, message: `${isNew ? 'You are invited to' : 'Details changed for'} “${s.title}” on ${fmtD(s.date)} at ${s.time} (${s.mode}). Facilitator: ${s.trainer}.`, link: '/genspark-onboarding?tab=training', category: 'onboarding', employeeIds: [...new Set([...ids, ...trainerIds])] };
     }, 'Session saved & calendar invites sent');
     if (notifySpec) pushNotify(notifySpec);
+    /* LIVE: persist the session to the Training table so it survives
+       reloads (the state endpoint re-hydrates sessions from there), then
+       enroll every invited joiner — enrollment + linked onboarding task +
+       joiner notification go through the same API the per-employee
+       Assign Training flow uses. */
+    if (_state.live) {
+      (async () => {
+        try {
+          const t = String(s.time || '10:00');
+          const startDate = new Date(`${s.date}T${/^\d{1,2}:\d{2}$/.test(t) ? t.padStart(5, '0') : '10:00'}:00`);
+          const endDate = new Date(startDate.getTime() + (Number(s.dur) || 60) * 60000);
+          const mode = s.mode === 'In-person' ? 'in-person' : s.mode === 'Hybrid' ? 'hybrid' : 'online';
+          const cat = /compliance/i.test(String(s.type || '')) ? 'compliance'
+            : /department/i.test(String(s.type || '')) ? 'department' : 'induction';
+          const payload = {
+            title: s.title,
+            description: `${s.notes || s.title} — scheduled from Onboarding → Training & Induction${s.link ? ` (meeting: ${s.link})` : ''}`,
+            category: cat,
+            trainer: s.trainer,
+            startDate: startDate.toISOString(),
+            endDate: endDate.toISOString(),
+            location: s.mode === 'Virtual' ? (s.platform || 'Online') : (s.venue || ''),
+            mode,
+            maxParticipants: Number(s.cap) || 25,
+          };
+          /* A hydrated live session carries the REAL Training id (cuid) —
+             update it in place; only a brand-new session creates a row. */
+          const isDbId = s.id && !/^TRN-/.test(String(s.id));
+          const res = await fetch(isDbId ? `/api/training/${s.id}` : '/api/training', {
+            method: isDbId ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+            credentials: 'include',
+            body: JSON.stringify(isDbId ? payload : payload),
+          });
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(json.error || 'server error');
+          const trainingId = isDbId ? s.id : (json && json.training && json.training.id);
+          if (trainingId && Array.isArray(s.parts) && s.parts.length) {
+            const empIds = [...new Set(s.parts.map(id => (liveRow(id) || {}).empDbId).filter(Boolean))];
+            if (empIds.length) {
+              const rs = await Promise.allSettled(empIds.map(employeeId =>
+                fetch('/api/onboarding/trainings', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...(getAuthHeaders() || {}) },
+                  credentials: 'include',
+                  body: JSON.stringify({ employeeId, trainingId }),
+                }).then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'enroll failed'); return j; }),
+              ));
+              const failed = rs.filter(r => r.status === 'rejected').length;
+              if (failed) toast(`${failed} enrollment${failed > 1 ? 's' : ''} failed on the server`, 'error');
+            }
+          }
+          refreshLive();
+        } catch (e) {
+          toast(`Saved locally — server sync failed: ${e.message}`, 'err');
+        }
+      })();
+    }
   },
   setAtt(sid, oid, v) { mut(d => { const s = d.sessions.find(x => x.id === sid); s.att[oid] = v; }); },
   // buddy
@@ -1071,6 +1132,9 @@ const OB = {
   hydrateLive(api) {
     if (!api || typeof api !== 'object' || !Array.isArray(api.onb)) return;
     const d = structuredClone(_state);
+    /* The real operator name from the server session — signs every comment,
+       task action and history entry from here on. */
+    if (api.me && typeof api.me === 'string') ME = api.me;
     if (api.today) {
       TODAY = String(api.today).slice(0, 10);
       try { localStorage.setItem('ob_live_today', TODAY); } catch (e) { }

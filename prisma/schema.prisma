@@ -1173,6 +1173,7 @@ model OnboardingTask {
   // ─── Implementation pack: workflow/audit extensions ───
   ownerRole          String?   // owning role: hr|manager|buddy|it|finance|trainer|employee
   evidenceNote       String?   // evidence note captured on submit
+  comments           Json?     // [{by, ts, text}] threaded comments on the task (survive reload)
   submittedAt        DateTime?
   originalDueDate    DateTime?   // kept when rescheduled (follow-ups)
   rescheduleHistory  Json?     // [{from,to,reason,by,at}]
