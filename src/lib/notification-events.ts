@@ -163,16 +163,20 @@ export const NOTIFICATION_MODULES: NotificationModuleDef[] = [
         sms: '3Boxes HRMS: Requisition "{{Job_Title}}" ({{Requisition_ID}}) was resubmitted for your review.',
       },
       {
+        // QA-2026-12-30 (requirement #7): the Finance notification carries the
+        // full business picture — REQ ID, job title, department, openings,
+        // proposed budget and requester — so Finance can review the budget
+        // request without hunting for the requisition.
         eventKey: 'recruitment.requisition.finance_approval_required',
         name: 'Job Requisition — Finance/Budget Approval Required',
         description: 'HR approved → Finance is notified to approve the budget.',
         defaultChannels: ['in_app', 'email'],
         recipients: 'Finance / Admin approvers',
-        placeholders: [...STD, 'Requisition_Title', 'Department'],
-        subject: 'Budget approval needed: {{Requisition_Title}}',
-        body: 'Hi {{Recipient_Name}},\n\nThe job requisition "{{Requisition_Title}}" ({{Department}}) was approved by HR and now needs your budget approval.\n\nPlease review and approve or reject it.',
-        slack: '💰 *Budget approval needed:* {{Requisition_Title}} ({{Department}})',
-        sms: '3Boxes HRMS: Budget approval needed for requisition "{{Requisition_Title}}".',
+        placeholders: [...STD, 'Requisition_ID', 'Requisition_Title', 'Department', 'Openings', 'Budget', 'Requester_Name'],
+        subject: 'Budget approval needed: {{Requisition_Title}} ({{Requisition_ID}})',
+        body: 'Hi {{Recipient_Name}},\n\n{{Requester_Name}}\'s job requisition "{{Requisition_Title}}" ({{Requisition_ID}}) was approved by HR and now needs your budget approval.\n\nDepartment: {{Department}}\nOpenings: {{Openings}}\nProposed budget: {{Budget}}\n\nPlease review the requisition details and take the appropriate approval action (approve / reject with a reason / return for changes).',
+        slack: '💰 *Budget approval needed:* {{Requisition_Title}} ({{Requisition_ID}}, {{Department}}) — {{Openings}} opening(s), budget {{Budget}}',
+        sms: '3Boxes HRMS: Budget approval needed for "{{Requisition_Title}}" ({{Requisition_ID}}).',
       },
       {
         // BUG-REC-008 (2026-12-28): when Finance (or any approver tier)

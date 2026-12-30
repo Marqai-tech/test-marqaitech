@@ -918,6 +918,35 @@ function RequisitionsInner() {
 .rq-sbar.f{background:var(--rqbrand);}
 .rq-sbar.ok{background:linear-gradient(90deg,#16a34a,#4ade80);}
 @keyframes rqPulse{0%,100%{box-shadow:0 0 0 3px rgba(79,70,229,.22);}50%{box-shadow:0 0 0 7px rgba(79,70,229,.08);}}
+/* JOURNEY-UI v2 (QA 2026-12-30 requirement 1): the Hiring Request Journey is
+   now a row of STAGE CARDS — each card carries the stage number, name, the
+   count of requisitions currently sitting there, and its status chips
+   (waiting-for-approval / cleared / idle). Cards replace the old bare dots
+   so completed / current / pending / returned / rejected states are readable
+   per stage without hovering. */
+.rq-jrow{display:flex;align-items:stretch;overflow-x:auto;padding:6px 0 4px;}
+.rq-jcard{min-width:148px;flex:1;background:#fff;border:1px solid var(--rqline);border-radius:12px;padding:12px 14px 11px;cursor:pointer;transition:.15s;}
+.rq-jcard:hover{border-color:#86efac;box-shadow:0 2px 8px rgba(22,163,74,.10);}
+.rq-jcard.sel{border-color:var(--rqbrand);background:var(--rqbrandsoft);}
+.rq-jcard.cur{border-color:var(--rqbrand);box-shadow:0 0 0 2px rgba(22,163,74,.14);}
+.rq-jcard.done{border-color:#bbf7d0;background:linear-gradient(180deg,#ffffff 0%,#f0fdf4 100%);}
+.rq-jcard .top{display:flex;align-items:center;gap:8px;margin-bottom:8px;}
+.rq-jcard .n{width:22px;height:22px;border-radius:50%;background:#f1f5f9;color:var(--rqmut);font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
+.rq-jcard.done .n{background:#16a34a;color:#fff;}
+.rq-jcard.cur .n{background:var(--rqbrand);color:#fff;box-shadow:0 0 0 3px rgba(22,163,74,.16);animation:rqJcur 1.8s infinite;}
+@keyframes rqJcur{0%,100%{box-shadow:0 0 0 2px rgba(22,163,74,.18);}50%{box-shadow:0 0 0 6px rgba(22,163,74,.07);}}
+.rq-jcard .nm{font-size:11.5px;font-weight:700;color:var(--rqink);line-height:1.25;}
+.rq-jcard .big{font-size:21px;font-weight:800;color:var(--rqink);line-height:1;}
+.rq-jcard .big small{font-size:10.5px;color:var(--rqmut);font-weight:600;margin-left:4px;}
+.rq-jcard .chips{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px;min-height:16px;}
+.rq-jchip{font-size:9.5px;font-weight:700;border-radius:8px;padding:2px 7px;white-space:nowrap;}
+.rq-jchip.wait{background:var(--rqwarnsoft);color:var(--rqwarn);}
+.rq-jchip.ok{background:var(--rqoksoft);color:var(--rqok);}
+.rq-jchip.ret{background:#fdf3e0;color:#b45309;}
+.rq-jchip.bad{background:var(--rqbadsoft);color:var(--rqbad);}
+.rq-jchip.idle{background:#f8fafc;color:var(--rqmut);}
+.rq-jarrow{align-self:center;width:24px;height:2px;background:var(--rqline);margin:0 6px;flex-shrink:0;border-radius:2px;}
+.rq-jarrow.ok{background:linear-gradient(90deg,#16a34a,#4ade80);}
 .rq-chead{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--rqline);flex-wrap:wrap;}
 .rq-chead h3{font-size:14px;}
 .rq-fchip{border:1px solid var(--rqline);border-radius:18px;padding:5px 12px;font-size:11.5px;background:#f8fafc;color:var(--rqink2);}
@@ -1568,7 +1597,12 @@ function RequisitionsInner() {
                     ? <b>↩ Returned — Proposed budget: {rf.originalBudget || 'not set'} → <span style={{ color: 'var(--rqwarn)' }}>{rf.proposedBudget}</span></b>
                     : <b>↩ Returned — {rf?.returnedByRole || 'the approver'} left a comment: “{(rf?.reason || r.rejectionReason || 'see the reason in the history below').slice(0, 140)}”</b>}
                   {rf?.proposedGrade ? <span style={{ fontWeight: 600 }}> · Grade: {rf.originalGrade || 'not set'} → {rf.proposedGrade}</span> : null}
-                  <span className="rq-sub" style={{ fontWeight: 400, display: 'block' }}>{rf?.returnedBy || 'The approver'}{rf?.returnedByRole ? ` · ${rf.returnedByRole}` : ''} returned this requisition — {rf?.proposedBudget ? 'update the budget and resubmit' : 'fix the details and resubmit'}; all past approvals are kept.</span>
+                  {/* QA-2026-12-30 (requirement #8): the return feedback shows
+                      the reason, the approver name + role AND the date/time. */}
+                  <span className="rq-sub" style={{ fontWeight: 400, display: 'block' }}>{rf?.returnedBy || 'The approver'}{rf?.returnedByRole ? ` · ${rf.returnedByRole}` : ''}{rf?.returnedAt ? ` · ${new Date(rf.returnedAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''} returned this requisition — {rf?.proposedBudget ? 'update the budget and resubmit' : 'fix the details and resubmit'}; all past approvals are kept.</span>
+                  {!rf?.proposedBudget && (rf?.reason || r.rejectionReason) ? (
+                    <span className="rq-sub" style={{ fontWeight: 400, display: 'block', marginTop: 2 }}><b>Finance/HR feedback:</b> {rf?.reason || r.rejectionReason}</span>
+                  ) : null}
                 </div>
               </div>
               {rf && (rf.proposedBudget || rf.proposedGrade) && (
@@ -1760,39 +1794,59 @@ function RequisitionsInner() {
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><span style={{ width: 10, height: 10, borderRadius: '2px', background: 'var(--rqline)', display: 'inline-block' }} />Drafts ({journeyStats.drafts})</span>
             )}
           </div>
-          <div className="rq-steps">
+          {/* JOURNEY-UI v2 (QA 2026-12-30 requirement 1): the pipeline is a row
+              of STAGE CARDS — per stage: number, name, requisitions currently
+              sitting there, and status chips. Approval stages pulse AMBER-tinted
+              chips when requisitions are waiting on the approver, turn GREEN
+              "cleared" once approved requisitions have passed them, and stay
+              grey-idle otherwise. The Submitted card carries the returned /
+              rejected / draft counters so exception states are visible at a
+              glance. Click any card to filter the list to that stage. */}
+          <div className="rq-jrow">
             {stages.map((sName, i) => {
-              const badge = i < stages.length - 1 ? i + 1 : '✓';
-              // A stage shows GREEN (completed) when at least one requisition
-              // has fully cleared the approval chain; INDIGO (current) when
-              // any requisition is waiting on it right now; grey otherwise.
               const isApprovalStage = i >= 1 && i <= tierLabels.length;
-              const hasWaiting = isApprovalStage && (journeyStats.waiting[i] || 0) > 0;
-              const hasCleared = journeyStats.fullyApproved > 0 && i <= tierLabels.length;
-              const dotClass = hasWaiting ? 'cur' : hasCleared ? 'done' : '';
+              const waiting = isApprovalStage ? (journeyStats.waiting[i] || 0) : 0;
+              const hasCleared = journeyStats.fullyApproved > 0 && isApprovalStage;
+              const cur = waiting > 0;
+              const done = !cur && hasCleared;
+              const count = stageCounts[i] || 0;
+              const isLast = i === stages.length - 1;
+              const badge = isLast ? '✓' : i + 1;
+              const chips: Array<{ cls: string; label: string; title: string }> = [];
+              if (isApprovalStage) {
+                if (cur) chips.push({ cls: 'wait', label: `⏳ ${waiting} awaiting approval`, title: `${waiting} requisition(s) waiting for approval at this stage` });
+                else if (done) chips.push({ cls: 'ok', label: '✓ cleared', title: 'Cleared by fully-approved requisitions' });
+                else chips.push({ cls: 'idle', label: 'no pending approvals', title: 'No requisitions waiting at this stage yet' });
+              } else if (i === 0) {
+                chips.push({ cls: 'idle', label: `${count} at this step`, title: 'Requisitions currently at the submission step' });
+                if (journeyStats.returned > 0) chips.push({ cls: 'ret', label: `↩ ${journeyStats.returned} returned`, title: 'Returned for changes — requester action needed' });
+                if (journeyStats.rejected > 0) chips.push({ cls: 'bad', label: `✕ ${journeyStats.rejected} rejected`, title: 'Rejected requisitions' });
+                if (journeyStats.drafts > 0) chips.push({ cls: 'idle', label: `${journeyStats.drafts} drafts`, title: 'Saved drafts not yet submitted' });
+              } else {
+                chips.push({ cls: count > 0 ? 'ok' : 'idle', label: `${count} here`, title: 'Requisitions currently at this stage' });
+              }
               return (
                 <Fragment key={sName}>
                   <div
-                    className={`rq-stp ${stepFilter === i ? 'sel' : ''}`}
+                    className={`rq-jcard ${cur ? 'cur' : ''} ${done ? 'done' : ''} ${stepFilter === i ? 'sel' : ''}`}
                     onClick={() => setStepFilter(stepFilter === i ? null : i)}
-                    title={hasWaiting
-                      ? `${journeyStats.waiting[i]} requisition(s) currently waiting for approval at this stage — click to filter`
-                      : hasCleared
-                        ? 'This stage has been cleared by approved requisitions'
-                        : 'No requisitions waiting at this stage yet'}
+                    title={chips[0]?.title || sName}
                   >
-                    <div className={`b ${dotClass}`}>{badge}</div>
-                    <div className="t">{sName}</div>
-                    <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
-                      <div className="c">{stageCounts[i]}</div>
-                      {hasWaiting && (
-                        <div className="c" style={{ background: 'var(--rqwarnsoft)', color: 'var(--rqwarn)' }} title="waiting for approval">
-                          ⏳ {journeyStats.waiting[i]}
-                        </div>
-                      )}
+                    <div className="top">
+                      <div className="n">{badge}</div>
+                      <div className="nm">{sName}</div>
+                    </div>
+                    <div className="big">{count}<small>req{count === 1 ? '' : 's'}</small></div>
+                    <div className="chips">
+                      {chips.map((c, k) => <span key={k} className={`rq-jchip ${c.cls}`} title={c.title}>{c.label}</span>)}
                     </div>
                   </div>
-                  {i < stages.length - 1 && <div className={`rq-sbar ${stepFilter !== null && i < stepFilter ? 'f' : ''} ${hasCleared && !hasWaiting ? 'ok' : ''}`} />}
+                  {!isLast && (
+                    <div
+                      className={`rq-jarrow ${done || (stepFilter !== null && i < stepFilter) ? 'ok' : ''}`}
+                      title={done ? 'All approved requisitions cleared this stage' : ''}
+                    />
+                  )}
                 </Fragment>
               );
             })}

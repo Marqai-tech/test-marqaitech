@@ -179,19 +179,40 @@ async function ensureRecruiterColumns(db: Record<string, any>) {
 
 // REQ-DRAFT-OWNER: the user who RAISED the requisition. New rows carry
 // Requisition.requesterId; legacy rows fall back to hiringManagerId (the
-// original implicit-owner convention). Returns the userId or null.
+// original implicit-owner convention). QA-2026-12-30 (requirement #3): a
+// LEGACY draft raised by manager A ON BEHALF of manager B (Hiring-manager
+// dropdown) has requesterId = NULL and hiringManagerId = B — the old
+// fallback locked A out of their OWN draft with "Only the requester can
+// submit". Final fallback: the FIRST requisition audit-trail event's actor
+// (CREATE_REQUISITION / CREATE_REQUISITION_DRAFT / SUBMIT_REQUISITION),
+// which is the person who actually raised it. Returns the userId or null.
 async function resolveRequesterId(db: Record<string, any>, row: { id?: string; requesterId?: string | null; hiringManagerId?: string | null }): Promise<string | null> {
   try {
     const rid = row?.requesterId || null;
     if (rid) return String(rid);
-    if (row?.hiringManagerId) return String(row.hiringManagerId);
-    if (!row?.id) return null;
+    if (!row?.id) return row?.hiringManagerId ? String(row.hiringManagerId) : null;
     const rows = await db.$queryRawUnsafe(
-      `SELECT "requesterId", "hiringManagerId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+      `SELECT r."requesterId", r."hiringManagerId", r."requisitionId" FROM "Requisition" r WHERE r."id" = $1 LIMIT 1`,
       row.id,
     ) as any[];
     const r0 = rows?.[0];
-    return r0?.requesterId || r0?.hiringManagerId || null;
+    const direct = r0?.requesterId || r0?.hiringManagerId;
+    if (direct) return String(direct);
+    // Legacy row with neither column — resolve the creator from the audit trail.
+    const reqCode = r0?.requisitionId ? String(r0.requisitionId) : null;
+    if (reqCode) {
+      const creatorRows = await db.$queryRawUnsafe(
+        `SELECT al."userId" FROM "AuditLog" al
+          WHERE al."module" = 'requisitions'
+            AND al."action" IN ('CREATE_REQUISITION', 'CREATE_REQUISITION_DRAFT', 'SUBMIT_REQUISITION')
+            AND al."details" ILIKE '%' || $1 || '%'
+            AND al."userId" IS NOT NULL
+          ORDER BY al."createdAt" ASC LIMIT 1`,
+        reqCode,
+      ) as any[];
+      if (creatorRows[0]?.userId) return String(creatorRows[0].userId);
+    }
+    return null;
   } catch {
     return row?.hiringManagerId ? String(row.hiringManagerId) : null;
   }
@@ -317,12 +338,12 @@ export async function GET(
     try {
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
-      // BUG-REC-008: cost centre must exist before the SELECT below reads it
-      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
+      // QA-2026-12-30 requirement #2: the Cost Center field is REMOVED — the
+      // detail read-back no longer selects or returns costCentre.
       // REQ-DRAFT-OWNER: requesterId must exist before the SELECT reads it
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "requesterId" TEXT`);
       const extraRows = await db.$queryRawUnsafe(
-        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "costCentre", "requesterId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
+        `SELECT "positionTitle", "grade", "shiftTimings", "reason", "shiftId", "requesterId" FROM "Requisition" WHERE "id" = $1 LIMIT 1`,
         id,
       ) as any[];
       if (extraRows[0]) Object.assign(requisition as any, extraRows[0]);
@@ -538,11 +559,12 @@ export async function PATCH(
 
     const { id } = await params;
     const body = await request.json();
+    // QA-2026-12-30 requirement #2: costCentre removed from the requisition
+    // form/payload — an old client sending it is intentionally ignored.
     const { action, comments, departmentId, designationId, positionType, numberOfOpenings,
             employmentType, skillsRequired, experienceRequired, qualification,
             salaryBudget, priority, expectedJoiningDate, reason, interviewPlan,
-            grade, shiftTimings, branchId, shiftId, hiringManagerId,
-            costCentre } = body;
+            grade, shiftTimings, branchId, shiftId, hiringManagerId } = body;
     // 2026-12: Finance return-for-correction payload — the tier approver may
     // attach the budget fields they want changed along with the return.
     const returnFieldsInput = (body.returnFields && typeof body.returnFields === 'object') ? body.returnFields : null;
@@ -575,6 +597,20 @@ export async function PATCH(
     // every requester check uses it (hiringManagerId only as legacy fallback).
     const requesterId = await resolveRequesterId(db, existing as any);
     (existing as any).requesterId = requesterId || (existing as any).requesterId || null;
+    // QA-2026-12-30 (requirement #3): BACKFILL the resolved legacy requester
+    // onto the row so ownership is stable from now on (no repeated audit
+    // lookups, and the requester check can never regress). The UPDATE only
+    // stamps when the column is still empty — never overwrites an explicit
+    // requesterId.
+    if (requesterId) {
+      try {
+        await db.$executeRawUnsafe(
+          `UPDATE "Requisition" SET "requesterId" = $1 WHERE "id" = $2 AND ("requesterId" IS NULL OR "requesterId" = '')`,
+          requesterId, id,
+        );
+        (existing as any).requesterId = requesterId;
+      } catch { /* non-fatal */ }
+    }
     const isRequester = requesterId === decoded.userId
       || existing.hiringManagerId === decoded.userId; // legacy rows without requesterId
 
@@ -639,8 +675,8 @@ export async function PATCH(
     if (salaryBudget !== undefined) updateData.salaryBudget = salaryBudget || null;
     if (grade !== undefined) updateData.grade = grade || null;
     if (shiftTimings !== undefined) updateData.shiftTimings = shiftTimings || null;
-    // BUG-REC-008: cost centre is part of the financial picture Finance reviews
-    if (costCentre !== undefined) updateData.costCentre = costCentre || null;
+    // QA-2026-12-30 requirement #2: costCentre edits removed (the field no
+    // longer exists on the requisition form or model surface).
     // 2026-11 redesign: company-module sourced Location (branch) and Shift.
     // shiftId is a runtime-added column (not in the Prisma schema) — the raw
     // SQL fallback below handles it; branchId IS in the schema.
@@ -999,8 +1035,7 @@ export async function PATCH(
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftTimings" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "reason" TEXT`);
       await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "shiftId" TEXT`);
-      // BUG-REC-008: cost centre persistence on edit
-      await db.$executeRawUnsafe(`ALTER TABLE "Requisition" ADD COLUMN IF NOT EXISTS "costCentre" TEXT`);
+      // QA-2026-12-30 requirement #2: costCentre is no longer ensured/updated
     } catch { /* already exists */ }
     const requisition = await db.requisition.update({
       where: { id },
@@ -1312,14 +1347,33 @@ export async function PATCH(
                 }).catch(() => []);
               }
               if (nextApprovers.length > 0) {
+                // QA-2026-12-30 (requirement #7): the Finance email carries the
+                // full business picture — REQ ID, openings, proposed budget and
+                // the requester's display name — resolved from the DB.
+                let finRequesterName = empName;
+                try {
+                  const finRows = await db.$queryRawUnsafe(
+                    `SELECT COALESCE(NULLIF(u."name", ''), NULLIF(TRIM(BOTH ' ' FROM COALESCE(e."firstName", '') || ' ' || COALESCE(e."lastName", '')), ''), NULLIF(u."email", '')) AS "requesterName"
+                       FROM "Requisition" r
+                       LEFT JOIN "User" u ON u."id" = COALESCE(NULLIF(r."requesterId", ''), r."hiringManagerId")
+                       LEFT JOIN "Employee" e ON e."userId" = u."id"
+                      WHERE r."id" = $1 LIMIT 1`,
+                    id,
+                  ).catch(() => []) as any[];
+                  if (finRows[0]?.requesterName) finRequesterName = String(finRows[0].requesterName);
+                } catch { /* non-fatal — falls back to the actor name */ }
                 await dispatchNotification({
                   tenantId: decoded.tenantId as string,
                   module: 'recruitment',
                   eventKey: 'recruitment.requisition.finance_approval_required',
                   recipients: nextApprovers.map((u: { id: string }) => ({ userId: u.id })),
                   vars: {
-                    Requisition_Title: `${requisition.designation?.title || existing.requisitionId}`,
+                    Requisition_ID: existing.requisitionId,
+                    Requisition_Title: `${requisition.designation?.title || (existing as any).positionTitle || existing.requisitionId} (${existing.requisitionId})`,
                     Department: requisition.department?.name || '—',
+                    Openings: String((requisition as any)?.numberOfOpenings ?? existing.numberOfOpenings ?? 1),
+                    Budget: String((requisition as any)?.salaryBudget ?? existing.salaryBudget ?? '—'),
+                    Requester_Name: finRequesterName,
                   },
                   entity: { type: 'requisition', id, link: '/requisitions' },
                   origin: request.headers.get('origin') || undefined,

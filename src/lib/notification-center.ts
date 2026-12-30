@@ -135,6 +135,45 @@ export async function ensureTemplatesSeeded(db: PrismaClient): Promise<void> {
     await (db as any).notificationTemplate.createMany({ data: missing, skipDuplicates: true });
     console.log(`[NotificationCenter] Seeded ${missing.length} global template(s)`);
   }
+
+  // QA-2026-12-30 (requisitions email requirements #4/#5): STALE DEFAULT
+  // REFRESH. The seed above only INSERTS MISSING rows — global rows seeded
+  // months ago kept the OLD email bodies forever (the leaked department cuid
+  // in the HR approval mail, the unrendered {{Openings}} in the resubmission
+  // mail), so fixing the code-side template never changed what HR received.
+  // Global (tenantId = null) rows are CODE-OWNED defaults: admins customize
+  // via TENANT copies (tenantTpl wins in resolveTemplate). So whenever a
+  // global row's content differs from the current code default, sync it —
+  // content fields only (channels/enabled/actionable stay as stored).
+  try {
+    const rows = await (db as any).notificationTemplate.findMany({ where: { tenantId: null } });
+    for (const row of rows) {
+      let def: any = null;
+      for (const mod of NOTIFICATION_MODULES) {
+        if (mod.module !== row.module) continue;
+        const ev = mod.events.find((e: any) => e.eventKey === row.eventKey);
+        if (ev) { def = ev; break; }
+      }
+      if (!def) continue; // retired event — leave it alone
+      const want = {
+        subject: def.subject,
+        bodyEmail: def.body,
+        bodyInApp: def.body,
+        bodySms: def.sms,
+        bodySlack: def.slack,
+        name: def.name,
+        description: def.description,
+      };
+      const differs = (['subject', 'bodyEmail', 'bodyInApp', 'bodySms', 'bodySlack', 'name', 'description'] as const)
+        .some((k) => (row as Record<string, unknown>)[k] !== want[k]);
+      if (differs) {
+        await (db as any).notificationTemplate.update({ where: { id: row.id }, data: want });
+        console.log(`[NotificationCenter] Refreshed stale default template ${row.module}/${row.eventKey}`);
+      }
+    }
+  } catch (e) {
+    console.warn('[NotificationCenter] stale-template refresh skipped:', (e as Error).message);
+  }
 }
 
 export async function resolveTemplate(db: PrismaClient, tenantId: string, module: string, eventKey: string): Promise<ResolvedTemplate> {
