@@ -608,6 +608,66 @@ export interface FieldChangeResult {
 const FALLBACK_ROLES = ['hr_admin', 'admin', 'tenant_admin', 'ceo', 'super_admin', 'company_hr_admin'];
 
 /**
+ * QA cycle B — role audiences of the role-based workflow tiers (mirrors
+ * resolveTierApprovers in approverResolve.ts). A step stores ONE approverUserId
+ * (the first resolved user — needed for notifications / next-tier routing), but
+ * every member of the tier's role audience is a legitimate approver. The inbox
+ * and the decision gates use this so a request routed to a `tenant_admin` tier
+ * is visible to the tenant admin even when the super admin was the first
+ * resolved user (and vice versa).
+ */
+const TIER_ROLE_AUDIENCE: Record<string, string[]> = {
+  hr_admin: ['admin', 'hr_admin', 'company_hr_admin', 'tenant_admin', 'ceo'],
+  hr_head: ['admin', 'hr_admin', 'company_hr_admin', 'tenant_admin', 'ceo'],
+  tenant_admin: ['super_admin', 'tenant_admin', 'ceo'],
+  ceo: ['super_admin', 'tenant_admin', 'ceo'],
+  finance: ['finance', 'finance_admin'],
+};
+
+/** Role-based tier types whose audience includes `role` (empty for employees / unknown roles). */
+export function updateStepApproverTypesForRole(role: string | null | undefined): string[] {
+  const r = String(role || '').toLowerCase();
+  return Object.keys(TIER_ROLE_AUDIENCE).filter((t) => TIER_ROLE_AUDIENCE[t].includes(r));
+}
+
+/** True when the caller may act on this approval step: the stored approver, or a member of a role-based tier's audience. */
+export function isUpdateStepAssignedToMe(
+  step: { approverUserId?: string | null; approverType?: string | null } | null | undefined,
+  me: { userId: string; role?: string | null },
+): boolean {
+  if (!step || !me?.userId) return false;
+  if (step.approverUserId && step.approverUserId === me.userId) return true;
+  const audience = TIER_ROLE_AUDIENCE[String(step.approverType || '')] || [];
+  return audience.includes(String(me.role || '').toLowerCase());
+}
+
+/**
+ * QA cycle B — pick the stored approver of a role-based tier deterministically:
+ * prefer a user whose role IS the tier's approverType (a `tenant_admin` tier is
+ * assigned to a tenant admin when one exists), then the first other resolved
+ * user. The requester is never assigned (BUG_443/444).
+ */
+export function pickTierApproverUserId(resolvedIds: string[], approverType: string | null | undefined, usersById: Map<string, string>, requesterId?: string | null): string | null {
+  const candidates = [...new Set(resolvedIds || [])].filter((id) => !!id && id !== requesterId);
+  if (!candidates.length) return null;
+  const wantRole = String(approverType || '').toLowerCase();
+  const roleMatch = wantRole === 'hr_head' ? 'hr_admin' : wantRole;
+  const preferred = candidates.find((id) => String(usersById.get(id) || '').toLowerCase() === roleMatch)
+    || (wantRole === 'hr_admin' ? candidates.find((id) => String(usersById.get(id) || '').toLowerCase() === 'hr_head') : undefined);
+  return preferred || candidates[0];
+}
+
+/** id → role for the resolved tier users (best-effort; an empty map keeps the old first-user behaviour). */
+async function userRolesById(db: Record<string, any>, ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  try {
+    const rows = await db.user.findMany({ where: { id: { in: ids } }, select: { id: true, role: true } });
+    for (const r of rows || []) out.set(String(r.id), String(r.role || ''));
+  } catch { /* role lookup unavailable */ }
+  return out;
+}
+
+/**
  * Resolve a fallback approver when a tier's own resolution comes up empty
  * (reporting manager without a login, empty HR role set, etc.). Returns the
  * first active admin userId, preferring HR admins.
@@ -870,7 +930,8 @@ export async function applyEmployeeFieldChange(
     try {
       const resolved = await resolveTierApprovers(db, step, employeeId);
       // BUG_443/444 — never assign the requester as an approver of their own request
-      approverUserId = resolved.userIds.find((id) => !!id && id !== auth.userId) || null;
+      // QA cycle B — a role-based tier is assigned to a user holding that role first
+      approverUserId = pickTierApproverUserId(resolved.userIds, step.approverType, await userRolesById(db, resolved.userIds), auth.userId);
     } catch { approverUserId = null; }
     if (!approverUserId && step.approverType === 'reporting_manager') {
       // legacy fallback: resolve RM directly
@@ -1478,7 +1539,8 @@ export async function submitProfileSectionChange(
     try {
       const resolved = await resolveTierApprovers(db, step, employeeId);
       // BUG_443/444 — never assign the requester as an approver of their own request
-      approverUserId = resolved.userIds.find((id) => !!id && id !== auth.userId) || null;
+      // QA cycle B — a role-based tier is assigned to a user holding that role first
+      approverUserId = pickTierApproverUserId(resolved.userIds, step.approverType, await userRolesById(db, resolved.userIds), auth.userId);
     } catch { approverUserId = null; }
     if (!approverUserId && step.approverType === 'reporting_manager') {
       try {

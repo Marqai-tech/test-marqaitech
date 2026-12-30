@@ -32,6 +32,7 @@ import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 import { APPROVAL_WORKFLOW_TYPES, loadActiveWorkflowTiers, loadUserApprovalScopes, explicitTierMembership, laterExplicitTierIndex, mayDecideEngineStep, employeeIdOfUser } from '@/lib/approvalScopes';
 import { resolveTierApprovers, type WorkflowTier } from '@/lib/approverResolve';
+import { isUpdateStepAssignedToMe, updateStepApproverTypesForRole } from '@/lib/employee-update-request';
 import { getEmpModuleRules } from '@/lib/employee-module-rules';
 // HRMS_BUG_285 — Exit Survey summary (answers, detailed reason, attachment) for resignation rows
 import { exitSurveySummary } from '@/lib/exit-survey';
@@ -431,13 +432,15 @@ export async function GET(req: NextRequest) {
           take: 150,
         });
       } else {
+        // QA cycle B — my steps, plus pending steps of role-based tiers whose audience includes my role
+        const myTierTypes = updateStepApproverTypesForRole(String((auth as { role?: string } | null)?.role || ''));
         const mySteps = await (db as any).employeeUpdateApprovalStep?.findMany({
-          where: { approverUserId: me },
-          select: { updateRequestId: true, status: true },
+          where: { OR: [{ approverUserId: me }, ...(myTierTypes.length ? [{ approverType: { in: myTierTypes } }] : [])] },
+          select: { updateRequestId: true, status: true, approverUserId: true, approverType: true, tier: true },
           take: 400,
         }) || [];
         const pendingIds = [...new Set<string>(mySteps.filter((s: { status: string }) => s.status === 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
-        const decidedIds = [...new Set<string>(mySteps.filter((s: { status: string }) => s.status !== 'pending').map((s: { updateRequestId: string }) => s.updateRequestId))];
+        const decidedIds = [...new Set<string>(mySteps.filter((s: { status: string; approverUserId?: string | null }) => s.status !== 'pending' && s.approverUserId === me).map((s: { updateRequestId: string }) => s.updateRequestId))];
         const include = {
           employee: { select: { id: true, firstName: true, lastName: true, employeeId: true, email: true, department: { select: { name: true } } } },
           approvalSteps: { orderBy: { tier: 'asc' } as const },
@@ -454,7 +457,8 @@ export async function GET(req: NextRequest) {
             const pend = (r.approvalSteps || [])
               .filter((s: { status: string }) => s.status === 'pending')
               .sort((a: { tier: number }, b: { tier: number }) => a.tier - b.tier);
-            return pend.length > 0 && pend[0].approverUserId === me;
+            // QA cycle B — the stored approver or any member of the tier's role audience
+            return isUpdateStepAssignedToMe(pend[0], { userId: me, role: auth.role });
           });
       }
       // BUG_527 — readable REQ-nnn reference for every profile-update request.

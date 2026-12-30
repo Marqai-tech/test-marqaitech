@@ -17,7 +17,7 @@ import { canEditEmployeeRecords } from '@/lib/roleAccess';
 import {
   PROFILE_SECTION_REQUESTS, applyProfileSectionChange, RELATION_FIELD_LABELS, resolveRelationValueToId,
   isSectionJsonField, writeEmployeeColumnValue, applyApprovedProfilePhoto, clearPendingProfilePhoto,
-  isProfilePhotoField, attachUpdateRequestReviewer,
+  isProfilePhotoField, attachUpdateRequestReviewer, isUpdateStepAssignedToMe,
 } from '@/lib/employee-update-request';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 
@@ -218,7 +218,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       const pendingStep = isProfilePhotoField(updateRequest.fieldName)
         ? null
         : await (db as any).employeeUpdateApprovalStep.findFirst({ where: { updateRequestId: id, tier: updateRequest.currentTier || 1, status: 'pending' } }).catch(() => null);
-      if (!isAdmin && !(pendingStep && pendingStep.approverUserId === auth.userId)) {
+      // QA cycle B — a member of the tier's role audience is "the assigned approver" too
+      if (!isAdmin && !isUpdateStepAssignedToMe(pendingStep, { userId: auth.userId, role: auth.role })) {
         return NextResponse.json({ error: 'Only the assigned approver can send back for correction' }, { status: 403, headers: corsHeaders() });
       }
       if (!comments) {
@@ -330,7 +331,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       : await (db as any).employeeUpdateApprovalStep.findFirst({
         where: { updateRequestId: id, tier: currentTier, status: 'pending' },
       });
-    const isActor = step && step.approverUserId === auth.userId;
+    // QA cycle B — the stored approver OR any member of the tier's role audience
+    const isActor = isUpdateStepAssignedToMe(step, { userId: auth.userId, role: auth.role });
     if (!isActor && !isAdmin) {
       return NextResponse.json({ error: 'You are not the assigned approver at the current tier' }, { status: 403, headers: corsHeaders() });
     }

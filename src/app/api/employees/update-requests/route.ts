@@ -15,7 +15,7 @@ import { getDb } from '@/lib/tenant-db';
 import { assertEssActivated } from '@/lib/ess-gate';
 import { getAuthInfo } from '@/lib/companyScope';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
-import { applyEmployeeFieldChange, FIELD_SENSITIVITY, attachUpdateRequestReviewer } from '@/lib/employee-update-request';
+import { applyEmployeeFieldChange, FIELD_SENSITIVITY, attachUpdateRequestReviewer, isUpdateStepAssignedToMe, updateStepApproverTypesForRole } from '@/lib/employee-update-request';
 
 function corsHeaders() {
   return {
@@ -67,13 +67,34 @@ export async function GET(req: NextRequest) {
     const statusFilter = url.searchParams.get('status');
     const categoryFilter = url.searchParams.get('category');
     if (scope === 'inbox') {
-      // Requests waiting for MY approval
+      // Requests waiting for MY approval — the step assigned to me, or any
+      // pending step of a role-based tier whose audience includes my role
+      // (QA cycle B: the step stores one approverUserId, but e.g. a
+      // `tenant_admin` tier is decided by every tenant admin / super admin).
+      const myTierTypes = updateStepApproverTypesForRole(auth.role);
       const pendingSteps = await (db as any).employeeUpdateApprovalStep?.findMany({
-        where: { status: 'pending', approverUserId: auth.userId },
-        select: { updateRequestId: true },
-        take: 200,
+        where: { status: 'pending', OR: [{ approverUserId: auth.userId }, ...(myTierTypes.length ? [{ approverType: { in: myTierTypes } }] : [])] },
+        select: { updateRequestId: true, status: true, approverUserId: true, approverType: true, tier: true },
+        take: 400,
       }) || [];
-      const ids = [...new Set(pendingSteps.map((s: { updateRequestId: string }) => s.updateRequestId))];
+      // Only the CURRENT (lowest pending) tier counts — later tiers are
+      // pre-created as pending, so the request's full step list decides.
+      const candidateIds = [...new Set(pendingSteps.map((s: { updateRequestId: string }) => s.updateRequestId))];
+      const allPending = candidateIds.length
+        ? await (db as any).employeeUpdateApprovalStep.findMany({
+          where: { updateRequestId: { in: candidateIds }, status: 'pending' },
+          select: { updateRequestId: true, approverUserId: true, approverType: true, tier: true },
+          take: 1000,
+        }).catch(() => [] as typeof pendingSteps)
+        : [];
+      const lowestByRequest = new Map<string, (typeof allPending)[number]>();
+      for (const s of allPending) {
+        const cur = lowestByRequest.get(s.updateRequestId);
+        if (!cur || s.tier < cur.tier) lowestByRequest.set(s.updateRequestId, s);
+      }
+      const ids = [...lowestByRequest.entries()]
+        .filter(([, step]) => isUpdateStepAssignedToMe(step, { userId: auth.userId, role: auth.role }))
+        .map(([rid]) => rid);
       where = { id: { in: ids }, status: 'pending', ...NOT_ADMIN_EDIT, ...NOT_OWN };
     } else if (scope === 'all') {
       // All requests — reviewers only. BUG_444 — a non-reviewer role asking for
