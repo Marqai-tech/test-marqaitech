@@ -424,6 +424,8 @@ export async function GET(request: Request) {
         accessories: a.accessories || null,
         issuedByName: a.issuedByName || null,
         notes: a.notes || null,
+        acknowledgedAt: a.acknowledgedAt ? a.acknowledgedAt.toISOString() : null,
+        acknowledgedByName: a.acknowledgedByName || null,
       }));
     } catch { /* assets optional */ }
 
@@ -570,6 +572,70 @@ export async function GET(request: Request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[my-profile GET] error:', msg);
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+}
+
+/**
+ * PATCH /api/my-profile — employee self-service actions.
+ *
+ * BUG-009 (QA E2E 2026-12-30) — the "Asset issued … Please acknowledge receipt"
+ * notification had no employee-facing acknowledgement affordance: the profile
+ * Assets tab rendered a read-only card while the HR Assets & IT dashboard
+ * tracked an acknowledgement rate that could never move. This handler lets an
+ * employee acknowledge receipt of THEIR OWN asset assignment (row must belong
+ * to the employee record linked to the caller's user account).
+ */
+export async function PATCH(request: Request) {
+  try {
+    const auth = await getAuthInfo(request);
+    if (!auth) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    const db = await getDb(request);
+    const essGate = await assertEssActivated(db as unknown as Parameters<typeof assertEssActivated>[0], auth.userId, auth.role);
+    if (!essGate.ok) return NextResponse.json(essGate.body, { status: essGate.status });
+    await ensureSchemaSynced();
+
+    const body = await request.json().catch(() => ({}));
+    const action = String(body.action || '');
+    const id = String(body.id || '');
+    if (action !== 'acknowledge-asset') {
+      return NextResponse.json({ error: 'Unsupported action' }, { status: 400 });
+    }
+    if (!id) {
+      return NextResponse.json({ error: 'id is required' }, { status: 400 });
+    }
+
+    const emp = await db.employee.findFirst({ where: { userId: auth.userId }, select: { id: true, firstName: true, lastName: true } });
+    if (!emp) {
+      return NextResponse.json({ error: 'No employee record is linked to this account' }, { status: 403 });
+    }
+
+    const assignment = await db.assetAssignment.findUnique({ where: { id }, include: { asset: { select: { name: true, assetTag: true } } } });
+    if (!assignment) {
+      return NextResponse.json({ error: 'Asset assignment not found' }, { status: 404 });
+    }
+    if (assignment.employeeId !== emp.id) {
+      return NextResponse.json({ error: 'Forbidden — this asset is not assigned to you' }, { status: 403 });
+    }
+    if (assignment.acknowledgedAt) {
+      return NextResponse.json({ item: { id: assignment.id, acknowledgedAt: assignment.acknowledgedAt.toISOString(), acknowledgedByName: assignment.acknowledgedByName }, message: 'Already acknowledged', already: true });
+    }
+
+    const name = [emp.firstName, emp.lastName].filter(Boolean).join(' ') || 'Employee';
+    const updated = await db.assetAssignment.update({
+      where: { id },
+      data: { acknowledgedAt: new Date(), acknowledgedByName: name },
+    });
+
+    return NextResponse.json({
+      item: { id: updated.id, acknowledgedAt: updated.acknowledgedAt?.toISOString() || null, acknowledgedByName: updated.acknowledgedByName || null },
+      message: `Receipt of ${assignment.asset?.name || 'asset'} (${assignment.asset?.assetTag || ''}) acknowledged`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[my-profile PATCH] error:', msg);
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

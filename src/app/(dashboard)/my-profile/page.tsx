@@ -405,7 +405,7 @@ export default function MyProfilePage() {
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
         {tab === 'Documents' && <DocumentsTab documents={documents} summary={documentsSummary} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} />}
         {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} api={policiesApi} />}
-        {tab === 'Assets' && <AssetsTab assets={assets} />}
+        {tab === 'Assets' && <AssetsTab assets={assets} onChanged={loadMe} />}
       </div>
     </div>
     </EssAccessGate>
@@ -1096,8 +1096,30 @@ function PoliciesTab({ policies, me, api }: any) {
   );
 }
 
-function AssetsTab({ assets }: { assets: any[] }) {
+function AssetsTab({ assets, onChanged }: { assets: any[]; onChanged?: () => void }) {
   // BUG_477 — real AssetAssignment rows from /api/my-profile; honest empty state.
+  // BUG-009 (QA E2E) — "Acknowledge receipt" action: the asset-issued notification
+  // asks the employee to acknowledge, the HR dashboard tracks an acknowledgement
+  // rate, but no employee-facing affordance existed. PATCH /api/my-profile
+  // (action: acknowledge-asset) records it on the caller's own assignment row.
+  const [acking, setAcking] = useState<string | null>(null);
+  const acknowledge = async (a: any) => {
+    if (acking) return;
+    setAcking(a.id);
+    try {
+      const res = await fetch(apiUrl('/api/my-profile'), {
+        method: 'PATCH',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'acknowledge-asset', id: a.id }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(d.error || 'Could not record acknowledgement', 'red'); return; }
+      toast(d.message || 'Receipt acknowledged');
+      onChanged?.();
+    } finally {
+      setAcking(null);
+    }
+  };
   return (
     <div className="pf-grid">
       <div className="ps">
@@ -1118,7 +1140,15 @@ function AssetsTab({ assets }: { assets: any[] }) {
                   </div>
                   <div className="dcard-f">
                     {a.serialNumber ? <span className="mono xs">S/N {a.serialNumber}</span> : null}
-                    <Badge tone={a.status === 'returned' ? 'gray' : 'green'}>{a.status === 'assigned' ? 'With me' : a.status || 'Issued'}</Badge>
+                    {a.acknowledgedAt ? (
+                      <Badge tone="green">Acknowledged {fmtD(a.acknowledgedAt)}</Badge>
+                    ) : a.status === 'assigned' ? (
+                      <Btn size="sm" v="primary" disabled={acking === a.id} onClick={() => acknowledge(a)}>
+                        {acking === a.id ? 'Recording…' : 'Acknowledge receipt'}
+                      </Btn>
+                    ) : (
+                      <Badge tone={a.status === 'returned' ? 'gray' : 'green'}>{a.status === 'assigned' ? 'With me' : a.status || 'Issued'}</Badge>
+                    )}
                   </div>
                 </div>
               ))}
