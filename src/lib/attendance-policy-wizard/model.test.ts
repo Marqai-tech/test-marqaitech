@@ -573,6 +573,23 @@ test("BUG_015: daily 3000 / weekly 2880 shows the exact message", () => {
   );
 });
 
+/* ─── BUG_016: overtime multiplier — message with allowed values ─── */
+test("BUG_016: overtime multiplier wrong values get messages, cleared says required", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [0, -1, 5]) {
+    d.overtime.multiplier = bad;
+    assert.match(
+      validateStep("overtime", d).errors.multiplier ?? "",
+      /must be between 0\.5 and 4/,
+      `multiplier ${bad} must show the allowed values`,
+    );
+  }
+  d.overtime.multiplier = Number.NaN; // empty / abc
+  assert.equal(validateStep("overtime", d).errors.multiplier, "This field is required");
+  d.overtime.multiplier = 2;
+  assert.equal(validateStep("overtime", d).errors.multiplier, undefined);
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();

@@ -490,7 +490,10 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
     if (!weeklyInRange) {
       fail("weeklyThresholdMinutes", "Weekly OT threshold must be between 1 and 10080 minutes");
     }
-    if (intFail(o.multiplier) || o.multiplier < 0.5 || o.multiplier > 4) {
+    /* BUG_016: allowed values in the message; cleared fields say required */
+    if (intFail(o.multiplier)) {
+      fail("multiplier", "This field is required");
+    } else if (o.multiplier < 0.5 || o.multiplier > 4) {
       fail("multiplier", "Overtime multiplier must be between 0.5 and 4");
     }
   }
