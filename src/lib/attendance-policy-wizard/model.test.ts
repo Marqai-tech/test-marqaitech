@@ -98,6 +98,33 @@ test("policy status: the chosen status survives draft → payload → saved row 
   }
 });
 
+/* ─── BUG_011 (confirm row): special approval outcome ─── */
+test("BUG_011: special approval outcome options are listed and the choice round-trips", () => {
+  assert.deepEqual(OPTION_SETS.specialApprovalOutcome, [
+    "Cover all late marks as full day",
+    "Leave as late marks",
+  ]);
+  for (const option of OPTION_SETS.specialApprovalOutcome) {
+    const d = createDefaultPolicyDraft();
+    d.name = "P";
+    d.effectiveFrom = "2026-12-01";
+    d.document = { name: "policy.pdf", size: 1024 };
+    d.graceLate.specialApprovalOutcome = option;
+    const payload = buildSavePayload(d);
+    assert.equal(
+      payload.graceLate.specialApprovalOutcome,
+      option,
+      `${option} must be sent to the save payload (kept)`,
+    );
+    const reloaded = draftFromSaved({ ...payload, scope: payload.scope });
+    assert.equal(
+      reloaded.graceLate.specialApprovalOutcome,
+      option,
+      `${option} must round-trip from a saved row (saved)`,
+    );
+  }
+});
+
 test("step 1 validation: policy document is mandatory (change 1)", () => {
   const d = createDefaultPolicyDraft();
   d.name = "Late Coming & OT Policy";
