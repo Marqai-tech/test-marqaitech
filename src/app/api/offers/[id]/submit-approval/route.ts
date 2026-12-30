@@ -67,7 +67,16 @@ export async function POST(
     ).catch(() => []) as any[];
 
     const approvalRequired = wfRows[0]?.approvalRequired ?? true;
-    const levels = wfRows[0]?.levels ? safeParse(wfRows[0].levels, []) : [];
+    // USER RULE: offer release requires an approval workflow. When a tenant has
+    // never configured one, fall back to the platform default dynamic chain
+    // (HR Admin → Finance) instead of silently auto-approving — matches the
+    // Workflow Configuration UI defaults and the DEFAULT_LEVELS contract of
+    // GET/PUT /api/offers/workflow-config.
+    const DEFAULT_OFFER_LEVELS = [
+      { tier: 1, approverType: 'hr_admin', label: 'HR Admin Approval' },
+      { tier: 2, approverType: 'finance', label: 'Finance / Budget Approval' },
+    ];
+    const levels = wfRows[0]?.levels ? safeParse(wfRows[0].levels, DEFAULT_OFFER_LEVELS) : DEFAULT_OFFER_LEVELS;
 
     // If approval is not required, auto-approve
     if (!approvalRequired || levels.length === 0) {

@@ -75,8 +75,8 @@ export async function GET(req: NextRequest) {
     }
 
     const rows = await db.$queryRawUnsafe(
-      `SELECT r.*, i."candidateName" AS "ivCandidateName", i."round" AS "ivRound", i."status" AS "ivStatus",
-              ja."candidateEmail", jp."title" AS "jobTitle"
+      `SELECT r.*, i."round" AS "ivRound", i."status" AS "ivStatus", i."date" AS "ivDate",
+              ja."candidateName" AS "ivCandidateName", ja."candidateEmail", jp."title" AS "jobTitle"
          FROM "InterviewFeedbackApproval" r
          LEFT JOIN "Interview" i ON i."id" = r."interviewId"
          LEFT JOIN "JobApplication" ja ON ja."id" = i."jobApplicationId"
