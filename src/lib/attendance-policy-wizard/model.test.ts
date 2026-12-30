@@ -545,6 +545,23 @@ test("BUG_013: a cleared Step-4 number field reports 'This field is required'", 
   assert.equal(Number.isNaN(d.workingHours.minFullDayMinutes), false);
 });
 
+/* ─── BUG_014: OT buffer — clear message for every wrong value ─── */
+test("BUG_014: OT buffer rejects -1 / 2.5 / empty with clear messages", () => {
+  const d = createDefaultPolicyDraft();
+  for (const bad of [-1, 2.5, 9999]) {
+    d.overtime.otBufferMinutes = bad;
+    assert.match(
+      validateStep("overtime", d).errors.otBufferMinutes ?? "",
+      /whole number between 0 and 240 minutes/,
+      `OT buffer ${bad} must be rejected with the whole-number message`,
+    );
+  }
+  d.overtime.otBufferMinutes = Number.NaN; // cleared field
+  assert.equal(validateStep("overtime", d).errors.otBufferMinutes, "This field is required");
+  d.overtime.otBufferMinutes = 60;
+  assert.equal(validateStep("overtime", d).errors.otBufferMinutes, undefined);
+});
+
 /* ─── change 5: Overtime ─── */
 test("step 5 defaults: no second-meal fields; comp-off conversion option set changed", () => {
   const d = createDefaultPolicyDraft();

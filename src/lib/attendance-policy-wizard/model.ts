@@ -469,8 +469,11 @@ export function validateStep(stepKey: string, d: PolicyDraft): StepValidation {
 
   if (stepKey === "overtime") {
     const o = d.overtime;
-    if (intFail(o.otBufferMinutes) || o.otBufferMinutes < 0 || o.otBufferMinutes > 240) {
-      fail("otBufferMinutes", "OT buffer must be between 0 and 240 minutes");
+    /* BUG_014: whole-number buffer with a required message for cleared fields */
+    if (intFail(o.otBufferMinutes)) {
+      fail("otBufferMinutes", "This field is required");
+    } else if (!Number.isInteger(o.otBufferMinutes) || o.otBufferMinutes < 0 || o.otBufferMinutes > 240) {
+      fail("otBufferMinutes", "OT buffer must be a whole number between 0 and 240 minutes");
     }
     const dailyInRange = !intFail(o.dailyThresholdMinutes) && o.dailyThresholdMinutes >= 1 && o.dailyThresholdMinutes <= 1440;
     const weeklyInRange = !intFail(o.weeklyThresholdMinutes) && o.weeklyThresholdMinutes >= 1 && o.weeklyThresholdMinutes <= 10080;
