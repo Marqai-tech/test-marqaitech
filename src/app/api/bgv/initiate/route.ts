@@ -120,6 +120,32 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // ── QA gate: BGV can only be initiated when ALL of the candidate's
+    //    documents are approved. The Initiate BGV screen already hides the
+    //    button, this makes the rule impossible to bypass with a direct API
+    //    call (pending / rejected / re-uploading documents block initiation).
+    const gateRows = await db.$queryRawUnsafe(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE "status" = 'approved')::int AS approved
+       FROM "OnboardingDocument"
+        WHERE "preboardingCandidateId" = $1 AND "candidateEmail" = $2`,
+      preboardingCandidateId, candidateEmail,
+    ).catch(() => []) as any[];
+    const docGate = gateRows[0] || { total: 0, approved: 0 };
+    if (docGate.total === 0) {
+      return NextResponse.json(
+        { error: 'The candidate has no documents on record yet — collect and approve the preboarding documents before initiating BGV.' },
+        { status: 409, headers: CORS },
+      );
+    }
+    if (docGate.approved < docGate.total) {
+      return NextResponse.json(
+        { error: `BGV can only be initiated after ALL documents are approved — ${docGate.approved}/${docGate.total} approved. Clear the pending/rejected documents in Preboarding → Documents first.` },
+        { status: 409, headers: CORS },
+      );
+    }
+
     // Sanitized check list [{type,label}]
     const allowedCheckTypes = ['identity','address','employment','education','criminal','reference','other'];
     const cleanChecks = (checks as any[])
