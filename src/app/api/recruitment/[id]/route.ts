@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
-import { isTestPlatformHost } from '@/lib/tenant-filter';
+import { isTestPlatformHost, isLocalDevHost } from '@/lib/tenant-filter';
 import { sendConfiguredEmail } from '@/lib/configured-email';
 import { releaseLegacyPendingApprovals, notifyJobGoneLive } from '@/lib/job-approval';
 
@@ -26,10 +26,13 @@ function corsHeaders() {
 function tenantJobPostingFilter(id: string, decoded: Record<string, any> | null, request?: Request) {
   if (!decoded) return { id };
   if (decoded.role === 'super_admin') return { id };
-  // Test platform hosts (beta, localhost) — bypass tenant chain filter
+  // Test platform hosts (beta) AND local dev hosts — bypass tenant chain
+  // filter. Local dev mirrors the test environment: getDb routes localhost
+  // via TEST_TENANT_SLUG, so the per-row chain check would 404 records whose
+  // department chain points at another QA tenant (same masking mocha does).
   if (request) {
     const host = request.headers.get('x-tenant-domain') || request.headers.get('host') || '';
-    if (isTestPlatformHost(host.split(':')[0])) return { id };
+    if (isTestPlatformHost(host.split(':')[0]) || isLocalDevHost(host.split(':')[0])) return { id };
   }
   return {
     id,
@@ -48,7 +51,7 @@ function tenantApplicationFilter(id: string, decoded: Record<string, any> | null
   // Test platform hosts — bypass tenant chain filter (same reason as above)
   if (request) {
     const host = request.headers.get('x-tenant-domain') || request.headers.get('host') || '';
-    if (isTestPlatformHost(host.split(':')[0])) return { id };
+    if (isTestPlatformHost(host.split(':')[0]) || isLocalDevHost(host.split(':')[0])) return { id };
   }
   return {
     id,

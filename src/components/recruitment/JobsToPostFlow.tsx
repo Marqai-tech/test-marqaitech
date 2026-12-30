@@ -1297,7 +1297,12 @@ export function JobsToPostFlow() {
             <RailCard title={<span>Ready to publish? <Chip tone="ok">{doneCount} of 4</Chip></span>}>
               {checks.map((c, i) => <Tick key={i} ok={c.ok}>{c.label}</Tick>)}
               <div className="my-2 border-t border-slate-100" />
-              <Tick ok={false}><b>Salary is hidden.</b> Jobs with a visible range get up to 40% more applications.</Tick>
+              {/* QA 2026-12-30 (local verify): respond to the recruiter's actual
+                  pay-range choice — was hardcoded to "Salary is hidden" even
+                  after "Show candidates" was selected. */}
+              {draft.showPay === 'show'
+                ? <Tick ok><b>Pay range visible.</b> Candidates see the approved band on the careers page.</Tick>
+                : <Tick ok={false}><b>Salary is hidden.</b> Jobs with a visible range get up to 40% more applications.</Tick>}
             </RailCard>
             <RailCard title="Show the pay range?">
               <div className="space-y-1.5">
@@ -1321,7 +1326,8 @@ export function JobsToPostFlow() {
             </RailCard>
             <RailCard title="Stuck on something?">
               <p className="text-[11px] leading-relaxed text-slate-500">{activeReq.managerName || 'HR'} assigned this job and knows the team&apos;s context.</p>
-              <div className="mt-2 flex gap-2 text-[11px] font-semibold text-green-700"><button className="hover:underline" onClick={() => router.push('/requisitions')}><FiMessageSquare className="mr-1 inline h-3 w-3" />Open requisitions</button><span className="text-slate-300">·</span><button className="hover:underline">See 5 posting tips</button></div>
+              {/* QA 2026-12-30 (local verify): the dead "See 5 posting tips" button removed with the Posting Guide block. */}
+              <div className="mt-2 flex gap-2 text-[11px] font-semibold text-green-700"><button className="hover:underline" onClick={() => router.push('/requisitions')}><FiMessageSquare className="mr-1 inline h-3 w-3" />Open requisitions</button></div>
             </RailCard>
           </div>
         </div>
@@ -1417,10 +1423,13 @@ export function JobsToPostFlow() {
               <Tick ok={false}>Hiring manager and interviewers</Tick>
               <Tick ok={false}>Requisition ID and approval history</Tick>
             </RailCard>
-            <RailCard title="2 things worth fixing first">
-              <Tick ok={false}><b>Salary is hidden.</b> Visible ranges pull up to 40% more applications.</Tick>
+            {/* QA 2026-12-30 (local verify): the suggestions card reflects the
+                recruiter's pay-range choice — "Salary is hidden" only when the
+                range really is hidden. */}
+            <RailCard title={draft.showPay === 'show' ? '1 thing worth fixing first' : '2 things worth fixing first'}>
+              {draft.showPay !== 'show' && <Tick ok={false}><b>Salary is hidden.</b> Visible ranges pull up to 40% more applications.</Tick>}
               <Tick ok={false}><b>No &ldquo;how to apply&rdquo; line.</b> It is implied by the portal — suggestions only.</Tick>
-              <p className="mt-2 text-[11px]"><button className="font-semibold text-green-700 hover:underline" onClick={() => setDraft((d) => d && ({ ...d, showPay: 'show' }))}>Fix pay visibility in one click</button> · or publish as-is.</p>
+              {draft.showPay !== 'show' && <p className="mt-2 text-[11px]"><button className="font-semibold text-green-700 hover:underline" onClick={() => setDraft((d) => d && ({ ...d, showPay: 'show' }))}>Fix pay visibility in one click</button> · or publish as-is.</p>}
             </RailCard>
             <RailCard title="Publishing summary">
               {[

@@ -195,9 +195,12 @@ export async function notifyJobGoneLive(
       }
     }
 
-    if (userIds.size === 0) return;
+    if (userIds.size === 0) {
+      console.warn('[notifyJobGoneLive] no recipients resolved (hiringManager/recruiter/requester/hrTeam empty) for job', job.id);
+      return;
+    }
     const { dispatchNotification } = await import('@/lib/notification-center');
-    await dispatchNotification({
+    const dispatch = await dispatchNotification({
       tenantId,
       module: 'recruitment',
       eventKey: 'recruitment.job.posted',
@@ -209,8 +212,14 @@ export async function notifyJobGoneLive(
         Published_By: publishedBy,
       },
       entity: { type: 'job_posting', id: job.id, link: `/recruitment/${job.id}` },
-    }).catch(() => null);
-  } catch { /* notification failures must never break the publish */ }
+    }).catch((e: Error) => ({ eventKey: 'recruitment.job.posted', module: 'recruitment', deliveries: [], skipped: `dispatch threw: ${e?.message}` }) as any);
+    console.log('[notifyJobGoneLive] dispatch result:', JSON.stringify({ skipped: dispatch?.skipped, deliveries: dispatch?.deliveries }));
+  } catch (e) {
+    // QA 2026-12-30 (local verify): silent swallow made a broken helper
+    // undiagnosable (go-live notifications silently vanished). Log, but
+    // still never break the publish.
+    console.error('[notifyJobGoneLive] failed (non-fatal):', (e as Error)?.message, (e as Error)?.stack?.split('\n')[1]);
+  }
 }
 
 /**

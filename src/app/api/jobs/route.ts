@@ -172,7 +172,10 @@ export async function POST(req: NextRequest) {
       if (!reqRows[0]) {
         return NextResponse.json({ error: 'Requisition not found' }, { status: 404 });
       }
-      if (reqRows[0].approvalStatus !== 'budget_approved' || reqRows[0].status !== 'approved') {
+      // QA 2026-12-30 (local verify): trust approvalStatus alone — legacy
+      // requisitions reach budget_approved while status stays 'in_progress'
+      // (mirrors the same gate fix in /api/recruitment).
+      if (reqRows[0].approvalStatus !== 'budget_approved') {
         return NextResponse.json({ error: 'Requisition must be fully approved before creating a job posting' }, { status: 400 });
       }
     }

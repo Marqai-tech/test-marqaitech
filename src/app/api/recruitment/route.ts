@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
 import { createNotification } from '@/lib/notifications';
-import { isTestPlatformHost } from '@/lib/tenant-filter';
+import { isTestPlatformHost, isLocalDevHost } from '@/lib/tenant-filter';
 import { validateEmail, validatePhone } from '@/lib/validators';
 import { isSuperAdminWithoutScope } from '@/lib/superAdminGuard';
 import { resolveRecruitmentConfig } from '@/lib/recruitment-workflow';
@@ -44,7 +44,7 @@ function tenantWhere(decoded: Record<string, any> | null, request?: Request): Re
   if (request) {
     const host = request.headers.get('x-tenant-domain') || request.headers.get('host') || '';
     try {
-      if (isTestPlatformHost(host.split(':')[0])) return {};
+      if (isTestPlatformHost(host.split(':')[0]) || isLocalDevHost(host.split(':')[0])) return {};
     } catch {}
   }
   return {
@@ -713,7 +713,13 @@ export async function POST(request: Request) {
         );
       }
       reqRow = reqRows[0];
-      if (reqRow.approvalStatus !== 'budget_approved' || reqRow.status !== 'approved') {
+      // QA 2026-12-30 (local verify): approvalStatus === 'budget_approved' IS the
+      // final state ("all tiers done — ready for job posting", see
+      // /api/requisitions/[id] tierIndexToStatus). Legacy requisitions reach it
+      // while status stays 'in_progress' — the extra `status !== 'approved'`
+      // check turned every legacy row into a wizard dead-end (the assigned list
+      // offers "Post job" but the save 400s forever). Trust approvalStatus alone.
+      if (reqRow.approvalStatus !== 'budget_approved') {
         return NextResponse.json(
           { error: 'Requisition must be fully approved before creating a job posting' },
           { status: 400, headers: corsHeaders() }
